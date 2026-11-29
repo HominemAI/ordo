@@ -148,7 +148,7 @@ peer notes {
   which registers it with a token for the deployment's own admin. The
   host holds no admin token of its own, so a person (CLI or console)
   passes theirs once; the apply's refusal names the op until then.
-  Whether the CLI or console should do this unasked is an owner question.
+  Whether the CLI or console should do this unasked is ruled (board `federation-build-5-choices-from-steps`, ask 10, 2026-11-26).
 - How a `grant provider` tells Ordo's identity service from an outside
   provider. G1 uses the deployment's settings: the connection is an OIDC
   connection whose `ORDO_AUTH_<NAME>_ISSUER` is `ORDO_IDENTITY_ORIGIN`.
@@ -156,7 +156,7 @@ peer notes {
   its discovery document) is for G6. **G6 kept the settings test**, the
   conservative choice: the door already trusts only the service's issuer
   for peer tokens, so a mark in discovery would add a second source for
-  the same fact. An owner question (G6 report).
+  the same fact. Ruled (board `federation-build-5-choices-from-steps`, ask 3, 2026-11-26).
 - How the call chain is carried for the loop check. **Settled in G3**: a
   `chain` claim in the token itself, not a header, so it is under the
   service's signature and cannot be stripped. The consumer sends its own
@@ -169,7 +169,7 @@ peer notes {
   refused as a loop by name at once.
 - How a consumer keeps acting for a person past their 10-minute ID token
   (board `federation-build-5-choices-from-steps`, ask 2). **Built in G5,
-  the simpler option, an owner question:** the consumer signs a session
+  the simpler option, ruled 2026-11-26 (ask 2):** the consumer signs a session
   statement (`typ` `ordo-session+jwt`: `iss` the consumer, `sub` the
   person, `aud` the service, at most `ORDO_IDENTITY_CLIENT_ASSERTION_SECS`)
   with its consumer key and exchanges it (`subject_token_type`

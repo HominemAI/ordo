@@ -787,11 +787,14 @@ pub async fn render_stored(
         }
     }
     if options.one_way
-        && !changes.iter().any(|c| {
-            matches!(
-                c,
-                Change::MapFields { .. } | Change::MoveFields { merge: false, .. }
-            )
+        && !changes.iter().any(|c| match c {
+            Change::MapFields { .. } | Change::MoveFields { merge: false, .. } => true,
+            // A merge through a link that is not unique is one way: its
+            // rule names a pick.
+            Change::MoveFields {
+                from, merge: true, ..
+            } => !options.rules_for(from).is_empty(),
+            _ => false,
         })
     {
         return Err(EvolveRefusal::Options(format!(
@@ -1419,9 +1422,13 @@ fn fix_for(c: &Change, class: &str) -> String {
             "move the fields of `{from}` as they are, every one of them for a merge, and change \
              them in the next version"
         ),
-        (Change::MoveFields { from, .. }, "move_sealed" | "move_ref_not_built") => format!(
-            "keep sealed, file and link fields in `{from}`; add them to the other entity as new \
-             fields and fill them with an op"
+        (Change::MoveFields { from, .. }, "move_sealed") => format!(
+            "keep sealed and file fields in `{from}`; add them to the other entity as new fields \
+             and fill them with an op"
+        ),
+        (Change::MoveFields { from, .. }, "move_ref_owned") => format!(
+            "declare the link in `{from}` as not owned in a version before this one, then move \
+             it; or keep it in `{from}`"
         ),
         (Change::MoveFields { entity, .. }, "move_default_required") => format!(
             "give each moved field a default in `{entity}`, or make it optional, and give a \

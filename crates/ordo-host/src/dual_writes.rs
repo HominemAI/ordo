@@ -234,6 +234,11 @@ pub fn render(
         // An entity split's copy: `$renames` keeps both shapes current, and
         // the moved columns of the whole are orphaned at the close.
         if let Some((whole, link, _)) = bf.part_of() {
+            // A whole this step renames is orphaned whole when the rename
+            // lands.
+            if y.schema.native(whole).is_none() {
+                continue;
+            }
             let part = y.schema.native(&bf.entity)?;
             let was = x.schema.native(whole)?;
             for f in part.declared().filter(|f| f.column() != link) {
@@ -345,7 +350,9 @@ pub fn render(
         "maps": maps.iter().map(sa::MapStep::to_json).collect::<Vec<_>>(),
         // A move whose old entity stays is one way too (`--one-way`).
         "oneWay": maps.iter().any(|m| m.one_way)
-            || backfills.iter().any(|b| matches!(b.merge_from(), Some((.., false)))),
+            || backfills.iter().any(|b| {
+                matches!(b.merge_from(), Some((.., false))) || b.pick().is_some()
+            }),
         // Each entity the step renames, `{entity, from}`: both tables are
         // kept current through `$renames` by every write, and the rename
         // lands at the close (`schema_apply::land_entity_rename`).

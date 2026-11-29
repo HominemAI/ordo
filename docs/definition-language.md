@@ -2238,15 +2238,46 @@ entity customers (key: cust, prev: clients) {
     own transaction, under the lock of their row of the one side.
   - Such a move is one way (`--one-way`): the version after writes nothing
     back. At the close the old column is orphaned.
-  - A merge through such a link is not built (`correspond_rule_not_built`):
-    the rows a rule leaves out would be lost. Keep the old entity, move
-    one way, and remove it in the next version.
+  - A merge through such a link (the old entity gone, every field moved
+    into the one side) is one way too. The rule picks the row that gives
+    each value. The rows it leaves out stay only in the orphaned table,
+    until `ordo evolve --prune`. Until the close, deleting a row of the one
+    side deletes its rows of the old entity with it.
+- **A moved link.** A link that is not `owned` moves like any field:
+  `town -> cities? prev(address.town)`. Its new column gets its index and
+  its reference, checked at commit while both shapes are written, and
+  checked at once from the close. In a one way move the old column is set
+  to null when the row it names is deleted, so it never holds back a
+  delete. An `owned` link is refused (`move_ref_owned`): it makes its row
+  part of the row it names, so moving it would change who reads the row.
+- **A split whose whole is renamed.** Two entities `(prev: person)` with
+  `person` gone: the one the other links to, `-> <it> owned unique` and
+  required, is `person` renamed, and the other is a part split off it.
+
+  ```
+  entity people (prev: person) {
+    name: text
+  }
+
+  entity address (key: adr, prev: person) {
+    person -> people owned unique
+    street: text?
+  }
+  ```
+
+  The rename and the split run in one step and revert together. Each field
+  of `person` must be in `people` or in a part (`rename_entity_reshaped`).
+  With no such entity it is a split with no whole
+  (`entity_split_needs_whole`).
+- **`acl`.** An entity with `acl` splits and takes merges like any other.
+  A part owned by it, and the fields merged into it, are guarded by its
+  access rows. `acl` on the part or on the entity the
+  fields leave is refused (`split_entity_acl`, `move_acl`): its rows'
+  access rows cannot follow the values.
 - **Not built:** a mapping over two entities, `prev(a.x, b.y)`
-  (`prev_mapping_required`); moving a link field (`move_ref_not_built`); a
-  split whose whole is renamed or gone (`entity_split_needs_whole`); a pick
-  or a condition on a split or on a link that is unique, where each row has
-  at most one other (`correspond_rule_not_built`); a merge through a link
-  that is not unique.
+  (`prev_mapping_required`); a pick or a condition on a split or on a link
+  that is unique, where each row has at most one other
+  (`correspond_rule_not_built`).
 - A clean `ordo apply` names each mark whose rename has landed in every
   environment. `ordo apply --remove-landed-prev` cuts those marks from the
   source. A mark has landed when this deployment is the last environment of
@@ -2273,8 +2304,9 @@ serving, nothing is checked and the program is created as declared:
 | `move_renamed` | a field renamed as it moves |
 | `move_rule_required`, `move_link` | a move with no `--correspond`, or through a link that is not unique with no pick; a rule whose link is not `-> <entity> owned` (and `unique` for one row per row) and required |
 | `correspond_rule_invalid` | a rule with no pick, `all` into the one side, `first` or `latest` with no `by`, a field or a condition Ordo cannot read |
-| `correspond_rule_not_built` | a pick or a condition on a split or a unique link; a merge through a link that is not unique |
-| `move_reshaped`, `move_sealed`, `move_ref_not_built`, `move_default_required`, `move_acl` | a field moved as it was not declared, a merge that leaves a field behind, or one still declared in `other`; a sealed or file field; a link field; a required field with no default; an `other` with `acl` or a tree |
+| `correspond_rule_not_built` | a pick or a condition on a split or a unique link |
+| `move_reshaped`, `move_sealed`, `move_ref_owned`, `move_default_required`, `move_acl` | a field moved as it was not declared, a merge that leaves a field behind, or one still declared in `other`; a sealed or file field; an `owned` link; a required field with no default; an `other` with `acl` or a tree |
+| `rename_entity_reshaped` | a field of an entity renamed and split in one step that neither the new name nor a part declares |
 | `move_column_orphaned` | a moved field whose entity still holds an orphaned column of its name; prune it first (`ordo evolve --prune`) |
 | `map_cast_required`, `map_cast_not_built` | a mapping that gives another kind than its field holds, or loses places (into money too); one Ordo has no conversion for |
 | `split_rule_required` | an entity split with no `--correspond` |

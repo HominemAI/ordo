@@ -652,6 +652,10 @@ async fn a_split_whose_whole_is_renamed_moves_and_reverts() {
     assert!(codes.contains(&"B4") && codes.contains(&"B13"), "{receipt}");
 
     let shared = ordo_exec::route::SinglePool::new(own.clone());
+    let checks = ordo_host::precheck::precheck(&registry, &shared, &plan)
+        .await
+        .expect("checked");
+    assert!(checks.issues.is_empty(), "{:?}", checks.issues);
     let cx = MoveContext {
         control: &registry,
         pools: &shared,

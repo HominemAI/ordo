@@ -1335,7 +1335,11 @@ fn entity_objects(
 ) {
     // A link moved in from another entity: its move makes its index and
     // its reference, checked at commit while both shapes are written.
-    let moved_in = |name: &str| renames.move_to(&e.name, name).is_some();
+    let moved_in = |name: &str| {
+        renames.move_to(&e.name, name).is_some()
+            && e.field(name)
+                .is_some_and(|f| matches!(f.ty, FieldTy::Ref { .. }))
+    };
     for f in &e.fields {
         if f.unique && !f.implicit {
             let object = unique_name(&e.name, &f.name);
@@ -1438,7 +1442,11 @@ fn dropped_objects(
     let deployed = |name: &str| t.has_object(name);
     // A link moved out into another entity: its column is kept current
     // until the close, which drops its reference and orphans it.
-    let moved_out = |name: &str| renames.moved_from(&p.name, name).is_some();
+    let moved_out = |name: &str| {
+        renames.moved_from(&p.name, name).is_some()
+            && p.field(name)
+                .is_some_and(|f| matches!(f.ty, FieldTy::Ref { .. }))
+    };
     for f in &p.fields {
         if f.implicit {
             continue;

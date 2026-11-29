@@ -749,6 +749,20 @@ async fn a_clone_serves_in_staging_on_its_version_with_no_real_personal_data() {
     assert_eq!(record[0].from_env, "production");
     assert!(acts(&p.prod_stream).contains(&"cloned-out".to_string()));
     assert!(acts(&p.staging_stream).contains(&"cloned-in".to_string()));
+    // Production keeps a record of the bundle it sent (§2.9): the clone's
+    // kind, the tenant, its version and the person; staging holds none.
+    let sent = ordo_host::backups::list(&p.prod).await.unwrap();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        (sent[0].kind.as_str(), sent[0].space.as_str()),
+        ("clone", p.tenant.as_str())
+    );
+    assert_eq!(sent[0].actor, ADA);
+    assert_eq!(sent[0].digest.len(), 64);
+    assert!(ordo_host::backups::list(&p.staging)
+        .await
+        .unwrap()
+        .is_empty());
 
     // ── who opens it (Q12) ──
     // A staging admin, through staging's door, acting as the founding owner.

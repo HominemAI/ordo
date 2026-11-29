@@ -378,6 +378,75 @@ async fn an_import_into_a_database_not_of_the_bundles_shape_is_refused_by_name()
     assert!(h.titles(&new).await.is_empty());
 }
 
+// ── a record of each bundle taken (`plan-versions.md` §2.9, 2026-11-29) ──
+
+/// A regression looks like an export that leaves no record, an import that
+/// cannot say which export it came from, or a foreign bundle that is named
+/// as if Ordo had taken it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_is_recorded_and_the_import_of_it_names_the_record() {
+    let h = harness("ordo_exit_versions_5").await;
+    let old = h.tenant("old", "0.1.0").await;
+    h.notes(&old, &["one", "two"]).await;
+    let (bundle, row) = h.export(&old).await;
+    let digest = row["manifest_sha256"].as_str().unwrap().to_string();
+
+    let listed = ordo_host::backups::list(&h.pool).await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let b = &listed[0];
+    assert_eq!(
+        (b.kind.as_str(), b.space.as_str(), b.version.as_str()),
+        ("export", old.as_str(), "0.1.0")
+    );
+    assert_eq!((b.digest.as_str(), b.at), (digest.as_str(), NOW));
+    assert_eq!(b.actor, format!("mem_{old}"));
+    assert_eq!(b.location.as_deref(), Some(bundle.to_str().unwrap()));
+
+    // The door's read answers the same record.
+    let read = ordo_host::backups::execute(&h.pool).await.unwrap();
+    assert_eq!(read["backups"][0]["digest"], json!(digest));
+
+    // The import of it names the record.
+    let twin = h.tenant("twin", "0.1.0").await;
+    h.stage(&bundle, &twin, "back", "mem_old", "mem_twin");
+    let done = h.import(&twin, "back", "mem_twin").await.expect("imported");
+    assert_eq!(
+        done["cameFrom"]["matched"]["digest"],
+        json!(digest),
+        "{done}"
+    );
+    assert_eq!(done["cameFrom"]["matched"]["kind"], "export", "{done}");
+    let note = done["cameFrom"]["note"].as_str().unwrap();
+    assert!(note.contains("0.1.0") && note.contains(&old), "{note}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_of_a_bundle_ordo_did_not_take_says_there_is_no_record() {
+    let h = harness("ordo_exit_versions_6").await;
+    let old = h.tenant("old", "0.1.0").await;
+    h.notes(&old, &["one"]).await;
+    let (bundle, _) = h.export(&old).await;
+    // Changed after it was taken, so its digest is no record's.
+    let twin = h.tenant("twin", "0.1.0").await;
+    h.stage(&bundle, &twin, "edited", "mem_old", "mem_twin");
+    let manifest = h
+        .root
+        .join("staged")
+        .join(&twin)
+        .join("edited")
+        .join("manifest.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    m["note"] = json!("edited by hand");
+    std::fs::write(&manifest, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+    let done = h
+        .import(&twin, "edited", "mem_twin")
+        .await
+        .expect("imported");
+    assert_eq!(done["cameFrom"]["matched"], Value::Null, "{done}");
+    let note = done["cameFrom"]["note"].as_str().unwrap();
+    assert!(note.contains("no record of a bundle"), "{note}");
+}
+
 /// `rollout.strategy` `all` on `pool`. With it unset, a deployment that is
 /// not dev rolls an apply out a batch at a time (ruled 2026-11-25); these
 /// tests apply and expect every tenant on the new version at once.

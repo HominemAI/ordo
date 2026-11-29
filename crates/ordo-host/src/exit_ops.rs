@@ -505,6 +505,28 @@ impl ExitOps {
         // recording it as a disclosure would put a false total-disclosure
         // event in the owner's own stream.
         self.record(space, caller, EXPORT, "space_exported", &correlation);
+        // The bundle's record (§2.9): a restore or an import of it names it.
+        // Written after the bundle, so a fault here is a retry that leaves a
+        // second directory with the same digest.
+        crate::backups::record(
+            &self.pool,
+            crate::backups::Taken {
+                kind: crate::backups::Kind::Export,
+                digest: &report.manifest_sha256,
+                space,
+                version: &report.version,
+                actor: caller,
+                location: Some(&dir.display().to_string()),
+                at: (self.now)(),
+            },
+        )
+        .await
+        .map_err(|e| {
+            crate::backups::fault(
+                "the bundle was written but its record was not (export again to retry)",
+                &e,
+            )
+        })?;
 
         Ok(ExecResult {
             position: None,
@@ -692,6 +714,19 @@ impl ExitOps {
             ));
         }
         let dir = self.staged(root, space, bundle)?;
+        // The record of the bundle taken here, by its manifest's digest.
+        let came_from = match std::fs::read(dir.join("manifest.json")) {
+            Ok(bytes) => {
+                let digest = export::bundle_digest(&bytes);
+                crate::backups::matched(&self.pool, &digest)
+                    .await
+                    .map_err(|e| {
+                        crate::backups::fault("the backup records could not be read", &e)
+                    })?
+            }
+            // An unreadable manifest is `import_space`'s to refuse, by name.
+            Err(_) => serde_json::Value::Null,
+        };
         let people = self.people_for(root, space, bundle)?;
 
         let sid = SpaceId(space.to_string());
@@ -755,6 +790,7 @@ impl ExitOps {
                 "peopleMapped": report.people_mapped,
                 "profileRows": report.profile_rows,
                 "pinned": pinned,
+                "cameFrom": came_from,
             })],
             next_cursor: None,
         })

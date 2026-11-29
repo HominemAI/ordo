@@ -199,6 +199,9 @@ const READS: &[&str] = &[
     // What versions left behind in every database, and the tombstones;
     // deployment owner only, home space (versions increment 14).
     "std.deployment.orphans",
+    // The export and clone bundles Ordo took, newest first; deployment
+    // owner only, home space (versions increment 17).
+    "std.deployment.backups",
     // Staging's public clone key, which production seals a clone to. Public
     // by design; made on first read (versions increment 12).
     "std.deployment.cloneKey",

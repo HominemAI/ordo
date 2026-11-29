@@ -150,6 +150,11 @@ fn record(control_db: &str, space: &str) -> Output {
 /// `ordo restore --record` with `form`: `--tenant`, or `--db <tenant db>`
 /// for the manual form.
 fn record_with(form: &[&str], control_db: &str, space: &str) -> Output {
+    record_from(form, control_db, space, &["pitr", "--at", "1757000000"])
+}
+
+/// The same, from `source`: `pitr --at <secs>` or `bundle --digest <hex>`.
+fn record_from(form: &[&str], control_db: &str, space: &str, source: &[&str]) -> Output {
     let pg = Pg::default();
     support::ordo()
         .args(["restore", "--record", "--direct"])
@@ -162,10 +167,8 @@ fn record_with(form: &[&str], control_db: &str, space: &str) -> Output {
             "--as",
             "ops@example.test",
             "--source",
-            "pitr",
-            "--at",
-            "1757000000",
         ])
+        .args(source)
         .env("ORDO_PG_HOST", &pg.host)
         .env("ORDO_PG_PORT", &pg.port)
         .env("ORDO_PG_USER", &pg.user)
@@ -243,4 +246,73 @@ async fn the_manual_form_with_a_control_database_moves_the_pin_too() {
     );
     let pin = Versions::on(&control).pin_of(&id).await.unwrap().unwrap();
     assert_eq!(pin.version.as_deref(), Some("0.1.0"));
+}
+
+/// A bundle Ordo took is named by its record; one it did not take, and a
+/// point-in-time restore, say there is none (§2.9, 2026-11-29).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_names_the_record_of_the_bundle_it_came_from() {
+    let (control, control_pg, _target_pg, id) = restored("ordo_rv_cli4", "0.1.0").await;
+    let digest = "ab".repeat(32);
+    ordo_host::backups::record(
+        &control,
+        ordo_host::backups::Taken {
+            kind: ordo_host::backups::Kind::Export,
+            digest: &digest,
+            space: &id,
+            version: "0.1.0",
+            actor: "mem_ada",
+            location: None,
+            at: 1_700_000_000,
+        },
+    )
+    .await
+    .unwrap();
+    let out = record_from(
+        &["--tenant"],
+        &control_pg.db,
+        &id,
+        &["bundle", "--digest", &digest],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "backup  export bundle of {id} at version 0.1.0, taken 2023-11-14"
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("by mem_ada"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_from_a_bundle_with_no_record_says_so() {
+    let (_control, control_pg, _target_pg, id) = restored("ordo_rv_cli5", "0.1.0").await;
+    let digest = "cd".repeat(32);
+    let out = record_from(
+        &["--tenant"],
+        &control_pg.db,
+        &id,
+        &["bundle", "--digest", &digest],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&format!("no record of a bundle with digest {digest}")),
+        "{stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_in_time_restore_says_ordo_holds_no_record_of_it() {
+    let (_control, control_pg, _target_pg, id) = restored("ordo_rv_cli6", "0.1.0").await;
+    let out = record(&control_pg.db, &id);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("backup  none: a point-in-time restore"),
+        "{stdout}"
+    );
 }

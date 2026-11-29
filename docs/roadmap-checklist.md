@@ -11749,7 +11749,8 @@ Items the owner has explicitly placed AFTER the first deployment. Listed so
       and we need to implement that... plan it for post-deploy."* Checked
       the same day: not built. `KeyProvider` is the seam and has only the
       local and test implementations; no key service client is a
-      dependency. Planned in `plan-key-service.md`, KS1 to KS6. Board:
+      dependency. Planned in `plan-key-service.md`, KS1 to KS6, with KS5b
+      for the consumer signing key (owner, 2026-11-29). Board:
       `key-service`.
 
 - [ ] **18z · More mail services.** The owner, 2026-09-29: *"Leave just

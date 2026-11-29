@@ -1817,3 +1817,11 @@
 {"seq": 1819, "item": "versions-remainders-the-build-left-with", "ask": 2, "at": "2026-11-29", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 1820, "item": "versions-remainders-the-build-left-with", "ask": 3, "at": "2026-11-29", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 1821, "item": "versions-remainders-the-build-left-with", "ask": 4, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1822, "item": "versions-remainders-the-build-left-with", "ask": 5, "at": "2026-11-29T09:05:53Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1823, "item": "versions-remainders-the-build-left-with", "ask": 0, "at": "2026-11-29T09:05:56Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1824, "item": "federation-build-5-choices-from-steps", "ask": 21, "at": "2026-11-29T09:06:11Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1825, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-29T09:06:14Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1826, "item": "federation-build-5-choices-from-steps", "ask": 20, "at": "2026-11-29T09:06:48Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1827, "item": "federation-build-5-choices-from-steps", "ask": 20, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1828, "item": "federation-build-5-choices-from-steps", "ask": 21, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1829, "item": "versions-remainders-the-build-left-with", "ask": 5, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}

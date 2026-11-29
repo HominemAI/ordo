@@ -85,6 +85,7 @@ exists. The easy deployment stays as it is.
 | KS4 | Vault and OpenBao, runnable in docker-compose or a small cluster | One real unwrap against a local Vault in a test |
 | KS4b | GCP KMS, AWS KMS, Azure Key Vault, and Cloudflare if it has one | One real unwrap each, in tests that need a credential |
 | KS5 | What happens when the service is down: boot, serving, readiness | A named refusal instead of a hang |
+| KS5b | The consumer signing key held by the key service (owner, 2026-11-29, `federation-build-5-choices-from-steps` ask 20): the service signs each RFC 7523 assertion and each signed rotation, and the private key never leaves it. It is not derived from the index key, so an index-key rotation leaves it alone; it rotates as a new key version. With no key service the derived key stays the default | One signed assertion and one signed rotation against the fake, and one per real service where it supports Ed25519 |
 | KS6 | The custody guide and the deploying guide | An operator can set it up from the docs |
 
 KS1 to KS3 need no cloud account and can be built and tested locally.

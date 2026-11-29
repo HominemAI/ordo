@@ -373,8 +373,8 @@ async fn the_render_refuses_a_move_until_its_rule_is_given() {
 
     // A link that is not unique: several addresses per person, and the
     // rule must name which one gives the value (`forward-gaps` ask 7).
-    // Named, a merge through it is not built: the rows left out would be
-    // lost.
+    // Named, a merge through it is one way: the rows the rule leaves out
+    // stay only in the orphaned table (`mapping_edge_cases.rs`).
     let (_pg2, many) = deployment(
         "ordo_merge_many",
         &parts_with("person -> person owned", ADDRESS),
@@ -400,11 +400,7 @@ async fn the_render_refuses_a_move_until_its_rule_is_given() {
         .expect_err("a merge"),
     );
     assert!(
-        has(
-            &errs,
-            "correspond_rule_not_built",
-            "Keep `address` in this version"
-        ),
+        has(&errs, "one_way_unconfirmed", "orphaned `address` table"),
         "{errs:?}"
     );
 

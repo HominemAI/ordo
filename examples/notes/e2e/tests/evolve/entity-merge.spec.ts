@@ -26,13 +26,18 @@
  *    the rule names which mark gives the value; `--correspond "marks.note
  *    latest by at" --one-way` stores it, and the move gives the note its
  *    latest mark. The close orphans `marks.mark`.
+ * 8. A merge through a link that is not unique (owner, 2026-11-29): 0.3.15
+ *    merges what is left of `marks` into `notes`, `at: int = 0
+ *    prev(marks.at)` and `marks` removed. Its step is refused until it is
+ *    accepted as one way; then the note holds its latest mark's `at`, the
+ *    revert is refused, and the close orphans `marks` whole.
  *
  * A regression looks like a refused step that names no option, a label
  * lost by the copy, a label set on the new version missing after the
  * revert, a note missing after the merge, or a note holding another mark
  * than its latest.
  *
- * It stores 0.3.11 to 0.3.14, above `entity-split`'s 0.3.10 and below
+ * It stores 0.3.11 to 0.3.15, above `entity-split`'s 0.3.10 and below
  * `branch`'s 0.5.x, so it runs between them. Chromium only.
  */
 
@@ -51,6 +56,7 @@ const SPLIT = '0.3.11';
 const TO = '0.3.12';
 const MARKS = '0.3.13';
 const MARKED = '0.3.14';
+const MARKS_MERGED = '0.3.15';
 
 /**
  * Notes v3 at `version`, made from v3's own file, off the reader line:
@@ -121,6 +127,30 @@ function marked(version: string, moved: boolean, sealed: boolean): string {
   return dir;
 }
 
+/**
+ * Notes v3 at `version` with what is left of `marks` (0.3.14's) merged into
+ * `notes`: its `at` moved, `marks` removed.
+ */
+function marksMerged(version: string, sealed: boolean): string {
+  let source = readFileSync(join(marked(MARKED, true, sealed), 'notes.ordo'), 'utf8');
+  const swaps: [string, string][] = [
+    [`domain notes @ ${MARKED}`, `domain notes @ ${version}`],
+    // The mark landed in 0.3.14: its mark goes.
+    [' prev(marks.mark)', ''],
+    ['  mark: text = ""\n', '  mark: text = ""\n  at: int = 0 prev(marks.at)\n'],
+    ['entity marks (key: mk) {\n  note -> notes owned\n  at: int = 0\n}\n\n', ''],
+  ];
+  for (const [from, to] of swaps) {
+    expect(source, `notes ${MARKED} still holds \`${from}\``).toContain(from);
+    source = source.split(from).join(to);
+  }
+  source += '\nop markTimes unbounded =\n  notes(at > 0)[id, at]\n';
+  const dir = mkdtempSync(join(tmpdir(), `notes-${version}-`));
+  writeFileSync(join(dir, 'notes.ordo'), source);
+  cpSync(join(stack().programV3, 'fn'), join(dir, 'fn'), { recursive: true });
+  return dir;
+}
+
 type Who = { token: string; space: string };
 
 /** The token and tenant the page sends to its door, as last seen. */
@@ -141,7 +171,7 @@ function watchSession(page: Page): () => Who {
   };
 }
 
-type Row = { id: string; rev?: number; title?: string; note?: string; label?: string; mark?: string };
+type Row = { id: string; rev?: number; title?: string; note?: string; label?: string; mark?: string; at?: number };
 
 /** One op in her tenant, as the page would call it: a read with no body. */
 async function op(request: APIRequestContext, who: Who, name: string, body?: object): Promise<Row[]> {
@@ -359,6 +389,38 @@ test('notes v3 merges an entity: the rule is asked for, every label reads, and a
       expect(closed.code, `${closed.out}\n${closed.err}`).toBe(0);
       expect(closed.out).toMatch(/orphaned: .*\bmarks\.mark\b/);
       expect((await op(request, session(), 'markedNotes')).map((r) => `${r.id}=${r.mark}`)).toEqual([`${first.id}=final`]);
+    });
+
+    await test.step(`${MARKS_MERGED} merges marks into notes through a link that is not unique, one way`, async () => {
+      const stored = dev.ordo(['apply', marksMerged(MARKS_MERGED, sealed), '--no-activate', ...door()]);
+      expect(stored.code, `${stored.out}\n${stored.err}`).toBe(0);
+      const rule = ['--correspond', 'marks.note latest by at'];
+      const refused = dev.ordo(['evolve', '--from', MARKED, '--to', MARKS_MERGED, ...rule, ...door()]);
+      expect(refused.code, refused.out).not.toBe(0);
+      expect(refused.err).toContain('one_way_unconfirmed');
+      expect(refused.err).toContain('orphaned `marks` table');
+      const plan = dev.ordo(['evolve', '--from', MARKED, '--to', MARKS_MERGED, ...rule, '--one-way', ...door()]);
+      expect(plan.code, `${plan.out}\n${plan.err}`).toBe(0);
+      expect(plan.out).toContain('B14');
+      const ran = dev.ordo(['evolve', '--tenant', who.space, '--to', MARKS_MERGED, ...door()]);
+      expect(ran.code, `${ran.out}\n${ran.err}`).toBe(0);
+      expect(ran.out).toContain(`pinned     ${MARKS_MERGED} (was ${MARKED})`);
+      await page.reload();
+      await signedIn(page);
+      for (const t of [...titles, added]) await holds(page, t);
+      await expect
+        .poll(async () => (await op(request, session(), 'markTimes').catch(() => [])).map((r) => `${r.id}=${r.at}`), {
+          timeout: 90_000,
+        })
+        .toEqual([`${first.id}=2`]);
+      const back = dev.ordo(['evolve', '--tenant', who.space, '--revert', ...door()]);
+      expect(back.code, back.out).not.toBe(0);
+      expect(back.err).toContain('one_way_step');
+      const closed = dev.ordo(['evolve', '--tenant', who.space, '--close-soak', ...door()]);
+      expect(closed.code, `${closed.out}\n${closed.err}`).toBe(0);
+      expect(closed.out).toMatch(/orphaned: .*\bmarks\b/);
+      for (const t of [...titles, added]) await holds(page, t);
+      expect((await op(request, session(), 'markTimes')).map((r) => `${r.id}=${r.at}`)).toEqual([`${first.id}=2`]);
     });
   } finally {
     await dev.close();

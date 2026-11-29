@@ -4448,6 +4448,9 @@ pub fn triage_counted(
             _ => refused.push(not_built(c)),
         }
     }
+    // An entity rename's copy runs first: a part split off the renamed
+    // entity links to its new table, so its rows need theirs there.
+    backfills.sort_by_key(|b| b.copy_from().is_none());
     // **Held to the close** (increment 11b part 4, `plan-backfill-dual-
     // writes.md` §4): in a step with dual writes the version before keeps
     // writing until the soaks close, so a unique or a check the new version
@@ -4718,7 +4721,47 @@ fn rename_entity_steps(
         constraint: None,
         table: table.to_string(),
     };
-    let mut out: Vec<Step> = entity_rename_recorded(&e.name, from, version)
+    // Parts split off the entity in the same step take some of its
+    // columns: both names then hold only the columns the new one declares,
+    // and the rename's row names them for the mirrors.
+    let shared = (ordo_schema::prev::split_whole(schema, from) == Some(e.name.as_str()))
+        .then_some(columns.as_slice());
+    if shared.is_some() {
+        // Each column of the old table goes to the new name or to a part:
+        // one neither declares would be left behind with the old table.
+        let parts: Vec<String> = schema
+            .prev
+            .iter()
+            .filter(|m| m.field.is_none() && m.prev == [from.to_string()] && m.entity != e.name)
+            .filter_map(|m| schema.native(&m.entity))
+            .flat_map(|p| p.declared().map(|f| f.column()).collect::<Vec<_>>())
+            .collect();
+        let left: Vec<String> = ordo_schema::ddl::physical_columns(e)
+            .into_iter()
+            .map(|c| c.name)
+            .chain(parts)
+            .collect();
+        let behind: Vec<String> = old
+            .columns
+            .keys()
+            .filter(|c| !left.contains(c) && !c.starts_with('$'))
+            .map(|c| format!("`{c}`"))
+            .collect();
+        if !behind.is_empty() {
+            return Err(refuse(
+                "rename_entity_reshaped",
+                format!(
+                    "`{from}` becomes `{}` and parts split off it, and neither holds {}. A split \
+                     moves fields as they are, and a rename keeps them. Declare each in `{}` or \
+                     in a part, and drop it in the next version",
+                    e.name,
+                    behind.join(", "),
+                    e.name
+                ),
+            ));
+        }
+    }
+    let mut out: Vec<Step> = entity_rename_recorded(&e.name, from, version, shared)
         .into_iter()
         .map(|sql| step(Phase::Alter, &e.name, sql))
         .collect();
@@ -4861,12 +4904,15 @@ fn split_entity_steps(
         })
     };
     let part = &e.name;
+    // The whole as the new version names it: itself, or the entity this
+    // step renames it to (owner, 2026-11-29).
+    let whole_as = ordo_schema::prev::split_whole(schema, whole).unwrap_or(whole);
     let candidate = e
         .fields
         .iter()
-        .find(|f| matches!(&f.ty, ordo_schema::FieldTy::Ref { target, .. } if target == whole))
+        .find(|f| matches!(&f.ty, ordo_schema::FieldTy::Ref { target, .. } if target == whole_as))
         .map(|f| f.name.clone())
-        .unwrap_or_else(|| whole.to_string());
+        .unwrap_or_else(|| whole_as.to_string());
     if !choices.renames_backfill {
         return Err(refuse(
             "split_needs_stored_plan",
@@ -4901,7 +4947,7 @@ fn split_entity_steps(
         ));
     }
     let link_fix =
-        format!("declare the link in `{part}`: `{link_name} -> {whole} owned unique`, required");
+        format!("declare the link in `{part}`: `{link_name} -> {whole_as} owned unique`, required");
     let Some(link) = e.field(link_name) else {
         return Err(refuse(
             "split_entity_link",
@@ -4909,7 +4955,7 @@ fn split_entity_steps(
         ));
     };
     let owned_ref = matches!(&link.ty,
-        ordo_schema::FieldTy::Ref { target, owned: true, .. } if target == whole);
+        ordo_schema::FieldTy::Ref { target, owned: true, .. } if target == whole_as);
     if !owned_ref || !link.unique || link.optional {
         return Err(refuse(
             "split_entity_link",
@@ -5329,7 +5375,7 @@ fn move_steps(
         cleared,
         expand,
         close,
-    } = move_columns(c, schema, e, live, from, moved, merge)?;
+    } = move_columns(c, schema, e, live, from, moved, merge, merge)?;
     if !merge && !choices.one_way {
         return Err(refuse(
             "one_way_unconfirmed",
@@ -5433,11 +5479,16 @@ fn move_steps(
 /// `$renames` (as a move's row, its shape holding `pick`), adds the
 /// columns, and the backfill worker sets each group in chunks. The version
 /// before keeps them current in each write's own transaction; the version
-/// after writes nothing back, so the step is one way (`--one-way`), and a
-/// merge is not built this way.
+/// after writes nothing back, so the step is one way (`--one-way`).
 ///
-/// Refused, each naming the fix: `correspond_rule_not_built` (a merge),
-/// `correspond_rule_invalid` (a rule with no pick, `all` into the one
+/// **A merge** (`from` gone, every field moved into the one side; owner,
+/// 2026-11-29): the same, one way. The link to `into` takes `from`'s rows
+/// with a deleted `into` row (`ON DELETE CASCADE`) until the close, which
+/// orphans `from` whole; the rows the rule leaves out stay there until a
+/// prune.
+///
+/// Refused, each naming the fix: `move_reshaped` (a merge that leaves a
+/// field behind), `correspond_rule_invalid` (a rule with no pick, `all` into the one
 /// side, `first` or `latest` with no `by`, a field or a condition Ordo
 /// cannot read), `move_link`, `move_acl`, and what [`move_columns`]
 /// refuses.
@@ -5472,16 +5523,35 @@ fn pick_move_steps(
         (into, from)
     };
     let link_name = &link.name;
-    if merge {
+    // A merge through a link that is not unique: `from` is gone, and the
+    // rule picks the one of its rows that gives each `into` row its values.
+    // Into the many side `from` would be the one side, which the many side
+    // still links to, so it cannot be gone.
+    if merge && into_many {
         return Err(refuse(
-            "correspond_rule_not_built",
+            "move_link",
             format!(
-                "`{from}` is gone, and several `{many}` rows name one `{one}` row: a merge keeps \
-                 both shapes so a revert loses nothing, and the rows a rule leaves out would be \
-                 lost. Keep `{from}` in this version and move the fields one way (`--one-way`), \
-                 then remove `{from}` in the next"
+                "`{from}` is gone, and `{into}.{link_name}` still names it. Keep `{from}`, or \
+                 move the fields one way (`--one-way`) and remove the link in the next version"
             ),
         ));
+    }
+    if merge {
+        // A merge moves every field: one left behind would be dropped.
+        if let Some(left) = source
+            .declared()
+            .find(|f| f.name != *link_name && !moved.iter().any(|m| m.name == f.name))
+        {
+            return Err(refuse(
+                "move_reshaped",
+                format!(
+                    "`{from}` is gone and `{from}.{}` does not move into `{into}`. A merge moves \
+                     every field: mark it `prev({from}.{})` in `{into}`, or remove it from \
+                     `{from}` in a version before this one",
+                    left.name, left.name
+                ),
+            ));
+        }
     }
     let owned = matches!(&link.ty, ordo_schema::FieldTy::Ref { owned: true, .. });
     if !owned || link.optional {
@@ -5595,16 +5665,25 @@ fn pick_move_steps(
         cleared,
         expand,
         close,
-    } = move_columns(c, schema, e, live, from, moved, false)?;
+    } = move_columns(c, schema, e, live, from, moved, merge, false)?;
     if !choices.one_way {
-        return Err(refuse(
-            "one_way_unconfirmed",
+        let why = if merge {
+            format!(
+                "`{from}` is gone, and several `{from}` rows may name one `{into}` row: the \
+                 rule picks one, and the values of the rows it leaves out stay only in the \
+                 orphaned `{from}` table until `ordo evolve --prune {from}`. The new version \
+                 writes nothing back, so a revert in the soak could lose its writes. Accept \
+                 this one way merge with `--one-way`; revert then requires this or manual \
+                 intervention"
+            )
+        } else {
             format!(
                 "`{from}` stays, and a value the new version gives a `{into}` row has no place \
                  in the version before, so a revert in the soak could lose it. Accept this one \
                  way change with `--one-way`; revert then requires this or manual intervention"
-            ),
-        ));
+            )
+        };
+        return Err(refuse("one_way_unconfirmed", why));
     }
     let pick = ordo_exec::pick::PickMove {
         one: one.clone(),
@@ -5628,7 +5707,7 @@ fn pick_move_steps(
     };
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let shape = serde_json::json!({
-        "key": source.key, "columns": columns, "cleared": cleared, "merge": false,
+        "key": source.key, "columns": columns, "cleared": cleared, "merge": merge,
         "pick": pick.to_json(),
     })
     .to_string();
@@ -5653,6 +5732,27 @@ fn pick_move_steps(
     .map(|sql| step(into, sql))
     .collect();
     out.extend(expand.into_iter().map(|sql| step(into, sql)));
+    // After a merge the new version deletes a row of `into` with no
+    // knowledge of `from`, whose rows are part of it (`owned`): its link
+    // takes them with it until the close drops the link.
+    if merge {
+        let fk = ordo_schema::ddl::q(&format!("{from}${link_name}$fk"));
+        let t = ordo_schema::ddl::q(from);
+        out.push(step(
+            from,
+            format!("ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {fk};\n"),
+        ));
+        out.push(step(
+            from,
+            format!(
+                "ALTER TABLE {t} ADD CONSTRAINT {fk} FOREIGN KEY ({sp}, {l}) REFERENCES {i} \
+                 ({sp}, \"id\") ON DELETE CASCADE NOT VALID;\n",
+                sp = ordo_schema::ddl::q(ordo_schema::SPACE_COLUMN),
+                l = ordo_schema::ddl::q(&link.column()),
+                i = ordo_schema::ddl::q(into),
+            ),
+        ));
+    }
     let copy = vec![BackfillStep {
         code: c.code(),
         entity: into.clone(),
@@ -5664,7 +5764,7 @@ fn pick_move_steps(
             link: link.column(),
             key: source.key.clone(),
             columns,
-            merge: false,
+            merge,
             pick: Some(pick.to_json().to_string()),
         },
         sql: None,
@@ -5689,8 +5789,17 @@ struct MovedColumns {
 
 /// Each moved field checked and its column made, for a move into `e` from
 /// `from` (B14): refused, each naming the fix, as `move_sealed`,
-/// `move_ref_not_built`, `move_reshaped`, `move_column_orphaned`,
+/// `move_ref_owned`, `move_reshaped`, `move_column_orphaned`,
 /// `move_default_required`.
+///
+/// **A moved link** (owner, 2026-11-29): a link that is not `owned` moves
+/// like any field. Its new column gets its index and its reference, checked
+/// at commit while both shapes are written, so the overlay that clears it
+/// runs first, and validated at the close. When the new version writes
+/// nothing back (`writes_back` false: a one way move), the old column's
+/// reference sets it to null when its row goes, so the stale value never
+/// holds back a delete; the column is orphaned at the close.
+#[allow(clippy::too_many_arguments)]
 fn move_columns(
     c: &Change,
     schema: &Schema,
@@ -5699,6 +5808,7 @@ fn move_columns(
     from: &str,
     moved: &[ordo_schema::Field],
     merge: bool,
+    writes_back: bool,
 ) -> Result<MovedColumns, Box<Refused>> {
     let refuse = |class: &'static str, why: String| -> Box<Refused> {
         Box::new(Refused {
@@ -5733,14 +5843,22 @@ fn move_columns(
                 ),
             ));
         }
-        if matches!(f.ty, ordo_schema::FieldTy::Ref { .. }) {
-            return Err(refuse(
-                "move_ref_not_built",
-                format!(
-                    "`{from}.{name}` is a link. Moving a link is not built: add it to `{into}` \
-                     as a new field and fill it with an op, then remove it from `{from}`"
-                ),
-            ));
+        if let ordo_schema::FieldTy::Ref { owned, tree, .. } = &f.ty {
+            // An owned link makes its row part of the row it names, so its
+            // access follows that row: moved, it would change who reads
+            // `into`, which is no copy of values.
+            if *owned || *tree {
+                return Err(refuse(
+                    "move_ref_owned",
+                    format!(
+                        "`{from}.{name}` is an owned link, which makes a `{from}` row part of \
+                         the row it names, and its access follow that row. Moved, it would \
+                         change who reads `{into}`. Declare it `{name}: -> <entity>` (not \
+                         owned) in a version before this one, or add it to `{into}` as a new \
+                         field and fill it with an op"
+                    ),
+                ));
+            }
         }
         let ty = |x: &ordo_schema::Field| {
             (
@@ -5830,6 +5948,47 @@ fn move_columns(
                 ordo_schema::ddl::q(&col)
             ));
         }
+        if let Some(fk_sql) = ordo_schema::ddl::foreign_key(schema, e, f) {
+            let ddl_err = |x: ordo_schema::SchemaError| {
+                refuse("mapping_invalid", format!("{}: {}", x.code, x.message))
+            };
+            if let Some(ix) =
+                ordo_schema::ddl::index(e, std::slice::from_ref(name), false).map_err(ddl_err)?
+            {
+                expand.push(ix);
+            }
+            let fk = ordo_schema::ddl::q(&format!("{into}${name}$fk"));
+            expand.push(format!("ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {fk};\n"));
+            expand.push(format!(
+                "{} DEFERRABLE INITIALLY DEFERRED NOT VALID;\n",
+                fk_sql.trim_end().trim_end_matches(';')
+            ));
+            close.push(format!("ALTER TABLE {t} VALIDATE CONSTRAINT {fk};\n"));
+            close.push(format!(
+                "ALTER TABLE {t} ALTER CONSTRAINT {fk} NOT DEFERRABLE;\n"
+            ));
+            if !writes_back {
+                if let ordo_schema::FieldTy::Ref { target, .. } = &f.ty {
+                    let old_t = ordo_schema::ddl::q(from);
+                    let old_fk = ordo_schema::ddl::q(&format!("{from}${}$fk", was.name));
+                    let sp = ordo_schema::ddl::q(ordo_schema::SPACE_COLUMN);
+                    let old_col = ordo_schema::ddl::q(&was.column());
+                    expand.push(format!(
+                        "ALTER TABLE {old_t} DROP CONSTRAINT IF EXISTS {old_fk};\n"
+                    ));
+                    expand.push(format!(
+                        "ALTER TABLE {old_t} ADD CONSTRAINT {old_fk} FOREIGN KEY ({sp}, \
+                         {old_col}) REFERENCES {} ({sp}, \"id\") ON DELETE SET NULL ({old_col}) \
+                         NOT VALID;\n",
+                        ordo_schema::ddl::q(target)
+                    ));
+                    // Orphaned at the close, the old column names nothing.
+                    close.push(format!(
+                        "ALTER TABLE {old_t} DROP CONSTRAINT IF EXISTS {old_fk};\n"
+                    ));
+                }
+            }
+        }
         cleared.push(serde_json::json!([
             col,
             default.unwrap_or_else(|| "NULL".into())
@@ -5864,21 +6023,47 @@ pub fn references_into(schema: &Schema, entity: &str) -> Vec<(String, String)> {
 }
 
 /// An entity rename recorded in `$renames`: `entity` the new table, `from`
-/// the old one, `field` and `column` empty.
-fn entity_rename_recorded(entity: &str, from: &str, version: &str) -> Vec<String> {
+/// the old one, `field` and `column` empty. `shared`, when a split in the
+/// same step takes some of the old table's columns, names the columns both
+/// tables hold, in `split` (`ordo_exec::overlay::entity_mirrors`).
+fn entity_rename_recorded(
+    entity: &str,
+    from: &str,
+    version: &str,
+    shared: Option<&[String]>,
+) -> Vec<String> {
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    vec![
-        format!("{};\n", ordo_exec::overlay::RENAMES_DDL),
+    let mut out = vec![format!("{};\n", ordo_exec::overlay::RENAMES_DDL)];
+    let Some(columns) = shared else {
+        out.extend([
+            "LOCK TABLE \"$renames\" IN EXCLUSIVE MODE;\n".to_string(),
+            format!(
+                "INSERT INTO \"$renames\" (\"entity\", \"from\", \"field\", \"column\", \
+                 \"version\") VALUES ({}, {}, '', '', {}) ON CONFLICT (\"entity\", \"from\") DO \
+                 UPDATE SET \"version\" = EXCLUDED.\"version\";\n",
+                lit(entity),
+                lit(from),
+                lit(version)
+            ),
+        ]);
+        return out;
+    };
+    let shape = serde_json::json!({ "columns": columns }).to_string();
+    out.extend([
+        "ALTER TABLE \"$renames\" ADD COLUMN IF NOT EXISTS \"split\" text;\n".to_string(),
         "LOCK TABLE \"$renames\" IN EXCLUSIVE MODE;\n".to_string(),
         format!(
-            "INSERT INTO \"$renames\" (\"entity\", \"from\", \"field\", \"column\", \"version\") \
-             VALUES ({}, {}, '', '', {}) ON CONFLICT (\"entity\", \"from\") DO UPDATE SET \
-             \"version\" = EXCLUDED.\"version\";\n",
+            "INSERT INTO \"$renames\" (\"entity\", \"from\", \"field\", \"column\", \
+             \"version\", \"split\") VALUES ({}, {}, '', '', {}, {}) ON CONFLICT (\"entity\", \
+             \"from\") DO UPDATE SET \"version\" = EXCLUDED.\"version\", \
+             \"split\" = EXCLUDED.\"split\";\n",
             lit(entity),
             lit(from),
-            lit(version)
+            lit(version),
+            lit(&shape)
         ),
-    ]
+    ]);
+    out
 }
 
 /// **An entity rename lands** (`(prev: from)`): the old table is no longer

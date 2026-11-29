@@ -1798,3 +1798,12 @@
 {"seq": 1800, "item": "federation-build-5-choices-from-steps", "ask": 4, "at": "2026-11-26T21:30:23Z", "status": "open", "text": "I guess the thought here is that nothing will match, and something could be injected to take its place? Or maybe they made a mistake?\nIf so yes.", "source": "page", "read": true}
 {"seq": 1801, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-26T21:30:30Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 1802, "item": "federation-build-5-choices-from-steps", "ask": 4, "at": "2026-11-26", "status": "decided", "text": "I guess the thought here is that nothing will match, and something could be injected to take its place? Or maybe they made a mistake? If so yes. (A grant line with no effect in a version is a plan warning, not a refusal.)", "source": "record", "read": true}
+{"seq": 1803, "item": "federation-build-5-choices-from-steps", "ask": 16, "at": "2026-11-29T04:59:54Z", "status": "open", "text": "Yes.", "source": "page", "read": true}
+{"seq": 1804, "item": "federation-build-5-choices-from-steps", "ask": 17, "at": "2026-11-29T04:59:59Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1805, "item": "federation-build-5-choices-from-steps", "ask": 18, "at": "2026-11-29T05:00:05Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1806, "item": "federation-build-5-choices-from-steps", "ask": 19, "at": "2026-11-29T05:00:09Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1807, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-29T05:00:24Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1808, "item": "federation-build-5-choices-from-steps", "ask": 16, "at": "2026-11-28", "status": "decided", "text": "Yes.", "source": "record", "read": true}
+{"seq": 1809, "item": "federation-build-5-choices-from-steps", "ask": 17, "at": "2026-11-28", "status": "decided", "text": "ok: check the test instance for a stored reader line before upgrading", "source": "record", "read": true}
+{"seq": 1810, "item": "federation-build-5-choices-from-steps", "ask": 18, "at": "2026-11-28", "status": "decided", "text": "ok: Ordo re-registers the consumer key by itself when the index key rotates", "source": "record", "read": true}
+{"seq": 1811, "item": "federation-build-5-choices-from-steps", "ask": 19, "at": "2026-11-28", "status": "decided", "text": "ok: the old key keeps working 1 hour by default", "source": "record", "read": true}

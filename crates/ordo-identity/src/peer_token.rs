@@ -77,6 +77,48 @@ pub fn session_subject(
     sign_jwt(&json!({ "alg": "EdDSA", "typ": TYP_SESSION }), &claims, key)
 }
 
+/// The header `typ` of a consumer's statement that rotates its own key.
+pub const TYP_KEY_ROTATION: &str = "ordo-key-rotation+jwt";
+/// The claim of that statement naming the new public key.
+pub const CLAIM_NEW_KEY: &str = "consumerKey";
+/// The claim asking how long the replaced key stays accepted, in seconds.
+pub const CLAIM_OVERLAP: &str = "overlapSecs";
+
+/// A consumer's statement that it moves to the consumer key `new_public`
+/// (base64url): `iss` and `sub` the consumer, `aud` the service's issuer,
+/// a fresh `jti`, signed with the key the service holds for it now. The
+/// service takes it once, in place of a token, so a stolen admin token
+/// cannot replace the key (`plan-federation-grants.md` G9).
+#[allow(clippy::too_many_arguments)]
+pub fn key_rotation(
+    client_id: &str,
+    issuer: &str,
+    new_public: &str,
+    overlap_secs: Option<u64>,
+    key: &SigningKey,
+    iat: u64,
+    exp: u64,
+    jti: &str,
+) -> String {
+    let mut claims = json!({
+        "iss": client_id,
+        "sub": client_id,
+        "aud": issuer,
+        "iat": iat,
+        "exp": exp,
+        "jti": jti,
+        CLAIM_NEW_KEY: new_public,
+    });
+    if let Some(o) = overlap_secs {
+        claims[CLAIM_OVERLAP] = json!(o);
+    }
+    sign_jwt(
+        &json!({ "alg": "EdDSA", "typ": TYP_KEY_ROTATION }),
+        &claims,
+        key,
+    )
+}
+
 /// The `aud` a holder's tokens carry: `ordo-peer:<handle>`. Distinct from
 /// a deployment token's and an ID token's, so neither is ever taken for
 /// the other.

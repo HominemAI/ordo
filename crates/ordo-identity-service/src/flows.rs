@@ -1253,13 +1253,14 @@ impl Service {
     }
 
     /// Set, replace or remove a registered deployment's consumer key
-    /// ([`crate::exchange`]).
+    /// ([`crate::exchange`]), when it holds the key `guard` expects.
     pub async fn set_consumer_key(
         &self,
         by: Actor<'_>,
         handle: &str,
         key: Option<&[u8; 32]>,
         overlap_secs: Option<u64>,
+        guard: deployments::KeyGuard,
     ) -> Result<(), IdentityError> {
         // The key it replaces stays accepted for the overlap: the setting's
         // value, or the shorter one the caller asked for.
@@ -1272,6 +1273,7 @@ impl Service {
             handle,
             key,
             overlap,
+            guard,
             by,
             self.now(),
         )

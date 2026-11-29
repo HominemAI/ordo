@@ -23,6 +23,7 @@ use ordo_commandlog::CheckpointVerifier;
 use ordo_identity::webauthn::b64url_decode;
 
 use crate::audit;
+use crate::deployments::KeyGuard;
 use crate::people::Actor;
 use crate::server::Service;
 
@@ -280,7 +281,7 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                 } else {
                     Some(crate::deployments::parse_consumer_key(given).map_err(|e| e.to_string())?)
                 };
-                svc.set_consumer_key(actor, handle, key.as_ref(), None)
+                svc.set_consumer_key(actor, handle, key.as_ref(), None, KeyGuard::Any)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(match key {

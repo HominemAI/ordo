@@ -46,7 +46,8 @@ fn peers_refuses_what_it_cannot_do_and_names_the_fix() {
     let out = operator::run("peers", &["rotate".into()]);
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(
-        out.report.contains("`key` and `rotate-key`"),
+        out.report
+            .contains("`key`, `register-key` and `rotate-key`"),
         "{}",
         out.report
     );

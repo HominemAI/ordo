@@ -13311,7 +13311,7 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       base for splits, merges and field splits (asks 8, 18). Where it lives
       (source or plan) is decided with the syntax design (ask 23, deferred
       2026-10-03; receipts matter for reversibility). Board: `forward-gaps`.
-      **Built:** `prev` renames, field splits and merges, casts, entity splits and merges, moves, dates, named rules (under `plan-versions.md` §4 rows 15, 15b to 15e; PRs 40 to 109). **Not built:** the mapping edge cases (a merge through a link that is not unique, a pick or condition on a split or unique link, a link field moved, a backfill function as a mapping), and `prev` on an entity with `acl` (board `versions-remainders-the-build-left-with`).
+      **Built:** `prev` renames, field splits and merges, casts, entity splits and merges, moves, dates, named rules (under `plan-versions.md` §4 rows 15, 15b to 15e; PRs 40 to 109). **Built 2026-11-29 (PR 121):** a split whose whole is renamed, a moved link field, a merge through a link that is not unique (one way), a split off an entity with `acl`. **Not built:** a pick or condition on a split or unique link, a backfill function as a mapping (with the backfill plan), and `acl` on a split's part or on the entity fields move out of, refused by name (board `versions-remainders-the-build-left-with` ask 6).
 - [x] **27y · Orphan instead of drop.** A field or entity the program stops
       declaring is marked orphaned, reported with a warning, and kept for
       reverts; pruning is an explicit step, for exposure risk or a customer

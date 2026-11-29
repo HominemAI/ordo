@@ -45,7 +45,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "0.26"
 # The console key (G14): an Ed25519 pair the console makes and signs its
 # sign-in challenges with. The private half is sealed in the console database.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 
 # Marking the console not dumpable, through a safe wrapper: the workspace
 # forbids `unsafe`.

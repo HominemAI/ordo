@@ -5686,7 +5686,8 @@ read-only one and it has landed.
       as its prior (`$activations` holds it). A `sealed indexed` field
       added to a populated table is refused
       (`blind_index_backfill_required`): increment 4.
-- [ ] **13c · Increment 3 — the barrier and the plaintext backfill.**
+- [x] **13c · Increment 3 — the barrier and the plaintext backfill.**
+      **Built 2026-11-24 to 11-25** under `plan-versions.md` §4 increments 10b, 11a, 11b (dual writes, backfill worker, soak, verify).
       The `$migrations` state machine with a chunk cursor, attempt count
       and dead-letter (`$jobs` has none of these); the write barrier in
       `Executor::write_attempt` with an advisory-lock backstop; chunked
@@ -5698,14 +5699,16 @@ read-only one and it has landed.
       ruling (a summarised default, full images per creator;
       `corpus-rulings.md`). Not built. (Corrected 2026-09-29 by the board
       audit: this line said "Blocked on §9" after the ruling.)
-- [ ] **13d · Increment 4 — sealed and blind-index backfills.** B7, B8,
+- [x] **13d · Increment 4 — sealed and blind-index backfills.** B7, B8,
+      **Built 2026-11-24** under `plan-versions.md` §4 increment 13 parts 1 to 3 (sealed backfills).
       B10 through the worker, never SQL; per-space key lease under one
       freeze; re-seal under the current epoch; destroyed/pruned rows
       refused and counted. Increment 1's epoch histogram is the probe
       this consumes, and it is deliberately a histogram rather than an
       "undecryptable" count: liveness is the custody provider's answer,
       not the database's.
-- [ ] **13e · Increment 5 — destructive.** D1 and D2 with explicit
+- [x] **13e · Increment 5 — destructive.** D1 and D2 with explicit
+      **Built 2026-11-23 to 11-24** under `plan-versions.md` §4 increments 14 and 17 (orphans, pruning with confirmation, version removal).
       confirmation and the undo-horizon disclosure. The count is already
       built (`migrate::undo_horizon_loss`, printed by the plan); what is
       missing is the apply that consumes it, and the BYO-DB rule that the
@@ -6848,7 +6851,8 @@ inside-out — each ring assumes the ones before it.
       (`Metrics::bins`, `evaluate_alerts` and `render_alerts`, the last two on
       `/security/alerts`), which is `plan-runtime.md` §7's poisoning hazard:
       recorded there and left to the crate that owns the registry.
-- [ ] **17e · Migration apply.** Already homed: **§13b–§13e**
+- [x] **17e · Migration apply.** Already homed: **§13b–§13e**
+      **Built**: §13b to §13e, see those items.
       (`plan-schema-evolution.md`). Listed here because a BaaS whose
       schema changes end in "now run the DDL yourself" is not one.
       **13b built 2026-09-20** (the additive apply, the first create, and
@@ -12753,7 +12757,8 @@ The audit of 2026-09-29 (`audit-board-2026-09-29.md`) checked every board
 task against the code. These are rulings whose build had no checklist item.
 None has a go; each is filed so it cannot be lost.
 
-- [ ] **22a · The per-tenant lag contract.** Ruled 2026-09-21 (D-B, D-B2):
+- [x] **22a · The per-tenant lag contract.** Ruled 2026-09-21 (D-B, D-B2):
+      **Superseded 2026-11-02 by D15** (`plan-versions.md` §1.6): versions stay served while a tenant is pinned to them, built in increments 1 to 3.
       a tenant may stay one version behind under a contract, with a snapshot
       behind it and a step-by-step way down. Only the default quarantine is
       built (`crates/ordo-host/src/spaces.rs`, `SchemaBehind`). 18d says the

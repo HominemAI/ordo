@@ -1825,3 +1825,4 @@
 {"seq": 1827, "item": "federation-build-5-choices-from-steps", "ask": 20, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 1828, "item": "federation-build-5-choices-from-steps", "ask": 21, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 1829, "item": "versions-remainders-the-build-left-with", "ask": 5, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1830, "item": "versions-remainders-the-build-left-with", "ask": 6, "at": "2026-11-29T22:34:33Z", "status": "open", "text": "Eli5", "source": "page", "read": true}

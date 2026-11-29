@@ -396,6 +396,15 @@ pub struct Rotated {
     pub previous: String,
 }
 
+/// What a registration did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    pub public: String,
+    /// The key the service held before, when it was another: the home
+    /// space's index key changed. Still accepted until the overlap ends.
+    pub replaced: Option<String>,
+}
+
 impl fmt::Debug for PeerClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.service {
@@ -499,13 +508,16 @@ impl PeerClient {
                 public,
                 registered: false,
                 registered_at: 0,
+                replaces: None,
             });
         };
         let record = c.store.load().await.map_err(store_error)?;
+        let registered = record.registered.as_deref() == Some(public.as_str());
         Ok(crate::peer_key::KeyState {
             version: self.key_version(),
-            registered: record.registered.as_deref() == Some(public.as_str()),
+            registered,
             registered_at: record.registered_at,
+            replaces: record.registered.filter(|_| !registered),
             public,
         })
     }
@@ -576,12 +588,28 @@ impl PeerClient {
     /// the service takes for its own registration (step G2). Registering
     /// the key the service already holds changes nothing there. What it was
     /// given is kept ([`crate::peer_key`]), so a plan can say so.
-    pub async fn register_key(&self, admin_token: &str) -> Result<String, PeerClientError> {
+    ///
+    /// When the home space's index key changed, the key derived under the
+    /// same version is not the one the service holds. This registers the
+    /// derived one; the service keeps the one it replaces accepted for its
+    /// overlap setting, so calls hold meanwhile, and the answer names it
+    /// ([`Registered::replaced`]).
+    pub async fn register_key(&self, admin_token: &str) -> Result<Registered, PeerClientError> {
         self.sync_key_now().await?;
         let public = self.public_key();
+        let replaced = match self.custody.get() {
+            Some(c) => c
+                .store
+                .load()
+                .await
+                .map_err(store_error)?
+                .registered
+                .filter(|r| *r != public),
+            None => None,
+        };
         self.post_key_of(admin_token, &public, None).await?;
         self.keep_registered(&public).await?;
-        Ok(public)
+        Ok(Registered { public, replaced })
     }
 
     /// Rotate the consumer key: bump its label version, register the new

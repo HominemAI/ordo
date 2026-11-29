@@ -1305,3 +1305,114 @@ async fn rotating_with_no_overlap_drops_the_old_key_at_once() {
     assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
     read_as_itself(&viewer.client).await.expect("v2 signs");
 }
+
+// ───────────────── the index key rotates (G9, owner 2026-11-28) ─────────────────
+
+/// The consumer key of label version `version` when the home space's index
+/// key is generation `index`: generation 0 is `key_version_of`. A node
+/// restarted after an index-key rotation derives the new generation.
+fn key_under_index(handle: &str, version: u32, index: u8) -> SigningKey {
+    let mut seed = MASTER;
+    seed[0] = seed[0].wrapping_add(version as u8 - 1);
+    seed[1] = seed[1].wrapping_add(index);
+    peer_token::consumer_key(&seed, handle)
+}
+
+/// A node restarted over `pool` after the index key rotated to `index`.
+async fn node_after_index_rotation(
+    ids: &Ids,
+    holder: &Holder,
+    pool: &Pool,
+    index: u8,
+) -> Arc<PeerClient> {
+    let vars = consumer_vars(ids, holder, "viewer");
+    let now: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let clock = ids.clock.clone();
+        Arc::new(move || clock.now())
+    };
+    let client = Arc::new(PeerClient::new(
+        key_under_index("viewer", 1, index),
+        Arc::new(move |k: &str| vars.get(k).cloned()),
+        now,
+    ));
+    client
+        .with_custody(
+            Arc::new(ordo_host::peer_key::KeyStore::new(pool.clone())),
+            Arc::new(move |v| Ok(key_under_index("viewer", v, index))),
+        )
+        .await
+        .expect("the key's version is read");
+    client
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_key_rotation_is_followed_by_one_registration_and_peer_calls_hold() {
+    let (ids, holder, viewer, _cookie) = stage("indexrot").await;
+    let source = consumer_source("1.0.0", &["std.journal.list"]);
+    register(&ids, &viewer).await;
+    viewer.apply(&source).await.expect("applies");
+    let old = viewer.client.public_key();
+    read_as_itself(&viewer.client).await.expect("signs");
+
+    // The home space's index key rotates; both nodes of the deployment are
+    // restarted over the same database and derive the new key at `v1`.
+    let a = node_after_index_rotation(&ids, &holder, &viewer.pool, 1).await;
+    let b = node_after_index_rotation(&ids, &holder, &viewer.pool, 1).await;
+    let new = a.public_key();
+    assert_ne!(new, old, "the index key moved the consumer key");
+    assert_eq!(a.key_version(), 1);
+
+    // The plan and the status op say what happened, and that the service
+    // still holds the old key.
+    let state = a.key_state().await.expect("state");
+    assert!(!state.registered, "{state:?}");
+    assert_eq!(state.replaces.as_deref(), Some(old.as_str()));
+    assert!(
+        state.line().contains("index key changed"),
+        "{}",
+        state.line()
+    );
+
+    // Until registered, the new key is refused by name.
+    let e = read_as_itself(&a).await.expect_err("not registered yet");
+    assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
+
+    // One registration, with the token the rotating command holds, through
+    // the door op: it names the key it replaced.
+    let peer = PeerOps::new(viewer.pool.clone(), HOME, {
+        let clock = ids.clock.clone();
+        Arc::new(move || clock.now())
+    });
+    let _ = peer.client.set(a.clone());
+    let token = ids.admin_token("viewer").await;
+    let b_params = BoundParams(json!({ "token": token }).as_object().unwrap().clone());
+    let out = peer
+        .execute(peer_ops::REGISTER_KEY, HOME, &b_params, "ann")
+        .await
+        .expect("registered");
+    assert_eq!(out.rows[0]["consumerKey"], new, "{:?}", out.rows[0]);
+    assert_eq!(out.rows[0]["previousConsumerKey"], old, "{:?}", out.rows[0]);
+
+    // Peer calls work on every restarted node, and the node still on the
+    // old key keeps working for the overlap, then is refused.
+    read_as_itself(&a).await.expect("the new key signs");
+    read_as_itself(&b).await.expect("the other node too");
+    assert!(a.key_state().await.unwrap().registered);
+    read_as_itself(&viewer.client)
+        .await
+        .expect("the old key works in the overlap");
+    ids.clock.advance(3601);
+    let e = read_as_itself(&viewer.client)
+        .await
+        .expect_err("the old key is dropped after the overlap");
+    assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
+    read_as_itself(&a).await.expect("the new key goes on");
+
+    // Asked again, nothing changes.
+    let again = peer
+        .execute(peer_ops::KEY_STATUS, HOME, &empty(), "ann")
+        .await
+        .expect("status");
+    assert_eq!(again.rows[0]["registered"], true);
+    assert_eq!(again.rows[0]["replaces"], Value::Null);
+}

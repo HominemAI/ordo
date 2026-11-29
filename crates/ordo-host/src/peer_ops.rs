@@ -145,7 +145,13 @@ pub fn specs() -> Vec<OpSpec> {
             // A token for an admin of this deployment at the identity
             // service. Held for the one request and never stored.
             vec![text("token", 16 * 1024)],
-            &["handle", "consumerKey", "version", "registered"],
+            &[
+                "handle",
+                "consumerKey",
+                "previousConsumerKey",
+                "version",
+                "registered",
+            ],
         ),
         spec(
             ROTATE_KEY,
@@ -179,6 +185,7 @@ pub fn specs() -> Vec<OpSpec> {
                 "version",
                 "registered",
                 "registeredAt",
+                "replaces",
             ],
         ),
     ]
@@ -572,13 +579,14 @@ impl PeerOps {
     async fn register_key(&self, bound: &BoundParams) -> Result<Value, ExecError> {
         let client = self.key_client()?;
         let token = token_param(bound);
-        let key = client
+        let done = client
             .register_key(&token)
             .await
             .map_err(|e| e.to_exec_error())?;
         Ok(json!({
             "handle": client.handle(),
-            "consumerKey": key,
+            "consumerKey": done.public,
+            "previousConsumerKey": done.replaced,
             "version": client.key_version(),
             "registered": true,
         }))
@@ -610,6 +618,7 @@ impl PeerOps {
             "version": state.version,
             "registered": state.registered,
             "registeredAt": state.registered_at,
+            "replaces": state.replaces,
         }))
     }
 }

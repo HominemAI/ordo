@@ -162,12 +162,23 @@ impl Node {
     }
 
     async fn try_write(&self, call: &str) -> Result<(), String> {
+        self.try_write_by("p_ada", call).await
+    }
+
+    /// A write as `caller`, the members row a guard names.
+    async fn write_by(&self, caller: &str, call: &str) {
+        self.try_write_by(caller, call)
+            .await
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
+
+    async fn try_write_by(&self, caller: &str, call: &str) -> Result<(), String> {
         self.exec
             .write_as(
                 self.fixture.clone(),
                 self.log.clone(),
                 call.to_string(),
-                "p_ada".into(),
+                caller.into(),
             )
             .await
             .map(|_| ())
@@ -736,14 +747,12 @@ fn split_acl(version: &str, address_acl: &str) -> String {
 /// **A split off an entity with `acl`: its access rows stay, and the part
 /// reads by them.** `address` is owned by `person`, so it takes the
 /// person's access through its link: the rows move and every access row
-/// stays where it was. A part that declares `acl` of its own is refused by
-/// name: its rows would start with no access rows, and every reader of the
-/// person would lose them (`split_entity_acl`).
+/// stays where it was. A part with `acl` of its own starts with copies of
+/// them: `a_part_with_acl_of_its_own_starts_with_the_grants_of_its_whole`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_split_off_an_entity_with_acl_keeps_its_access() {
     let first = whole_acl();
     let ok = split_acl("1.1.0", "");
-    let own_acl = split_acl("1.2.0", "  acl (read, write, admin)\n");
     // The part is guarded by the person's access rows, through its link.
     let f = ordo_conformance::Fixture::from_source(&ok, "").expect("compiles");
     let guards = f
@@ -759,7 +768,7 @@ async fn a_split_off_an_entity_with_acl_keeps_its_access() {
     let (registry, tpg, own) = tenant(
         "ordo_edge_acl_split",
         &first,
-        &[&ok, &own_acl],
+        &[&ok],
         "INSERT INTO members (\"$space\", id, rev, principal, \"displayName\", kind, \
          \"memberCount\", role, status, joined) VALUES ('acme', 'mem_ada', 1, 'p_ada', 'Ada', \
          'principal', 1, 'editor', 'active', '2024-03-01'); \
@@ -769,23 +778,6 @@ async fn a_split_off_an_entity_with_acl_keeps_its_access() {
          ('acme', 'pac_1', 1, 'p1', 'mem_ada', 'admin')",
     )
     .await;
-    let errs = errors_of(
-        evolve::evolve(
-            &registry,
-            "1.0.0",
-            "1.2.0",
-            &options("address.person", false),
-            None,
-            OWNER,
-            1,
-        )
-        .await
-        .expect_err("a part with acl"),
-    );
-    assert!(
-        has(&errs, "split_entity_acl", "Drop it from `address`"),
-        "{errs:?}"
-    );
     let plan = evolve::evolve(
         &registry,
         "1.0.0",
@@ -825,5 +817,328 @@ async fn a_split_off_an_entity_with_acl_keeps_its_access() {
             "SELECT person || ' ' || member || ' ' || level FROM \"personAccess\""
         ),
         "p1 mem_ada admin"
+    );
+}
+
+// ── a part with `acl` of its own ────────────────────────────────────────
+
+/// A version with `address` split off `person`, both with `acl`: the part's
+/// levels are `levels`.
+fn part_acl(version: &str, levels: &str) -> String {
+    format!(
+        "domain people @ {version}\n\n\
+         entity person {{\n  name: text\n  acl (read, write, admin)\n}}\n\n\
+         entity address (key: adr, prev: person) {{\n  person -> person owned unique\n  \
+           street: text?\n  city: text = \"\"\n  acl ({levels})\n}}\n\n\
+         op everyone unbounded =\n  person[id, name]\n\n\
+         op addresses unbounded =\n  address[id, street]\n"
+    )
+}
+
+/// Ada, Bob and Carol, each a member of `acme`.
+const MEMBERS: &str = "INSERT INTO members (\"$space\", id, rev, principal, \"displayName\", \
+    kind, \"memberCount\", role, status, joined) VALUES \
+    ('acme', 'mem_ada', 1, 'p_ada', 'Ada', 'principal', 1, 'editor', 'active', '2024-03-01'), \
+    ('acme', 'mem_bob', 1, 'p_bob', 'Bob', 'principal', 1, 'editor', 'active', '2024-03-01'), \
+    ('acme', 'mem_carol', 1, 'p_carol', 'Carol', 'principal', 1, 'editor', 'active', \
+    '2024-03-01'); ";
+
+/// Each access row of `table`, `<row> <member> <level>`, its row `link`.
+fn grants(pg: &Pg, table: &str, link: &str) -> String {
+    pg.query(&format!(
+        "SELECT {link} || ' ' || member || ' ' || level FROM \"{table}\" ORDER BY 1"
+    ))
+    .expect("reads")
+    .into_iter()
+    .filter_map(|r| r.into_iter().next().flatten())
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// The `address` rows `who` reads on `node`, by the guards, `id=street`.
+async fn reads_as(node: &Node, who: &str) -> String {
+    let mut ids: Vec<String> = node
+        .exec
+        .read_as("addresses", Some(who))
+        .await
+        .expect("reads")
+        .iter()
+        .filter_map(|r| {
+            Some(format!(
+                "{}={}",
+                r["id"].as_str()?,
+                r["street"].as_str().unwrap_or("null")
+            ))
+        })
+        .collect();
+    ids.sort();
+    ids.join(" ")
+}
+
+/// The groups on `acme`'s command log attributed to `actor`.
+fn groups_by(pg: &Pg, actor: &ordo_commandlog::Actor) -> Vec<ordo_commandlog::CommandGroup> {
+    pg.query("SELECT body FROM \"$commandlog\" WHERE space = 'acme' ORDER BY idx")
+        .expect("the chain")
+        .into_iter()
+        .map(|r| {
+            let bytes = ordo_exec::commandlog::bytea_of(r[0].as_ref()).expect("bytea");
+            ordo_commandlog::decode_group(&bytes).expect("a group decodes")
+        })
+        .filter(|g| g.actor == *actor)
+        .collect()
+}
+
+/// **A part with `acl` of its own starts with the grants of its whole**
+/// (owner, 2026-11-29, board `versions-remainders-the-build-left-with` ask
+/// 6: *"It would make sense for the new entity to have the same
+/// permissions granted and recorded on the log"*). Ada shared her person
+/// with Bob. The copy runs in chunks of 2; meanwhile the version before
+/// grants Carol, and adds Dee, whose creator grant follows. On 1.1.0 Bob
+/// reads Ada's address and no other; each grant the copy made is on the
+/// log as a create, its actor naming the step. Reverted in the soak, the
+/// version before grants Bob his own person and revokes Carol: the part
+/// follows. The receipt's reverse drops the part's access rows with it,
+/// and runs.
+///
+/// A regression looks like Bob reading nothing on 1.1.0, a grant made
+/// during the move missing from `addressAccess`, or a copied grant missing
+/// from the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_with_acl_of_its_own_starts_with_the_grants_of_its_whole() {
+    let first = whole_acl();
+    let later = part_acl("1.1.0", "read, write, admin");
+    let (registry, tpg, own) = tenant(
+        "ordo_edge_acl_copy",
+        &first,
+        &[&later],
+        &format!(
+            "{MEMBERS}\
+             INSERT INTO person (\"$space\", id, rev, name, street, city) VALUES \
+             ('acme', 'p1', 1, 'Ada', 'Lane', 'York'), ('acme', 'p2', 1, 'Bob', 'Mill', ''), \
+             ('acme', 'p3', 1, 'Cy', 'Hill', 'Leeds'); \
+             INSERT INTO \"personAccess\" (\"$space\", id, rev, person, member, level) VALUES \
+             ('acme', 'pac_1', 1, 'p1', 'mem_ada', 'admin'), \
+             ('acme', 'pac_2', 1, 'p1', 'mem_bob', 'read'), \
+             ('acme', 'pac_3', 1, 'p2', 'mem_ada', 'admin'), \
+             ('acme', 'pac_4', 1, 'p3', 'mem_ada', 'admin')"
+        ),
+    )
+    .await;
+    let plan = evolve::evolve(
+        &registry,
+        "1.0.0",
+        "1.1.0",
+        &options("address.person", false),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("stores")
+    .plan;
+    let receipt: serde_json::Value = serde_json::from_str(&plan.receipt).expect("receipt");
+    let access = &receipt["backfills"][0]["partOf"]["access"];
+    assert_eq!(access["from"], "personAccess", "{receipt}");
+    assert_eq!(access["to"], "addressAccess", "{receipt}");
+    let key = access["key"].as_str().expect("a key").to_string();
+
+    let shared = ordo_exec::route::SinglePool::new(own.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &shared,
+        spaces: None,
+    };
+    let week = 7 * 86_400;
+    let mut ctx = step_context();
+    ctx.settings.budget = Some(1);
+    let started = dual_writes::run(&cx, "acme", &plan, &ctx, week, OWNER)
+        .await
+        .expect("the copy starts");
+    assert_eq!(started.phase, MovePhase::Backfilling, "{started:?}");
+    // The version before writes during the copy: Carol is granted Ada's
+    // person, and Ada adds Dee, whose creator grant is hers.
+    let on_x = node(&tpg.db, &first, "acme").await;
+    on_x.write_by(
+        ADA,
+        r#"grantPersonAccess($person: "p1", $member: "mem_carol", $level: "write")"#,
+    )
+    .await;
+    on_x.write_by(
+        ADA,
+        r#"addPerson($name: "Dee", $street: "Way", $city: "Bath")"#,
+    )
+    .await;
+    let dee = one(&tpg, "SELECT id FROM person WHERE name = 'Dee'");
+    let moved = dual_writes::run(&cx, "acme", &plan, &step_context(), week, OWNER)
+        .await
+        .expect("acme moves");
+    assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+
+    // Every grant of the whole is on the part, the same member and level.
+    let mapped = grants(&tpg, "personAccess", "'adr_' || person");
+    assert!(mapped.contains("adr_p1 mem_bob read"), "{mapped}");
+    assert!(mapped.contains("adr_p1 mem_carol write"), "{mapped}");
+    assert!(
+        mapped.contains(&format!("adr_{dee} mem_ada admin")),
+        "{mapped}"
+    );
+    assert_eq!(grants(&tpg, "addressAccess", "addres"), mapped);
+
+    // Bob reads Ada's address on 1.1.0, and no other.
+    let on_y = node(&tpg.db, &later, "acme").await;
+    assert_eq!(reads_as(&on_y, BOB).await, "adr_p1=Lane");
+
+    // Each grant the copy made is on the log, as a grant is: a create of
+    // its access row, with its image.
+    let copied = groups_by(&tpg, &ordo_host::backfill::grant_copy_actor(&plan.digest));
+    assert!(!copied.is_empty(), "no group names the step");
+    let mut logged: Vec<String> = Vec::new();
+    for g in &copied {
+        assert!(g.backfill.is_none());
+        for c in &g.commands {
+            assert_eq!(c.entity, "addressAccess");
+            assert_eq!(c.kind, ordo_commandlog::CommandKind::Create);
+            let after = c.after.as_ref().expect("an image");
+            let text = |k: &str| match after.get(k) {
+                Some(ordo_commandlog::Value::Id(s) | ordo_commandlog::Value::Text(s)) => s.clone(),
+                other => format!("{other:?}"),
+            };
+            logged.push(format!(
+                "{} {} {} {}",
+                c.row_id,
+                text("addres"),
+                text("member"),
+                text("level")
+            ));
+        }
+    }
+    logged.sort();
+    assert_eq!(
+        logged,
+        vec![
+            format!("{key}_pac_1 adr_p1 mem_ada admin"),
+            format!("{key}_pac_2 adr_p1 mem_bob read"),
+            format!("{key}_pac_3 adr_p2 mem_ada admin"),
+            format!("{key}_pac_4 adr_p3 mem_ada admin"),
+        ]
+    );
+
+    // Reverted in the soak, the version before writes again: Bob is
+    // granted his own person, and Carol revoked. The part follows.
+    let reverted = dual_writes::revert(&cx, "acme", OWNER)
+        .await
+        .expect("reverts");
+    assert_eq!(reverted.phase, MovePhase::Gated, "{reverted:?}");
+    on_x.write_by(
+        ADA,
+        r#"grantPersonAccess($person: "p2", $member: "mem_bob", $level: "read")"#,
+    )
+    .await;
+    on_x.write_by(
+        ADA,
+        r#"revokePersonAccess($person: "p1", $member: "mem_carol")"#,
+    )
+    .await;
+    assert_eq!(
+        grants(&tpg, "addressAccess", "addres"),
+        grants(&tpg, "personAccess", "'adr_' || person")
+    );
+    dual_writes::run(&cx, "acme", &plan, &step_context(), week, OWNER)
+        .await
+        .expect("moves again");
+    assert_eq!(reads_as(&on_y, BOB).await, "adr_p1=Lane adr_p2=Mill");
+    dual_writes::close(&cx, "acme", OWNER)
+        .await
+        .expect("closes");
+
+    // The receipt's reverse drops the part's access rows, then the part.
+    let reverse: Vec<String> = receipt["changes"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .filter(|c| c["code"] == "B13")
+        .flat_map(|c| c["reverse"].as_array().cloned().unwrap_or_default())
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect();
+    let at = |sql: &str| reverse.iter().position(|s| s == sql);
+    let drop_access = at("DROP TABLE IF EXISTS \"addressAccess\";");
+    assert!(
+        drop_access.is_some() && drop_access < at("DROP TABLE \"address\";"),
+        "{reverse:?}"
+    );
+    tpg.exec(&reverse.join("\n")).expect("the reverse runs");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT coalesce(to_regclass('\"addressAccess\"')::text, 'gone') || ' ' || \
+             coalesce(to_regclass('address')::text, 'gone')"
+        ),
+        "gone gone"
+    );
+}
+
+/// Ada and Bob, as a guard names them: their members rows.
+const ADA: &str = "mem_ada";
+const BOB: &str = "mem_bob";
+
+/// **A part whose levels do not hold the whole's the same way is refused**
+/// (`split_acl_level`), naming the level and the ladder to declare: a level
+/// it lacks, and a level at another place, which would confer more. A part
+/// with `acl` split off a whole with none stays refused
+/// (`split_entity_acl`): there is nothing to copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_whose_levels_differ_from_its_whole_is_refused() {
+    let first = whole_acl();
+    let short = part_acl("1.2.0", "read, admin");
+    let shifted = part_acl("1.3.0", "view, read, write, admin");
+    let plain = WHOLE.replace("@ 1.0.0", "@ 0.9.0");
+    let unshared = "domain people @ 1.4.0\n\n\
+        entity person {\n  name: text\n}\n\n\
+        entity address (key: adr, prev: person) {\n  person -> person owned unique\n  \
+          street: text?\n  city: text = \"\"\n  acl (read, write, admin)\n}\n\n\
+        op everyone unbounded =\n  person[id, name]\n";
+    let (registry, _tpg, _own) =
+        tenant("ordo_edge_acl_levels", &first, &[&short, &shifted], MEMBERS).await;
+    store(&registry, &plain).await;
+    store(&registry, unshared).await;
+    let mut out = Vec::new();
+    for (from, to) in [("1.0.0", "1.2.0"), ("1.0.0", "1.3.0"), ("0.9.0", "1.4.0")] {
+        out.push(errors_of(
+            evolve::evolve(
+                &registry,
+                from,
+                to,
+                &options("address.person", false),
+                None,
+                OWNER,
+                1,
+            )
+            .await
+            .expect_err("refused"),
+        ));
+    }
+    assert!(
+        has(&out[0], "split_acl_level", "no level `write`")
+            && has(
+                &out[0],
+                "split_acl_level",
+                "`acl (read, write, admin)` on `address`"
+            ),
+        "{:?}",
+        out[0]
+    );
+    assert!(
+        has(
+            &out[1],
+            "split_acl_level",
+            "`read` reads on `person` and writes on `address`"
+        ),
+        "{:?}",
+        out[1]
+    );
+    assert!(
+        has(&out[2], "split_entity_acl", "`person` has none"),
+        "{:?}",
+        out[2]
     );
 }

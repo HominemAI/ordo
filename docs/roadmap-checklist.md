@@ -5686,7 +5686,8 @@ read-only one and it has landed.
       as its prior (`$activations` holds it). A `sealed indexed` field
       added to a populated table is refused
       (`blind_index_backfill_required`): increment 4.
-- [ ] **13c · Increment 3 — the barrier and the plaintext backfill.**
+- [x] **13c · Increment 3 — the barrier and the plaintext backfill.**
+      **Built 2026-11-24 to 11-25** under `plan-versions.md` §4 increments 10b, 11a, 11b (dual writes, backfill worker, soak, verify).
       The `$migrations` state machine with a chunk cursor, attempt count
       and dead-letter (`$jobs` has none of these); the write barrier in
       `Executor::write_attempt` with an advisory-lock backstop; chunked
@@ -5698,14 +5699,16 @@ read-only one and it has landed.
       ruling (a summarised default, full images per creator;
       `corpus-rulings.md`). Not built. (Corrected 2026-09-29 by the board
       audit: this line said "Blocked on §9" after the ruling.)
-- [ ] **13d · Increment 4 — sealed and blind-index backfills.** B7, B8,
+- [x] **13d · Increment 4 — sealed and blind-index backfills.** B7, B8,
+      **Built 2026-11-24** under `plan-versions.md` §4 increment 13 parts 1 to 3 (sealed backfills).
       B10 through the worker, never SQL; per-space key lease under one
       freeze; re-seal under the current epoch; destroyed/pruned rows
       refused and counted. Increment 1's epoch histogram is the probe
       this consumes, and it is deliberately a histogram rather than an
       "undecryptable" count: liveness is the custody provider's answer,
       not the database's.
-- [ ] **13e · Increment 5 — destructive.** D1 and D2 with explicit
+- [x] **13e · Increment 5 — destructive.** D1 and D2 with explicit
+      **Built 2026-11-23 to 11-24** under `plan-versions.md` §4 increments 14 and 17 (orphans, pruning with confirmation, version removal).
       confirmation and the undo-horizon disclosure. The count is already
       built (`migrate::undo_horizon_loss`, printed by the plan); what is
       missing is the apply that consumes it, and the BYO-DB rule that the
@@ -6848,7 +6851,8 @@ inside-out — each ring assumes the ones before it.
       (`Metrics::bins`, `evaluate_alerts` and `render_alerts`, the last two on
       `/security/alerts`), which is `plan-runtime.md` §7's poisoning hazard:
       recorded there and left to the crate that owns the registry.
-- [ ] **17e · Migration apply.** Already homed: **§13b–§13e**
+- [x] **17e · Migration apply.** Already homed: **§13b–§13e**
+      **Built**: §13b to §13e, see those items.
       (`plan-schema-evolution.md`). Listed here because a BaaS whose
       schema changes end in "now run the DDL yourself" is not one.
       **13b built 2026-09-20** (the additive apply, the first create, and
@@ -12753,7 +12757,8 @@ The audit of 2026-09-29 (`audit-board-2026-09-29.md`) checked every board
 task against the code. These are rulings whose build had no checklist item.
 None has a go; each is filed so it cannot be lost.
 
-- [ ] **22a · The per-tenant lag contract.** Ruled 2026-09-21 (D-B, D-B2):
+- [x] **22a · The per-tenant lag contract.** Ruled 2026-09-21 (D-B, D-B2):
+      **Superseded 2026-11-02 by D15** (`plan-versions.md` §1.6): versions stay served while a tenant is pinned to them, built in increments 1 to 3.
       a tenant may stay one version behind under a contract, with a snapshot
       behind it and a step-by-step way down. Only the default quarantine is
       built (`crates/ordo-host/src/spaces.rs`, `SchemaBehind`). 18d says the
@@ -13011,14 +13016,17 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       a stored plan. Ruled 2026-10-01: a plan with errors is refused, and
       `ordo plan` writes a committable receipt beside the sources.
       `plan-evolution-plans.md` §3.1 to §3.3. Board: `evolution-plans`.
-- [ ] **27b · Keep every artifact and plan; the app developer may prune.**
+      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Not built:** backfill functions, and option expressions beyond `--places` (board `versions-remainders-the-build-left-with`).
+- [x] **27b · Keep every artifact and plan; the app developer may prune.**
       Ruled 2026-10-01. A pruning setting, off by default, and step-by-step
       replay for a lagging tenant. §3.4. Board: `evolution-plans`.
-- [ ] **27c · Seamless migration: the old version serves until the new one
+      **Built** under `plan-versions.md` §4 rows 8, 14 (PRs 40 to 109): plans kept, pruning off by default, replay of a lagging tenant.
+- [x] **27c · Seamless migration: the old version serves until the new one
       works.** Ruled 2026-10-01. Expand, check, then switch, per tenant; a
       failure never switched, so nothing rolls back, and the deployment
       owner is told. Replaces holding a behind tenant closed. §3.6. Board:
       `evolution-plans`.
+      **Built** under `plan-versions.md` §4 rows 7, 11b (PRs 40 to 109): expand, gate, switch per tenant, dual writes, `ordo rollback`.
 - [x] **27d · Schema applies set `lock_timeout` and retry, and add
       constraints `NOT VALID`, then validate. Built 2026-10-04.** §3.7.
       The lock half (commit a3ba357): each statement runs under
@@ -13049,15 +13057,18 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       `crates/ordo-plan/tests/version_identity.rs` and
       `crates/ordo-host/tests/version_identity.rs`. Board:
       `program-versions-the-core-under-schema`.
-- [ ] **27f · Apply moves up one environment at a time.** dev by default,
+- [x] **27f · Apply moves up one environment at a time.** dev by default,
       `--staging` and `--prod` refused until the step before runs the
       version. §2.1. Board: `environments`.
-- [ ] **27g · Dev branches as dev tenants, and staging as clones of named
+      **Built** under `plan-versions.md` §4 rows 4b, 12b (PRs 40 to 109). The `requires` check the gate would call belongs to the language, not to this item.
+- [x] **27g · Dev branches as dev tenants, and staging as clones of named
       tenants.** §2.2, §2.3. Board: `environments`.
+      **Built** under `plan-versions.md` §4 rows 5, 12 (PRs 40 to 109). A seed from generated data waits on 27r.
 - [ ] **27h · Per-tenant rollout strategies, and destructive commands that
       name their environment.** Ruled 2026-10-01: rolling by default (a
       batch every 5 minutes over an hour), all at once, random canary,
       blue/green, and by query. §2.4, §4. Needs 18ac. Board: `environments`.
+      **Built:** rolling, all, canary, group, by query, health gate, prune confirmations naming the environment (under `plan-versions.md` §4 rows 10, 10c, 14; PRs 40 to 109). **Not built:** blue/green, a V2 candidate (`plan-versions.md` §3.6).
 - [x] **27i · External entities.** Built 2026-11-15, bleeding 17f02c3c (PR 14, slices A to C, 2 reviews, 19 fixes). Asks 5 to 8 answered 2026-11-15: `public` as on a native entity (PR 16, bleeding 05dfab16), access levels unchanged, `prev` refused, the CDK form to the critic's ruling (PR 17, bleeding 32df59f5). Generated, read-only translations of
       foreign tables. Ops and the SDK see an entity; the schema keeps it as
       its own kind, `schema.externals` (ruled 2026-11-15). Prefixed ids over
@@ -13274,33 +13285,37 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       deployment issued, as `?live=1` does (commit 850cf11); the React hub
       reopens its stream after a session refresh (commit 1c8f6b5). Board:
       `react-live-device`.
-- [ ] **27t · Custom builds for chosen tenants.** Beta builds, a promoted
+- [x] **27t · Custom builds for chosen tenants.** Beta builds, a promoted
       dev branch serving named production tenants. After first deployment;
       depends on serving more than one version (`evolution-plans` ask 3,
       ruled 2026-10-01: the app developer decides which versions stay served).
       Board: `tenant-builds`.
+      **Built** under `plan-versions.md` §4 row 16 (PRs 40 to 109). Groups or a percentage are `settings-layers` ask 1, not this item.
 - [ ] **27u · Grant-based read-only SQL views of Ordo entities.** The
       owner: *"could be possible, maybe."* Not planned. Board:
       `external-entities`.
 - [ ] **27v · Staging clones mask personal data by default**, as the app
       developer's setting under their contract with their users. Ruled
       2026-10-01. Board: `environments`.
-- [ ] **27w · Pre-checks run every check against every tenant, and give
+- [x] **27w · Pre-checks run every check against every tenant, and give
       remediation.** Ruled 2026-10-01 (`forward-gaps` 12, 13): one failure
       does not stop the rest, so the developer gets the full list first;
       each issue names the Ordo-level fix (a value to map, a query or op to
       find the missing data). Refuse-and-offer is the default for every
       case a generator cannot decide (ask 1). Board: `forward-gaps`.
+      **Built** under `plan-versions.md` §4 row 9 (PRs 40 to 109). The `requires` check waits for the language.
 - [ ] **27x · `prev`: renames and correspondence declared in the
       language.** The owner's syntax: `entity derpderp (prev blabla) {}`,
       `field macaroni (prev c)`. Reaches one version back only. Also the
       base for splits, merges and field splits (asks 8, 18). Where it lives
       (source or plan) is decided with the syntax design (ask 23, deferred
       2026-10-03; receipts matter for reversibility). Board: `forward-gaps`.
+      **Built:** `prev` renames, field splits and merges, casts, entity splits and merges, moves, dates, named rules (under `plan-versions.md` §4 rows 15, 15b to 15e; PRs 40 to 109). **Not built:** the mapping edge cases (a merge through a link that is not unique, a pick or condition on a split or unique link, a link field moved, a backfill function as a mapping), and `prev` on an entity with `acl` (board `versions-remainders-the-build-left-with`).
 - [ ] **27y · Orphan instead of drop.** A field or entity the program stops
       declaring is marked orphaned, reported with a warning, and kept for
       reverts; pruning is an explicit step, for exposure risk or a customer
       requirement. Ruled 2026-10-01 (ask 20). Board: `forward-gaps`.
+      **Built:** orphans kept, listed, exported, erased, pruned by `ordo evolve --prune` (under `plan-versions.md` §4 row 14; PRs 40 to 109). **Not built:** an orphaned `public` field (board `versions-remainders-the-build-left-with`).
 - [ ] **27z · Audit: an `acl` added to existing rows grants the creator
       from the command log.** Ruled 2026-10-01 (ask 4), with the owner's
       flag that it needs a security audit. Board: `forward-gaps`.

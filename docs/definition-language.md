@@ -2523,9 +2523,13 @@ peer notes {
   15 seconds. `ordo peers key` shows the version and whether it is
   registered.
 - Rotating the home space's blind-index key rotates the consumer key too,
-  because the key is derived from it. The plan then says `is not registered`;
-  run `ordo apply` (or `ordo peers rotate-key`) and the new key is registered.
-  The old key is dropped at once, so calls fail until it is.
+  because the key is derived from it. The new key is registered by the same
+  command that rotates the index key, with the token that command holds (the
+  server holds no credential for the identity service). The old key stays
+  accepted for the overlap, so peer calls keep working. Until the new key is
+  registered, the plan says the index key changed and calls are refused.
+  `ordo apply` of a file with a `peer` block and `ordo peers register-key`
+  register it too.
 
 #### A peer's entities through its door [built in G5]
 

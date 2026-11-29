@@ -9,10 +9,14 @@
 //! a restart, and every node of the deployment signs with the same key.
 //!
 //! Rotating the index key itself rotates the consumer key too: the key the
-//! node derives no longer matches [`KeyRecord::registered`], the plan says
-//! `not registered`, and the next `ordo apply` of a file with a `peer`
-//! block registers the new one. Until it does, calls to other deployments
-//! are refused as `KeyNotRegistered`.
+//! node derives no longer matches [`KeyRecord::registered`], so the plan
+//! says the index key changed ([`KeyState::replaces`]) and the key must be
+//! registered again. The identity service keeps the key it replaces
+//! accepted for the overlap, so calls hold while it is. The server holds no
+//! credential for the service (registration takes an admin's token), so the
+//! command that rotates the index key (or `ordo apply`, or `ordo peers
+//! register-key`) does it with the token it holds. Until then, calls to
+//! other deployments are refused as `KeyNotRegistered`.
 
 use ordo_exec::{sql_lit, Pool, PoolError};
 
@@ -128,6 +132,11 @@ pub struct KeyState {
     /// The identity service was given exactly this key.
     pub registered: bool,
     pub registered_at: u64,
+    /// The key the service holds for this deployment when it is not the one
+    /// this node derives: the home space's index key changed under the
+    /// same version. Registering the derived key replaces it, and the
+    /// service keeps it accepted for the overlap.
+    pub replaces: Option<String>,
 }
 
 impl KeyState {
@@ -138,6 +147,14 @@ impl KeyState {
             format!(
                 "peer key    consumer key {} ({id}) is registered at the identity service",
                 label(self.version)
+            )
+        } else if let Some(old) = &self.replaces {
+            format!(
+                "peer key    the home space's index key changed: consumer key {} is now ({id}), \
+                 and the identity service still holds ({}). `ordo apply` or `ordo peers \
+                 register-key` registers it; the old key stays accepted for the overlap",
+                label(self.version),
+                &old[..old.len().min(8)]
             )
         } else {
             format!(

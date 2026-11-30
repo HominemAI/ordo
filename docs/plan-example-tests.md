@@ -282,8 +282,9 @@ In teamspace (`tests/api/isolation.spec.ts`). Two founders, Fay and Gus, each ow
    - The owner calls `addPlan` on door A.
    - `GET /op/pricing` on door B. Expect, within the expect timeout, `X-Ordo-Cache: miss` and the new plan in the body.
    - Expect no answer from door B after the write's commit that is a `hit` with the old body. Poll every 100 ms and record each answer.
-4. `a deploy drops every cached answer`
-   - Warm `pricing` on both doors. Run `ordo apply` of `site.ordo` with a changed comment only (a new version). Expect the next read on each door to be a miss.
+4. `a new version drops every cached answer on both nodes`
+   - Warm `pricing` on both doors. Run `ordo apply` of `site.ordo` with a new version number. Expect the next read on each door to be a miss.
+   - A comment-only apply is not a new version: a comment changes nothing served. The apply finds the active version already present, and the next read on each door stays a hit (owner, 2026-11-30).
 5. `two members never share one cached answer`
    - Two signed-in members call `catalogue` with tokens. Expect no `X-Ordo-Cache` header on either, and `tableReads('products')` to rise for each call.
 

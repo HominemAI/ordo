@@ -15,37 +15,47 @@ async function actor(name: string): Promise<Actor> {
       headers['X-Ordo-Space'] = h['x-ordo-space'];
     }
   });
-  await person.page.goto(stack().pageV2);
-  const passkey = person.page.getByRole('button', { name: 'Sign in with a passkey' });
-  await expect(person.page.getByLabel('New note', { exact: true }).or(passkey)).toBeVisible();
-  if (await passkey.isVisible()) await signIn(person.page);
-  await signedIn(person.page);
-  await expect.poll(() => headers.Authorization).toBeTruthy();
-  return { ...person, headers, events };
+  const a = { ...person, headers, events };
+  await opened(a);
+  return a;
+}
+/** The notes page, signed in, with nothing left open by an earlier test. */
+async function opened(a: Pick<Actor, 'page' | 'headers'>) {
+  await a.page.goto(stack().pageV2);
+  const passkey = a.page.getByRole('button', { name: 'Sign in with a passkey' });
+  await expect(a.page.getByLabel('New note', { exact: true }).or(passkey)).toBeVisible();
+  if (await passkey.isVisible()) await signIn(a.page);
+  await signedIn(a.page);
+  await expect.poll(() => a.headers.Authorization).toBeTruthy();
 }
 /**
- * Erase the person's tenant, best effort. Each tenant holds a database and a
- * pool, and CI's Postgres stays at 100 connections: left in place, this
- * file's tenants pushed a later deploy into "too many clients".
+ * Erase the person's tenant: its rows and keys. The erase must succeed.
+ * Erasing does not remove the tenant's database, which the next deploy's
+ * catch-up still visits, so this file keeps its tenant count down by
+ * sharing Ada and Bo across its tests (the worker fixtures below).
  */
 async function erase(a: Actor) {
-  try {
-    const space = a.headers['X-Ordo-Space'];
-    const token = (a.headers.Authorization ?? '').replace(/^Bearer /, '');
-    if (!space || !token) return;
-    const fresh = await touch(a.page, token);
-    await a.context.request.delete(`${stack().door}/op/std.space.delete`, {
-      headers: { ...a.headers, Authorization: `Bearer ${fresh}`, 'Idempotency-Key': unique('erase-') },
-      params: { confirm: space },
-    });
-  } catch {
-    // A person signed out by the test has no session to erase with.
-  }
+  const space = a.headers['X-Ordo-Space'];
+  const token = (a.headers.Authorization ?? '').replace(/^Bearer /, '');
+  expect(space && token, 'the person has a tenant and a session to erase it with').toBeTruthy();
+  await opened(a);
+  const fresh = await touch(a.page, token);
+  const erased = await a.context.request.delete(`${stack().door}/op/std.space.delete`, {
+    headers: { ...a.headers, Authorization: `Bearer ${fresh}`, 'Idempotency-Key': unique('erase-') },
+    params: { confirm: space },
+  });
+  expect(erased.status(), await erased.text()).toBe(200);
 }
-const test = base.extend<{ ada: Actor; bo: Actor }>({
-  ada: async ({}, use) => { const a = await actor('Ada'); try { await use(a); } finally { await erase(a); await a.close(); } },
-  bo: async ({}, use) => { const b = await actor('Bo'); try { await use(b); } finally { await erase(b); await b.close(); } },
+// Ada and Bo: one tenant each per worker, shared by the tests in this file,
+// which run in order in one worker. Each test starts from a freshly opened
+// page. The sign-out test, which spends its person, makes its own.
+const test = base.extend<{ ada: Actor; bo: Actor }, { adaOnce: Actor; boOnce: Actor }>({
+  adaOnce: [async ({}, use) => { const a = await actor('Ada'); try { await use(a); } finally { try { await erase(a); } finally { await a.close(); } } }, { scope: 'worker' }],
+  boOnce: [async ({}, use) => { const b = await actor('Bo'); try { await use(b); } finally { try { await erase(b); } finally { await b.close(); } } }, { scope: 'worker' }],
+  ada: async ({ adaOnce }, use) => { await opened(adaOnce); await use(adaOnce); },
+  bo: async ({ boOnce }, use) => { await opened(boOnce); await use(boOnce); },
 });
+test.describe.configure({ mode: 'default' });
 test.beforeAll(() => { test.setTimeout(300_000); applyProgram(stack().programV2); });
 
 const stamp = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
@@ -164,7 +174,8 @@ test("a person's own download holds only their tenant's rows", async ({ ada, bo 
   ]);
   const entries = unzip(await readFile((await download.path())!));
   const notes = JSON.parse(entries.get('notes.json')!.toString());
-  expect(notes.map((row: { title: string }) => row.title).sort()).toEqual(b.map(n => n.title).sort());
+  const titles = notes.map((row: { title: string }) => row.title);
+  for (const n of b) expect(titles).toContain(n.title);
   const files = entries.get('attachments.json')!.toString();
   expect(files).toContain(bf.name);
   expect(files).not.toContain(af.name);
@@ -200,10 +211,11 @@ test('search never finds a note from another tenant', async ({ ada, bo }) => {
 
 test("a write cannot point at another tenant's row", async ({ ada, bo }) => {
   const n = await note(ada);
-  const result = await write(bo, 'addAttachment', { note: n.id, name: unique('intruder'), kind: 'text/plain', size: 1, created: stamp() });
+  const intruder = unique('intruder');
+  const result = await write(bo, 'addAttachment', { note: n.id, name: intruder, kind: 'text/plain', size: 1, created: stamp() });
   expect(result.status(), await result.text()).toBe(404);
   expect((await result.json()).error.code).toBe('not_found');
-  expect(await rows(await read(ada, 'myFiles'))).toEqual([]);
+  expect((await rows(await read(ada, 'myFiles'))).map(row => row.name)).not.toContain(intruder);
 });
 
 test('the space header naming another tenant is refused like an unknown op', async ({ ada, bo }) => {
@@ -212,7 +224,10 @@ test('the space header naming another tenant is refused like an unknown op', asy
   await sameAnswer(foreign, await read(bo, 'noSuchOp'), ['myNotes', 'noSuchOp']);
 });
 
-test('signing out erases the device copy, and the next person in the same browser sees none of it', async ({ ada }) => {
+test('signing out erases the device copy, and the next person in the same browser sees none of it', async () => {
+  // Its own person: signing out spends the session the shared ones keep.
+  const ada = await actor('Cy');
+  try {
   const notes = [await note(ada), await note(ada), await note(ada)];
   for (const n of notes) await expect.poll(async () => JSON.stringify(await idbRows(ada.page, 'ordo-notes'))).toContain(n.title);
   await signOut(ada.page);
@@ -224,5 +239,8 @@ test('signing out erases the device copy, and the next person in the same browse
   for (const n of notes) {
     await expect(noteInList(ada.page, n.title)).toHaveCount(0);
     expect(JSON.stringify(await idbRows(ada.page, 'ordo-notes'))).not.toContain(n.title);
+  }
+  } finally {
+    await ada.close();
   }
 });

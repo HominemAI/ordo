@@ -56,8 +56,19 @@ All changes remain in PR #59.
   refused. `system` is the deployment's home, where public answers come from.
   The test now asserts that documented split.
 - A comment-only apply is byte-identical and already active, so no version
-  swap and no cache drop. The plan expects a drop. That test is `fixme` until
-  the owner rules which is right; it is not counted as passing.
+  swap and no cache drop. The owner ruled the runtime right (2026-11-30): a
+  comment changes nothing served. The test asserts hits on both nodes, and
+  `docs/plan-example-tests.md` is corrected.
+
+## Notes v3 deploy outran its wait
+
+- Seen: `ordo apply` of notes v3 waited 240 s while the tenant catch-up was
+  still running over 83 databases (runs 46383338051, 46406531123).
+- Cause: the isolation spec made 2 new tenants per test, about 23 in all.
+  Erasing a tenant removes its rows and keys but not its database, which
+  the catch-up still visits, so erasing could not shrink the count.
+- Fix: Ada and Bo are worker fixtures shared by the file's tests, which run
+  in order in one worker. The erase now asserts 200.
 
 ## Console could not delete a tenant
 

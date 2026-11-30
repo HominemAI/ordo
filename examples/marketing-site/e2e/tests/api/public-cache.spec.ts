@@ -89,7 +89,7 @@ test('a write on one node drops the cached answer on the other node', async ({ r
   }
 });
 
-async function checkApply(request: APIRequestContext, testInfo: TestInfo, source: string, s = stack()) {
+async function checkApply(request: APIRequestContext, testInfo: TestInfo, source: string, s = stack(), expected: 'miss' | 'hit' = 'miss') {
   for (const door of [s.door, s.doorB]) await warm(request, door);
   const folder = await mkdtemp(join(tmpdir(), 'ordo-marketing-deploy-'));
   try {
@@ -105,21 +105,19 @@ async function checkApply(request: APIRequestContext, testInfo: TestInfo, source
     for (const door of [s.door, s.doorB]) {
       const response = await pricing(request, door);
       await rows(response);
-      expect.soft(response.headers()['x-ordo-cache'], `First read after apply on ${door}`).toBe('miss');
+      expect.soft(response.headers()['x-ordo-cache'], `First read after apply on ${door}`).toBe(expected);
     }
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
 }
 
-test('a comment-only apply drops every cached answer as the plan requires', async ({ request }, testInfo) => {
-  // Open contract question (coverage/web-findings.md): a comment-only apply
-  // is byte-identical to the active version, so the runtime makes no new
-  // version and keeps its cache, while plan-example-tests.md expects a drop.
-  // Skipped, not passed, until the owner rules which one is right.
-  test.fixme(true, 'comment-only apply: runtime keeps the version, the plan expects a cache drop; awaiting a ruling');
+test('a comment-only apply keeps the version and every cached answer', async ({ request }, testInfo) => {
+  // A comment changes nothing served: the apply finds the active version
+  // already present, makes no new one, and the cached answers stay hits on
+  // both nodes (owner, 2026-11-30).
   test.setTimeout(300_000);
-  await checkApply(request, testInfo, `${await readFile(stack().program, 'utf8')}\n# Cache deploy ${randomUUID()}\n`);
+  await checkApply(request, testInfo, `${await readFile(stack().program, 'utf8')}\n# Cache deploy ${randomUUID()}\n`, stack(), 'hit');
 });
 
 test('a new version drops every cached answer on both nodes', async ({ request, page }, testInfo) => {

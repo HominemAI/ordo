@@ -291,3 +291,136 @@ export function ordoFix(dir: string, write: boolean): string {
     encoding: 'utf8',
   });
 }
+/** Record the page's actual live responses. Install before navigating to it. */
+export async function liveEvents(page: Page): Promise<() => Promise<string[]>> {
+  await page.addInitScript(() => {
+    const observed = window as unknown as { __e2eLiveEvents: string[]; __e2eLiveErrors: string[] };
+    observed.__e2eLiveEvents = [];
+    observed.__e2eLiveErrors = [];
+    const original = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (url.searchParams.get('live') === '1' && response.ok && response.body) {
+        const reader = response.clone().body!.getReader();
+        void (async () => {
+          const decoder = new TextDecoder();
+          let pending = '';
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              pending += done ? decoder.decode() : decoder.decode(value, { stream: true });
+              const frames = pending.split(/\r?\n\r?\n/);
+              pending = frames.pop()!;
+              observed.__e2eLiveEvents.push(...frames);
+              if (done) break;
+            }
+          } catch (error) {
+            if (!(error instanceof DOMException && error.name === 'AbortError')) {
+              observed.__e2eLiveErrors.push(String(error));
+            }
+          } finally { reader.releaseLock(); }
+        })();
+      }
+      return response;
+    };
+  });
+  return async () => page.evaluate(() => {
+    const observed = window as unknown as { __e2eLiveEvents: string[]; __e2eLiveErrors: string[] };
+    if (observed.__e2eLiveErrors.length) throw new Error(observed.__e2eLiveErrors.join('\n'));
+    return observed.__e2eLiveEvents;
+  });
+}
+
+/** Read the sealed replica using its origin-local keys, without changing it. */
+export async function idbRows(page: Page, store: string): Promise<unknown[]> {
+  return page.evaluate(async (name) => {
+    // Do not create an empty database and accidentally pass a purge assertion.
+    const databases = await indexedDB.databases();
+    if (!databases.some(db => db.name === name)) throw new Error(`Device database ${name} does not exist`);
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(name);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const snapshot = await new Promise<{ names: IDBValidKey[]; values: Uint8Array[]; keyNames: IDBValidKey[]; keys: { seal: CryptoKey }[] }>((resolve, reject) => {
+        const tx = db.transaction(['records', 'keys'], 'readonly');
+        const names = tx.objectStore('records').getAllKeys();
+        const values = tx.objectStore('records').getAll();
+        const keyNames = tx.objectStore('keys').getAllKeys();
+        const keys = tx.objectStore('keys').getAll();
+        tx.oncomplete = () => resolve({ names: names.result, values: values.result, keyNames: keyNames.result, keys: keys.result });
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+      return await Promise.all(snapshot.values.map(async (sealed, index) => {
+        const namespace = String(snapshot.names[index]).split('/')[0];
+        const keys = snapshot.keys[snapshot.keyNames.indexOf(namespace)];
+        if (!keys) throw new Error('A device record survived without its key');
+        const plain = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: new Uint8Array(sealed.slice(0, 12)) },
+          keys.seal, new Uint8Array(sealed.slice(12)),
+        );
+        return JSON.parse(new TextDecoder().decode(plain)) as unknown;
+      }));
+    } finally { db.close(); }
+  }, store);
+}
+
+/**
+ * A passkey touch in the page, as the SDK's `stepUp` makes it: the door
+ * re-mints the session with presence from now. Answers the new token.
+ * Export and erasure ask for a touch, and the page has no button for them.
+ */
+export async function touch(page: Page, token: string): Promise<string> {
+  const door = new URL(page.url()).origin.replace(/:\d+$/, `:${new URL(stack().door).port}`);
+  return page.evaluate(
+    async ({ door, token }) => {
+      const b64u = (b: ArrayBuffer) =>
+        btoa(String.fromCharCode(...new Uint8Array(b)))
+          .replace(/\+/g, '-')
+          .replace(/\//g, '_')
+          .replace(/=+$/, '');
+      const bytes = (s: string) =>
+        Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) =>
+          c.charCodeAt(0),
+        );
+      const post = async (path: string, body: unknown) => {
+        const r = await fetch(`${door}${path}`, {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          credentials: 'include',
+          body: body === null ? undefined : JSON.stringify(body),
+        });
+        if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
+        return (await r.json()) as Record<string, unknown>;
+      };
+      const o = await post('/auth/step-up/begin', null);
+      const challenge = String(o['challenge']);
+      const pk = (await navigator.credentials.get({
+        publicKey: {
+          challenge: bytes(challenge),
+          rpId: String(o['rp_id']),
+          userVerification: String(o['user_verification']) as UserVerificationRequirement,
+          allowCredentials: ((o['allow_credentials'] as string[]) ?? []).map((id) => ({
+            type: 'public-key' as const,
+            id: bytes(id),
+          })),
+        },
+      })) as PublicKeyCredential;
+      const a = pk.response as AuthenticatorAssertionResponse;
+      const done = await post('/auth/step-up', {
+        method: 'passkey',
+        kind: 'passkey_assertion',
+        challenge,
+        credential_id: b64u(pk.rawId),
+        client_data_json: b64u(a.clientDataJSON),
+        authenticator_data: b64u(a.authenticatorData),
+        signature: b64u(a.signature),
+      });
+      return String(done['token']);
+    },
+    { door, token },
+  );
+}

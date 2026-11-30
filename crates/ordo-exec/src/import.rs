@@ -640,8 +640,10 @@ pub struct ImportRequest<'a> {
     /// destination member id, supplied by the operator.
     ///
     /// Empty is *no map*, which is the behaviour before this existed: the
-    /// first row that names a person is refused with `unresolved_ref` and the
-    /// import writes nothing.
+    /// first row that names a person is refused with `unresolved_ref`, and
+    /// that row's batch writes nothing. Batches that committed before it
+    /// stay committed, and a re-run under the same name with a map resumes
+    /// past them (a new name then meets `space_not_empty`).
     ///
     /// The owner ruled the shape on 2026-09-26 (`platform-ref-import`): a
     /// supplied map, and **a refusal for any name it does not cover**. Two
@@ -939,9 +941,16 @@ fn literal(f: &Field, v: &Value) -> Result<String, String> {
             ScalarTy::Text | ScalarTy::Id | ScalarTy::Date | ScalarTy::Datetime | ScalarTy::Uri => {
                 text(v)
             }
-            ScalarTy::Int | ScalarTy::Money(_) | ScalarTy::Duration(_) => v
+            ScalarTy::Int | ScalarTy::Duration(_) => v
                 .as_i64()
                 .map(|n| n.to_string())
+                .ok_or_else(|| format!("expected a JSON integer, the bundle has `{v}`")),
+            // The bundle carries money in minor units (export's
+            // `Encoding::Integer`), and the language reads a money literal
+            // in major units: `4275` at 2 places is spelled `42.75`.
+            ScalarTy::Money(p) => v
+                .as_i64()
+                .map(|minor| ordo_syntax::numeric::major_spelling(i128::from(minor), *p))
                 .ok_or_else(|| format!("expected a JSON integer, the bundle has `{v}`")),
             ScalarTy::Bool => v
                 .as_bool()

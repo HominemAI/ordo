@@ -266,7 +266,8 @@ Past the byte bound the least recently used answers go first.
 
 | Header | Value |
 |---|---|
-| `Cache-Control` | `public, max-age=0, s-maxage=60, stale-while-revalidate=300` |
+| `Cache-Control` | `public, max-age=0, s-maxage=60` |
+| `CDN-Cache-Control` | `max-age=60, stale-while-revalidate=300` |
 | `ETag` | sha256 of the answer. `If-None-Match` answers `304`. |
 | `Cache-Tag` | `op:<name>, entity:<e>` for each entity the op reads |
 | `Surrogate-Key` | the same tags, separated by spaces |
@@ -275,6 +276,8 @@ Past the byte bound the least recently used answers go first.
 
 - `max-age=0` keeps browsers asking. `s-maxage` lets a CDN keep the answer.
 - `stale-while-revalidate` lets the CDN serve an old answer while it fetches a new one.
+  It sits in `CDN-Cache-Control` (RFC 9213), which browsers ignore, so a reload
+  never shows an answer older than the last acknowledged edit.
 - The tags let you purge one op or one entity at the CDN.
 - Set `ORDO_PUBLIC_CDN_PURGE_URL` and Ordo posts `{"tags":[...]}` when answers are dropped.
 - The purge call uses https, goes through `ordo-egress`, and carries a bearer secret read from a file.

@@ -106,11 +106,21 @@ fn door_error(status: StatusCode, code: &str, message: &str) -> Response {
 /// ops.
 async fn op(
     State(d): State<Arc<Door>>,
+    method: axum::http::Method,
     Path(name): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    // The real door serves a delete op on DELETE only (`method_mismatch`).
+    // A stand-in that took any method hid a console that posted it.
+    if name == support::tenants_door::DELETE && method != axum::http::Method::DELETE {
+        return door_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_mismatch",
+            "op `std.space.delete` is a delete op — call it with DELETE",
+        );
+    }
     let header = |k: &str| {
         headers
             .get(k)

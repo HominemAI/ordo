@@ -398,6 +398,16 @@ impl DoorLink {
         self.as_key().op_present_in(space, name, params).await
     }
 
+    /// A delete op in a tenant's own space, with the owner's relayed touch.
+    pub async fn delete_present_in(
+        &self,
+        space: &str,
+        name: &str,
+        params: &Value,
+    ) -> Result<Vec<Value>, ConsoleError> {
+        self.as_key().delete_present_in(space, name, params).await
+    }
+
     /// A read in a tenant's own space, with the owner's relayed touch.
     pub async fn read_present_in(
         &self,
@@ -775,6 +785,25 @@ impl DoorAs<'_> {
             .await
     }
 
+    /// A presence-bound write whose idempotency key belongs to the page's
+    /// logical action, including retries after a passkey touch.
+    pub async fn op_present_keyed(
+        &self,
+        name: &str,
+        params: &Value,
+        key: &str,
+    ) -> Result<Vec<Value>, ConsoleError> {
+        let token = self.present().await?;
+        let space = self.link.linked_space().await?;
+        self.answer(
+            self.link
+                .client
+                .with_idempotency_key(key)
+                .op(name, &space, &token, false, params)
+                .await,
+        )
+    }
+
     /// [`DoorAs::op_present`], allowed `timeout`: an apply runs schema
     /// changes and may wait for another apply's lock.
     pub async fn op_present_within(
@@ -807,6 +836,23 @@ impl DoorAs<'_> {
             self.link
                 .client
                 .op(name, space, &token, false, params)
+                .await,
+        )
+    }
+
+    /// [`DoorAs::op_present_in`] for a delete op, which the door serves on
+    /// `DELETE` only.
+    pub async fn delete_present_in(
+        &self,
+        space: &str,
+        name: &str,
+        params: &Value,
+    ) -> Result<Vec<Value>, ConsoleError> {
+        let token = self.present().await?;
+        self.answer(
+            self.link
+                .client
+                .op_delete(name, space, &token, params)
                 .await,
         )
     }

@@ -162,8 +162,13 @@ impl Deployment {
             .open(&log)
             .expect("log");
         let err = out.try_clone().expect("log");
+        // The site declares `assets.file` as a stored blob, so the host
+        // needs a store; one directory per database survives a restart.
+        let blobs = std::env::temp_dir().join(format!("ordo-site-blobs-{db}"));
         let mut c = Command::new(env!("CARGO_BIN_EXE_ordo-host"));
-        c.env("ORDO_PG_POOL_SIZE", "6")
+        c.env("ORDO_BLOB_STORE", format!("fs:{}", blobs.display()))
+            .env("ORDO_DEV_UNSAFE_BLOB_STORE", "1")
+            .env("ORDO_PG_POOL_SIZE", "6")
             .env("ORDO_PG_HOST", &base.host)
             .env("ORDO_PG_PORT", base.port.to_string())
             .env("ORDO_PG_USER", &base.user)
@@ -382,6 +387,9 @@ impl Drop for Deployment {
             }
         }
         drop_database(&self.db);
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("ordo-site-blobs-{}", self.db)),
+        );
     }
 }
 

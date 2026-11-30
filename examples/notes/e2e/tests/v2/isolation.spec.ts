@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test as base, type APIResponse, type Page } from '@playwright/test';
 import { invitationFor, owner, signInByEmail } from '../people.js';
-import { addNote, applyProgram, idbRows, liveEvents, noteInList, signIn, signedIn, signOut, stack, unique } from '../support.js';
+import { addNote, applyProgram, idbRows, liveEvents, noteInList, signIn, signedIn, signOut, stack, touch, unique } from '../support.js';
 
 type Actor = Awaited<ReturnType<typeof owner>> & { headers: Record<string, string>; events: () => Promise<string[]> };
 async function actor(name: string): Promise<Actor> {
@@ -49,10 +49,18 @@ async function note(a: Actor, title = unique('note-')) {
   expect(found).toBeTruthy();
   return { id: found!.id as string, title };
 }
-async function sameAnswer(a: APIResponse, b: APIResponse) {
+async function sameAnswer(a: APIResponse, b: APIResponse, ops?: [string, string]) {
   expect(a.status()).toBe(b.status());
   // Keep the body byte comparison apart from the per-request identifier.
-  const normalize = (body: string) => body.replace(/("(?:request_id|requestId)"\s*:\s*)"[^"]*"/g, '$1"<request>"');
+  let normalize = (body: string) => body.replace(/("(?:request_id|requestId)"\s*:\s*)"[^"]*"/g, '$1"<request>"');
+  if (ops) {
+    // A refusal echoes the op name the caller sent, which tells the caller
+    // nothing it did not already know. Everything else must match.
+    expect((await a.json()).error.op).toBe(ops[0]);
+    expect((await b.json()).error.op).toBe(ops[1]);
+    const plain = normalize;
+    normalize = (body: string) => plain(body).replace(/("op"\s*:\s*)"[^"]*"/g, '$1"<op>"');
+  }
   expect(normalize(await a.text())).toBe(normalize(await b.text()));
 }
 async function refused(response: APIResponse, status: number, code: string) {
@@ -146,11 +154,13 @@ test("a person's own download holds only their tenant's rows", async ({ ada, bo 
 });
 
 test("only the owner exports a tenant, and another tenant's export is refused", async ({ ada, bo }) => {
-  // Sharing asks the real page for a fresh passkey touch. Its new token
-  // also authorizes the owner's export; a sign-in alone has no presence.
+  // Export asks for a fresh passkey touch; a sign-in alone has no presence.
+  // The page has no export button, so the touch is made as the SDK makes it.
   const n = await note(ada);
   await invitationFor(ada.page, n.title);
-  const own = await write(ada, 'std.space.export', {});
+  const signedInToken = ada.headers.Authorization.replace(/^Bearer /, '');
+  const touched = { ...ada, headers: { ...ada.headers, Authorization: `Bearer ${await touch(ada.page, signedInToken)}` } };
+  const own = await write(touched, 'std.space.export', {});
   expect(own.status(), await own.text()).toBe(200);
   const foreign = await write(bo, 'std.space.export', {}, ada.headers['X-Ordo-Space']);
   await refused(foreign, 403, 'access_denied');
@@ -180,7 +190,7 @@ test("a write cannot point at another tenant's row", async ({ ada, bo }) => {
 test('the space header naming another tenant is refused like an unknown op', async ({ ada, bo }) => {
   const foreign = await read(bo, 'myNotes', {}, ada.headers['X-Ordo-Space']);
   await refused(foreign, 403, 'access_denied');
-  await sameAnswer(foreign, await read(bo, 'noSuchOp'));
+  await sameAnswer(foreign, await read(bo, 'noSuchOp'), ['myNotes', 'noSuchOp']);
 });
 
 test('signing out erases the device copy, and the next person in the same browser sees none of it', async ({ ada }) => {

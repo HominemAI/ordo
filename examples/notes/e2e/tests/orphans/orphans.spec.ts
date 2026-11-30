@@ -34,7 +34,7 @@ import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, noteInList, signIn, signedIn, stack, unique } from '../support.js';
+import { addNote, applyProgram, noteInList, signIn, signedIn, stack, touch, unique } from '../support.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -65,63 +65,6 @@ function watchSession(page: Page): () => { token: string; space: string } {
     expect(seen.token, 'the page has called its door').not.toBe('');
     return seen;
   };
-}
-
-/**
- * A passkey touch in the page, as the SDK's `stepUp` makes it: the door
- * re-mints the session with presence from now. Answers the new token.
- * Export and erasure ask for a touch, and the page has no button for them.
- */
-async function touch(page: Page, token: string): Promise<string> {
-  const door = new URL(page.url()).origin.replace(/:\d+$/, `:${new URL(stack().door).port}`);
-  return page.evaluate(
-    async ({ door, token }) => {
-      const b64u = (b: ArrayBuffer) =>
-        btoa(String.fromCharCode(...new Uint8Array(b)))
-          .replace(/\+/g, '-')
-          .replace(/\//g, '_')
-          .replace(/=+$/, '');
-      const bytes = (s: string) =>
-        Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) =>
-          c.charCodeAt(0),
-        );
-      const post = async (path: string, body: unknown) => {
-        const r = await fetch(`${door}${path}`, {
-          method: 'POST',
-          headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          credentials: 'include',
-          body: body === null ? undefined : JSON.stringify(body),
-        });
-        if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
-        return (await r.json()) as Record<string, unknown>;
-      };
-      const o = await post('/auth/step-up/begin', null);
-      const challenge = String(o['challenge']);
-      const pk = (await navigator.credentials.get({
-        publicKey: {
-          challenge: bytes(challenge),
-          rpId: String(o['rp_id']),
-          userVerification: String(o['user_verification']) as UserVerificationRequirement,
-          allowCredentials: ((o['allow_credentials'] as string[]) ?? []).map((id) => ({
-            type: 'public-key' as const,
-            id: bytes(id),
-          })),
-        },
-      })) as PublicKeyCredential;
-      const a = pk.response as AuthenticatorAssertionResponse;
-      const done = await post('/auth/step-up', {
-        method: 'passkey',
-        kind: 'passkey_assertion',
-        challenge,
-        credential_id: b64u(pk.rawId),
-        client_data_json: b64u(a.clientDataJSON),
-        authenticator_data: b64u(a.authenticatorData),
-        signature: b64u(a.signature),
-      });
-      return String(done['token']);
-    },
-    { door, token },
-  );
 }
 
 /** An op in the person's own tenant, as the page calls it. */

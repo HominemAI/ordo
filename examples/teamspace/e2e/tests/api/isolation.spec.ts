@@ -58,13 +58,20 @@ async function project(request: APIRequestContext, who: Person) {
   expect(await rows(await read(request, who, 'board', { project: id }))).toHaveLength(1);
   return id;
 }
-async function identicalRefusal(a: APIResponse, b: APIResponse) {
+/** `a` called `ops[0]`, `b` called `ops[1]`. */
+async function identicalRefusal(a: APIResponse, b: APIResponse, ops: [string, string]) {
   expect(a.status(), await a.text()).toBe(403);
   expect(b.status(), await b.text()).toBe(403);
   expect((await a.json()).error.code).toBe('access_denied');
   expect((await b.json()).error.code).toBe('access_denied');
-  const normalize = (text: string) => text.replace(/("(?:request_id|requestId)"\s*:\s*)"[^"]*"/g, '$1"<request>"');
-  expect.soft(normalize(await a.text())).toBe(normalize(await b.text()));
+  // A refusal echoes the op name the caller sent, which tells the caller
+  // nothing it did not already know. Everything else must match.
+  expect((await a.json()).error.op).toBe(ops[0]);
+  expect((await b.json()).error.op).toBe(ops[1]);
+  const normalize = (text: string) => text
+    .replace(/("(?:request_id|requestId)"\s*:\s*)"[^"]*"/g, '$1"<request>"')
+    .replace(/("op"\s*:\s*)"[^"]*"/g, '$1"<op>"');
+  expect(normalize(await a.text())).toBe(normalize(await b.text()));
 }
 
 test("a founder cannot read another team's board, team or report", async ({ request }) => {
@@ -76,7 +83,7 @@ test("a founder cannot read another team's board, team or report", async ({ requ
       ? { today: stamp().slice(0, 10), $refine: JSON.stringify({ where: [{ field: 'id', op: 'eq', value: id }] }) }
       : { project: id };
     expect(await rows(await read(request, gus, op, params))).toEqual([]);
-    await identicalRefusal(await read(request, { ...gus, space: fay.space }, op, params), await read(request, gus, 'noSuchOp'));
+    await identicalRefusal(await read(request, { ...gus, space: fay.space }, op, params), await read(request, gus, 'noSuchOp'), [op, 'noSuchOp']);
   }
 });
 
@@ -86,6 +93,6 @@ test('an undeclared op and a forbidden op look the same', async ({ request }) =>
   for (const token of ['', gus.token]) {
     const h = { Origin: stack().page, 'X-Ordo-Space': fay.space, ...(token ? { Authorization: `Bearer ${token}` } : {}) };
     const fetch = (op: string) => request.get(`${stack().door}/op/${op}`, { headers: h, params: { today: stamp().slice(0, 10) } });
-    await identicalRefusal(await fetch('reportByProject'), await fetch('noSuchOp'));
+    await identicalRefusal(await fetch('reportByProject'), await fetch('noSuchOp'), ['reportByProject', 'noSuchOp']);
   }
 });

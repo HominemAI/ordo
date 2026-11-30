@@ -390,6 +390,31 @@ async fn a_branch_is_refused_past_dev_and_without_tenant_databases() {
     assert!(e.to_string().contains("`dev`"), "{e}");
 }
 
+/// **A branch's version meets the holders' check** (owner, 2026-11-30,
+/// ask 26): the check sits in the one sequence that stores a version, and
+/// a branch apply never ran it before. With no client for another
+/// deployment's door, a branch whose program calls one is refused naming
+/// the settings: no version stored, no branch recorded, no tenant made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_that_calls_another_deployment_meets_the_grant_check() {
+    let d = dev("ordo_branches_peer", true).await;
+    let calls = branch_a("0.2.0") + "\npeer notes {\n  archiveEntry\n}\n";
+    let e = apply(&d, "feature-peer", &calls).await.unwrap_err();
+    assert!(matches!(e, BranchRefusal::Apply(_)), "{e}");
+    assert!(
+        e.to_string().contains("peer_unreachable in `peer notes`"),
+        "{e}"
+    );
+    assert!(e.to_string().contains("ORDO_IDENTITY_URL"), "{e}");
+    assert!(Versions::on(&d.pool).get("0.2.0").await.unwrap().is_none());
+    assert!(branches::list(&d.pool).await.unwrap().is_empty());
+    assert!(tenants::all(&d.pool)
+        .await
+        .unwrap()
+        .iter()
+        .all(|t| t.name != "branch-feature-peer"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tenant_that_is_not_a_branch_keeps_its_name() {
     let d = dev("ordo_branches_taken", true).await;

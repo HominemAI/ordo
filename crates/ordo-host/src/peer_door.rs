@@ -319,16 +319,16 @@ impl PeerDoor {
     /// The token gate's half: verify, check the chain, resolve the person,
     /// and remember the answer for the token's life. `Busy` when the
     /// grants, the directory or the sign-up count could not be read.
-    pub async fn admit(&self, token: &str) -> ordo_api::TokenGate {
-        self.admit_for(token, None).await
-    }
-
-    /// [`Self::admit`] for a call that names `op`. On behalf of a person,
-    /// the person's record here is made, and counted as a sign-up, only
-    /// when the consumer's grant covers `op` (owner, 2026-11-30, ask 25): a
-    /// refused call leaves nothing behind. With no op known, no record is
-    /// made, and `decide` refuses the call.
-    pub async fn admit_for(&self, token: &str, op: Option<&str>) -> ordo_api::TokenGate {
+    ///
+    /// `op` is the op the call names. On behalf of a person, the person's
+    /// record here is made, and counted as a sign-up, only when the
+    /// consumer's grant covers `op` (owner, 2026-11-30, ask 25): a refused
+    /// call leaves nothing behind. Every op call, live or not, names its op
+    /// (ask 27). `None` only where no op is called: the catalog and the
+    /// interface, which list every op, and a shared stream's open and
+    /// removal. Those make no record, and `decide` refuses an on-behalf op
+    /// until a call naming a covered one comes.
+    pub async fn admit(&self, token: &str, op: Option<&str>) -> ordo_api::TokenGate {
         let now = (self.now)();
         if let Err(e) = self.refresh_grants().await {
             eprintln!("peer door: the serving grants could not be read: {e}");

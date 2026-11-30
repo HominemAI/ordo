@@ -1357,7 +1357,7 @@ async fn catalog_route(
     // A dead token lists nothing, as no token lists nothing: a withdrawn
     // delegation or a closed share grant must not go on reading the map of
     // what it could once call.
-    let live = token.is_empty() || token_live(&state, &token).await;
+    let live = token.is_empty() || token_live(&state, &token, "").await;
     // The catalog is a rendering of the version that is serving, plus the
     // platform ops this build serves (8r). It republishes with the swap
     // because the program half reads through the same pointer the swap
@@ -1486,7 +1486,7 @@ async fn interface_route(
     let token = bearer(&headers).unwrap_or_default();
     let space = space_of(&state, &headers, &query);
     // The catalog's rule: a dead token describes nothing.
-    let live = token.is_empty() || token_live(&state, &token).await;
+    let live = token.is_empty() || token_live(&state, &token, "").await;
     // The tenant's own version, its entities as well as its ops: a
     // generator run for a tenant on 0.1.0 writes 0.1.0's client.
     let (loaded, allowed) = match tenant_ops(&state, &token, &space, live) {
@@ -1584,7 +1584,7 @@ async fn authorize_in(
             .record_refusal(None, Some(space), op, ordo_api::DoorRefusal::TokenMissing);
         return None;
     };
-    if !token_live(state, &token).await {
+    if !token_live(state, &token, op).await {
         return None;
     }
     match state.access.check(&token, space, op) {
@@ -1610,8 +1610,11 @@ fn refusal(state: &PlatformState, headers: &HeaderMap, space: &str, op: &str) ->
 /// Does the token clear the door's token gate: no withdrawn delegation and
 /// no closed share grant? The platform surfaces answer a dead token as they
 /// answer no token, so the gate's own class is not needed here.
-async fn token_live(state: &PlatformState, token: &str) -> bool {
-    matches!(state.access.token_gate(token).await, TokenGate::Pass)
+///
+/// `op` is the op the surface serves. Empty for the catalog and the
+/// interface, which list every op and call none.
+async fn token_live(state: &PlatformState, token: &str, op: &str) -> bool {
+    matches!(state.access.token_gate(token, op).await, TokenGate::Pass)
 }
 
 /// One refusal shape for every platform-surface denial, matching the door's

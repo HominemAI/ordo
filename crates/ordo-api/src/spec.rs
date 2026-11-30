@@ -931,19 +931,18 @@ pub trait AccessChecker: Send + Sync {
     ///   an implementation with no delegations to check does no work and
     ///   needs no code.
     ///
-    /// It answers about the token and nothing else. Anything that depends on
-    /// which op, which space, or which principal belongs in `check`.
-    async fn token_gate(&self, _token: &str) -> TokenGate {
+    /// It answers about the token and nothing else, with one exception:
+    /// `op` is the op the call names, and another deployment's token on
+    /// behalf of a person makes that person's record here only for an op
+    /// its grant covers (owner, 2026-11-30, asks 25 and 27). One method,
+    /// with the op required, so a wrapper cannot forward the gate and drop
+    /// the op. Empty only where no op is called: the catalog and the
+    /// interface (they list every op, and a listing signs nobody up), and a
+    /// shared stream's open and removal (each read added names its own).
+    /// Anything else that depends on which op, which space, or which
+    /// principal belongs in `check`.
+    async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
         TokenGate::Pass
-    }
-
-    /// [`Self::token_gate`], told the op the call names when the door knows
-    /// it (empty when it does not). Only a gate whose work depends on the
-    /// op uses it: another deployment's token on behalf of a person makes
-    /// that person's record here only for an op its grant covers (owner,
-    /// 2026-11-30). The default asks [`Self::token_gate`].
-    async fn token_gate_for(&self, token: &str, _op: &str) -> TokenGate {
-        self.token_gate(token).await
     }
 
     /// Whether `token` is one this deployment issued: it verifies, whatever

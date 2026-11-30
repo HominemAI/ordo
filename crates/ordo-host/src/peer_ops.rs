@@ -352,8 +352,11 @@ pub async fn check_uses(
         for u in uses {
             out.refusals.push(format!(
                 "{UNREACHABLE} in `peer {}`: this deployment has no client for another \
-                 deployment's door. Fix: set ORDO_IDENTITY_URL and ORDO_IDENTITY_ORIGIN, so it \
-                 can ask the identity service for a token, and restart",
+                 deployment's door, so the holder's grant cannot be checked and the version \
+                 is not stored. Fix: set ORDO_IDENTITY_URL and ORDO_IDENTITY_ORIGIN, so it \
+                 can ask the identity service for a token, and restart. `ordo apply \
+                 --direct` has no such client: apply through the deployment's door \
+                 (`--host`)",
                 u.name
             ));
         }

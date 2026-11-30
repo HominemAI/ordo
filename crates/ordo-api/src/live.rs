@@ -545,13 +545,25 @@ struct Feed {
 }
 
 impl Feed {
-    /// The idle re-check: the token gate once for the stream (it answers
-    /// about the token, whatever it reads), then the in-memory access check
-    /// once per read. The error, and the key of the read refused when it
-    /// was one read's.
+    /// The idle re-check: the token gate once per op the stream reads, told
+    /// that op as a read called alone tells it (a live read is its op,
+    /// subscribed: owner, 2026-11-30, ask 27), or once with none for a
+    /// stream with no read yet; then the in-memory access check once per
+    /// read. The error, and the key of the read refused when it was one
+    /// read's.
     async fn recheck(&self) -> Result<(), Box<(crate::error::ApiError, Option<String>)>> {
-        self.door.token("").await.map_err(|e| Box::new((e, None)))?;
-        for (key, op, space) in self.streams.reads(&self.id) {
+        let reads = self.streams.reads(&self.id);
+        if reads.is_empty() {
+            self.door.token("").await.map_err(|e| Box::new((e, None)))?;
+        }
+        let mut gated = std::collections::HashSet::new();
+        for (key, op, space) in reads {
+            if gated.insert(op.name.clone()) {
+                self.door
+                    .token(&op.name)
+                    .await
+                    .map_err(|e| Box::new((e, None)))?;
+            }
             self.door
                 .access(&op, &space)
                 .map_err(|e| Box::new((e, Some(key))))?;

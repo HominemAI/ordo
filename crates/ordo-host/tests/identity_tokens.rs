@@ -421,25 +421,25 @@ async fn an_unknown_kid_fetches_once_and_then_waits_out_the_gap() {
     issuer.publish(&[&old, &new]);
     let t = sign(&claims(Kind::Person, Some(NOW)), &new);
     assert_eq!(allowed(d.door.check(&t, HOME, COST)), None, "not held yet");
-    assert_eq!(d.door.token_gate(&t).await, ordo_api::TokenGate::Pass);
+    assert_eq!(d.door.token_gate(&t, "").await, ordo_api::TokenGate::Pass);
     assert_eq!(issuer.hits(), 2, "one fetch for the unknown kid");
     assert_eq!(allowed(d.door.check(&t, HOME, COST)), Some("p_ada".into()));
 
     // Forged kids inside the gap fetch nothing more.
     for seed in 10..20 {
         let f = sign(&claims(Kind::Person, Some(NOW)), &key(seed));
-        d.door.token_gate(&f).await;
+        d.door.token_gate(&f, "").await;
     }
     assert_eq!(issuer.hits(), 2, "at most one fetch per gap");
     d.at(NOW + UNKNOWN_KID_GAP_SECS);
     d.door
-        .token_gate(&sign(&claims(Kind::Person, Some(NOW)), &key(30)))
+        .token_gate(&sign(&claims(Kind::Person, Some(NOW)), &key(30)), "")
         .await;
     assert_eq!(issuer.hits(), 3, "the gap passed");
 
     // A held kid fetches nothing.
     d.at(NOW + 2 * UNKNOWN_KID_GAP_SECS);
-    d.door.token_gate(&t).await;
+    d.door.token_gate(&t, "").await;
     assert_eq!(issuer.hits(), 3);
 }
 
@@ -541,7 +541,7 @@ async fn an_app_token_never_reaches_the_identity_service() {
         },
     );
     assert!(!deployment_token::is_deployment_shape(&app));
-    assert_eq!(d.door.token_gate(&app).await, ordo_api::TokenGate::Pass);
+    assert_eq!(d.door.token_gate(&app, "").await, ordo_api::TokenGate::Pass);
     // The app owner's own op answers as it always has.
     assert_eq!(
         allowed(d.door.check(&app, HOME, APP_OP)),

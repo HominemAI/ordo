@@ -2754,8 +2754,8 @@ impl AccessChecker for SwappableAccess {
         decision
     }
 
-    async fn token_gate(&self, token: &str) -> ordo_api::TokenGate {
-        self.current().token_gate(token).await
+    async fn token_gate(&self, token: &str, op: &str) -> ordo_api::TokenGate {
+        self.current().token_gate(token, op).await
     }
 
     fn token_known(&self, token: &str) -> bool {

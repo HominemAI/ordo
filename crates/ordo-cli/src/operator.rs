@@ -2332,6 +2332,10 @@ async fn apply_once(flags: &Flags) -> Outcome {
         "ordo apply",
         activate,
         &provenance,
+        // No client to other deployments' doors here: a program with a
+        // `peer` block is refused, naming the door path (owner, 2026-11-30,
+        // ask 26: no way a version arrives skips the grant check).
+        None,
     )
     .await
     {

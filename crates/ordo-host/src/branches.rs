@@ -553,6 +553,7 @@ pub async fn apply(
         BRANCH_OP_LABEL,
         false,
         provenance,
+        ops.peer_client.get().map(|c| c.as_ref()),
     )
     .await
     .map_err(BranchRefusal::Apply)?;

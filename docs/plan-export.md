@@ -400,13 +400,30 @@ PR 59's two-replica stacks found 2 gaps after a delete. Fixed 2026-11-30.
 - Where the erasure sweeps the registry row (a tenant on the control
   database), it is written back from the row read before.
 - The tenant catch-up leaves a database whose every tenant is deleted
-  where it is. The database itself is kept: nothing drops it.
+  where it is.
+- The name is cleared from the row (owner, 2026-11-30). Only the id
+  stays, so the id is never reused, and a new tenant may take the name.
+  Lists show an empty name as `(deleted)`.
+- The tenant's own database is dropped (owner, 2026-11-30, built
+  2026-11-30, `tenant_erased`). It waits `ORDO_ERASED_DROP_AFTER_SECS`
+  (60 s) so every replica has stopped serving the tenant. `std.space.delete`
+  tries once; a leader sweep every `ORDO_ERASED_FINISH_SECS` (60 s) retries
+  a drop that failed, and the log names the tenant. A failed drop does not
+  undo the delete. Never dropped: a database a live tenant is in (it goes
+  when the last one is deleted), the deployment's own database, and a
+  tenant's own perimeter. The attachment is released after the drop.
 
 Tests: `exit_ops::a_deleted_space_is_refused_like_an_unknown_one_before_any_refresh`,
 `tenant_delete_replicas`, and
 `routines::a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_heard`,
 `tenant_create::reaping_refuses_a_deleted_tenant_and_keeps_its_database`,
 `tenant_create::a_deleted_tenants_row_is_kept_and_only_a_serving_one_moves`,
+`tenant_create::a_deleted_tenants_database_is_dropped_and_its_name_can_be_taken_again`,
+`tenant_create::a_database_shared_with_a_live_tenant_is_not_dropped`,
+`tenant_create::a_failed_drop_is_retried_by_the_sweep`,
+`tenant_create::the_drop_waits_out_its_grace`,
+`tenant_delete_replicas` (database gone, name cleared, through a real
+server),
 `tenant_forward::a_sweep_leaves_a_deleted_tenants_database_alone`, and the
 `(deleted)` line in `wire_apply`'s `ordo fleet`.
 

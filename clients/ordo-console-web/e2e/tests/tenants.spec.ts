@@ -106,9 +106,11 @@ test('list tenants, create one, pause and resume', async ({ browser }) => {
   await del.getByLabel(/Type the tenant's id/).fill(confirmId);
   await del.getByRole('button', { name: 'Delete for good' }).click();
   await expect(page.getByRole('status')).toContainText('Deleted New Co.');
-  const gone = table.getByRole('row', { name: /New Co/ });
+  const gone = table.getByRole('row', { name: new RegExp(confirmId) });
   await expect(gone).toContainText('Deleted');
   await expect(gone).not.toContainText('Active');
+  // The name is cleared; only the id stays.
+  await expect(gone).not.toContainText('New Co');
 
   // The screen fits a narrow window: one card a tenant.
   await page.setViewportSize({ width: 390, height: 844 });

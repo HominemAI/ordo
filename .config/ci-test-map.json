@@ -557,6 +557,10 @@
     "crates/ordo-host/src/spaces.rs": "all",
     "crates/ordo-host/src/step_door.rs": "all",
     "crates/ordo-host/src/supervisor.rs": "all",
+    "crates/ordo-host/src/tenant_erased.rs": [
+      "tenant_create",
+      "tenant_delete_replicas"
+    ],
     "crates/ordo-host/src/tenant_forward.rs": [
       "marketing_site_app",
       "notes_app",

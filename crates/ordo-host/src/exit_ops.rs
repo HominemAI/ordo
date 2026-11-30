@@ -162,6 +162,10 @@ pub struct ExitOps {
     /// single store — a space with a BYO bucket is erased in its own
     /// bucket, or it is not erased.
     pub stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
+    /// Ends a deleted tenant's own database once its erasure is done
+    /// (`crate::tenant_erased`). `None` is an embedding that drops nothing:
+    /// the database stays, as before the ruling of 2026-11-30.
+    pub finish: Option<Arc<crate::tenant_erased::Finisher>>,
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -881,6 +885,22 @@ impl ExitOps {
                  they follow at their next access refresh"
             );
         }
+        // The tenant's own database is dropped, since nothing in it can be
+        // read (owner, 2026-11-30). A failure undoes nothing: the erasure
+        // stands, and `tenant_erased::DeletedFinisher` tries again.
+        let database = match (&self.finish, &registered) {
+            (Some(f), Some(_)) => match f.finish(space, now).await {
+                Ok(done) => format!("{done:?}"),
+                Err(e) => {
+                    eprintln!(
+                        "space {space}: erased, and its database was not dropped yet ({e}); \
+                         it is tried again by the deleted-tenant sweep"
+                    );
+                    "not dropped yet; tried again".to_string()
+                }
+            },
+            _ => "not dropped".to_string(),
+        };
         // D-S5: objects left in a bucket the tenant owns are recorded
         // beside the erasure itself, one entry per bucket. What it says is
         // Ordo's own act: these were not deleted, and the keys that open
@@ -903,6 +923,7 @@ impl ExitOps {
                 // What versions left behind here, reached with the rest
                 // (`$orphans`, plan-versions.md §2.7).
                 "orphans": erased.orphans,
+                "database": database,
                 "deleted": erased.deleted.iter().map(|(t, n)| json!({
                     "table": t, "rows": n,
                 })).collect::<Vec<_>>(),

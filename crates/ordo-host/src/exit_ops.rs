@@ -827,9 +827,12 @@ impl ExitOps {
         // The registry row as it stands before the erasure, which may sweep
         // it (`tenants::mark_deleted` says when). `None` for a space this
         // deployment never minted, such as one an operator named.
-        let registered = crate::tenants::lookup(&self.pool, space)
-            .await
-            .map_err(|e| store_fault("the tenant registry", e.class(), &e))?;
+        // A deployment with no registry table has nothing to mark.
+        let registered = match crate::tenants::lookup(&self.pool, space).await {
+            Ok(t) => t,
+            Err(e) if e.is_missing_table() => None,
+            Err(e) => return Err(store_fault("the tenant registry", e.class(), &e)),
+        };
         let erased = erase::erase_space(
             &pool,
             &sid,

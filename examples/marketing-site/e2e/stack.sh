@@ -55,6 +55,8 @@ if [ -n "${E2E_S3_ENDPOINT:-}" ]; then
   printf '%s' 'ordo-ci-key' > "$state/credentials/journey-s3/access_key_id"
   printf '%s' 'ordo-ci-secret-not-a-secret' > "$state/credentials/journey-s3/secret_access_key"
   chmod 600 "$state/credentials/journey-s3/"*
+  # The host refuses a group- or world-readable bucket directory at boot.
+  chmod 700 "$state/credentials/journey-s3"
   export ORDO_TENANT_CREDENTIALS=dir ORDO_TENANT_CREDENTIALS_DIR="$state/credentials"
   export ORDO_BLOB_ROUTING=attached ORDO_DEV_UNSAFE_BUCKET_ENDPOINT=1
   export ORDO_TENANT_ATTACH_HOSTS=127.0.0.1

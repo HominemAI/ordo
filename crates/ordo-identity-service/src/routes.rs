@@ -29,7 +29,7 @@
 //! | `GET /deployments`, `POST /deployments`, `POST /deployments/{handle}/end` | bearer, the service's own | the deployments registered here ([`crate::deployments`]) |
 //! | `POST /deployments/{handle}/sign-up` | bearer, the service's own | `{signUp: "invite" \| "open"}`: how people join it |
 //! | `POST /deployments/{handle}/addresses` | bearer, the service's own | `{clientOrigins?, returnUrls?}`: replace either list |
-//! | `POST /deployments/{handle}/consumer-key` | bearer, the service's own or that deployment's | `{consumerKey: "<base64url>" \| null}`: set, replace or remove the public half of its consumer key ([`crate::exchange`]) |
+//! | `POST /deployments/{handle}/consumer-key` | bearer, the service's own; that deployment's for its first key only; or no bearer and `{rotation}`, signed with its key registered now | `{consumerKey: "<base64url>" \| null, overlapSecs?}`: set, replace or remove the public half of its consumer key ([`crate::exchange`]); `{rotation, consumerKey?}` replaces it with the key the statement names; a replaced key stays accepted for `overlapSecs` (at most `ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`, 3600 by default) |
 //! | `GET /deployments/{handle}/members`, `POST /deployments/{handle}/members`, `POST /deployments/{handle}/members/{person}/end` | bearer | a deployment's members |
 //!
 //! A bearer token for a registered deployment reaches that deployment's
@@ -1120,9 +1120,17 @@ async fn deployment_addresses(
 }
 
 /// `{consumerKey: "<base64url>" | null}`: set, replace or remove a
-/// registered deployment's consumer key. The callers that register it, or
-/// an admin of that deployment itself, so a deployment can register its
-/// own key with a token it already holds.
+/// registered deployment's consumer key (G9).
+///
+/// - An admin of the service's own deployment: set, replace or remove it.
+///   The recovery for a lost key.
+/// - An admin of that deployment itself: set it while the service holds
+///   none, so a deployment registers its first key with a token it
+///   already holds. Never replace or remove it, so a stolen token cannot
+///   swap in a key of its own.
+/// - No token, `{rotation}`: a statement signed with the key registered
+///   now, naming the next one ([`Service::key_rotation`]). How a
+///   deployment rotates its key with nobody signing in.
 async fn deployment_consumer_key(
     State(s): State<Service>,
     Path(handle): Path<String>,
@@ -1131,10 +1139,40 @@ async fn deployment_consumer_key(
 ) -> Response {
     respond(
         async {
+            let b = parse(&body)?;
+            if let Some(statement) = b.get("rotation") {
+                let Some(statement) = statement.as_str() else {
+                    return Err(IdentityError::BadRequest(
+                        "`rotation` is the signed key rotation statement, a compact JWT".into(),
+                    ));
+                };
+                let body_key =
+                    match b.get("consumerKey") {
+                        None => None,
+                        Some(Value::String(k)) => Some(k.as_str()),
+                        Some(_) => return Err(IdentityError::BadRequest(
+                            "`consumerKey` beside `rotation` is the new public key, base64url; \
+                             a rotation never removes the key"
+                                .into(),
+                        )),
+                    };
+                let r = s.key_rotation(&handle, statement, body_key).await?;
+                s.set_consumer_key(
+                    crate::people::Actor {
+                        id: &handle,
+                        client: "key-rotation",
+                    },
+                    &handle,
+                    Some(&r.new),
+                    r.overlap_secs,
+                    r.guard,
+                )
+                .await?;
+                return key_answer(&s, &handle, Some(&r.new)).await;
+            }
             let c = caller(&s, &headers).await?;
             may_reach(&s, &c, &handle)?;
             c.may_admin(s.now())?;
-            let b = parse(&body)?;
             let key = match b.get("consumerKey") {
                 Some(Value::Null) => None,
                 Some(Value::String(k)) => Some(deployments::parse_consumer_key(k)?),
@@ -1146,14 +1184,59 @@ async fn deployment_consumer_key(
                     ))
                 }
             };
-            s.set_consumer_key(c.actor(), &handle, key.as_ref()).await?;
-            Ok(Reply::json(json!({
-                "handle": handle,
-                "consumerKey": key.as_ref().map(|k| ordo_identity::webauthn::b64url_encode(k)),
-            })))
+            let overlap = match b.get("overlapSecs") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    IdentityError::BadRequest(
+                        "`overlapSecs` is a whole number of seconds: how long the key this \
+                         replaces stays accepted, at most \
+                         ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS"
+                            .into(),
+                    )
+                })?),
+            };
+            // A home admin's reset is the act for a lost or stolen key, so
+            // the key it replaces stops at once unless `overlapSecs` asks
+            // otherwise (owner, 2026-11-30, ask 23).
+            let overlap = if c.home { overlap.or(Some(0)) } else { overlap };
+            // A deployment's own token sets its first key only.
+            let guard = if c.home {
+                deployments::KeyGuard::Any
+            } else if key.is_none() {
+                return Err(IdentityError::ConsumerKeyHeld {
+                    handle: handle.clone(),
+                    home: s.handle().to_string(),
+                });
+            } else {
+                deployments::KeyGuard::Unset
+            };
+            s.set_consumer_key(c.actor(), &handle, key.as_ref(), overlap, guard)
+                .await?;
+            key_answer(&s, &handle, key.as_ref()).await
         }
         .await,
     )
+}
+
+/// What a consumer key change answers: the key now, and the one it
+/// replaced while that is still accepted.
+async fn key_answer(
+    s: &Service,
+    handle: &str,
+    key: Option<&[u8; 32]>,
+) -> Result<Reply, IdentityError> {
+    let now = s.now();
+    let kept = s.deployment(handle).await?;
+    let previous = kept
+        .as_ref()
+        .and_then(|d| d.previous_key)
+        .filter(|(_, until)| now < *until);
+    Ok(Reply::json(json!({
+        "handle": handle,
+        "consumerKey": key.map(|k| ordo_identity::webauthn::b64url_encode(k)),
+        "previousConsumerKey": previous.map(|(k, _)| ordo_identity::webauthn::b64url_encode(&k)),
+        "previousConsumerKeyUntil": previous.map(|(_, until)| until),
+    })))
 }
 
 /// The service's own token reaches every deployment's members; a

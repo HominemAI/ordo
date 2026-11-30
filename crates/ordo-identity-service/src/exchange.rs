@@ -33,6 +33,10 @@
 //! stores a private key. The public half is registered with the
 //! deployment (`consumerKey`, `deployment add --consumer-key`) or later
 //! (`POST /deployments/{handle}/consumer-key`, `deployment consumer-key`).
+//! A deployment's own token registers its first key only. It replaces the
+//! key with a statement signed by the key registered now
+//! ([`Service::key_rotation`]); the service's own admin replaces a lost one
+//! or removes it (G9).
 //!
 //! # What is refused
 //!
@@ -64,7 +68,7 @@ use crate::audit::{self, Entry};
 use crate::deployments::{self, Registered};
 use crate::error::IdentityError;
 use crate::oidc::{ID_TOKEN_TYP, TOKEN_PATH};
-use crate::secrets::{assertion_jti_hash, mint_secret};
+use crate::secrets::{assertion_jti_hash, mint_secret, rotation_jti_hash};
 use crate::server::Service;
 use crate::store::dep;
 
@@ -272,19 +276,9 @@ impl Service {
         let Some(d) = deployments::get(pool, self.handle(), &claimed).await? else {
             return Err(refused());
         };
-        let Some(public) = d.consumer_key else {
-            return Err(refused());
-        };
-        let jwk = Jwk::parse(&json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": b64url_encode(&public),
-        }))
-        .map_err(|_| refused())?;
-        let verified =
-            jose::verify_with_key(assertion, &jwk, &[Alg::EdDSA]).map_err(|_| refused())?;
-        let c = verified.claims().map_err(|_| refused())?;
         let now = self.now();
+        let verified = verify_consumer(&d.keys_at(now), assertion).ok_or_else(refused)?;
+        let c = verified.claims().map_err(|_| refused())?;
         let text = |k: &str| c.get(k).and_then(Value::as_str);
         let endpoint = format!("{}{TOKEN_PATH}", self.config().public_url());
         let issuer = self.oidc_issuer();
@@ -315,6 +309,101 @@ impl Service {
             return Err(refused());
         }
         Ok(d)
+    }
+
+    /// A deployment's statement that rotates its own consumer key
+    /// (`typ` `ordo-key-rotation+jwt`, G9), once it checks out. Spends its
+    /// `jti`.
+    ///
+    /// Signed with the key registered for `handle` now. The key a rotation
+    /// replaced does not sign one, though it still signs assertions for
+    /// the overlap, so a key on its way out cannot pick the next. The one
+    /// exception changes nothing: a statement naming the key already
+    /// registered, the retry of a rotation that was taken.
+    /// `iss` and `sub` the handle, `aud` this service's issuer, live for at
+    /// most `ORDO_IDENTITY_CLIENT_ASSERTION_SECS`, the new key in
+    /// `consumerKey` and, when the body names one too, the same.
+    pub(crate) async fn key_rotation(
+        &self,
+        handle: &str,
+        statement: &str,
+        body_key: Option<&str>,
+    ) -> Result<Rotation, IdentityError> {
+        let refused = |why: &'static str| IdentityError::KeyRotationRefused {
+            handle: handle.to_string(),
+            why,
+        };
+        let pool = self.store().pool();
+        let Some(d) = deployments::get(pool, self.handle(), handle).await? else {
+            return Err(IdentityError::UnknownDeployment(handle.to_string()));
+        };
+        let Some(current) = d.consumer_key else {
+            return Err(refused(
+                "it has no consumer key registered, so nothing can sign one; register the \
+                 first with a token for its admin (`std.peer.registerKey`)",
+            ));
+        };
+        let now = self.now();
+        let Some(verified) = verify_consumer(&d.keys_at(now), statement) else {
+            return Err(refused(
+                "it is not signed by the consumer key registered for it",
+            ));
+        };
+        let Ok(c) = verified.claims() else {
+            return Err(refused("it is not a claim set"));
+        };
+        let text = |k: &str| c.get(k).and_then(Value::as_str);
+        let new = match text(peer_token::CLAIM_NEW_KEY).map(deployments::parse_consumer_key) {
+            Some(Ok(k)) => k,
+            _ => return Err(refused("it names no new key in `consumerKey`")),
+        };
+        let by_current = verify_consumer(&[current], statement).is_some();
+        let exp = c.get("exp").and_then(Value::as_u64);
+        let jti = text("jti").filter(|j| j.len() <= MAX_JTI);
+        let why = if header_typ(statement).as_deref() != Some(peer_token::TYP_KEY_ROTATION) {
+            "it is not a key rotation statement"
+        } else if !by_current && new != current {
+            "it is signed with a key a rotation replaced, not the one registered now"
+        } else if text("iss") != Some(handle) || text("sub") != Some(handle) {
+            "it is issued by another deployment"
+        } else if !aud_names(c.get("aud"), &[&self.oidc_issuer()]) {
+            "it is addressed to another service"
+        } else if exp.is_none_or(|e| e <= now || e > now + self.config().client_assertion_secs)
+            || c.get("iat")
+                .is_some_and(|i| i.as_u64().is_none_or(|i| i > now))
+        {
+            "it is expired, or lives too long"
+        } else if jti.is_none() {
+            "it has no `jti`"
+        } else if body_key.is_some_and(|b| deployments::parse_consumer_key(b).ok() != Some(new)) {
+            "the body's `consumerKey` is not the key it signs for"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            return Err(refused(why));
+        }
+        let (Some(jti), Some(exp)) = (jti, exp) else {
+            return Err(refused("it has no `jti`"));
+        };
+        let fresh = !pool
+            .rows(&format!(
+                "INSERT INTO client_assertions (deployment, client, jti_hash, expires_at, \
+                 created_at) VALUES ({}, {}, {}, {exp}, {now}) ON CONFLICT DO NOTHING RETURNING 1",
+                sql_lit(self.handle()),
+                sql_lit(&d.handle),
+                sql_lit(&rotation_jti_hash(jti)),
+            ))
+            .await?
+            .is_empty();
+        if !fresh {
+            return Err(refused("it was used before; make a new one"));
+        }
+        Ok(Rotation {
+            new,
+            overlap_secs: c.get(peer_token::CLAIM_OVERLAP).and_then(Value::as_u64),
+            guard: deployments::KeyGuard::Holds(current),
+        })
     }
 
     /// The holder `audience` names: a live registered deployment that is
@@ -399,17 +488,11 @@ impl Service {
         token: &str,
         now: u64,
     ) -> Result<Result<(String, u64), (String, &'static str)>, IdentityError> {
-        let Some(public) = consumer.consumer_key else {
+        let keys = consumer.keys_at(now);
+        if keys.is_empty() {
             return Ok(Err((String::new(), "no consumer key")));
-        };
-        let Ok(jwk) = Jwk::parse(&json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": b64url_encode(&public),
-        })) else {
-            return Ok(Err((String::new(), "no consumer key")));
-        };
-        let Ok(verified) = jose::verify_with_key(token, &jwk, &[Alg::EdDSA]) else {
+        }
+        let Some(verified) = verify_consumer(&keys, token) else {
             return Ok(Err((String::new(), "not signed by the consumer")));
         };
         let Ok(c) = verified.claims() else {
@@ -490,6 +573,15 @@ impl Service {
     }
 }
 
+/// A key rotation that checked out ([`Service::key_rotation`]).
+pub(crate) struct Rotation {
+    pub new: [u8; 32],
+    pub overlap_secs: Option<u64>,
+    /// The key it was signed under: the write goes through only while the
+    /// deployment still holds it.
+    pub guard: deployments::KeyGuard,
+}
+
 /// Parameters this service does not serve, refused by name rather than
 /// ignored: an actor token (the consumer is the actor, proved by its
 /// assertion) and `resource` (name the holder in `audience`).
@@ -553,4 +645,19 @@ pub async fn sweep_assertions(
         ))
         .await?
         .len() as u64)
+}
+
+/// `token` verified under the first of the consumer's accepted keys that
+/// signed it: its current key, or the one a rotation replaced while the
+/// overlap lasts ([`Registered::keys_at`]).
+fn verify_consumer(keys: &[[u8; 32]], token: &str) -> Option<jose::Verified> {
+    keys.iter().find_map(|public| {
+        let jwk = Jwk::parse(&json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": b64url_encode(public),
+        }))
+        .ok()?;
+        jose::verify_with_key(token, &jwk, &[Alg::EdDSA]).ok()
+    })
 }

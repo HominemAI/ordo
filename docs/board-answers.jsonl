@@ -1795,3 +1795,44 @@
 {"seq": 1797, "item": "federation-build-5-choices-from-steps", "ask": 13, "at": "2026-11-26", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 1798, "item": "federation-build-5-choices-from-steps", "ask": 14, "at": "2026-11-26", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 1799, "item": "federation-build-5-choices-from-steps", "ask": 15, "at": "2026-11-26", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1800, "item": "federation-build-5-choices-from-steps", "ask": 4, "at": "2026-11-26T21:30:23Z", "status": "open", "text": "I guess the thought here is that nothing will match, and something could be injected to take its place? Or maybe they made a mistake?\nIf so yes.", "source": "page", "read": true}
+{"seq": 1801, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-26T21:30:30Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1802, "item": "federation-build-5-choices-from-steps", "ask": 4, "at": "2026-11-26", "status": "decided", "text": "I guess the thought here is that nothing will match, and something could be injected to take its place? Or maybe they made a mistake? If so yes. (A grant line with no effect in a version is a plan warning, not a refusal.)", "source": "record", "read": true}
+{"seq": 1803, "item": "federation-build-5-choices-from-steps", "ask": 16, "at": "2026-11-29T04:59:54Z", "status": "open", "text": "Yes.", "source": "page", "read": true}
+{"seq": 1804, "item": "federation-build-5-choices-from-steps", "ask": 17, "at": "2026-11-29T04:59:59Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1805, "item": "federation-build-5-choices-from-steps", "ask": 18, "at": "2026-11-29T05:00:05Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1806, "item": "federation-build-5-choices-from-steps", "ask": 19, "at": "2026-11-29T05:00:09Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1807, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-29T05:00:24Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1808, "item": "federation-build-5-choices-from-steps", "ask": 16, "at": "2026-11-28", "status": "decided", "text": "Yes.", "source": "record", "read": true}
+{"seq": 1809, "item": "federation-build-5-choices-from-steps", "ask": 17, "at": "2026-11-28", "status": "decided", "text": "ok: check the test instance for a stored reader line before upgrading", "source": "record", "read": true}
+{"seq": 1810, "item": "federation-build-5-choices-from-steps", "ask": 18, "at": "2026-11-28", "status": "decided", "text": "ok: Ordo re-registers the consumer key by itself when the index key rotates", "source": "record", "read": true}
+{"seq": 1811, "item": "federation-build-5-choices-from-steps", "ask": 19, "at": "2026-11-28", "status": "decided", "text": "ok: the old key keeps working 1 hour by default", "source": "record", "read": true}
+{"seq": 1812, "item": "federation-build-5-choices-from-steps", "ask": 20, "at": "2026-11-29T08:48:35Z", "status": "open", "text": "Could a key management service manage it. (like aws kms?) That's a pivotal question.", "source": "page", "read": true}
+{"seq": 1813, "item": "versions-remainders-the-build-left-with", "ask": 1, "at": "2026-11-29T08:49:26Z", "status": "open", "text": "It does require a plan but it is released with the whole evolution package", "source": "page", "read": true}
+{"seq": 1814, "item": "versions-remainders-the-build-left-with", "ask": 2, "at": "2026-11-29T08:49:57Z", "status": "open", "text": "yes", "source": "page", "read": true}
+{"seq": 1815, "item": "versions-remainders-the-build-left-with", "ask": 4, "at": "2026-11-29T08:50:25Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1816, "item": "versions-remainders-the-build-left-with", "ask": 3, "at": "2026-11-29T08:50:49Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 1817, "item": "versions-remainders-the-build-left-with", "ask": 5, "at": "2026-11-29T08:52:51Z", "status": "open", "text": "Well I guess the question is that the data being there and the op not working are two separate things, so applying should make it no longer accessible because the ops would be gone, correct? Or well, rather the field would not be provided by the op is your thought? if in a version that no longer has that field in an entity, should not have other ordo referencing that field.\nthoughts?", "source": "page", "read": true}
+{"seq": 1818, "item": "versions-remainders-the-build-left-with", "ask": 1, "at": "2026-11-29", "status": "decided", "text": "It does require a plan but it is released with the whole evolution package", "source": "record", "read": true}
+{"seq": 1819, "item": "versions-remainders-the-build-left-with", "ask": 2, "at": "2026-11-29", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 1820, "item": "versions-remainders-the-build-left-with", "ask": 3, "at": "2026-11-29", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 1821, "item": "versions-remainders-the-build-left-with", "ask": 4, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1822, "item": "versions-remainders-the-build-left-with", "ask": 5, "at": "2026-11-29T09:05:53Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1823, "item": "versions-remainders-the-build-left-with", "ask": 0, "at": "2026-11-29T09:05:56Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1824, "item": "federation-build-5-choices-from-steps", "ask": 21, "at": "2026-11-29T09:06:11Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1825, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-29T09:06:14Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1826, "item": "federation-build-5-choices-from-steps", "ask": 20, "at": "2026-11-29T09:06:48Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1827, "item": "federation-build-5-choices-from-steps", "ask": 20, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1828, "item": "federation-build-5-choices-from-steps", "ask": 21, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1829, "item": "versions-remainders-the-build-left-with", "ask": 5, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1830, "item": "versions-remainders-the-build-left-with", "ask": 6, "at": "2026-11-29T22:34:33Z", "status": "open", "text": "Eli5", "source": "page", "read": true}
+{"seq": 1831, "item": "versions-remainders-the-build-left-with", "ask": 6, "at": "2026-11-29", "status": "decided", "text": "I think currently as described - It would make sense for the new entity to have the same permissions granted and recorded on the log", "source": "record", "read": true}
+{"seq": 1832, "item": "versions-remainders-the-build-left-with", "ask": 8, "at": "2026-11-30T05:55:30Z", "status": "open", "text": "Yes.", "source": "page", "read": true}
+{"seq": 1833, "item": "versions-remainders-the-build-left-with", "ask": 7, "at": "2026-11-30T05:55:41Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 1834, "item": "versions-remainders-the-build-left-with", "ask": 0, "at": "2026-11-30T05:55:50Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1835, "item": "federation-build-5-choices-from-steps", "ask": 22, "at": "2026-11-30T05:56:02Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1836, "item": "federation-build-5-choices-from-steps", "ask": 23, "at": "2026-11-30T05:56:08Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1837, "item": "federation-build-5-choices-from-steps", "ask": 22, "at": "2026-11-30", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1838, "item": "federation-build-5-choices-from-steps", "ask": 23, "at": "2026-11-30", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1839, "item": "versions-remainders-the-build-left-with", "ask": 7, "at": "2026-11-30", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 1840, "item": "versions-remainders-the-build-left-with", "ask": 8, "at": "2026-11-30", "status": "decided", "text": "Yes.", "source": "record", "read": true}

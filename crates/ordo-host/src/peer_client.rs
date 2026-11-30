@@ -12,7 +12,10 @@
 //!   ([`consumer_key_from_custody`]), so no person makes or copies a key.
 //!   Only its public half leaves: [`PeerClient::register_key`] registers it
 //!   at the identity service with a token for this deployment's own admin
-//!   (`POST /deployments/{handle}/consumer-key`, step G2).
+//!   (`POST /deployments/{handle}/consumer-key`, step G2), the first time
+//!   only. [`PeerClient::rotate_key`] and [`PeerClient::follow_index_key`]
+//!   replace it with a statement signed by the key registered now, with
+//!   no token (G9).
 //! - Signs a fresh client assertion (RFC 7523) for each token it asks for,
 //!   and asks the service's token endpoint for a token addressed to the
 //!   holder: as itself (`client_credentials`) or on behalf of a person (RFC
@@ -43,7 +46,8 @@
 //! turns it into a refusal line; a door op into an [`ExecError`].
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
@@ -106,10 +110,22 @@ pub fn consumer_key_from_custody(
     home: &str,
     handle: &str,
 ) -> Result<SigningKey, ordo_crypto::KeyError> {
+    consumer_key_version(keys, home, handle, 1)
+}
+
+/// The consumer key of label version `version` (`v1`, `v2`, ...): a
+/// rotation bumps the version and needs no new index key
+/// ([`crate::peer_key`]).
+pub fn consumer_key_version(
+    keys: &dyn ordo_crypto::KeyProvider,
+    home: &str,
+    handle: &str,
+    version: u32,
+) -> Result<SigningKey, ordo_crypto::KeyError> {
     let seed = keys.blind_index(
         &ordo_crypto::SpaceId(home.to_string()),
         "$consumerkey",
-        "v1",
+        &crate::peer_key::label(version),
         ordo_crypto::BlindValue::Text(handle),
     )?;
     Ok(peer_token::consumer_key(&seed, handle))
@@ -157,6 +173,15 @@ pub enum PeerClientError {
     /// The identity service refused to register the key: the token is not
     /// this deployment's admin's, or holds no fresh touch.
     RegistrationRefused { status: u16, message: String },
+    /// The identity service holds a consumer key this deployment no longer
+    /// derives (the home space's index key changed and the old key did not
+    /// sign the new one), and a deployment's token does not replace a held
+    /// key. `held` is the service's key, `public` the one derived now.
+    KeyLost {
+        handle: String,
+        held: String,
+        public: String,
+    },
     /// An answer that is not what the protocol promises.
     Answer { what: String, why: String },
     /// The key could not be derived from custody.
@@ -171,6 +196,7 @@ impl PeerClientError {
             PeerClientError::HolderRefused { status, .. } if *status == 429 => Action::Retry,
             PeerClientError::Setting { .. }
             | PeerClientError::KeyNotRegistered { .. }
+            | PeerClientError::KeyLost { .. }
             | PeerClientError::Custody(_) => Action::FixInput,
             PeerClientError::TokenRefused { .. }
             | PeerClientError::HolderRefused { .. }
@@ -228,7 +254,22 @@ impl fmt::Display for PeerClientError {
             PeerClientError::RegistrationRefused { status, message } => write!(
                 f,
                 "the identity service did not register the consumer key ({status}): {message}. \
-                 Fix: give a token for an admin of this deployment, signed in a moment ago"
+                 Fix: what the service names; the first registration takes a token for an \
+                 admin of this deployment, signed in a moment ago"
+            ),
+            PeerClientError::KeyLost {
+                handle,
+                held,
+                public,
+            } => write!(
+                f,
+                "the identity service holds consumer key {held} for `{handle}`, which this \
+                 deployment no longer derives: the home space's index key changed and the old \
+                 key did not sign the new one, and a token for `{handle}` does not replace a \
+                 held key. Fix: an admin of the identity service's own deployment replaces it \
+                 (`ordo-identity-service deployment consumer-key {handle} {public}`). The \
+                 command that rotates the index key signs the new key with the old one, so \
+                 this is not needed after it"
             ),
             PeerClientError::Answer { what, why } => write!(f, "{what} answered {why}"),
             PeerClientError::Custody(why) => write!(
@@ -351,9 +392,45 @@ pub use ordo_api::OpKind as Method;
 pub struct PeerClient {
     service: Result<ServiceSettings, PeerClientError>,
     timeout: Result<Duration, PeerClientError>,
-    key: SigningKey,
+    /// The label version and the key derived under it.
+    key: RwLock<(u32, SigningKey)>,
+    /// Where the version is kept, and how a version becomes a key: set by
+    /// [`PeerClient::with_custody`].
+    custody: OnceLock<Custody>,
+    /// When the stored version was last looked at, in seconds.
+    synced: AtomicU64,
     var: Settings,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+/// How a node learns of a rotation another node made: it looks at the
+/// stored version at most this often, in seconds.
+pub const KEY_SYNC_SECS: u64 = 15;
+
+/// Derives the key of a label version.
+pub type Derive = Arc<dyn Fn(u32) -> Result<SigningKey, String> + Send + Sync>;
+
+struct Custody {
+    store: Arc<crate::peer_key::KeyStore>,
+    derive: Derive,
+}
+
+/// What a rotation did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rotated {
+    pub version: u32,
+    pub public: String,
+    /// The key it replaced, still accepted until the overlap ends.
+    pub previous: String,
+}
+
+/// What a registration did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    pub public: String,
+    /// The key the service held before, when it was another: the home
+    /// space's index key changed. Still accepted until the overlap ends.
+    pub replaced: Option<String>,
 }
 
 impl fmt::Debug for PeerClient {
@@ -375,7 +452,9 @@ impl PeerClient {
         PeerClient {
             service: ServiceSettings::from_vars(&*var),
             timeout: timeout_from(&*var),
-            key,
+            key: RwLock::new((1, key)),
+            custody: OnceLock::new(),
+            synced: AtomicU64::new(0),
             var,
             now,
         }
@@ -397,7 +476,78 @@ impl PeerClient {
 
     /// The consumer key's public half, as the service registers it.
     pub fn public_key(&self) -> String {
-        peer_token::public_text(&self.key.verifying_key())
+        peer_token::public_text(&self.signing_key().verifying_key())
+    }
+
+    fn signing_key(&self) -> SigningKey {
+        self.key.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    /// The label version this node signs with now.
+    pub fn key_version(&self) -> u32 {
+        self.key.read().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Keep the key's version in `store`, and derive a version's key with
+    /// `derive`, so a rotation persists and every node takes it up
+    /// ([`PeerClient::sync_key`]). The version stored now becomes this
+    /// node's key at once.
+    pub async fn with_custody(
+        &self,
+        store: Arc<crate::peer_key::KeyStore>,
+        derive: Derive,
+    ) -> Result<(), PeerClientError> {
+        let _ = self.custody.set(Custody { store, derive });
+        self.sync_key_now().await
+    }
+
+    /// Take up the stored version when another node rotated: looked at
+    /// every [`KEY_SYNC_SECS`] seconds, never more often.
+    async fn sync_key(&self) {
+        let now = (self.now)();
+        let last = self.synced.load(Ordering::Relaxed);
+        if self.custody.get().is_none() || (last != 0 && now < last + KEY_SYNC_SECS) {
+            return;
+        }
+        self.synced.store(now, Ordering::Relaxed);
+        // A store that cannot be read leaves the key this node has.
+        let _ = self.sync_key_now().await;
+    }
+
+    async fn sync_key_now(&self) -> Result<(), PeerClientError> {
+        let Some(c) = self.custody.get() else {
+            return Ok(());
+        };
+        let record = c.store.load().await.map_err(store_error)?;
+        if record.version != self.key_version() {
+            let key = (c.derive)(record.version).map_err(PeerClientError::Custody)?;
+            *self.key.write().unwrap_or_else(|e| e.into_inner()) = (record.version, key);
+        }
+        Ok(())
+    }
+
+    /// What the identity service was last given, against this node's key.
+    /// Only a deployment with its custody wired can say.
+    pub async fn key_state(&self) -> Result<crate::peer_key::KeyState, PeerClientError> {
+        let public = self.public_key();
+        let Some(c) = self.custody.get() else {
+            return Ok(crate::peer_key::KeyState {
+                version: self.key_version(),
+                public,
+                registered: false,
+                registered_at: 0,
+                replaces: None,
+            });
+        };
+        let record = c.store.load().await.map_err(store_error)?;
+        let registered = record.registered.as_deref() == Some(public.as_str());
+        Ok(crate::peer_key::KeyState {
+            version: self.key_version(),
+            registered,
+            registered_at: record.registered_at,
+            replaces: record.registered.filter(|_| !registered),
+            public,
+        })
     }
 
     /// The holder the nickname `peer` names, from its settings.
@@ -463,27 +613,166 @@ impl PeerClient {
 
     /// Register this deployment's consumer key at the identity service,
     /// with `admin_token`: a token for an admin of this deployment, which
-    /// the service takes for its own registration (step G2). Replaces a key
-    /// registered before.
-    pub async fn register_key(&self, admin_token: &str) -> Result<String, PeerClientError> {
+    /// the service takes for its own registration (step G2). Registering
+    /// the key the service already holds changes nothing there. What it was
+    /// given is kept ([`crate::peer_key`]), so a plan can say so.
+    ///
+    /// The token sets the first key only: the service refuses it for a
+    /// deployment that holds one (G9). So when the home space's index key
+    /// changed and the key derived now is not the one the service holds,
+    /// this refuses before asking ([`PeerClientError::KeyLost`]), naming
+    /// the home reset. [`PeerClient::follow_index_key`] is what keeps a
+    /// planned index-key rotation from getting there.
+    pub async fn register_key(&self, admin_token: &str) -> Result<Registered, PeerClientError> {
+        self.sync_key_now().await?;
+        let public = self.public_key();
+        if let Some(c) = self.custody.get() {
+            if let Some(held) = c
+                .store
+                .load()
+                .await
+                .map_err(store_error)?
+                .registered
+                .filter(|r| *r != public)
+            {
+                return Err(PeerClientError::KeyLost {
+                    handle: self.service()?.handle.clone(),
+                    held,
+                    public,
+                });
+            }
+        }
+        self.post_key(Some(admin_token), json!({ "consumerKey": public }))
+            .await?;
+        self.keep_registered(&public).await?;
+        Ok(Registered {
+            public,
+            replaced: None,
+        })
+    }
+
+    /// Move to `next`, the consumer key the home space's new index key
+    /// derives at the same version: called by the command that rotates the
+    /// index key, which holds both, before this node's key is swapped. The
+    /// key this node signs with now signs the new one in, so no token is
+    /// needed, and the old one stays accepted for the overlap
+    /// (`ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`), so peer calls hold.
+    pub async fn follow_index_key(&self, next: SigningKey) -> Result<Registered, PeerClientError> {
+        self.sync_key_now().await?;
+        let replaced = self.public_key();
+        let public = peer_token::public_text(&next.verifying_key());
+        self.post_rotation(&public, None).await?;
+        let version = self.key_version();
+        *self.key.write().unwrap_or_else(|e| e.into_inner()) = (version, next);
+        self.keep_registered(&public).await?;
+        Ok(Registered {
+            replaced: Some(replaced).filter(|r| *r != public),
+            public,
+        })
+    }
+
+    /// Rotate the consumer key: bump its label version, register the new
+    /// public key with a statement signed by the key registered now, and
+    /// keep the old one accepted for `overlap_secs` (the service's default
+    /// with `None`, never more than its setting). No token: a stolen one
+    /// cannot rotate it. Asked again after a failure part way, it registers
+    /// the same new key.
+    pub async fn rotate_key(&self, overlap_secs: Option<u64>) -> Result<Rotated, PeerClientError> {
+        let Some(c) = self.custody.get() else {
+            return Err(PeerClientError::Custody(
+                "this node keeps no record of the consumer key's version, so it cannot rotate it"
+                    .into(),
+            ));
+        };
+        self.sync_key_now().await?;
+        let record = c.store.load().await.map_err(store_error)?;
+        // The key the service holds now: the stored one, or the one this
+        // node signs with when nothing was stored yet.
+        let previous = record
+            .registered
+            .clone()
+            .unwrap_or_else(|| self.public_key());
+        let version = record.version + 1;
+        let key = (c.derive)(version).map_err(PeerClientError::Custody)?;
+        let public = peer_token::public_text(&key.verifying_key());
+        self.post_rotation(&public, overlap_secs).await?;
+        c.store
+            .save(&crate::peer_key::KeyRecord {
+                version,
+                registered: Some(public.clone()),
+                registered_at: (self.now)(),
+            })
+            .await
+            .map_err(store_error)?;
+        *self.key.write().unwrap_or_else(|e| e.into_inner()) = (version, key);
+        Ok(Rotated {
+            version,
+            public,
+            previous,
+        })
+    }
+
+    async fn keep_registered(&self, public: &str) -> Result<(), PeerClientError> {
+        let Some(c) = self.custody.get() else {
+            return Ok(());
+        };
+        c.store
+            .save(&crate::peer_key::KeyRecord {
+                version: self.key_version(),
+                registered: Some(public.to_string()),
+                registered_at: (self.now)(),
+            })
+            .await
+            .map_err(store_error)
+    }
+
+    /// Register `public` in place of the key the service holds now, with a
+    /// statement signed by the key this node signs with (G9).
+    async fn post_rotation(
+        &self,
+        public: &str,
+        overlap_secs: Option<u64>,
+    ) -> Result<Value, PeerClientError> {
+        let s = self.service()?;
+        let now = (self.now)();
+        let mut jti = [0u8; 16];
+        ordo_crypto::fill_random(&mut jti);
+        let statement = peer_token::key_rotation(
+            &s.handle,
+            &s.issuer,
+            public,
+            overlap_secs,
+            &self.signing_key(),
+            now,
+            now + ASSERTION_SECS,
+            &ordo_identity::webauthn::b64url_encode(&jti),
+        );
+        self.post_key(
+            None,
+            json!({ "rotation": statement, "consumerKey": public }),
+        )
+        .await
+    }
+
+    async fn post_key(&self, bearer: Option<&str>, body: Value) -> Result<Value, PeerClientError> {
         let s = self.service()?;
         let path = format!("{}/deployments/{}/consumer-key", s.url.prefix, s.handle);
-        let body = json!({ "consumerKey": self.public_key() }).to_string();
+        let mut headers = vec![("content-type".into(), "application/json".into())];
+        if let Some(t) = bearer {
+            headers.push(("authorization".into(), format!("Bearer {t}")));
+        }
         let (status, answer) = send(
             self.timeout(),
             &s.url,
             "POST",
             &path,
-            vec![
-                ("authorization".into(), format!("Bearer {admin_token}")),
-                ("content-type".into(), "application/json".into()),
-            ],
-            Some(body.into_bytes()),
+            headers,
+            Some(body.to_string().into_bytes()),
             "the identity service",
         )
         .await?;
         match status {
-            200 => Ok(self.public_key()),
+            200 => Ok(serde_json::from_slice(&answer).unwrap_or(Value::Null)),
             s if s >= 500 => Err(PeerClientError::Unreachable {
                 what: format!("the identity service at {}", self.service()?.url.display()),
                 cause: format!("it answered {s}"),
@@ -506,13 +795,15 @@ impl PeerClient {
         chain: &[String],
     ) -> Result<String, PeerClientError> {
         let s = self.service()?;
+        self.sync_key().await;
+        let key = self.signing_key();
         let now = (self.now)();
         let mut jti = [0u8; 16];
         ordo_crypto::fill_random(&mut jti);
         let assertion = peer_token::client_assertion(
             &s.handle,
             &s.issuer,
-            &self.key,
+            &key,
             now,
             now + ASSERTION_SECS,
             &ordo_identity::webauthn::b64url_encode(&jti),
@@ -536,7 +827,7 @@ impl PeerClient {
                     &s.handle,
                     &s.issuer,
                     subject,
-                    &self.key,
+                    &key,
                     now,
                     now + ASSERTION_SECS,
                 );
@@ -814,6 +1105,13 @@ impl HolderGrant {
 
 /// [`TIMEOUT_ENV`], or the default when unset. Anything but a whole number
 /// of seconds from 1 is a setting error naming it.
+fn store_error(e: ordo_exec::PoolError) -> PeerClientError {
+    PeerClientError::Unreachable {
+        what: "the control database, which keeps the consumer key's version".into(),
+        cause: e.to_string(),
+    }
+}
+
 fn timeout_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Duration, PeerClientError> {
     match var(TIMEOUT_ENV).map(|v| v.trim().to_string()) {
         None => Ok(Duration::from_secs(DEFAULT_TIMEOUT_SECS)),

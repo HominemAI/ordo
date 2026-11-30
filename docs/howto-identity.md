@@ -673,11 +673,32 @@ ordo-identity-service deployment consumer-key notes <public key>
 ```
 
 Or give it at registration, `deployment add notes ... --consumer-key
-<public key>`, or `"consumerKey"` in `POST /deployments`. An admin of the
-deployment may also set it with the deployment token they hold, `POST
-/deployments/notes/consumer-key` with `{"consumerKey": "<public key>"}`.
-Setting a new key rotates it. `--none`, or `null`, removes it, and the
+<public key>`, or `"consumerKey"` in `POST /deployments`. Registering a
+deployment again keeps the key it held. An admin of the deployment may set
+its first key with the deployment token they hold, `POST
+/deployments/notes/consumer-key` with `{"consumerKey": "<public key>"}`,
+while the service holds none. That token never replaces or removes a key
+(`consumer_key_held`). An admin of the service's own deployment does both:
+setting a new key replaces it, `--none`, or `null`, removes it, and the
 deployment can then call no one. `deployment list` shows which have one.
+
+A deployment rotates its key with no token: `POST
+/deployments/notes/consumer-key` with `{"rotation": "<statement>"}`. The
+statement is an EdDSA JWT, header `typ` `ordo-key-rotation+jwt`, with `iss`
+and `sub` the handle, `aud` the issuer, a `jti` used once, an `exp` at most
+`ORDO_IDENTITY_CLIENT_ASSERTION_SECS` away, the new public key in
+`consumerKey` and optionally `overlapSecs`. It is signed with the key
+registered now; the key a rotation replaced is refused
+(`key_rotation_refused`). A deployment running Ordo does all this with
+`ordo apply` and `ordo peers rotate-key`. A rotation keeps the key it
+replaces accepted for an overlap,
+`ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`, 3600 by default. The body may
+carry `"overlapSecs": <n>` for a shorter one, 0 for none. The answer names
+`previousConsumerKey` and `previousConsumerKeyUntil` while one is kept.
+A home admin's reset, by the command line above or by this route with the
+service's own token, is the act for a lost or stolen key, so the key it
+replaces stops at once. `--overlap-secs <n>` on the command, or
+`overlapSecs` in the body, keeps it for a lost one (owner, 2026-11-30).
 
 At `POST /oidc/token`, with a client assertion
 (`client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`,

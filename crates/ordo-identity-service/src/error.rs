@@ -164,6 +164,14 @@ pub enum IdentityError {
     /// key registered for it; or it has none registered. One answer for
     /// all, naming the client the request claimed.
     ClientAssertionRefused(String),
+    /// A token for a registered deployment tried to replace or remove the
+    /// consumer key the service already holds for it. Only a rotation
+    /// signed with that key, or the service's own admin, does (G9).
+    ConsumerKeyHeld { handle: String, home: String },
+    /// A key rotation statement did not check out: not signed with the key
+    /// registered now, for another deployment or service, expired, spent
+    /// before, or naming another key than the body. Says which.
+    KeyRotationRefused { handle: String, why: &'static str },
     /// Federation: the person's token is not one this consumer may
     /// exchange: unknown, expired, foreign, not an ID token, issued to
     /// another client, or its person is no longer a member. One answer.
@@ -280,6 +288,8 @@ impl IdentityError {
             IdentityError::GrantRefused => "invalid_grant",
             IdentityError::UnsupportedGrant(_) => "unsupported_grant_type",
             IdentityError::ClientAssertionRefused(_) => "invalid_client",
+            IdentityError::ConsumerKeyHeld { .. } => "consumer_key_held",
+            IdentityError::KeyRotationRefused { .. } => "key_rotation_refused",
             IdentityError::SubjectRefused => "invalid_grant",
             IdentityError::TargetRefused(_) => "invalid_target",
             IdentityError::BadRequest(_) => "bad_request",
@@ -337,7 +347,9 @@ impl IdentityError {
             | IdentityError::UnsupportedGrant(_) => StatusCode::BAD_REQUEST,
             IdentityError::UnknownClient(_)
             | IdentityError::ClientSecretRefused
-            | IdentityError::ClientAssertionRefused(_) => StatusCode::UNAUTHORIZED,
+            | IdentityError::ClientAssertionRefused(_)
+            | IdentityError::KeyRotationRefused { .. } => StatusCode::UNAUTHORIZED,
+            IdentityError::ConsumerKeyHeld { .. } => StatusCode::FORBIDDEN,
         }
     }
 }
@@ -511,6 +523,23 @@ impl fmt::Display for IdentityError {
                  consumer key, made just now, for this token endpoint, used once. If it has \
                  no consumer key registered, or a different one, register its public half \
                  (`ordo-identity-service deployment consumer-key {client} <key>`)"
+            ),
+            IdentityError::ConsumerKeyHeld { handle, home } => write!(
+                f,
+                "`{handle}` already has a consumer key registered, and a token for it does not \
+                 replace or remove it. The deployment rotates it with a statement signed by \
+                 that key (`ordo peers rotate-key`); a lost key is replaced, or removed, by an \
+                 admin of the identity service's own deployment `{home}` \
+                 (`ordo-identity-service deployment consumer-key {handle} <key>|--none`)"
+            ),
+            IdentityError::KeyRotationRefused { handle, why } => write!(
+                f,
+                "the key rotation for `{handle}` was refused: {why}. Sign it with the consumer \
+                 key registered now, not one a rotation replaced, name the new key in \
+                 `consumerKey`, address it to this service's issuer, and send it once, made \
+                 just now (`ordo peers rotate-key` does all of this). A deployment that lost \
+                 its key has an admin of the identity service's own deployment replace it \
+                 (`ordo-identity-service deployment consumer-key {handle} <key>`)"
             ),
             IdentityError::SubjectRefused => f.write_str(
                 "this subject token does not work: send the person's ID token this service \

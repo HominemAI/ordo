@@ -7,7 +7,7 @@
 //! | `deployment add <handle> [--origin <origin>]... [--return <url>]... [--sign-up invite\|open]` | register a deployment that signs in here (`crate::deployments`): a console's origin with `--origin`, an app's callback with `--return` alone; sign-up is by invite unless `open` |
 //! | `deployment set <handle> [--origin <origin>]... [--no-origins] [--return <url>]...` | replace its client origins, its return URLs, or both |
 //! | `deployment sign-up <handle> invite\|open` | change how people join it |
-//! | `deployment consumer-key <handle> <key>\|--none` | set, replace or remove the public half of its consumer key, which lets it call another deployment (`crate::exchange`); `deployment add` takes it too, as `--consumer-key <key>` |
+//! | `deployment consumer-key <handle> <key>\|--none [--overlap-secs <n>]` | set, replace or remove the public half of its consumer key (a replaced key stops at once unless `--overlap-secs` keeps it), which lets it call another deployment (`crate::exchange`); `deployment add` takes it too, as `--consumer-key <key>` |
 //! | `deployment list` | the registered deployments, with their sign-up mode |
 //! | `deployment end <handle>` | no new token for it |
 //! | `member add <handle> <person>`, `member end <handle> <person>`, `member list <handle>` | who may hold a deployment's tokens |
@@ -23,6 +23,7 @@ use ordo_commandlog::CheckpointVerifier;
 use ordo_identity::webauthn::b64url_decode;
 
 use crate::audit;
+use crate::deployments::KeyGuard;
 use crate::people::Actor;
 use crate::server::Service;
 
@@ -42,7 +43,7 @@ const USAGE: &str = "usage: ordo-identity-service [invite [--label <text>] [--ro
                      | rotate-keys [--now] | audit verify [--key <kid>:<x>]... \
                      | deployment add <handle> [--origin <origin>]... [--return <url>]... \
                      [--sign-up invite|open] [--consumer-key <key>] \
-                     | deployment consumer-key <handle> <key>|--none | deployment set <handle> [--origin <origin>]... \
+                     | deployment consumer-key <handle> <key>|--none [--overlap-secs <n>] | deployment set <handle> [--origin <origin>]... \
                      [--no-origins] [--return <url>]... | deployment sign-up <handle> invite|open \
                      | deployment list | deployment end <handle> \
                      | member add|end <handle> <person> | member list <handle> | people]";
@@ -280,7 +281,19 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                 } else {
                     Some(crate::deployments::parse_consumer_key(given).map_err(|e| e.to_string())?)
                 };
-                svc.set_consumer_key(actor, handle, key.as_ref())
+                // A reset is the act for a lost or stolen key: the key it
+                // replaces stops at once unless `--overlap-secs` keeps it
+                // (owner, 2026-11-30, ask 23).
+                let overlap = match flag(args, "--overlap-secs")? {
+                    None => 0,
+                    Some(n) => n.parse::<u64>().map_err(|_| {
+                        "`--overlap-secs` is a whole number of seconds: how long the key \
+                         this replaces stays accepted, at most \
+                         ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS"
+                            .to_string()
+                    })?,
+                };
+                svc.set_consumer_key(actor, handle, key.as_ref(), Some(overlap), KeyGuard::Any)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(match key {

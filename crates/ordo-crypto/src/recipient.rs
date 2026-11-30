@@ -215,6 +215,33 @@ mod tests {
         assert!(RecipientPublic::parse(&"zz".repeat(32)).is_err());
     }
 
+    fn unhex(h: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    /// RFC 7748 sections 5.2 and 6.1. A curve library upgrade that moved
+    /// these would move every recipient public key and shared secret.
+    #[test]
+    fn x25519_matches_the_rfc_7748_vectors() {
+        let scalar = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let u = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        assert_eq!(
+            MontgomeryPoint(u).mul_clamped(scalar).to_bytes(),
+            unhex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        );
+        let alice = RecipientSecret::from_bytes(unhex(
+            "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+        ));
+        assert_eq!(
+            alice.public().hex(),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
+    }
+
     #[test]
     fn a_secret_round_trips_through_its_bytes() {
         let s = RecipientSecret::generate();

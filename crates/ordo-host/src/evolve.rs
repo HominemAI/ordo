@@ -787,11 +787,14 @@ pub async fn render_stored(
         }
     }
     if options.one_way
-        && !changes.iter().any(|c| {
-            matches!(
-                c,
-                Change::MapFields { .. } | Change::MoveFields { merge: false, .. }
-            )
+        && !changes.iter().any(|c| match c {
+            Change::MapFields { .. } | Change::MoveFields { merge: false, .. } => true,
+            // A merge through a link that is not unique is one way: its
+            // rule names a pick.
+            Change::MoveFields {
+                from, merge: true, ..
+            } => !options.rules_for(from).is_empty(),
+            _ => false,
         })
     {
         return Err(EvolveRefusal::Options(format!(
@@ -1387,6 +1390,9 @@ fn fix_for(c: &Change, class: &str) -> String {
         (Change::SplitEntity { entity, .. }, "split_entity_acl") => {
             format!("drop `acl` and the tree from `{entity}`: it takes its access from its link")
         }
+        (Change::SplitEntity { entity, from, .. }, "split_acl_level") => {
+            format!("declare every level of `{from}`'s `acl` on `{entity}`, each at the same place")
+        }
         (Change::SplitEntity { .. }, "split_needs_stored_plan")
         | (Change::MoveFields { .. }, "move_needs_stored_plan") => {
             "store the version with `ordo apply --no-activate`, then move tenants with \
@@ -1419,9 +1425,13 @@ fn fix_for(c: &Change, class: &str) -> String {
             "move the fields of `{from}` as they are, every one of them for a merge, and change \
              them in the next version"
         ),
-        (Change::MoveFields { from, .. }, "move_sealed" | "move_ref_not_built") => format!(
-            "keep sealed, file and link fields in `{from}`; add them to the other entity as new \
-             fields and fill them with an op"
+        (Change::MoveFields { from, .. }, "move_sealed") => format!(
+            "keep sealed and file fields in `{from}`; add them to the other entity as new fields \
+             and fill them with an op"
+        ),
+        (Change::MoveFields { from, .. }, "move_ref_owned") => format!(
+            "declare the link in `{from}` as not owned in a version before this one, then move \
+             it; or keep it in `{from}`"
         ),
         (Change::MoveFields { entity, .. }, "move_default_required") => format!(
             "give each moved field a default in `{entity}`, or make it optional, and give a \
@@ -1673,18 +1683,30 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
         // An entity split read backwards: the whole kept the moved columns,
         // kept current by both versions, so the split leaves `$renames` and
         // the part goes.
-        Change::SplitEntity { entity, from, .. } => (
-            vec![
+        // A part with `acl` of its own: its access rows, the grants copied
+        // to it among them, go with it.
+        Change::SplitEntity { entity, from, .. } => {
+            let mut out = vec![
                 format!("{};", ordo_exec::overlay::RENAMES_DDL),
                 format!(
                     "DELETE FROM \"$renames\" WHERE \"entity\" = '{}' AND \"from\" = '{}';",
                     entity.replace('\'', "''"),
                     from.replace('\'', "''")
                 ),
-                format!("DROP TABLE {};", q(entity)),
-            ],
-            Some("the split read backwards: the whole kept the moved columns and both versions kept them current, and the part goes".into()),
-        ),
+            ];
+            let mut note = "the split read backwards: the whole kept the moved columns and both \
+                            versions kept them current, and the part goes"
+                .to_string();
+            if y.schema.native(entity).is_some_and(|e| e.acl_levels.is_some()) {
+                out.push(format!(
+                    "DROP TABLE IF EXISTS {};",
+                    q(&format!("{entity}Access"))
+                ));
+                note.push_str(", with its access rows");
+            }
+            out.push(format!("DROP TABLE {};", q(entity)));
+            (out, Some(note))
+        }
         Change::ChangePlaces { .. } | Change::ChangeType { .. } => (
             Vec::new(),
             Some("the reverse is the stored plan from the later version back, with the same option".into()),

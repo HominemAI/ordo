@@ -22,7 +22,10 @@
 //! - lifetimes are the settings', and a token on behalf of a person never
 //!   outlives the person's own;
 //! - the consumer key is set at registration, by the route, by the
-//!   deployment's own admin, never by another deployment's.
+//!   deployment's own admin while it holds none, never by another
+//!   deployment's; once held, only the service's own admin or a rotation
+//!   signed with the key registered now replaces it (G9), and registering
+//!   the deployment again keeps it.
 //!
 //! A regression looks like a token for a consumer that did not sign, an
 //! assertion that works twice, a token that names a person the consumer
@@ -791,10 +794,97 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     assert_eq!(v["consumerKey"], public.as_str());
     let (st, _) = as_itself(&h, &assertion(&h, "viewer", &viewer, "k-2"), "notes").await;
     assert_eq!(st, StatusCode::OK);
+    // The same key again changes nothing and is not refused.
+    let (st, v) = h
+        .bearer(
+            "POST",
+            "/deployments/viewer/consumer-key",
+            &viewer_admin,
+            json!({ "consumerKey": public }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Once it holds a key, the deployment's own token neither replaces nor
+    // removes it: a stolen token cannot swap in a key of its own. The
+    // refusal names the rotation and the home reset.
+    let thief =
+        peer_token::public_text(&peer_token::consumer_key(&[3; 32], "viewer").verifying_key());
+    for body in [
+        json!({ "consumerKey": thief }),
+        json!({ "consumerKey": null }),
+    ] {
+        let (st, v) = h
+            .bearer(
+                "POST",
+                "/deployments/viewer/consumer-key",
+                &viewer_admin,
+                body,
+            )
+            .await;
+        assert_eq!(
+            (st, v["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("consumer_key_held")),
+            "{v}"
+        );
+        let m = v["message"].as_str().unwrap();
+        assert!(m.contains("ordo peers rotate-key"), "{m}");
+        assert!(m.contains("deployment consumer-key viewer"), "{m}");
+    }
+    let (st, _) = as_itself(&h, &assertion(&h, "viewer", &viewer, "k-2b"), "notes").await;
+    assert_eq!(st, StatusCode::OK, "the key it held still signs");
+
+    // An admin of the service's own deployment replaces it: the recovery
+    // for a lost key. Then back again, for what follows.
+    let home = token_for(CONSOLE, AUD).await;
+    let lost = peer_token::consumer_key(&[4; 32], "viewer");
+    let lost_public = peer_token::public_text(&lost.verifying_key());
+    let (st, v) = h
+        .bearer(
+            "POST",
+            "/deployments/viewer/consumer-key",
+            &home,
+            json!({ "consumerKey": lost_public, "overlapSecs": 0 }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, _) = as_itself(&h, &assertion(&h, "viewer", &lost, "k-2c"), "notes").await;
+    assert_eq!(st, StatusCode::OK, "the replaced key signs");
+    let (st, v) = h
+        .bearer(
+            "POST",
+            "/deployments/viewer/consumer-key",
+            &home,
+            json!({ "consumerKey": public }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // A home reset asks for no overlap and the key it replaced stops at
+    // once: it is the act for a stolen key (owner, 2026-11-30, ask 23).
+    refused(
+        as_itself(&h, &assertion(&h, "viewer", &lost, "k-2d"), "notes").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+    );
+    // The host command refuses an overlap that is not a number, by name.
+    let (code, out) = ordo_identity_service::commands::run(
+        &h.svc,
+        &[
+            "deployment".into(),
+            "consumer-key".into(),
+            "viewer".into(),
+            public.clone(),
+            "--overlap-secs".into(),
+            "soon".into(),
+        ],
+        "test",
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("--overlap-secs"), "{out}");
 
     // The registry shows it; the host command removes it, and the next
     // assertion is refused.
-    let home = token_for(CONSOLE, AUD).await;
     let (st, v) = h.bearer("GET", "/deployments", &home, Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(listed(&v, "viewer"), json!(public));
@@ -821,6 +911,182 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
         .await
         .iter()
         .any(|(a, _, s, o, _)| a == "deployment.consumer-key" && s == "viewer" && o == "ok"));
+}
+
+/// A key rotation statement for `handle`, signed with `signer`, naming
+/// `next`.
+fn rotation(h: &H, handle: &str, signer: &SigningKey, next: &SigningKey, jti: &str) -> String {
+    peer_token::key_rotation(
+        handle,
+        &h.svc.oidc_issuer(),
+        &peer_token::public_text(&next.verifying_key()),
+        Some(30),
+        signer,
+        h.now(),
+        h.now() + 60,
+        jti,
+    )
+}
+
+async fn rotate(h: &H, handle: &str, body: Value) -> (StatusCode, Value) {
+    let (st, v, _) = h
+        .call(
+            "POST",
+            &format!("/deployments/{handle}/consumer-key"),
+            &[],
+            body,
+        )
+        .await;
+    (st, v)
+}
+
+fn rotation_refused(got: (StatusCode, Value), why: &str) {
+    assert_eq!(
+        (got.0, got.1["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("key_rotation_refused")),
+        "{}",
+        got.1
+    );
+    let m = got.1["message"].as_str().unwrap();
+    assert!(m.contains(why), "{m}");
+    assert!(
+        m.contains("deployment consumer-key"),
+        "names the home reset: {m}"
+    );
+}
+
+/// A deployment rotates its own consumer key with a statement signed by
+/// the key registered now, with no token (G9). The key it replaces signs
+/// assertions for the overlap and never another rotation; a stranger's
+/// key, a statement for another key than the body's, another deployment,
+/// and a spent `jti` are refused by name. Registering a deployment again
+/// keeps its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one() {
+    let h = three("fed-key-rotate", &[]).await;
+    let v1 = key_of("notes");
+    let v2 = peer_token::consumer_key(&[5; 32], "notes");
+    let v3 = peer_token::consumer_key(&[6; 32], "notes");
+    let stranger = peer_token::consumer_key(&[7; 32], "notes");
+    let v2_public = peer_token::public_text(&v2.verifying_key());
+
+    // A stranger's key does not sign one.
+    rotation_refused(
+        rotate(
+            &h,
+            "notes",
+            json!({ "rotation": rotation(&h, "notes", &stranger, &stranger, "r-0") }),
+        )
+        .await,
+        "not signed by the consumer key registered",
+    );
+    // The body names another key than the statement signs for.
+    rotation_refused(
+        rotate(
+            &h,
+            "notes",
+            json!({
+                "rotation": rotation(&h, "notes", &v1, &v2, "r-1"),
+                "consumerKey": peer_token::public_text(&v3.verifying_key()),
+            }),
+        )
+        .await,
+        "not the key it signs for",
+    );
+    // Issued for another deployment, sent to this one's route.
+    rotation_refused(
+        rotate(
+            &h,
+            "notes",
+            json!({ "rotation": rotation(&h, "viewer", &v1, &v2, "r-2") }),
+        )
+        .await,
+        "issued by another deployment",
+    );
+
+    // Rotated: v2 signs, v1 still signs assertions for the overlap.
+    let statement = rotation(&h, "notes", &v1, &v2, "r-3");
+    let (st, v) = rotate(
+        &h,
+        "notes",
+        json!({ "rotation": statement, "consumerKey": v2_public }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["consumerKey"], v2_public.as_str());
+    assert_eq!(
+        v["previousConsumerKey"],
+        peer_token::public_text(&v1.verifying_key()).as_str()
+    );
+    assert_eq!(v["previousConsumerKeyUntil"], h.now() + 30);
+    let (st, _) = as_itself(&h, &assertion(&h, "notes", &v2, "a-1"), "viewer").await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = as_itself(&h, &assertion(&h, "notes", &v1, "a-2"), "viewer").await;
+    assert_eq!(st, StatusCode::OK, "v1 in the overlap");
+    assert!(log(&h)
+        .await
+        .iter()
+        .any(|(a, actor, s, o, _)| a == "deployment.consumer-key"
+            && actor == "notes"
+            && s == "notes"
+            && o == "ok"));
+
+    // The same statement again is spent.
+    rotation_refused(
+        rotate(&h, "notes", json!({ "rotation": statement })).await,
+        "used before",
+    );
+    // The key on its way out cannot pick the next one, though it still
+    // signs assertions.
+    rotation_refused(
+        rotate(
+            &h,
+            "notes",
+            json!({ "rotation": rotation(&h, "notes", &v1, &v3, "r-4") }),
+        )
+        .await,
+        "a key a rotation replaced",
+    );
+    // A retry naming the key already registered changes nothing.
+    let (st, v) = rotate(
+        &h,
+        "notes",
+        json!({ "rotation": rotation(&h, "notes", &v1, &v2, "r-5") }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["consumerKey"], v2_public.as_str());
+    let (st, _) = as_itself(&h, &assertion(&h, "notes", &v1, "a-3"), "viewer").await;
+    assert_eq!(st, StatusCode::OK, "the overlap is not cut short");
+
+    // A deployment with no key has nothing to sign one with.
+    rotation_refused(
+        rotate(
+            &h,
+            "hal",
+            json!({ "rotation": rotation(&h, "hal", &v1, &v2, "r-6") }),
+        )
+        .await,
+        "no consumer key registered",
+    );
+
+    // Registering it again, after it ended, keeps the key it held.
+    h.svc.end_deployment(HOST, "notes").await.unwrap();
+    h.svc
+        .register_deployment(
+            HOST,
+            &Registration {
+                handle: "notes".into(),
+                client_origins: vec![NOTES.into()],
+                return_urls: vec![callback(NOTES)],
+                sign_up: SignUp::Open,
+                consumer_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let kept = h.svc.deployment("notes").await.unwrap().unwrap();
+    assert_eq!(kept.consumer_key, Some(v2.verifying_key().to_bytes()));
 }
 
 /// The call chain (`plan-federation-grants.md` 7, step G3): the service

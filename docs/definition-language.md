@@ -2238,15 +2238,75 @@ entity customers (key: cust, prev: clients) {
     own transaction, under the lock of their row of the one side.
   - Such a move is one way (`--one-way`): the version after writes nothing
     back. At the close the old column is orphaned.
-  - A merge through such a link is not built (`correspond_rule_not_built`):
-    the rows a rule leaves out would be lost. Keep the old entity, move
-    one way, and remove it in the next version.
+  - A merge through such a link (the old entity gone, every field moved
+    into the one side) is one way too. The rule picks the row that gives
+    each value. The rows it leaves out stay only in the orphaned table,
+    until `ordo evolve --prune`. Until the close, deleting a row of the one
+    side deletes its rows of the old entity with it.
+- **A moved link.** A link that is not `owned` moves like any field:
+  `town -> cities? prev(address.town)`. Its new column gets its index and
+  its reference, checked at commit while both shapes are written, and
+  checked at once from the close. In a one way move the old column is set
+  to null when the row it names is deleted, so it never holds back a
+  delete. An `owned` link is refused (`move_ref_owned`): it makes its row
+  part of the row it names, so moving it would change who reads the row.
+- **A split whose whole is renamed.** Two entities `(prev: person)` with
+  `person` gone: the one the other links to, `-> <it> owned unique` and
+  required, is `person` renamed, and the other is a part split off it.
+
+  ```
+  entity people (prev: person) {
+    name: text
+  }
+
+  entity address (key: adr, prev: person) {
+    person -> people owned unique
+    street: text?
+  }
+  ```
+
+  The rename and the split run in one step and revert together. Each field
+  of `person` must be in `people` or in a part (`rename_entity_reshaped`).
+  With no such entity it is a split with no whole
+  (`entity_split_needs_whole`).
+- **`acl`.** An entity with `acl` splits and takes merges like any other.
+  A part owned by it, and the fields merged into it, are guarded by its
+  access rows. `acl` on the entity the fields leave is refused
+  (`move_acl`): its rows' access rows cannot follow the values.
+- **A part with `acl` of its own** (owner, 2026-11-29: *"It would make
+  sense for the new entity to have the same permissions granted and
+  recorded on the log"*) starts with the grants of its whole. Each part
+  row gets one access row per access row of the whole row it came from:
+  the same member, the same level.
+
+  ```
+  entity person {
+    name: text
+    acl (read, write, admin)
+  }
+
+  entity address (key: adr, prev: person) {
+    person -> person owned unique
+    street: text?
+    acl (read, write, admin)
+  }
+  ```
+
+  - The step copies them with the part rows, in chunks. Each copy is on
+    the command log as a grant is: a create of its access row, with its
+    image. The group's actor names the step, `system:backfill:<step>`.
+  - While the version before writes, a grant, a level change or a revoke
+    on the whole reaches the part. A grant on the part reaches nobody on
+    the whole: it would widen the whole.
+  - The receipt's reverse drops the part's access rows with the part.
+  - Each level of the whole must be declared on the part, at the same
+    place, so it confers the same rights (`split_acl_level`, naming the
+    level and the ladder to declare). A part with `acl` split off a whole
+    with none is refused (`split_entity_acl`): there is nothing to copy.
 - **Not built:** a mapping over two entities, `prev(a.x, b.y)`
-  (`prev_mapping_required`); moving a link field (`move_ref_not_built`); a
-  split whose whole is renamed or gone (`entity_split_needs_whole`); a pick
-  or a condition on a split or on a link that is unique, where each row has
-  at most one other (`correspond_rule_not_built`); a merge through a link
-  that is not unique.
+  (`prev_mapping_required`); a pick or a condition on a split or on a link
+  that is unique, where each row has at most one other
+  (`correspond_rule_not_built`).
 - A clean `ordo apply` names each mark whose rename has landed in every
   environment. `ordo apply --remove-landed-prev` cuts those marks from the
   source. A mark has landed when this deployment is the last environment of
@@ -2273,14 +2333,16 @@ serving, nothing is checked and the program is created as declared:
 | `move_renamed` | a field renamed as it moves |
 | `move_rule_required`, `move_link` | a move with no `--correspond`, or through a link that is not unique with no pick; a rule whose link is not `-> <entity> owned` (and `unique` for one row per row) and required |
 | `correspond_rule_invalid` | a rule with no pick, `all` into the one side, `first` or `latest` with no `by`, a field or a condition Ordo cannot read |
-| `correspond_rule_not_built` | a pick or a condition on a split or a unique link; a merge through a link that is not unique |
-| `move_reshaped`, `move_sealed`, `move_ref_not_built`, `move_default_required`, `move_acl` | a field moved as it was not declared, a merge that leaves a field behind, or one still declared in `other`; a sealed or file field; a link field; a required field with no default; an `other` with `acl` or a tree |
+| `correspond_rule_not_built` | a pick or a condition on a split or a unique link |
+| `move_reshaped`, `move_sealed`, `move_ref_owned`, `move_default_required`, `move_acl` | a field moved as it was not declared, a merge that leaves a field behind, or one still declared in `other`; a sealed or file field; an `owned` link; a required field with no default; an `other` with `acl` or a tree |
+| `rename_entity_reshaped` | a field of an entity renamed and split in one step that neither the new name nor a part declares |
 | `move_column_orphaned` | a moved field whose entity still holds an orphaned column of its name; prune it first (`ordo evolve --prune`) |
 | `map_cast_required`, `map_cast_not_built` | a mapping that gives another kind than its field holds, or loses places (into money too); one Ordo has no conversion for |
 | `split_rule_required` | an entity split with no `--correspond` |
 | `split_entity_link` | a part whose link is not `-> whole owned unique` and required |
 | `split_entity_reshaped` | a part field the whole did not declare the same way, or a moved field the whole still declares |
-| `split_entity_sealed`, `split_entity_acl` | a sealed or file field moved; a part with `acl` or a tree |
+| `split_entity_sealed`, `split_entity_acl` | a sealed or file field moved; a part that is a tree, or has `acl` while the whole has none |
+| `split_acl_level` | a part with `acl` that does not declare a level of the whole's, or declares it at another place |
 | `split_default_required` | a moved field required with no default |
 | `split_needs_stored_plan`, `split_needs_move` | an entity split through `ordo apply`, or `ordo evolve --run` |
 | `entity_split_needs_whole` | two or more entities `(prev: x)` with `x` gone |
@@ -2506,9 +2568,39 @@ peer notes {
 - `ordo plan` (`std.deployment.plan`) checks the same, recording nothing.
 - A block needs no external. The one-line form below keeps working until the
   shared-database path is removed (G8).
-- This deployment registers its consumer key at the identity service once,
-  with a token for its own admin: `std.peer.registerKey($token)`. Until then
-  the apply is refused naming that op.
+- This deployment registers its consumer key at the identity service once.
+  `ordo apply --host` does it by itself the first time the file has a `peer`
+  block, with the owner's token it already holds (`std.peer.registerKey`).
+  A later apply, and every plan, only ask whether it is registered
+  (`std.peer.keyStatus`). The plan says which: `peer key    consumer key v1
+  (3fA9xQ2k) is registered at the identity service`, or `is not registered`.
+  Registered once, it stays so across plans, applies and restarts. Without
+  the CLI, the apply is refused naming `std.peer.registerKey`.
+- The owner's token sets the first key only. Once the identity service holds
+  a key, a token for the deployment neither replaces nor removes it, so a
+  stolen token cannot swap in a key of its own. An admin of the identity
+  service's own deployment can, the recovery for a lost key
+  (`ordo-identity-service deployment consumer-key <handle> <key>`).
+- The key is never permanent. `ordo peers rotate-key` moves to the next key
+  version (`v1` to `v2`) and registers the new public key with a statement
+  signed by the key registered now. It takes no token and asks nobody to
+  sign in, so it runs the same in CI. The key a rotation replaced does not
+  sign another rotation. The old key stays accepted for a short overlap, `ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`
+  (3600 by default; `--overlap-secs <n>` asks for less, 0 drops it at once).
+  After the overlap a call signed with the old key is refused. Every node of
+  the deployment takes the new version up from the control database within
+  15 seconds. `ordo peers key` shows the version and whether it is
+  registered.
+- Rotating the home space's blind-index key rotates the consumer key too,
+  because the key is derived from it. The command that rotates the index key
+  holds both index keys: it derives the new consumer key and registers it
+  with a statement signed by the old one, then swaps. The old key stays
+  accepted for the overlap, so peer calls keep working. A node that finds the
+  service holding a key it no longer derives (the index key changed some
+  other way) is refused by name: the plan says the index key changed, and
+  `ordo apply` and `ordo peers register-key` name the home reset,
+  `ordo-identity-service deployment consumer-key <handle> <new key>`.
+  Index-key rotation itself is not built yet.
 
 #### A peer's entities through its door [built in G5]
 

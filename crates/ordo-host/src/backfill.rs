@@ -547,6 +547,13 @@ pub trait BackfillFunctions: Send + Sync {
 
 // ── the worker ───────────────────────────────────────────────────────────
 
+/// The actor of the group that records the grants an entity split copied
+/// to its part (owner, 2026-11-29): the backfill worker, and the move's
+/// step by its digest, `system:backfill:<step>`.
+pub fn grant_copy_actor(step: &str) -> Actor {
+    Actor::System(format!("{BACKFILL_COMPONENT}:{step}"))
+}
+
 /// One backfill to run on one database.
 pub struct Backfill<'a> {
     pub pool: &'a Pool,
@@ -970,7 +977,15 @@ impl<'a> Backfill<'a> {
             // whole row locked while it is read, so a write to it waits and
             // its dual write lands after. A part row a write already made
             // for it is newer, and kept.
-            (FillMapping::Part { whole, link, key }, _) => {
+            (
+                FillMapping::Part {
+                    whole,
+                    link,
+                    key,
+                    access,
+                },
+                _,
+            ) => {
                 let cols = self
                     .moved_columns(link)
                     .iter()
@@ -988,6 +1003,30 @@ impl<'a> Backfill<'a> {
                     pid = ordo_exec::overlay::part_id_sql(key, "\"id\""),
                 ))
                 .await?;
+                // A part with `acl` of its own (owner, 2026-11-29): each
+                // whole row's grants, copied to its part row, in the same
+                // transaction, each recorded on the log as a grant is.
+                if let Some(a) = access {
+                    let at = format!(
+                        "(a.{sp}, a.{fl}) IN (SELECT {sp}, \"id\" FROM {w} WHERE {range})",
+                        sp = q(SPACE),
+                        fl = q(&a.from_link),
+                        w = q(whole),
+                    );
+                    let copied = tx
+                        .rows(&format!(
+                            "INSERT INTO {pa} ({cols}) {select} ORDER BY a.{sp}, a.\"id\" \
+                             ON CONFLICT DO NOTHING \
+                             RETURNING {sp}, \"id\", \"rev\", {tl}, \"member\", \"level\"",
+                            pa = q(&a.to),
+                            cols = a.columns(),
+                            select = a.select_sql(&self.fill.entity, link, &at),
+                            sp = q(SPACE),
+                            tl = q(&a.to_link),
+                        ))
+                        .await?;
+                    self.grant_groups(&tx, a, &copied).await?;
+                }
             }
             // A move through a link that is not unique: the chunk's rows of
             // the one side are locked, then each group's receiving rows take
@@ -1252,6 +1291,76 @@ impl<'a> Backfill<'a> {
             tx.append_group(&group)
                 .await
                 .map_err(|e| BackfillRefusal::Store(format!("the image group: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// **The grants a split copied, on the log** (owner, 2026-11-29: *"the
+    /// same permissions granted and recorded on the log"*): one group per
+    /// space per chunk, a create per access row with its full image, as a
+    /// grant op's own write records it. Its actor names the move's step,
+    /// `system:backfill:<step digest>` ([`grant_copy_actor`]).
+    async fn grant_groups(
+        &self,
+        tx: &ordo_exec::TxConn,
+        a: &ordo_exec::overlay::PartAccess,
+        rows: &[Vec<Option<String>>],
+    ) -> Result<(), BackfillRefusal> {
+        let at = Timestamp(now());
+        let mut by_space: BTreeMap<String, Vec<ordo_commandlog::Image>> = BTreeMap::new();
+        for r in rows {
+            let cell = |i: usize| r.get(i).cloned().flatten();
+            let (Some(space), Some(id)) = (cell(0), cell(1)) else {
+                continue;
+            };
+            let text = |i: usize, f: fn(String) -> ordo_commandlog::Value| {
+                cell(i).map_or(ordo_commandlog::Value::Null, f)
+            };
+            let img: ordo_commandlog::Image = [
+                ("id".to_string(), ordo_commandlog::Value::Id(id)),
+                (
+                    "rev".to_string(),
+                    ordo_commandlog::Value::Int(cell(2).and_then(|v| v.parse().ok()).unwrap_or(1)),
+                ),
+                (a.to_link.clone(), text(3, ordo_commandlog::Value::Id)),
+                ("member".to_string(), text(4, ordo_commandlog::Value::Id)),
+                ("level".to_string(), text(5, ordo_commandlog::Value::Text)),
+            ]
+            .into_iter()
+            .collect();
+            by_space.entry(space).or_default().push(img);
+        }
+        for (space, images) in by_space {
+            let correlation = ordo_secevent::correlation::mint();
+            let commands = images
+                .into_iter()
+                .enumerate()
+                .map(|(i, img)| Command {
+                    id: CommandId(format!("{}-{i}", correlation.0)),
+                    space: SpaceId(space.clone()),
+                    entity: a.to.clone(),
+                    row_id: match img.get("id") {
+                        Some(ordo_commandlog::Value::Id(s)) => s.clone(),
+                        _ => String::new(),
+                    },
+                    kind: CommandKind::Create,
+                    before: None,
+                    after: Some(img),
+                    at,
+                })
+                .collect();
+            let group = CommandGroup {
+                correlation,
+                actor: grant_copy_actor(self.step),
+                owner_administration: false,
+                restored_unverified: false,
+                restore: None,
+                backfill: None,
+                commands,
+            };
+            tx.append_group(&group)
+                .await
+                .map_err(|e| BackfillRefusal::Store(format!("the copied grants: {e}")))?;
         }
         Ok(())
     }

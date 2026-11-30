@@ -44,7 +44,7 @@ serde_json = "1"
 sha2 = "0.10"
 # The console key (G14): verifying a console's signed sign-in challenge, and
 # minting the key ids and challenges. Both already in the tree.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 getrandom = "0.2"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 # The one client to the identity service's keys (`identity_keys.rs`):

@@ -174,10 +174,12 @@ pub const ROLLOUT_HOLD: &str = crate::rollouts::HOLD;
 pub const ORPHANS: &str = crate::orphan_ops::ORPHANS;
 /// Remove one orphan from every database, once asked twice.
 pub const PRUNE: &str = crate::orphan_ops::PRUNE;
+/// The bundles Ordo took, newest first (`$backups`, §2.9).
+pub const BACKUPS: &str = crate::backups::BACKUPS;
 /// Remove a stored version, moving its tenants first (§1.6).
 pub const REMOVE_VERSION: &str = crate::version_removal::REMOVE_VERSION;
 
-pub const OPS: [&str; 40] = [
+pub const OPS: [&str; 41] = [
     VERSIONS,
     ACTIVATE,
     PLAN,
@@ -218,6 +220,7 @@ pub const OPS: [&str; 40] = [
     ORPHANS,
     PRUNE,
     REMOVE_VERSION,
+    BACKUPS,
 ];
 
 /// The ops that move tenants between versions and ask no passkey touch, of
@@ -643,6 +646,7 @@ pub fn specs() -> Vec<OpSpec> {
     .chain(crate::evolve::specs())
     .chain(crate::rollouts::specs())
     .chain(crate::orphan_ops::specs())
+    .chain(crate::backups::specs())
     .collect()
 }
 
@@ -1012,6 +1016,7 @@ pub async fn execute(
                 .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
             // The holders this program calls, checked as the apply checks
             // them, recording nothing (step G4).
+            preview.notes.extend(ops.peer_key_note(source).await);
             match ops.check_peers(source, false).await {
                 Ok(notes) => preview.notes.extend(notes),
                 Err(refusal) => {
@@ -1115,6 +1120,7 @@ pub async fn execute(
             crate::rollouts::execute(ops, name, bound, caller).await?
         }
         ORPHANS | PRUNE => crate::orphan_ops::execute(ops, name, bound, caller).await?,
+        BACKUPS => crate::backups::execute(&ops.pool).await?,
         REMOVE_VERSION => {
             let version = text(bound, "version").unwrap_or_default();
             let reason = text(bound, "reason").unwrap_or_default();

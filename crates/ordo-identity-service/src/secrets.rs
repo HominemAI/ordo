@@ -49,3 +49,9 @@ pub fn oidc_code_hash(code: &str) -> String {
 pub fn assertion_jti_hash(jti: &str) -> String {
     tagged_hash("ordo-identity/assertion-jti/v1", jti)
 }
+
+/// What a spent key rotation statement's `jti` is stored as
+/// ([`crate::exchange`]), apart from the token endpoint's.
+pub fn rotation_jti_hash(jti: &str) -> String {
+    tagged_hash("ordo-identity/rotation-jti/v1", jti)
+}

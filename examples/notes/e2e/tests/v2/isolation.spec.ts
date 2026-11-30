@@ -23,9 +23,28 @@ async function actor(name: string): Promise<Actor> {
   await expect.poll(() => headers.Authorization).toBeTruthy();
   return { ...person, headers, events };
 }
+/**
+ * Erase the person's tenant, best effort. Each tenant holds a database and a
+ * pool, and CI's Postgres stays at 100 connections: left in place, this
+ * file's tenants pushed a later deploy into "too many clients".
+ */
+async function erase(a: Actor) {
+  try {
+    const space = a.headers['X-Ordo-Space'];
+    const token = (a.headers.Authorization ?? '').replace(/^Bearer /, '');
+    if (!space || !token) return;
+    const fresh = await touch(a.page, token);
+    await a.context.request.delete(`${stack().door}/op/std.space.delete`, {
+      headers: { ...a.headers, Authorization: `Bearer ${fresh}`, 'Idempotency-Key': unique('erase-') },
+      params: { confirm: space },
+    });
+  } catch {
+    // A person signed out by the test has no session to erase with.
+  }
+}
 const test = base.extend<{ ada: Actor; bo: Actor }>({
-  ada: async ({}, use) => { const a = await actor('Ada'); try { await use(a); } finally { await a.close(); } },
-  bo: async ({}, use) => { const b = await actor('Bo'); try { await use(b); } finally { await b.close(); } },
+  ada: async ({}, use) => { const a = await actor('Ada'); try { await use(a); } finally { await erase(a); await a.close(); } },
+  bo: async ({}, use) => { const b = await actor('Bo'); try { await use(b); } finally { await erase(b); await b.close(); } },
 });
 test.beforeAll(() => { test.setTimeout(300_000); applyProgram(stack().programV2); });
 

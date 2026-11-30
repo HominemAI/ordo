@@ -43,7 +43,11 @@ export ORDO_AUTH_METHODS=passkey ORDO_AUTH_GUEST=on ORDO_APEX_DOMAIN=localhost
 export ORDO_AUTH_TENANT_PROVIDERS=on
 console_page="http://localhost:${E2E_REAL_CONSOLE_PORT:-5392}"
 export ORDO_CORS_TENANT_ORIGINS_MAX=10
-export ORDO_AUTH_ORIGINS="$page,$bootstrap_page,$console_page" ORDO_CORS_ORIGINS="$page,$bootstrap_page,$console_page" ORDO_PUBLIC_URL="$door"
+export ORDO_AUTH_ORIGINS="$page,$bootstrap_page,$console_page" ORDO_CORS_ORIGINS="$page,$bootstrap_page,$console_page"
+# Tenant providers need an https callback address and the pages a sign-in may
+# return to. The journey never completes a provider round trip, so the https
+# address is not served.
+export ORDO_PUBLIC_URL="https://localhost:$door_port" ORDO_AUTH_RETURN_URLS="$page,$bootstrap_page,$console_page"
 export ORDO_AUTH_PROVISIONING=auto-onboard ORDO_PROVISION_SELF_SERVE=on-signup
 export ORDO_PUBLIC_HUMAN_CHECK=off ORDO_PUBLIC_WRITES_PER_HOUR=1000
 export ORDO_PG_POOL_SIZE=3 ORDO_PG_IDLE_SECS=5

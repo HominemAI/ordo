@@ -317,7 +317,7 @@ test('the CLI is approved with a passkey, the code reaches the loopback port, an
     const humanHeaders = { 'content-type': 'application/json', Authorization: `Bearer ${humanToken}` };
     const made = await fetch(`${stack().origin}/machine-keys`, {
       method: 'POST', headers: humanHeaders,
-      body: JSON.stringify({ name: 'Release journey machine', publicKey: publicBytes, grants: ['deployment'], mints: [] }),
+      body: JSON.stringify({ name: 'release-journey-machine', publicKey: publicBytes, grants: ['deployment'], mints: [] }),
     });
     expect(made.status).toBe(200);
     const machine = await made.json() as { id: string };
@@ -345,7 +345,7 @@ test('the CLI is approved with a passkey, the code reaches the loopback port, an
     // A machine cannot mint another key without an explicit minting grant.
     const elevated = await fetch(`${stack().origin}/machine-keys`, {
       method: 'POST', headers: { ...humanHeaders, Authorization: `Bearer ${machineSession}` },
-      body: JSON.stringify({ name: 'Unapproved child', publicKey: publicBytes, grants: ['deployment'] }),
+      body: JSON.stringify({ name: 'unapproved-child', publicKey: publicBytes, grants: ['deployment'] }),
     });
     expect(elevated.status).toBe(403);
     expect((await elevated.json() as { error: string }).error).toBe('mint_refused');

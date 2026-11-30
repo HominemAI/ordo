@@ -209,6 +209,7 @@ async fn harness_with(
         deployment: Default::default(),
         clones: Default::default(),
         peer: Default::default(),
+        custody: Default::default(),
     });
 
     let dir = std::env::temp_dir().join(format!("ordo-host-spaces-{db}-{}", std::process::id()));

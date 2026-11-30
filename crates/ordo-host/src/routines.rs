@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS \"$routineskips\" ( \
 pub const SKIP_PAUSED: &str = "paused";
 /// The live version no longer declares the routine the run was for.
 pub const SKIP_UNDECLARED: &str = "undeclared";
+/// The reason recorded for a run whose tenant was deleted before it ran.
+pub const SKIP_DELETED: &str = "deleted";
 
 /// One recorded skip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -525,6 +527,11 @@ impl Tenants {
             }
         }
         out.retain(|s| s.id != crate::provision::SYSTEM_SPACE);
+        // A deleted tenant runs nothing (PR 59 finding). Its registry row
+        // outlives the erasure; its keys do not, and every replica forgets
+        // them when the deletion is announced.
+        let keys = self.spaces.deployment().current().exec.keys.clone();
+        out.retain(|s| !crate::custody_gone(keys.as_ref(), &s.id));
         out
     }
 
@@ -1260,6 +1267,20 @@ impl RunHandler for RoutineRunner {
             // runs a routine only that version declares the same way. The
             // listener key was made with the active version's name, so the
             // pinned version's routines are keyed with it too.
+            // A run queued before its tenant was deleted is dropped, not
+            // retried: there is nothing left for it to run in (PR 59
+            // finding).
+            let keys = self.spaces.deployment().current().exec.keys.clone();
+            if crate::custody_gone(keys.as_ref(), &run.space.0) {
+                eprintln!(
+                    "routine run {} in {}: the tenant was deleted; recorded and not run",
+                    run.run_key, run.space.0
+                );
+                record_skip(&ctx.pool, run, &run.listener, SKIP_DELETED, ctx.now())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
             let bound = self
                 .spaces
                 .resolve(&run.space.0)

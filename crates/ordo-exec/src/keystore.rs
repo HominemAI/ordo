@@ -498,6 +498,17 @@ impl WrappedKeyStore for PgKeyStore {
         smks.remove(space);
         Ok(())
     }
+
+    fn forget(&self, space: &SpaceId) {
+        // Cache only. The next `smk` or `deks` misses and reads
+        // `$keycustody`, which answers none for a space another replica
+        // erased, and the same keys again for one that still has custody.
+        self.deks
+            .write()
+            .expect("key store")
+            .retain(|(s, _), _| s != space);
+        self.smks.write().expect("key store").remove(space);
+    }
 }
 
 impl PgKeyStore {

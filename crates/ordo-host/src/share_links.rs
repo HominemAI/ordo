@@ -223,15 +223,7 @@ impl Default for LinkSettings {
 }
 
 fn switch(var: &'static str, default: bool) -> Result<bool, (&'static str, String)> {
-    match std::env::var(var) {
-        Err(_) => Ok(default),
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "" => Ok(default),
-            "on" | "true" | "yes" | "1" => Ok(true),
-            "off" | "false" | "no" | "0" => Ok(false),
-            other => Err((var, format!("`{other}` is `on` or `off`"))),
-        },
-    }
+    ordo_env::switch(var, default).map_err(|detail| (var, detail))
 }
 
 impl LinkSettings {

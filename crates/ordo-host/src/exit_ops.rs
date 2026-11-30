@@ -844,6 +844,18 @@ impl ExitOps {
             "space_erased",
             &format!("del_{space}_{now}"),
         );
+        // Tell every replica, as a pause is told (PR 59 finding). Each
+        // forgets the keys it holds of this space and rebuilds its door for
+        // it, so none goes on serving the space or running its routines
+        // until its next access refresh. A failed announcement refuses
+        // nothing: the erasure is done, and the other replicas follow at
+        // their refresh.
+        if let Err(e) = crate::deploy::announce_members(&self.pool, space).await {
+            eprintln!(
+                "space {space}: erased, and the announcement to the other replicas failed ({e}); \
+                 they follow at their next access refresh"
+            );
+        }
         // D-S5: objects left in a bucket the tenant owns are recorded
         // beside the erasure itself, one entry per bucket. What it says is
         // Ordo's own act: these were not deleted, and the keys that open

@@ -544,11 +544,7 @@ fn parse_secs(text: &str) -> Option<i64> {
 
 /// `on`/`off` and their usual spellings.
 pub fn on_off(text: &str) -> Option<bool> {
-    match text.trim() {
-        "on" | "true" | "yes" => Some(true),
-        "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
+    ordo_env::parse_switch(text)
 }
 
 /// The full name of a rollout setting from what a person typed:

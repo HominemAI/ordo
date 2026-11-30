@@ -744,6 +744,19 @@ pub trait KeyProvider: Send + Sync {
     /// Idempotent: a space with no custody is already erased, and saying
     /// so twice is not an error.
     fn destroy_space(&self, space: &SpaceId) -> Result<(), KeyError>;
+
+    /// Drop whatever this process holds of `space`'s keys in memory, so the
+    /// next use reads the store again. Destroys nothing.
+    ///
+    /// The other replicas' half of [`KeyProvider::destroy_space`]: the
+    /// replica that erased a space cleared its own cache, and every other
+    /// replica learns of the erasure by the announcement and forgets here.
+    /// A space that still has custody is read again on its next use.
+    ///
+    /// Defaulted because a provider with no cache has nothing to forget. A
+    /// wrapping provider must forward it, or the replica it runs on keeps
+    /// sealing under a destroyed key until it restarts.
+    fn forget(&self, _space: &SpaceId) {}
 }
 
 // ── the wrapped-key store ────────────────────────────────────────────────
@@ -771,6 +784,10 @@ pub trait WrappedKeyStore: Send + Sync {
     /// backed by a database makes this one statement pair in one
     /// transaction; the in-memory one takes both locks.
     fn drop_space(&self, space: &SpaceId) -> Result<(), KeyError>;
+    /// Drop any cached copy of `space`'s wrapped keys, so the next read
+    /// asks the backing store ([`KeyProvider::forget`]). A store that
+    /// caches nothing has nothing to do.
+    fn forget(&self, _space: &SpaceId) {}
 }
 
 /// In-memory store — tests, and single-process embeddings.
@@ -1117,6 +1134,10 @@ impl KeyProvider for LocalKeyProvider {
         // asked twice must be quiet.
         self.store.drop_space(space)
     }
+
+    fn forget(&self, space: &SpaceId) {
+        self.store.forget(space)
+    }
 }
 
 /// Fixed-key custody for tests and the conformance fixtures. Its master
@@ -1246,5 +1267,8 @@ impl KeyProvider for TestProvider {
     /// or use [`LocalKeyProvider`] directly.
     fn destroy_space(&self, s: &SpaceId) -> Result<(), KeyError> {
         self.0.destroy_space(s)
+    }
+    fn forget(&self, s: &SpaceId) {
+        self.0.forget(s)
     }
 }

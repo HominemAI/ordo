@@ -188,12 +188,17 @@ async fn harness_full(db: &str, blob_dir: Option<&std::path::Path>, identities: 
     }
     let ops = Arc::new(ops);
 
-    let access = Arc::new(ordo_host::IdentityAccess::sharing(
-        engine.clone(),
-        TokenKey::from_secret(SECRET),
-        Box::new(|| NOW),
-        Arc::new(ordo_host::metrics::Metrics::new()),
-    ));
+    // The door asks custody whether a space it still allows was deleted,
+    // wired as the runtime wires it.
+    let access = Arc::new(
+        ordo_host::IdentityAccess::sharing(
+            engine.clone(),
+            TokenKey::from_secret(SECRET),
+            Box::new(|| NOW),
+            Arc::new(ordo_host::metrics::Metrics::new()),
+        )
+        .with_custody(ordo_host::custody_probe(deployment.clone())),
+    );
 
     let state = ApiState {
         registry: deployment.handle(),
@@ -1105,4 +1110,51 @@ async fn deleting_a_tenant_settles_the_people_it_made_and_says_so() {
         .expect("left");
     assert_eq!(left.len(), 1);
     assert_eq!(left[0][0].as_deref(), Some("usr_used"));
+}
+
+/// A GET naming `space`, for the refusal comparisons below.
+async fn get_in(state: &ApiState, path: &str, space: &str, bearer: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("x-ordo-space", space)
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(state.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// **A deleted space answers as a space that never existed, at once**
+/// (PR 59 finding). This harness's access engine is never refreshed, so
+/// after the delete it still authorizes the space: it stands where every
+/// other replica stands until its next access refresh. A read naming the
+/// space there answered `500 internal` ("no key custody") for up to
+/// `ORDO_ACCESS_REFRESH_SECS`. It must be the uniform denial an unknown
+/// space gets, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_space_is_refused_like_an_unknown_one_before_any_refresh() {
+    let h = harness("ordo_exp_door_deleted_read").await;
+    let t = token(OWNER, Some(NOW));
+    let read = "/op/activeProducts";
+    let (status, body) = get_in(&h.state, read, DEFAULT_SPACE, &t).await;
+    assert_eq!(status, StatusCode::OK, "the read works before: {body}");
+    let unknown = get_in(&h.state, read, "nosuchspace", &t).await;
+    assert_eq!(unknown.0, StatusCode::FORBIDDEN, "{}", unknown.1);
+
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let deleted = get_in(&h.state, read, DEFAULT_SPACE, &t).await;
+    assert_eq!(
+        deleted, unknown,
+        "a deleted space must answer exactly as a space that never existed"
+    );
 }

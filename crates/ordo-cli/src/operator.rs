@@ -2274,12 +2274,38 @@ async fn apply_once(flags: &Flags) -> Outcome {
     if let Err(e) = ordo_exec::peer::resolve(&mut schema, &ordo_exec::schema_from_env()) {
         return Outcome::failed(format!("REFUSED  {e}\n"));
     }
+    // What `apply_op::check_peer_blocks` checks: each `peer` block, and an
+    // external read from a peer reached through its door
+    // (`ORDO_PEER_<NAME>_URL`). A peer in this database's own cluster
+    // (`ORDO_PEER_<NAME>_SCHEMA`) has no door and needs no client.
+    let calls_peers = !schema.peer_uses.is_empty()
+        || schema.externals.iter().any(|e| {
+            e.external
+                .as_ref()
+                .and_then(|src| src.peer.as_ref())
+                .is_some_and(|p| {
+                    std::env::var(ordo_host::peer_client::url_env(&p.name))
+                        .is_ok_and(|v| !v.trim().is_empty())
+                })
+        });
     let program =
         ordo_host::schema_apply::Program::assemble(schema, doc, ddl, src.text().to_string());
 
     let pool = match connect(flags).await {
         Ok(p) => p,
         Err(o) => return o,
+    };
+    // A program that calls another deployment is checked against each
+    // holder's grant here as through the door, with the client the host
+    // would build (owner, 2026-11-30, ask 28). One that calls none needs
+    // no client, so no custody or identity setting is read for it.
+    let peers = if calls_peers {
+        match direct_peer_client(flags, &pool).await {
+            Ok(c) => Some(c),
+            Err(o) => return o,
+        }
+    } else {
+        None
     };
     // Dev by default: the database must be the first step of its chain,
     // as over the door ([`check_first_step`]).
@@ -2332,10 +2358,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
         "ordo apply",
         activate,
         &provenance,
-        // No client to other deployments' doors here: a program with a
-        // `peer` block is refused, naming the door path (owner, 2026-11-30,
-        // ask 26: no way a version arrives skips the grant check).
-        None,
+        peers.as_deref(),
     )
     .await
     {
@@ -2357,6 +2380,62 @@ async fn apply_once(flags: &Flags) -> Outcome {
         }
         Err(refusal) => Outcome::failed(render_refusal(&refusal, &path, &db)),
     }
+}
+
+/// The client to other deployments' doors that `ordo apply --direct`
+/// checks a `peer` block through: the one the host builds at boot
+/// (`ordo_host::peer_client::for_deployment`), from the same settings. The
+/// home space is `ORDO_SPACE`, custody is `ORDO_KEY_PROVIDER` and what it
+/// reads, and the identity service and each holder are their `ORDO_IDENTITY_*`
+/// and `ORDO_PEER_<NAME>_*` settings. A missing one is refused by name.
+///
+/// It does not register the consumer key: that takes a token for the
+/// deployment's admin, which `ordo apply --host` holds. An unregistered key
+/// is refused by the check, naming how to register it.
+async fn direct_peer_client(
+    flags: &Flags,
+    pool: &Pool,
+) -> Result<std::sync::Arc<ordo_host::peer_client::PeerClient>, Outcome> {
+    let refused = |e: String| {
+        Outcome::failed(format!(
+            "REFUSED  this program calls another deployment, so `--direct` checks its grant \
+             as the host would, and {e}\n"
+        ))
+    };
+    let home = match std::env::var("ORDO_SPACE") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => {
+            return Err(refused(
+                "ORDO_SPACE is not set. Fix: set it to the deployment's own space, as the \
+                 host has it"
+                    .into(),
+            ))
+        }
+    };
+    let keys =
+        ordo_host::runtime::direct_custody(&ordo_crypto::SpaceId(home.clone()), pool_config(flags))
+            .map_err(|e| refused(format!("its custody is not open: {e}")))?;
+    let now: std::sync::Arc<dyn Fn() -> u64 + Send + Sync> = std::sync::Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    let built = ordo_host::peer_client::for_deployment(
+        keys,
+        &home,
+        pool.clone(),
+        std::sync::Arc::new(|k: &str| std::env::var(k).ok()),
+        now,
+    )
+    .await
+    .map_err(|e| refused(format!("the consumer key could not be derived: {e}")))?;
+    if let Some(e) = built.warning {
+        return Err(refused(format!(
+            "the consumer key's version could not be read: {e}"
+        )));
+    }
+    Ok(built.client)
 }
 
 /// The git commit of the source at `path`, for the version an apply

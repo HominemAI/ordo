@@ -154,6 +154,8 @@ pub const PLANS: &str = crate::evolve::PLANS;
 pub const REPLAY: &str = crate::evolve::REPLAY;
 /// What a rollback to a version would find: its externals and peers now.
 pub const ROLLBACK_CHECK: &str = crate::evolve::ROLLBACK_CHECK;
+/// The rows a backfill function failed on, and those that took a fallback.
+pub const FAILURES: &str = crate::evolve::FAILURES;
 /// A tenant in its soak back on the version it moved from (increment 11a).
 pub const REVERT_SOAK: &str = crate::evolve::REVERT_SOAK;
 /// End a tenant's soak now (increment 11a).
@@ -179,7 +181,7 @@ pub const BACKUPS: &str = crate::backups::BACKUPS;
 /// Remove a stored version, moving its tenants first (§1.6).
 pub const REMOVE_VERSION: &str = crate::version_removal::REMOVE_VERSION;
 
-pub const OPS: [&str; 41] = [
+pub const OPS: [&str; 42] = [
     VERSIONS,
     ACTIVATE,
     PLAN,
@@ -207,6 +209,7 @@ pub const OPS: [&str; 41] = [
     PLANS,
     REPLAY,
     ROLLBACK_CHECK,
+    FAILURES,
     REVERT_SOAK,
     CLOSE_SOAK,
     ROLLOUT_START,
@@ -868,7 +871,7 @@ pub fn execute_boxed<'a>(
 ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
     if !matches!(
         name,
-        EVOLVE | PLANS | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK
+        EVOLVE | PLANS | FAILURES | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK
     ) {
         return Box::pin(execute(ops, name, space, bound, caller));
     }
@@ -1111,7 +1114,7 @@ pub async fn execute(
             }
             row
         }
-        EVOLVE | PLANS | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK => {
+        EVOLVE | PLANS | FAILURES | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK => {
             // Boxed: a step's future is deep, and a door task's stack is
             // not (a move overflowed it on CI's runners).
             crate::evolve::execute_boxed(ops, name, bound, caller).await?
@@ -1386,6 +1389,9 @@ pub async fn execute(
                     crate::backfill::MAX_ATTEMPTS_SETTING => "maxAttempts",
                     crate::backfill::CONCURRENCY_SETTING => "concurrency",
                     crate::backfill::PER_DATABASE_SETTING => "perDatabase",
+                    crate::backfill::MAX_FAILED_ROWS_SETTING => "maxFailedRows",
+                    crate::backfill::FUNCTION_RETRIES_SETTING => "functionRetries",
+                    crate::backfill::FUNCTION_BACKOFF_SETTING => "functionBackoff",
                     _ => "budget",
                 }]
                 .clone();

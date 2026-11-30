@@ -496,6 +496,9 @@ tighter, inside them.
 | `backfill.chunk_timeout`, stored in Ordo | One chunk's statement and lock timeout. A length from 1 second to 1 hour, like `20s` or `2m`. Set as `backfill.chunk_rows` is | 20 s | built | sets | | | | host/backfill.rs |
 | `backfill.max_attempts`, stored in Ordo | Failed chunks in a row before a backfill's cursor is `dead`; a run again retries from it. 1 to 100. Set as `backfill.chunk_rows` is | 5 | built | sets | | | | host/backfill.rs |
 | `backfill.budget`, stored in Ordo | Chunks one run may fill before it pauses at its cursor; a run again resumes. A whole number from 1, or `none` to run to the end. Set as `backfill.chunk_rows` is | none | built | sets | | | | host/backfill.rs |
+| `backfill.max_failed_rows`, stored in Ordo | Rows a backfill function may fail on in one run before the fill stops (owner ruling 2026-11-30). Each is listed in `$backfill_failures`, read with `ordo evolve --failures`, and the step does not finish while one is. 1 to 10,000. Set as `backfill.chunk_rows` is | 20 | built | sets | | | | host/backfill.rs `function_chunk` |
+| `backfill.function_retries`, stored in Ordo | How many times a backfill function's call is asked again after a timeout, a failed outside call or a busy engine. A throw or a wrong answer is never asked again: the row is listed. 0 to 20. Set as `backfill.chunk_rows` is | 3 | built | sets | | | | host/backfill.rs `call_with_retries` |
+| `backfill.function_backoff`, stored in Ordo | The wait before the first of those retries, doubled before each next. A length from 0 seconds to 10 minutes, like `1s`. Set as `backfill.chunk_rows` is | 1 s | built | sets | | | | host/backfill.rs |
 | Reserve per attached database | A pool size and reserve for each attached database | none | planned (plan-space-routing, 18v) | planned | | | | plan-space-routing.md:793 |
 
 ## 8 · Storage and blobs

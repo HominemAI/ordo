@@ -74,6 +74,8 @@ fn call(code: &str, input: Value, fetch: Arc<dyn FnFetch>) -> FnCall {
         blob_args: Vec::new(),
         uses: Vec::new(),
         ops: std::sync::Arc::new(ordo_fn::NoOps),
+        held: Vec::new(),
+        sealed_fields: Vec::new(),
     }
 }
 

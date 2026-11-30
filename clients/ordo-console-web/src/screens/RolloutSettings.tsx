@@ -34,6 +34,9 @@ const ROWS: Row[] = [
   { name: 'backfill.budget', group: 'backfill', key: 'budget', hint: 'chunks per run' },
   { name: 'backfill.concurrency', group: 'backfill', key: 'concurrency', hint: 'moves at once' },
   { name: 'backfill.per_database', group: 'backfill', key: 'perDatabase', hint: 'moves at once in one database' },
+  { name: 'backfill.max_failed_rows', group: 'backfill', key: 'maxFailedRows', hint: 'rows a function fill lists before it stops' },
+  { name: 'backfill.function_retries', group: 'backfill', key: 'functionRetries', hint: 'asks again after a timeout' },
+  { name: 'backfill.function_backoff', group: 'backfill', key: 'functionBackoff', length: true, hint: 'like 1s' },
 ];
 
 function shown(r: Row, s: VersionSettings): string {

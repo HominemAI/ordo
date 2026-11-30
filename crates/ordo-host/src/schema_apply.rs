@@ -828,6 +828,11 @@ pub enum FillMapping {
         name: String,
         secrets: Vec<String>,
         hosts: Vec<String>,
+        /// **The value a row the function fails on takes** (owner ruling
+        /// 2026-11-30): an expression over the row's own fields, declared
+        /// with `else <expression>`, so it shows in the plan, its digest
+        /// and the receipt. `None` lists such a row instead.
+        fallback: Option<String>,
     },
     /// A sealed backfill (B7, increment 13): each row's plaintext sealed
     /// under its space's key, at its row. No mapping: the value is the
@@ -874,6 +879,7 @@ impl FillMapping {
                 name,
                 secrets,
                 hosts,
+                fallback,
             } => {
                 let mut s = format!("fn {name}");
                 if !secrets.is_empty() {
@@ -881,6 +887,9 @@ impl FillMapping {
                 }
                 if !hosts.is_empty() {
                     s.push_str(&format!(" hosts {}", hosts.join(",")));
+                }
+                if let Some(f) = fallback {
+                    s.push_str(&format!(" else {f}"));
                 }
                 s
             }
@@ -928,8 +937,8 @@ impl FillMapping {
         }
     }
 
-    /// Read a mapping back: `fn <name> [secrets a,b] [hosts h,i]`, or an
-    /// expression.
+    /// Read a mapping back: `fn <name> [secrets a,b] [hosts h,i] [else
+    /// <expression>]`, or an expression.
     pub fn parse(text: &str) -> Result<FillMapping, String> {
         let text = text.trim();
         if text.is_empty() {
@@ -944,6 +953,20 @@ impl FillMapping {
         }
         let Some(rest) = text.strip_prefix("fn ") else {
             return Ok(FillMapping::Expr(text.to_string()));
+        };
+        // `else <expression>`: the value a row the function fails on takes.
+        let (rest, fallback) = match rest.split_once(" else ") {
+            Some((head, expr)) => {
+                let expr = expr.trim();
+                if expr.is_empty() {
+                    return Err(format!(
+                        "`{text}`: `else` names the value a failing row takes: `fn <name> else \
+                         <expression>`"
+                    ));
+                }
+                (head, Some(expr.to_string()))
+            }
+            None => (rest, None),
         };
         let mut words = rest.split_whitespace();
         let name = words
@@ -975,6 +998,7 @@ impl FillMapping {
             name,
             secrets,
             hosts,
+            fallback,
         })
     }
 }
@@ -2859,6 +2883,9 @@ pub struct BackfillStep {
     /// The mapping lowered to SQL over the row's own columns. `None` for a
     /// backfill function, which computes values outside the database.
     pub sql: Option<String>,
+    /// A backfill function's `else <expression>`, lowered to SQL over the
+    /// row's own columns: the value a row the function fails on takes.
+    pub fallback_sql: Option<String>,
     pub audit: ordo_commandlog::BackfillAudit,
     /// A sealed backfill (B7): the plaintext column the seal reads. The
     /// filled `column` is a new `bytea` beside it; once verified, the
@@ -2895,6 +2922,10 @@ impl BackfillStep {
         }
         if let Some(from) = &self.indexing_from {
             j["indexFrom"] = serde_json::json!(from);
+        }
+        // Present only on a function fill with a fallback.
+        if let Some(f) = &self.fallback_sql {
+            j["fallbackSql"] = serde_json::json!(f);
         }
         // Present only on an entity rename's copy.
         if let FillMapping::Copy(from) = &self.mapping {
@@ -3035,6 +3066,7 @@ impl BackfillStep {
                 FillMapping::parse(v["mapping"].as_str()?).ok()?
             },
             sql: v["sql"].as_str().map(String::from),
+            fallback_sql: v["fallbackSql"].as_str().map(String::from),
             audit: match v["audit"].as_str()? {
                 "images" => ordo_commandlog::BackfillAudit::Images,
                 _ => ordo_commandlog::BackfillAudit::Summarised,
@@ -3186,6 +3218,7 @@ fn seal_step(
             audit: ordo_commandlog::BackfillAudit::Summarised,
             sealing_from: Some(f.column()),
             kept_plaintext: kept,
+            fallback_sql: None,
             indexing_from: None,
         },
         record,
@@ -3270,6 +3303,7 @@ fn index_step(
             audit: ordo_commandlog::BackfillAudit::Summarised,
             sealing_from: None,
             kept_plaintext: None,
+            fallback_sql: None,
             indexing_from: Some(f.column()),
         },
         record,
@@ -3706,6 +3740,7 @@ fn reindex_step(
             audit: ordo_commandlog::BackfillAudit::Summarised,
             sealing_from: None,
             kept_plaintext: None,
+            fallback_sql: None,
             indexing_from: Some(f.column()),
         },
         record,
@@ -3818,7 +3853,12 @@ fn backfill_step(
             format!("`{}.{field}` is not declared", e.name),
         ));
     };
-    if f.sealed || f.indexed {
+    // A function fills a sealed field (owner ruling 2026-11-30, ask 4):
+    // the fill seals its answer under the row's space key. Every other
+    // fill of a sealed field, and any fill of a blind-indexed one, is not
+    // built.
+    let by_function = matches!(fill.mapping, FillMapping::Function { .. });
+    if f.indexed || (f.sealed && !by_function) {
         return Err(refuse(
             "sealed_backfill_not_built",
             format!(
@@ -3838,34 +3878,53 @@ fn backfill_step(
             ),
         ));
     }
-    let sql = match &fill.mapping {
-        FillMapping::Expr(src) => {
-            let expr = ordo_syntax::parse_expr(src).map_err(|err| {
-                refuse(
-                    "mapping_invalid",
-                    format!("the mapping `{src}` does not parse: {err}"),
-                )
-            })?;
-            // The row's own fields, without the one being filled: it holds
-            // nothing yet.
-            let fields: Vec<ordo_schema::Field> = e
-                .fields
-                .iter()
-                .filter(|x| x.name != field)
-                .cloned()
-                .collect();
-            let sql =
-                ordo_schema::check::render_mapping(&e.name, &fields, &expr).map_err(|err| {
-                    refuse("mapping_invalid", format!("{}: {}", err.code, err.message))
-                })?;
-            if money_places(f).is_some() {
-                if let Some((class, why)) = mapping_fits(&e.name, f, &fields, &expr, src, "") {
-                    return Err(refuse(class, why));
-                }
+    // An expression over the row's own fields, lowered to SQL.
+    let lower = |src: &str| -> Result<String, Box<Refused>> {
+        let expr = ordo_syntax::parse_expr(src).map_err(|err| {
+            refuse(
+                "mapping_invalid",
+                format!("the mapping `{src}` does not parse: {err}"),
+            )
+        })?;
+        // The row's own fields, without the one being filled: it holds
+        // nothing yet.
+        let fields: Vec<ordo_schema::Field> = e
+            .fields
+            .iter()
+            .filter(|x| x.name != field)
+            .cloned()
+            .collect();
+        let sql = ordo_schema::check::render_mapping(&e.name, &fields, &expr)
+            .map_err(|err| refuse("mapping_invalid", format!("{}: {}", err.code, err.message)))?;
+        if money_places(f).is_some() {
+            if let Some((class, why)) = mapping_fits(&e.name, f, &fields, &expr, src, "") {
+                return Err(refuse(class, why));
             }
-            Some(stored_sql(f, &sql))
         }
-        FillMapping::Function { .. } => None,
+        Ok(stored_sql(f, &sql))
+    };
+    let mut fallback_sql = None;
+    let sql = match &fill.mapping {
+        FillMapping::Expr(src) => Some(lower(src)?),
+        FillMapping::Function { fallback, .. } => {
+            if let Some(src) = fallback {
+                // A fallback is computed in the database: for a sealed
+                // field that is plaintext in a migration (D9).
+                if f.sealed {
+                    return Err(refuse(
+                        "mapping_invalid",
+                        format!(
+                            "`{}.{field}` is sealed, and `else {src}` would compute its value \
+                             in the database as plaintext. Drop `else`: a row the function \
+                             fails on is listed, and a run again retries it",
+                            e.name
+                        ),
+                    ));
+                }
+                fallback_sql = Some(lower(src)?);
+            }
+            None
+        }
         FillMapping::Seal
         | FillMapping::BlindIndex
         | FillMapping::Copy(_)
@@ -3901,6 +3960,7 @@ fn backfill_step(
         audit: fill.audit,
         sealing_from: None,
         kept_plaintext: None,
+        fallback_sql,
         indexing_from: None,
     })
 }
@@ -4832,6 +4892,7 @@ fn rename_entity_steps(
         audit: ordo_commandlog::BackfillAudit::Summarised,
         sealing_from: None,
         kept_plaintext: None,
+        fallback_sql: None,
         indexing_from: None,
     }];
     let mut later = Vec::new();
@@ -5190,6 +5251,7 @@ fn split_entity_steps(
         audit: ordo_commandlog::BackfillAudit::Summarised,
         sealing_from: None,
         kept_plaintext: None,
+        fallback_sql: None,
         indexing_from: None,
     }];
     // At the close the link is checked at once again, as declared.
@@ -5587,6 +5649,7 @@ fn move_steps(
         audit: ordo_commandlog::BackfillAudit::Summarised,
         sealing_from: None,
         kept_plaintext: None,
+        fallback_sql: None,
         indexing_from: None,
     }];
     let after = close
@@ -5904,6 +5967,7 @@ fn pick_move_steps(
         audit: ordo_commandlog::BackfillAudit::Summarised,
         sealing_from: None,
         kept_plaintext: None,
+        fallback_sql: None,
         indexing_from: None,
     }];
     let after = close.into_iter().map(|sql| step(into, sql)).collect();
@@ -6621,6 +6685,7 @@ pub fn map_step(
             audit: fill.audit,
             sealing_from: None,
             kept_plaintext: None,
+            fallback_sql: None,
             indexing_from: None,
         });
     }
@@ -6975,6 +7040,7 @@ fn rename_backfill(
             audit: ordo_commandlog::BackfillAudit::Summarised,
             sealing_from: None,
             kept_plaintext: None,
+            fallback_sql: None,
             indexing_from: None,
         },
         close,

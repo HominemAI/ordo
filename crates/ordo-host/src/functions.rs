@@ -1056,6 +1056,8 @@ impl FunctionRunner for HostFunctions {
                     blob_args,
                     uses,
                     ops,
+                    held: Vec::new(),
+                    sealed_fields: Vec::new(),
                 })
                 .await;
             // The delegation lasts this one call.
@@ -1101,24 +1103,36 @@ impl FunctionRunner for HostFunctions {
 /// - Each call is a `$fnruns` row, attributed `system:backfill`.
 #[async_trait::async_trait]
 impl crate::backfill::BackfillFunctions for HostFunctions {
-    async fn call(&self, chunk: crate::backfill::FunctionChunk) -> Result<Value, String> {
-        let held = self
+    async fn call(
+        &self,
+        chunk: crate::backfill::FunctionChunk,
+    ) -> Result<Value, crate::backfill::FunctionFailure> {
+        use crate::backfill::FunctionFailure;
+        let cached = self
             .backfill_tables
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&chunk.version)
             .cloned();
-        let table = match held {
+        let table = match cached {
             Some(t) => t,
             None => {
                 let stored = crate::versions::Versions::on(&self.control)
                     .get(&chunk.version)
                     .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("version {} is not stored", chunk.version))?;
-                let program = crate::schema_apply::Program::from_artifact(&stored)?;
+                    .map_err(|e| FunctionFailure::Unavailable(e.to_string()))?
+                    .ok_or_else(|| {
+                        FunctionFailure::Unavailable(format!(
+                            "version {} is not stored",
+                            chunk.version
+                        ))
+                    })?;
+                let program = crate::schema_apply::Program::from_artifact(&stored)
+                    .map_err(FunctionFailure::Unavailable)?;
                 let t = Arc::new(
-                    Self::read_table(&self.control, &chunk.version, &program.schema).await?,
+                    Self::read_table(&self.control, &chunk.version, &program.schema)
+                        .await
+                        .map_err(FunctionFailure::Unavailable)?,
                 );
                 self.backfill_tables
                     .lock()
@@ -1128,16 +1142,16 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
             }
         };
         let entry = table.by_name.get(&chunk.name).cloned().ok_or_else(|| {
-            format!(
+            FunctionFailure::Unavailable(format!(
                 "version {} declares no function `{}`",
                 chunk.version, chunk.name
-            )
+            ))
         })?;
         let host = self
             .host
             .get_or_try_init(|| FnHost::new(self.config.clone()))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| FunctionFailure::Unavailable(e.to_string()))?;
         let scrub = self.scrub.for_call(&chunk.space, &chunk.secrets).await;
         let started_at = now_secs();
         let run = host
@@ -1157,6 +1171,8 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 blob_args: Vec::new(),
                 uses: Vec::new(),
                 ops: Arc::new(NoOps),
+                held: chunk.held,
+                sealed_fields: chunk.sealed_fields,
             })
             .await;
         if let Err(e) = record_run(
@@ -1174,7 +1190,36 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 entry.decl.name.name
             );
         }
-        run.outcome.map_err(|e| e.to_string())
+        run.outcome.map_err(backfill_failure)
+    }
+}
+
+/// A function's outcome as a backfill reads it (owner ruling 2026-11-30):
+/// a timeout, an outside call or a full engine may pass if asked again; a
+/// throw or a bad answer is the function's, on the rows it was given; an
+/// engine fault stops the fill. The message is kept for the run's record,
+/// never for the fill's list.
+fn backfill_failure(e: FnError) -> crate::backfill::FunctionFailure {
+    use crate::backfill::FunctionFailure as F;
+    let message = e.to_string();
+    let failed = |class: &str| F::Failed {
+        class: class.into(),
+        message: message.clone(),
+    };
+    let transient = |class: &str| F::Transient {
+        class: class.into(),
+        message: message.clone(),
+    };
+    match &e {
+        FnError::Timeout { .. } => transient("timeout"),
+        FnError::Fetch { .. } => transient("outside_call"),
+        FnError::Busy { .. } => transient("busy"),
+        FnError::Threw { .. } => failed("threw"),
+        FnError::BadOutput { .. } => failed("bad_output"),
+        FnError::OutOfMemory { .. } => failed("out_of_memory"),
+        FnError::BadInput { .. } => failed("bad_input"),
+        FnError::Blob(_) | FnError::Op(_) => failed("threw"),
+        FnError::Engine { .. } => F::Unavailable(message),
     }
 }
 

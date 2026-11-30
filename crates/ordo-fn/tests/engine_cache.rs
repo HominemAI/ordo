@@ -61,6 +61,8 @@ async fn answers(h: &FnHost) -> Duration {
             blob_args: Vec::new(),
             uses: Vec::new(),
             ops: std::sync::Arc::new(ordo_fn::NoOps),
+            held: Vec::new(),
+            sealed_fields: Vec::new(),
         })
         .await;
     // SHA-256("abc") starts with 0xba.

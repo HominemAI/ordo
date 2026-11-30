@@ -98,6 +98,8 @@ fn usage() -> ! {
          time, then pin it (`std.deployment.replay`).\n  \
          ordo evolve --list [--from <version>] [--to <version>]\n      \
          the stored plans (`std.deployment.plans`).\n  \
+         ordo evolve --failures [--tenant <id>]\n      \
+         the rows a backfill function failed on (`std.deployment.backfillFailures`).\n  \
          ordo rollout start|status|resume|skip|retry|abort|finish|hold|settings|set ...\n      \
          rollouts through the door (`std.deployment.rollout.*`): start one of a\n      \
          stored version, follow it, and control it. `ordo rollout` alone\n      \

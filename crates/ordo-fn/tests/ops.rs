@@ -104,6 +104,8 @@ fn call(code: &str, uses: &[&str], d: &Doubles) -> FnCall {
         blob_args: Vec::new(),
         uses: uses.iter().map(|s| s.to_string()).collect(),
         ops: d.ops.clone(),
+        held: Vec::new(),
+        sealed_fields: Vec::new(),
     }
 }
 
@@ -277,6 +279,75 @@ export default {
     assert_eq!(seen.len(), 1);
     assert!(seen[0].headers.iter().any(|(k, v)| k == "authorization"
         && matches!(v, HeaderValue::Held { template, .. } if template == "Bearer {}")));
+}
+
+/// **A backfill's sealed field reaches the function as a handle** (owner
+/// ruling 2026-11-30, ask 4): the row carries `{"$sealed": n}`, the host
+/// holds the value, and the code can put it in a header and nothing else.
+/// It cannot read, print or return it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backfill_rows_sealed_field_is_a_handle_for_a_header() {
+    let h = host().await;
+    let d = doubles();
+    let geocode = r#"
+export default {
+  async call(input, ctx) {
+    const values = [];
+    for (const row of input.rows) {
+      console.log("token is", row.token, String(row.token));
+      const r = await fetch("https://www.googleapis.com/geocode", {
+        headers: { authorization: ctx.sealed(row.token).bearer() },
+      });
+      values.push(row.title + " " + JSON.stringify(row.token) + " " + r.status);
+    }
+    return { values };
+  },
+};
+"#;
+    let mut c = call(geocode, &[], &d);
+    c.input = json!({ "rows": [
+        { "id": "n1", "title": "one", "token": { "$sealed": 0 } },
+        { "id": "n2", "title": "two", "token": { "$sealed": 1 } },
+    ]});
+    c.held = vec![b"tok-secret-one".to_vec(), b"tok-secret-two".to_vec()];
+    c.sealed_fields = vec!["token".into()];
+    let run = h.call(c).await;
+    let logs: Vec<String> = run.report.logs.iter().map(|l| l.text.clone()).collect();
+    let out = run.outcome.unwrap();
+    assert_eq!(out["values"][0], "one \"[sealed]\" 200");
+    assert_eq!(out["values"][1], "two \"[sealed]\" 200");
+    assert!(!out.to_string().contains("tok-secret"), "{out}");
+    assert!(logs.iter().all(|l| !l.contains("tok-secret")), "{logs:?}");
+    let seen = d.far.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one call per row");
+    for s in seen.iter() {
+        assert!(s.headers.iter().any(|(k, v)| k == "authorization"
+            && matches!(v, HeaderValue::Held { template, .. } if template == "Bearer {}")));
+    }
+}
+
+/// A door call carries no held values: a `{"$sealed": n}` a caller sends is
+/// plain data, and `ctx.sealed` refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_callers_sealed_lookalike_is_not_a_handle() {
+    let h = host().await;
+    let d = doubles();
+    let code = r#"
+export default {
+  async call(input, ctx) {
+    try {
+      ctx.sealed(input.rows[0].token);
+      return { refused: null };
+    } catch (e) {
+      return { refused: e.name };
+    }
+  },
+};
+"#;
+    let mut c = call(code, &[], &d);
+    c.input = json!({ "rows": [{ "token": { "$sealed": 0 } }] });
+    let out = h.call(c).await.outcome.unwrap();
+    assert_eq!(out["refused"], "TypeError");
 }
 
 #[tokio::test(flavor = "multi_thread")]

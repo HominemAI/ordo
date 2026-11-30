@@ -923,6 +923,11 @@ pub async fn render_stored(
                             "name": f.name, "codeHash": f.code_hash,
                             "secrets": f.secrets, "hosts": f.hosts,
                         });
+                        // Present only with `else`, so every plan stored
+                        // before keeps its digest (owner ruling 2026-11-30).
+                        if let Some(e) = &f.fallback {
+                            j["function"]["fallback"] = json!(e);
+                        }
                     }
                     // Q14: a function that reads a secret or calls out may
                     // give staging and production different values.
@@ -1112,7 +1117,11 @@ async fn mapping_errors(
     ddl: &str,
     backfills: &[sa::BackfillStep],
 ) -> Result<Vec<PlanError>, EvolveRefusal> {
-    let typed: Vec<&sa::BackfillStep> = backfills.iter().filter(|b| b.sql.is_some()).collect();
+    // A mapping, or a function's fallback (`else <expression>`).
+    let typed: Vec<&sa::BackfillStep> = backfills
+        .iter()
+        .filter(|b| b.sql.is_some() || b.fallback_sql.is_some())
+        .collect();
     if typed.is_empty() {
         return Ok(Vec::new());
     }
@@ -1122,7 +1131,10 @@ async fn mapping_errors(
             (
                 b.entity.clone(),
                 b.field.clone(),
-                b.sql.clone().unwrap_or_default(),
+                b.sql
+                    .clone()
+                    .or_else(|| b.fallback_sql.clone())
+                    .unwrap_or_default(),
                 b.column_ty.clone(),
             )
         })
@@ -1277,6 +1289,7 @@ struct FnFill {
     code_hash: String,
     secrets: Vec<String>,
     hosts: Vec<String>,
+    fallback: Option<String>,
 }
 
 /// The function a fill names, checked against the version the step goes
@@ -1291,6 +1304,7 @@ fn function_of(
         name,
         secrets,
         hosts,
+        fallback,
     } = &bf.mapping
     else {
         return Ok(None);
@@ -1347,6 +1361,7 @@ fn function_of(
         code_hash,
         secrets: secrets.clone(),
         hosts: hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+        fallback: fallback.clone(),
     }))
 }
 
@@ -3119,6 +3134,12 @@ pub const PLANS: &str = "std.deployment.plans";
 /// `ordo evolve --tenant T`: replay the stored path on the tenant's
 /// database, then pin the tenant.
 pub const REPLAY: &str = "std.deployment.replay";
+/// `ordo evolve --failures [--tenant T]`: **the list** (owner ruling
+/// 2026-11-30): the rows a backfill function failed on, and those that took
+/// the plan's fallback, in the deployment's database or the tenant's.
+pub const FAILURES: &str = "std.deployment.backfillFailures";
+/// The most list rows one read answers.
+pub const FAILURES_LIMIT: i64 = 1000;
 /// `ordo rollback --dry-run`: whether the version a rollback would return
 /// to can still read its externals and peers here (F4).
 pub const ROLLBACK_CHECK: &str = "std.deployment.rollbackCheck";
@@ -3447,6 +3468,13 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
             &["plans"],
         ),
         spec(
+            FAILURES,
+            OpKind::Read,
+            // Absent: the deployment's own database.
+            vec![text("tenant", 128, false)],
+            &["database", "rows", "listed", "fallbacks"],
+        ),
+        spec(
             ROLLBACK_CHECK,
             OpKind::Read,
             vec![text("version", 128, true)],
@@ -3708,6 +3736,30 @@ pub async fn execute(
                 .map(StoredPlan::to_json)
                 .collect();
             Ok(json!({ "plans": plans }))
+        }
+        FAILURES => {
+            const WHAT: &str = "the backfill list could not be read";
+            let (database, target) = match text("tenant") {
+                Some(tenant) => {
+                    let space = ordo_crypto::SpaceId(tenant.to_string());
+                    let target = ops.pools.resolve(&space).await.map_err(|e| {
+                        ExecError::new(ErrorCode::SpaceUnavailable, format!("{WHAT}: {e}"))
+                    })?;
+                    (tenant.to_string(), Some(target))
+                }
+                None => ("default".to_string(), None),
+            };
+            let pool = target.as_ref().unwrap_or(pool);
+            let rows = crate::backfill::failures(pool, text("tenant"), FAILURES_LIMIT)
+                .await
+                .map_err(|e| e.to_exec_error(WHAT))?;
+            let listed = rows.iter().filter(|r| r.outcome == "listed").count();
+            Ok(json!({
+                "database": database,
+                "rows": rows.iter().map(crate::backfill::ListedRow::to_json).collect::<Vec<_>>(),
+                "listed": listed,
+                "fallbacks": rows.len() - listed,
+            }))
         }
         REVERT_SOAK | CLOSE_SOAK => {
             let what = if name == REVERT_SOAK {

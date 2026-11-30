@@ -1870,3 +1870,4 @@
 {"seq": 1872, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-30T18:25:46Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 1873, "item": "federation-build-5-choices-from-steps", "ask": 30, "at": "2026-11-30", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 1874, "item": "federation-build-5-choices-from-steps", "ask": 29, "at": "2026-11-30T18:27:20Z", "status": "open", "text": "B has a list of what? A shouldn't know what B is calling AFAIK? A defines permissions, and B runs without knowing those permissions. That means B can fail.", "source": "page", "read": true}
+{"seq": 1875, "item": "federation-build-5-choices-from-steps", "ask": 29, "at": "2026-11-30", "status": "decided", "text": "Instead, A should send its changes, and B can do the logic of knowing if something is broken.", "source": "record", "read": true}

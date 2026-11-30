@@ -111,15 +111,11 @@ pub fn touch_from_vars(
     var: &dyn Fn(&str) -> Option<String>,
     level: crate::security_level::SecurityLevel,
 ) -> Result<bool, String> {
-    match var(TOUCH_ENV).as_deref().map(str::trim) {
-        None | Some("") => Ok(level.asks(crate::security_level::Situation::ContactEmail)),
-        Some("on") => Ok(true),
-        Some("off") => Ok(false),
-        Some(other) => Err(format!(
-            "{TOUCH_ENV}: `{other}` is not on or off; unset follows ORDO_SECURITY_LEVEL \
-             (on at standard and high)"
-        )),
-    }
+    // The one on/off reader (AGENTS.md rule 9).
+    let default = level.asks(crate::security_level::Situation::ContactEmail);
+    ordo_env::switch_from(var(TOUCH_ENV).as_deref(), default).map_err(|e| {
+        format!("{TOUCH_ENV}: {e}. Unset follows ORDO_SECURITY_LEVEL (on at standard and high)")
+    })
 }
 /// The outbox kind of the message that tells the old address.
 pub const CHANGED_KIND: &str = "account.email-changed";

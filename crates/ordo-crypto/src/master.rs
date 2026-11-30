@@ -112,7 +112,9 @@ pub const DEV_FLAG: &str = "ORDO_DEV_UNSAFE_TEST_KEYS";
 
 /// Whether [`DEV_FLAG`] is set to a true value in this process.
 pub fn dev_unsafe_from_env() -> bool {
-    matches!(std::env::var(DEV_FLAG).as_deref(), Ok("1" | "true" | "yes"))
+    // The one on/off reader (AGENTS.md rule 9). A value it cannot read is
+    // off: this flag only ever loosens.
+    ordo_env::switch_on(DEV_FLAG, false)
 }
 
 /// The refusal for the env master outside development, stated once so the

@@ -7796,11 +7796,8 @@ pub fn safe_changes_enabled() -> bool {
 
 /// Parse the setting. `None` when the text is not a switch.
 pub fn safe_changes_value(v: Option<&str>) -> Option<bool> {
-    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("on") | Some("1") | Some("true") | Some("yes") => Some(true),
-        Some("off") | Some("0") | Some("false") | Some("no") => Some(false),
-        Some(_) => None,
-    }
+    // The one on/off reader (AGENTS.md rule 9).
+    ordo_env::switch_from(v, true).ok()
 }
 
 /// A change that cannot lose or reject data: class A, a foreign key

@@ -68,7 +68,8 @@
 }
 
 .pill-tenant-paused,
-.pill-tenant-failed {
+.pill-tenant-failed,
+.pill-tenant-deleted {
   color: var(--danger);
   border-color: var(--danger);
 }

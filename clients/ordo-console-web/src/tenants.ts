@@ -17,7 +17,7 @@ export interface Usage {
   bytesRowsEstimated: number;
 }
 
-export type TenantStatus = 'provisioning' | 'active' | 'paused' | 'failed' | 'reaped';
+export type TenantStatus = 'provisioning' | 'active' | 'paused' | 'failed' | 'reaped' | 'deleted';
 
 /** One row of `std.deployment.tenants`. */
 export interface Tenant {

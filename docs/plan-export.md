@@ -392,12 +392,23 @@ PR 59's two-replica stacks found 2 gaps after a delete. Fixed 2026-11-30.
   and rebuilds its door for it.
 - The routines list only tenants with custody. A run queued before the
   delete is recorded as skipped (`deleted`) and not run.
-- The registry row stays `active`. The plan's `(deleted)` state is not
-  built.
+- The registry row moves to `deleted` (built 2026-11-30,
+  `tenants::mark_deleted`). The row stays, so the id stays taken. Every
+  listing (`std.deployment.tenants`, the console, `ordo fleet`) shows it as
+  deleted. It is not trouble, it frees its person's own-tenant latch, and
+  `std.space.reap` refuses it by name.
+- Where the erasure sweeps the registry row (a tenant on the control
+  database), it is written back from the row read before.
+- The tenant catch-up leaves a database whose every tenant is deleted
+  where it is. The database itself is kept: nothing drops it.
 
 Tests: `exit_ops::a_deleted_space_is_refused_like_an_unknown_one_before_any_refresh`,
 `tenant_delete_replicas`, and
-`routines::a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_heard`.
+`routines::a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_heard`,
+`tenant_create::reaping_refuses_a_deleted_tenant_and_keeps_its_database`,
+`tenant_create::a_deleted_tenants_row_is_kept_and_only_a_serving_one_moves`,
+`tenant_forward::a_sweep_leaves_a_deleted_tenants_database_alone`, and the
+`(deleted)` line in `wire_apply`'s `ordo fleet`.
 
 ---
 

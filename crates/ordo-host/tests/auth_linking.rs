@@ -848,7 +848,13 @@ fn the_linking_settings_refuse_what_they_do_not_take_and_name_themselves() {
     assert!(!off.on);
     let (var, detail) = claim::from_vars(&vars(&[("ORDO_AUTH_LINKING", "maybe")])).unwrap_err();
     assert_eq!(var, "ORDO_AUTH_LINKING");
-    assert!(detail.contains("`on` or `off`"), "{detail}");
+    assert!(detail.contains("is not on or off"), "{detail}");
+    // The one on/off reader's spellings.
+    assert!(
+        !claim::from_vars(&vars(&[("ORDO_AUTH_LINKING", "false")]))
+            .unwrap()
+            .on
+    );
     let (var, _) = claim::from_vars(&vars(&[("ORDO_AUTH_LINKING_SECS", "30")])).unwrap_err();
     assert_eq!(var, "ORDO_AUTH_LINKING_SECS");
     let wide = claim::from_vars(&vars(&[("ORDO_AUTH_LINKING_SECS", "900")])).unwrap();

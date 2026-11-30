@@ -286,20 +286,15 @@ impl IdentityConfig {
             1,
             "postgres://ordo_console@db.internal:5432/ordo_console",
         )?;
-        let beside = match get(DATABASE_BESIDE_CONSOLE_ENV).as_deref().map(str::trim) {
-            None | Some("") | Some("false") => false,
-            Some("true") => true,
-            Some(other) => {
-                return Err(IdentityError::setting(
+        // The one on/off reader (AGENTS.md rule 9).
+        let beside = ordo_env::switch_from(get(DATABASE_BESIDE_CONSOLE_ENV).as_deref(), false)
+            .map_err(|e| {
+                IdentityError::setting(
                     DATABASE_BESIDE_CONSOLE_ENV,
-                    format!("is `{other}`, which is not `true` or `false`"),
-                    format!(
-                        "Set {DATABASE_BESIDE_CONSOLE_ENV} to `true` or `false`, or unset it \
-                         for `false`"
-                    ),
-                ))
-            }
-        };
+                    "is not on or off".to_string(),
+                    format!("{DATABASE_BESIDE_CONSOLE_ENV}: {e}"),
+                )
+            })?;
         let (database, create_beside) = match (own, &import_console) {
             (Some(db), _) => (db, None),
             // Opted in: the service makes its own database beside the

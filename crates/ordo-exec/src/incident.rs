@@ -48,13 +48,8 @@ pub fn application_name(pool: &str) -> String {
 /// [`SNAPSHOT_ENV`] read: `on` (the default) or `off`. Anything else is
 /// refused with the words to put in a boot refusal.
 pub fn snapshot_enabled(value: Option<&str>) -> Result<bool, String> {
-    match value.map(str::trim) {
-        None | Some("") | Some("on") => Ok(true),
-        Some("off") => Ok(false),
-        Some(other) => Err(format!(
-            "`{other}` is not a value of {SNAPSHOT_ENV}: say `on` (the default) or `off`"
-        )),
-    }
+    // The one on/off reader (AGENTS.md rule 9).
+    ordo_env::switch_from(value, true).map_err(|e| format!("{SNAPSHOT_ENV}: {e}"))
 }
 
 /// A gate that opens at most once per period.

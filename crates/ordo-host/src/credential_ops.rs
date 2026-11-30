@@ -276,7 +276,7 @@ pub struct CredentialOps {
     pub revocations: Arc<dyn SessionRevocations>,
     /// `ORDO_SESSION_MAX_SECS`: how long an epoch has to be remembered.
     pub session_max_secs: u64,
-    /// `ORDO_AUTH_TEMPORARY_PASSWORDS=allow`.
+    /// `ORDO_AUTH_TEMPORARY_PASSWORDS=on`.
     pub allow_temporary: bool,
     /// The control database, for the credential and link rows.
     pub control: Pool,
@@ -748,7 +748,7 @@ impl CredentialOps {
         if !self.allow_temporary {
             return Err(refused(
                 "this deployment does not allow an administrator to type a password for \
-                 somebody. Set ORDO_AUTH_TEMPORARY_PASSWORDS=allow to permit it, or create \
+                 somebody. Set ORDO_AUTH_TEMPORARY_PASSWORDS=on to permit it, or create \
                  the person, or reset, and pass on the ticket: the person then chooses \
                  their own",
             ));

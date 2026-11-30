@@ -1326,6 +1326,103 @@ async fn reaping_never_drops_a_database_the_platform_did_not_create() {
     drop_database(&id);
 }
 
+/// **A deleted tenant is not reaped** (`plan-tenant-pause.md` §2's
+/// `deleted`). `std.space.delete` erased it and keeps its database; whether
+/// that database is ever dropped is not ruled, so a reap is refused by name,
+/// the database stays and the row stays `deleted`.
+///
+/// A regression looks like a reap that drops a deleted tenant's database
+/// and frees its row.
+#[tokio::test(flavor = "multi_thread")]
+async fn reaping_refuses_a_deleted_tenant_and_keeps_its_database() {
+    let h = harness("ordo_tcreate_reap_deleted").await;
+    let (status, body) = call(&h.state, HOME, &token(DEP_OWNER), "Acme", CUSTOMER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["rows"][0]["space"].as_str().unwrap().to_string();
+    let before = tenants::lookup(&h.pool, &id).await.unwrap().expect("row");
+    assert!(tenants::mark_deleted(&h.pool, &before, 90).await.unwrap());
+
+    let (status, body) = reap(&h.state, &token(DEP_OWNER), &id).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code(&body), "tenant_refused", "{body}");
+    assert!(
+        body.to_string().contains("std.space.delete"),
+        "the refusal names how it was ended: {body}"
+    );
+    assert!(
+        database_exists(&h.pool, &id).await,
+        "a refused reap dropped the database anyway"
+    );
+    let t = tenants::lookup(&h.pool, &id).await.unwrap().expect("row");
+    assert_eq!(t.state, tenants::State::Deleted);
+    assert!(
+        tenants::troubled(&h.pool)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.id != id),
+        "a tenant deleted on purpose is not trouble"
+    );
+    drop_database(&id);
+}
+
+/// **The registry keeps a deleted tenant's row**, even where the erasure
+/// swept it. On a deployment whose tenant rows share the control database,
+/// the erasure deletes the `$spaces` row with the rest of the space;
+/// `mark_deleted` writes it back as `deleted`. Only `active` and `paused`
+/// move: a failed provision is left as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_tenants_row_is_kept_and_only_a_serving_one_moves() {
+    let h = harness("ordo_tcreate_mark_deleted").await;
+    tenants::reserve(
+        &h.pool,
+        "spc_swept",
+        "Swept",
+        "dev:ada",
+        1,
+        Some("prn_swept"),
+    )
+    .await
+    .unwrap();
+    tenants::activate(&h.pool, "spc_swept", 2).await.unwrap();
+    let before = tenants::lookup(&h.pool, "spc_swept")
+        .await
+        .unwrap()
+        .unwrap();
+    h.pool
+        .rows("DELETE FROM \"$spaces\" WHERE \"$space\" = 'spc_swept'")
+        .await
+        .unwrap();
+    assert!(tenants::mark_deleted(&h.pool, &before, 9).await.unwrap());
+    let after = tenants::lookup(&h.pool, "spc_swept")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, tenants::State::Deleted);
+    assert_eq!(after.name, "Swept");
+    assert_eq!(after.state_at, 9);
+    // The person's latch is free: a deleted own tenant is not theirs now.
+    assert!(tenants::own_of(&h.pool, "prn_swept")
+        .await
+        .unwrap()
+        .is_none());
+
+    tenants::reserve(&h.pool, "spc_never", "Never", "dev:ada", 1, None)
+        .await
+        .unwrap();
+    force_failed(&h.pool, "spc_never").await;
+    let failed = tenants::lookup(&h.pool, "spc_never")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!tenants::mark_deleted(&h.pool, &failed, 9).await.unwrap());
+    let still = tenants::lookup(&h.pool, "spc_never")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.state, tenants::State::Failed);
+}
+
 /// **A boot does not activate a tenant that is still being built.**
 ///
 /// `ensure_table` backfills rows that predate the lifecycle columns:

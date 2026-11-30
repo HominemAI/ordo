@@ -530,7 +530,10 @@ pub const SHARE_CONSOLE_DB_SERVER: &str = "ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER
 fn identity_database_named(get: &dyn Fn(&str) -> Option<String>) -> bool {
     get(IDENTITY_DATABASE_URL).is_some()
         || get(&format!("{IDENTITY_DATABASE_URL}_FILE")).is_some()
-        || get(SHARE_CONSOLE_DB_SERVER).as_deref().map(str::trim) == Some("true")
+        || get(SHARE_CONSOLE_DB_SERVER)
+            .as_deref()
+            .and_then(ordo_env::parse_switch)
+            .unwrap_or(false)
 }
 
 /// What the boot log says when the identity service is not started.

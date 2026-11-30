@@ -81,17 +81,8 @@ pub fn settings_from_vars(
             },
         }
     }
-    let human_check = match var(HUMAN_CHECK).map(|v| v.trim().to_ascii_lowercase()) {
-        None => d.human_check,
-        Some(v) if v.is_empty() || v == "on" => true,
-        Some(v) if v == "off" => false,
-        Some(v) => {
-            return Err((
-                HUMAN_CHECK,
-                format!("`{v}` is not `on` or `off`; unset it for the default, on"),
-            ))
-        }
-    };
+    let human_check = ordo_env::switch_from(var(HUMAN_CHECK).as_deref(), d.human_check)
+        .map_err(|e| (HUMAN_CHECK, e))?;
     Ok(PublicSettings {
         cache_bytes: number(var, CACHE_BYTES, d.cache_bytes, 0, CACHE_BYTES_MAX)?,
         s_maxage: number(var, S_MAXAGE, d.s_maxage, 0, CDN_SECS_MAX)?,
@@ -642,7 +633,9 @@ mod tests {
         assert_eq!((s.writes_per_hour, s.human_check), (0, false));
         let (var, detail) = settings_from_vars(&vars(&[(HUMAN_CHECK, "maybe")])).unwrap_err();
         assert_eq!(var, HUMAN_CHECK);
-        assert!(detail.contains("`on` or `off`"), "{detail}");
+        assert!(detail.contains("is not on or off"), "{detail}");
+        let s = settings_from_vars(&vars(&[(HUMAN_CHECK, "no")])).unwrap();
+        assert!(!s.human_check, "the one on/off reader's spellings");
         let (var, _) = settings_from_vars(&vars(&[(WRITES_PER_HOUR, "lots")])).unwrap_err();
         assert_eq!(var, WRITES_PER_HOUR);
     }

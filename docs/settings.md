@@ -23,6 +23,21 @@ ceiling wins; the file can tighten and never loosen. The rows below are the
 settings as they stand today. `audit-configuration-syntax.md` lists which
 ones move into the file, and in what order.
 
+## On/off settings: one reading (2026-11-30)
+
+Every on/off setting in a variable is read by `ordo_env::switch`, the one
+reader (AGENTS.md rule 9). A row below that says `on` or `off` takes:
+
+- `on`, `true`, `yes` or `1` for on;
+- `off`, `false`, `no` or `0` for off;
+- any case, with spaces trimmed. Unset or empty is the default.
+
+Any other value refuses the boot, naming the setting and these spellings.
+`ORDO_AUTH_TEMPORARY_PASSWORDS` also still takes `allow`, its first
+spelling, for on. Settings with more than two values (such as
+`ORDO_PROVISION_SELF_SERVE`'s `on-signup`) are not switches and keep their
+own words.
+
 ## How to read this
 
 The four layers, in order: **Deployment** (the deployment owner, on the server
@@ -163,7 +178,7 @@ what a provider can make the deployment read) and the group name limit of 120
 | `ORDO_EMAIL_CHANGE_TOUCH` | Whether changing or removing a contact email needs a reauth: `on` or `off`. A first address never needs one. Without a reauth the answer is `403 presence_required`, naming the setting. Unset follows `ORDO_SECURITY_LEVEL`: off at low | on (off at `ORDO_SECURITY_LEVEL=low`) | built | sets | sets (`std.deployment.setEmailPolicy {changeTouch}`; `default` clears it) | | | host/contact_email.rs (TOUCH_ENV) |
 | `ORDO_AUTH_EMAIL_DEPLOYMENT_PER_HOUR` | Sign-in messages an hour for the whole deployment. 1 to 10,000,000 | 1000 | built | sets | | | | host/email_code.rs (DEPLOYMENT_PER_HOUR_ENV) |
 | `ORDO_AUTH_REGISTRATION_TTL_SECS` | How long a sign-up that no tenant admits is kept | 90 days | built | sets | could be exposed | | | host/registrations.rs:42-66; host/runtime.rs:3885 |
-| `ORDO_AUTH_TEMPORARY_PASSWORDS` | Lets a tenant type a temporary password for a person it created | `off` | built | sets | could be exposed | could be exposed | | host/runtime.rs:2733-2745 |
+| `ORDO_AUTH_TEMPORARY_PASSWORDS` | Lets a tenant type a temporary password for a person it created (`on`; `allow` is still read as on) | `off` | built | sets | could be exposed | could be exposed | | host/runtime.rs:2733-2745 |
 | Step-up freshness | How old a passkey assertion may be for a gated act | 300 s | hardcoded | could be exposed | could be exposed | could be exposed | | identity/access.rs:32,451 (setter at :464 has no caller in host) |
 | Passkey ceremony life | How long a sign-in challenge stays valid | 300 s | hardcoded | could be exposed | | | | identity/passkey.rs:59,711 (setter at :715 has no caller in host) |
 | Password length or strength rule | A minimum for passwords | none found in code | not built | could be exposed | could be exposed | could be exposed | | host/credentials.rs, host/auth.rs (no check found) |

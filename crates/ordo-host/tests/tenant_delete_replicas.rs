@@ -81,6 +81,25 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
     );
     assert_eq!(gone.status, 200, "std.space.delete: {}", gone.text());
 
+    // The registry says `deleted`, not `active`, and keeps the row: the id
+    // stays taken, and Olga's own-tenant latch no longer holds it.
+    let control = ordo_exec::Pool::connect(authz_support::cfg(&a.db))
+        .await
+        .expect("control pool");
+    let row = ordo_host::tenants::lookup(&control, &space)
+        .await
+        .expect("registry read")
+        .expect("the row stays");
+    assert_eq!(row.state, ordo_host::tenants::State::Deleted, "{row:?}");
+    let principal = actors::principal_of(&olga.token);
+    assert!(
+        ordo_host::tenants::own_of(&control, &principal)
+            .await
+            .expect("latch read")
+            .is_none(),
+        "a deleted tenant still holds its person's latch"
+    );
+
     // A: at once.
     assert_eq!(
         shape(&read(&a, &space, &olga.token)),

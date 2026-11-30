@@ -297,16 +297,9 @@ pub fn connection_from_vars(
              document decides it"
         ));
     }
-    let use_email = match get("USE_EMAIL").as_deref() {
-        None => pr.is_none_or(|x| x.use_email),
-        Some("on") => true,
-        Some("off") => false,
-        Some(_) => {
-            return Err(format!(
-                "{p}USE_EMAIL is `on` or `off` (default: on, or the preset's own value)"
-            ))
-        }
-    };
+    let use_email =
+        ordo_env::switch_from(get("USE_EMAIL").as_deref(), pr.is_none_or(|x| x.use_email))
+            .map_err(|e| format!("{p}USE_EMAIL: {e} (the preset's own value when it has one)"))?;
     let display_claims = match get("DISPLAY_CLAIMS") {
         Some(list) => list
             .split(',')
@@ -421,10 +414,12 @@ fn presence_rule(
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ordo_identity::PresenceRule, String> {
     use ordo_identity::upstream::{PresenceMode, PresenceRule};
-    let mode = match get("PRESENCE") {
-        None => PresenceMode::Off,
-        Some(w) => PresenceMode::parse(&w)
-            .ok_or_else(|| format!("{p}PRESENCE is `off` or `on`; unset it for off"))?,
+    // The one on/off reader (AGENTS.md rule 9).
+    let mode = match ordo_env::switch_from(get("PRESENCE").as_deref(), false)
+        .map_err(|e| format!("{p}PRESENCE: {e}"))?
+    {
+        true => PresenceMode::On,
+        false => PresenceMode::Off,
     };
     let words = |k: &str| -> Result<Option<Vec<String>>, String> {
         match get(k) {
@@ -625,6 +620,10 @@ mod tests {
             "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0"
         );
         assert!(!c.use_email);
+        // The preset's value is overridden with any of the one reader's
+        // spellings.
+        v.push(("ORDO_AUTH_WORK_USE_EMAIL", "true"));
+        assert!(build(&v, "work").unwrap().use_email);
         // An issuer written by hand cannot reach the multi-tenant endpoint
         // either.
         let e = build(
@@ -688,7 +687,7 @@ mod tests {
             ),
             ("ORDO_AUTH_CORP_ALGS", "RS256,HS256", "ORDO_AUTH_CORP_ALGS"),
             ("ORDO_AUTH_CORP_CLOCK_SKEW_SECS", "300", "CLOCK_SKEW_SECS"),
-            ("ORDO_AUTH_CORP_USE_EMAIL", "yes", "USE_EMAIL"),
+            ("ORDO_AUTH_CORP_USE_EMAIL", "maybe", "USE_EMAIL"),
             (
                 "ORDO_AUTH_OIDC_CACHE_SECS",
                 "10",
@@ -769,10 +768,13 @@ mod tests {
         assert_eq!(c.presence.amr, vec!["mfa".to_string(), "hwk".to_string()]);
         assert_eq!(c.presence.acr, vec!["urn:corp:loa:2".to_string()]);
         assert_eq!(c.presence.max_age_secs, 120);
+        // The one on/off reader's spellings.
+        let c = corp(&[("ORDO_AUTH_CORP_PRESENCE", "yes")]).expect("a connection");
+        assert_eq!(c.presence.mode, PresenceMode::On);
 
         for (extra, names) in [
             (
-                vec![("ORDO_AUTH_CORP_PRESENCE", "yes")],
+                vec![("ORDO_AUTH_CORP_PRESENCE", "maybe")],
                 "ORDO_AUTH_CORP_PRESENCE",
             ),
             (

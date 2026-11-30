@@ -821,6 +821,44 @@ async fn a_person_new_to_the_holder_follows_its_sign_up_rules() {
     assert_eq!(linked(&holder, &format!("oidc:ids:{bo}")).await, 1);
 }
 
+/// The grant is checked before a person new here is made (owner,
+/// 2026-11-30, ask 25): a call for an op the consumer's grant does not
+/// cover leaves no record of the person (and so counts no sign-up, which
+/// is counted in the same step); a covered op makes the record once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_person_is_made_here_only_for_an_op_the_grant_covers() {
+    let (ids, holder, _cookie, _ada) = stage_with("order", Provisioning::AutoOnboard).await;
+    let (bo_cookie, bo) = ids.sign_up("viewer", "Bo", 74).await;
+    ids.join(&bo_cookie, "stranger").await;
+    let bo_link = format!("oidc:ids:{bo}");
+    let id_token = ids.id_token("viewer", &bo_cookie).await;
+    let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
+
+    // Not in `grant note_viewer`: refused by name, nothing made.
+    let why = refused(&holder.call(&t, "archiveEntry").await);
+    assert!(why.contains("does not grant it"), "{why}");
+    assert_eq!(linked(&holder, &bo_link).await, 0);
+
+    // In it: the same token makes Bo a person here, once.
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
+    assert_eq!(linked(&holder, &bo_link).await, 1);
+    let _ = holder.call(&t, "std.journal.list").await;
+    assert_eq!(linked(&holder, &bo_link).await, 1);
+
+    // Through `grant provider ids`: an op outside it makes nothing for a
+    // consumer no grant names.
+    let (cy_cookie, cy) = ids.sign_up("viewer", "Cy", 75).await;
+    ids.join(&cy_cookie, "stranger").await;
+    let id_token = ids.id_token("stranger", &cy_cookie).await;
+    let t = ids.on_behalf("stranger", &id_token, "notes", "").await;
+    let cy_link = format!("oidc:ids:{cy}");
+    let _ = refused(&holder.call(&t, "std.journal.list").await);
+    assert_eq!(linked(&holder, &cy_link).await, 0);
+    let _ = holder.call(&t, "std.journal.get").await;
+    assert_eq!(linked(&holder, &cy_link).await, 1);
+}
+
 /// A flood of tokens does not cost a caller its admission: tokens the
 /// service did not sign are never remembered, and at
 /// `ORDO_PEER_DOOR_MAX_TOKENS` the door forgets a refusal before an

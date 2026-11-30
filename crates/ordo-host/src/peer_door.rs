@@ -320,13 +320,36 @@ impl PeerDoor {
     /// and remember the answer for the token's life. `Busy` when the
     /// grants, the directory or the sign-up count could not be read.
     pub async fn admit(&self, token: &str) -> ordo_api::TokenGate {
+        self.admit_for(token, None).await
+    }
+
+    /// [`Self::admit`] for a call that names `op`. On behalf of a person,
+    /// the person's record here is made, and counted as a sign-up, only
+    /// when the consumer's grant covers `op` (owner, 2026-11-30, ask 25): a
+    /// refused call leaves nothing behind. With no op known, no record is
+    /// made, and `decide` refuses the call.
+    pub async fn admit_for(&self, token: &str, op: Option<&str>) -> ordo_api::TokenGate {
         let now = (self.now)();
         if let Err(e) = self.refresh_grants().await {
             eprintln!("peer door: the serving grants could not be read: {e}");
             return ordo_api::TokenGate::Busy;
         }
-        if self.remembered(token, now).is_some() {
-            return ordo_api::TokenGate::Pass;
+        match self.remembered(token, now) {
+            // Admitted before for an op its grant did not cover: the person
+            // is resolved now, if this op is covered.
+            Some(Admission::Caller {
+                claims,
+                person: None,
+            }) if claims.kind == PeerKind::OnBehalf
+                && op.is_some_and(|o| self.covers(&claims.consumer, o)) =>
+            {
+                let Ok(settings) = &self.settings else {
+                    return ordo_api::TokenGate::Pass;
+                };
+                return self.resolve(token, settings, claims, now).await;
+            }
+            Some(_) => return ordo_api::TokenGate::Pass,
+            None => {}
         }
         self.keys.prepare(token).await;
         let settings = match &self.settings {
@@ -389,28 +412,66 @@ impl PeerDoor {
             self.remember(token, claims.exp, a);
             return ordo_api::TokenGate::Pass;
         }
-        let person = match claims.kind {
-            PeerKind::AsItself => None,
-            // A consumer no grant covers is refused by `decide`, naming the
-            // setting; nobody is signed up for it.
-            PeerKind::OnBehalf if self.grants_of(&claims.consumer, true).is_empty() => None,
-            PeerKind::OnBehalf => match self.person(settings, &claims.sub, now).await {
-                Ok(p) => Some(p),
-                Err(PersonRefusal::Busy) => return ordo_api::TokenGate::Busy,
-                Err(PersonRefusal::Named(why)) => {
-                    let a = Admission::Refused {
-                        decision: RecordedDecision::ConsumerNotGranted,
-                        subject,
-                        why: Some(format!("consumer `{}`: {why}", claims.consumer)),
-                    };
-                    self.remember(token, claims.exp, a);
-                    return ordo_api::TokenGate::Pass;
-                }
-            },
-        };
-        let exp = claims.exp;
-        self.remember(token, exp, Admission::Caller { claims, person });
-        ordo_api::TokenGate::Pass
+        // As itself, or on behalf for an op no grant of this consumer
+        // covers: remembered with no person, so `decide` refuses the op by
+        // name and nobody is signed up for it.
+        if claims.kind == PeerKind::AsItself
+            || !op.is_some_and(|o| self.covers(&claims.consumer, o))
+        {
+            let exp = claims.exp;
+            self.remember(
+                token,
+                exp,
+                Admission::Caller {
+                    claims,
+                    person: None,
+                },
+            );
+            return ordo_api::TokenGate::Pass;
+        }
+        self.resolve(token, settings, claims, now).await
+    }
+
+    /// Does a grant of `consumer`, on behalf of a person, cover `op`?
+    fn covers(&self, consumer: &str, op: &str) -> bool {
+        self.grants_of(consumer, true)
+            .iter()
+            .any(|g| g.ops.iter().any(|o| o == op))
+    }
+
+    /// Resolve the person a token on behalf names, signing them up here
+    /// when new, and remember the answer.
+    async fn resolve(
+        &self,
+        token: &str,
+        settings: &PeerSettings,
+        claims: PeerClaims,
+        now: u64,
+    ) -> ordo_api::TokenGate {
+        match self.person(settings, &claims.sub, now).await {
+            Ok(p) => {
+                let exp = claims.exp;
+                self.remember(
+                    token,
+                    exp,
+                    Admission::Caller {
+                        claims,
+                        person: Some(p),
+                    },
+                );
+                ordo_api::TokenGate::Pass
+            }
+            Err(PersonRefusal::Busy) => ordo_api::TokenGate::Busy,
+            Err(PersonRefusal::Named(why)) => {
+                let a = Admission::Refused {
+                    decision: RecordedDecision::ConsumerNotGranted,
+                    subject: subject_of(&claims, None),
+                    why: Some(format!("consumer `{}`: {why}", claims.consumer)),
+                };
+                self.remember(token, claims.exp, a);
+                ordo_api::TokenGate::Pass
+            }
+        }
     }
 
     /// The person `sub` names, resolved as a direct sign-in through the

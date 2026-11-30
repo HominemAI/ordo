@@ -2382,6 +2382,18 @@ impl AccessChecker for IdentityAccess {
     ///   recorded in the security stream against the principal, which is
     ///   proven; a series keyed on the delegation id would let a caller
     ///   mint unbounded series by guessing.
+    async fn token_gate_for(&self, token: &str, op: &str) -> ordo_api::TokenGate {
+        // Another deployment's token is admitted knowing the op, so a
+        // person new here is signed up only for an op the grant covers.
+        if ordo_identity::peer_token::is_peer_shape(token) {
+            return match self.peer.get() {
+                Some(p) => p.admit_for(token, Some(op).filter(|o| !o.is_empty())).await,
+                None => ordo_api::TokenGate::Pass,
+            };
+        }
+        self.token_gate(token).await
+    }
+
     async fn token_gate(&self, token: &str) -> ordo_api::TokenGate {
         use ordo_secevent::{RecordedDecision, Subject};
 

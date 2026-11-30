@@ -1,7 +1,7 @@
 {
   "version": 1,
   "status": "discovery-only",
-  "sourceDigest": "997e0e55f8f8984d29e2eaed8af87939e5dd1541d41b03dccc2976f6dded3244",
+  "sourceDigest": "bef90c6174a5aa93231d15806581abd354ebaf068373fdbff67b7e1e680afb00",
   "files": [
     {
       "file": "crates/ordo-api/src/attest.rs",
@@ -1675,8 +1675,8 @@
     },
     {
       "file": "crates/ordo-identity-service/src/config.rs",
-      "sha256": "8073a1d10b04ced4e58de610885ea7a3ecb1e49e5b931905688b190890de75c7",
-      "lines": 971
+      "sha256": "4eaa78ebb469e96e4b7c8989dfe1b5d376dfb0b24f3369043a4203543de3f226",
+      "lines": 987
     },
     {
       "file": "crates/ordo-identity-service/src/deployments.rs",
@@ -1690,8 +1690,8 @@
     },
     {
       "file": "crates/ordo-identity-service/src/exchange.rs",
-      "sha256": "747154ab2aae5c29930faf75f06461d0bddc0d47f0e0f775bae82b887b71323a",
-      "lines": 671
+      "sha256": "428349931463860ffd74d8a477d06268ce453a22875761ce21766b72851b7e9e",
+      "lines": 679
     },
     {
       "file": "crates/ordo-identity-service/src/flows.rs",

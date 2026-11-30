@@ -100,6 +100,11 @@ All changes remain in PR #59.
 - Likely cause, not confirmed: the importer holds no acl grant on the newly
   imported campaign when its assets load (`crates/ordo-exec/src/import.rs`).
 - Not fixed here. The test stays failing as the evidence.
+- After PR 129 (2026-11-30) the import fails one step later:
+  `unresolved_ref: campaignsAccess.member of source row camp-acce_... names
+  members row usr_..., which this import has not loaded`. The acl access rows
+  now load, and they name a member the import neither seeds nor maps. The
+  Studio's import form passes no people map. Run 46430514160.
 
 ## `ORDO_USAGE_LEDGER=on` is ignored
 

@@ -122,6 +122,16 @@ All changes remain in PR #59.
   `ImportOptions::people` says such a run "writes nothing". The refusal names
   the remedy (re-run under the same name), but the comment overstates it.
 
+## A money value grows by 100 on export and import
+
+- Seen: a campaign with `budget: money(2)` of `42.75` came back from export
+  and import as `4275.00`. Run 46450169333, `browser/portability.spec.ts`.
+- Cause, from the source: export writes money as an integer of minor units
+  (`Encoding::Integer`, `crates/ordo-exec/src/export.rs`). Import passes that
+  integer on as the value (`ScalarTy::Money(_)` with `Int`,
+  `crates/ordo-exec/src/import.rs`), and the language reads it as whole units.
+- Not fixed here. The test stays failing as the evidence.
+
 ## `ORDO_USAGE_LEDGER=on` is ignored
 
 - The ledger reads `1`, `true` or `yes`. `on` turns nothing on, and the boot

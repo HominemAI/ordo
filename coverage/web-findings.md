@@ -115,8 +115,12 @@ All changes remain in PR #59.
   themself by default, and shows the JSON the operator stages beside the
   bundle as `<bundle>.people`. The door takes the map only as that file.
 - Regression: `browser/portability.spec.ts` imports once with no map and
-  expects `unresolved_ref`, then stages the page's map and expects
-  "Import complete.".
+  expects `unresolved_ref`, then stages the page's map and resumes under the
+  same import name, expecting "Import complete.".
+- Note: the unmapped run committed the `campaigns` batch before it refused,
+  so a fresh name then answers `space_not_empty`. The doc comment on
+  `ImportOptions::people` says such a run "writes nothing". The refusal names
+  the remedy (re-run under the same name), but the comment overstates it.
 
 ## `ORDO_USAGE_LEDGER=on` is ignored
 

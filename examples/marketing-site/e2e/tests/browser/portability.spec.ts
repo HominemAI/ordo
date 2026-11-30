@@ -58,8 +58,9 @@ test('a tenant exports real data and imports a staged bundle without duplicating
     await ownerPage.getByRole('button', { name: 'Data', exact: true }).click();
     await ownerPage.getByLabel('Staged bundle name (required)').fill(input.bundle);
     // With no people map staged, the first row naming a person is refused by
-    // name and nothing is written: a bundle never makes its own members.
-    await ownerPage.getByLabel('Import name (required)').fill(`unmapped-${randomUUID()}`);
+    // name: a bundle never makes its own members. Batches before it may have
+    // landed, so the mapped run below resumes under the same import name.
+    await ownerPage.getByLabel('Import name (required)').fill(input.name);
     await ownerPage.getByRole('button', { name: 'Import staged bundle' }).click();
     await expect(ownerPage.getByRole('alert')).toContainText('unresolved_ref');
     // The page builds the map: the exporting person is this owner here too.

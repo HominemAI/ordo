@@ -481,6 +481,10 @@ pub struct PromoteRequest<'a> {
     pub credential: &'a SourceCredential,
     pub reason: &'a str,
     pub activate: bool,
+    /// This deployment's client for other deployments' doors, when it has
+    /// one: the version's `peer` blocks are checked against each holder
+    /// through it before anything is stored, as an apply checks them.
+    pub peers: Option<&'a crate::peer_client::PeerClient>,
 }
 
 /// **Promote a version into this deployment.** Reads it from the step
@@ -499,6 +503,7 @@ pub async fn promote(
         credential,
         reason,
         activate,
+        peers,
     } = req;
     crate::versions::check_reason(reason)
         .map_err(|e| PromotionRefusal::Environment(EnvironmentRefusal::Reason(e.to_string())))?;
@@ -531,6 +536,7 @@ pub async fn promote(
         Via::Promotion,
         reason,
         activate,
+        peers,
         actor,
         at,
     )
@@ -575,12 +581,25 @@ pub async fn arrive_with_clone(
     version: &str,
     credential: &SourceCredential,
     reason: &str,
+    peers: Option<&crate::peer_client::PeerClient>,
     actor: &str,
     at: u64,
 ) -> Result<Promoted, PromotionRefusal> {
     let own = Environments::on(pool).own().await?;
     let src = fetch_source(from, version, credential, actor, false).await?;
-    land(pool, pools, src, &own, Via::Clone, reason, false, actor, at).await
+    land(
+        pool,
+        pools,
+        src,
+        &own,
+        Via::Clone,
+        reason,
+        false,
+        peers,
+        actor,
+        at,
+    )
+    .await
 }
 
 /// The gate's checks on a version read from another environment, then the
@@ -594,6 +613,7 @@ async fn land(
     via: Via,
     reason: &str,
     activate: bool,
+    peers: Option<&crate::peer_client::PeerClient>,
     actor: &str,
     at: u64,
 ) -> Result<Promoted, PromotionRefusal> {
@@ -631,6 +651,12 @@ async fn land(
     ordo_exec::peer::check_readers(pool, &program.schema)
         .await
         .map_err(|e| PromotionRefusal::Readers(e.to_string()))?;
+    // The holders this version calls: each `peer` block's ops checked
+    // against the target's holders, refused by name, and the use recorded
+    // with each, as an apply does (`plan-federation-grants.md` §4, G4).
+    let peer_notes = apply_op::check_peer_blocks(peers, &program, true)
+        .await
+        .map_err(PromotionRefusal::Apply)?;
 
     for bytes in to_store.values() {
         crate::functions::store_code(pool, bytes)
@@ -678,13 +704,16 @@ async fn land(
     )
     .await
     {
-        Ok(report) => Ok(Promoted {
-            via,
-            from: src.env,
-            to: own.name.clone(),
-            source_id: src.source_id,
-            report,
-        }),
+        Ok(mut report) => {
+            report.notes.extend(peer_notes);
+            Ok(Promoted {
+                via,
+                from: src.env,
+                to: own.name.clone(),
+                source_id: src.source_id,
+                report,
+            })
+        }
         Err(e) => {
             let _ = pool
                 .rows(&format!(

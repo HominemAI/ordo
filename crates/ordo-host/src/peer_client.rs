@@ -74,11 +74,85 @@ pub const PLAIN_HTTP_ENV: &str = "ORDO_PEER_PLAIN_HTTP";
 pub const TIMEOUT_ENV: &str = "ORDO_PEER_TIMEOUT_SECS";
 /// [`TIMEOUT_ENV`]'s default.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
-/// The largest answer read from a holder or the identity service.
-pub const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
-/// How long a client assertion lives. The service takes at most
-/// `ORDO_IDENTITY_CLIENT_ASSERTION_SECS` (120 by default).
-pub const ASSERTION_SECS: u64 = 60;
+/// The largest answer read from a holder or the identity service, in
+/// bytes: `ORDO_PEER_MAX_ANSWER_BYTES`.
+pub const MAX_ANSWER_BYTES_ENV: &str = "ORDO_PEER_MAX_ANSWER_BYTES";
+/// [`MAX_ANSWER_BYTES_ENV`]'s default, 4 MiB.
+pub const DEFAULT_MAX_ANSWER_BYTES: u64 = 4 * 1024 * 1024;
+/// How long a client assertion, a session statement or a key rotation
+/// statement this deployment signs lives: `ORDO_PEER_ASSERTION_SECS`. The
+/// service takes at most `ORDO_IDENTITY_CLIENT_ASSERTION_SECS` (120 by
+/// default).
+pub const ASSERTION_SECS_ENV: &str = "ORDO_PEER_ASSERTION_SECS";
+/// [`ASSERTION_SECS_ENV`]'s default.
+pub const DEFAULT_ASSERTION_SECS: u64 = 60;
+/// How often, at most, a node looks at the stored consumer key version to
+/// take up a rotation another node made: `ORDO_PEER_KEY_SYNC_SECS`.
+pub const KEY_SYNC_SECS_ENV: &str = "ORDO_PEER_KEY_SYNC_SECS";
+/// [`KEY_SYNC_SECS_ENV`]'s default.
+pub const DEFAULT_KEY_SYNC_SECS: u64 = 15;
+
+/// Read a whole-number setting from `min` to `max`, `default` when unset
+/// or empty. `Err` names the setting, its range and its default.
+pub fn whole_setting(
+    var: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    match var(name).map(|v| v.trim().to_string()) {
+        None => Ok(default),
+        Some(v) if v.is_empty() => Ok(default),
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if (min..=max).contains(&n) => Ok(n),
+            _ => Err(format!(
+                "{name} is `{v}`: it is a whole number from {min} to {max}. Set \
+                 {name}={default}, the default, or unset it"
+            )),
+        },
+    }
+}
+
+/// The client's limits, each a setting.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// [`TIMEOUT_ENV`].
+    pub timeout: Duration,
+    /// [`MAX_ANSWER_BYTES_ENV`].
+    pub max_answer_bytes: usize,
+    /// [`ASSERTION_SECS_ENV`].
+    pub assertion_secs: u64,
+    /// [`KEY_SYNC_SECS_ENV`].
+    pub key_sync_secs: u64,
+}
+
+impl Limits {
+    /// Read every limit. `Err` names the first setting that is wrong.
+    pub fn from_vars(var: &dyn Fn(&str) -> Option<String>) -> Result<Limits, PeerClientError> {
+        let timeout = timeout_from(var)?;
+        let whole = |name: &str, default, min, max| {
+            whole_setting(var, name, default, min, max).map_err(|why| PeerClientError::Setting {
+                setting: name.into(),
+                why: why
+                    .strip_prefix(&format!("{name} "))
+                    .unwrap_or(&why)
+                    .to_string(),
+            })
+        };
+        Ok(Limits {
+            timeout,
+            max_answer_bytes: whole(
+                MAX_ANSWER_BYTES_ENV,
+                DEFAULT_MAX_ANSWER_BYTES,
+                1024,
+                1 << 30,
+            )? as usize,
+            assertion_secs: whole(ASSERTION_SECS_ENV, DEFAULT_ASSERTION_SECS, 5, 600)?,
+            key_sync_secs: whole(KEY_SYNC_SECS_ENV, DEFAULT_KEY_SYNC_SECS, 1, 3600)?,
+        })
+    }
+}
 /// The token endpoint's path under the service's address.
 pub const TOKEN_PATH: &str = "/oidc/token";
 
@@ -391,7 +465,7 @@ pub use ordo_api::OpKind as Method;
 /// The client. One per deployment; share it as an `Arc`.
 pub struct PeerClient {
     service: Result<ServiceSettings, PeerClientError>,
-    timeout: Result<Duration, PeerClientError>,
+    limits: Result<Limits, PeerClientError>,
     /// The label version and the key derived under it.
     key: RwLock<(u32, SigningKey)>,
     /// Where the version is kept, and how a version becomes a key: set by
@@ -402,10 +476,6 @@ pub struct PeerClient {
     var: Settings,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
-
-/// How a node learns of a rotation another node made: it looks at the
-/// stored version at most this often, in seconds.
-pub const KEY_SYNC_SECS: u64 = 15;
 
 /// Derives the key of a label version.
 pub type Derive = Arc<dyn Fn(u32) -> Result<SigningKey, String> + Send + Sync>;
@@ -451,7 +521,7 @@ impl PeerClient {
     ) -> PeerClient {
         PeerClient {
             service: ServiceSettings::from_vars(&*var),
-            timeout: timeout_from(&*var),
+            limits: Limits::from_vars(&*var),
             key: RwLock::new((1, key)),
             custody: OnceLock::new(),
             synced: AtomicU64::new(0),
@@ -466,7 +536,12 @@ impl PeerClient {
 
     /// How long one request may take ([`TIMEOUT_ENV`]).
     pub fn timeout(&self) -> Result<Duration, PeerClientError> {
-        self.timeout.clone()
+        self.limits().map(|l| l.timeout)
+    }
+
+    /// The client's limits, or the setting that is wrong.
+    pub fn limits(&self) -> Result<Limits, PeerClientError> {
+        self.limits.clone()
     }
 
     /// This deployment's handle at the identity service.
@@ -502,11 +577,15 @@ impl PeerClient {
     }
 
     /// Take up the stored version when another node rotated: looked at
-    /// every [`KEY_SYNC_SECS`] seconds, never more often.
+    /// every [`KEY_SYNC_SECS_ENV`] seconds, never more often.
     async fn sync_key(&self) {
         let now = (self.now)();
         let last = self.synced.load(Ordering::Relaxed);
-        if self.custody.get().is_none() || (last != 0 && now < last + KEY_SYNC_SECS) {
+        let every = self
+            .limits()
+            .map(|l| l.key_sync_secs)
+            .unwrap_or(DEFAULT_KEY_SYNC_SECS);
+        if self.custody.get().is_none() || (last != 0 && now < last + every) {
             return;
         }
         self.synced.store(now, Ordering::Relaxed);
@@ -744,7 +823,7 @@ impl PeerClient {
             overlap_secs,
             &self.signing_key(),
             now,
-            now + ASSERTION_SECS,
+            now + self.limits()?.assertion_secs,
             &ordo_identity::webauthn::b64url_encode(&jti),
         );
         self.post_key(
@@ -762,7 +841,7 @@ impl PeerClient {
             headers.push(("authorization".into(), format!("Bearer {t}")));
         }
         let (status, answer) = send(
-            self.timeout(),
+            self.limits(),
             &s.url,
             "POST",
             &path,
@@ -805,7 +884,7 @@ impl PeerClient {
             &s.issuer,
             &key,
             now,
-            now + ASSERTION_SECS,
+            now + self.limits()?.assertion_secs,
             &ordo_identity::webauthn::b64url_encode(&jti),
         );
         let chain_text = chain.join(" ");
@@ -829,7 +908,7 @@ impl PeerClient {
                     subject,
                     &key,
                     now,
-                    now + ASSERTION_SECS,
+                    now + self.limits()?.assertion_secs,
                 );
                 form.push(("grant_type", GRANT_TOKEN_EXCHANGE));
                 form.push(("subject_token", &session));
@@ -840,7 +919,7 @@ impl PeerClient {
             form.push((CHAIN_PARAM, &chain_text));
         }
         let (status, answer) = send(
-            self.timeout(),
+            self.limits(),
             &s.url,
             "POST",
             &format!("{}{TOKEN_PATH}", s.url.prefix),
@@ -949,7 +1028,7 @@ impl PeerClient {
         };
         let what = format!("peer `{}` at {}", holder.peer, holder.address());
         let (status, answer) = send(
-            self.timeout(),
+            self.limits(),
             &holder.url,
             verb,
             &path,
@@ -1141,9 +1220,9 @@ fn message_of(body: &[u8]) -> String {
 }
 
 /// One HTTP exchange: the status and the body, at most
-/// [`MAX_ANSWER_BYTES`], in at most `timeout` ([`TIMEOUT_ENV`]).
+/// [`MAX_ANSWER_BYTES_ENV`], in at most `timeout` ([`TIMEOUT_ENV`]).
 async fn send(
-    timeout: Result<Duration, PeerClientError>,
+    limits: Result<Limits, PeerClientError>,
     url: &ServiceUrl,
     method: &'static str,
     path: &str,
@@ -1151,7 +1230,8 @@ async fn send(
     body: Option<Vec<u8>>,
     what: &str,
 ) -> Result<(u16, Vec<u8>), PeerClientError> {
-    let timeout = timeout?;
+    let limits = limits?;
+    let timeout = limits.timeout;
     use futures::StreamExt;
     let shown = format!("{what} at {}", url.display());
     let unreachable = |cause: String| PeerClientError::Unreachable {
@@ -1186,10 +1266,14 @@ async fn send(
         let mut stream = response.body;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| unreachable(e.to_string()))?;
-            if out.len() + chunk.len() > MAX_ANSWER_BYTES {
+            if out.len() + chunk.len() > limits.max_answer_bytes {
                 return Err(PeerClientError::Answer {
                     what: shown.clone(),
-                    why: format!("more than {MAX_ANSWER_BYTES} bytes"),
+                    why: format!(
+                        "more than {} bytes. Fix: raise {MAX_ANSWER_BYTES_ENV} on this \
+                         deployment",
+                        limits.max_answer_bytes
+                    ),
                 });
             }
             out.extend_from_slice(&chunk);

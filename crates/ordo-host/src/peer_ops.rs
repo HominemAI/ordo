@@ -84,8 +84,10 @@ pub const CONSUMER_OPS: [&str; 2] = [GRANT, RECORD_USE];
 
 /// What each consumer calls: one row per consumer.
 pub const USES_TABLE: &str = "$peeruses";
-/// The most ops one record holds.
-pub const MAX_OPS: usize = 1000;
+/// The most ops one consumer's record holds: `ORDO_PEER_USES_MAX_OPS`.
+pub const MAX_OPS_ENV: &str = "ORDO_PEER_USES_MAX_OPS";
+/// [`MAX_OPS_ENV`]'s default.
+pub const DEFAULT_MAX_OPS: u64 = 1000;
 
 const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$peeruses" (
   "consumer"    text   PRIMARY KEY,
@@ -438,6 +440,8 @@ pub struct PeerOps {
     pub door: OnceLock<Arc<crate::peer_door::PeerDoor>>,
     pub client: OnceLock<Arc<PeerClient>>,
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// [`MAX_OPS_ENV`], or why its value is refused.
+    pub max_ops: Result<usize, String>,
 }
 
 impl PeerOps {
@@ -448,6 +452,14 @@ impl PeerOps {
             door: OnceLock::new(),
             client: OnceLock::new(),
             now,
+            max_ops: crate::peer_client::whole_setting(
+                &|k| std::env::var(k).ok(),
+                MAX_OPS_ENV,
+                DEFAULT_MAX_OPS,
+                1,
+                100_000,
+            )
+            .map(|n| n as usize),
         })
     }
 
@@ -550,13 +562,23 @@ impl PeerOps {
         }
         let ops: Vec<String> = serde_json::from_str(&text("ops"))
             .map_err(|_| bad("`ops` is a JSON array of op names"))?;
-        if ops.len() > MAX_OPS
-            || ops
-                .iter()
-                .any(|o| o.is_empty() || o.len() > 128 || o.contains(char::is_whitespace))
+        let max = self
+            .max_ops
+            .clone()
+            .map_err(|why| ExecError::new(ErrorCode::PeerRefused, why))?;
+        if ops.len() > max {
+            return Err(bad(&format!(
+                "`ops` holds {} op names, and this deployment records at most {max} \
+                 ({MAX_OPS_ENV}). Fix: raise {MAX_OPS_ENV} on this deployment",
+                ops.len()
+            )));
+        }
+        if ops
+            .iter()
+            .any(|o| o.is_empty() || o.len() > 128 || o.contains(char::is_whitespace))
         {
             return Err(bad(
-                "`ops` holds at most 1000 op names, each at most 128 characters with no space",
+                "`ops` holds op names, each at most 128 characters with no space",
             ));
         }
         record(&self.pool, consumer, &version, &ops, (self.now)())

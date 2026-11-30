@@ -19,10 +19,13 @@
 //! - [`expand`] each block against the program's own ops, the derived
 //!   `std.<entity>.get` and `.list` included. The door (G3) checks only the
 //!   expanded list.
-//! - Refuse, by name and with the fix, a pattern that matches nothing, a line
-//!   that changes nothing, a pattern that is not a regex, and a
-//!   `grant provider` that names something other than a sign-in connection
-//!   to Ordo's identity service.
+//! - Refuse, by name and with the fix, a pattern that matches nothing, a
+//!   pattern that is not a regex, and a `grant provider` that names
+//!   something other than a sign-in connection to Ordo's identity service.
+//! - Warn, naming the line, of a line that changes nothing: a `!x` with
+//!   nothing above granting `x`, or a line a later line overrides. The apply
+//!   goes on (owner ruling 2026-11-26, `federation-build-5-choices-from-steps`
+//!   ask 4: the likely cause is a typo or a wrong order).
 //! - Show each grant's list and what changed against the serving version
 //!   ("note_viewer gains addReaction, matches /add.*/"), and the setting
 //!   `ORDO_CONSUMER_<NAME>_CLIENT` that ties the name to a consumer.
@@ -52,7 +55,8 @@ const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$consumergrant" (
 
 /// A pattern this program's ops never match.
 pub const MATCHES_NOTHING: &str = "grant_matches_nothing";
-/// A line whose removal leaves the grant the same.
+/// A line whose removal leaves the grant the same. A plan warning, not a
+/// refusal.
 pub const CHANGES_NOTHING: &str = "grant_line_changes_nothing";
 /// A `/…/` that is not a regex.
 pub const PATTERN_INVALID: &str = "grant_pattern_invalid";
@@ -100,6 +104,9 @@ pub struct Expansion {
     pub grant: Expanded,
     /// Op to the text of the line that granted it.
     pub by: BTreeMap<String, String>,
+    /// One plan warning per line that changes nothing, naming the line and
+    /// the fix.
+    pub warnings: Vec<String>,
 }
 
 /// One refusal: its class and the whole line the plan prints, ending with
@@ -192,6 +199,7 @@ pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> 
         .collect();
     let negated: Vec<bool> = g.lines.iter().map(|l| l.negated).collect();
     let all = decide(&matchers, &negated, ops, None);
+    let mut warnings = Vec::new();
 
     for (i, m) in matchers.iter().enumerate() {
         if matches!(m, Matcher::Broken) {
@@ -228,8 +236,8 @@ pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> 
         let text = if matched.iter().all(|o| later(o).is_some()) {
             let by: Vec<String> = overriders.iter().map(|j| at(*j)).collect();
             format!(
-                "{CHANGES_NOTHING} in `{header}`, {}: every op it matches is decided by a later \
-                 line ({}). Fix: remove it, or move it below the line that overrides it",
+                "warning     {CHANGES_NOTHING} in `{header}`, {}: every op it matches is decided \
+                 by a later line ({}). Fix: remove it, or move it below the line that overrides it",
                 at(i),
                 by.join(", ")
             )
@@ -240,14 +248,11 @@ pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> 
                 "every op it matches is granted without it"
             };
             format!(
-                "{CHANGES_NOTHING} in `{header}`, {}: {what}. Fix: remove the line",
+                "warning     {CHANGES_NOTHING} in `{header}`, {}: {what}. Fix: remove the line",
                 at(i)
             )
         };
-        refusals.push(Refusal {
-            class: CHANGES_NOTHING,
-            text,
-        });
+        warnings.push(text);
     }
     if !refusals.is_empty() {
         return Err(refusals);
@@ -264,6 +269,7 @@ pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> 
             ops: all.into_keys().collect(),
         },
         by,
+        warnings,
     })
 }
 
@@ -389,6 +395,7 @@ pub fn check(
                 continue;
             }
         };
+        r.notes.extend(x.warnings.iter().cloned());
         let e = &x.grant;
         seen.insert(e.key());
         // A provider grant is labelled as such: `grant ids` and `grant
@@ -653,24 +660,40 @@ mod tests {
         let classes: Vec<&str> = e.iter().map(|r| r.class).collect();
         assert_eq!(
             classes,
-            [
-                PATTERN_INVALID,
-                MATCHES_NOTHING,
-                CHANGES_NOTHING,
-                MATCHES_NOTHING
-            ],
+            [PATTERN_INVALID, MATCHES_NOTHING, MATCHES_NOTHING],
             "{e:#?}"
         );
-        assert!(e[2].text.contains("line 3 `addNote`"), "{}", e[2].text);
-        assert!(e[2].text.contains("line 4 `/add.*/`"), "{}", e[2].text);
     }
 
+    /// A line with no effect is a warning naming the line (owner ruling
+    /// 2026-11-26, ask 4), and the grant still expands.
     #[test]
-    fn a_negation_with_nothing_to_take_away_changes_nothing() {
+    fn a_line_that_changes_nothing_is_a_warning() {
         let g = grants("grant v {\n  !archiveNote\n  addNote\n}\n");
-        let e = expand(&g[0], &ops(OPS)).expect_err("refused");
-        assert_eq!(e[0].class, CHANGES_NOTHING);
-        assert!(e[0].text.contains("none of the ops"), "{}", e[0].text);
+        let x = expand(&g[0], &ops(OPS)).expect("expands");
+        assert_eq!(x.grant.ops, ["addNote"]);
+        assert_eq!(x.warnings.len(), 1, "{:#?}", x.warnings);
+        assert!(
+            x.warnings[0].starts_with("warning     grant_line_changes_nothing")
+                && x.warnings[0].contains("line 2 `!archiveNote`")
+                && x.warnings[0].contains("none of the ops"),
+            "{}",
+            x.warnings[0]
+        );
+
+        let g = grants("grant v {\n  addNote\n  /add.*/\n}\n");
+        let x = expand(&g[0], &ops(OPS)).expect("expands");
+        assert_eq!(x.warnings.len(), 1, "{:#?}", x.warnings);
+        assert!(
+            x.warnings[0].contains("line 2 `addNote`"),
+            "{}",
+            x.warnings[0]
+        );
+        assert!(
+            x.warnings[0].contains("line 3 `/add.*/`"),
+            "{}",
+            x.warnings[0]
+        );
     }
 
     #[test]

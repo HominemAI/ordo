@@ -51,6 +51,8 @@ pub const TOKEN_SECS_ENV: &str = "ORDO_IDENTITY_TOKEN_SECS";
 pub const PEER_TOKEN_SECS_ENV: &str = "ORDO_IDENTITY_PEER_TOKEN_SECS";
 /// The longest a consumer's client assertion may live (G2).
 pub const CLIENT_ASSERTION_SECS_ENV: &str = "ORDO_IDENTITY_CLIENT_ASSERTION_SECS";
+/// The longest chain of deployments a peer token may carry (G5b).
+pub const PEER_MAX_CHAIN_ENV: &str = "ORDO_IDENTITY_PEER_MAX_CHAIN";
 /// How long a consumer key a rotation replaced stays accepted (G9).
 pub const CONSUMER_KEY_OVERLAP_SECS_ENV: &str = "ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS";
 pub const SESSION_IDLE_ENV: &str = "ORDO_IDENTITY_SESSION_IDLE_HOURS";
@@ -108,6 +110,15 @@ pub const PEER_TOKEN_SECS: Range = Range {
     min: 30,
     max: 3600,
     unit: "seconds",
+};
+/// The longest chain of deployments one call may pass through, the
+/// consumer that asks last included. A longer one is refused at the token
+/// endpoint, naming [`PEER_MAX_CHAIN_ENV`].
+pub const PEER_MAX_CHAIN: Range = Range {
+    default: ordo_identity::peer_token::DEFAULT_MAX_CHAIN as u64,
+    min: 2,
+    max: 64,
+    unit: "deployments",
 };
 /// The longest from now a client assertion's `exp` may be. A consumer
 /// signs one just before it asks, so a short window is enough; each `jti`
@@ -226,6 +237,8 @@ pub struct IdentityConfig {
     pub peer_token_secs: u64,
     /// [`CLIENT_ASSERTION_SECS_ENV`].
     pub client_assertion_secs: u64,
+    /// [`PEER_MAX_CHAIN_ENV`].
+    pub peer_max_chain: u64,
     /// [`CONSUMER_KEY_OVERLAP_SECS_ENV`].
     pub consumer_key_overlap_secs: u64,
     pub session_idle_hours: u64,
@@ -464,6 +477,7 @@ impl IdentityConfig {
             token_secs: whole(get, TOKEN_SECS_ENV, TOKEN_SECS)?,
             peer_token_secs: whole(get, PEER_TOKEN_SECS_ENV, PEER_TOKEN_SECS)?,
             client_assertion_secs: whole(get, CLIENT_ASSERTION_SECS_ENV, CLIENT_ASSERTION_SECS)?,
+            peer_max_chain: whole(get, PEER_MAX_CHAIN_ENV, PEER_MAX_CHAIN)?,
             consumer_key_overlap_secs: whole(
                 get,
                 CONSUMER_KEY_OVERLAP_SECS_ENV,
@@ -827,6 +841,7 @@ mod tests {
         assert_eq!(c.invite_days, 7);
         assert_eq!(c.token_secs, 600);
         assert_eq!(c.peer_token_secs, 300);
+        assert_eq!(c.peer_max_chain, 8);
         assert_eq!(c.client_assertion_secs, 120);
         assert_eq!(c.key_rotate_days, 90);
         assert_eq!(c.deployment, "main");

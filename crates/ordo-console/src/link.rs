@@ -398,6 +398,16 @@ impl DoorLink {
         self.as_key().op_present_in(space, name, params).await
     }
 
+    /// A delete op in a tenant's own space, with the owner's relayed touch.
+    pub async fn delete_present_in(
+        &self,
+        space: &str,
+        name: &str,
+        params: &Value,
+    ) -> Result<Vec<Value>, ConsoleError> {
+        self.as_key().delete_present_in(space, name, params).await
+    }
+
     /// A read in a tenant's own space, with the owner's relayed touch.
     pub async fn read_present_in(
         &self,
@@ -826,6 +836,23 @@ impl DoorAs<'_> {
             self.link
                 .client
                 .op(name, space, &token, false, params)
+                .await,
+        )
+    }
+
+    /// [`DoorAs::op_present_in`] for a delete op, which the door serves on
+    /// `DELETE` only.
+    pub async fn delete_present_in(
+        &self,
+        space: &str,
+        name: &str,
+        params: &Value,
+    ) -> Result<Vec<Value>, ConsoleError> {
+        let token = self.present().await?;
+        self.answer(
+            self.link
+                .client
+                .op_delete(name, space, &token, params)
                 .await,
         )
     }

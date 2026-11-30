@@ -401,7 +401,7 @@ async fn tenants_delete(
     }
     let rows = who
         .door(c)?
-        .op_present_in(&tenant, DELETE, &json!({"confirm": tenant}))
+        .delete_present_in(&tenant, DELETE, &json!({"confirm": tenant}))
         .await?;
     Ok(Reply::json(json!({ "deleted": first(rows) })))
 }

@@ -279,6 +279,41 @@ pub(crate) fn encode(v: &str) -> String {
         .collect()
 }
 
+/// `/op/<name>` with `params` as its query, as a read or a delete op takes
+/// them.
+fn op_path_with_query(name: &str, params: &Value) -> String {
+    let query: Vec<String> = params
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| {
+                    let v = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    format!("{}={}", encode(k), encode(&v))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if query.is_empty() {
+        format!("/op/{name}")
+    } else {
+        format!("/op/{name}?{}", query.join("&"))
+    }
+}
+
+/// An op's answer: its rows, or a failure naming the op.
+fn op_rows(name: &str, answer: &Value) -> Result<Vec<Value>, DoorError> {
+    match answer.get("rows").and_then(Value::as_array) {
+        Some(rows) => Ok(rows.clone()),
+        None => Err(DoorError::Failed {
+            status: 200,
+            message: format!("{name} answered without rows"),
+        }),
+    }
+}
+
 /// The one client. Cheap to clone.
 #[derive(Clone)]
 pub struct DoorClient {
@@ -372,25 +407,7 @@ impl DoorClient {
         timeout: Duration,
     ) -> Result<Vec<Value>, DoorError> {
         let answer = if read {
-            let query: Vec<String> = params
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| {
-                            let v = match v {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            };
-                            format!("{}={}", encode(k), encode(&v))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let path = if query.is_empty() {
-                format!("/op/{name}")
-            } else {
-                format!("/op/{name}?{}", query.join("&"))
-            };
+            let path = op_path_with_query(name, params);
             self.call("GET", &path, Some(bearer), Some(space), None, timeout)
                 .await?
         } else {
@@ -404,13 +421,32 @@ impl DoorClient {
             )
             .await?
         };
-        match answer.get("rows").and_then(Value::as_array) {
-            Some(rows) => Ok(rows.clone()),
-            None => Err(DoorError::Failed {
-                status: 200,
-                message: format!("{name} answered without rows"),
-            }),
-        }
+        op_rows(name, &answer)
+    }
+
+    /// Call a delete op in `space` (`std.space.delete`): the door serves
+    /// a delete op on `DELETE` only, with its parameters in the query, and
+    /// refuses any other method with `405 method_mismatch`. Answers the
+    /// op's rows.
+    pub async fn op_delete(
+        &self,
+        name: &str,
+        space: &str,
+        bearer: &str,
+        params: &Value,
+    ) -> Result<Vec<Value>, DoorError> {
+        let path = op_path_with_query(name, params);
+        let answer = self
+            .call(
+                "DELETE",
+                &path,
+                Some(bearer),
+                Some(space),
+                None,
+                CALL_TIMEOUT,
+            )
+            .await?;
+        op_rows(name, &answer)
     }
 
     /// `GET <path>` for a route that answers one JSON record a line

@@ -12,7 +12,7 @@
  * as a handle); run alone (`--no-deps`), v3 is applied and it serves
  * 0.3.0. The developer, signed in with `ordo login` (tests/developer.ts):
  *
- * 1. Stores 0.3.15 and its step with `--fill notes.excerpt=fn excerptOf`.
+ * 1. Stores 0.3.16 and its step with `--fill notes.excerpt=fn excerptOf`.
  * 2. `ordo evolve --tenant <Gil>`: the function fails on one row. That row
  *    is listed and the rest are filled, and the step refuses to finish,
  *    naming `ordo evolve --failures`. Gil is still on the version before.
@@ -27,7 +27,7 @@
  * that holds a note's title, or a run again that does not finish once the
  * row is fixed.
  *
- * It stores 0.3.15, above `entity-merge`'s 0.3.14 and below `branch`'s
+ * It stores 0.3.16, above `entity-merge`'s 0.3.15 and below `branch`'s
  * 0.5.x, so it runs between them. Chromium only.
  */
 
@@ -50,7 +50,7 @@ test('a backfill function that fails on a row lists it, and the run after the fi
   }
   const from = servingVersion() ?? '';
   const sealed = from === '0.3.4';
-  const to = '0.3.15';
+  const to = '0.3.16';
   const gil = await owner('Gil');
   const dev = await developer(browser);
   const ordo = (args: string[]) => {

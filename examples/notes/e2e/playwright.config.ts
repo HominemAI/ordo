@@ -234,7 +234,7 @@ export default defineConfig({
     },
     // A backfill function that fails on one row (owner ruling 2026-11-30):
     // the row listed, the step refused until it is fixed, then a run again
-    // finishes. It stores 0.3.15, above `entity-merge`'s 0.3.14 and below
+    // finishes. It stores 0.3.16, above `entity-merge`'s 0.3.15 and below
     // `branch`'s 0.5.x, so it runs between them. Locally,
     // `--project=fill-fn --no-deps`.
     {

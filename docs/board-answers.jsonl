@@ -1905,3 +1905,8 @@
 {"seq": 1907, "item": "federation-build-5-choices-from-steps", "ask": 28, "at": "2026-11-30", "status": "decided", "text": "okay go ahead", "source": "record", "read": true}
 {"seq": 1908, "item": "federation-build-5-choices-from-steps", "ask": 29, "at": "2026-11-30", "status": "decided", "text": "Instead, A should send its changes, and B can do the logic of knowing if something is broken.", "source": "record", "read": true}
 {"seq": 1909, "item": "federation-build-5-choices-from-steps", "ask": 30, "at": "2026-11-30", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 1910, "item": "federation-build-5-choices-from-steps", "ask": 31, "at": "2026-11-30T19:04:19Z", "status": "open", "text": "Agreed.", "source": "page", "read": true}
+{"seq": 1911, "item": "federation-build-5-choices-from-steps", "ask": 32, "at": "2026-11-30T19:06:06Z", "status": "open", "text": "No. I don't think this should be because we'd have to deal with 2 layers of managing data that could be in a completely different schema technically.", "source": "page", "read": true}
+{"seq": 1912, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-30T19:06:09Z", "status": "deferred", "text": "", "source": "page", "read": true}
+{"seq": 1913, "item": "federation-build-5-choices-from-steps", "ask": 31, "at": "2026-11-30", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
+{"seq": 1914, "item": "federation-build-5-choices-from-steps", "ask": 32, "at": "2026-11-30", "status": "decided", "text": "No. I don't think this should be because we'd have to deal with 2 layers of managing data that could be in a completely different schema technically.", "source": "record", "read": true}

@@ -405,6 +405,12 @@ struct Holder {
     door: Arc<IdentityAccess>,
     clock: Arc<AtomicU64>,
     pool: ordo_exec::Pool,
+    /// What a door over this database is built from, so a test can build
+    /// it again after a membership change, as the server rebuilds it.
+    fixture: Arc<Fixture>,
+    pg: Pg,
+    keys: Arc<IdentityKeys>,
+    peer: Arc<PeerDoor>,
 }
 
 fn holder_fixture() -> Fixture {
@@ -429,7 +435,7 @@ impl Holder {
     ) -> Holder {
         let db = format!("ordo_peer_holder_{name}");
         let f = Arc::new(holder_fixture());
-        let (mut state, f, pool) = door_over(f, &db, 50, PoolConfig::from_env(), |k| k).await;
+        let (state, f, pool) = door_over(f, &db, 50, PoolConfig::from_env(), |k| k).await;
         let pg = Pg::named(&db);
         ordo_host::principal_directory::ensure_table(&pool)
             .await
@@ -529,26 +535,48 @@ impl Holder {
             now.clone(),
         );
         assert!(peer.settings().is_ok(), "{:?}", peer.settings());
-        let engine = ordo_host::deployment_engine(&f, &pg).expect("an engine");
-        let read = clock.clone();
-        let door = Arc::new(
-            IdentityAccess::new(
-                engine,
+        let mut holder = Holder {
+            door: Arc::new(IdentityAccess::new(
+                ordo_host::deployment_engine(&f, &pg).expect("an engine"),
                 TokenKey::from_secret(b"peer-door-holder"),
-                Box::new(move || read.load(Ordering::SeqCst)),
+                Box::new(|| NOW),
                 Arc::new(Metrics::new()),
-            )
-            .with_console_home(DEFAULT_SPACE)
-            .with_identity_keys(keys)
-            .with_peer(Arc::new(peer)),
-        );
-        state.access = door.clone();
-        Holder {
+            )),
             state,
-            door,
             clock,
             pool,
-        }
+            fixture: f,
+            pg,
+            keys,
+            peer: Arc::new(peer),
+        };
+        holder.door = Arc::new(holder.fresh_door());
+        holder.state.access = holder.door.clone();
+        holder
+    }
+
+    /// A door over this database as it is now, with this holder's peer
+    /// door, so what the peer door remembers carries over.
+    fn fresh_door(&self) -> IdentityAccess {
+        let engine = ordo_host::deployment_engine(&self.fixture, &self.pg).expect("an engine");
+        let read = self.clock.clone();
+        IdentityAccess::new(
+            engine,
+            TokenKey::from_secret(b"peer-door-holder"),
+            Box::new(move || read.load(Ordering::SeqCst)),
+            Arc::new(Metrics::new()),
+        )
+        .with_console_home(DEFAULT_SPACE)
+        .with_identity_keys(self.keys.clone())
+        .with_peer(self.peer.clone())
+    }
+
+    /// Serve through the door the server serves with
+    /// ([`ordo_host::runtime::SwappableAccess`]), over a door built now.
+    fn served_through_the_swappable_door(&mut self) {
+        let swappable = Arc::new(ordo_host::runtime::SwappableAccess::new(self.fresh_door()));
+        self.door = swappable.current();
+        self.state.access = swappable;
     }
 
     async fn call(&self, token: &str, op: &str) -> (StatusCode, Value) {
@@ -857,6 +885,99 @@ async fn a_new_person_is_made_here_only_for_an_op_the_grant_covers() {
     assert_eq!(linked(&holder, &cy_link).await, 0);
     let _ = holder.call(&t, "std.journal.get").await;
     assert_eq!(linked(&holder, &cy_link).await, 1);
+}
+
+/// `GET /op/{op}?live=1` as `token`: the status, and the first frame when
+/// the read streams (the error body when it does not).
+async fn subscribe(state: &ordo_api::ApiState, token: &str, op: &str) -> (StatusCode, String) {
+    use futures::StreamExt;
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/op/{op}?live=1"))
+        .header("x-ordo-space", DEFAULT_SPACE)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = ordo_api::router(state.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let streams = resp
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+    if !streams {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        return (status, String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let mut frames = resp.into_body().into_data_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), frames.next())
+        .await
+        .expect("a first frame in time")
+        .expect("a frame")
+        .expect("its bytes");
+    (status, String::from_utf8_lossy(&first).into_owned())
+}
+
+/// **A live read is its op, subscribed** (owner, 2026-11-30, ask 27).
+/// Through the door the server serves with (`SwappableAccess`), a live
+/// read on behalf of a person new here is gated with the op it names: one
+/// the consumer's grant does not cover makes no record of the person; one
+/// it covers makes the record, and, once the person is a member here, the
+/// same token's live read streams. Before, the swappable door forwarded the
+/// gate without the op, so no on-behalf call through it made a record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_read_on_behalf_of_a_new_person_is_gated_with_its_op() {
+    let (ids, mut holder, _cookie, _ada) = stage_with("live", Provisioning::AutoOnboard).await;
+    holder.served_through_the_swappable_door();
+    let (bo_cookie, bo) = ids.sign_up("viewer", "Bo", 76).await;
+    ids.join(&bo_cookie, "stranger").await;
+    let bo_link = format!("oidc:ids:{bo}");
+
+    // `stranger` is covered by `grant provider ids` for `std.journal.get`
+    // only: its live read of the list makes nothing.
+    let id_token = ids.id_token("stranger", &bo_cookie).await;
+    let t = ids.on_behalf("stranger", &id_token, "notes", "").await;
+    let (status, body) = subscribe(&holder.state, &t, "std.journal.list").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("does not grant it"), "{body}");
+    assert_eq!(linked(&holder, &bo_link).await, 0);
+
+    // `grant note_viewer` covers it: the live read makes Bo a person here.
+    // Not a member yet, so the holder's own rules refuse the read.
+    let id_token = ids.id_token("viewer", &bo_cookie).await;
+    let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
+    let (status, body) = subscribe(&holder.state, &t, "std.journal.list").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(linked(&holder, &bo_link).await, 1);
+
+    // Made a member, and the door rebuilt as a membership change rebuilds
+    // it: the same token's live read streams the rows.
+    let principal = holder
+        .pool
+        .rows(&format!(
+            "SELECT principal FROM \"$authenticator\" WHERE authenticator = {}",
+            ordo_exec::sql_lit(&bo_link)
+        ))
+        .await
+        .expect("read")
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next().flatten())
+        .expect("Bo's principal");
+    holder
+        .pg
+        .exec(&format!(
+            "INSERT INTO members (\"$space\", id, principal, \"displayName\", kind, \
+             \"memberCount\", role, status, joined) VALUES ('{DEFAULT_SPACE}', 'mem_bo', \
+             '{principal}', 'Bo', 'principal', 1, 'manager', 'active', '2026-11-30')"
+        ))
+        .expect("Bo a member");
+    holder.served_through_the_swappable_door();
+    let (status, frame) = subscribe(&holder.state, &t, "std.journal.list").await;
+    assert_eq!(status, StatusCode::OK, "{frame}");
+    assert!(frame.contains("first"), "the rows stream: {frame}");
+    assert_eq!(linked(&holder, &bo_link).await, 1, "made once");
 }
 
 /// A flood of tokens does not cost a caller its admission: tokens the

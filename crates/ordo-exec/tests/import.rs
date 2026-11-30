@@ -1678,6 +1678,83 @@ async fn a_ref_to_an_external_round_trips_verbatim() {
     );
 }
 
+const PRICED: &str = "\
+entity prices (key: pri) {
+  label:  text
+  amount: money(2)
+  units:  money
+}
+";
+
+/// **Money keeps its value through export and import.** The bundle carries
+/// money in minor units and the language reads a money literal in major
+/// units, so the import spells `4275` at 2 places as `42.75`. Passing the
+/// integer through as the literal made `42.75` come back as `4275.00`
+/// (found by the marketing example's portability journey, 2026-11-30).
+///
+/// A regression looks like a stored amount 100 times the source's.
+#[tokio::test]
+async fn money_round_trips_at_its_places_negative_and_whole_too() {
+    let art = artifact_of("vm", PRICED);
+    let src_keys = TestProvider::with_space(SRC_SPACE);
+    let pg = scratch("ordo_imp_money_src");
+    deploy(&pg, &art);
+    // Stored in minor units: 42.75, -0.05 and -1234.56 at 2 places; the
+    // places-0 column holds whole units.
+    pg.exec(&format!(
+        "INSERT INTO \"prices\" (\"$space\",\"id\",\"rev\",\"label\",\"amount\",\"units\") VALUES \
+           ('{SRC_SPACE}','pri_1',1,'a',4275,7), \
+           ('{SRC_SPACE}','pri_2',1,'b',-5,-3), \
+           ('{SRC_SPACE}','pri_3',1,'c',-123456,0);"
+    ))
+    .expect("seed");
+    let pool = pool_for("ordo_imp_money_src").await;
+    let schema = schema_of(&art.source);
+    let mut bundle = MemoryBundle::new();
+    export_space(
+        &pool,
+        &ExportRequest {
+            space: &SpaceId(SRC_SPACE.to_string()),
+            schema: &schema,
+            artifact: &art,
+            keys: &src_keys,
+            blobs: None,
+            sealed: SealedMode::Open,
+            correlation: "cg_import_test_money",
+        },
+        &mut bundle,
+    )
+    .await
+    .expect("the source exports");
+
+    let dst_keys = Arc::new(TestProvider::with_space(DST_SPACE));
+    let d = dest("ordo_imp_money_dst", &art, PRICED, dst_keys).await;
+    let report = import_space(
+        &d.exec,
+        &d.request("money", &art, 10),
+        &MemorySource::from(&bundle),
+    )
+    .await
+    .expect("money imports");
+    assert_eq!(report.rows(), 3);
+    let stored = d
+        .all(
+            "SELECT \"label\", \"amount\"::text, \"units\"::text FROM \"prices\" \
+             ORDER BY \"label\"",
+        )
+        .await;
+    let row = |l: &str, a: &str, w: &str| vec![Some(l.into()), Some(a.into()), Some(w.into())];
+    assert_eq!(
+        stored,
+        vec![
+            row("a", "4275", "7"),
+            row("b", "-5", "-3"),
+            row("c", "-123456", "0"),
+        ],
+        "the same minor units as the source: 42.75, -0.05, -1234.56 and whole units"
+    );
+}
+
 // ── two imports, one database ────────────────────────────────────────────
 
 /// **Two imports into two spaces of one database do not touch each other**

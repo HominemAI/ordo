@@ -173,8 +173,78 @@ pub fn secret_from(
     }
 }
 
+// ── on/off settings ──────────────────────────────────────────────────────
+
+/// The spellings an on/off setting takes for on, in any case.
+pub const SWITCH_ON: &[&str] = &["on", "true", "yes", "1"];
+/// The spellings an on/off setting takes for off, in any case.
+pub const SWITCH_OFF: &[&str] = &["off", "false", "no", "0"];
+
+/// One on/off value: `Some(true)` for a [`SWITCH_ON`] spelling,
+/// `Some(false)` for a [`SWITCH_OFF`] one, in any case and with spaces
+/// trimmed, `None` for anything else. The one reading of an on/off setting
+/// (PR 59 finding: `ORDO_USAGE_LEDGER=on` was read as off while other
+/// switches took `on`).
+pub fn parse_switch(raw: &str) -> Option<bool> {
+    let v = raw.trim().to_ascii_lowercase();
+    if SWITCH_ON.contains(&v.as_str()) {
+        Some(true)
+    } else if SWITCH_OFF.contains(&v.as_str()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The on/off setting `name` from the environment. Unset or empty is
+/// `default`. A value that is neither is refused, and the refusal names
+/// the accepted values, for the boot to refuse with the setting's name.
+pub fn switch(name: &str, default: bool) -> Result<bool, String> {
+    switch_from(std::env::var(name).ok().as_deref(), default)
+}
+
+/// [`switch`] over a value already read.
+pub fn switch_from(raw: Option<&str>, default: bool) -> Result<bool, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(v) => parse_switch(v).ok_or_else(|| {
+            format!(
+                "`{v}` is not on or off; it takes {} for on, or {} for off; unset it for the \
+                 default, {}",
+                SWITCH_ON.join(", "),
+                SWITCH_OFF.join(", "),
+                if default { "on" } else { "off" }
+            )
+        }),
+    }
+}
+
+/// [`switch`], with a value it cannot read taken as `default`. Only for a
+/// setting the boot has already checked with [`switch`].
+pub fn switch_on(name: &str, default: bool) -> bool {
+    switch(name, default).unwrap_or(default)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_switch_takes_the_usual_spellings_and_refuses_the_rest_naming_them() {
+        for on in ["on", "ON", " true", "yes", "1"] {
+            assert_eq!(super::switch_from(Some(on), false), Ok(true), "{on}");
+        }
+        for off in ["off", "False", "no", "0"] {
+            assert_eq!(super::switch_from(Some(off), true), Ok(false), "{off}");
+        }
+        assert_eq!(super::switch_from(None, true), Ok(true));
+        assert_eq!(super::switch_from(Some(" "), false), Ok(false));
+        let e = super::switch_from(Some("enabled"), false).unwrap_err();
+        assert!(
+            e.contains("`enabled`") && e.contains("on, true, yes, 1"),
+            "{e}"
+        );
+        assert!(e.contains("off, false, no, 0"), "{e}");
+    }
+
     #[test]
     fn every_sealed_secret_hides_its_value_and_so_do_codes_and_credentials() {
         for name in super::SECRET_SETTINGS {

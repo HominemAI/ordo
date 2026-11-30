@@ -367,6 +367,16 @@ pub fn wildcards_from_env() -> Result<bool, BootRefusal> {
     })
 }
 
+/// The on/off settings the boot checks with `ordo_env::switch` before
+/// anything reads them leniently. Each is off by default.
+pub const SWITCH_SETTINGS: [&str; 5] = [
+    crate::quotas::LEDGER_ENV,
+    crate::metrics::PER_SPACE_ENV,
+    "ORDO_WORKER_PRUNE",
+    "ORDO_DEV_UNSAFE_BLOB_STORE",
+    "ORDO_DEV_UNSAFE_BUCKET_ENDPOINT",
+];
+
 /// `ORDO_AUTH_HANDOFF_SECS`: 1 to 300, unset for the default.
 fn handoff_secs_from(raw: Option<&str>) -> Result<u64, BootRefusal> {
     let default = crate::auth::handoff::DEFAULT_SECS;
@@ -1192,6 +1202,13 @@ impl RuntimeConfig {
             "`ordo_conformance` is a test database's name, not a default",
         )?;
         let port: u16 = parsed("ORDO_PG_PORT", 5432)?;
+        // Every on/off setting read with `ordo_env::switch_on` is checked
+        // here first, so a value that is neither on nor off refuses the boot
+        // by name rather than being read as off (PR 59 finding).
+        for name in SWITCH_SETTINGS {
+            ordo_env::switch(name, false)
+                .map_err(|detail| BootRefusal::Invalid { var: name, detail })?;
+        }
         // The schema the deployment's tables live in (`ORDO_PG_SCHEMA`,
         // `public` when unset). Read once, here, and carried by the pool's
         // config: every connection is dialled into it and every catalog
@@ -2306,12 +2323,7 @@ pub fn blob_from_env() -> Result<Option<BlobBinding>, BootRefusal> {
             _ => return Err(bad(format!("`{other}` is not a store (s3 | fs:<path>)"))),
         },
     };
-    if !store.production_ready()
-        && !matches!(
-            std::env::var("ORDO_DEV_UNSAFE_BLOB_STORE").as_deref(),
-            Ok("1" | "true" | "yes")
-        )
-    {
+    if !store.production_ready() && !ordo_env::switch_on("ORDO_DEV_UNSAFE_BLOB_STORE", false) {
         return Err(bad(format!(
             "`{spec}` is a test double with no durability story — customer files would live \
              on it; set ORDO_DEV_UNSAFE_BLOB_STORE=1 if that is genuinely what you want"
@@ -2415,6 +2427,9 @@ thread_local! {
 /// recorder would be a door whose denials reach no database at all.
 pub struct SwappableAccess {
     inner: RwLock<Arc<crate::IdentityAccess>>,
+    /// Whether a space still has key custody, given to every door
+    /// installed ([`crate::IdentityAccess::custody`]).
+    custody: std::sync::OnceLock<Arc<crate::CustodyProbe>>,
     /// The register of staging clones every door installed is given.
     clones: std::sync::OnceLock<Arc<crate::clones::CloneAccess>>,
     /// **The spaces whose members could not be read when this door was
@@ -2557,6 +2572,14 @@ impl SwappableAccess {
     }
 
     /// Give the door that is serving, and every door installed after it,
+    /// the custody probe. Once.
+    pub fn wire_custody(&self, probe: Arc<crate::CustodyProbe>) {
+        if self.custody.set(probe.clone()).is_ok() {
+            self.current().wire_custody(probe);
+        }
+    }
+
+    /// Give the door that is serving, and every door installed after it,
     /// the deployment's own space. Once.
     pub fn wire_console_home(&self, home: &str) {
         if self.console_home.set(home.to_string()).is_ok() {
@@ -2579,6 +2602,7 @@ impl SwappableAccess {
 
     pub fn new(door: crate::IdentityAccess) -> SwappableAccess {
         SwappableAccess {
+            custody: std::sync::OnceLock::new(),
             clones: std::sync::OnceLock::new(),
             second_step: std::sync::OnceLock::new(),
             console_home: std::sync::OnceLock::new(),
@@ -2713,6 +2737,9 @@ impl SwappableAccess {
         }
         if let Some(home) = self.console_home.get() {
             door.wire_console_home(home);
+        }
+        if let Some(probe) = self.custody.get() {
+            door.wire_custody(probe.clone());
         }
         if let Some(keys) = self.identity_keys.get() {
             door.wire_identity_keys(keys.clone());
@@ -4819,6 +4846,9 @@ async fn assemble_program(
         }));
     }
     access.wire_console_home(&cfg.space.0);
+    // A space whose keys are gone was deleted: the door refuses it as a
+    // space that never existed, before its next rebuild (PR 59 finding).
+    access.wire_custody(crate::custody_probe(deployment.clone()));
     // Staging clones (`plan-versions.md` §3.4): who opens one. A deployment
     // that never cloned reads an empty register.
     let clone_access = crate::clones::CloneAccess::new();
@@ -4950,10 +4980,7 @@ async fn assemble_program(
     // down, exactly as `HostAllowlist` is and for the same reason: a check
     // that reaches for a process global cannot be tested beside another
     // test that wants the other answer.
-    let allow_plaintext_endpoint = matches!(
-        std::env::var("ORDO_DEV_UNSAFE_BUCKET_ENDPOINT").as_deref(),
-        Ok("1" | "true" | "yes")
-    );
+    let allow_plaintext_endpoint = ordo_env::switch_on("ORDO_DEV_UNSAFE_BUCKET_ENDPOINT", false);
     let RuntimeConfig {
         pg,
         addr,
@@ -6543,7 +6570,7 @@ impl Runtime {
             if self.metrics.usage_enabled() {
                 "on"
             } else {
-                "off (ORDO_USAGE_LEDGER is not set)"
+                "off (set ORDO_USAGE_LEDGER=on to turn it on)"
             },
             self.replica,
             self.usage_flush.as_secs(),
@@ -7416,6 +7443,12 @@ async fn spawn_deploy_listener(
             // channel rather than a deploy with an empty payload.
             if note.channel == ordo_exec::jobs::MEMBERS_CHANNEL {
                 let space = note.payload.trim();
+                // A deletion on another replica is announced here too (PR
+                // 59 finding): what this node holds of the space's keys is
+                // read again, so an erased space has no custody here from
+                // now on. A space that still has custody reads the same
+                // keys back on its next use.
+                keys.forget(&ordo_crypto::SpaceId(space.to_string()));
                 // A pause or a resume on another replica is announced here
                 // too (27ar). The register is reloaded whole from the
                 // registry, so a resume lifts as surely as a pause holds.
@@ -8132,10 +8165,7 @@ async fn start_supervisor(rt: &Runtime) -> Result<Arc<crate::supervisor::Supervi
     // than delayed, so it is one deliberate variable and it needs the
     // verifying key: a prune verifies the cut point and the prefix it is
     // about to destroy.
-    let prune_on = matches!(
-        std::env::var("ORDO_WORKER_PRUNE").as_deref(),
-        Ok("1" | "true" | "yes")
-    );
+    let prune_on = ordo_env::switch_on("ORDO_WORKER_PRUNE", false);
     match (prune_on, prune_verifier()) {
         (true, Some(verifier)) => workers.push(Arc::new(CommandlogPrune {
             verifier,
@@ -8203,8 +8233,8 @@ async fn start_supervisor(rt: &Runtime) -> Result<Arc<crate::supervisor::Supervi
             period: rt.usage_rollup,
         }));
     } else {
-        disabled.push(("usage.flush".into(), "ORDO_USAGE_LEDGER is not set".into()));
-        disabled.push(("usage.rollup".into(), "ORDO_USAGE_LEDGER is not set".into()));
+        disabled.push(("usage.flush".into(), "ORDO_USAGE_LEDGER is off".into()));
+        disabled.push(("usage.rollup".into(), "ORDO_USAGE_LEDGER is off".into()));
     }
 
     // `ORDO_WORKERS` is the role switch `implementation.md`'s "one binary,

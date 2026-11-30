@@ -564,6 +564,7 @@ async fn harness() -> Harness {
         deployment: Default::default(),
         clones: Default::default(),
         peer: Default::default(),
+        custody: Default::default(),
     });
 
     // S4: the same recorder the door denies into, drained on a short tick

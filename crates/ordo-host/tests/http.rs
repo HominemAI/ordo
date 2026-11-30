@@ -1042,6 +1042,7 @@ async fn signed_state(db: &str) -> (ApiState, std::sync::Arc<ordo_host::Identity
         deployment: Default::default(),
         clones: Default::default(),
         peer: Default::default(),
+        custody: Default::default(),
     });
     let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
         db: db.to_string(),
@@ -1204,6 +1205,7 @@ async fn suspension_stops_a_valid_token_immediately() {
         deployment: Default::default(),
         clones: Default::default(),
         peer: Default::default(),
+        custody: Default::default(),
     });
     state.access = access.clone();
 

@@ -160,6 +160,7 @@ async fn harness(db: &str) -> Harness {
         deployment: Default::default(),
         clones: Default::default(),
         peer: Default::default(),
+        custody: Default::default(),
     });
     let spaces = Spaces::routed(
         deployment.clone(),

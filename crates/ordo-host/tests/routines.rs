@@ -1267,3 +1267,59 @@ async fn clock_ticks_during_a_pause_are_skipped_and_recorded() {
     assert!(skips.len() <= recorded);
     stop(sup).await;
 }
+
+/// PR 59 finding. After a tenant was deleted on one replica, every replica
+/// went on running its routines for minutes: the registry row outlives the
+/// erasure, and each replica held the erased keys in its own cache.
+///
+/// This replica booted with the tenant's keys cached. Another replica then
+/// erases them. Until this one hears the deletion, it still lists the
+/// tenant; when it does (`keys.forget`, which the members announcement
+/// runs), the tenant is listed no more, so no schedule fires and no
+/// listener drains in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_heard() {
+    const DB: &str = "ordo_rt_routine_deleted";
+    const GONE: &str = "beta";
+    let pool = deploy(
+        DB,
+        "routine sweep {
+  trigger every 2s
+  run($now: datetime):
+    set orders(status == \"new\" and placed < $now) { status: \"seen\" }
+}",
+    )
+    .await;
+    use ordo_host::tenants;
+    tenants::ensure_table(&pool).await.expect("registry");
+    tenants::reserve(&pool, GONE, GONE, "operator:routines", 1, None)
+        .await
+        .expect("reserve");
+    tenants::activate(&pool, GONE, 1).await.expect("activate");
+    // The other replica, with its own cache of the same custody table.
+    let other = ordo_crypto::LocalKeyProvider::from_master(
+        master(),
+        Box::new(ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store")),
+    );
+    other
+        .create_space(&ordo_crypto::SpaceId(GONE.into()))
+        .expect("custody");
+
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let t = rt.triggers.tenants.clone().expect("the program's tenants");
+    let listed =
+        |all: Vec<ordo_host::routines::Tenant>| all.into_iter().map(|x| x.id).collect::<Vec<_>>();
+    assert!(listed(t.list_created(&rt.pool).await).contains(&GONE.to_string()));
+
+    other
+        .destroy_space(&ordo_crypto::SpaceId(GONE.into()))
+        .expect("erased on the other replica");
+    // The deletion is announced; this replica forgets the keys it held.
+    rt.keys.forget(&ordo_crypto::SpaceId(GONE.into()));
+    let after = listed(t.list_created(&rt.pool).await);
+    assert!(
+        !after.contains(&GONE.to_string()),
+        "a deleted tenant is still listed for routines: {after:?}"
+    );
+    assert!(after.contains(&SPACE.to_string()), "{after:?}");
+}

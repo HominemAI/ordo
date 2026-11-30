@@ -165,9 +165,17 @@ impl Node {
         self.try_write_by("p_ada", call).await
     }
 
-    /// A write as `caller`, the members row a guard names.
-    async fn write_by(&self, caller: &str, call: &str) {
-        self.try_write_by(caller, call)
+    /// A write as `caller`, the members row a guard names, its group on the
+    /// space's durable chain, as a deployment writes.
+    async fn chained_by(&self, caller: &str, call: &str) {
+        self.exec
+            .write_chained(
+                self.fixture.clone(),
+                self.log.clone(),
+                call.to_string(),
+                caller.into(),
+                None,
+            )
             .await
             .unwrap_or_else(|e| panic!("{call}: {e}"));
     }
@@ -958,12 +966,12 @@ async fn a_part_with_acl_of_its_own_starts_with_the_grants_of_its_whole() {
     // The version before writes during the copy: Carol is granted Ada's
     // person, and Ada adds Dee, whose creator grant is hers.
     let on_x = node(&tpg.db, &first, "acme").await;
-    on_x.write_by(
+    on_x.chained_by(
         ADA,
         r#"grantPersonAccess($person: "p1", $member: "mem_carol", $level: "write")"#,
     )
     .await;
-    on_x.write_by(
+    on_x.chained_by(
         ADA,
         r#"addPerson($name: "Dee", $street: "Way", $city: "Bath")"#,
     )
@@ -988,40 +996,58 @@ async fn a_part_with_acl_of_its_own_starts_with_the_grants_of_its_whole() {
     let on_y = node(&tpg.db, &later, "acme").await;
     assert_eq!(reads_as(&on_y, BOB).await, "adr_p1=Lane");
 
-    // Each grant the copy made is on the log, as a grant is: a create of
-    // its access row, with its image.
-    let copied = groups_by(&tpg, &ordo_host::backfill::grant_copy_actor(&plan.digest));
-    assert!(!copied.is_empty(), "no group names the step");
-    let mut logged: Vec<String> = Vec::new();
-    for g in &copied {
-        assert!(g.backfill.is_none());
-        for c in &g.commands {
-            assert_eq!(c.entity, "addressAccess");
-            assert_eq!(c.kind, ordo_commandlog::CommandKind::Create);
-            let after = c.after.as_ref().expect("an image");
-            let text = |k: &str| match after.get(k) {
-                Some(ordo_commandlog::Value::Id(s) | ordo_commandlog::Value::Text(s)) => s.clone(),
-                other => format!("{other:?}"),
-            };
-            logged.push(format!(
-                "{} {} {} {}",
-                c.row_id,
-                text("addres"),
-                text("member"),
-                text("level")
-            ));
+    // Each grant the copy made, and each the dual write mirrored while
+    // the version before wrote, is on the log, as a grant is: a create of
+    // its access row, with its image, the actor naming the step.
+    let actor = ordo_host::backfill::grant_copy_actor(&plan.digest);
+    let logged = |kind: ordo_commandlog::CommandKind| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for g in &groups_by(&tpg, &actor) {
+            assert!(g.backfill.is_none());
+            for c in g.commands.iter().filter(|c| c.kind == kind) {
+                assert_eq!(c.entity, "addressAccess");
+                let image = c.after.as_ref().or(c.before.as_ref()).expect("an image");
+                let text = |k: &str| match image.get(k) {
+                    Some(ordo_commandlog::Value::Id(s) | ordo_commandlog::Value::Text(s)) => {
+                        s.clone()
+                    }
+                    other => format!("{other:?}"),
+                };
+                out.push(format!(
+                    "{} {} {} {}",
+                    c.row_id,
+                    text("addres"),
+                    text("member"),
+                    text("level")
+                ));
+            }
         }
-    }
-    logged.sort();
-    assert_eq!(
-        logged,
-        vec![
-            format!("{key}_pac_1 adr_p1 mem_ada admin"),
-            format!("{key}_pac_2 adr_p1 mem_bob read"),
-            format!("{key}_pac_3 adr_p2 mem_ada admin"),
-            format!("{key}_pac_4 adr_p3 mem_ada admin"),
-        ]
+        out.sort();
+        out
+    };
+    assert!(
+        !groups_by(&tpg, &actor).is_empty(),
+        "no group names the step"
     );
+    let carol = one(
+        &tpg,
+        "SELECT id FROM \"personAccess\" WHERE member = 'mem_carol'",
+    );
+    let dees = one(
+        &tpg,
+        &format!("SELECT id FROM \"personAccess\" WHERE person = '{dee}'"),
+    );
+    let mut expected = vec![
+        format!("{key}_pac_1 adr_p1 mem_ada admin"),
+        format!("{key}_pac_2 adr_p1 mem_bob read"),
+        format!("{key}_pac_3 adr_p2 mem_ada admin"),
+        format!("{key}_pac_4 adr_p3 mem_ada admin"),
+        format!("{key}_{carol} adr_p1 mem_carol write"),
+        format!("{key}_{dees} adr_{dee} mem_ada admin"),
+    ];
+    expected.sort();
+    assert_eq!(logged(ordo_commandlog::CommandKind::Create), expected);
+    assert!(logged(ordo_commandlog::CommandKind::Delete).is_empty());
 
     // Reverted in the soak, the version before writes again: Bob is
     // granted his own person, and Carol revoked. The part follows.
@@ -1029,12 +1055,12 @@ async fn a_part_with_acl_of_its_own_starts_with_the_grants_of_its_whole() {
         .await
         .expect("reverts");
     assert_eq!(reverted.phase, MovePhase::Gated, "{reverted:?}");
-    on_x.write_by(
+    on_x.chained_by(
         ADA,
         r#"grantPersonAccess($person: "p2", $member: "mem_bob", $level: "read")"#,
     )
     .await;
-    on_x.write_by(
+    on_x.chained_by(
         ADA,
         r#"revokePersonAccess($person: "p1", $member: "mem_carol")"#,
     )
@@ -1042,6 +1068,21 @@ async fn a_part_with_acl_of_its_own_starts_with_the_grants_of_its_whole() {
     assert_eq!(
         grants(&tpg, "addressAccess", "addres"),
         grants(&tpg, "personAccess", "'adr_' || person")
+    );
+    // The mirrored revoke is on the log too: a delete of Carol's copied
+    // grant, so the log never says a revoked grant stands.
+    assert_eq!(
+        logged(ordo_commandlog::CommandKind::Delete),
+        vec![format!("{key}_{carol} adr_p1 mem_carol write")]
+    );
+    let bobs = one(
+        &tpg,
+        "SELECT id FROM \"personAccess\" WHERE person = 'p2' AND member = 'mem_bob'",
+    );
+    assert!(
+        logged(ordo_commandlog::CommandKind::Create)
+            .contains(&format!("{key}_{bobs} adr_p2 mem_bob read")),
+        "Bob's mirrored grant is not on the log"
     );
     dual_writes::run(&cx, "acme", &plan, &step_context(), week, OWNER)
         .await

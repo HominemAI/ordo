@@ -112,10 +112,6 @@ use crate::versions::{Move, MovePhase, PinChange, Versions};
 /// at the switch.
 pub const SOAK_DEFAULT_SECS: u64 = crate::evolve::SOAK_DEFAULT_DAYS * 86_400;
 
-/// How long a move's command waits for this node to load the version a
-/// tenant was just pinned to.
-const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// **`soak.length`, stored** (§7; owner, 2026-11-25: no number is hard
 /// coded). Kept in `$version_settings` beside the version settings and set
 /// with `ordo versions set soak.length <length> --reason "..."`. What a
@@ -182,6 +178,21 @@ pub fn soak_secs(text: &str) -> Result<u64, EvolveRefusal> {
 }
 
 // ── the overlays ─────────────────────────────────────────────────────────
+
+/// The fields a step fills with a backend function, as a refusal names
+/// them: `` `entity.field` ``, joined.
+fn function_filled(backfills: &[BackfillStep]) -> String {
+    let named: Vec<String> = backfills
+        .iter()
+        .filter(|b| matches!(b.mapping, sa::FillMapping::Function { .. }))
+        .map(|b| format!("`{}.{}`", b.entity, b.field))
+        .collect();
+    if named.is_empty() {
+        "a field".into()
+    } else {
+        named.join(", ")
+    }
+}
 
 /// Render the move's overlays and what its close needs, as `$moves.overlay`
 /// keeps them. `None` when a backfill has no per-row mapping (a backfill
@@ -640,7 +651,7 @@ impl MoveContext<'_> {
     }
 
     /// Take the tenant's new pin and move on this node now, and wait (up to
-    /// [`LOAD_WAIT`]) for this node to serve the version the pin names, so
+    /// `evolve.load_wait_secs`, [`crate::evolve_settings`]) for this node to serve the version the pin names, so
     /// the command answers once the tenant is served again. The pin stream
     /// loads a version a pin names when it reads the pin.
     pub(crate) async fn take(&self, tenant: &str) {
@@ -648,7 +659,8 @@ impl MoveContext<'_> {
             return;
         };
         s.reload_pin(tenant).await;
-        let deadline = std::time::Instant::now() + LOAD_WAIT;
+        let deadline = std::time::Instant::now()
+            + crate::evolve_settings::EvolveSettings::current().load_wait();
         while s.deployment().for_space(tenant).is_err() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -790,9 +802,17 @@ pub async fn run(
                     &plan.from,
                     &plan.to,
                     "one_way_step",
-                    "the step fills a field with a backend function, which has no per-row \
-                     mapping for the write path, so it cannot write both shapes"
-                        .into(),
+                    format!(
+                        "the step fills {} with a backend function, which has no per-row \
+                         mapping for the write path, so a tenant move cannot write both \
+                         shapes. Fill it with an expression instead: render the step again \
+                         with `ordo evolve --from {} --to {} --fill <entity>.<field>=<expression>`, \
+                         then run the move again (`ordo evolve --tenant {tenant} --to {}`)",
+                        function_filled(&backfills),
+                        plan.from,
+                        plan.to,
+                        plan.to,
+                    ),
                     false,
                 ));
             };

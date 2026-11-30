@@ -141,6 +141,11 @@ pub struct SplitMirror {
     /// rows start as copies of the whole's. `None` for a part guarded
     /// through its link.
     pub access: Option<PartAccess>,
+    /// The stored step's digest, recorded with the split at its run: the
+    /// actor of each grant the mirror copies, `system:backfill:<digest>`.
+    /// `None` on a split recorded by a release before 2026-11-30, whose
+    /// mirrored grants are logged as `system:backfill`.
+    pub step: Option<String>,
 }
 
 /// **The grants a split-off part starts with** (owner, 2026-11-29, board
@@ -197,6 +202,22 @@ impl PartAccess {
             "{}, \"id\", \"rev\", {}, \"member\", \"level\"",
             quote(ordo_schema::SPACE_COLUMN),
             quote(&self.to_link)
+        )
+    }
+
+    /// A `RETURNING` list of an access row of the part, each column as
+    /// text, in the order [`PartAccess::columns`] names them.
+    pub fn returning(&self) -> String {
+        self.returning_as("")
+    }
+
+    /// [`PartAccess::returning`], each column qualified by `prefix`.
+    pub fn returning_as(&self, prefix: &str) -> String {
+        format!(
+            "{prefix}{sp}::text, {prefix}\"id\"::text, {prefix}\"rev\"::text, \
+             {prefix}{tl}::text, {prefix}\"member\"::text, {prefix}\"level\"::text",
+            sp = quote(ordo_schema::SPACE_COLUMN),
+            tl = quote(&self.to_link),
         )
     }
 
@@ -283,6 +304,7 @@ pub fn split_mirrors(schema: &ordo_schema::Schema, renames: &[Rename]) -> Vec<Sp
                 } else {
                     None
                 },
+                step: v["step"].as_str().map(String::from),
             })
         })
         .collect()
@@ -299,6 +321,13 @@ pub fn part_id_sql(key: &str, id: &str) -> String {
 ///
 /// A row the write's own statements returned ([`RowCapture`]) is read by
 /// `ctid`; any other by key.
+///
+/// Returns the grants a forward mirror copied, changed and deleted on a
+/// part with `acl` of its own, one group per mirror, each command stamped
+/// `at`: the caller appends them to the log after the write's own group
+/// (owner, 2026-11-29: *"recorded on the log"*). Their actor names the
+/// step, `system:backfill:<step digest>`, as the step's copy does.
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_splits(
     tx: &TxConn,
     space: &str,
@@ -307,8 +336,11 @@ pub async fn apply_splits(
     deleted: &[(String, String)],
     links: &[(String, String)],
     captured: &RowCapture,
-) -> Result<(), OverlayError> {
+    at: ordo_commandlog::Timestamp,
+) -> Result<Vec<ordo_commandlog::CommandGroup>, OverlayError> {
+    let mut groups = Vec::new();
     for m in mirrors {
+        let mut logged = GrantLog::new(space, at);
         let ids = |list: &[(String, String)], table: &str| {
             let mut ids: Vec<String> = list
                 .iter()
@@ -370,11 +402,15 @@ pub async fn apply_splits(
                     .map(|i| sql_lit(&format!("{}_{i}", a.key)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                tx.rows(&format!(
-                    "DELETE FROM {pa} WHERE {sp} = {} AND \"id\" IN ({list})",
-                    sql_lit(space)
-                ))
-                .await?;
+                let rows = tx
+                    .rows(&format!(
+                        "DELETE FROM {pa} WHERE {sp} = {} AND \"id\" IN ({list}) \
+                         RETURNING {ret}",
+                        sql_lit(space),
+                        ret = a.returning(),
+                    ))
+                    .await?;
+                logged.deleted(a, &rows);
             }
             // Each granted row's whole row is brought into the part first,
             // so its part row is there to name. Its upsert below changes
@@ -485,15 +521,30 @@ pub async fn apply_splits(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let at = format!("a.{sp} = {} AND a.\"id\" IN ({list})", sql_lit(space));
-                tx.rows(&format!(
-                    "INSERT INTO {pa} ({cols}) {select} ON CONFLICT ({sp}, {tl}, \"member\") \
-                     DO UPDATE SET \"level\" = EXCLUDED.\"level\", \"rev\" = {pa}.\"rev\" + 1 \
-                     WHERE {pa}.\"level\" IS DISTINCT FROM EXCLUDED.\"level\"",
-                    cols = a.columns(),
-                    select = a.select_sql(&m.part, &m.link, &at),
-                    tl = quote(&a.to_link),
-                ))
-                .await?;
+                // `old` reads the part's rows for the same members before
+                // the upsert, as every part of one statement reads one
+                // snapshot: a returned row with an old level is a level
+                // change, one without is a new grant.
+                let rows = tx
+                    .rows(&format!(
+                        "WITH c (s, i, r, l, m, v) AS ({select}), \
+                         old AS (SELECT x.{sp} AS s, x.{tl} AS l, x.\"member\" AS m, \
+                         x.\"level\" AS v FROM {pa} x JOIN c ON x.{sp} = c.s \
+                         AND x.{tl} = c.l AND x.\"member\" = c.m), \
+                         up AS (INSERT INTO {pa} ({cols}) SELECT * FROM c \
+                         ON CONFLICT ({sp}, {tl}, \"member\") \
+                         DO UPDATE SET \"level\" = EXCLUDED.\"level\", \"rev\" = {pa}.\"rev\" + 1 \
+                         WHERE {pa}.\"level\" IS DISTINCT FROM EXCLUDED.\"level\" \
+                         RETURNING {sp}, \"id\", \"rev\", {tl}, \"member\", \"level\") \
+                         SELECT {ret}, old.v::text FROM up LEFT JOIN old ON old.s = up.{sp} \
+                         AND old.l = up.{tl} AND old.m = up.\"member\"",
+                        cols = a.columns(),
+                        select = a.select_sql(&m.part, &m.link, &at),
+                        tl = quote(&a.to_link),
+                        ret = a.returning_as("up."),
+                    ))
+                    .await?;
+                logged.upserted(a, &rows);
             }
         }
         let gone = ids(deleted, &m.whole);
@@ -505,14 +556,17 @@ pub async fn apply_splits(
                 .join(", ");
             // The part rows' own access rows go first: each names its row.
             if let Some(a) = access {
-                tx.rows(&format!(
-                    "DELETE FROM {pa} WHERE ({sp}, {tl}) IN (SELECT {sp}, \"id\" FROM {p} \
-                     WHERE {sp} = {} AND {link} IN ({list}))",
-                    sql_lit(space),
-                    pa = quote(&a.to),
-                    tl = quote(&a.to_link),
-                ))
-                .await?;
+                let rows = tx
+                    .rows(&format!(
+                        "DELETE FROM {pa} WHERE ({sp}, {tl}) IN (SELECT {sp}, \"id\" FROM {p} \
+                         WHERE {sp} = {} AND {link} IN ({list})) RETURNING {ret}",
+                        sql_lit(space),
+                        pa = quote(&a.to),
+                        tl = quote(&a.to_link),
+                        ret = a.returning(),
+                    ))
+                    .await?;
+                logged.deleted(a, &rows);
             }
             tx.rows(&format!(
                 "DELETE FROM {p} WHERE {sp} = {} AND {link} IN ({list})",
@@ -520,8 +574,135 @@ pub async fn apply_splits(
             ))
             .await?;
         }
+        if let Some(group) = logged.group(m.step.as_deref()) {
+            groups.push(group);
+        }
     }
-    Ok(())
+    Ok(groups)
+}
+
+/// The grants one forward split mirror wrote, as commands for the log.
+struct GrantLog {
+    space: String,
+    at: ordo_commandlog::Timestamp,
+    commands: Vec<ordo_commandlog::Command>,
+}
+
+impl GrantLog {
+    fn new(space: &str, at: ordo_commandlog::Timestamp) -> GrantLog {
+        GrantLog {
+            space: space.to_string(),
+            at,
+            commands: Vec::new(),
+        }
+    }
+
+    /// One access row's image from the columns of
+    /// [`PartAccess::returning`], with the rev `rev` and the level `level`.
+    fn image(
+        a: &PartAccess,
+        r: &[Option<String>],
+        rev: i64,
+        level: Option<String>,
+    ) -> ordo_commandlog::Image {
+        use ordo_commandlog::Value;
+        let cell = |i: usize| r.get(i).cloned().flatten();
+        let or_null = |v: Option<String>, f: fn(String) -> Value| v.map_or(Value::Null, f);
+        [
+            ("id".to_string(), or_null(cell(1), Value::Id)),
+            ("rev".to_string(), Value::Int(rev)),
+            (a.to_link.clone(), or_null(cell(3), Value::Id)),
+            ("member".to_string(), or_null(cell(4), Value::Id)),
+            ("level".to_string(), or_null(level, Value::Text)),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn push(
+        &mut self,
+        a: &PartAccess,
+        r: &[Option<String>],
+        kind: ordo_commandlog::CommandKind,
+        before: Option<ordo_commandlog::Image>,
+        after: Option<ordo_commandlog::Image>,
+    ) {
+        self.commands.push(ordo_commandlog::Command {
+            id: ordo_commandlog::CommandId(String::new()),
+            space: ordo_commandlog::SpaceId(self.space.clone()),
+            entity: a.to.clone(),
+            row_id: r.get(1).cloned().flatten().unwrap_or_default(),
+            kind,
+            before,
+            after,
+            at: self.at,
+        });
+    }
+
+    fn rev(r: &[Option<String>]) -> i64 {
+        r.get(2)
+            .cloned()
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    }
+
+    /// Rows a `DELETE … RETURNING` gave back: each a delete.
+    fn deleted(&mut self, a: &PartAccess, rows: &[Vec<Option<String>>]) {
+        use ordo_commandlog::CommandKind;
+        for r in rows {
+            let before = Self::image(a, r, Self::rev(r), r.get(5).cloned().flatten());
+            self.push(a, r, CommandKind::Delete, Some(before), None);
+        }
+    }
+
+    /// Rows the upsert gave back, each with the level it held before
+    /// (column 6): a create when it had none, a level change when it did.
+    fn upserted(&mut self, a: &PartAccess, rows: &[Vec<Option<String>>]) {
+        use ordo_commandlog::CommandKind;
+        for r in rows {
+            let rev = Self::rev(r);
+            let after = Self::image(a, r, rev, r.get(5).cloned().flatten());
+            match r.get(6).cloned().flatten() {
+                None => self.push(a, r, CommandKind::Create, None, Some(after)),
+                Some(was) => {
+                    let before = Self::image(a, r, rev - 1, Some(was));
+                    self.push(a, r, CommandKind::Converge, Some(before), Some(after))
+                }
+            }
+        }
+    }
+
+    /// One group, its actor the step's, or `None` when nothing was
+    /// written.
+    fn group(self, step: Option<&str>) -> Option<ordo_commandlog::CommandGroup> {
+        if self.commands.is_empty() {
+            return None;
+        }
+        let correlation = ordo_secevent::correlation::mint();
+        let commands = self
+            .commands
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut c)| {
+                c.id = ordo_commandlog::CommandId(format!("{}-{i}", correlation.0));
+                c
+            })
+            .collect();
+        let component = ordo_commandlog::BACKFILL_COMPONENT;
+        Some(ordo_commandlog::CommandGroup {
+            correlation,
+            actor: ordo_commandlog::Actor::System(match step {
+                Some(step) => format!("{component}:{step}"),
+                None => component.to_string(),
+            }),
+            owner_administration: false,
+            restored_unverified: false,
+            restore: None,
+            backfill: None,
+            commands,
+        })
+    }
 }
 
 /// **An entity rename's dual write** (`plan-versions.md` increment 15,

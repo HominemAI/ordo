@@ -26,8 +26,8 @@
 //!    staging out of the promotion path.
 //! 5. **Break-glass** ([`break_glass`], §3.2 item 6): when staging does not
 //!    answer, the deployment owner lets the stored plan of one step run
-//!    without a rehearsal, with a reason, for one hour. The stream marks
-//!    it (`break-glass`, and `break-glass-refused` for each refused try),
+//!    without a rehearsal, with a reason, for `evolve.break_glass_secs`
+//!    (1 hour by default). The stream marks it (`break-glass`, and `break-glass-refused` for each refused try),
 //!    and `ordo rehearsals list` shows it.
 //!
 //! # The key (owner ruling 2026-11-24, Q11: no key to set up)
@@ -78,14 +78,16 @@ pub const ACCEPT: &str = "std.deployment.acceptRehearsal";
 
 /// **Break glass** (§3.2 item 6): staging is down, so a named deployment
 /// owner lets one stored step run without its rehearsal, for
-/// [`BREAK_GLASS_SECS`], with a recorded reason.
+/// `evolve.break_glass_secs`, with a recorded reason.
 pub const BREAK_GLASS: &str = "std.deployment.breakGlassRehearsal";
 
 /// Every rehearsal op.
 pub const OPS: [&str; 4] = [REHEARSE, REHEARSALS, ACCEPT, BREAK_GLASS];
 
-/// How long a break-glass lets its step run: 1 hour. Fixed, and short: the
-/// plan names no length, so the conservative one (owner question).
+/// How long a break-glass lets its step run, by default: 1 hour, short,
+/// as the plan names no length. The setting `evolve.break_glass_secs`
+/// ([`crate::evolve_settings`]) changes it (owner, 2026-11-25: no number
+/// is hard coded).
 pub const BREAK_GLASS_SECS: u64 = 3600;
 
 /// The attestation's format.
@@ -1291,7 +1293,8 @@ impl BrokeGlass {
 
 /// **Break glass** (§3.2 item 6): staging is down, so the deployment owner
 /// lets the step's stored plan run here without a rehearsal, with a
-/// recorded reason, for [`BREAK_GLASS_SECS`].
+/// recorded reason, for `evolve.break_glass_secs` ([`BREAK_GLASS_SECS`] by
+/// default).
 ///
 /// - Only when staging comes before this deployment and does not answer:
 ///   staging's recorded door is asked `/health/live`, and any answer below
@@ -1350,7 +1353,8 @@ pub async fn break_glass(
         }
         Err(e) => e.to_string(),
     };
-    let until = at.saturating_add(BREAK_GLASS_SECS);
+    let until =
+        at.saturating_add(crate::evolve_settings::EvolveSettings::current().break_glass_secs);
     pool.rows(BREAK_GLASS_DDL).await?;
     pool.rows(&format!(
         "INSERT INTO \"$rehearsal_break_glass\" (\"from_version\", \"to_version\", \"digest\", \

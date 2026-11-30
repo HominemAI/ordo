@@ -326,7 +326,9 @@ pub const FACTS: [(&str, FactTy, &str); 11] = [
 /// `rows.<entity>`: how many rows of that entity the tenant holds.
 pub const ROWS_PREFIX: &str = "rows";
 
-/// The window the usage facts cover.
+/// The window the usage facts cover, by default: 30 days. The setting
+/// `evolve.usage_window_days` ([`crate::evolve_settings`]) changes it;
+/// the fact keeps its name, `requests30d`.
 pub const USAGE_WINDOW_SECS: u64 = 30 * 86_400;
 
 fn fact_ty(name: &str) -> Option<(&'static str, FactTy)> {
@@ -768,7 +770,8 @@ pub async fn facts(
         );
     }
     if needs.usage {
-        let since = now.saturating_sub(USAGE_WINDOW_SECS);
+        let since = now
+            .saturating_sub(crate::evolve_settings::EvolveSettings::current().usage_window_secs());
         shared.insert(
             "requests30d".into(),
             counts_by_space(

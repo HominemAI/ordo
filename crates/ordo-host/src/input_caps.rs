@@ -258,6 +258,9 @@ pub async fn refresh(pool: &Pool) -> Result<InputCaps, CapRefusal> {
         }
     }
     out.install();
+    // The evolution settings are read at the same moments
+    // (`crate::evolve_settings`); a read that fails keeps those in force.
+    let _ = crate::evolve_settings::refresh(pool).await;
     Ok(out)
 }
 

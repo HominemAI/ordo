@@ -853,6 +853,13 @@ async fn a_move_with_dual_writes_is_refused_where_it_cannot_keep_both_shapes() {
     let text = err.to_string();
     assert!(text.starts_with("one_way_step"), "{text}");
     assert!(text.contains("backend function"), "{text}");
+    // The refusal names the field and its fix: an expression fill.
+    assert!(text.contains("`note.heading`"), "{text}");
+    assert!(
+        text.contains("--fill <entity>.<field>=<expression>")
+            && text.contains("ordo evolve --tenant acme"),
+        "{text}"
+    );
     // Nothing was opened.
     assert!(Versions::on(&registry)
         .dual_move("acme")

@@ -259,6 +259,49 @@ fn errors_of(e: EvolveRefusal) -> Vec<(String, String)> {
     }
 }
 
+/// **A split filled by a backend function is refused, naming the fix**
+/// (`map_function_not_built`). A function has no per-row rule for the write
+/// path, so both shapes could not stay current while the split moves. The
+/// refusal says to write the mapping as an expression over the old field,
+/// and nothing is stored.
+///
+/// A regression looks like a split stored with a function fill, or a
+/// refusal that names no fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_filled_by_a_function_is_refused_naming_the_expression() {
+    let (_pg, pool) = deployment("ordo_maps_fn", &whole(), &split()).await;
+    let err = evolve::evolve(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &options(
+            "person.first=fn splitName;person.last=after(fullName, \" \")",
+            "",
+            true,
+        ),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect_err("a function fill");
+    let errs = errors_of(err);
+    assert!(
+        errs.iter().any(|(c, w)| c == "map_function_not_built"
+            && w.contains("`person.first`")
+            && w.contains("Write it as an expression over")),
+        "{errs:?}"
+    );
+    assert!(
+        evolve::Plans::on(&pool)
+            .latest("1.0.0", "1.1.0")
+            .await
+            .expect("reads")
+            .is_none(),
+        "nothing is stored"
+    );
+}
+
 /// **The render refuses what it cannot decide, naming the option.** A split
 /// with no `--fill` names `--fill` with an example; with fills and no
 /// reverse it names `--reverse` and `--one-way`; a reverse for a field the

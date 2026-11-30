@@ -179,6 +179,21 @@ pub fn soak_secs(text: &str) -> Result<u64, EvolveRefusal> {
 
 // ── the overlays ─────────────────────────────────────────────────────────
 
+/// The fields a step fills with a backend function, as a refusal names
+/// them: `` `entity.field` ``, joined.
+fn function_filled(backfills: &[BackfillStep]) -> String {
+    let named: Vec<String> = backfills
+        .iter()
+        .filter(|b| matches!(b.mapping, sa::FillMapping::Function { .. }))
+        .map(|b| format!("`{}.{}`", b.entity, b.field))
+        .collect();
+    if named.is_empty() {
+        "a field".into()
+    } else {
+        named.join(", ")
+    }
+}
+
 /// Render the move's overlays and what its close needs, as `$moves.overlay`
 /// keeps them. `None` when a backfill has no per-row mapping (a backfill
 /// function): such a step runs with no dual writes.
@@ -787,9 +802,17 @@ pub async fn run(
                     &plan.from,
                     &plan.to,
                     "one_way_step",
-                    "the step fills a field with a backend function, which has no per-row \
-                     mapping for the write path, so it cannot write both shapes"
-                        .into(),
+                    format!(
+                        "the step fills {} with a backend function, which has no per-row \
+                         mapping for the write path, so a tenant move cannot write both \
+                         shapes. Fill it with an expression instead: render the step again \
+                         with `ordo evolve --from {} --to {} --fill <entity>.<field>=<expression>`, \
+                         then run the move again (`ordo evolve --tenant {tenant} --to {}`)",
+                        function_filled(&backfills),
+                        plan.from,
+                        plan.to,
+                        plan.to,
+                    ),
                     false,
                 ));
             };

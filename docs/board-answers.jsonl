@@ -1827,3 +1827,4 @@
 {"seq": 1829, "item": "versions-remainders-the-build-left-with", "ask": 5, "at": "2026-11-29", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 1830, "item": "versions-remainders-the-build-left-with", "ask": 6, "at": "2026-11-29T22:34:33Z", "status": "open", "text": "Eli5", "source": "page", "read": true}
 {"seq": 1831, "item": "versions-remainders-the-build-left-with", "ask": 6, "at": "2026-11-29", "status": "decided", "text": "I think currently as described - It would make sense for the new entity to have the same permissions granted and recorded on the log", "source": "record", "read": true}
+{"seq": 1832, "item": "versions-remainders-the-build-left-with", "ask": 8, "at": "2026-11-30T05:55:30Z", "status": "open", "text": "Yes.", "source": "page", "read": false}

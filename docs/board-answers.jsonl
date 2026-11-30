@@ -1842,3 +1842,5 @@
 {"seq": 1844, "item": "federation-build-5-choices-from-steps", "ask": 25, "at": "2026-11-30T08:52:47Z", "status": "open", "text": "Okay", "source": "page", "read": true}
 {"seq": 1845, "item": "federation-build-5-choices-from-steps", "ask": 25, "at": "2026-11-30", "status": "decided", "text": "Okay", "source": "record", "read": true}
 {"seq": 1846, "item": "federation-build-5-choices-from-steps", "ask": 24, "at": "2026-11-30", "status": "decided", "text": "correct - the TLDR is you can't hardcode dynamic data, it makes no sense.", "source": "record", "read": true}
+{"seq": 1847, "item": "federation-build-5-choices-from-steps", "ask": 26, "at": "2026-11-30T09:07:50Z", "status": "open", "text": "I mean - isn't this just true of any version?", "source": "page", "read": true}
+{"seq": 1848, "item": "federation-build-5-choices-from-steps", "ask": 27, "at": "2026-11-30T09:08:14Z", "status": "open", "text": "why is this live stream specific? What about anonymous?", "source": "page", "read": true}

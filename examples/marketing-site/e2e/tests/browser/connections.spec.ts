@@ -37,7 +37,8 @@ test('a tenant owner adds, rotates and retires a sign-in connection without expo
     await expect(item).toContainText('active');
     expect(await created.text()).not.toContain(first);
     await expect(ownerPage.getByLabel('Client secret (required)')).toHaveValue('');
-    await refused(await request.post(`${stack().door}/op/std.space.addConnection`, { headers, data: params }), 400, 'tenant_refused');
+    // A second connection of the same name is a conflict the refusal names.
+    await refused(await request.post(`${stack().door}/op/std.space.addConnection`, { headers, data: params }), 409, 'duplicate');
     await ownerPage.getByLabel(`New secret for ${name}`).fill(replacement);
     const [rotated] = await Promise.all([
       ownerPage.waitForResponse(r => r.url().endsWith('/op/std.space.updateConnection') && r.status() === 200),

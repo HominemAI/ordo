@@ -93,7 +93,8 @@ test('an owner creates a tenant, pauses it, preserves data and resumes both repl
     await rows(await request.delete(`${doors[0]}/op/std.space.delete`, { headers: scoped, params: { confirm: tenant } }));
   }
   for (const door of doors) {
-    await expect.poll(async () => (await read(door)).status()).toBe(403);
+    // The status and body together, so a wrong answer is shown in full.
+    await expect.poll(async () => { const r = await read(door); return `${r.status()} ${r.status() === 403 ? '' : await r.text()}`.trim(); }).toBe('403');
     await refused(await read(door), 403, 'access_denied');
     await rows(await request.get(`${door}/op/campaignList`, { headers }));
   }

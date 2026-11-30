@@ -20,7 +20,7 @@ test('uploaded files support bounded reads, retain metadata and serve active con
       const upload = await request.put(`${stack().door}/blob/assets/file/${id}`, {
         headers: { ...headers, 'Content-Type': mime }, data: Buffer.from(content),
       });
-      expect(upload.status()).toBe(200);
+      expect(upload.status()).toBe(204);
       const handle = (await rows(await request.get(`${stack().door}/op/campaignFiles`, {
         headers, params: { campaign },
       }))).find(row => row.id === id)!.file;

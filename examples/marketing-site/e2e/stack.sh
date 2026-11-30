@@ -37,7 +37,8 @@ export ORDO_TOKEN_KEY=1111111111111111111111111111111111111111111111111111111111
 export ORDO_PAGE_KEY=2222222222222222222222222222222222222222222222222222222222222222
 export ORDO_REPLICA_ID=marketing-a
 # Exercise real metering and quota gates, including cross-replica refresh.
-export ORDO_USAGE_LEDGER=on ORDO_USAGE_FLUSH_SECS=2 ORDO_USAGE_ROLLUP_SECS=60
+# The ledger reads 1, true or yes; `on` is ignored and the boot says "not set".
+export ORDO_USAGE_LEDGER=1 ORDO_USAGE_FLUSH_SECS=2 ORDO_USAGE_ROLLUP_SECS=60
 export ORDO_HOST_ADDR="127.0.0.1:$door_port"
 export ORDO_AUTH_METHODS=passkey ORDO_AUTH_GUEST=on ORDO_APEX_DOMAIN=localhost
 export ORDO_AUTH_TENANT_PROVIDERS=on
@@ -51,6 +52,9 @@ export ORDO_PUBLIC_URL="https://localhost:$door_port" ORDO_AUTH_RETURN_URLS="$pa
 export ORDO_AUTH_PROVISIONING=auto-onboard ORDO_PROVISION_SELF_SERVE=on-signup
 export ORDO_PUBLIC_HUMAN_CHECK=off ORDO_PUBLIC_WRITES_PER_HOUR=1000
 export ORDO_PG_POOL_SIZE=3 ORDO_PG_IDLE_SECS=5
+# A change made on one replica reaches the other on this period (default 30 s,
+# longer than the tests' 20 s polls): tenant origins, membership, deletion.
+export ORDO_ACCESS_REFRESH_SECS=5
 for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR ORDO_DEPLOYMENT_OWNERS; do unset "$v"; done
 # The optional integration profile uses real S3 HTTP and per-tenant attachments.
 # Local files remain the default, so the journey can verify old-store retention.

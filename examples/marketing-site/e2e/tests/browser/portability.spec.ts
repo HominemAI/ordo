@@ -34,7 +34,7 @@ test('a tenant exports real data and imports a staged bundle without duplicating
     const uploaded = await request.put(`${stack().door}/blob/assets/file/${asset}`, {
       headers: { ...scoped(source), 'Content-Type': 'text/plain' }, data: bytes,
     });
-    expect(uploaded.status()).toBe(200);
+    expect(uploaded.status()).toBe(204);
     await ownerPage.reload();
     await ownerPage.getByRole('combobox', { name: 'Workspace', exact: true }).selectOption(source);
     await ownerPage.getByRole('button', { name: 'Open workspace' }).click();

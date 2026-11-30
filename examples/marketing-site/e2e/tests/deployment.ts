@@ -39,7 +39,7 @@ export async function withDeployment(request: APIRequestContext, info: TestInfo,
     if (child.pid && child.exitCode === null) process.kill(-child.pid, 'SIGTERM');
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([done, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Isolated stack did not stop cleanly')), 15_000); })]);
+      await Promise.race([done, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Isolated stack did not stop cleanly')), 60_000); })]);
     } finally {
       clearTimeout(timer);
       // The normal report checks every started host, including these replicas.

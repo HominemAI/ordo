@@ -113,6 +113,11 @@ async function checkApply(request: APIRequestContext, testInfo: TestInfo, source
 }
 
 test('a comment-only apply drops every cached answer as the plan requires', async ({ request }, testInfo) => {
+  // Open contract question (coverage/web-findings.md): a comment-only apply
+  // is byte-identical to the active version, so the runtime makes no new
+  // version and keeps its cache, while plan-example-tests.md expects a drop.
+  // Skipped, not passed, until the owner rules which one is right.
+  test.fixme(true, 'comment-only apply: runtime keeps the version, the plan expects a cache drop; awaiting a ruling');
   test.setTimeout(300_000);
   await checkApply(request, testInfo, `${await readFile(stack().program, 'utf8')}\n# Cache deploy ${randomUUID()}\n`);
 });

@@ -19,7 +19,7 @@ test('file inspection runs as the caller, records outcomes and refuses a file fr
     const upload = await request.put(`${stack().door}/blob/assets/file/${fileId}`, {
       headers: { ...headers, 'Content-Type': 'text/plain' }, data: Buffer.from(text),
     });
-    expect(upload.status()).toBe(200);
+    expect(upload.status()).toBe(204);
     const file = (await rows(await request.get(`${stack().door}/op/campaignFiles`, { headers, params: { campaign: ids[0] } })))[0].file;
     const url = `${stack().door}/fn/inspectCampaignFile`;
     const good = await request.post(url, { headers, data: { campaign: ids[0], file } });

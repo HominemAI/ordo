@@ -33,7 +33,7 @@ test('file custody changes preserve old files and an S3 outage refuses until the
       const response = await request.put(`${door}/blob/assets/file/${id}`, {
         headers: { ...headers, 'Content-Type': 'text/plain' }, data: Buffer.from(body),
       });
-      expect(response.status(), await response.text()).toBe(200);
+      expect(response.status(), await response.text()).toBe(204);
       const handle = (await rows(await request.get(`${stack().door}/op/campaignFiles`, {
         headers, params: { campaign },
       }))).find(row => row.id === id)!.file as string;

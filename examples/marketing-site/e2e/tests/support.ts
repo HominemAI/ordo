@@ -20,8 +20,17 @@ export async function refused(response: APIResponse, status: number, code: strin
   expect((await response.json()).error.code).toBe(code);
 }
 export const normalize = (text: string) => text.replace(/("(?:request_id|requestId)"\s*:\s*)"[^"]*"/g, '$1"<request>"');
+/**
+ * Two refusals that must look alike. Each echoes the op name its caller
+ * sent, which tells the caller nothing it did not already know; that echo is
+ * checked against the request and the rest is compared byte for byte.
+ */
 export async function sameRefusal(a: APIResponse, b: APIResponse) {
   await refused(a, 403, 'access_denied');
   await refused(b, 403, 'access_denied');
-  expect.soft(normalize(await a.text())).toBe(normalize(await b.text()));
+  const asked = (r: APIResponse) => decodeURIComponent(new URL(r.url()).pathname.replace(/^\/op\//, ''));
+  expect((await a.json()).error.op).toBe(asked(a));
+  expect((await b.json()).error.op).toBe(asked(b));
+  const withoutOp = (text: string) => normalize(text).replace(/("op"\s*:\s*)"[^"]*"/g, '$1"<op>"');
+  expect(withoutOp(await a.text())).toBe(withoutOp(await b.text()));
 }

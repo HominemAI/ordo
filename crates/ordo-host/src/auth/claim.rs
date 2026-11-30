@@ -110,16 +110,8 @@ impl Default for Linking {
 /// the variable and says what it takes.
 pub fn from_vars(env: &dyn Fn(&str) -> Option<String>) -> Result<Linking, (&'static str, String)> {
     let set = |k: &str| env(k).filter(|v| !v.trim().is_empty());
-    let on = match set(SETTING).as_deref().map(str::trim) {
-        None | Some("on") => true,
-        Some("off") => false,
-        Some(other) => {
-            return Err((
-                SETTING,
-                format!("`{other}` is not `on` or `off`; unset it for the default, `on`"),
-            ))
-        }
-    };
+    // The one on/off reader (AGENTS.md rule 9).
+    let on = ordo_env::switch_from(set(SETTING).as_deref(), true).map_err(|e| (SETTING, e))?;
     let window_secs = match set(SECS_SETTING) {
         None => DEFAULT_SECS,
         Some(raw) => match raw.trim().parse::<u64>() {

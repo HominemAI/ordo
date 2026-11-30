@@ -328,20 +328,21 @@ impl PresencePolicy {
     }
 }
 
-/// [`READS_ENV`]: `on` or `off`; unset is `off`. Any other value is a
-/// refusal that names the setting's values.
+/// [`READS_ENV`], read with the one on/off reader (`ordo_env::switch`);
+/// unset is off. Any other value is a refusal that names the setting's
+/// values.
 pub fn reads_from_env() -> Result<bool, String> {
-    match std::env::var(READS_ENV) {
-        Err(_) => Ok(false),
-        Ok(v) => match v.trim() {
-            "on" => Ok(true),
-            "off" | "" => Ok(false),
-            other => Err(format!(
-                "`{other}` is not a value. Set {READS_ENV}=on to ask for presence on \
-                 platform reads too, or off (the default) to ask on changes only"
-            )),
-        },
-    }
+    reads_from(std::env::var(READS_ENV).ok().as_deref())
+}
+
+/// [`reads_from_env`] over a value already read.
+pub fn reads_from(raw: Option<&str>) -> Result<bool, String> {
+    ordo_env::switch_from(raw, false).map_err(|e| {
+        format!(
+            "{e}. On asks for presence on platform reads too; off (the default) asks on \
+             changes only"
+        )
+    })
 }
 
 static INSTALLED: OnceLock<PresencePolicy> = OnceLock::new();

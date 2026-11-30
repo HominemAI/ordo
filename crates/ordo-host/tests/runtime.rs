@@ -2768,16 +2768,17 @@ fn a_security_level_that_is_not_one_refuses_the_boot_by_name() {
     );
 }
 
-/// The strict setting takes `on` or `off`; anything else names it.
+/// The strict setting takes the one on/off reader's spellings; anything
+/// else names it and them.
 #[test]
 fn a_presence_on_reads_value_that_is_not_on_or_off_refuses_the_boot() {
     let mut c = host("ordo_rt_never_dialled", free_port());
     c.env("ORDO_PG_HOST", "203.0.113.1")
         .env("ORDO_PG_PORT", "5432")
-        .env("ORDO_PRESENCE_ON_READS", "yes");
+        .env("ORDO_PRESENCE_ON_READS", "maybe");
     let ran = refused(c);
     assert!(
-        ran.stderr.contains("ORDO_PRESENCE_ON_READS"),
+        ran.stderr.contains("ORDO_PRESENCE_ON_READS") && ran.stderr.contains("on, true, yes, 1"),
         "{}",
         ran.stderr
     );

@@ -63,7 +63,7 @@ pub const CLONE_SECS: u64 = 300;
 
 /// Whether `ORDO_PROMOTION_PLAIN_HTTP=on` in this process.
 pub fn plain_http_allowed() -> bool {
-    std::env::var(PLAIN_HTTP_ENV).is_ok_and(|v| v.trim() == "on")
+    ordo_env::switch_on(PLAIN_HTTP_ENV, false)
 }
 
 /// Why reading from the step before failed, and what to do.

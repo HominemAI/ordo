@@ -270,8 +270,9 @@ impl Tenants {
                 if text("confirm") != space {
                     return refused("confirm: type the space's own id");
                 }
+                // As the door: the row stays, and says `deleted`.
                 if let Some(i) = find(&mut rows, space) {
-                    rows.remove(i);
+                    rows[i]["status"] = json!("deleted");
                 }
                 Ok(vec![json!({"space": space, "deleted": true})])
             }

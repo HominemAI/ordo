@@ -657,6 +657,11 @@ impl Signup {
                         space: t.id,
                     }
                 }
+                // Deleted by its owner: the person has no tenant of their
+                // own now, and the latch no longer holds it, so a sign-in
+                // makes a new one as for a person who never had one.
+                State::Deleted if s.mode == SelfServe::Off => OwnStatus::Off,
+                State::Deleted => OwnStatus::None,
                 State::Failed | State::Reaped => OwnStatus::Failed {
                     reason: failed_reason(t.phase),
                     space: t.id,

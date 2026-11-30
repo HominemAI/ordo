@@ -122,7 +122,8 @@ const HELD_STATES: &str = "('provisioning', 'active', 'paused')";
 ///
 /// ```text
 /// provisioning ──► active ◄──► paused
-///      │
+///      │              │           │
+///      │              └───────────┴──► deleted   (terminal)
 ///      └──► failed ──► reaped   (terminal)
 /// ```
 ///
@@ -152,6 +153,12 @@ pub enum State {
     Failed,
     /// Every resource released. Terminal.
     Reaped,
+    /// Erased by `std.space.delete`: its keys destroyed and its rows
+    /// deleted (`plan-export.md` §4). Terminal. The row stays, so the id
+    /// stays taken and the deployment keeps the record that it was
+    /// deleted. Nothing serves it or runs for it, and `std.space.reap`
+    /// refuses it: reaping is for a provision that failed.
+    Deleted,
 }
 
 impl State {
@@ -162,6 +169,7 @@ impl State {
             State::Paused => "paused",
             State::Failed => "failed",
             State::Reaped => "reaped",
+            State::Deleted => "deleted",
         }
     }
 
@@ -172,6 +180,7 @@ impl State {
             "paused" => Some(State::Paused),
             "failed" => Some(State::Failed),
             "reaped" => Some(State::Reaped),
+            "deleted" => Some(State::Deleted),
             _ => None,
         }
     }
@@ -561,6 +570,41 @@ pub async fn reaped(pool: &Pool, id: &str, at: u64) -> Result<(), PoolError> {
     .map(|_| ())
 }
 
+/// **The tenant was erased** (`std.space.delete`): `active` or `paused` to
+/// `deleted`, from the row as it was read before the erasure.
+///
+/// An upsert rather than an update. On a deployment whose tenant rows share
+/// the control database, the erasure's sweep deletes this row with every
+/// other row of the space (`ordo_exec::erase::ATTACHMENTS`), and the
+/// record that the tenant existed and was deleted would go with it. So the
+/// row is written back from `before` when it is gone. Answers whether a row
+/// is now `deleted` because of this call.
+pub async fn mark_deleted(pool: &Pool, before: &Tenant, at: u64) -> Result<bool, PoolError> {
+    let own = before
+        .own_of
+        .as_deref()
+        .map_or_else(|| "NULL".to_string(), sql_lit);
+    let rows = pool
+        .rows(&format!(
+            "INSERT INTO \"{SPACES_TABLE}\" \
+             (\"$space\", \"name\", \"created_at\", \"created_by\", \"state\", \"phase\", \
+              \"target\", \"state_at\", \"own_of\") \
+             VALUES ({id}, {}, {}, {}, 'deleted', {}, {}, {at}, {own}) \
+             ON CONFLICT (\"$space\") DO UPDATE SET \"state\" = 'deleted', \"state_at\" = {at}, \
+               \"paused_at\" = 0, \"paused_by\" = '', \"paused_note\" = '' \
+             WHERE \"{SPACES_TABLE}\".\"state\" IN ('active', 'paused') \
+             RETURNING \"$space\"",
+            sql_lit(&before.name),
+            before.created_at,
+            sql_lit(&before.created_by),
+            sql_lit(before.phase.as_str()),
+            sql_lit(&before.target),
+            id = sql_lit(&before.id),
+        ))
+        .await?;
+    Ok(!rows.is_empty())
+}
+
 /// Every tenant that is not serving, which is §4.1's one detection query:
 /// *"Detection is therefore one query — `registry where state != 'active'`
 /// — and it is on the operator dashboard as a mandatory pane, not a
@@ -569,8 +613,9 @@ pub async fn troubled(pool: &Pool) -> Result<Vec<Tenant>, PoolError> {
     Ok(all(pool)
         .await?
         .into_iter()
-        // A paused tenant was held still on purpose and is not trouble.
-        .filter(|t| !matches!(t.state, State::Active | State::Paused))
+        // A paused tenant was held still on purpose and is not trouble, and
+        // a deleted one was ended on purpose.
+        .filter(|t| !matches!(t.state, State::Active | State::Paused | State::Deleted))
         .collect())
 }
 
@@ -913,6 +958,23 @@ pub async fn resume(
         Some(t) if t.state == State::Paused => Resumed::HeldByDeployment(t),
         Some(t) => Resumed::NotPaused(t),
     })
+}
+
+/// The ids of every deleted tenant. Empty on a deployment with no registry.
+pub async fn deleted_ids(pool: &Pool) -> Result<std::collections::HashSet<String>, PoolError> {
+    match pool
+        .rows(&format!(
+            "SELECT \"$space\" FROM \"{SPACES_TABLE}\" WHERE \"state\" = 'deleted'"
+        ))
+        .await
+    {
+        Ok(rows) => Ok(rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect()),
+        Err(e) if e.is_missing_table() => Ok(Default::default()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Every paused tenant. What each replica's pause register is loaded from.

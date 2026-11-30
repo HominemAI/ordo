@@ -1089,7 +1089,11 @@ fn usage_err(e: String) -> Result<Outcome, SignInError> {
 }
 
 fn plain_ok(ctx: &Ctx) -> bool {
-    ctx.var(PLAIN_HTTP_ENV).as_deref() == Some("on")
+    // The one on/off reader (AGENTS.md rule 9).
+    ctx.var(PLAIN_HTTP_ENV)
+        .as_deref()
+        .and_then(ordo_env::parse_switch)
+        .unwrap_or(false)
 }
 
 /// The origin a command names: its argument, then `ORDO_IDENTITY_URL`.

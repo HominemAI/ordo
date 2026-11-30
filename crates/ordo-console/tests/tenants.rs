@@ -680,7 +680,7 @@ async fn a_tenants_own_ops_reach_it_only_where_the_owner_holds_the_role() {
         .post("tenants/delete", json!({"tenant": MINE, "confirm": MINE}))
         .await;
     assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
-    assert_eq!(h.door.tenants.status_of(MINE), None);
+    assert_eq!(h.door.tenants.status_of(MINE).as_deref(), Some("deleted"));
 }
 
 /// **Owner succession from the console** (owner, 2026-10-24): the open

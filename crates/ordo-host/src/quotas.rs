@@ -585,7 +585,12 @@ impl QuotaOps {
             let known = crate::tenants::lookup(&self.control, &space)
                 .await
                 .map_err(unreadable)?;
-            if known.is_none_or(|t| t.state == crate::tenants::State::Reaped) {
+            if known.is_none_or(|t| {
+                matches!(
+                    t.state,
+                    crate::tenants::State::Reaped | crate::tenants::State::Deleted
+                )
+            }) {
                 return Err(ordo_api::ExecError::new(
                     ordo_api::ErrorCode::NotFound,
                     format!(

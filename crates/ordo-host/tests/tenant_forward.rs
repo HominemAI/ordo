@@ -375,6 +375,63 @@ async fn a_sweep_brings_a_tenant_nobody_has_asked_for() {
     assert!(w.serves("spc_a").await);
 }
 
+/// **A deleted tenant's database is left where it is** (`std.space.delete`
+/// keeps it, erased). The sweep brings the live tenant forward and never
+/// writes to the deleted one's database.
+///
+/// A regression looks like the sweep advancing 2 databases here, or holding
+/// one on every tick for a tenant whose keys are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_leaves_a_deleted_tenants_database_alone() {
+    let _serial = SERIAL.lock().await;
+    let v1 = Program::compile(V1).expect("v1");
+    let v2 = Program::compile(V2).expect("v2");
+    let w = World::new("deleted", &v1, &v2, V2).await;
+    let a = tenant_db_at("ordo_tf_deleted_a", &v1).await;
+    let gone = tenant_db_at("ordo_tf_deleted_gone", &v1).await;
+    w.attach("spc_a", "ordo_tf_deleted_a").await;
+    w.attach("spc_gone", "ordo_tf_deleted_gone").await;
+    ordo_host::tenants::ensure_table(&w.control)
+        .await
+        .expect("$spaces");
+    for id in ["spc_a", "spc_gone"] {
+        ordo_host::tenants::reserve(&w.control, id, id, "test", 1, None)
+            .await
+            .expect("reserved");
+        ordo_host::tenants::activate(&w.control, id, 2)
+            .await
+            .expect("active");
+    }
+    let before = ordo_host::tenants::lookup(&w.control, "spc_gone")
+        .await
+        .expect("read")
+        .expect("row");
+    assert!(ordo_host::tenants::mark_deleted(&w.control, &before, 3)
+        .await
+        .expect("deleted"));
+    migrate(&w.control, &v2).await;
+    run_all_at_once(
+        &w.control,
+        &SinglePool::new(w.control.clone()),
+        &v2,
+        vec![],
+        "test",
+        "ordo apply",
+        true,
+    )
+    .await
+    .expect("the direct apply");
+
+    let swept = w.catchup.sweep().await;
+    assert_eq!((swept.advanced, swept.held.len()), (1, 0), "{swept:?}");
+    assert_eq!(version_of(&a).await, v2.version);
+    assert_eq!(
+        version_of(&gone).await,
+        v1.version,
+        "the deleted tenant's database was brought forward"
+    );
+}
+
 /// V2 with a backend function and its secret.
 const V2_FN: &str = "domain tf @ 0.1.0\n\n\
                      entity task {\n  title: text\n  done:  bool\n  note:  text?\n}\n\n\

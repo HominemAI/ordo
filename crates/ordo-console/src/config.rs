@@ -362,17 +362,15 @@ impl ConsoleConfig {
             );
         }
         let door_url = get(DOOR_URL_ENV).filter(|v| !v.trim().is_empty());
-        let plain_ok = match get(DOOR_PLAIN_HTTP_ENV).as_deref().map(str::trim) {
-            None | Some("") | Some("off") => false,
-            Some("on") => true,
-            Some(other) => {
-                return Err(ConsoleError::setting(
+        // The one on/off reader (AGENTS.md rule 9).
+        let plain_ok =
+            ordo_env::switch_from(get(DOOR_PLAIN_HTTP_ENV).as_deref(), false).map_err(|e| {
+                ConsoleError::setting(
                     DOOR_PLAIN_HTTP_ENV,
-                    format!("is `{other}`"),
-                    format!("Set {DOOR_PLAIN_HTTP_ENV} to `on` or `off`, or unset it for `off`"),
-                ))
-            }
-        };
+                    "is not on or off".to_string(),
+                    format!("{DOOR_PLAIN_HTTP_ENV}: {e}"),
+                )
+            })?;
         let door = match (&door_url, mode) {
             (Some(u), _) => Some(crate::door::DoorUrl::parse(u, plain_ok)?),
             (None, Mode::Supervise) => Some(crate::door::DoorUrl::parse(

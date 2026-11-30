@@ -486,6 +486,8 @@ async fn check(
         });
     }
     crate::tenants::ensure_table(&ops.pool).await?;
+    // A deleted tenant keeps its name taken, as its id: only a provision
+    // that failed, or one reaped, frees it.
     let taken = crate::tenants::all(&ops.pool).await?.into_iter().any(|t| {
         t.name == tenant
             && !matches!(

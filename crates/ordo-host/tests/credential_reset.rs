@@ -609,7 +609,7 @@ async fn a_temporary_password_is_refused_unless_the_deployment_allows_it_and_is_
     assert!(body["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("ORDO_AUTH_TEMPORARY_PASSWORDS=allow"));
+        .contains("ORDO_AUTH_TEMPORARY_PASSWORDS=on"));
     let hash = off
         .ops
         .credentials

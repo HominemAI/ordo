@@ -921,6 +921,20 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
         ordo_host::tenants::reserve(&pool, "spc_fleet", "Acme Corp", "dev:ada", 1, None)
             .await
             .expect("tenant");
+        // A tenant its owner deleted: listed as deleted, never as active.
+        ordo_host::tenants::reserve(&pool, "spc_gone", "Gone Ltd", "dev:ada", 1, None)
+            .await
+            .expect("tenant");
+        ordo_host::tenants::activate(&pool, "spc_gone", 2)
+            .await
+            .expect("active");
+        let gone = ordo_host::tenants::lookup(&pool, "spc_gone")
+            .await
+            .expect("read")
+            .expect("listed");
+        assert!(ordo_host::tenants::mark_deleted(&pool, &gone, 3)
+            .await
+            .expect("deleted"));
         ordo_host::quotas::ensure_table(&pool)
             .await
             .expect("$quotas");
@@ -933,6 +947,12 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
         .find(|l| l.contains("spc_fleet"))
         .unwrap_or_else(|| panic!("the tenant's id is not printed: {}", fleet.report));
     assert!(line.contains("Acme Corp"), "the name beside the id: {line}");
+    let gone = fleet
+        .report
+        .lines()
+        .find(|l| l.contains("spc_gone"))
+        .unwrap_or_else(|| panic!("a deleted tenant is not listed: {}", fleet.report));
+    assert!(gone.contains("(deleted)"), "listed as deleted: {gone}");
     assert!(
         fleet.report.starts_with("target  default"),
         "{}",

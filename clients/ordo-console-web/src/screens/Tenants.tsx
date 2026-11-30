@@ -48,6 +48,7 @@ const STATUS_WORDS: Record<Tenant['status'], string> = {
   paused: 'Paused',
   failed: 'Failed',
   reaped: 'Removed',
+  deleted: 'Deleted',
 };
 
 /** The one action a dialog is open for. */

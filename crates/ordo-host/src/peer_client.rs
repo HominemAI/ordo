@@ -689,7 +689,13 @@ impl PeerClient {
                  `peer {peer}` answers"
             ),
         })?;
-        if !url.https && !loopback(&url.host) && set(PLAIN_HTTP_ENV).as_deref() != Some("on") {
+        if !url.https
+            && !loopback(&url.host)
+            && !set(PLAIN_HTTP_ENV)
+                .as_deref()
+                .and_then(ordo_env::parse_switch)
+                .unwrap_or(false)
+        {
             return Err(PeerClientError::Setting {
                 setting: url_setting,
                 why: format!(

@@ -100,6 +100,16 @@ test('list tenants, create one, pause and resume', async ({ browser }) => {
   await expect(del.getByRole('button', { name: 'Delete for good' })).toBeDisabled();
   await del.getByRole('button', { name: 'Cancel' }).click();
 
+  // Deleted for good: the row stays and says Deleted, never Active.
+  await page.getByRole('button', { name: 'Delete New Co' }).click();
+  const confirmId = (await del.locator('label[for="delete-confirm"] .mono').textContent()) ?? '';
+  await del.getByLabel(/Type the tenant's id/).fill(confirmId);
+  await del.getByRole('button', { name: 'Delete for good' }).click();
+  await expect(page.getByRole('status')).toContainText('Deleted New Co.');
+  const gone = table.getByRole('row', { name: /New Co/ });
+  await expect(gone).toContainText('Deleted');
+  await expect(gone).not.toContainText('Active');
+
   // The screen fits a narrow window: one card a tenant.
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);

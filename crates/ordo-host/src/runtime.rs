@@ -377,6 +377,19 @@ pub const SWITCH_SETTINGS: [&str; 5] = [
     "ORDO_DEV_UNSAFE_BUCKET_ENDPOINT",
 ];
 
+/// `ORDO_AUTH_TEMPORARY_PASSWORDS`, read with the one on/off reader; off
+/// by default. `allow`, its first spelling, still means on, so a deployment
+/// that set it keeps it.
+fn temporary_passwords_from(raw: Option<&str>) -> Result<bool, BootRefusal> {
+    if raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("allow")) {
+        return Ok(true);
+    }
+    ordo_env::switch_from(raw, false).map_err(|detail| BootRefusal::Invalid {
+        var: "ORDO_AUTH_TEMPORARY_PASSWORDS",
+        detail,
+    })
+}
+
 /// `ORDO_AUTH_HANDOFF_SECS`: 1 to 300, unset for the default.
 fn handoff_secs_from(raw: Option<&str>) -> Result<u64, BootRefusal> {
     let default = crate::auth::handoff::DEFAULT_SECS;
@@ -2644,6 +2657,16 @@ impl SwappableAccess {
         !over
             .iter()
             .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&serving)))
+    }
+
+    /// Whether the door serving now was built over the version that serves
+    /// `space`. Until it is, a caller the door would deny there is answered
+    /// `server_busy` ([`AccessChecker::behind`]), so a version having loaded
+    /// is not yet a door that answers for it (reported fix
+    /// versions-label-server-busy-flake).
+    pub fn built_over_version_of(&self, space: &str) -> bool {
+        let (_, over) = self.door_and_over();
+        !self.predates_version_of(over.as_ref(), space)
     }
 
     pub fn current(&self) -> Arc<crate::IdentityAccess> {
@@ -5217,20 +5240,11 @@ async fn assemble_program(
                     // Off unless the deployment says so: an administrator
                     // typing somebody's password is the less secure shape
                     // and the owner ruled it a recorded option (A4).
-                    allow_temporary: match std::env::var("ORDO_AUTH_TEMPORARY_PASSWORDS")
-                        .ok()
-                        .as_deref()
-                        .map(str::trim)
-                    {
-                        None | Some("") | Some("off") => false,
-                        Some("allow") => true,
-                        Some(other) => {
-                            return Err(BootRefusal::Invalid {
-                                var: "ORDO_AUTH_TEMPORARY_PASSWORDS",
-                                detail: format!("`{other}` is not `allow` or `off`"),
-                            })
-                        }
-                    },
+                    allow_temporary: temporary_passwords_from(
+                        std::env::var("ORDO_AUTH_TEMPORARY_PASSWORDS")
+                            .ok()
+                            .as_deref(),
+                    )?,
                 }),
                 _ => None,
             },

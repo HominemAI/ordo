@@ -1841,3 +1841,4 @@
 {"seq": 1843, "item": "federation-build-5-choices-from-steps", "ask": 24, "at": "2026-11-30T08:52:18Z", "status": "open", "text": "I want you to think reeealllly hard about that. realllly really hard. I think it should be obvious. Tell me what comes up", "source": "page", "read": true}
 {"seq": 1844, "item": "federation-build-5-choices-from-steps", "ask": 25, "at": "2026-11-30T08:52:47Z", "status": "open", "text": "Okay", "source": "page", "read": true}
 {"seq": 1845, "item": "federation-build-5-choices-from-steps", "ask": 25, "at": "2026-11-30", "status": "decided", "text": "Okay", "source": "record", "read": true}
+{"seq": 1846, "item": "federation-build-5-choices-from-steps", "ask": 24, "at": "2026-11-30", "status": "decided", "text": "correct - the TLDR is you can't hardcode dynamic data, it makes no sense.", "source": "record", "read": true}

@@ -282,14 +282,17 @@ impl Service {
         let text = |k: &str| c.get(k).and_then(Value::as_str);
         let endpoint = format!("{}{TOKEN_PATH}", self.config().public_url());
         let issuer = self.oidc_issuer();
+        let leeway = self.config().clock_leeway_secs;
         let exp = c.get("exp").and_then(Value::as_u64);
         let jti = text("jti").filter(|j| j.len() <= MAX_JTI);
         let ok = text("iss") == Some(d.handle.as_str())
             && text("sub") == Some(d.handle.as_str())
             && aud_names(c.get("aud"), &[&endpoint, &issuer])
-            && exp.is_some_and(|e| e > now && e <= now + self.config().client_assertion_secs)
+            && exp.is_some_and(|e| {
+                e > now && e <= now + self.config().client_assertion_secs + leeway
+            })
             && c.get("iat")
-                .is_none_or(|i| i.as_u64().is_some_and(|i| i <= now))
+                .is_none_or(|i| i.as_u64().is_some_and(|i| i <= now + leeway))
             && jti.is_some();
         let (true, Some(jti), Some(exp)) = (ok, jti, exp) else {
             return Err(refused());
@@ -358,6 +361,7 @@ impl Service {
             _ => return Err(refused("it names no new key in `consumerKey`")),
         };
         let by_current = verify_consumer(&[current], statement).is_some();
+        let leeway = self.config().clock_leeway_secs;
         let exp = c.get("exp").and_then(Value::as_u64);
         let jti = text("jti").filter(|j| j.len() <= MAX_JTI);
         let why = if header_typ(statement).as_deref() != Some(peer_token::TYP_KEY_ROTATION) {
@@ -368,9 +372,10 @@ impl Service {
             "it is issued by another deployment"
         } else if !aud_names(c.get("aud"), &[&self.oidc_issuer()]) {
             "it is addressed to another service"
-        } else if exp.is_none_or(|e| e <= now || e > now + self.config().client_assertion_secs)
+        } else if exp
+            .is_none_or(|e| e <= now || e > now + self.config().client_assertion_secs + leeway)
             || c.get("iat")
-                .is_some_and(|i| i.as_u64().is_none_or(|i| i > now))
+                .is_some_and(|i| i.as_u64().is_none_or(|i| i > now + leeway))
         {
             "it is expired, or lives too long"
         } else if jti.is_none() {
@@ -503,6 +508,7 @@ impl Service {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let leeway = self.config().clock_leeway_secs;
         let exp = c.get("exp").and_then(Value::as_u64);
         let why = if header_typ(token).as_deref() != Some(TYP_SESSION) {
             "not a session statement"
@@ -512,7 +518,9 @@ impl Service {
             "addressed to another service"
         } else if person.is_empty() {
             "no subject"
-        } else if exp.is_none_or(|e| e <= now || e > now + self.config().client_assertion_secs) {
+        } else if exp
+            .is_none_or(|e| e <= now || e > now + self.config().client_assertion_secs + leeway)
+        {
             "expired, or living too long"
         } else if deployments::role_of(
             self.store().pool(),

@@ -440,7 +440,8 @@ async fn a_consumer_that_does_not_prove_itself_is_refused_and_writes_nothing() {
         unauth,
         "invalid_client",
     );
-    // Expired, and living longer than ORDO_IDENTITY_CLIENT_ASSERTION_SECS.
+    // Expired, and living longer than ORDO_IDENTITY_CLIENT_ASSERTION_SECS
+    // plus ORDO_IDENTITY_CLOCK_LEEWAY_SECS (120 + 30).
     let old =
         peer_token::client_assertion("notes", ENDPOINT, &notes, h.now() - 120, h.now() - 1, "a-4");
     refused(
@@ -449,7 +450,7 @@ async fn a_consumer_that_does_not_prove_itself_is_refused_and_writes_nothing() {
         "invalid_client",
     );
     let long =
-        peer_token::client_assertion("notes", ENDPOINT, &notes, h.now(), h.now() + 121, "a-5");
+        peer_token::client_assertion("notes", ENDPOINT, &notes, h.now(), h.now() + 200, "a-5");
     refused(
         as_itself(&h, &long, "viewer").await,
         unauth,
@@ -1240,4 +1241,78 @@ async fn a_consumer_keeps_acting_for_a_person_with_its_own_session_statement() {
         assert_eq!(got.0, StatusCode::BAD_REQUEST, "{why}: {}", got.1);
         assert_eq!(got.1["error"], "invalid_grant", "{why}: {}", got.1);
     }
+}
+
+/// A consumer whose clock runs ahead of the service's still gets in, up to
+/// `ORDO_IDENTITY_CLOCK_LEEWAY_SECS` (30 by default). Past it, the call is
+/// refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_assertion_from_a_clock_a_little_ahead_is_taken_within_the_leeway() {
+    let h = three("fed-leeway-assertion", &[]).await;
+    let notes = key_of("notes");
+    let now = h.now();
+    let ahead = peer_token::client_assertion("notes", ENDPOINT, &notes, now + 10, now + 70, "lw-1");
+    let (s, v) = as_itself(&h, &ahead, "viewer").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // At the edge of the leeway, with the longest life: `exp` is 120 + 30.
+    let edge = peer_token::client_assertion("notes", ENDPOINT, &notes, now + 30, now + 150, "lw-2");
+    let (s, v) = as_itself(&h, &edge, "viewer").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // Past it: `iat` 31 s ahead, and `exp` 151 s ahead.
+    let far = peer_token::client_assertion("notes", ENDPOINT, &notes, now + 31, now + 90, "lw-3");
+    refused(
+        as_itself(&h, &far, "viewer").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+    );
+    let long = peer_token::client_assertion("notes", ENDPOINT, &notes, now, now + 151, "lw-4");
+    refused(
+        as_itself(&h, &long, "viewer").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leeway_of_zero_refuses_a_clock_even_one_second_ahead() {
+    let h = three(
+        "fed-leeway-zero",
+        &[("ORDO_IDENTITY_CLOCK_LEEWAY_SECS", "0")],
+    )
+    .await;
+    let notes = key_of("notes");
+    let now = h.now();
+    let ahead = peer_token::client_assertion("notes", ENDPOINT, &notes, now + 1, now + 60, "z-1");
+    refused(
+        as_itself(&h, &ahead, "viewer").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_rotation_statement_from_a_clock_a_little_ahead_is_taken_within_the_leeway() {
+    let h = three("fed-leeway-rotation", &[]).await;
+    let v1 = key_of("notes");
+    let v2 = peer_token::consumer_key(&[5; 32], "notes");
+    let at = |next: &SigningKey, signer: &SigningKey, ahead: u64, jti: &str| {
+        peer_token::key_rotation(
+            "notes",
+            &h.svc.oidc_issuer(),
+            &peer_token::public_text(&next.verifying_key()),
+            Some(30),
+            signer,
+            h.now() + ahead,
+            h.now() + ahead + 60,
+            jti,
+        )
+    };
+    // Past the leeway: refused.
+    rotation_refused(
+        rotate(&h, "notes", json!({ "rotation": at(&v2, &v1, 31, "lr-0") })).await,
+        "expired, or lives too long",
+    );
+    // 10 s ahead: taken.
+    let (st, v) = rotate(&h, "notes", json!({ "rotation": at(&v2, &v1, 10, "lr-1") })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }

@@ -78,6 +78,18 @@ All changes remain in PR #59.
 - Not fixed here. The e2e stack sets `ORDO_ACCESS_REFRESH_SECS=5`, which
   narrows the window but does not remove it.
 
+## Import refuses an owned child of an acl'd parent
+
+- Seen: the Studio's "Import staged bundle" of an export from another
+  workspace answered `import_refused: row_refused: ... assets source row ...:
+  access_guard: create assets as usr_...`. The batch rolled back whole.
+  Run 46393283162, `browser/portability.spec.ts`.
+- The program: `assets.campaign -> campaigns owned`, and `campaigns` has
+  `acl (read, write, admin)`. Creating an asset checks write on its campaign.
+- Likely cause, not confirmed: the importer holds no acl grant on the newly
+  imported campaign when its assets load (`crates/ordo-exec/src/import.rs`).
+- Not fixed here. The test stays failing as the evidence.
+
 ## `ORDO_USAGE_LEDGER=on` is ignored
 
 - The ledger reads `1`, `true` or `yes`. `on` turns nothing on, and the boot

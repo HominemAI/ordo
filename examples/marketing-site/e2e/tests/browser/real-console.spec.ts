@@ -162,8 +162,19 @@ test('the real console sets up, links, rotates its key and manages a disposable 
       await expect(page.getByRole('alert')).toContainText('That code did not work');
     }
     await page.getByRole('button', { name: 'Back to sign in' }).click();
-    await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
-    await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
+    // The console and the deployment share the rp id `localhost`, and the
+    // virtual authenticator offers a passkey without the picker a person
+    // sees. Leave it only the console's new passkey for this sign-in.
+    const held = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials
+      .filter(c => deploymentIds.has(c.credentialId));
+    for (const c of held) await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: c.credentialId });
+    try {
+      await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
+      await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
+    } finally {
+      // Later tests sign in to the deployment with these.
+      for (const credential of held) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
+    }
   } finally {
     const all = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
     writeFileSync(`${state}/console-owner-credentials.json`, JSON.stringify(all.filter(c => !deploymentIds.has(c.credentialId))), { mode: 0o600 });

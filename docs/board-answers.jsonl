@@ -1910,3 +1910,4 @@
 {"seq": 1912, "item": "federation-build-5-choices-from-steps", "ask": 0, "at": "2026-11-30T19:06:09Z", "status": "deferred", "text": "", "source": "page", "read": true}
 {"seq": 1913, "item": "federation-build-5-choices-from-steps", "ask": 31, "at": "2026-11-30", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
 {"seq": 1914, "item": "federation-build-5-choices-from-steps", "ask": 32, "at": "2026-11-30", "status": "decided", "text": "No. I don't think this should be because we'd have to deal with 2 layers of managing data that could be in a completely different schema technically.", "source": "record", "read": true}
+{"seq": 1915, "item": "backfill-functions-the-10-choices-left", "ask": 2, "at": "2026-11-30T19:08:19Z", "status": "open", "text": "Ask fable what makes the most sense and why, GO over alternatives and then re-assess once more. Then come back to me.", "source": "page", "read": true}

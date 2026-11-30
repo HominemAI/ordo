@@ -377,6 +377,28 @@ deployment with a GDPR obligation that reaches this residue has a retention
 question, not an erasure bug. **[open — needs the legal review
 `policy compliance` is already waiting on]**
 
+### 4.7 Every replica stops at once [built]
+
+PR 59's two-replica stacks found 2 gaps after a delete. Fixed 2026-11-30.
+
+- A read naming the deleted space answered `500 internal` until the next
+  access refresh (30 s by default). The door now asks custody about a
+  space it still allows. No keys means the space was deleted, and it gets
+  the uniform `access_denied` an unknown space gets.
+- The other replicas kept the erased keys in their cache. So they served
+  the tenant and ran its routines until a restart. `std.space.delete` now
+  announces the deletion on the members channel, as a pause is announced.
+  Each replica forgets the space's cached keys (`KeyProvider::forget`)
+  and rebuilds its door for it.
+- The routines list only tenants with custody. A run queued before the
+  delete is recorded as skipped (`deleted`) and not run.
+- The registry row stays `active`. The plan's `(deleted)` state is not
+  built.
+
+Tests: `exit_ops::a_deleted_space_is_refused_like_an_unknown_one_before_any_refresh`,
+`tenant_delete_replicas`, and
+`routines::a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_heard`.
+
 ---
 
 ## 5 · Authorization and the record [built]

@@ -385,6 +385,9 @@ pub struct Metrics {
     decrypts: Arc<crate::decrypt_seen::DecryptLedger>,
 }
 
+/// The setting that labels metric series by tenant.
+pub const PER_SPACE_ENV: &str = "ORDO_METRICS_PER_SPACE";
+
 impl Default for Metrics {
     /// Reads the deployment's threshold at construction
     /// (`ORDO_DENY_ALERT_THRESHOLD` / `ORDO_DENY_ALERT_WINDOW_SECS`).
@@ -403,21 +406,18 @@ impl Default for Metrics {
             // is the point: an alert a missing variable silences is not a
             // control, while a label a missing variable adds is a
             // cardinality bill nobody agreed to.
-            space_labels: matches!(
-                std::env::var("ORDO_METRICS_PER_SPACE").as_deref(),
-                Ok("1" | "true" | "yes")
-            ),
+            space_labels: ordo_env::switch_on(PER_SPACE_ENV, false),
             dropped: AtomicU64::new(0),
             decrypts: Arc::default(),
             alerts: Mutex::new(DenyVolumeMonitor::new(DenyVolumeRule::from_env())),
             // Off unless the deployment asks, the same posture as
             // `space_labels` above and for the same reason: a ledger a
             // missing variable silences is a tuning knob, not a control.
-            usage: matches!(
-                std::env::var("ORDO_USAGE_LEDGER").as_deref(),
-                Ok("1" | "true" | "yes")
-            )
-            .then(|| Mutex::new(BTreeMap::new())),
+            // `ordo_env::switch`, the one reading of an on/off setting:
+            // `on` turns it on as `1` does, and the boot has already
+            // refused a value that is neither.
+            usage: ordo_env::switch_on(crate::quotas::LEDGER_ENV, false)
+                .then(|| Mutex::new(BTreeMap::new())),
             observed: crate::observed_cost::ObservedCosts::new(
                 crate::observed_cost::ObservedCostConfig::from_env(),
             ),
@@ -1491,6 +1491,12 @@ impl ordo_crypto::KeyProvider for MeteredKeys {
     /// record is the command group the op appends, which names the owner.
     fn destroy_space(&self, space: &ordo_crypto::SpaceId) -> Result<(), ordo_crypto::KeyError> {
         self.inner.destroy_space(space)
+    }
+
+    /// Forwarded for the same reason: a wrapper that kept it would leave
+    /// this replica sealing under a key another replica destroyed.
+    fn forget(&self, space: &ordo_crypto::SpaceId) {
+        self.inner.forget(space)
     }
 
     /// Forwarded for [`MeteredKeys::destroy_space`]'s reason, read the

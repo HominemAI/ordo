@@ -1087,3 +1087,67 @@ async fn an_acl_import_by_someone_not_the_owner_is_refused_and_writes_nothing() 
     );
     assert!(h.access_rows(TWIN).await.is_empty());
 }
+
+/// Campaigns with `acl`, and assets each campaign owns: the shape of the
+/// Marketing Studio's program.
+const ACL_OWNED_PROGRAM: &str = "\
+entity campaigns (key: cmp) {
+  title: text
+  acl (read, write, admin)
+}
+
+entity assets (key: ast) {
+  campaign -> campaigns owned
+  name: text
+}
+";
+
+/// **An owned child of an acl'd parent imports** (PR 59 finding: the
+/// Marketing Studio's import refused `access_guard: create assets as ...`
+/// and rolled back whole). Creating an asset checks write on its campaign,
+/// so the campaign's access rows must be in place before its assets load.
+#[tokio::test]
+async fn an_owned_child_of_an_acl_entity_imports_with_its_parent() {
+    let h = harness_with("import_op_acl_owned", ACL_OWNED_PROGRAM).await;
+    let f = h.fixture.in_space(HERE);
+    let mut log = ordo_conformance::WriteLog::default();
+    f.run_write_as(
+        &h.pg,
+        &mut log,
+        "std.campaigns.create($title: \"launch\")",
+        Some(AUTHOR),
+    )
+    .expect("a source campaign");
+    let campaign = h
+        .one(&format!(
+            "SELECT \"id\" FROM \"campaigns\" WHERE \"$space\" = '{HERE}'"
+        ))
+        .await
+        .expect("the campaign");
+    f.run_write_as(
+        &h.pg,
+        &mut log,
+        &format!("std.assets.create($campaign: \"{campaign}\", $name: \"hero.png\")"),
+        Some(AUTHOR),
+    )
+    .expect("a source asset");
+    h.stage(TWIN, "owned").await;
+    h.stage_people(TWIN, "owned", &[(AUTHOR, SECOND)]);
+
+    let report = h
+        .import("owned", "run_owned")
+        .await
+        .expect("the import lands");
+    // 1 campaign, its 1 access row, 1 asset.
+    assert_eq!(report["rows"], json!(3), "{report}");
+    assert_eq!(
+        h.one(&format!(
+            "SELECT c.\"title\" FROM \"assets\" a JOIN \"campaigns\" c \
+             ON c.\"$space\" = a.\"$space\" AND c.\"id\" = a.\"campaign\" \
+             WHERE a.\"$space\" = '{TWIN}'"
+        ))
+        .await
+        .as_deref(),
+        Some("launch"),
+    );
+}

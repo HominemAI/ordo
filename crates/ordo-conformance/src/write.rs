@@ -817,7 +817,7 @@ impl Fixture {
                  `{owner}` is not its owner"
             ));
         }
-        let mut view = self.with_acl_guards_cleared();
+        let mut view = self.with_restore_guards_cleared();
         view.restoring = true;
         view.run_write_body(db, log, call, Some(owner), true)
     }
@@ -897,6 +897,39 @@ impl Fixture {
     /// **every statement in this call targets a link entity**, so no
     /// statement can write the root. Clearing its guards affects one thing —
     /// whether the ref check can see the row being pointed at.
+    /// [`Fixture::with_acl_guards_cleared`], and the guards of every entity
+    /// that inherits its guard from an acl root down an owned subtree: what
+    /// an import restores as the owner (PR 59 finding).
+    ///
+    /// A restore writes the root's rows, its children and its access rows
+    /// in the bundle's load order, and the children load before the access
+    /// rows. Creating a child checks write on its root through the inherited
+    /// guard, and the owner holds no access row there yet, so the Marketing
+    /// Studio's assets were refused `access_guard` and the import rolled
+    /// back whole. The owner restoring the space's own rows is rule 6's
+    /// owner, so the inherited guard is waived for the restore as the root's
+    /// is. Only [`Fixture::run_restore_on`] takes this view.
+    fn with_restore_guards_cleared(&self) -> Fixture {
+        let base = self.with_acl_guards_cleared();
+        let roots: Vec<String> = self
+            .schema
+            .entities
+            .iter()
+            .filter_map(|e| ordo_schema::acl_link_root(&self.schema, &e.name))
+            .collect();
+        let mut schema = base.schema.clone();
+        for e in &mut schema.entities {
+            let inherits = matches!(
+                e.guards.as_ref().map(|g| &g.source),
+                Some(ordo_schema::GuardSource::Inherited { from }) if roots.contains(from)
+            );
+            if inherits {
+                e.guards = None;
+            }
+        }
+        base.with_schema(schema)
+    }
+
     fn with_acl_guards_cleared(&self) -> Fixture {
         let mut cleared: Vec<String> = Vec::new();
         for e in &self.schema.entities {

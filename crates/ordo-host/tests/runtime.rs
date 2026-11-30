@@ -2783,6 +2783,45 @@ fn a_presence_on_reads_value_that_is_not_on_or_off_refuses_the_boot() {
     );
 }
 
+/// An on/off setting takes the usual spellings, and anything else refuses
+/// the boot naming the setting and what it takes (PR 59 finding:
+/// `ORDO_USAGE_LEDGER=on` was read as off, and the boot said it was not
+/// set).
+#[test]
+fn an_on_off_setting_that_is_neither_refuses_the_boot_by_name() {
+    for name in ordo_host::runtime::SWITCH_SETTINGS {
+        let mut c = host("ordo_rt_never_dialled", free_port());
+        c.env("ORDO_PG_HOST", "203.0.113.1")
+            .env("ORDO_PG_PORT", "5432")
+            .env(name, "enabled");
+        let ran = refused(c);
+        assert!(
+            ran.stderr.contains(name) && ran.stderr.contains("on, true, yes, 1"),
+            "{name}: {}",
+            ran.stderr
+        );
+    }
+}
+
+/// `ORDO_USAGE_LEDGER=on` turns the ledger on, as `1` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_usage_ledger_turns_on_with_on() {
+    const DB: &str = "ordo_rt_host_ledger_on";
+    let _pool = deployment_ready(DB).await;
+    let port = free_port();
+    let mut c = host(DB, port);
+    c.env("ORDO_USAGE_LEDGER", "on");
+    let mut child = c.spawn().expect("spawn");
+    wait_for_live(port, &mut child);
+    kill(&mut child, "TERM");
+    let out = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("usage       ledger: on "),
+        "the ledger is not on: {stdout}"
+    );
+}
+
 /// **A read answers a signed-in person with no touch; a change asks**
 /// (owner, 2026-10-22). Three boots of the same deployment: with nothing set
 /// an owner with no fresh passkey assertion is answered `callersOf` (a read)

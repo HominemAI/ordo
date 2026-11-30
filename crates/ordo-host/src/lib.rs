@@ -1896,6 +1896,33 @@ pub struct IdentityAccess {
     /// step G3): what a token from the identity service for a consumer is
     /// checked with. Unset, every such token gets the uniform denial.
     pub peer: std::sync::OnceLock<Arc<peer_door::PeerDoor>>,
+    /// Whether a space still has key custody (PR 59 finding). A space the
+    /// engine still allows and custody no longer holds was deleted, here
+    /// or on another replica, and this door has not been rebuilt since. It
+    /// gets the uniform denial a space that never existed gets, at once,
+    /// rather than the executor's `internal` until the next access refresh.
+    /// Unset, the door does not ask.
+    pub custody: std::sync::OnceLock<Arc<CustodyProbe>>,
+}
+
+/// Does this space still have key custody? Asked only for a space the
+/// engine has allowed, so a caller cannot make it look up spaces at will.
+pub type CustodyProbe = dyn Fn(&str) -> bool + Send + Sync;
+
+/// Whether `space` was erased: custody answers that it holds no keys for
+/// it. Only "no such space" counts. A store that did not answer is not a
+/// deletion, and is left to the caller's own refusal. The one reading of
+/// it, for the door ([`custody_probe`]) and the routines alike.
+pub fn custody_gone(keys: &dyn ordo_crypto::KeyProvider, space: &str) -> bool {
+    matches!(
+        keys.current_epoch(&ordo_crypto::SpaceId(space.to_string())),
+        Err(ordo_crypto::KeyError::UnknownSpace)
+    )
+}
+
+/// The door's [`CustodyProbe`] over the deployment's key custody.
+pub fn custody_probe(deployment: Arc<deploy::Deployment>) -> Arc<CustodyProbe> {
+    Arc::new(move |space: &str| !custody_gone(deployment.current().exec.keys.as_ref(), space))
 }
 
 impl IdentityAccess {
@@ -1953,6 +1980,24 @@ impl IdentityAccess {
         let _ = self.second_step.set(levels);
     }
 
+    /// Whether `space` was deleted: the custody probe, when wired, says its
+    /// keys are gone.
+    fn erased(&self, space: &str) -> bool {
+        self.custody.get().is_some_and(|has| !has(space))
+    }
+
+    /// Tell the door how to ask whether a space still has key custody.
+    /// Once.
+    pub fn wire_custody(&self, probe: Arc<CustodyProbe>) {
+        let _ = self.custody.set(probe);
+    }
+
+    /// The same, for a door being built.
+    pub fn with_custody(self, probe: Arc<CustodyProbe>) -> IdentityAccess {
+        self.wire_custody(probe);
+        self
+    }
+
     /// Tell the door the deployment's own space. Once.
     pub fn wire_console_home(&self, home: &str) {
         let _ = self.console_home.set(home.to_string());
@@ -2001,6 +2046,7 @@ impl IdentityAccess {
             clones: std::sync::OnceLock::new(),
             deployment: std::sync::OnceLock::new(),
             peer: std::sync::OnceLock::new(),
+            custody: std::sync::OnceLock::new(),
         }
     }
 
@@ -2723,6 +2769,11 @@ impl AccessChecker for IdentityAccess {
     /// so it is not told to touch anything. Never for a token that does not
     /// verify or a session that ended: those keep the uniform denial.
     fn presence_required(&self, token: &str, space: &str, op: &str) -> bool {
+        // A deleted space keeps the uniform denial: a touch reaches
+        // nothing there.
+        if self.erased(space) {
+            return false;
+        }
         if !ordo_identity::deployment_token::is_deployment_shape(token) {
             return self.session_presence_required(token, space, op);
         }
@@ -2984,6 +3035,23 @@ impl AccessChecker for IdentityAccess {
             // stays the principal it always was, which no guard can match to
             // a members row.
             Decision::Allow => {
+                // **A deleted space is a space that does not exist** (PR 59
+                // finding). The engine still holds its profile until this
+                // door is rebuilt; its keys are already gone. Recorded as
+                // the engine records a space it has no profile for, and
+                // answered the same uniform denial.
+                if self.erased(space) {
+                    self.stream.deny(
+                        Some(&cspace),
+                        Subject::member(&claims.principal.0),
+                        op,
+                        RecordedDecision::NoProfileForSpace,
+                        &stamp,
+                        Relationship::None,
+                    );
+                    self.metrics.deny(space, &claims.principal.0, "member", op);
+                    return AccessDecision::Deny;
+                }
                 // **A tenant that requires a second step refuses a session
                 // that skipped it.** A person who signed in without naming the
                 // tenant met no requirement then, and meets it here, beside

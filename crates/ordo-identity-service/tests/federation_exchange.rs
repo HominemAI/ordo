@@ -855,10 +855,33 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
             "POST",
             "/deployments/viewer/consumer-key",
             &home,
-            json!({ "consumerKey": public, "overlapSecs": 0 }),
+            json!({ "consumerKey": public }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    // A home reset asks for no overlap and the key it replaced stops at
+    // once: it is the act for a stolen key (owner, 2026-11-30, ask 23).
+    refused(
+        as_itself(&h, &assertion(&h, "viewer", &lost, "k-2d"), "notes").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+    );
+    // The host command refuses an overlap that is not a number, by name.
+    let (code, out) = ordo_identity_service::commands::run(
+        &h.svc,
+        &[
+            "deployment".into(),
+            "consumer-key".into(),
+            "viewer".into(),
+            public.clone(),
+            "--overlap-secs".into(),
+            "soon".into(),
+        ],
+        "test",
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("--overlap-secs"), "{out}");
 
     // The registry shows it; the host command removes it, and the next
     // assertion is refused.

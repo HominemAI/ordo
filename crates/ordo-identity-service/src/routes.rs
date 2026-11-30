@@ -1195,6 +1195,10 @@ async fn deployment_consumer_key(
                     )
                 })?),
             };
+            // A home admin's reset is the act for a lost or stolen key, so
+            // the key it replaces stops at once unless `overlapSecs` asks
+            // otherwise (owner, 2026-11-30, ask 23).
+            let overlap = if c.home { overlap.or(Some(0)) } else { overlap };
             // A deployment's own token sets its first key only.
             let guard = if c.home {
                 deployments::KeyGuard::Any

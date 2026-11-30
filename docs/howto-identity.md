@@ -695,7 +695,10 @@ replaces accepted for an overlap,
 `ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`, 3600 by default. The body may
 carry `"overlapSecs": <n>` for a shorter one, 0 for none. The answer names
 `previousConsumerKey` and `previousConsumerKeyUntil` while one is kept.
-The command line above keeps the key it replaces for the same overlap.
+A home admin's reset, by the command line above or by this route with the
+service's own token, is the act for a lost or stolen key, so the key it
+replaces stops at once. `--overlap-secs <n>` on the command, or
+`overlapSecs` in the body, keeps it for a lost one (owner, 2026-11-30).
 
 At `POST /oidc/token`, with a client assertion
 (`client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`,

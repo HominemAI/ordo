@@ -967,7 +967,7 @@ pub fn diff_with(
             prior.or(written),
             &mut out,
         );
-        entity_objects(declared, e, t, &mut out);
+        entity_objects(declared, e, t, &renames, &mut out);
         // Against the version its data was written under too: a tenant's
         // database holds no registry, and its blind indexes are computed
         // under that version's `normalize` (B10).
@@ -1069,7 +1069,7 @@ pub fn diff_with(
             let Some(t) = live.table(&p.name) else {
                 continue;
             };
-            dropped_objects(p, d, t, &mut out);
+            dropped_objects(p, d, t, &renames, &mut out);
         }
     }
 
@@ -1326,7 +1326,20 @@ fn added_field(e: &Entity, f: &Field) -> Change {
 }
 
 /// Constraint-grain classification, by the names `ddl_for` mints.
-fn entity_objects(schema: &Schema, e: &Entity, t: &LiveTable, out: &mut Vec<Change>) {
+fn entity_objects(
+    schema: &Schema,
+    e: &Entity,
+    t: &LiveTable,
+    renames: &crate::prev::Renames,
+    out: &mut Vec<Change>,
+) {
+    // A link moved in from another entity: its move makes its index and
+    // its reference, checked at commit while both shapes are written.
+    let moved_in = |name: &str| {
+        renames.move_to(&e.name, name).is_some()
+            && e.field(name)
+                .is_some_and(|f| matches!(f.ty, FieldTy::Ref { .. }))
+    };
     for f in &e.fields {
         if f.unique && !f.implicit {
             let object = unique_name(&e.name, &f.name);
@@ -1358,7 +1371,7 @@ fn entity_objects(schema: &Schema, e: &Entity, t: &LiveTable, out: &mut Vec<Chan
         }
         // A ref to an external entity carries no foreign key (`ddl::foreign_key`).
         if let FieldTy::Ref { target, .. } = &f.ty {
-            if schema.is_external(target) {
+            if schema.is_external(target) || moved_in(&f.name) {
                 continue;
             }
             let object = fk_name(&e.name, &f.name);
@@ -1388,7 +1401,7 @@ fn entity_objects(schema: &Schema, e: &Entity, t: &LiveTable, out: &mut Vec<Chan
     // Declared and automatic alike (25y): a ref field added to a table, or
     // one deployed before refs were indexed, reaches the apply here.
     for key in &e.all_indexes() {
-        if key.is_empty() {
+        if key.is_empty() || (key.len() == 1 && moved_in(&key[0])) {
             continue;
         }
         let object = index_name(&e.name, key);
@@ -1416,11 +1429,24 @@ fn entity_objects(schema: &Schema, e: &Entity, t: &LiveTable, out: &mut Vec<Chan
 
 /// Objects the prior program declared, the new one does not, and the
 /// database still holds.
-fn dropped_objects(p: &Entity, d: &Entity, t: &LiveTable, out: &mut Vec<Change>) {
+fn dropped_objects(
+    p: &Entity,
+    d: &Entity,
+    t: &LiveTable,
+    renames: &crate::prev::Renames,
+    out: &mut Vec<Change>,
+) {
     // The database still holds it — which is what makes it a DROP rather
     // than a no-op. Named for what it tests, because the reverse reading
     // ("this object is gone") inverts every condition below.
     let deployed = |name: &str| t.has_object(name);
+    // A link moved out into another entity: its column is kept current
+    // until the close, which drops its reference and orphans it.
+    let moved_out = |name: &str| {
+        renames.moved_from(&p.name, name).is_some()
+            && p.field(name)
+                .is_some_and(|f| matches!(f.ty, FieldTy::Ref { .. }))
+    };
     for f in &p.fields {
         if f.implicit {
             continue;
@@ -1450,6 +1476,7 @@ fn dropped_objects(p: &Entity, d: &Entity, t: &LiveTable, out: &mut Vec<Change>)
         }
         if matches!(f.ty, FieldTy::Ref { .. })
             && !still.is_some_and(|n| matches!(n.ty, FieldTy::Ref { .. }))
+            && !moved_out(&f.name)
         {
             let object = fk_name(&p.name, &f.name);
             if deployed(&object) {
@@ -1474,7 +1501,7 @@ fn dropped_objects(p: &Entity, d: &Entity, t: &LiveTable, out: &mut Vec<Change>)
     }
     let wanted = d.all_indexes();
     for key in &p.all_indexes() {
-        if key.is_empty() || wanted.contains(key) {
+        if key.is_empty() || wanted.contains(key) || (key.len() == 1 && moved_out(&key[0])) {
             continue;
         }
         let object = index_name(&p.name, key);

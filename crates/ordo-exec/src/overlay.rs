@@ -396,12 +396,26 @@ pub fn entity_mirrors(schema: &ordo_schema::Schema, renames: &[Rename]) -> Vec<E
                 (None, Some(e)) => (e, &r.entity),
                 _ => return None,
             };
+            // A split in the same step took some of the old table's
+            // columns: the rename's row names those both tables hold.
+            let shared: Option<Vec<String>> = r
+                .split
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+                .and_then(|v| {
+                    v["columns"]
+                        .as_array()?
+                        .iter()
+                        .map(|c| c.as_str().map(String::from))
+                        .collect()
+                });
             Some(EntityMirror {
                 table: e.name.clone(),
                 other: other.clone(),
                 columns: ordo_schema::ddl::physical_columns(e)
                     .into_iter()
                     .map(|c| c.name)
+                    .filter(|c| shared.as_ref().is_none_or(|s| s.contains(c)))
                     .collect(),
             })
         })

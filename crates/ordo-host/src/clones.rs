@@ -1242,6 +1242,22 @@ pub async fn clone_out(
     let mask = settings(pool).await?.mask;
     let (masked, report) = mask_bundle(&members, &fixture.schema, &mask)?;
     let sealed = recipient_key.seal(&pack(&masked), &aad(&t.id, &source_id, &to.name));
+    // The bundle's record (§2.9): the digest of the masked manifest.
+    if let Some(manifest) = masked.get("manifest.json") {
+        crate::backups::record(
+            pool,
+            crate::backups::Taken {
+                kind: crate::backups::Kind::Clone,
+                digest: &ordo_exec::export::bundle_digest(manifest),
+                space: &t.id,
+                version: &version,
+                actor: caller,
+                location: None,
+                at: crate::runtime::now_secs(),
+            },
+        )
+        .await?;
+    }
     // Whether the tenant has storage of its own: a yes or no, never where
     // or with what credential.
     let own_database = !t.target.is_empty()

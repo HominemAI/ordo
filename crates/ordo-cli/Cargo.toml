@@ -88,7 +88,7 @@ sha2 = "0.10"
 ordo-identity = { path = "../ordo-identity" }
 # `ordo login`'s machine key sign-in signs the service's challenge with the
 # key's Ed25519 seed (`signin.rs`). Already in the tree through ordo-identity.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 
 [dev-dependencies]
 # The harness's market fixture and its golden-file helper, for

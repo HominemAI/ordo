@@ -596,6 +596,7 @@ pub const ATTACHMENTS: &[&str] = &[
     "$move_targets",
     "$rollout_tenants",
     "$rollout_holds",
+    "$backups",
 ];
 
 /// How many rows `space` holds in `pool`'s database, across every table an

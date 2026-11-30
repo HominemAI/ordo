@@ -11749,7 +11749,8 @@ Items the owner has explicitly placed AFTER the first deployment. Listed so
       and we need to implement that... plan it for post-deploy."* Checked
       the same day: not built. `KeyProvider` is the seam and has only the
       local and test implementations; no key service client is a
-      dependency. Planned in `plan-key-service.md`, KS1 to KS6. Board:
+      dependency. Planned in `plan-key-service.md`, KS1 to KS6, with KS5b
+      for the consumer signing key (owner, 2026-11-29). Board:
       `key-service`.
 
 - [ ] **18z · More mail services.** The owner, 2026-09-29: *"Leave just
@@ -13310,12 +13311,12 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       base for splits, merges and field splits (asks 8, 18). Where it lives
       (source or plan) is decided with the syntax design (ask 23, deferred
       2026-10-03; receipts matter for reversibility). Board: `forward-gaps`.
-      **Built:** `prev` renames, field splits and merges, casts, entity splits and merges, moves, dates, named rules (under `plan-versions.md` §4 rows 15, 15b to 15e; PRs 40 to 109). **Not built:** the mapping edge cases (a merge through a link that is not unique, a pick or condition on a split or unique link, a link field moved, a backfill function as a mapping), and `prev` on an entity with `acl` (board `versions-remainders-the-build-left-with`).
-- [ ] **27y · Orphan instead of drop.** A field or entity the program stops
+      **Built:** `prev` renames, field splits and merges, casts, entity splits and merges, moves, dates, named rules (under `plan-versions.md` §4 rows 15, 15b to 15e; PRs 40 to 109). **Built 2026-11-29 (PR 121):** a split whose whole is renamed, a moved link field, a merge through a link that is not unique (one way), a split off an entity with `acl`. **Not built:** a pick or condition on a split or unique link, a backfill function as a mapping (with the backfill plan), and `acl` on a split's part or on the entity fields move out of, refused by name (board `versions-remainders-the-build-left-with` ask 6).
+- [x] **27y · Orphan instead of drop.** A field or entity the program stops
       declaring is marked orphaned, reported with a warning, and kept for
       reverts; pruning is an explicit step, for exposure risk or a customer
       requirement. Ruled 2026-10-01 (ask 20). Board: `forward-gaps`.
-      **Built:** orphans kept, listed, exported, erased, pruned by `ordo evolve --prune` (under `plan-versions.md` §4 row 14; PRs 40 to 109). **Not built:** an orphaned `public` field (board `versions-remainders-the-build-left-with`).
+      **Built:** orphans kept, listed, exported, erased, pruned by `ordo evolve --prune` (under `plan-versions.md` §4 row 14; PRs 40 to 109). An orphaned `public` field leaves the public path at the apply that drops it, with nothing built apart (owner, 2026-11-29, `versions-remainders-the-build-left-with` ask 5); notes e2e project `public-drop` proves it (PR 120).
 - [ ] **27z · Audit: an `acl` added to existing rows grants the creator
       from the command log.** Ruled 2026-10-01 (ask 4), with the owner's
       flag that it needs a security audit. Board: `forward-gaps`.

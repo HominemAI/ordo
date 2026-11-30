@@ -55,6 +55,7 @@ pub mod attest_ops;
 pub mod attestdrain;
 pub mod auth;
 pub mod backfill;
+pub mod backups;
 pub mod blob;
 pub mod boot_record;
 pub mod branches;

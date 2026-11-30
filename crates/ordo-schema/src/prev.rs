@@ -28,8 +28,11 @@
 //!   `whole` is still declared is a part split off it, an [`EntityPart`].
 //!   It takes the fields it declares from `whole`, one row per `whole` row,
 //!   by the correspondence rule the stored plan states (`--correspond`).
-//!   Two entities `(prev: x)` with `x` gone is a split with no whole,
-//!   refused as `entity_split_needs_whole`.
+//!   Two entities `(prev: x)` with `x` gone split `x` **and rename it**
+//!   (owner, 2026-11-29): the one every other links to, `-> <it> owned
+//!   unique`, is `x` renamed, and the others are parts split off it. With
+//!   no such one it is a split with no whole, refused as
+//!   `entity_split_needs_whole`.
 //! - **Splits and merges** (increment 15b): several fields each
 //!   `prev(name)` split `name`; one field `prev(first, last)` merges two.
 //!   Each resolves to a [`FieldMap`]. Its mapping is the stored plan's
@@ -275,8 +278,11 @@ pub fn renames(prior: Option<&Schema>, declared: &Schema) -> Renames {
             continue;
         }
         match &m.field {
-            // A part split off an entity still declared.
-            None if declared.native(&m.prev[0]).is_some() => {
+            // A part split off an entity still declared, or off one this
+            // step also renames.
+            None if declared.native(&m.prev[0]).is_some()
+                || split_whole(declared, &m.prev[0]).is_some_and(|w| w != m.entity) =>
+            {
                 r.parts.push(EntityPart {
                     part: m.entity.clone(),
                     whole: m.prev[0].clone(),
@@ -424,7 +430,7 @@ fn entity_mark(prior: &Schema, declared: &Schema, m: &PrevMark, out: &mut PrevRe
         .filter(|x| x.field.is_none() && x.prev == m.prev)
         .map(|x| x.entity.as_str())
         .collect();
-    if declared.native(old).is_none() && claims.len() > 1 {
+    if declared.native(old).is_none() && claims.len() > 1 && split_whole(declared, old).is_none() {
         out.errors.push(PrevIssue {
             class: "entity_split_needs_whole",
             mark: m.clone(),
@@ -438,10 +444,47 @@ fn entity_mark(prior: &Schema, declared: &Schema, m: &PrevMark, out: &mut PrevRe
                     .join(" and ")
             ),
             fix: format!(
-                "keep `{old}` declared as one of the parts (rename it in a version of its own), \
-                 and mark only the others `(prev: {old})`"
+                "name the one that is `{old}` renamed: link each of the others to it, \
+                 `<link> -> <it> owned unique`, required; or keep `{old}` declared as one of \
+                 the parts, and mark only the others `(prev: {old})`"
             ),
         });
+    }
+}
+
+/// The entity `old` is renamed to while others split off it: of the
+/// entities marked `(prev: old)`, with `old` gone, the one every other
+/// links to, `-> <it> owned unique` and required. `None` with fewer than
+/// two, or with no such one, or several.
+pub fn split_whole<'a>(declared: &'a Schema, old: &str) -> Option<&'a str> {
+    if declared.native(old).is_some() {
+        return None;
+    }
+    let claims: Vec<&str> = declared
+        .prev
+        .iter()
+        .filter(|x| x.field.is_none() && x.prev.len() == 1 && x.prev[0] == old)
+        .map(|x| x.entity.as_str())
+        .collect();
+    if claims.len() < 2 {
+        return None;
+    }
+    let links_to = |part: &str, whole: &str| {
+        declared.native(part).is_some_and(|e| {
+            e.fields.iter().any(|f| {
+                f.unique
+                    && !f.optional
+                    && matches!(&f.ty, crate::FieldTy::Ref { target, owned: true, .. }
+                        if target == whole)
+            })
+        })
+    };
+    let mut wholes = claims
+        .iter()
+        .filter(|w| claims.iter().all(|p| p == *w || links_to(p, w)));
+    match (wholes.next(), wholes.next()) {
+        (Some(w), None) => Some(w),
+        _ => None,
     }
 }
 

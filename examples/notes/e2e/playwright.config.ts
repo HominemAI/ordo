@@ -253,6 +253,16 @@ export default defineConfig({
       dependencies: ['branch'],
       use: { ...devices['Desktop Chrome'] },
     },
+    // A version that drops a `public` field (plan-versions.md §2.7): the public
+    // path stops serving it straight after the apply. It stores 0.7.x, above
+    // `tenant-build`'s 0.6.x, so it runs after it, last.
+    // Locally, `--project=public-drop --no-deps`.
+    {
+      name: 'public-drop',
+      testMatch: /public-drop\/.*\.spec\.ts/,
+      dependencies: ['tenant-build'],
+      use: { ...devices['Desktop Chrome'] },
+    },
     {
       name: 'screenshots',
       testMatch: /screenshots\/screens\.spec\.ts/,

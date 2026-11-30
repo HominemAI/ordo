@@ -28,7 +28,7 @@ ordo-identity = { path = "../ordo-identity" }
 ordo-commandlog = { path = "../ordo-commandlog" }
 # HMAC for the machine sign-in challenge.
 ordo-crypto = { path = "../ordo-crypto" }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }

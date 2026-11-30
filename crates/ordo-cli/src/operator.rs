@@ -1428,6 +1428,15 @@ async fn restore(flags: Flags) -> Outcome {
         Ok(h) => h,
         Err(e) => return Outcome::usage(e),
     };
+    let source_digest = match &source {
+        RestoreSource::Bundle { manifest_sha256 } => Some(
+            manifest_sha256
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        ),
+        _ => None,
+    };
 
     let (pool, witness, resolved, control) = match restore_target(&flags, &space).await {
         Ok(t) => t,
@@ -1512,6 +1521,9 @@ async fn restore(flags: Flags) -> Outcome {
                 }
             ));
             out.push_str(&format!("continuity after   {after}\n"));
+            // **What the restore came from** (§2.9): the record Ordo made
+            // when it took the bundle, by digest.
+            out.push_str(&backup_line(control.as_ref(), &source_digest).await);
             if let (Some(control), Some(data)) = (&control, &data_version) {
                 match ordo_host::versions::Versions::on(control)
                     .restore_pin(&space.0, data, &actor, now().0)
@@ -1567,6 +1579,28 @@ async fn restored_version(
         Err(e) => Err(Outcome::failed(format!(
             "space   {space}\nREFUSED {e}\nNothing was recorded, and the tenant stays closed\n"
         ))),
+    }
+}
+
+/// The line a restore prints for the record of the bundle it came from, or
+/// that there is none. A point-in-time restore has no bundle. Without the
+/// control database (`--db` alone) there is nowhere to look, and it says so.
+async fn backup_line(control: Option<&Pool>, digest: &Option<String>) -> String {
+    let Some(digest) = digest else {
+        return "backup  none: a point-in-time restore comes from the deployment's own backup, \
+                which Ordo does not record\n"
+            .into();
+    };
+    let Some(control) = control else {
+        return format!(
+            "backup  not looked up: no control database named (`--tenant`, or `--control-db`); \
+             digest {digest}\n"
+        );
+    };
+    match ordo_host::backups::find(control, digest).await {
+        Ok(Some(b)) => format!("backup  {}\n", b.line()),
+        Ok(None) => format!("backup  {}\n", ordo_host::backups::none_line(digest)),
+        Err(e) => format!("backup  not read: {e}\n"),
     }
 }
 

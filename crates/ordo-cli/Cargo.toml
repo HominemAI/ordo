@@ -22,6 +22,7 @@ ordo-gen = { path = "../ordo-gen" }
 # deployment tool rather than only a compiler front end.
 ordo-commandlog = { path = "../ordo-commandlog" }
 ordo-exec = { path = "../ordo-exec" }
+ordo-env = { path = "../ordo-env" }
 # `ordo keys`: the sealed-master file format and the wrapped-key store.
 ordo-crypto = { path = "../ordo-crypto" }
 # `ordo keys init` records a `custody-action` — a decision about a space

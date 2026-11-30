@@ -95,13 +95,14 @@ impl GuestMode {
         }
     }
 
+    /// The one on/off reader's spellings (`ordo_env::switch`, AGENTS.md
+    /// rule 9), for the variable and the op alike.
     pub fn parse(s: &str) -> Result<GuestMode, String> {
-        match s.trim() {
-            "off" => Ok(GuestMode::Off),
-            "on" => Ok(GuestMode::On),
-            other => Err(format!(
-                "`{other}` is not `on` or `off`; unset it for the default, `off`"
-            )),
+        match ordo_env::parse_switch(s) {
+            Some(true) => Ok(GuestMode::On),
+            Some(false) => Ok(GuestMode::Off),
+            None => ordo_env::switch_from(Some(s), false)
+                .and(Err(format!("`{}` is not on or off", s.trim()))),
         }
     }
 }
@@ -502,7 +503,7 @@ mod tests {
             })
         );
         assert_eq!(
-            GuestConfig::from_vars(&env(&[(SETTING, "yes")]))
+            GuestConfig::from_vars(&env(&[(SETTING, "maybe")]))
                 .unwrap_err()
                 .0,
             SETTING

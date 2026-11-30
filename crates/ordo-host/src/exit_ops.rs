@@ -824,6 +824,12 @@ impl ExitOps {
         // look" are different facts that read identically if nobody states
         // one.
         let pool = self.space_pool(&sid).await?;
+        // The registry row as it stands before the erasure, which may sweep
+        // it (`tenants::mark_deleted` says when). `None` for a space this
+        // deployment never minted, such as one an operator named.
+        let registered = crate::tenants::lookup(&self.pool, space)
+            .await
+            .map_err(|e| store_fault("the tenant registry", e.class(), &e))?;
         let erased = erase::erase_space(
             &pool,
             &sid,
@@ -836,6 +842,22 @@ impl ExitOps {
         )
         .await
         .map_err(erase_refusal)?;
+
+        // The registry says `deleted` (`plan-tenant-pause.md` §2), so every
+        // listing shows it as deleted and nothing that walks live tenants
+        // reaches it. The row stays: the id stays taken, and the deployment
+        // keeps the record that it was deleted. A failed write refuses
+        // nothing, as the announcement below: the erasure is done, and the
+        // keys being gone already keeps the tenant from being served.
+        if let Some(before) = &registered {
+            if let Err(e) = crate::tenants::mark_deleted(&self.pool, before, now).await {
+                eprintln!(
+                    "space {space}: erased, and the registry could not be marked deleted ({e}); \
+                     it still lists the tenant as {}",
+                    before.state.as_str()
+                );
+            }
+        }
 
         self.record(
             space,

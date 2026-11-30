@@ -82,13 +82,7 @@ impl Default for RememberConfig {
 pub fn from_vars(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<RememberConfig, (&'static str, String)> {
-    let on = match env(SETTING).as_deref().map(str::trim) {
-        None | Some("") | Some("on") => true,
-        Some("off") => false,
-        Some(other) => {
-            return Err((SETTING, format!("`{other}` is not a value (on | off)")));
-        }
-    };
+    let on = ordo_env::switch_from(env(SETTING).as_deref(), true).map_err(|e| (SETTING, e))?;
     let idle_secs = match env(SECS_SETTING).as_deref().map(str::trim) {
         None | Some("") => DEFAULT_SECS,
         Some(v) => match v.parse::<u64>() {
@@ -628,7 +622,9 @@ mod tests {
 
     #[test]
     fn a_bad_value_names_the_setting() {
-        let e = from_vars(&env(&[(SETTING, "yes")])).unwrap_err();
+        // The one on/off reader's spellings are taken; anything else names it.
+        assert!(!from_vars(&env(&[(SETTING, "no")])).unwrap().on);
+        let e = from_vars(&env(&[(SETTING, "maybe")])).unwrap_err();
         assert_eq!(e.0, SETTING);
         let e = from_vars(&env(&[(SECS_SETTING, "0")])).unwrap_err();
         assert!(e.1.contains("ORDO_REMEMBER=off"), "{}", e.1);

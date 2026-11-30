@@ -5600,8 +5600,15 @@ fn render_fleet_rows(rows: &[serde_json::Value]) -> String {
             out.push_str("  tenants   (none)\n");
         }
         for t in tenants {
+            // The state, when it is not `active`: a deleted, paused or
+            // failed tenant never reads as one that serves.
+            let state = t["status"]
+                .as_str()
+                .filter(|s| *s != "active")
+                .map(|s| format!("  ({s})"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  tenant    {}  {}{}\n",
+                "  tenant    {}  {}{}{state}\n",
                 t["id"].as_str().unwrap_or("?"),
                 t["name"].as_str().unwrap_or("?"),
                 t["version"]

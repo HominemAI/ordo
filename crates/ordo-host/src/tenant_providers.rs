@@ -67,13 +67,10 @@ const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$tenantconnection" (
   "updated_at" bigint NOT NULL,
   PRIMARY KEY ("$space", "name"))"#;
 
-/// Read [`SETTING`]. Unset is off.
+/// Read [`SETTING`] with the one on/off reader, `ordo_env::switch_from`.
+/// Unset is off.
 pub fn enabled_from_vars(var: &dyn Fn(&str) -> Option<String>) -> Result<bool, String> {
-    match var(SETTING).map(|v| v.trim().to_string()).as_deref() {
-        None | Some("") | Some("off") => Ok(false),
-        Some("on") => Ok(true),
-        Some(_) => Err(format!("{SETTING} is `on` or `off`; unset it for off")),
-    }
+    ordo_env::switch_from(var(SETTING).as_deref(), false).map_err(|e| format!("{SETTING}: {e}"))
 }
 
 /// The refusal while the setting is off. Names the setting and the value.
@@ -1415,7 +1412,13 @@ mod tests {
         assert_eq!(enabled_from_vars(&none), Ok(false));
         let on = |k: &str| (k == SETTING).then(|| "on".to_string());
         assert_eq!(enabled_from_vars(&on), Ok(true));
-        let bad = |k: &str| (k == SETTING).then(|| "yes".to_string());
+        let yes = |k: &str| (k == SETTING).then(|| "yes".to_string());
+        assert_eq!(
+            enabled_from_vars(&yes),
+            Ok(true),
+            "the one reader's spellings"
+        );
+        let bad = |k: &str| (k == SETTING).then(|| "maybe".to_string());
         assert!(enabled_from_vars(&bad).unwrap_err().contains(SETTING));
         assert!(off_message().contains("ORDO_AUTH_TENANT_PROVIDERS=on"));
     }

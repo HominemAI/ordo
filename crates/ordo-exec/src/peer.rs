@@ -996,13 +996,10 @@ async fn tenant_connections(pool: &Pool) -> Result<bool, SchemaRefusal> {
 /// [`SHARED_ROLE_ENV`] read: `on`, `1`, `true`, `yes` allow; unset, blank,
 /// `off`, `0`, `false`, `no` refuse. Anything else is a refusal.
 pub fn shared_role_value(v: Option<&str>) -> Result<bool, SchemaRefusal> {
-    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("off") | Some("0") | Some("false") | Some("no") => Ok(false),
-        Some("on") | Some("1") | Some("true") | Some("yes") => Ok(true),
-        Some(_) => Err(SchemaRefusal::SharedRoleValue {
-            value: v.unwrap_or_default().to_string(),
-        }),
-    }
+    // The one on/off reader (AGENTS.md rule 9).
+    ordo_env::switch_from(v, false).map_err(|_| SchemaRefusal::SharedRoleValue {
+        value: v.unwrap_or_default().to_string(),
+    })
 }
 
 /// [`shared_role_value`] over this process's environment.

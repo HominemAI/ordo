@@ -939,6 +939,8 @@ fn the_snapshot_setting_reads_on_and_off() {
     assert_eq!(snapshot_enabled(None), Ok(true));
     assert_eq!(snapshot_enabled(Some("on")), Ok(true));
     assert_eq!(snapshot_enabled(Some("off")), Ok(false));
+    // The one on/off reader's spellings.
+    assert_eq!(snapshot_enabled(Some("no")), Ok(false));
     let refused = snapshot_enabled(Some("of")).expect_err("a typo refuses");
     assert!(refused.contains("ORDO_PG_BUSY_SNAPSHOT"), "{refused}");
 }

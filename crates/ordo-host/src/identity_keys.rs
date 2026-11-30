@@ -230,16 +230,9 @@ impl IdentitySettings {
         let Some(url_text) = set(URL_ENV) else {
             return Ok(None);
         };
-        let plain_ok = match set(PLAIN_HTTP_ENV).as_deref() {
-            None | Some("off") => false,
-            Some("on") => true,
-            Some(other) => {
-                return Err((
-                    PLAIN_HTTP_ENV,
-                    format!("is `{other}`; set it to on or off, or unset it for off"),
-                ))
-            }
-        };
+        // The one on/off reader (AGENTS.md rule 9).
+        let plain_ok = ordo_env::switch_from(set(PLAIN_HTTP_ENV).as_deref(), false)
+            .map_err(|e| (PLAIN_HTTP_ENV, e))?;
         let url = ServiceUrl::parse(&url_text, plain_ok).map_err(|e| (URL_ENV, e))?;
         let Some(issuer_text) = set(ISSUER_ENV) else {
             return Err((
@@ -855,7 +848,7 @@ mod tests {
         let e = IdentitySettings::from_vars(&vars(&[
             (URL_ENV, "https://id.example.com"),
             (ISSUER_ENV, "https://id.example.com"),
-            (PLAIN_HTTP_ENV, "yes"),
+            (PLAIN_HTTP_ENV, "maybe"),
         ]))
         .unwrap_err();
         assert_eq!(e.0, PLAIN_HTTP_ENV);

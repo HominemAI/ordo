@@ -55,6 +55,9 @@
 //! question every tick to hear the same refusal would fill its
 //! `$migrations` with nothing. A new version, or a restart, asks again.
 //!
+//! It does not bring forward a database whose every tenant was deleted
+//! (`std.space.delete`): the rows and keys are gone and nothing serves it.
+//!
 //! It does not delete a dropped field's column
 //! ([`crate::schema_apply::bring_forward`] says why).
 
@@ -556,6 +559,31 @@ impl CatchUp {
                 return out;
             }
         };
+        // **A database whose every tenant was deleted is left where it is.**
+        // `std.space.delete` erased its rows and destroyed its keys, and
+        // keeps the database; nothing serves it again. Bringing it forward
+        // would write to a tenant that is gone, and a step that needs its
+        // keys would hold it, and the sweep, on every tick.
+        let deleted = match crate::tenants::deleted_ids(&self.control).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("tenant catch-up: the deleted tenants could not be read ({e})");
+                out.transient = true;
+                return out;
+            }
+        };
+        let erased: HashSet<String> = {
+            let mut live: HashSet<String> = HashSet::new();
+            let mut all: HashSet<String> = HashSet::new();
+            for (space, a) in &occupants {
+                let label = ordo_exec::route::target_label(&a.host, a.port, &a.db);
+                if !deleted.contains(&space.0) {
+                    live.insert(label.clone());
+                }
+                all.insert(label);
+            }
+            all.difference(&live).cloned().collect()
+        };
         // **Open moves to the serving version** (`plan-versions.md` §2.1):
         // a tenant still on its old version while its database is brought
         // forward. Its database counts as behind, not as on its pin. A move
@@ -634,6 +662,7 @@ impl CatchUp {
         let targets: Vec<_> = targets
             .into_iter()
             .filter(|t| t.label != ordo_exec::route::DEFAULT_LABEL)
+            .filter(|t| !erased.contains(&t.label))
             .collect();
         // Databases that hold the serving version after this sweep, and
         // those that did not take it, with whether asking again may help.

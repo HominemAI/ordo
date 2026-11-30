@@ -301,7 +301,17 @@ async fn boot_with(stem: &str, residency: Option<&str>) -> Node {
         access,
         serving,
     };
-    wait(|| node.deployment.loaded("0.1.0").is_some()).await;
+    // Loaded is not yet answered for: the door that knows 0.1.0 installs
+    // after the load, and until then a caller it would deny in `spc_a` is
+    // told `server_busy` (reported fix versions-label-server-busy-flake:
+    // `bo`'s refusal in the label test met that window on CI).
+    wait(|| {
+        node.deployment.loaded("0.1.0").is_some()
+            && [SPC_A, SPC_B]
+                .iter()
+                .all(|s| node.access.built_over_version_of(s))
+    })
+    .await;
     node
 }
 

@@ -121,6 +121,18 @@ impl ReapOps {
                  and goes through crypto-erasure with a confirmation window",
             ));
         }
+        // **A deleted tenant was ended by its owner**, through erasure, and
+        // its row is the record of that. Reaping it would drop its database
+        // and free the row, which nobody has ruled on (`std.space.delete`
+        // keeps the database). Refused by name until that is decided.
+        if tenant.state == State::Deleted {
+            return Err(ExecError::new(
+                ErrorCode::TenantRefused,
+                "that tenant was deleted by `std.space.delete`, and reaping is for a provision \
+                 that failed. Its keys and rows are already gone; its row stays as the record \
+                 that it was deleted",
+            ));
+        }
         if tenant.state == State::Reaped {
             // Idempotent: the work is already done and saying so is the
             // honest answer, not an error.

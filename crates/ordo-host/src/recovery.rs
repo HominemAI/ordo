@@ -507,45 +507,15 @@ impl RecoveryPolicy {
                 out
             }
         };
-        let hold_default = match get("ORDO_RECOVERY_HOLD_DEFAULT")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            None | Some("") | Some("off") => false,
-            Some("on") => true,
-            Some(other) => {
-                return Err(PolicyError {
-                    var: "ORDO_RECOVERY_HOLD_DEFAULT",
-                    detail: format!("`{other}` is not `on` or `off`"),
-                })
-            }
+        // The one on/off reader (AGENTS.md rule 9), each refusal naming
+        // its setting.
+        let switch = |var: &'static str, default: bool| {
+            ordo_env::switch_from(get(var).as_deref(), default)
+                .map_err(|detail| PolicyError { var, detail })
         };
-        let managers_may_recover = match get("ORDO_RECOVERY_MANAGERS")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            None | Some("") | Some("off") => false,
-            Some("on") => true,
-            Some(other) => {
-                return Err(PolicyError {
-                    var: "ORDO_RECOVERY_MANAGERS",
-                    detail: format!("`{other}` is not `on` or `off`"),
-                })
-            }
-        };
-        let succession_ends_grants = match get("ORDO_SUCCESSION_ENDS_GRANTS")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            None | Some("") | Some("on") => true,
-            Some("off") => false,
-            Some(other) => {
-                return Err(PolicyError {
-                    var: "ORDO_SUCCESSION_ENDS_GRANTS",
-                    detail: format!("`{other}` is not `on` or `off` (default on)"),
-                })
-            }
-        };
+        let hold_default = switch("ORDO_RECOVERY_HOLD_DEFAULT", false)?;
+        let managers_may_recover = switch("ORDO_RECOVERY_MANAGERS", false)?;
+        let succession_ends_grants = switch("ORDO_SUCCESSION_ENDS_GRANTS", true)?;
         Ok(RecoveryPolicy {
             succession_ends_grants,
             quarantine_secs: quarantine,
@@ -2878,8 +2848,8 @@ mod policy_tests {
             ("ORDO_RECOVERY_PATHS", "code,,fax"),
             ("ORDO_RECOVERY_TENANT_APPROVALS", "0"),
             ("ORDO_RECOVERY_OPERATOR_APPROVALS", "many"),
-            ("ORDO_RECOVERY_HOLD_DEFAULT", "1"),
-            ("ORDO_RECOVERY_MANAGERS", "yes"),
+            ("ORDO_RECOVERY_HOLD_DEFAULT", "maybe"),
+            ("ORDO_RECOVERY_MANAGERS", "sometimes"),
         ] {
             let e = with(&[(var, value)]).expect_err(var);
             assert_eq!(e.var, var, "{value}");
@@ -2895,9 +2865,15 @@ mod policy_tests {
         let off = with(&[("ORDO_SUCCESSION_ENDS_GRANTS", "off")]).expect("off");
         assert!(!off.succession_ends_grants);
         assert!(off.describe().contains("succession ends grants off"));
-        let e = with(&[("ORDO_SUCCESSION_ENDS_GRANTS", "no")]).expect_err("not a word");
+        // The one on/off reader's spellings.
+        assert!(
+            !with(&[("ORDO_SUCCESSION_ENDS_GRANTS", "no")])
+                .expect("no")
+                .succession_ends_grants
+        );
+        let e = with(&[("ORDO_SUCCESSION_ENDS_GRANTS", "never")]).expect_err("not a word");
         assert_eq!(e.var, "ORDO_SUCCESSION_ENDS_GRANTS");
-        assert!(e.detail.contains("default on"), "{}", e.detail);
+        assert!(e.detail.contains("default, on"), "{}", e.detail);
     }
 
     #[test]

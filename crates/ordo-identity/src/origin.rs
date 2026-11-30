@@ -387,13 +387,8 @@ impl OriginList {
 
 /// Read [`WILDCARD_SETTING`]'s value: `on` or `off`, unset is `off`.
 pub fn wildcards_setting(value: Option<&str>) -> Result<bool, String> {
-    match value.map(str::trim) {
-        None | Some("") | Some("off") => Ok(false),
-        Some("on") => Ok(true),
-        Some(other) => Err(format!(
-            "`{other}` is not a setting (on | off); unset it for the default, off"
-        )),
-    }
+    // The one on/off reader (AGENTS.md rule 9).
+    ordo_env::switch_from(value, false)
 }
 
 #[cfg(test)]
@@ -539,6 +534,8 @@ mod tests {
         assert_eq!(wildcards_setting(None), Ok(false));
         assert_eq!(wildcards_setting(Some("on")), Ok(true));
         assert_eq!(wildcards_setting(Some("off")), Ok(false));
-        assert!(wildcards_setting(Some("yes")).is_err());
+        assert_eq!(wildcards_setting(Some("yes")), Ok(true));
+        assert_eq!(wildcards_setting(Some("0")), Ok(false));
+        assert!(wildcards_setting(Some("maybe")).is_err());
     }
 }

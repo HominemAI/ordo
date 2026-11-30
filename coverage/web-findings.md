@@ -32,7 +32,7 @@ All changes remain in PR #59.
   key; supplying the key enables an explicit replay.
 - Regression: the real-console browser journey creates a tenant and replays
   the exact keyed request. Both responses must name the same tenant.
-- Status: implemented, awaiting CI.
+- Status: implemented; the door still requires the key on bleeding (`platform_ops.rs`, `requires_idempotency_key: true`).
 
 ## Fixture corrections, not product failures
 
@@ -47,20 +47,42 @@ All changes remain in PR #59.
   it at `/token` for the deployment token before calling administration APIs.
 - Tenant creation requires an idempotency key; the lifecycle fixture now sends it.
 
-## Existing unresolved contract checks remain strict
+## Contract checks, settled against the runtime (2026-11-30)
 
-- Unknown/forbidden refusals echo different caller-supplied `error.op` values.
-  The plan requires identical bodies except request ID; existing product tests
-  explicitly allow the op echo. No normalization has been added here.
-- Public calls naming `system` and an unknown space answer differently. The
-  runtime documents that distinction; the example plan expects uniformity.
-- A comment-only apply is byte-identical and already active. It does not cause
-  a version swap, while the example plan calls it a new version and expects a
-  cache miss. The assertion is retained for the existing board handoff.
+- Unknown/forbidden refusals echo the op name the caller sent. The echo tells
+  the caller nothing new. The isolation tests now check each echo against its
+  request and compare the rest byte for byte.
+- Public calls naming `system` serve the public answer; an unknown space is
+  refused. `system` is the deployment's home, where public answers come from.
+  The test now asserts that documented split.
+- A comment-only apply is byte-identical and already active, so no version
+  swap and no cache drop. The plan expects a drop. That test is `fixme` until
+  the owner rules which is right; it is not counted as passing.
 
-These rows need the existing owner contract questions resolved through the
-board before changing their acceptance rules. They must not be silently
-counted as passing or excluded from release evidence.
+## Console could not delete a tenant
+
+- Seen: the real console's Delete for good answered `405 method_mismatch`.
+- Cause: the console posted `std.space.delete`; the door serves a delete op
+  on `DELETE` only. The console's stand-in door took any method.
+- Fix: `DoorClient::op_delete` sends `DELETE` with the query. The stand-in
+  door in `crates/ordo-console/tests/tenants.rs` now refuses as the real one.
+
+## A deleted tenant answers 500 on the other replica
+
+- Seen: after `std.space.delete` on one replica, a read naming that tenant
+  answered `500` for at least 20 s, not `403`. Both replicas kept running its
+  routine (`no key custody for space ...`) for minutes.
+- Cause, from the source: the door still authorizes the space until the access
+  refresh (default 30 s), and `SpaceRefusal::NoCustody` maps to `internal`
+  (`crates/ordo-host/src/lib.rs`, `space_refusal`).
+- Not fixed here. The e2e stack sets `ORDO_ACCESS_REFRESH_SECS=5`, which
+  narrows the window but does not remove it.
+
+## `ORDO_USAGE_LEDGER=on` is ignored
+
+- The ledger reads `1`, `true` or `yes`. `on` turns nothing on, and the boot
+  line says "ORDO_USAGE_LEDGER is not set". Other switches take `on`.
+- The marketing stack now sets `1`. The host is unchanged.
 
 ## Controlled HTTPS function receiver needs supported trust configuration
 

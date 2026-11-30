@@ -93,7 +93,8 @@ test('file custody changes preserve old files and an S3 outage refuses until the
     await rows(await request.post(`${stack().door}/op/std.space.detachBucket`, { headers, data: {} }));
     await refused(await request.post(`${stack().door}/op/std.space.attachBucket`, {
       headers, data: { ...attachment, credential: 'missing-credential' },
-    }), 400, 'bucket_refused');
+    // An unknown credential and one this space may not use answer alike.
+    }), 404, 'not_found');
     for (const file of [local, remote, returned]) expect(await (await read(stack().door, file)).text()).toBe(file.body);
   } finally {
     if (stopped) await exec('docker', ['start', 'ordo-marketing-s3'], { timeout: 20_000 });

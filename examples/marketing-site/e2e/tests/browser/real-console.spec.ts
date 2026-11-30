@@ -115,6 +115,10 @@ test('the real console sets up, links, rotates its key and manages a disposable 
     await page.getByRole('button', { name: 'Restart', exact: true }).click();
     await page.getByRole('button', { name: 'Yes, restart' }).click();
     await expect(page.getByRole('status')).toContainText('Restarted.', { timeout: 150_000 });
+    // "Restarted." means the supervisor started the host again; it serves
+    // once its boot is done.
+    await expect.poll(() => request.get(`${consoleState.runtimeDoor}/health/live`, { timeout: 2000 })
+      .then(r => r.status()).catch(() => 0), { timeout: 60_000 }).toBe(200);
     expect((await rows(await request.get(`${consoleState.runtimeDoor}/op/oneCampaign`, {
       headers: appHeaders, params: { id: campaign },
     })))[0]).toMatchObject({ title: 'Survives runtime restart', brief: 'Persisted before restart' });

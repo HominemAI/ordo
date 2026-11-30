@@ -2274,7 +2274,20 @@ async fn apply_once(flags: &Flags) -> Outcome {
     if let Err(e) = ordo_exec::peer::resolve(&mut schema, &ordo_exec::schema_from_env()) {
         return Outcome::failed(format!("REFUSED  {e}\n"));
     }
-    let calls_peers = !schema.peers.is_empty() || !schema.peer_uses.is_empty();
+    // What `apply_op::check_peer_blocks` checks: each `peer` block, and an
+    // external read from a peer reached through its door
+    // (`ORDO_PEER_<NAME>_URL`). A peer in this database's own cluster
+    // (`ORDO_PEER_<NAME>_SCHEMA`) has no door and needs no client.
+    let calls_peers = !schema.peer_uses.is_empty()
+        || schema.externals.iter().any(|e| {
+            e.external
+                .as_ref()
+                .and_then(|src| src.peer.as_ref())
+                .is_some_and(|p| {
+                    std::env::var(ordo_host::peer_client::url_env(&p.name))
+                        .is_ok_and(|v| !v.trim().is_empty())
+                })
+        });
     let program =
         ordo_host::schema_apply::Program::assemble(schema, doc, ddl, src.text().to_string());
 

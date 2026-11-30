@@ -95,7 +95,9 @@ async fn register_custody_key(ids: &Ids, pool: &Pool) {
 
 /// `ordo <cmd> <args> --db <db> --direct --as test`, on a thread of its
 /// own: the command runs its own runtime. The command signs with the wall
-/// clock, so the service's clock is brought up to it first.
+/// clock, so the service's clock is brought up to it first, and 5 seconds
+/// past it: the service takes no assertion issued after its own now, and
+/// the command may cross a second before it signs.
 async fn ordo(
     ids: &Ids,
     cmd: &'static str,
@@ -106,7 +108,8 @@ async fn ordo(
         .duration_since(std::time::UNIX_EPOCH)
         .expect("after 1970")
         .as_secs();
-    ids.clock.advance(wall.saturating_sub(ids.clock.now()));
+    ids.clock
+        .advance((wall + 5).saturating_sub(ids.clock.now()));
     let mut args = args;
     args.extend(["--db", db, "--direct", "--as", "test"].map(String::from));
     tokio::task::spawn_blocking(move || {

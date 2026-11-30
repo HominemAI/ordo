@@ -1,0 +1,302 @@
+//! `ordo apply --direct` and `ordo rollback --direct` against a real
+//! identity service and a real holder door (owner, 2026-11-30, ask 28).
+//!
+//! `--direct` writes the database from the owner's machine when no host can
+//! be up. Since ask 28 it checks a `peer` block against each holder itself,
+//! with the client the host builds (`peer_client::for_deployment`), from
+//! the same settings: `ORDO_SPACE`, `ORDO_KEY_PROVIDER`, `ORDO_IDENTITY_*`
+//! and `ORDO_PEER_<NAME>_*`. So a direct apply behaves as one through the
+//! door.
+//!
+//! What it proves:
+//!
+//! - a key the identity service does not hold refuses the apply, naming
+//!   how to register it; `--direct` does not register it;
+//! - an op the holder does not grant refuses the apply by name, and
+//!   nothing is stored or recorded;
+//! - a granted program is stored and its use recorded at the holder;
+//! - a missing setting refuses the apply, naming the setting;
+//! - a rollback to a stored version with a `peer` block is activated with
+//!   no holder settings at all: an activation stores no version, so it
+//!   runs no grant check, through the door or here.
+//!
+//! A regression looks like a direct apply that stores a version the holder
+//! never granted, or one that refuses a granted program.
+//!
+//! The command reads the process's settings, so each test sets them under
+//! one lock. Needs the conformance cluster; databases prefixed
+//! `ordo_peerc_`.
+
+#![allow(dead_code, unused_imports)]
+
+include!("peer_support/harness.rs");
+
+/// The settings each test changes, held one test at a time under
+/// `cargo test` (nextest gives each test a process of its own).
+static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The settings the consumer's host has, which `--direct` reads too.
+fn set_consumer_settings(ids: &Ids, holder: &Holder) {
+    let config = std::env::temp_dir().join(format!("ordo-peer-direct-{}", std::process::id()));
+    std::fs::create_dir_all(&config).expect("a config folder");
+    std::env::set_var("ORDO_CONFIG_DIR", &config);
+    for k in ["ORDO_TOKEN", "ORDO_MACHINE_KEY", "ORDO_MACHINE_KEY_FILE"] {
+        std::env::remove_var(k);
+    }
+    std::env::set_var("ORDO_SPACE", HOME);
+    std::env::set_var("ORDO_KEY_PROVIDER", "test");
+    std::env::set_var(ordo_crypto::master::DEV_FLAG, "1");
+    for (k, v) in consumer_vars(ids, holder, "viewer") {
+        std::env::set_var(k, v);
+    }
+}
+
+/// The consumer's database, empty, every tenant moved at once.
+async fn consumer_db(name: &str) -> (Pg, Pool) {
+    let pg = Pg::scoped(&format!("ordo_peerc_direct_{name}"));
+    pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .expect("reset");
+    let pool = Pool::connect(PoolConfig {
+        db: pg.db.clone(),
+        size: 2,
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("a pool");
+    ordo_host::rollouts::Rollouts::on(&pool)
+        .set_setting("rollout.strategy", Some("all"), "test", "at once", 0)
+        .await
+        .expect("rollout.strategy all");
+    (pg, pool)
+}
+
+/// The consumer key registered at the service, as `ordo peers
+/// register-key` leaves it: derived from the same custody `--direct`
+/// opens.
+async fn register_custody_key(ids: &Ids, pool: &Pool) {
+    let vars: HashMap<String, String> = std::env::vars().collect();
+    let clock = ids.clock.clone();
+    let built = ordo_host::peer_client::for_deployment(
+        Arc::new(ordo_crypto::TestProvider::with_space(HOME)),
+        HOME,
+        pool.clone(),
+        Arc::new(move |k: &str| vars.get(k).cloned()),
+        Arc::new(move || clock.now()),
+    )
+    .await
+    .expect("the key derives");
+    assert!(built.warning.is_none(), "{:?}", built.warning);
+    built
+        .client
+        .register_key(&ids.admin_token("viewer").await)
+        .await
+        .expect("registered");
+}
+
+/// `ordo <cmd> <args> --db <db> --direct --as test`, on a thread of its
+/// own: the command runs its own runtime. The command signs with the wall
+/// clock, so the service's clock is brought up to it first.
+async fn ordo(
+    ids: &Ids,
+    cmd: &'static str,
+    args: Vec<String>,
+    db: &str,
+) -> ordo_cli::operator::Outcome {
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    ids.clock.advance(wall.saturating_sub(ids.clock.now()));
+    let mut args = args;
+    args.extend(["--db", db, "--direct", "--as", "test"].map(String::from));
+    tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || ordo_cli::operator::run(cmd, &args))
+            .join()
+            .expect("the command ran")
+    })
+    .await
+    .expect("joined")
+}
+
+fn program_file(name: &str, source: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("ordo-peer-direct-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let path = dir.join("viewer.ordo");
+    std::fs::write(&path, source).expect("written");
+    path.display().to_string()
+}
+
+async fn stored(pool: &Pool) -> Vec<String> {
+    let v = Versions::on(pool);
+    v.ensure().await.expect("tables");
+    v.stored().await.unwrap().into_iter().map(|s| s.0).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_apply_is_checked_against_the_holder_as_through_the_door() {
+    let _g = SETTINGS.lock().await;
+    let ids = Ids::start("direct_apply").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 81).await;
+    let holder = Holder::start("direct_apply", &ids, &ada).await;
+    let (pg, pool) = consumer_db("apply").await;
+    set_consumer_settings(&ids, &holder);
+
+    // The key is not registered yet: refused, naming how to register it.
+    // `--direct` holds no token for the deployment's admin, so it does not
+    // register the key itself.
+    let calls = program_file(
+        "granted",
+        &consumer_source("1.0.0", &["std.journal.list", "addEntry"]),
+    );
+    let out = ordo(&ids, "apply", vec![calls.clone()], &pg.db).await;
+    assert_ne!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report.contains("peer_unreachable in `peer notes`"),
+        "{}",
+        out.report
+    );
+    assert!(
+        out.report.contains("std.peer.registerKey"),
+        "{}",
+        out.report
+    );
+    assert!(stored(&pool).await.is_empty());
+
+    register_custody_key(&ids, &pool).await;
+
+    // An op the holder does not grant: refused by name, nothing stored and
+    // nothing recorded with the holder.
+    let ungranted = program_file(
+        "ungranted",
+        &consumer_source("1.0.0", &["std.journal.list", "archiveEntry"]),
+    );
+    let out = ordo(&ids, "apply", vec![ungranted], &pg.db).await;
+    assert_ne!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report
+            .contains("peer_op_not_granted in `peer notes`: `archiveEntry` is not granted"),
+        "{}",
+        out.report
+    );
+    assert!(stored(&pool).await.is_empty());
+    assert!(peer_ops::recorded(&holder.pool).await.unwrap().is_empty());
+
+    // Granted: stored, and the holder records what this version calls.
+    let out = ordo(&ids, "apply", vec![calls], &pg.db).await;
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report
+            .contains("notes: 2 op(s) granted: std.journal.list (read"),
+        "{}",
+        out.report
+    );
+    assert_eq!(stored(&pool).await, ["1.0.0"]);
+    let uses = peer_ops::recorded(&holder.pool).await.unwrap();
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert_eq!(
+        (uses[0].consumer.as_str(), uses[0].version.as_str()),
+        ("viewer", "1.0.0")
+    );
+    assert_eq!(uses[0].ops, ["std.journal.list", "addEntry"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_apply_with_a_setting_missing_is_refused_naming_it() {
+    let _g = SETTINGS.lock().await;
+    let ids = Ids::start("direct_missing").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 82).await;
+    let holder = Holder::start("direct_missing", &ids, &ada).await;
+    let (pg, pool) = consumer_db("missing").await;
+    set_consumer_settings(&ids, &holder);
+    register_custody_key(&ids, &pool).await;
+    let calls = program_file("missing", &consumer_source("1.0.0", &["std.journal.list"]));
+
+    for (setting, named) in [
+        ("ORDO_PEER_NOTES_URL", "ORDO_PEER_NOTES_URL"),
+        ("ORDO_IDENTITY_URL", "ORDO_IDENTITY_URL"),
+        ("ORDO_KEY_PROVIDER", "ORDO_KEY_PROVIDER is not set"),
+        ("ORDO_SPACE", "ORDO_SPACE is not set"),
+    ] {
+        set_consumer_settings(&ids, &holder);
+        std::env::remove_var(setting);
+        let out = ordo(&ids, "apply", vec![calls.clone()], &pg.db).await;
+        assert_ne!(out.code, 0, "{setting}: {}", out.report);
+        assert!(out.report.contains(named), "{setting}: {}", out.report);
+        assert!(stored(&pool).await.is_empty(), "{setting}");
+    }
+    assert!(peer_ops::recorded(&holder.pool).await.unwrap().is_empty());
+
+    // A program that calls no other deployment reads none of them.
+    for k in [
+        "ORDO_PEER_NOTES_URL",
+        "ORDO_IDENTITY_URL",
+        "ORDO_KEY_PROVIDER",
+    ] {
+        std::env::remove_var(k);
+    }
+    let alone = program_file(
+        "alone",
+        "domain viewer @ 1.0.0\n\nentity bookmark {\n  title: text\n}\n\n\
+         op bookmarks unbounded =\n  bookmark[title]\n",
+    );
+    let out = ordo(&ids, "apply", vec![alone], &pg.db).await;
+    assert_eq!(out.code, 0, "{}", out.report);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_rollback_to_a_version_with_a_peer_block_needs_no_holder() {
+    let _g = SETTINGS.lock().await;
+    let ids = Ids::start("direct_rollback").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 83).await;
+    let holder = Holder::start("direct_rollback", &ids, &ada).await;
+    let (pg, pool) = consumer_db("rollback").await;
+    set_consumer_settings(&ids, &holder);
+    register_custody_key(&ids, &pool).await;
+
+    for (tag, version, ops) in [
+        ("v1", "1.0.0", &["std.journal.list", "addEntry"][..]),
+        ("v2", "1.1.0", &["std.journal.list"][..]),
+    ] {
+        let file = program_file(tag, &consumer_source(version, ops));
+        let out = ordo(&ids, "apply", vec![file], &pg.db).await;
+        assert_eq!(out.code, 0, "{version}: {}", out.report);
+    }
+    let last = |uses: Vec<peer_ops::RecordedUse>| {
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        (uses[0].version.clone(), uses[0].ops.clone())
+    };
+    let before = last(peer_ops::recorded(&holder.pool).await.unwrap());
+    assert_eq!(before.0, "1.1.0");
+
+    // The recovery case ask 28 names: no host, and the holder's settings
+    // gone. The rollback activates a version stored after its check, so it
+    // reads none of them.
+    for k in [
+        "ORDO_PEER_NOTES_URL",
+        "ORDO_IDENTITY_URL",
+        "ORDO_KEY_PROVIDER",
+    ] {
+        std::env::remove_var(k);
+    }
+    let out = ordo(
+        &ids,
+        "rollback",
+        vec!["--version".into(), "1.0.0".into()],
+        &pg.db,
+    )
+    .await;
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report.contains("rolled back to 1.0.0"),
+        "{}",
+        out.report
+    );
+    let active = Versions::on(&pool).active_version().await.unwrap();
+    assert_eq!(active.as_deref(), Some("1.0.0"));
+    // Nothing is recorded with the holder: it still holds 1.1.0's use.
+    assert_eq!(
+        last(peer_ops::recorded(&holder.pool).await.unwrap()),
+        before
+    );
+}

@@ -176,6 +176,7 @@
       "consumer_grants",
       "deploy_apply",
       "peer_consumer",
+      "peer_direct",
       "peer_door"
     ],
     "crates/ordo-host/src/contact_email.rs": [
@@ -467,6 +468,7 @@
     "crates/ordo-host/src/pause.rs": "all",
     "crates/ordo-host/src/peer_client.rs": [
       "peer_consumer",
+      "peer_direct",
       "peer_reads"
     ],
     "crates/ordo-host/src/peer_door.rs": "all",

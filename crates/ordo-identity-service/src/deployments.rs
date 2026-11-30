@@ -528,7 +528,8 @@ pub async fn register(
              {}, {}) ON CONFLICT (deployment, handle) DO UPDATE SET client_origins = \
              EXCLUDED.client_origins, return_urls = EXCLUDED.return_urls, created_by = \
              EXCLUDED.created_by, created_at = EXCLUDED.created_at, sign_up = \
-             EXCLUDED.sign_up, consumer_key = EXCLUDED.consumer_key, ended_at = NULL, \
+             EXCLUDED.sign_up, consumer_key = COALESCE(EXCLUDED.consumer_key, \
+             deployments.consumer_key), ended_at = NULL, \
              ended_by = NULL WHERE deployments.ended_at IS NOT NULL RETURNING 1",
             sql_lit(home),
             sql_lit(&reg.handle),
@@ -743,6 +744,33 @@ fn key_id_text(key: Option<&[u8; 32]>) -> String {
         )
 }
 
+/// Which consumer key a [`set_consumer_key`] expects the deployment to
+/// hold, checked in the same statement that writes it, so 2 callers racing
+/// cannot both pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGuard {
+    /// Any: the service's own admin, who may set, replace or remove it.
+    Any,
+    /// None yet, or exactly the key being set: the deployment's own admin,
+    /// registering its key the first time.
+    Unset,
+    /// This one, or already the key being set: a rotation signed with it.
+    Holds([u8; 32]),
+}
+
+impl KeyGuard {
+    fn sql(&self, new: &str) -> String {
+        match self {
+            KeyGuard::Any => String::new(),
+            KeyGuard::Unset => format!(" AND (consumer_key IS NULL OR consumer_key = {new})"),
+            KeyGuard::Holds(k) => format!(
+                " AND (consumer_key = {} OR consumer_key = {new})",
+                key_lit(Some(k))
+            ),
+        }
+    }
+}
+
 /// Set or replace a registered deployment's consumer key, or remove it
 /// with `None`. Replacing it is how a deployment rotates its key: the key
 /// it replaces stays accepted for `overlap_secs` more seconds (none with
@@ -757,11 +785,13 @@ pub async fn set_consumer_key(
     handle: &str,
     key: Option<&[u8; 32]>,
     overlap_secs: u64,
+    guard: KeyGuard,
     by: Actor<'_>,
     now: u64,
 ) -> Result<(), IdentityError> {
     let tx = pool.begin().await?;
     let new = key_lit(key);
+    let guarded = guard.sql(&new);
     // The right side of each assignment reads the row as it was.
     let (prev, until) = if key.is_none() {
         ("NULL".to_string(), "NULL".to_string())
@@ -787,13 +817,24 @@ pub async fn set_consumer_key(
         .rows(&format!(
             "UPDATE deployments SET prev_consumer_key = {prev}, \
              prev_consumer_key_until = {until}, consumer_key = {new} WHERE {} AND handle = {} \
-             AND ended_at IS NULL RETURNING 1",
+             AND ended_at IS NULL{guarded} RETURNING 1",
             dep(home),
             sql_lit(handle)
         ))
         .await?;
     if done.is_empty() {
-        return Err(IdentityError::UnknownDeployment(handle.to_string()));
+        drop(tx);
+        return Err(match (guard, get(pool, home, handle).await?) {
+            (_, None) => IdentityError::UnknownDeployment(handle.to_string()),
+            (KeyGuard::Holds(_), Some(_)) => IdentityError::KeyRotationRefused {
+                handle: handle.to_string(),
+                why: "the key that signed it is no longer the one registered now",
+            },
+            (_, Some(_)) => IdentityError::ConsumerKeyHeld {
+                handle: handle.to_string(),
+                home: home.to_string(),
+            },
+        });
     }
     audit::append(
         &tx,

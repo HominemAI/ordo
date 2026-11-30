@@ -11,12 +11,14 @@
 //! Rotating the index key itself rotates the consumer key too: the key the
 //! node derives no longer matches [`KeyRecord::registered`], so the plan
 //! says the index key changed ([`KeyState::replaces`]) and the key must be
-//! registered again. The identity service keeps the key it replaces
-//! accepted for the overlap, so calls hold while it is. The server holds no
-//! credential for the service (registration takes an admin's token), so the
-//! command that rotates the index key (or `ordo apply`, or `ordo peers
-//! register-key`) does it with the token it holds. Until then, calls to
-//! other deployments are refused as `KeyNotRegistered`.
+//! registered again. A token for the deployment registers its first key
+//! only, so the command that rotates the index key holds both keys and
+//! signs the new consumer key in with the old one
+//! (`PeerClient::follow_index_key`); the service keeps the old one accepted
+//! for the overlap, so calls hold. A node that finds the service holding a
+//! key it cannot derive any more is refused by name, with the home reset
+//! that fixes it (`PeerClientError::KeyLost`). Until then, calls to other
+//! deployments are refused as `KeyNotRegistered`.
 
 use ordo_exec::{sql_lit, Pool, PoolError};
 
@@ -134,8 +136,8 @@ pub struct KeyState {
     pub registered_at: u64,
     /// The key the service holds for this deployment when it is not the one
     /// this node derives: the home space's index key changed under the
-    /// same version. Registering the derived key replaces it, and the
-    /// service keeps it accepted for the overlap.
+    /// same version without the old key signing the new one in. Only the
+    /// service's own admin replaces it now.
     pub replaces: Option<String>,
 }
 
@@ -151,16 +153,18 @@ impl KeyState {
         } else if let Some(old) = &self.replaces {
             format!(
                 "peer key    the home space's index key changed: consumer key {} is now ({id}), \
-                 and the identity service still holds ({}). `ordo apply` or `ordo peers \
-                 register-key` registers it; the old key stays accepted for the overlap",
+                 and the identity service still holds ({}), which only an admin of the \
+                 identity service's own deployment replaces now: `ordo-identity-service \
+                 deployment consumer-key <handle> {}`",
                 label(self.version),
-                &old[..old.len().min(8)]
+                &old[..old.len().min(8)],
+                self.public
             )
         } else {
             format!(
                 "peer key    consumer key {} ({id}) is not registered at the identity \
                  service. `ordo apply` registers it when the file has a `peer` block, or run \
-                 `ordo peers rotate-key`",
+                 `ordo peers register-key`",
                 label(self.version)
             )
         }

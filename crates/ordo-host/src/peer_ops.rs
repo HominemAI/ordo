@@ -40,8 +40,10 @@
 //! consumer key at the identity service with a token for its own admin.
 //! `ordo apply` calls it by itself before the first apply of a file with a
 //! `peer` block, and not again once [`KEY_STATUS`] says the key is
-//! registered. [`ROTATE_KEY`] moves to the next key version
-//! ([`crate::peer_key`]) and keeps the old key accepted for an overlap.
+//! registered. The token sets the first key only. [`ROTATE_KEY`] moves to
+//! the next key version ([`crate::peer_key`]) with no token: the key
+//! registered now signs the next one in, and stays accepted for an
+//! overlap.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -67,9 +69,9 @@ pub const RECORD_USE: &str = "std.peer.recordUse";
 pub const REGISTER_KEY: &str = "std.peer.registerKey";
 
 /// Rotate the consumer key: the next label version, registered at the
-/// identity service with a token for this deployment's own admin; the old
-/// key stays accepted there for an overlap. A write, the deployment
-/// owner's.
+/// identity service with a statement signed by the key registered now, so
+/// it takes no token; the old key stays accepted there for an overlap. A
+/// write, the deployment owner's.
 pub const ROTATE_KEY: &str = "std.peer.rotateKey";
 /// Which consumer key this deployment signs with, and whether the identity
 /// service was given it. A read, the deployment owner's.
@@ -157,7 +159,6 @@ pub fn specs() -> Vec<OpSpec> {
             ROTATE_KEY,
             OpKind::Write,
             vec![
-                text("token", 16 * 1024),
                 // How long the key it replaces stays accepted, in seconds;
                 // the identity service's setting when absent.
                 ParamSpec {
@@ -594,10 +595,9 @@ impl PeerOps {
 
     async fn rotate_key(&self, bound: &BoundParams) -> Result<Value, ExecError> {
         let client = self.key_client()?;
-        let token = token_param(bound);
         let overlap = bound.0.get("overlapSecs").and_then(|v| v.as_u64());
         let done = client
-            .rotate_key(&token, overlap)
+            .rotate_key(overlap)
             .await
             .map_err(|e| e.to_exec_error())?;
         Ok(json!({

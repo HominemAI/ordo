@@ -51,6 +51,8 @@ pub const TOKEN_SECS_ENV: &str = "ORDO_IDENTITY_TOKEN_SECS";
 pub const PEER_TOKEN_SECS_ENV: &str = "ORDO_IDENTITY_PEER_TOKEN_SECS";
 /// The longest a consumer's client assertion may live (G2).
 pub const CLIENT_ASSERTION_SECS_ENV: &str = "ORDO_IDENTITY_CLIENT_ASSERTION_SECS";
+/// Env name of [`CLOCK_LEEWAY_SECS`].
+pub const CLOCK_LEEWAY_SECS_ENV: &str = "ORDO_IDENTITY_CLOCK_LEEWAY_SECS";
 /// The longest chain of deployments a peer token may carry (G5b).
 pub const PEER_MAX_CHAIN_ENV: &str = "ORDO_IDENTITY_PEER_MAX_CHAIN";
 /// How long a consumer key a rotation replaced stays accepted (G9).
@@ -127,6 +129,14 @@ pub const CLIENT_ASSERTION_SECS: Range = Range {
     default: 120,
     min: 10,
     max: 600,
+    unit: "seconds",
+};
+/// How far a consumer's clock may run ahead of this service's. A statement
+/// it signs may carry an `iat` and an `exp` this far later than allowed.
+pub const CLOCK_LEEWAY_SECS: Range = Range {
+    default: 30,
+    min: 0,
+    max: 300,
     unit: "seconds",
 };
 /// How long the consumer key a rotation replaced stays accepted beside the
@@ -237,6 +247,8 @@ pub struct IdentityConfig {
     pub peer_token_secs: u64,
     /// [`CLIENT_ASSERTION_SECS_ENV`].
     pub client_assertion_secs: u64,
+    /// [`CLOCK_LEEWAY_SECS_ENV`].
+    pub clock_leeway_secs: u64,
     /// [`PEER_MAX_CHAIN_ENV`].
     pub peer_max_chain: u64,
     /// [`CONSUMER_KEY_OVERLAP_SECS_ENV`].
@@ -477,6 +489,7 @@ impl IdentityConfig {
             token_secs: whole(get, TOKEN_SECS_ENV, TOKEN_SECS)?,
             peer_token_secs: whole(get, PEER_TOKEN_SECS_ENV, PEER_TOKEN_SECS)?,
             client_assertion_secs: whole(get, CLIENT_ASSERTION_SECS_ENV, CLIENT_ASSERTION_SECS)?,
+            clock_leeway_secs: whole(get, CLOCK_LEEWAY_SECS_ENV, CLOCK_LEEWAY_SECS)?,
             peer_max_chain: whole(get, PEER_MAX_CHAIN_ENV, PEER_MAX_CHAIN)?,
             consumer_key_overlap_secs: whole(
                 get,
@@ -843,6 +856,7 @@ mod tests {
         assert_eq!(c.peer_token_secs, 300);
         assert_eq!(c.peer_max_chain, 8);
         assert_eq!(c.client_assertion_secs, 120);
+        assert_eq!(c.clock_leeway_secs, 30);
         assert_eq!(c.key_rotate_days, 90);
         assert_eq!(c.deployment, "main");
         assert_eq!(c.audience(), "ordo-deployment:main");
@@ -869,6 +883,8 @@ mod tests {
             (PEER_TOKEN_SECS_ENV, "3601"),
             (CLIENT_ASSERTION_SECS_ENV, "9"),
             (CLIENT_ASSERTION_SECS_ENV, "601"),
+            (CLOCK_LEEWAY_SECS_ENV, "301"),
+            (CLOCK_LEEWAY_SECS_ENV, "soon"),
             (KEY_ROTATE_DAYS_ENV, "soon"),
             (LISTEN_ENV, "nowhere"),
             (DEPLOYMENT_ENV, "Main"),

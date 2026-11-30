@@ -232,14 +232,25 @@ export default defineConfig({
       dependencies: ['entity-split'],
       use: { ...devices['Desktop Chrome'] },
     },
+    // A backfill function that fails on one row (owner ruling 2026-11-30):
+    // the row listed, the step refused until it is fixed, then a run again
+    // finishes. It stores 0.3.15, above `entity-merge`'s 0.3.14 and below
+    // `branch`'s 0.5.x, so it runs between them. Locally,
+    // `--project=fill-fn --no-deps`.
+    {
+      name: 'fill-fn',
+      testMatch: /evolve\/fill-fn\.spec\.ts/,
+      dependencies: ['entity-merge'],
+      use: { ...devices['Desktop Chrome'] },
+    },
     // Dev branches as tenants on their own version (plan-versions.md
     // increment 5): 2 branches served side by side while the stack serves
-    // its own. It applies programs, so it runs after `entity-merge`.
+    // its own. It applies programs, so it runs after `fill-fn`.
     // Locally, `--project=branch --no-deps`.
     {
       name: 'branch',
       testMatch: /branch\/.*\.spec\.ts/,
-      dependencies: ['entity-merge'],
+      dependencies: ['fill-fn'],
       use: { ...devices['Desktop Chrome'] },
     },
     // Tenant builds (plan-versions.md increment 16): a beta tenant serves the

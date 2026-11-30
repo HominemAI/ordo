@@ -446,6 +446,65 @@ recorded, so sharing again reads. Test: `notes_app.rs`
 - The one-way rule above is not enforced yet: it belongs to the dual
   writes of 11a.
 
+**Ruled 2026-11-30** (board task `backfill-functions-the-10-choices-left`,
+asks 2 to 4):
+
+- A row the function fails on is listed and the fill goes on. The step
+  refuses to finish while the list holds a row. A run again retries only
+  the listed rows and any still empty.
+- `backfill.max_failed_rows` (default 20) stops the fill early.
+- Retry with backoff only for a transient failure: a timeout, an outside
+  call.
+- A fallback value only if the plan declares it: `--fill
+  <entity>.<field>=fn <name> else <expression>`.
+- A sealed field reaches the function as a handle (`ctx.sealed`), never
+  plaintext. An answer for a sealed field is sealed by the fill.
+
+**Built (build 1, 2026-11-30, PR to `bleeding`, commit `a709b333`).**
+
+- **The list** is `$backfill_failures` in the tenant's database: step,
+  entity, field, tenant (`space`), row id, `outcome` (`listed` or
+  `fallback`), class, reason, attempts. The reason never holds a value,
+  nor the function's own message: it points at `ordo fn runs <name>`.
+- Classes: `threw`, `timeout`, `outside_call`, `busy`, `out_of_memory`,
+  `bad_output`, `bad_input`, `wrong_count`, `null`, `wrong_type`.
+- Read it with `ordo evolve --failures [--tenant <id>]`, the read op
+  `std.deployment.backfillFailures`.
+- The step refuses with `backfill_rows_listed`, naming the list command,
+  the run again and `else`. Its state is `listed`. A run again walks from
+  the first row and calls only what is still empty.
+- One chunk: read under the backfill lock in a short transaction; call
+  outside any transaction; check every answer per row (count, null, the
+  field's type by `pg_input_is_valid`) before any write; write in a short
+  transaction guarded by `IS NULL`. A failed write is retried alone, up to
+  `backfill.max_attempts`, and never calls again.
+- A throw, a timeout or a wrong count narrows the call to halves, down to
+  the row. An outside call or a busy engine is not narrowed: its rows are
+  listed.
+- Settings, stored like the other `backfill.*` ones:
+  `backfill.max_failed_rows` (20), `backfill.function_retries` (3),
+  `backfill.function_backoff` (1 s, doubled each retry).
+- `else <expression>` is in the mapping text, so in the digest; the
+  receipt's `function.fallback` shows it. A row that took it is in the
+  run's answer (`fallbackRows`) and on the list as `fallback`. `else` on a
+  sealed field is refused: it would compute plaintext in the database.
+- A sealed field in the input is `{"$sealed": n}`, its value held by the
+  host (`FnCall::held`), and `ctx.sealed` takes it as it takes an op's
+  sealed field. A function may now fill a sealed field: the fill seals the
+  answer under the row's space key at its row. A blind-indexed field is
+  still refused.
+- Fixed: a verify failure now starts the walk over for every kind, so a
+  row added behind the cursor with no dual writes is filled by a run
+  again.
+- Tests: `crates/ordo-host/tests/backfill.rs` (listed rows and the run
+  again, the cap, transient retry, wrong type, fallback, a row behind the
+  cursor, a sealed handle in, a sealed answer out);
+  `crates/ordo-fn/tests/ops.rs` (the handle in the engine). Example: no
+  example filled by a function before this, so notes got one,
+  `examples/notes/e2e/tests/evolve/fill-fn.spec.ts`.
+- Not built here (build 2): a tenant move with a function (still
+  `one_way_step`), a function as a split mapping, a reverse function.
+
 ---
 
 ## 7 · Sealed fields, blobs and tenant storage

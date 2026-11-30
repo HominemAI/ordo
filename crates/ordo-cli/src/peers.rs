@@ -9,16 +9,20 @@
 //! registered.
 //!
 //! `ordo peers rotate-key [--overlap-secs <n>]` moves to the next key
-//! version and registers it. The key it replaces stays accepted at the
-//! identity service for the overlap (`ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`,
-//! 3600 by default; `--overlap-secs` asks for less), so no node of this
-//! deployment is cut off while it takes the new key up. Rotating the
-//! blind-index key rotates the consumer key too. The server holds no
-//! credential for the identity service, so the command that does it
-//! registers the new key with the token it holds ([`reregister`]); the key
-//! it replaces stays accepted at the service for the overlap, so peer calls
-//! hold meanwhile. `ordo apply` and `ordo peers register-key` do the same
-//! for a deployment whose index key changed some other way.
+//! version and registers it with a statement the server signs with the key
+//! registered now: no token is sent, so a stolen one cannot replace the
+//! key, and CI needs nobody to sign in. The key it replaces stays accepted
+//! at the identity service for the overlap
+//! (`ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`, 3600 by default;
+//! `--overlap-secs` asks for less), so no node of this deployment is cut
+//! off while it takes the new key up.
+//!
+//! A token registers the first key only. Rotating the blind-index key
+//! rotates the consumer key too, so the command that does it holds both
+//! index keys and signs the new consumer key in with the old one
+//! (`PeerClient::follow_index_key`). A deployment whose index key changed
+//! some other way is refused by `ordo apply` and `ordo peers register-key`
+//! ([`reregister`]), naming the home reset.
 //!
 //! Both go over the door (`--host`), as the owner.
 
@@ -76,8 +80,8 @@ async fn status(flags: &Flags) -> Outcome {
 }
 
 /// Register the key this deployment derives now, whether or not a `peer`
-/// block is in play. After an index-key change it replaces the key the
-/// service holds, which stays accepted for the overlap.
+/// block is in play. The first key only: one the service already holds is
+/// replaced by `rotate-key`, or by the identity service's own admin.
 async fn register(flags: &Flags) -> Outcome {
     let host = match host(flags) {
         Ok(h) => h,
@@ -109,11 +113,9 @@ async fn rotate(flags: &Flags) -> Outcome {
             }
         },
     };
-    let token = match wire::token(flags).await {
-        Ok(t) => t,
-        Err(e) => return Outcome::usage(e),
-    };
-    let mut params = json!({ "token": token });
+    // No identity token: the server signs the rotation with the key
+    // registered now.
+    let mut params = json!({});
     if let Some(o) = overlap {
         params["overlapSecs"] = json!(o);
     }
@@ -160,10 +162,9 @@ pub(crate) async fn ensure_registered(
 }
 
 /// Register the consumer key this deployment derives now, with the token
-/// this command holds, when the service does not hold exactly it. The
-/// command that rotates the home space's index key calls this in the same
-/// act: the consumer key follows the index key, and the key it replaces
-/// stays accepted at the service for the overlap, so no peer call fails.
+/// this command holds, when the service does not hold exactly it. When the
+/// service holds another key (the index key changed without the old key
+/// signing the new one), the door op refuses, naming the home reset.
 pub(crate) async fn reregister(
     host: &wire::Host,
     flags: &Flags,
@@ -183,14 +184,7 @@ pub(crate) async fn reregister(
     .await?;
     let version = row["version"].as_u64().unwrap_or(0);
     let key = short(row["consumerKey"].as_str().unwrap_or("?"));
-    Ok(Some(match row["previousConsumerKey"].as_str() {
-        Some(old) => format!(
-            "peer key    the index key changed: registered consumer key v{version} ({key}); \
-             the old key ({}) stays accepted for the overlap\n",
-            short(old)
-        ),
-        None => format!(
-            "peer key    registered consumer key v{version} ({key}) at the identity service\n"
-        ),
-    }))
+    Ok(Some(format!(
+        "peer key    registered consumer key v{version} ({key}) at the identity service\n"
+    )))
 }

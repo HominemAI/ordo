@@ -2514,22 +2514,31 @@ peer notes {
   (3fA9xQ2k) is registered at the identity service`, or `is not registered`.
   Registered once, it stays so across plans, applies and restarts. Without
   the CLI, the apply is refused naming `std.peer.registerKey`.
+- The owner's token sets the first key only. Once the identity service holds
+  a key, a token for the deployment neither replaces nor removes it, so a
+  stolen token cannot swap in a key of its own. An admin of the identity
+  service's own deployment can, the recovery for a lost key
+  (`ordo-identity-service deployment consumer-key <handle> <key>`).
 - The key is never permanent. `ordo peers rotate-key` moves to the next key
-  version (`v1` to `v2`), registers the new public key, and keeps the old one
-  accepted for a short overlap, `ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`
+  version (`v1` to `v2`) and registers the new public key with a statement
+  signed by the key registered now. It takes no token and asks nobody to
+  sign in, so it runs the same in CI. The key a rotation replaced does not
+  sign another rotation. The old key stays accepted for a short overlap, `ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`
   (3600 by default; `--overlap-secs <n>` asks for less, 0 drops it at once).
   After the overlap a call signed with the old key is refused. Every node of
   the deployment takes the new version up from the control database within
   15 seconds. `ordo peers key` shows the version and whether it is
   registered.
 - Rotating the home space's blind-index key rotates the consumer key too,
-  because the key is derived from it. The new key is registered by the same
-  command that rotates the index key, with the token that command holds (the
-  server holds no credential for the identity service). The old key stays
-  accepted for the overlap, so peer calls keep working. Until the new key is
-  registered, the plan says the index key changed and calls are refused.
-  `ordo apply` of a file with a `peer` block and `ordo peers register-key`
-  register it too.
+  because the key is derived from it. The command that rotates the index key
+  holds both index keys: it derives the new consumer key and registers it
+  with a statement signed by the old one, then swaps. The old key stays
+  accepted for the overlap, so peer calls keep working. A node that finds the
+  service holding a key it no longer derives (the index key changed some
+  other way) is refused by name: the plan says the index key changed, and
+  `ordo apply` and `ordo peers register-key` name the home reset,
+  `ordo-identity-service deployment consumer-key <handle> <new key>`.
+  Index-key rotation itself is not built yet.
 
 #### A peer's entities through its door [built in G5]
 

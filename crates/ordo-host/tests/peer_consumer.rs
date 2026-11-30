@@ -1109,15 +1109,11 @@ async fn status(viewer: &Consumer) -> Value {
         .clone()
 }
 
-async fn rotate(
-    ids: &Ids,
-    viewer: &Consumer,
-    deployment: &str,
-    overlap: u64,
-) -> Result<Value, String> {
-    let token = ids.admin_token(deployment).await;
+/// Rotate `viewer`'s key through its own door op. No token: the server
+/// signs the rotation with the key registered now.
+async fn rotate(viewer: &Consumer, overlap: u64) -> Result<Value, String> {
     let b = BoundParams(
-        json!({ "token": token, "overlapSecs": overlap })
+        json!({ "overlapSecs": overlap })
             .as_object()
             .unwrap()
             .clone(),
@@ -1227,18 +1223,8 @@ async fn a_rotated_key_signs_the_old_one_works_for_the_overlap_and_is_refused_af
     let v1 = viewer.client.public_key();
     read_as_itself(&stale).await.expect("v1 signs");
 
-    // A token for another deployment's admin does not rotate it, and
-    // nothing moves.
-    let e = rotate(&ids, &viewer, "notes", 30)
-        .await
-        .expect_err("not viewer's admin");
-    assert!(e.contains("did not register the consumer key"), "{e}");
-    let kept = status(&viewer).await;
-    assert_eq!(kept["version"], 1, "{kept}");
-    assert_eq!(viewer.client.public_key(), v1);
-
-    // Rotated: version 2, a new key, the old one named.
-    let done = rotate(&ids, &viewer, "viewer", 30).await.expect("rotated");
+    // Rotated with no token: version 2, a new key, the old one named.
+    let done = rotate(&viewer, 30).await.expect("rotated");
     assert_eq!(done["version"], 2, "{done}");
     assert_eq!(done["previousConsumerKey"], v1, "{done}");
     assert_ne!(done["consumerKey"], v1, "{done}");
@@ -1298,12 +1284,72 @@ async fn rotating_with_no_overlap_drops_the_old_key_at_once() {
         Arc::new(move |k: &str| vars.get(k).cloned()),
         now,
     );
-    rotate(&ids, &viewer, "viewer", 0).await.expect("rotated");
+    rotate(&viewer, 0).await.expect("rotated");
     let e = read_as_itself(&stale)
         .await
         .expect_err("no overlap was asked for");
     assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
     read_as_itself(&viewer.client).await.expect("v2 signs");
+}
+
+/// What someone holding a stolen owner token does: post a key of their
+/// own for the deployment straight to the identity service.
+async fn post_key_with_token(ids: &Ids, token: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/deployments/viewer/consumer-key")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = ids.svc.router().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A token for the deployment's own admin registers its first key and
+/// never replaces or removes it (G9), so a stolen owner token cannot make
+/// the service take a key of the thief's for the deployment. The refusal
+/// names the rotation and the home reset. A regression looks like a 200
+/// here, and the thief's key signing as `viewer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_token_cannot_replace_a_registered_key() {
+    let (ids, holder, viewer, _cookie) = stage("keyheld").await;
+    register(&ids, &viewer).await;
+    let stolen = ids.admin_token("viewer").await;
+    let thief = key_version_of("viewer", 9);
+    let thief_public = peer_token::public_text(&thief.verifying_key());
+    for body in [
+        json!({ "consumerKey": thief_public }),
+        json!({ "consumerKey": null }),
+    ] {
+        let (st, v) = post_key_with_token(&ids, &stolen, body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["error"], "consumer_key_held", "{v}");
+        let m = v["message"].as_str().unwrap_or_default();
+        assert!(m.contains("ordo peers rotate-key"), "{m}");
+        assert!(m.contains("deployment consumer-key viewer"), "{m}");
+    }
+
+    // The thief's key does not sign as `viewer`; the registered one does.
+    let vars = consumer_vars(&ids, &holder, "viewer");
+    let now: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let clock = ids.clock.clone();
+        Arc::new(move || clock.now())
+    };
+    let theirs = PeerClient::new(thief, Arc::new(move |k: &str| vars.get(k).cloned()), now);
+    let e = read_as_itself(&theirs).await.expect_err("not registered");
+    assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
+    read_as_itself(&viewer.client)
+        .await
+        .expect("the registered key still signs");
+    assert_eq!(status(&viewer).await["registered"], true);
 }
 
 // ───────────────── the index key rotates (G9, owner 2026-11-28) ─────────────────
@@ -1345,6 +1391,21 @@ async fn node_after_index_rotation(
     client
 }
 
+/// A node that never looks at the stored version: what an old node of the
+/// deployment, still on the key `key`, does.
+fn stale_node(ids: &Ids, holder: &Holder, key: SigningKey) -> PeerClient {
+    let vars = consumer_vars(ids, holder, "viewer");
+    let clock = ids.clock.clone();
+    PeerClient::new(
+        key,
+        Arc::new(move |k: &str| vars.get(k).cloned()),
+        Arc::new(move || clock.now()),
+    )
+}
+
+/// The command that rotates the index key holds both index keys: it
+/// derives the new consumer key and registers it with a statement signed by
+/// the old one, then swaps (G9, sign-by-old). No token is involved.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_index_key_rotation_is_followed_by_one_registration_and_peer_calls_hold() {
     let (ids, holder, viewer, _cookie) = stage("indexrot").await;
@@ -1353,66 +1414,133 @@ async fn an_index_key_rotation_is_followed_by_one_registration_and_peer_calls_ho
     viewer.apply(&source).await.expect("applies");
     let old = viewer.client.public_key();
     read_as_itself(&viewer.client).await.expect("signs");
+    let old_node = stale_node(&ids, &holder, key_of("viewer"));
 
-    // The home space's index key rotates; both nodes of the deployment are
-    // restarted over the same database and derive the new key at `v1`.
+    // The rotating command derives the next consumer key under the new
+    // index key, at the same version, and signs it in with the old one.
+    let next = key_under_index("viewer", 1, 1);
+    let done = viewer
+        .client
+        .follow_index_key(next.clone())
+        .await
+        .expect("signed in by the old key");
+    let new = peer_token::public_text(&next.verifying_key());
+    assert_ne!(new, old, "the index key moved the consumer key");
+    assert_eq!(done.public, new);
+    assert_eq!(done.replaced.as_deref(), Some(old.as_str()));
+    assert_eq!(viewer.client.public_key(), new, "this node swapped");
+    assert_eq!(viewer.client.key_version(), 1);
+
+    // Both nodes restart over the same database on the new index key and
+    // find the key registered: nothing to do, and the plan says so.
     let a = node_after_index_rotation(&ids, &holder, &viewer.pool, 1).await;
     let b = node_after_index_rotation(&ids, &holder, &viewer.pool, 1).await;
-    let new = a.public_key();
-    assert_ne!(new, old, "the index key moved the consumer key");
-    assert_eq!(a.key_version(), 1);
-
-    // The plan and the status op say what happened, and that the service
-    // still holds the old key.
+    assert_eq!(a.public_key(), new);
     let state = a.key_state().await.expect("state");
-    assert!(!state.registered, "{state:?}");
-    assert_eq!(state.replaces.as_deref(), Some(old.as_str()));
-    assert!(
-        state.line().contains("index key changed"),
-        "{}",
-        state.line()
-    );
+    assert!(state.registered, "{state:?}");
+    assert_eq!(state.replaces, None);
 
-    // Until registered, the new key is refused by name.
-    let e = read_as_itself(&a).await.expect_err("not registered yet");
-    assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
-
-    // One registration, with the token the rotating command holds, through
-    // the door op: it names the key it replaced.
-    let peer = PeerOps::new(viewer.pool.clone(), HOME, {
-        let clock = ids.clock.clone();
-        Arc::new(move || clock.now())
-    });
-    let _ = peer.client.set(a.clone());
-    let token = ids.admin_token("viewer").await;
-    let b_params = BoundParams(json!({ "token": token }).as_object().unwrap().clone());
-    let out = peer
-        .execute(peer_ops::REGISTER_KEY, HOME, &b_params, "ann")
-        .await
-        .expect("registered");
-    assert_eq!(out.rows[0]["consumerKey"], new, "{:?}", out.rows[0]);
-    assert_eq!(out.rows[0]["previousConsumerKey"], old, "{:?}", out.rows[0]);
-
-    // Peer calls work on every restarted node, and the node still on the
-    // old key keeps working for the overlap, then is refused.
+    // Peer calls work on every node, and a node still on the old key keeps
+    // working for the overlap, then is refused.
     read_as_itself(&a).await.expect("the new key signs");
     read_as_itself(&b).await.expect("the other node too");
-    assert!(a.key_state().await.unwrap().registered);
     read_as_itself(&viewer.client)
+        .await
+        .expect("the swapped node too");
+    read_as_itself(&old_node)
         .await
         .expect("the old key works in the overlap");
     ids.clock.advance(3601);
-    let e = read_as_itself(&viewer.client)
+    let e = read_as_itself(&old_node)
         .await
         .expect_err("the old key is dropped after the overlap");
     assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
     read_as_itself(&a).await.expect("the new key goes on");
 
     // Asked again, nothing changes.
+    let peer = PeerOps::new(viewer.pool.clone(), HOME, {
+        let clock = ids.clock.clone();
+        Arc::new(move || clock.now())
+    });
+    let _ = peer.client.set(a.clone());
     let again = peer
         .execute(peer_ops::KEY_STATUS, HOME, &empty(), "ann")
         .await
         .expect("status");
     assert_eq!(again.rows[0]["registered"], true);
     assert_eq!(again.rows[0]["replaces"], Value::Null);
+}
+
+/// The index key changed without the old key signing the new one in (it is
+/// gone). A token does not replace a held key, so the plan and the door op
+/// refuse by name, giving the home reset with the new key to paste. The
+/// service still holds the old key, untouched. A regression looks like a
+/// token quietly replacing the key, or a refusal that names no fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_key_change_without_the_old_key_is_refused_naming_the_home_reset() {
+    let (ids, holder, viewer, _cookie) = stage("indexlost").await;
+    register(&ids, &viewer).await;
+    let old = viewer.client.public_key();
+
+    let a = node_after_index_rotation(&ids, &holder, &viewer.pool, 1).await;
+    let new = a.public_key();
+    assert_ne!(new, old);
+    let state = a.key_state().await.expect("state");
+    assert!(!state.registered, "{state:?}");
+    assert_eq!(state.replaces.as_deref(), Some(old.as_str()));
+    let line = state.line();
+    assert!(line.contains("index key changed"), "{line}");
+    assert!(
+        line.contains(&format!("deployment consumer-key <handle> {new}")),
+        "{line}"
+    );
+
+    // `ordo apply` and `ordo peers register-key` call this op with the
+    // token they hold: refused before asking, naming the reset.
+    let peer = PeerOps::new(viewer.pool.clone(), HOME, {
+        let clock = ids.clock.clone();
+        Arc::new(move || clock.now())
+    });
+    let _ = peer.client.set(a.clone());
+    let token = ids.admin_token("viewer").await;
+    let b = BoundParams(json!({ "token": token }).as_object().unwrap().clone());
+    let e = peer
+        .execute(peer_ops::REGISTER_KEY, HOME, &b, "ann")
+        .await
+        .expect_err("the old key is gone");
+    assert!(
+        e.message.contains(&format!(
+            "ordo-identity-service deployment consumer-key viewer {new}"
+        )),
+        "{}",
+        e.message
+    );
+    // Nor does the token take it when sent straight to the service.
+    let (st, v) = post_key_with_token(&ids, &token, json!({ "consumerKey": new })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+    // The service still holds the old key: it signs, the new one does not.
+    read_as_itself(&viewer.client)
+        .await
+        .expect("the old key still signs");
+    let e = read_as_itself(&a).await.expect_err("not registered");
+    assert!(matches!(e, PeerClientError::KeyNotRegistered { .. }), "{e}");
+
+    // The home reset: an admin of the service's own deployment replaces
+    // it, and the node signs.
+    let (code, out) = ordo_identity_service::commands::run(
+        &ids.svc,
+        &[
+            "deployment".into(),
+            "consumer-key".into(),
+            "viewer".into(),
+            new.clone(),
+        ],
+        "test",
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    read_as_itself(&a)
+        .await
+        .expect("the new key signs after the reset");
 }

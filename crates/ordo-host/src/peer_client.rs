@@ -12,7 +12,10 @@
 //!   ([`consumer_key_from_custody`]), so no person makes or copies a key.
 //!   Only its public half leaves: [`PeerClient::register_key`] registers it
 //!   at the identity service with a token for this deployment's own admin
-//!   (`POST /deployments/{handle}/consumer-key`, step G2).
+//!   (`POST /deployments/{handle}/consumer-key`, step G2), the first time
+//!   only. [`PeerClient::rotate_key`] and [`PeerClient::follow_index_key`]
+//!   replace it with a statement signed by the key registered now, with
+//!   no token (G9).
 //! - Signs a fresh client assertion (RFC 7523) for each token it asks for,
 //!   and asks the service's token endpoint for a token addressed to the
 //!   holder: as itself (`client_credentials`) or on behalf of a person (RFC
@@ -170,6 +173,15 @@ pub enum PeerClientError {
     /// The identity service refused to register the key: the token is not
     /// this deployment's admin's, or holds no fresh touch.
     RegistrationRefused { status: u16, message: String },
+    /// The identity service holds a consumer key this deployment no longer
+    /// derives (the home space's index key changed and the old key did not
+    /// sign the new one), and a deployment's token does not replace a held
+    /// key. `held` is the service's key, `public` the one derived now.
+    KeyLost {
+        handle: String,
+        held: String,
+        public: String,
+    },
     /// An answer that is not what the protocol promises.
     Answer { what: String, why: String },
     /// The key could not be derived from custody.
@@ -184,6 +196,7 @@ impl PeerClientError {
             PeerClientError::HolderRefused { status, .. } if *status == 429 => Action::Retry,
             PeerClientError::Setting { .. }
             | PeerClientError::KeyNotRegistered { .. }
+            | PeerClientError::KeyLost { .. }
             | PeerClientError::Custody(_) => Action::FixInput,
             PeerClientError::TokenRefused { .. }
             | PeerClientError::HolderRefused { .. }
@@ -241,7 +254,22 @@ impl fmt::Display for PeerClientError {
             PeerClientError::RegistrationRefused { status, message } => write!(
                 f,
                 "the identity service did not register the consumer key ({status}): {message}. \
-                 Fix: give a token for an admin of this deployment, signed in a moment ago"
+                 Fix: what the service names; the first registration takes a token for an \
+                 admin of this deployment, signed in a moment ago"
+            ),
+            PeerClientError::KeyLost {
+                handle,
+                held,
+                public,
+            } => write!(
+                f,
+                "the identity service holds consumer key {held} for `{handle}`, which this \
+                 deployment no longer derives: the home space's index key changed and the old \
+                 key did not sign the new one, and a token for `{handle}` does not replace a \
+                 held key. Fix: an admin of the identity service's own deployment replaces it \
+                 (`ordo-identity-service deployment consumer-key {handle} {public}`). The \
+                 command that rotates the index key signs the new key with the old one, so \
+                 this is not needed after it"
             ),
             PeerClientError::Answer { what, why } => write!(f, "{what} answered {why}"),
             PeerClientError::Custody(why) => write!(
@@ -589,38 +617,67 @@ impl PeerClient {
     /// the key the service already holds changes nothing there. What it was
     /// given is kept ([`crate::peer_key`]), so a plan can say so.
     ///
-    /// When the home space's index key changed, the key derived under the
-    /// same version is not the one the service holds. This registers the
-    /// derived one; the service keeps the one it replaces accepted for its
-    /// overlap setting, so calls hold meanwhile, and the answer names it
-    /// ([`Registered::replaced`]).
+    /// The token sets the first key only: the service refuses it for a
+    /// deployment that holds one (G9). So when the home space's index key
+    /// changed and the key derived now is not the one the service holds,
+    /// this refuses before asking ([`PeerClientError::KeyLost`]), naming
+    /// the home reset. [`PeerClient::follow_index_key`] is what keeps a
+    /// planned index-key rotation from getting there.
     pub async fn register_key(&self, admin_token: &str) -> Result<Registered, PeerClientError> {
         self.sync_key_now().await?;
         let public = self.public_key();
-        let replaced = match self.custody.get() {
-            Some(c) => c
+        if let Some(c) = self.custody.get() {
+            if let Some(held) = c
                 .store
                 .load()
                 .await
                 .map_err(store_error)?
                 .registered
-                .filter(|r| *r != public),
-            None => None,
-        };
-        self.post_key_of(admin_token, &public, None).await?;
+                .filter(|r| *r != public)
+            {
+                return Err(PeerClientError::KeyLost {
+                    handle: self.service()?.handle.clone(),
+                    held,
+                    public,
+                });
+            }
+        }
+        self.post_key(Some(admin_token), json!({ "consumerKey": public }))
+            .await?;
         self.keep_registered(&public).await?;
-        Ok(Registered { public, replaced })
+        Ok(Registered {
+            public,
+            replaced: None,
+        })
+    }
+
+    /// Move to `next`, the consumer key the home space's new index key
+    /// derives at the same version: called by the command that rotates the
+    /// index key, which holds both, before this node's key is swapped. The
+    /// key this node signs with now signs the new one in, so no token is
+    /// needed, and the old one stays accepted for the overlap
+    /// (`ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`), so peer calls hold.
+    pub async fn follow_index_key(&self, next: SigningKey) -> Result<Registered, PeerClientError> {
+        self.sync_key_now().await?;
+        let replaced = self.public_key();
+        let public = peer_token::public_text(&next.verifying_key());
+        self.post_rotation(&public, None).await?;
+        let version = self.key_version();
+        *self.key.write().unwrap_or_else(|e| e.into_inner()) = (version, next);
+        self.keep_registered(&public).await?;
+        Ok(Registered {
+            replaced: Some(replaced).filter(|r| *r != public),
+            public,
+        })
     }
 
     /// Rotate the consumer key: bump its label version, register the new
-    /// public key, and keep the old one accepted for `overlap_secs` (the
-    /// service's default with `None`, never more than its setting). Asked
-    /// again after a failure part way, it registers the same new key.
-    pub async fn rotate_key(
-        &self,
-        admin_token: &str,
-        overlap_secs: Option<u64>,
-    ) -> Result<Rotated, PeerClientError> {
+    /// public key with a statement signed by the key registered now, and
+    /// keep the old one accepted for `overlap_secs` (the service's default
+    /// with `None`, never more than its setting). No token: a stolen one
+    /// cannot rotate it. Asked again after a failure part way, it registers
+    /// the same new key.
+    pub async fn rotate_key(&self, overlap_secs: Option<u64>) -> Result<Rotated, PeerClientError> {
         let Some(c) = self.custody.get() else {
             return Err(PeerClientError::Custody(
                 "this node keeps no record of the consumer key's version, so it cannot rotate it"
@@ -638,7 +695,7 @@ impl PeerClient {
         let version = record.version + 1;
         let key = (c.derive)(version).map_err(PeerClientError::Custody)?;
         let public = peer_token::public_text(&key.verifying_key());
-        self.post_key_of(admin_token, &public, overlap_secs).await?;
+        self.post_rotation(&public, overlap_secs).await?;
         c.store
             .save(&crate::peer_key::KeyRecord {
                 version,
@@ -669,27 +726,47 @@ impl PeerClient {
             .map_err(store_error)
     }
 
-    async fn post_key_of(
+    /// Register `public` in place of the key the service holds now, with a
+    /// statement signed by the key this node signs with (G9).
+    async fn post_rotation(
         &self,
-        admin_token: &str,
         public: &str,
         overlap_secs: Option<u64>,
     ) -> Result<Value, PeerClientError> {
         let s = self.service()?;
+        let now = (self.now)();
+        let mut jti = [0u8; 16];
+        ordo_crypto::fill_random(&mut jti);
+        let statement = peer_token::key_rotation(
+            &s.handle,
+            &s.issuer,
+            public,
+            overlap_secs,
+            &self.signing_key(),
+            now,
+            now + ASSERTION_SECS,
+            &ordo_identity::webauthn::b64url_encode(&jti),
+        );
+        self.post_key(
+            None,
+            json!({ "rotation": statement, "consumerKey": public }),
+        )
+        .await
+    }
+
+    async fn post_key(&self, bearer: Option<&str>, body: Value) -> Result<Value, PeerClientError> {
+        let s = self.service()?;
         let path = format!("{}/deployments/{}/consumer-key", s.url.prefix, s.handle);
-        let mut body = json!({ "consumerKey": public });
-        if let Some(o) = overlap_secs {
-            body["overlapSecs"] = json!(o);
+        let mut headers = vec![("content-type".into(), "application/json".into())];
+        if let Some(t) = bearer {
+            headers.push(("authorization".into(), format!("Bearer {t}")));
         }
         let (status, answer) = send(
             self.timeout(),
             &s.url,
             "POST",
             &path,
-            vec![
-                ("authorization".into(), format!("Bearer {admin_token}")),
-                ("content-type".into(), "application/json".into()),
-            ],
+            headers,
             Some(body.to_string().into_bytes()),
             "the identity service",
         )

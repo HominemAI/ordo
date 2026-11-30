@@ -2271,9 +2271,38 @@ entity customers (key: cust, prev: clients) {
   (`entity_split_needs_whole`).
 - **`acl`.** An entity with `acl` splits and takes merges like any other.
   A part owned by it, and the fields merged into it, are guarded by its
-  access rows. `acl` on the part or on the entity the
-  fields leave is refused (`split_entity_acl`, `move_acl`): its rows'
-  access rows cannot follow the values.
+  access rows. `acl` on the entity the fields leave is refused
+  (`move_acl`): its rows' access rows cannot follow the values.
+- **A part with `acl` of its own** (owner, 2026-11-29: *"It would make
+  sense for the new entity to have the same permissions granted and
+  recorded on the log"*) starts with the grants of its whole. Each part
+  row gets one access row per access row of the whole row it came from:
+  the same member, the same level.
+
+  ```
+  entity person {
+    name: text
+    acl (read, write, admin)
+  }
+
+  entity address (key: adr, prev: person) {
+    person -> person owned unique
+    street: text?
+    acl (read, write, admin)
+  }
+  ```
+
+  - The step copies them with the part rows, in chunks. Each copy is on
+    the command log as a grant is: a create of its access row, with its
+    image. The group's actor names the step, `system:backfill:<step>`.
+  - While the version before writes, a grant, a level change or a revoke
+    on the whole reaches the part. A grant on the part reaches nobody on
+    the whole: it would widen the whole.
+  - The receipt's reverse drops the part's access rows with the part.
+  - Each level of the whole must be declared on the part, at the same
+    place, so it confers the same rights (`split_acl_level`, naming the
+    level and the ladder to declare). A part with `acl` split off a whole
+    with none is refused (`split_entity_acl`): there is nothing to copy.
 - **Not built:** a mapping over two entities, `prev(a.x, b.y)`
   (`prev_mapping_required`); a pick or a condition on a split or on a link
   that is unique, where each row has at most one other
@@ -2312,7 +2341,8 @@ serving, nothing is checked and the program is created as declared:
 | `split_rule_required` | an entity split with no `--correspond` |
 | `split_entity_link` | a part whose link is not `-> whole owned unique` and required |
 | `split_entity_reshaped` | a part field the whole did not declare the same way, or a moved field the whole still declares |
-| `split_entity_sealed`, `split_entity_acl` | a sealed or file field moved; a part with `acl` or a tree |
+| `split_entity_sealed`, `split_entity_acl` | a sealed or file field moved; a part that is a tree, or has `acl` while the whole has none |
+| `split_acl_level` | a part with `acl` that does not declare a level of the whole's, or declares it at another place |
 | `split_default_required` | a moved field required with no default |
 | `split_needs_stored_plan`, `split_needs_move` | an entity split through `ordo apply`, or `ordo evolve --run` |
 | `entity_split_needs_whole` | two or more entities `(prev: x)` with `x` gone |

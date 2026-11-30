@@ -836,11 +836,13 @@ pub enum FillMapping {
     Copy(String),
     /// An entity split's copy (B13): one part row per row of the whole,
     /// its link naming that row, its id `<key>_<whole id>`, the moved
-    /// columns copied.
+    /// columns copied. A part with `acl` of its own starts with a copy of
+    /// each access row of its whole row (`access`, owner 2026-11-29).
     Part {
         whole: String,
         link: String,
         key: String,
+        access: Option<ordo_exec::overlay::PartAccess>,
     },
     /// A move from another entity, or an entity merge (B14): each row of
     /// `from` gives its moved columns to the row its link names. `key` is
@@ -2894,8 +2896,19 @@ impl BackfillStep {
             j["copyFrom"] = serde_json::json!(from);
         }
         // Present only on an entity split's copy.
-        if let FillMapping::Part { whole, link, key } = &self.mapping {
+        if let FillMapping::Part {
+            whole,
+            link,
+            key,
+            access,
+        } = &self.mapping
+        {
             j["partOf"] = serde_json::json!({ "whole": whole, "link": link, "key": key });
+            // Present only on a part with `acl` of its own, so every plan
+            // stored before keeps its digest.
+            if let Some(a) = access {
+                j["partOf"]["access"] = a.to_json();
+            }
         }
         // Present only on a move's or a merge's copy.
         if let FillMapping::Merge {
@@ -2941,7 +2954,18 @@ impl BackfillStep {
     /// An entity split's copy: the whole, its link and the part's key.
     pub fn part_of(&self) -> Option<(&str, &str, &str)> {
         match &self.mapping {
-            FillMapping::Part { whole, link, key } => Some((whole, link, key)),
+            FillMapping::Part {
+                whole, link, key, ..
+            } => Some((whole, link, key)),
+            _ => None,
+        }
+    }
+
+    /// An entity split's copy whose part declares `acl`: the access rows
+    /// each part row starts with.
+    pub fn part_access(&self) -> Option<&ordo_exec::overlay::PartAccess> {
+        match &self.mapping {
+            FillMapping::Part { access, .. } => access.as_ref(),
             _ => None,
         }
     }
@@ -2986,6 +3010,7 @@ impl BackfillStep {
                     whole: v["partOf"]["whole"].as_str()?.to_string(),
                     link: v["partOf"]["link"].as_str()?.to_string(),
                     key: v["partOf"]["key"].as_str()?.to_string(),
+                    access: ordo_exec::overlay::PartAccess::from_json(&v["partOf"]["access"]),
                 }
             } else if v["mergeFrom"].is_object() {
                 let m = &v["mergeFrom"];
@@ -4884,8 +4909,11 @@ fn rename_entity_steps(
 /// not hold the same way, or a moved field the whole still declares
 /// (`split_entity_reshaped`); a sealed or file field (`split_entity_sealed`);
 /// a moved field required with no default (`split_default_required`: the
-/// new version's inserts of the whole do not name it); a part with `acl`
-/// or a tree (`split_entity_acl`).
+/// new version's inserts of the whole do not name it); a part that is a
+/// tree, or has `acl` while the whole has none (`split_entity_acl`); a
+/// level of the whole a part with `acl` does not hold the same way
+/// (`split_acl_level`). A part with `acl` of its own starts with a copy of
+/// each grant of its whole row ([`part_access`]).
 fn split_entity_steps(
     c: &Change,
     schema: &Schema,
@@ -4965,16 +4993,23 @@ fn split_entity_steps(
             ),
         ));
     }
-    if e.acl_levels.is_some() || e.is_tree {
+    if e.is_tree {
         return Err(refuse(
             "split_entity_acl",
             format!(
-                "`{part}` declares `acl` or is a tree. A part takes its access from `{whole}` \
-                 through its owned link. Drop it from `{part}` in this version"
+                "`{part}` is a tree. A part takes its access from `{whole}` through its owned \
+                 link. Drop the tree from `{part}` in this version"
             ),
         ));
     }
     let whole_now = schema.native(whole);
+    let access = match &e.acl_levels {
+        None => None,
+        Some(levels) => Some(
+            part_access(schema, whole, whole_now, part, levels)
+                .map_err(|(class, why)| refuse(class, why))?,
+        ),
+    };
     let mut columns = Vec::new();
     let mut cleared = Vec::new();
     for f in e.declared().filter(|f| f.name != *link_name) {
@@ -5061,10 +5096,15 @@ fn split_entity_steps(
         table: table.to_string(),
     };
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let shape = serde_json::json!({
+    let mut shape = serde_json::json!({
         "key": e.key, "columns": columns, "cleared": cleared,
-    })
-    .to_string();
+    });
+    // Present only on a part with `acl` of its own: the forward mirror
+    // copies each grant on the whole to the part.
+    if let Some(a) = &access {
+        shape["access"] = a.to_json();
+    }
+    let shape = shape.to_string();
     let mut out: Vec<Step> = [
         format!("{};\n", ordo_exec::overlay::RENAMES_DDL),
         "ALTER TABLE \"$renames\" ADD COLUMN IF NOT EXISTS \"split\" text;\n".to_string(),
@@ -5136,6 +5176,7 @@ fn split_entity_steps(
             whole: whole.to_string(),
             link: link.column(),
             key: e.key.clone(),
+            access: access.clone(),
         },
         sql: None,
         audit: ordo_commandlog::BackfillAudit::Summarised,
@@ -5154,6 +5195,90 @@ fn split_entity_steps(
         ),
     )];
     Ok((out, copy, after))
+}
+
+/// **The grants a part with `acl` of its own starts with** (owner,
+/// 2026-11-29, board `versions-remainders-the-build-left-with` ask 6): a
+/// copy of each access row of its whole row, the same member and level.
+/// Refused by name: a whole with no `acl` (`split_entity_acl`: there is
+/// nothing to copy, and each part row would start with no access rows); a
+/// level of the whole the part does not declare, or declares at another
+/// place, so it would confer more or less (`split_acl_level`).
+fn part_access(
+    schema: &Schema,
+    whole: &str,
+    whole_now: Option<&ordo_schema::Entity>,
+    part: &str,
+    levels: &[String],
+) -> Result<ordo_exec::overlay::PartAccess, (&'static str, String)> {
+    let Some(whole_levels) = whole_now.and_then(|w| w.acl_levels.as_ref()) else {
+        return Err((
+            "split_entity_acl",
+            format!(
+                "`{part}` declares `acl` and `{whole}` has none in this version, so there are no \
+                 grants to copy and each `{part}` row would start with no access rows. Drop \
+                 `acl` from `{part}`: it takes its access from `{whole}` through its owned link"
+            ),
+        ));
+    };
+    // What a level confers is its place in the ladder: the first reads,
+    // the second writes, the last administers (DL §acl).
+    let rights = |ladder: &[String], level: &str| -> Option<&'static str> {
+        let at = ladder.iter().position(|l| l == level)?;
+        let admin = ladder.len().saturating_sub(1);
+        Some(if at == admin {
+            "administers"
+        } else if at >= admin.min(1) {
+            "writes"
+        } else {
+            "reads"
+        })
+    };
+    let ladder = format!("acl ({})", whole_levels.join(", "));
+    for level in whole_levels {
+        let was = rights(whole_levels, level).unwrap_or("reads");
+        match rights(levels, level) {
+            None => {
+                return Err((
+                    "split_acl_level",
+                    format!(
+                        "`{whole}` grants `{level}`, and `{part}` declares no level `{level}`, so \
+                         a copied grant would hold a level `{part}` does not have. Declare it: \
+                         `{ladder}` on `{part}`"
+                    ),
+                ))
+            }
+            Some(now) if now != was => {
+                return Err((
+                    "split_acl_level",
+                    format!(
+                        "`{level}` {was} on `{whole}` and {now} on `{part}`: a level confers by \
+                         its place in the ladder, so a copied grant would confer more or less \
+                         than it did. Declare `{part}`'s levels in the same places: `{ladder}`"
+                    ),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    let back = |root: &str, table: &str| -> Option<String> {
+        let name = root.strip_suffix('s').unwrap_or(root);
+        Some(schema.native(table)?.field(name)?.column())
+    };
+    let (from, to) = (format!("{whole}Access"), format!("{part}Access"));
+    let missing = || {
+        (
+            "split_entity_acl",
+            format!("`{part}`'s or `{whole}`'s access entity is not in this version"),
+        )
+    };
+    Ok(ordo_exec::overlay::PartAccess {
+        from_link: back(whole, &from).ok_or_else(missing)?,
+        to_link: back(part, &to).ok_or_else(missing)?,
+        key: schema.native(&to).ok_or_else(missing)?.key.clone(),
+        from,
+        to,
+    })
 }
 
 /// **A move from another entity, or an entity merge** (B14; `forward-gaps`

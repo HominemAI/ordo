@@ -137,6 +137,84 @@ pub struct SplitMirror {
     pub cleared: Vec<(String, String)>,
     /// This version declares the part.
     pub reverse: bool,
+    /// The part declares `acl` of its own (owner, 2026-11-29): its access
+    /// rows start as copies of the whole's. `None` for a part guarded
+    /// through its link.
+    pub access: Option<PartAccess>,
+}
+
+/// **The grants a split-off part starts with** (owner, 2026-11-29, board
+/// `versions-remainders-the-build-left-with` ask 6: *"It would make sense
+/// for the new entity to have the same permissions granted and recorded on
+/// the log"*). A part that declares `acl` of its own gets one access row
+/// per access row of the whole row it came from: the same member, the same
+/// level.
+///
+/// - The step's copy (`FillMapping::Part` in `ordo_host`) copies them with
+///   the part rows, in chunks, and records each on the command log.
+/// - The forward split mirror keeps them current while the version before
+///   writes: a grant, a level change or a revoke on the whole reaches the
+///   part. The version after writes its own grants on the part, and nothing
+///   goes back: a grant on the part gives nobody the whole.
+///
+/// A copied row's id is `<key>_<id of the whole's access row>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartAccess {
+    /// The whole's access table, `<whole>Access`.
+    pub from: String,
+    /// Its link to the whole.
+    pub from_link: String,
+    /// The part's access table, `<part>Access`.
+    pub to: String,
+    /// Its link to the part.
+    pub to_link: String,
+    /// The part's access table's id prefix.
+    pub key: String,
+}
+
+impl PartAccess {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "from": self.from, "fromLink": self.from_link,
+            "to": self.to, "toLink": self.to_link, "key": self.key,
+        })
+    }
+
+    pub fn from_json(v: &serde_json::Value) -> Option<PartAccess> {
+        Some(PartAccess {
+            from: v["from"].as_str()?.to_string(),
+            from_link: v["fromLink"].as_str()?.to_string(),
+            to: v["to"].as_str()?.to_string(),
+            to_link: v["toLink"].as_str()?.to_string(),
+            key: v["key"].as_str()?.to_string(),
+        })
+    }
+
+    /// The columns a copied row is written with, in order: the space, the
+    /// id, the rev, the link to the part, the member and the level.
+    pub fn columns(&self) -> String {
+        format!(
+            "{}, \"id\", \"rev\", {}, \"member\", \"level\"",
+            quote(ordo_schema::SPACE_COLUMN),
+            quote(&self.to_link)
+        )
+    }
+
+    /// A `SELECT` of the copied rows for the whole's access rows `a` that
+    /// meet `at`, each paired with its part row `p` through `part`'s
+    /// `link`: [`PartAccess::columns`] in order.
+    pub fn select_sql(&self, part: &str, link: &str, at: &str) -> String {
+        let sp = quote(ordo_schema::SPACE_COLUMN);
+        format!(
+            "SELECT a.{sp}, {id}, 1, p.\"id\", a.\"member\", a.\"level\" FROM {from} a \
+             JOIN {part} p ON p.{sp} = a.{sp} AND p.{link} = a.{fl} WHERE {at}",
+            id = part_id_sql(&self.key, "a.\"id\""),
+            from = quote(&self.from),
+            part = quote(part),
+            link = quote(link),
+            fl = quote(&self.from_link),
+        )
+    }
 }
 
 /// The split mirrors a version writes with, for the entity splits a
@@ -200,6 +278,11 @@ pub fn split_mirrors(schema: &ordo_schema::Schema, renames: &[Rename]) -> Vec<Sp
                     .map(|c| Some((c[0].as_str()?.to_string(), c[1].as_str()?.to_string())))
                     .collect::<Option<Vec<_>>>()?,
                 reverse,
+                access: if r.is_split() {
+                    v.get("access").and_then(PartAccess::from_json)
+                } else {
+                    None
+                },
             })
         })
         .collect()
@@ -250,7 +333,8 @@ pub async fn apply_splits(
             quote(&m.link),
         );
         let table = if m.reverse { &m.part } else { &m.whole };
-        let written = ids(written, table);
+        let written_all = written;
+        let written = ids(written_all, table);
         let refs: Vec<&str> = written.iter().map(String::as_str).collect();
         let (by_ctid, by_key) = captured.split(table, space, &refs);
         let mut ats = Vec::new();
@@ -269,6 +353,47 @@ pub async fn apply_splits(
                 .collect::<Vec<_>>()
                 .join(", ");
             ats.push(format!("{sp} = {} AND \"id\" IN ({list})", sql_lit(space)));
+        }
+        // The whole's access rows this write wrote and deleted, when the
+        // part copies them (owner, 2026-11-29). Forward only: a grant on
+        // the part gives nobody the whole.
+        let access = m.access.as_ref().filter(|_| !m.reverse);
+        let granted = access
+            .map(|a| ids(written_all, &a.from))
+            .unwrap_or_default();
+        let revoked = access.map(|a| ids(deleted, &a.from)).unwrap_or_default();
+        if let Some(a) = access {
+            let pa = quote(&a.to);
+            for chunk in revoked.chunks(IDS_PER_STATEMENT) {
+                let list = chunk
+                    .iter()
+                    .map(|i| sql_lit(&format!("{}_{i}", a.key)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tx.rows(&format!(
+                    "DELETE FROM {pa} WHERE {sp} = {} AND \"id\" IN ({list})",
+                    sql_lit(space)
+                ))
+                .await?;
+            }
+            // Each granted row's whole row is brought into the part first,
+            // so its part row is there to name. Its upsert below changes
+            // nothing when the part row is current.
+            for chunk in granted.chunks(IDS_PER_STATEMENT) {
+                let list = chunk
+                    .iter()
+                    .map(|i| sql_lit(i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ats.push(format!(
+                    "{sp} = {} AND \"id\" IN (SELECT {fl} FROM {fa} WHERE {sp} = {} AND \
+                     \"id\" IN ({list}))",
+                    sql_lit(space),
+                    sql_lit(space),
+                    fl = quote(&a.from_link),
+                    fa = quote(&a.from),
+                ));
+            }
         }
         if m.reverse {
             // The whole row each written part row names takes its values.
@@ -348,6 +473,29 @@ pub async fn apply_splits(
                 Err(err) => return Err(err.into()),
             }
         }
+        // Each granted row, copied to the part row of its whole row: the
+        // same member and level. A row the part already holds for that
+        // member takes the level the whole's row now holds.
+        if let Some(a) = access {
+            let pa = quote(&a.to);
+            for chunk in granted.chunks(IDS_PER_STATEMENT) {
+                let list = chunk
+                    .iter()
+                    .map(|i| sql_lit(i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let at = format!("a.{sp} = {} AND a.\"id\" IN ({list})", sql_lit(space));
+                tx.rows(&format!(
+                    "INSERT INTO {pa} ({cols}) {select} ON CONFLICT ({sp}, {tl}, \"member\") \
+                     DO UPDATE SET \"level\" = EXCLUDED.\"level\", \"rev\" = {pa}.\"rev\" + 1 \
+                     WHERE {pa}.\"level\" IS DISTINCT FROM EXCLUDED.\"level\"",
+                    cols = a.columns(),
+                    select = a.select_sql(&m.part, &m.link, &at),
+                    tl = quote(&a.to_link),
+                ))
+                .await?;
+            }
+        }
         let gone = ids(deleted, &m.whole);
         for chunk in gone.chunks(IDS_PER_STATEMENT) {
             let list = chunk
@@ -355,6 +503,17 @@ pub async fn apply_splits(
                 .map(|i| sql_lit(i))
                 .collect::<Vec<_>>()
                 .join(", ");
+            // The part rows' own access rows go first: each names its row.
+            if let Some(a) = access {
+                tx.rows(&format!(
+                    "DELETE FROM {pa} WHERE ({sp}, {tl}) IN (SELECT {sp}, \"id\" FROM {p} \
+                     WHERE {sp} = {} AND {link} IN ({list}))",
+                    sql_lit(space),
+                    pa = quote(&a.to),
+                    tl = quote(&a.to_link),
+                ))
+                .await?;
+            }
             tx.rows(&format!(
                 "DELETE FROM {p} WHERE {sp} = {} AND {link} IN ({list})",
                 sql_lit(space)

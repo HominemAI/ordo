@@ -651,12 +651,8 @@ async fn land(
     ordo_exec::peer::check_readers(pool, &program.schema)
         .await
         .map_err(|e| PromotionRefusal::Readers(e.to_string()))?;
-    // The holders this version calls: each `peer` block's ops checked
-    // against the target's holders, refused by name, and the use recorded
-    // with each, as an apply does (`plan-federation-grants.md` §4, G4).
-    let peer_notes = apply_op::check_peer_blocks(peers, &program, true)
-        .await
-        .map_err(PromotionRefusal::Apply)?;
+    // The holders this version calls are checked by the store sequence
+    // (`apply_op::run_program_with`), through `peers`, as for an apply.
 
     for bytes in to_store.values() {
         crate::functions::store_code(pool, bytes)
@@ -701,19 +697,17 @@ async fn land(
         },
         activate,
         &crate::versions::Provenance::default(),
+        peers,
     )
     .await
     {
-        Ok(mut report) => {
-            report.notes.extend(peer_notes);
-            Ok(Promoted {
-                via,
-                from: src.env,
-                to: own.name.clone(),
-                source_id: src.source_id,
-                report,
-            })
-        }
+        Ok(report) => Ok(Promoted {
+            via,
+            from: src.env,
+            to: own.name.clone(),
+            source_id: src.source_id,
+            report,
+        }),
         Err(e) => {
             let _ = pool
                 .rows(&format!(

@@ -521,7 +521,7 @@ async fn blob_gate(
     // close the file door as it closes the op door: the file of a row is the
     // row. Without this a revoked link would still serve every file it was
     // ever given.
-    match state.access.token_gate_for(token, &op).await {
+    match state.access.token_gate(token, &op).await {
         TokenGate::Pass => {}
         TokenGate::Busy => return Err(ApiError::server_busy().with_op(&op)),
         TokenGate::ShareNotLive => return Err(denied_after_check(&op, Some(token))),
@@ -1033,7 +1033,7 @@ pub(crate) async fn token_refusal(
     name: &str,
 ) -> Option<ApiError> {
     let token = bearer(headers)?;
-    match state.access.token_gate_for(token, name).await {
+    match state.access.token_gate(token, name).await {
         TokenGate::Busy => Some(ApiError::server_busy().with_op(name)),
         TokenGate::ShareNotLive => Some(denied_after_check(name, Some(token))),
         TokenGate::DelegationNotLive => Some(ApiError::new(
@@ -2821,8 +2821,8 @@ fn no_such_stream() -> ApiError {
 /// The token half of the door for a `/live` route, asked before the stream
 /// is: a dead token is refused as it is everywhere else, so the answer
 /// never says whether a stream exists (owner, 2026-10-25).
-async fn live_token_refusal(state: &ApiState, headers: &HeaderMap) -> Option<ApiError> {
-    if let Some(refusal) = token_refusal(state, headers, "").await {
+async fn live_token_refusal(state: &ApiState, headers: &HeaderMap, op: &str) -> Option<ApiError> {
+    if let Some(refusal) = token_refusal(state, headers, op).await {
         return Some(refusal);
     }
     let token = bearer(headers)?;
@@ -2853,6 +2853,8 @@ async fn live_open(State(state): State<ApiState>, headers: HeaderMap) -> Respons
         )
         .into_response();
     };
+    // The open calls no op: each read added names its own, and meets the
+    // gate with it.
     if let Some(refusal) = token_refusal(&state, &headers, "").await {
         return refusal.into_response();
     }
@@ -2948,7 +2950,7 @@ async fn live_add_inner(
             DoorRefusal::TokenMissing,
         ));
     };
-    if let Some(refusal) = live_token_refusal(state, headers).await {
+    if let Some(refusal) = live_token_refusal(state, headers, &add.op).await {
         return Err(refusal);
     }
     if !state.live_streams.owns(stream_id, token) {
@@ -3042,7 +3044,8 @@ async fn live_drop(
         )
         .into_response();
     };
-    if let Some(refusal) = live_token_refusal(&state, &headers).await {
+    // A removal calls no op: the read's own op was gated when it was added.
+    if let Some(refusal) = live_token_refusal(&state, &headers, "").await {
         return refusal.into_response();
     }
     if state.live_streams.remove(&stream_id, token, &key) {

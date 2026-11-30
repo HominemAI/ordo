@@ -39,7 +39,7 @@ impl AccessChecker for Access {
             agent: None,
         }
     }
-    async fn token_gate(&self, _token: &str) -> TokenGate {
+    async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
         TokenGate::Pass
     }
 }
@@ -62,7 +62,7 @@ impl AccessChecker for OpenAccess {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
         Access.check(token, space, op)
     }
-    async fn token_gate(&self, _token: &str) -> TokenGate {
+    async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
         TokenGate::Pass
     }
     fn anonymous_space(&self) -> Option<String> {

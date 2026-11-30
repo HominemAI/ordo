@@ -730,11 +730,12 @@ pub async fn run(
     activate: bool,
 ) -> Result<Report, ApplyRefused> {
     let none = versions::Provenance::default();
-    run_with(pool, pools, source, code, actor, op, activate, &none).await
+    run_with(pool, pools, source, code, actor, op, activate, &none, None).await
 }
 
 /// [`run`], storing a label and a git commit with the version
-/// ([`versions::Provenance`]).
+/// ([`versions::Provenance`]), and checking the program's `peer` blocks
+/// through `peers` (see [`run_program_with`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_with(
     pool: &Pool,
@@ -745,6 +746,7 @@ pub async fn run_with(
     op: &str,
     activate: bool,
     provenance: &versions::Provenance,
+    peers: Option<&crate::peer_client::PeerClient>,
 ) -> Result<Report, ApplyRefused> {
     let _ = crate::input_caps::refresh(pool).await;
     checked(provenance)?;
@@ -759,7 +761,7 @@ pub async fn run_with(
             .map_err(|e| ApplyRefused::Internal(format!("storing function code: {e}")))?;
     }
     run_program_with(
-        pool, pools, &program, notes, actor, op, activate, provenance,
+        pool, pools, &program, notes, actor, op, activate, provenance, peers,
     )
     .await
 }
@@ -807,10 +809,20 @@ pub async fn run_program(
     activate: bool,
 ) -> Result<Report, ApplyRefused> {
     let none = versions::Provenance::default();
-    run_program_with(pool, pools, program, notes, actor, op, activate, &none).await
+    run_program_with(
+        pool, pools, program, notes, actor, op, activate, &none, None,
+    )
+    .await
 }
 
 /// [`run_program`], storing a label and a git commit with the version.
+///
+/// `peers` is the deployment's client to other deployments' doors. The
+/// program's `peer` blocks are checked against each holder through it here,
+/// in the one sequence that stores a version, so no way a version arrives
+/// skips the check (owner, 2026-11-30, ask 26). With no client, a program
+/// with a `peer` block is refused naming the settings; one with none is
+/// not affected.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_program_with(
     pool: &Pool,
@@ -821,6 +833,7 @@ pub async fn run_program_with(
     op: &str,
     activate: bool,
     provenance: &versions::Provenance,
+    peers: Option<&crate::peer_client::PeerClient>,
 ) -> Result<Report, ApplyRefused> {
     let _ = crate::input_caps::refresh(pool).await;
     checked(provenance)?;
@@ -835,7 +848,7 @@ pub async fn run_program_with(
         Err(e) => return Err(ApplyRefused::Internal(e)),
     };
     let out = sequence(
-        &lock, pool, pools, program, notes, actor, op, activate, provenance,
+        &lock, pool, pools, program, notes, actor, op, activate, provenance, peers,
     )
     .await;
     lock.release().await;
@@ -857,6 +870,7 @@ async fn sequence(
     op: &str,
     activate: bool,
     provenance: &versions::Provenance,
+    peers: Option<&crate::peer_client::PeerClient>,
 ) -> Result<Report, ApplyRefused> {
     Versions::on(pool)
         .ensure()
@@ -936,6 +950,16 @@ async fn sequence(
         return Err(ApplyRefused::Grant(grants.refusal_lines()));
     }
     notes.extend(grants.notes.iter().cloned());
+
+    // **The holders this program calls, before anything is written**
+    // (`plan-federation-grants.md` §4, step G4): each `peer` block's ops
+    // checked against the holder's grant, refused by name, and the use
+    // recorded with each holder under the name the version is stored by.
+    // Here, in the one sequence every stored version passes through (an
+    // apply, `--direct`, a branch, a promotion, a staging clone, a removed
+    // version applied again), so no way a version arrives skips it (owner,
+    // 2026-11-30, ask 26).
+    notes.extend(check_peer_blocks(peers, program, true).await?);
 
     // The schema, before the artifact: a first apply creates it, a match
     // proceeds, and a database that is behind stores but does not activate.
@@ -2370,15 +2394,8 @@ impl ApplyOps {
             git_commit: text("gitCommit"),
         };
 
-        // **The holders this program calls, before anything is stored**
-        // (`plan-federation-grants.md` §4, step G4): each `peer` block's ops
-        // checked against the holder's grant, refused by name, and the use
-        // recorded with each holder.
-        let peer_notes = self
-            .check_peers(source, true)
-            .await
-            .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
-
+        // The holders this program calls are checked in the store sequence
+        // itself (`run_program_with`), with this deployment's client.
         match run_with(
             &self.pool,
             self.pools.as_ref(),
@@ -2388,11 +2405,11 @@ impl ApplyOps {
             APPLY_OP_LABEL,
             activate,
             &provenance,
+            self.peer_client.get().map(|c| c.as_ref()),
         )
         .await
         {
-            Ok(mut report) => {
-                report.notes.extend(peer_notes);
+            Ok(report) => {
                 let activation = match &report.activation {
                     Activation::Switched { from, .. } => format!(
                         "activation=switched was={}",
@@ -2426,8 +2443,8 @@ impl ApplyOps {
 
 /// Check the `peer` blocks of `program` against each holder through
 /// `client` (`crate::peer_ops::check_uses`), recording the use with each
-/// when `record` is set. What the apply, the plan and the promotion gate
-/// all call, so a promoted version is held to the grants an apply is.
+/// when `record` is set. What the store sequence and the plan call, so
+/// every version stored is held to the same grants.
 pub async fn check_peer_blocks(
     client: Option<&crate::peer_client::PeerClient>,
     program: &Program,

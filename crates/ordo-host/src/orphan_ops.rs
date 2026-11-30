@@ -491,6 +491,11 @@ pub async fn prune(
         }
     }
     drop(lock);
+    // A pruned database is not the shape this node last checked: each
+    // tenant's fit is asked again on its next request.
+    if let Some(s) = ops.spaces.get() {
+        s.forget_shapes();
+    }
     ops.record(
         caller,
         PRUNE,

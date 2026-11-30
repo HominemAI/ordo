@@ -1355,9 +1355,14 @@ there is none. A tenant's erasure deletes its rows.
 - No automatic move after a restore (owner: Ordo never moves a tenant on
   its own). A restored tenant behind the active version stays on its
   version until a rollout or a pin moves it.
-- A running node caches a non-active version's fit per tenant
-  (`Spaces::fits`). A tenant held behind a non-active pin may need its
-  node restarted to close.
+
+**Built 2026-11-30 (fit cache, audit fix):** a node keys each tenant's
+shape fit by its pin epoch (`Spaces::fits`). A restore's pin, a move's
+close and every other pin move raise the epoch, so every node asks the
+fit again with no restart. The node that reloads a pin, or runs a prune,
+drops its entries at once (`Spaces::forget_shape`, `forget_shapes`).
+Test: `versions_serving.rs`,
+`a_restored_tenant_is_served_the_restored_shape_with_no_restart`.
 
 **Built 2026-11-24, V2 and the rest** (branch `evo-17b-import-versions`):
 

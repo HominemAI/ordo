@@ -5,7 +5,7 @@ import { downloadFile, saveBlob, uploadFile } from '@hominemai/ordo-sdk/core/fil
 import type { Params, Row } from '@hominemai/ordo-sdk/core/client.js';
 import { DOOR } from './config.js';
 import { Session, sessionStore } from './session.js';
-import { commit, message, studioClient, workspaces, workspaceData, tenantConnections, type WorkspaceChoice } from './studio-client.js';
+import { commit, message, membersOf, studioClient, workspaces, workspaceData, tenantConnections, type MemberChoice, type WorkspaceChoice } from './studio-client.js';
 
 const columnLabel = (name: string) =>
   ({
@@ -1102,6 +1102,7 @@ function DataTools({ session }: { session: Session }) {
       <p id="import-retry">Keep this name when retrying an interrupted import. A new name starts a separate import.</p>
       <button disabled={busy} type="submit">Import staged bundle</button>
     </form>
+    <PeopleMap session={session} />
     <h3>File storage</h3>
     <p>Choose an operator-configured bucket for new files. Existing files stay in their original store, which must remain available. Files stay sealed under this workspace's keys.</p>
     <form className="form" aria-label="Attach file bucket" onSubmit={e => {
@@ -1125,6 +1126,63 @@ function DataTools({ session }: { session: Session }) {
     {error && <p role="alert">{error}</p>}
     {done && <p role="status">{done}</p>}
   </section>;
+}
+
+/**
+ * Who the people in an imported bundle are here. An import never creates the
+ * members a bundle names: each must map to a member of this workspace, and
+ * one left out is refused by name (owner ruling `platform-ref-import`). The
+ * door takes the map as a file the operator stages beside the bundle, so this
+ * form builds it for them; each person who exported maps to themself here by
+ * default.
+ */
+function PeopleMap({ session }: { session: Session }) {
+  const [choices, setChoices] = useState<WorkspaceChoice[]>([]);
+  const [source, setSource] = useState('');
+  const [theirs, setTheirs] = useState<MemberChoice[]>([]);
+  const [ours, setOurs] = useState<MemberChoice[]>([]);
+  const [map, setMap] = useState<Record<string, string>>({});
+  const [error, setError] = useState('');
+  useEffect(() => {
+    void workspaces(session).then(all => setChoices(all.filter(w => w.space !== session.space)), e => setError(message(e)));
+  }, [session]);
+  async function pick(space: string) {
+    setSource(space); setError(''); setTheirs([]); setMap({});
+    if (!space) return;
+    try {
+      const [from, here] = await Promise.all([membersOf(session, space), membersOf(session, session.space)]);
+      setTheirs(from); setOurs(here);
+      setMap(Object.fromEntries(from.flatMap(m => {
+        const same = here.find(h => h.principal === m.principal);
+        return same ? [[m.member, same.member]] : [];
+      })));
+    } catch (e) { setError(message(e)); }
+  }
+  const staged = JSON.stringify(Object.fromEntries(Object.entries(map).filter(([, to]) => to)), null, 2);
+  return <fieldset className="form">
+    <legend>People map</legend>
+    <p id="people-map-help">Each person the bundle names must be a member here. Choose who they are, then give the map to your deployment operator to stage beside the bundle as <code>&lt;bundle&gt;.people</code>. A person left unmapped refuses the import.</p>
+    <label htmlFor="people-source">Exported from workspace</label>
+    <select id="people-source" value={source} onChange={e => void pick(e.currentTarget.value)} aria-describedby="people-map-help">
+      <option value="">Choose a workspace</option>
+      {choices.map(w => <option key={w.space} value={w.space}>{w.name ?? w.space}</option>)}
+    </select>
+    {theirs.map(m => {
+      const id = `people-${m.member}`;
+      return <div key={m.member}>
+        <label htmlFor={id}>{`Member here for ${m.name ?? m.member}`}</label>
+        <select id={id} value={map[m.member] ?? ''} onChange={e => { const to = e.currentTarget.value; setMap(prev => ({ ...prev, [m.member]: to })); }}>
+          <option value="">Leave unmapped</option>
+          {ours.map(h => <option key={h.member} value={h.member}>{h.name ?? h.member}</option>)}
+        </select>
+      </div>;
+    })}
+    {source && <>
+      <label htmlFor="people-map-out">People map to stage</label>
+      <textarea id="people-map-out" readOnly rows={Math.min(12, 3 + theirs.length)} value={staged} spellCheck={false} />
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </fieldset>;
 }
 
 

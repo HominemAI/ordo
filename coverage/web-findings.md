@@ -99,12 +99,24 @@ All changes remain in PR #59.
   `acl (read, write, admin)`. Creating an asset checks write on its campaign.
 - Likely cause, not confirmed: the importer holds no acl grant on the newly
   imported campaign when its assets load (`crates/ordo-exec/src/import.rs`).
-- Not fixed here. The test stays failing as the evidence.
-- After PR 129 (2026-11-30) the import fails one step later:
-  `unresolved_ref: campaignsAccess.member of source row camp-acce_... names
-  members row usr_..., which this import has not loaded`. The acl access rows
-  now load, and they name a member the import neither seeds nor maps. The
-  Studio's import form passes no people map. Run 46430514160.
+- Fixed in Ordo by PR 129.
+
+## The Studio import had no people map (example defect, not Ordo)
+
+- Seen after PR 129: `unresolved_ref: campaignsAccess.member of source row
+  camp-acce_... names members row usr_..., which this import has not loaded`.
+  Run 46430514160.
+- Not a product defect. The owner ruled on 2026-09-26 (`platform-ref-import`)
+  that an import needs a supplied people map and refuses any person it does
+  not cover: a bundle must never grant access to the space it is loaded into
+  (`ImportOptions::people`, `crates/ordo-exec/src/import.rs`).
+- Fix: the Studio's Data tab now has a People map. It lists each member of
+  the source workspace with a picker of members here, maps each person to
+  themself by default, and shows the JSON the operator stages beside the
+  bundle as `<bundle>.people`. The door takes the map only as that file.
+- Regression: `browser/portability.spec.ts` imports once with no map and
+  expects `unresolved_ref`, then stages the page's map and expects
+  "Import complete.".
 
 ## `ORDO_USAGE_LEDGER=on` is ignored
 

@@ -63,6 +63,25 @@ export async function workspaceData(session: Session, action: 'export' | 'import
   return tenantCall(session, name, params);
 }
 
+export interface MemberChoice { member: string; principal: string; name: string | null }
+/** Every member of `space`, following each keyset page of `std.space.members`. */
+export async function membersOf(session: Session, space: string): Promise<MemberChoice[]> {
+  const all: MemberChoice[] = [];
+  let after = '';
+  for (;;) {
+    const url = `${DOOR}/op/std.space.members${after ? `?after=${encodeURIComponent(after)}` : ''}`;
+    const response = await doorRequest({ baseUrl: DOOR, timeoutOption: 'callTimeoutMs' }, url, {
+      headers: { Authorization: `Bearer ${await session.token()}`, 'X-Ordo-Space': space },
+    });
+    if (!response.ok) throw await refusalOf(response, 'std.space.members');
+    const rows = (await readBody(response) as { rows: MemberChoice[] }).rows;
+    const fresh = rows.filter(r => !all.some(a => a.member === r.member));
+    if (fresh.length === 0) return all;
+    all.push(...fresh);
+    after = fresh[fresh.length - 1]!.member;
+  }
+}
+
 export async function tenantConnections(session: Session, action: 'list' | 'add' | 'update' | 'retire', params: Params = {}) {
   const name = { list: 'std.space.connections', add: 'std.space.addConnection', update: 'std.space.updateConnection', retire: 'std.space.retireConnection' }[action];
   return tenantCall(session, name, params, action === 'list');

@@ -416,6 +416,17 @@ impl Holder {
     /// the connection `ids` to the service, with `ada` (the service's
     /// person id) a member here as `mem_ada`.
     async fn start(name: &str, ids: &Ids, ada: &str, sign_up: Provisioning) -> Holder {
+        Holder::start_with(name, ids, ada, sign_up, &[]).await
+    }
+
+    /// [`Holder::start`], with `extra` settings beside the usual ones.
+    async fn start_with(
+        name: &str,
+        ids: &Ids,
+        ada: &str,
+        sign_up: Provisioning,
+        extra: &[(&str, &str)],
+    ) -> Holder {
         let db = format!("ordo_peer_holder_{name}");
         let f = Arc::new(holder_fixture());
         let (mut state, f, pool) = door_over(f, &db, 50, PoolConfig::from_env(), |k| k).await;
@@ -500,7 +511,7 @@ impl Holder {
             now.clone(),
         ));
         keys.boot().await.expect("the service's keys");
-        let vars: HashMap<String, String> = HashMap::from([
+        let mut vars: HashMap<String, String> = HashMap::from([
             ("ORDO_AUTH_METHODS".into(), "passkey,ids".into()),
             ("ORDO_AUTH_IDS_KIND".into(), "oidc".into()),
             ("ORDO_AUTH_IDS_ISSUER".into(), ids.issuer.clone()),
@@ -509,6 +520,7 @@ impl Holder {
             ("ORDO_CONSUMER_NOTE_VIEWER_CLIENT".into(), "viewer".into()),
             ("ORDO_CONSUMER_BILLING_CLIENT".into(), "billing".into()),
         ]);
+        vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let peer = PeerDoor::new(
             keys.clone(),
             Some(auth),
@@ -807,4 +819,60 @@ async fn a_person_new_to_the_holder_follows_its_sign_up_rules() {
         .peer_refused(&t, DEFAULT_SPACE, "std.journal.list")
         .is_none());
     assert_eq!(linked(&holder, &format!("oidc:ids:{bo}")).await, 1);
+}
+
+/// A flood of tokens does not cost a caller its admission: tokens the
+/// service did not sign are never remembered, and at
+/// `ORDO_PEER_DOOR_MAX_TOKENS` the door forgets a refusal before an
+/// admission, never everything at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_bad_tokens_does_not_cost_a_caller_its_admission() {
+    let ids = Ids::start("flood").await;
+    let (cookie, ada) = ids.sign_up("viewer", "Ada", 72).await;
+    let holder = Holder::start_with(
+        "flood",
+        &ids,
+        &ada,
+        Provisioning::AutoOnboard,
+        &[("ORDO_PEER_DOOR_MAX_TOKENS", "16")],
+    )
+    .await;
+
+    let t = ids.as_itself("billing", "notes").await;
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+
+    // 200 forgeries, each a token of its own, all past the cap.
+    for i in 0..200 {
+        let forged = peer_token::sign_jwt(
+            &json!({ "alg": "EdDSA", "kid": "x", "typ": peer_token::TYP_AS_ITSELF }),
+            &json!({ "iss": ids.issuer, "sub": "billing", "aud": "ordo-peer:notes",
+                     "client_id": "billing", "kind": "client",
+                     "iat": NOW, "exp": NOW + 60, "jti": format!("f{i}") }),
+            &SigningKey::from_bytes(&[9; 32]),
+        );
+        let got = holder.call(&forged, "std.journal.list").await;
+        assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
+    }
+    // 20 signed tokens the door refuses, for another deployment: past the
+    // cap too, and each forgets a refusal, not the admission.
+    let id_token = ids.id_token("viewer", &cookie).await;
+    for i in 0..20 {
+        // A chain of its own makes each assertion and token new.
+        let chain = format!("c{i}");
+        let other = ids.on_behalf("viewer", &id_token, "hal", &chain).await;
+        let why = refused(&holder.call(&other, "std.journal.list").await);
+        assert!(why.contains("the token is for `ordo-peer:hal`"), "{why}");
+    }
+
+    // The admission still stands: decided without asking the gate again.
+    assert!(
+        !matches!(
+            holder.door.check(&t, DEFAULT_SPACE, "std.journal.list"),
+            ordo_api::AccessDecision::Deny
+        ),
+        "the caller lost its admission"
+    );
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 }

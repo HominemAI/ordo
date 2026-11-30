@@ -186,8 +186,10 @@ pub const CHAIN_CLAIM: &str = "chain";
 /// in: the handles, space-separated, oldest first. Absent for a call that
 /// starts at the consumer.
 pub const CHAIN_PARAM: &str = "ordo_chain";
-/// The longest chain a token may carry, the consumer included.
-pub const MAX_CHAIN: usize = 8;
+/// The longest chain a token may carry, the consumer included, when the
+/// reader's setting is unset: the service's `ORDO_IDENTITY_PEER_MAX_CHAIN`,
+/// the holder's `ORDO_PEER_MAX_CHAIN`.
+pub const DEFAULT_MAX_CHAIN: usize = 8;
 
 /// A deployment handle: lowercase letters, digits and dashes, at most 63.
 pub fn valid_handle(h: &str) -> bool {
@@ -197,9 +199,10 @@ pub fn valid_handle(h: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Read [`CHAIN_PARAM`]: handles separated by spaces or commas. `Err` says
-/// what is wrong with it.
-pub fn parse_chain(text: &str) -> Result<Vec<String>, String> {
+/// Read [`CHAIN_PARAM`]: handles separated by spaces or commas, fewer than
+/// `max` so the consumer fits after them. `setting` names where `max` comes
+/// from. `Err` says what is wrong with it.
+pub fn parse_chain(text: &str, max: usize, setting: &str) -> Result<Vec<String>, String> {
     let chain: Vec<String> = text
         .split([' ', ','])
         .filter(|s| !s.is_empty())
@@ -210,9 +213,10 @@ pub fn parse_chain(text: &str) -> Result<Vec<String>, String> {
             "`{CHAIN_PARAM}` holds `{bad}`, which is not a deployment handle"
         ));
     }
-    if chain.len() >= MAX_CHAIN {
+    if chain.len() >= max {
         return Err(format!(
-            "`{CHAIN_PARAM}` lists {} deployments; a call may pass through at most {MAX_CHAIN}",
+            "`{CHAIN_PARAM}` lists {} deployments; a call may pass through at most {max} \
+             ({setting}). Fix: break the chain of grants, or raise {setting}",
             chain.len()
         ));
     }
@@ -280,6 +284,8 @@ pub struct Expect<'a> {
     pub now: u64,
     /// How far ahead `iat` may be.
     pub leeway_secs: u64,
+    /// The longest chain taken, the consumer included.
+    pub max_chain: usize,
 }
 
 /// Why a token was refused. Every variant after `Unverifiable` is about a
@@ -295,6 +301,8 @@ pub enum PeerTokenError {
     WrongAudience(String),
     Expired(u64),
     NotYetValid,
+    /// The chain is longer than [`Expect::max_chain`]: its length.
+    ChainTooLong(usize),
 }
 
 /// Verify a peer token against the identity service's keys: signature and
@@ -357,7 +365,10 @@ pub fn verify(
                 .map(|h| h.as_str().filter(|h| valid_handle(h)).map(str::to_string))
                 .collect();
             match chain {
-                Some(c) if !c.is_empty() && c.len() <= MAX_CHAIN && c.last() == Some(&consumer) => {
+                Some(c) if !c.is_empty() && c.last() == Some(&consumer) => {
+                    if c.len() > expect.max_chain {
+                        return Err(PeerTokenError::ChainTooLong(c.len()));
+                    }
                     c
                 }
                 _ => return Err(PeerTokenError::Malformed("chain")),
@@ -397,13 +408,16 @@ mod tests {
 
     #[test]
     fn a_chain_is_handles_and_bounded() {
-        assert_eq!(parse_chain("a b,c").unwrap(), ["a", "b", "c"]);
-        assert!(parse_chain("").unwrap().is_empty());
-        assert!(parse_chain("Bad")
+        let parse = |t: &str| parse_chain(t, DEFAULT_MAX_CHAIN, "SETTING");
+        assert_eq!(parse("a b,c").unwrap(), ["a", "b", "c"]);
+        assert!(parse("").unwrap().is_empty());
+        assert!(parse("Bad")
             .unwrap_err()
             .contains("not a deployment handle"));
-        let long = ["x"; MAX_CHAIN].join(" ");
-        assert!(parse_chain(&long).unwrap_err().contains("at most"));
+        let long = ["x"; DEFAULT_MAX_CHAIN].join(" ");
+        assert!(parse(&long).unwrap_err().contains("at most 8 (SETTING)"));
+        assert_eq!(parse_chain("a b", 3, "SETTING").unwrap().len(), 2);
+        assert!(parse_chain("a b c", 3, "SETTING").is_err());
     }
 
     #[test]
@@ -421,6 +435,7 @@ mod tests {
             audience: "ordo-peer:notes",
             now: 1_000,
             leeway_secs: 30,
+            max_chain: DEFAULT_MAX_CHAIN,
         };
         let sign = |typ: &str, claims: Value| {
             sign_jwt(
@@ -457,6 +472,19 @@ mod tests {
             verify(&t, &jwks, &expect),
             Err(PeerTokenError::Malformed("chain"))
         );
+        // A chain longer than the holder takes is refused by its length.
+        let mut long = person.clone();
+        long["chain"] = json!(["a", "b", "viewer"]);
+        let t = sign(TYP_ON_BEHALF, long);
+        let short = Expect {
+            max_chain: 2,
+            ..expect
+        };
+        assert_eq!(
+            verify(&t, &jwks, &short),
+            Err(PeerTokenError::ChainTooLong(3))
+        );
+        assert!(verify(&t, &jwks, &expect).is_ok());
         // Another audience, and expiry.
         let mut other = person.clone();
         other["aud"] = json!("ordo-peer:hal");

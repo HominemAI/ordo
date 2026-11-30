@@ -2879,9 +2879,6 @@ warning naming it.
 (`grant_refused`):
 
 - `grant_matches_nothing`: a line no op of the program matches.
-- `grant_line_changes_nothing`: a line whose removal leaves the grant the
-  same. Usually a later line overrides every op it matches; also a `!` line
-  with nothing above it to take away.
 - `grant_pattern_invalid`: a `/…/` that is not a regex.
 - `grant_provider_not_identity_service`: `grant provider <name>` where
   `<name>` is not a sign-in connection to Ordo's identity service. A
@@ -2889,6 +2886,12 @@ warning naming it.
   its `ORDO_AUTH_<NAME>_ISSUER` is `ORDO_IDENTITY_ORIGIN`. A preset (Google,
   Microsoft) or any other issuer is an outside provider, where everything
   registered is anyone.
+
+**A warning, not a refusal** (owner, 2026-11-26):
+`grant_line_changes_nothing`, a line whose removal leaves the grant the
+same. Usually a later line overrides every op it matches; also a `!` line
+with nothing above it to take away. The plan and the apply name the line
+and go on. The likely cause is a typo or a wrong order.
 
 ---
 

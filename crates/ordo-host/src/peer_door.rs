@@ -59,14 +59,25 @@ use crate::identity_keys::{IdentityKeys, DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISS
 /// What the security record names as the op for a refusal the token gate
 /// decided, before any op is known.
 pub const PEER_GATE_OP: &str = "peer-gate";
-/// The most tokens the door remembers at once. A token lives
-/// `ORDO_IDENTITY_PEER_TOKEN_SECS` (300 by default).
-pub const MAX_REMEMBERED: usize = 4096;
+/// The most tokens the door remembers at once:
+/// `ORDO_PEER_DOOR_MAX_TOKENS`. A token lives `ORDO_IDENTITY_PEER_TOKEN_SECS`
+/// (300 by default). Only tokens the identity service signed are
+/// remembered; at the cap the door forgets the expired ones, then one
+/// refusal, then the admission that ends soonest, never all at once.
+pub const MAX_TOKENS_ENV: &str = "ORDO_PEER_DOOR_MAX_TOKENS";
+/// [`MAX_TOKENS_ENV`]'s default.
+pub const DEFAULT_MAX_TOKENS: u64 = 4096;
 /// How a setting is read: the process environment, or a test's map.
 pub type Settings = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// How far a holder's clock may sit behind the service's, for `iat`.
-pub const LEEWAY_SECS: u64 = 30;
+/// How far a holder's clock may sit behind the service's, for `iat`, in
+/// seconds: `ORDO_PEER_DOOR_LEEWAY_SECS`.
+pub const LEEWAY_SECS_ENV: &str = "ORDO_PEER_DOOR_LEEWAY_SECS";
+/// [`LEEWAY_SECS_ENV`]'s default.
+pub const DEFAULT_LEEWAY_SECS: u64 = 30;
+/// The longest chain of deployments a token this door takes may carry, the
+/// consumer included: `ORDO_PEER_MAX_CHAIN`.
+pub const MAX_CHAIN_ENV: &str = "ORDO_PEER_MAX_CHAIN";
 
 /// Where this deployment stands with the identity service, for peers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +91,12 @@ pub struct PeerSettings {
     /// The sign-in connection to Ordo's identity service: people are
     /// `oidc:<connection>:<sub>`, as a direct sign-in makes them.
     pub connection: String,
+    /// [`MAX_TOKENS_ENV`].
+    pub max_tokens: usize,
+    /// [`LEEWAY_SECS_ENV`].
+    pub leeway_secs: u64,
+    /// [`MAX_CHAIN_ENV`].
+    pub max_chain: usize,
 }
 
 impl PeerSettings {
@@ -123,11 +140,19 @@ impl PeerSettings {
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| DEFAULT_DEPLOYMENT.to_string());
+        let whole = |name, default, min, max| {
+            crate::peer_client::whole_setting(var, name, default, min, max).map_err(|why| {
+                format!("this deployment takes no calls from other deployments: {why}")
+            })
+        };
         Ok(PeerSettings {
             audience: peer_token::audience(&handle),
             handle,
             issuer,
             connection,
+            max_tokens: whole(MAX_TOKENS_ENV, DEFAULT_MAX_TOKENS, 16, 10_000_000)? as usize,
+            leeway_secs: whole(LEEWAY_SECS_ENV, DEFAULT_LEEWAY_SECS, 0, 600)?,
+            max_chain: whole(MAX_CHAIN_ENV, peer_token::DEFAULT_MAX_CHAIN as u64, 1, 64)? as usize,
         })
     }
 }
@@ -261,16 +286,34 @@ impl PeerDoor {
             .map(|(_, a)| a.clone())
     }
 
+    /// Remember what the gate decided for a token the identity service
+    /// signed. A token whose signature failed is never remembered: anyone
+    /// can make those, so they must not push out a caller's admission.
+    /// At [`MAX_TOKENS_ENV`] the door forgets the expired tokens, then one
+    /// refusal, then the admission that ends soonest; never all at once.
     fn remember(&self, token: &str, exp: u64, a: Admission) {
         let now = (self.now)();
+        let max = self
+            .settings
+            .as_ref()
+            .map(|s| s.max_tokens)
+            .unwrap_or(DEFAULT_MAX_TOKENS as usize)
+            .max(1);
+        let key = Self::key(token);
         let mut held = self.admitted.lock().expect("peer admissions");
-        if held.len() >= MAX_REMEMBERED {
+        if !held.contains_key(&key) && held.len() >= max {
             held.retain(|_, (e, _)| now < *e);
-            if held.len() >= MAX_REMEMBERED {
-                held.clear();
+            if held.len() >= max {
+                let first = held
+                    .iter()
+                    .min_by_key(|(_, (e, a))| (matches!(a, Admission::Caller { .. }), *e))
+                    .map(|(k, _)| *k);
+                if let Some(k) = first {
+                    held.remove(&k);
+                }
             }
         }
-        held.insert(Self::key(token), (exp, a));
+        held.insert(key, (exp, a));
     }
 
     /// The token gate's half: verify, check the chain, resolve the person,
@@ -289,14 +332,17 @@ impl PeerDoor {
         let settings = match &self.settings {
             Ok(s) => s,
             Err(why) => {
-                // Named only to a caller the service did sign for.
-                let why = self.keys.signature_holds(token).then(|| why.clone());
-                let a = Admission::Refused {
-                    decision: RecordedDecision::PeerTokenRefused,
-                    subject: Subject::Unverified,
-                    why,
-                };
-                self.remember(token, now + 60, a);
+                // Named only to a caller the service did sign for, and
+                // remembered only then: an unsigned token gets the uniform
+                // denial at `decide`, as one the gate never saw.
+                if self.keys.signature_holds(token) {
+                    let a = Admission::Refused {
+                        decision: RecordedDecision::PeerTokenRefused,
+                        subject: Subject::Unverified,
+                        why: Some(why.clone()),
+                    };
+                    self.remember(token, now + 60, a);
+                }
                 return ordo_api::TokenGate::Pass;
             }
         };
@@ -304,19 +350,24 @@ impl PeerDoor {
             issuer: &settings.issuer,
             audience: &settings.audience,
             now,
-            leeway_secs: LEEWAY_SECS,
+            leeway_secs: settings.leeway_secs,
+            max_chain: settings.max_chain,
         };
         let claims = match self.keys.verify_peer(token, &expect) {
             Ok(c) => c,
             Err(e) => {
-                let why = token_refusal(&e, settings);
+                // A signature that failed is not remembered: `decide` gives
+                // it the uniform denial, as a token the gate never saw.
+                let Some(why) = token_refusal(&e, settings) else {
+                    return ordo_api::TokenGate::Pass;
+                };
                 let a = Admission::Refused {
                     decision: RecordedDecision::PeerTokenRefused,
                     subject: Subject::Unverified,
-                    why,
+                    why: Some(why),
                 };
-                // Kept briefly: a token refused now is refused for good,
-                // except one whose key the door had not fetched yet.
+                // Kept briefly: a signed token refused now is refused for
+                // good.
                 self.remember(token, now + 60, a);
                 return ordo_api::TokenGate::Pass;
             }
@@ -658,11 +709,17 @@ fn token_refusal(e: &PeerTokenError, s: &PeerSettings) -> Option<String> {
         PeerTokenError::Expired(exp) => Some(format!(
             "the token expired at {exp}. Fix: exchange a new one"
         )),
-        PeerTokenError::NotYetValid => Some(
-            "the token was issued in the future by this deployment's clock. Fix: check the \
-             clocks of this deployment and the identity service"
-                .into(),
-        ),
+        PeerTokenError::NotYetValid => Some(format!(
+            "the token was issued in the future by this deployment's clock, past \
+             {LEEWAY_SECS_ENV} ({} seconds). Fix: check the clocks of this deployment and the \
+             identity service, or raise {LEEWAY_SECS_ENV}",
+            s.leeway_secs
+        )),
+        PeerTokenError::ChainTooLong(n) => Some(format!(
+            "the call passed through {n} deployments, and this deployment takes at most {} \
+             ({MAX_CHAIN_ENV}). Fix: break the chain of grants, or raise {MAX_CHAIN_ENV}",
+            s.max_chain
+        )),
     }
 }
 

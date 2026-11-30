@@ -21,7 +21,9 @@
 //!   calls addEntry"), and warns rather than refuses;
 //! - a call through the client succeeds end to end, as itself and on
 //!   behalf of a person; the holder still refuses what it does not grant,
-//!   and a chain passed on that loops back.
+//!   and a chain passed on that loops back;
+//! - the promotion gate holds a promoted version to the same check: an op
+//!   the target's holder never granted is refused by name, nothing stored.
 //!
 //! A regression looks like an apply that stores a version calling an op
 //! the holder does not grant, a holder change that breaks a consumer
@@ -1543,4 +1545,129 @@ async fn an_index_key_change_without_the_old_key_is_refused_naming_the_home_rese
     read_as_itself(&a)
         .await
         .expect("the new key signs after the reset");
+}
+
+// ─────────────────────────── the promotion gate ───────────────────────────
+
+/// A step before that answers one version, as `dev`'s door answers
+/// `std.deployment.versionSource`: the file, its identity, activated there,
+/// read by `ann`. Only the reading is stood in for; the gate, the holder
+/// and the identity service are real.
+async fn dev_answering(source: &str) -> String {
+    let program = Program::compile(source).expect("compiles");
+    let row = json!({
+        "env": "dev", "version": program.version, "source": source,
+        "sourceId": program.source_id, "codeHashes": {}, "activated": true,
+        "readBy": "ann",
+    });
+    let body = json!({ "rows": [row] }).to_string();
+    let app = axum::Router::new().route(
+        &format!("/op/{}", ordo_host::deploy_ops::VERSION_SOURCE),
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { (StatusCode::OK, body) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+fn dev_door(address: String) -> Option<ordo_host::environments::Door> {
+    Some(ordo_host::environments::Door {
+        address,
+        space: HOME.to_string(),
+        handle: Some("dev".to_string()),
+    })
+}
+
+/// Make `viewer` the staging step of a chain whose dev answers at `dev`.
+async fn as_staging(viewer: &Consumer, dev: String) {
+    let envs = ordo_host::environments::Environments::on(&viewer.pool);
+    for (i, name) in ["dev", "staging"].iter().enumerate() {
+        envs.register(name, Some(i as u32 + 1), "ann", "the chain", 100)
+            .await
+            .expect("registered");
+    }
+    envs.set_own("staging", "this is it").await.expect("own");
+    envs.set_door("dev", dev_door(dev), "where dev answers")
+        .await
+        .expect("door");
+}
+
+async fn promote(
+    viewer: &Consumer,
+    version: &str,
+) -> Result<ordo_host::promotion::Promoted, ordo_host::promotion::PromotionRefusal> {
+    ordo_host::promotion::promote(
+        &viewer.pool,
+        &SinglePool::new(viewer.pool.clone()),
+        ordo_host::promotion::PromoteRequest {
+            version,
+            credential: &ordo_host::promotion::SourceCredential::Person {
+                token: "dev-token".into(),
+            },
+            reason: "ready for staging",
+            activate: true,
+            peers: Some(&viewer.client),
+        },
+        "ann",
+        NOW,
+    )
+    .await
+}
+
+/// A promoted version is held to the target's holders as an apply is: one
+/// calling an op the holder never granted is refused by name and nothing is
+/// stored; a granted one lands and its use is recorded with the holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promotion_calling_an_op_the_holder_never_granted_is_refused_by_name() {
+    std::env::set_var(ordo_host::step_door::PLAIN_HTTP_ENV, "on");
+    let (ids, holder, viewer, _cookie) = stage("promote").await;
+    register(&ids, &viewer).await;
+
+    let bad = consumer_source("1.0.0", &["std.journal.list", "archiveEntry"]);
+    as_staging(&viewer, dev_answering(&bad).await).await;
+    let e = promote(&viewer, "1.0.0")
+        .await
+        .expect_err("archiveEntry is not granted");
+    let text = e.to_string();
+    assert!(text.starts_with("peer_refused: 1 problem"), "{text}");
+    assert!(
+        text.contains("peer_op_not_granted in `peer notes`: `archiveEntry` is not granted"),
+        "{text}"
+    );
+    assert!(viewer.stored().await.is_empty());
+    assert!(peer_ops::recorded(&holder.pool).await.unwrap().is_empty());
+    let promotions = viewer
+        .pool
+        .rows("SELECT 1 FROM \"$promotions\"")
+        .await
+        .map(|r| r.len())
+        .unwrap_or(0);
+    assert_eq!(promotions, 0, "no promotion is recorded");
+
+    // Granted: it lands, and the holder records what it calls.
+    let good = consumer_source("1.0.1", &["std.journal.list", "addEntry"]);
+    let dev = dev_answering(&good).await;
+    ordo_host::environments::Environments::on(&viewer.pool)
+        .set_door("dev", dev_door(dev), "where dev answers now")
+        .await
+        .expect("door");
+    let done = promote(&viewer, "1.0.1").await.expect("promoted");
+    assert!(
+        done.report
+            .notes
+            .iter()
+            .any(|n| n.contains("peer        notes: 2 op(s) granted")),
+        "{:#?}",
+        done.report.notes
+    );
+    assert_eq!(viewer.stored().await, ["1.0.1"]);
+    let uses = peer_ops::recorded(&holder.pool).await.unwrap();
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert_eq!(uses[0].version, "1.0.1");
 }

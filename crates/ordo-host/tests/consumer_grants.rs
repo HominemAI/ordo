@@ -9,9 +9,12 @@
 //! - The expanded list is stored with the version, and the next apply shows
 //!   what changed ("note_viewer gains addReaction, matches /add.*/").
 //! - Each refusal stops the apply before anything is stored, naming the
-//!   class and the fix: a pattern matching nothing, a line changing nothing,
-//!   a pattern that is not a regex, and a `grant provider` that is not a
-//!   sign-in connection to Ordo's identity service.
+//!   class and the fix: a pattern matching nothing, a pattern that is not a
+//!   regex, and a `grant provider` that is not a sign-in connection to
+//!   Ordo's identity service.
+//! - A line that changes nothing is a warning naming the line, in the plan
+//!   and the apply, and the version is stored (owner ruling 2026-11-26,
+//!   `federation-build-5-choices-from-steps` ask 4).
 //! - The plan (`std.deployment.plan`) shows each list, refuses what the apply
 //!   refuses, and names `ORDO_CONSUMER_<NAME>_CLIENT`: its value when set, a
 //!   warning when not.
@@ -29,8 +32,7 @@ use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::apply_op::{self, ApplyRefused, Report, Would};
 use ordo_host::consumer_grants::{
-    self as cg, Expanded, CHANGES_NOTHING, MATCHES_NOTHING, PATTERN_INVALID,
-    PROVIDER_NOT_IDENTITY_SERVICE,
+    self as cg, Expanded, MATCHES_NOTHING, PATTERN_INVALID, PROVIDER_NOT_IDENTITY_SERVICE,
 };
 use ordo_host::schema_apply::Program;
 
@@ -198,11 +200,6 @@ async fn each_broken_block_refuses_the_apply_by_name() {
             MATCHES_NOTHING,
             "Fix: name an op this program declares",
         ),
-        (
-            "grant v {\n  addNote\n  /add.*/\n}\n",
-            CHANGES_NOTHING,
-            "every op it matches is decided by a later line (line 5 `/add.*/`)",
-        ),
         ("grant v {\n  /(add/\n}\n", PATTERN_INVALID, "not a pattern"),
         (
             "grant provider hominem {\n  std.notes.get\n}\n",
@@ -232,6 +229,32 @@ async fn each_broken_block_refuses_the_apply_by_name() {
         .flatten();
     assert_eq!(active, None);
     assert!(cg::stored(&pool, "1.0.0").await.expect("reads").is_empty());
+}
+
+/// A line with no effect warns in the plan and the apply, naming the line,
+/// and the version is stored with its grant.
+#[tokio::test]
+async fn a_line_that_changes_nothing_is_a_warning_and_the_version_is_stored() {
+    let pool = fresh("ordo_cgrant_warn").await;
+    let block = "grant v {\n  !archiveNote\n  addNote\n  /add.*/\n}\n";
+    let overridden = "warning     grant_line_changes_nothing in `grant v`, line 5 `addNote`: \
+                      every op it matches is decided by a later line (line 6 `/add.*/`)";
+    let negation = "warning     grant_line_changes_nothing in `grant v`, line 4 `!archiveNote`: \
+                    none of the ops it matches is granted above it";
+
+    let p = apply_op::preview(&pool, &v1(block))
+        .await
+        .expect("previews");
+    assert!(matches!(p.would, Would::Create { .. }), "{:?}", p.would);
+    assert!(has(&p.notes, overridden), "{:#?}", p.notes);
+    assert!(has(&p.notes, negation), "{:#?}", p.notes);
+
+    let r = try_apply(&pool, &v1(block)).await.expect("applies");
+    assert!(has(&r.notes, overridden), "{:#?}", r.notes);
+    assert!(has(&r.notes, negation), "{:#?}", r.notes);
+    let stored = cg::stored(&pool, "1.0.0").await.expect("reads");
+    assert_eq!(stored.len(), 1, "{stored:#?}");
+    assert_eq!(stored[0].ops, ["addAdmin", "addNote"]);
 }
 
 #[tokio::test]

@@ -139,7 +139,7 @@ impl Service {
             }
         };
         no_extras(f)?;
-        let chain = chain_of(f, client)?;
+        let chain = chain_of(f, client, self.config().peer_max_chain)?;
         let now = self.now();
         let holder = match self.holder(client, audience).await {
             Ok(h) => h,
@@ -215,7 +215,7 @@ impl Service {
         let client = consumer.handle.as_str();
         let audience = need(f, "audience")?;
         no_extras(f)?;
-        let chain = chain_of(f, client)?;
+        let chain = chain_of(f, client, self.config().peer_max_chain)?;
         let holder = match self.holder(client, audience).await {
             Ok(h) => h,
             Err(e) => {
@@ -612,9 +612,16 @@ fn no_extras(f: &HashMap<String, String>) -> Result<(), IdentityError> {
 /// ([`CHAIN_PARAM`], when it sends one) with the consumer added last. The
 /// holder refuses a call whose chain already names it (G3), so a loop of
 /// grants between deployments ends at the first deployment it returns to.
-fn chain_of(f: &HashMap<String, String>, client: &str) -> Result<Vec<String>, IdentityError> {
+fn chain_of(
+    f: &HashMap<String, String>,
+    client: &str,
+    max: u64,
+) -> Result<Vec<String>, IdentityError> {
     let mut chain = match get(f, CHAIN_PARAM) {
-        Some(text) => peer_token::parse_chain(text).map_err(IdentityError::BadRequest)?,
+        Some(text) => {
+            peer_token::parse_chain(text, max as usize, crate::config::PEER_MAX_CHAIN_ENV)
+                .map_err(IdentityError::BadRequest)?
+        }
         None => Vec::new(),
     };
     chain.push(client.to_string());

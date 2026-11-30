@@ -130,7 +130,9 @@ All changes remain in PR #59.
   (`Encoding::Integer`, `crates/ordo-exec/src/export.rs`). Import passes that
   integer on as the value (`ScalarTy::Money(_)` with `Int`,
   `crates/ordo-exec/src/import.rs`), and the language reads it as whole units.
-- Not fixed here. The test stays failing as the evidence.
+- Fixed: the import spells money with `major_spelling` at the field's places.
+  Regression test: `money_round_trips_at_its_places_negative_and_whole_too`
+  in `crates/ordo-exec/tests/import.rs` (money(2), negatives, money).
 
 ## `ORDO_USAGE_LEDGER=on` is ignored
 

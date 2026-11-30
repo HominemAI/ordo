@@ -246,7 +246,7 @@ export function Tenants(props: { onSignedOut: () => void }) {
               {list.map((t) => (
                 <tr key={t.id}>
                   <th scope="row">
-                    <span className="tenant-name">{t.name}</span>
+                    <span className="tenant-name">{t.name || '(deleted)'}</span>
                     <span className="mono small muted tenant-id">{t.id}</span>
                     {t.yourRole && <span className="tag">you: {t.yourRole}</span>}
                   </th>

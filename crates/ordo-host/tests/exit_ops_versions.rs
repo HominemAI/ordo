@@ -108,6 +108,7 @@ async fn harness(stem: &str) -> H {
         stream: None,
         blobs: None,
         stores: None,
+        finish: None,
         now: Arc::new(|| NOW),
     };
     H {

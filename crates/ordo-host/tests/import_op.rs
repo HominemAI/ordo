@@ -232,6 +232,7 @@ async fn harness_with(db: &str, program: &str) -> Harness {
         stream: Some(Arc::new(ordo_secevent::Recorder::default())),
         blobs: None,
         stores: None,
+        finish: None,
         now: Arc::new(|| NOW),
     };
 

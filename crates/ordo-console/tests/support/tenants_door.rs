@@ -273,6 +273,7 @@ impl Tenants {
                 // As the door: the row stays, and says `deleted`.
                 if let Some(i) = find(&mut rows, space) {
                     rows[i]["status"] = json!("deleted");
+                    rows[i]["name"] = json!("");
                 }
                 Ok(vec![json!({"space": space, "deleted": true})])
             }

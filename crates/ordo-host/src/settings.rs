@@ -1909,6 +1909,18 @@ pub static REGISTRY: &[Setting] = &[
         r#"1024 to 67108864"#,
     ),
     s(
+        "ORDO_ERASED_DROP_AFTER_SECS",
+        "CORS and the door",
+        r#"60 s"#,
+        r#"0 to 86400"#,
+    ),
+    s(
+        "ORDO_ERASED_FINISH_SECS",
+        "CORS and the door",
+        r#"60 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
         "ORDO_TENANT_CATCHUP_SECS",
         "CORS and the door",
         r#"15 s"#,

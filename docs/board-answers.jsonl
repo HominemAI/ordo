@@ -1838,3 +1838,6 @@
 {"seq": 1840, "item": "versions-remainders-the-build-left-with", "ask": 8, "at": "2026-11-30", "status": "decided", "text": "Yes.", "source": "record", "read": true}
 {"seq": 1841, "item": "federation-build-5-choices-from-steps", "ask": 24, "at": "2026-11-30T08:34:00Z", "status": "open", "text": "team-? I don't comprehend", "source": "page", "read": true}
 {"seq": 1842, "item": "federation-build-5-choices-from-steps", "ask": 25, "at": "2026-11-30T08:36:17Z", "status": "open", "text": "This belongs to the identity service not the individual applications. Is this not the case? Maybe I am not understanding your ask.", "source": "page", "read": true}
+{"seq": 1843, "item": "federation-build-5-choices-from-steps", "ask": 24, "at": "2026-11-30T08:52:18Z", "status": "open", "text": "I want you to think reeealllly hard about that. realllly really hard. I think it should be obvious. Tell me what comes up", "source": "page", "read": true}
+{"seq": 1844, "item": "federation-build-5-choices-from-steps", "ask": 25, "at": "2026-11-30T08:52:47Z", "status": "open", "text": "Okay", "source": "page", "read": true}
+{"seq": 1845, "item": "federation-build-5-choices-from-steps", "ask": 25, "at": "2026-11-30", "status": "decided", "text": "Okay", "source": "record", "read": true}

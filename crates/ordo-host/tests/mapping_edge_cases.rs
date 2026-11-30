@@ -165,15 +165,8 @@ impl Node {
         self.try_write_by("p_ada", call).await
     }
 
-    /// A write as `caller`, the members row a guard names.
-    async fn write_by(&self, caller: &str, call: &str) {
-        self.try_write_by(caller, call)
-            .await
-            .unwrap_or_else(|e| panic!("{call}: {e}"));
-    }
-
-    /// A write as `caller`, its group on the space's durable chain, as a
-    /// deployment writes.
+    /// A write as `caller`, the members row a guard names, its group on the
+    /// space's durable chain, as a deployment writes.
     async fn chained_by(&self, caller: &str, call: &str) {
         self.exec
             .write_chained(

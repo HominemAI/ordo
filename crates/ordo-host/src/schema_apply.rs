@@ -8552,16 +8552,13 @@ impl Forwarded {
     }
 }
 
-/// How many tenant databases one walk works on at once. A slow database
-/// holds one of these, not the walk.
-pub const FORWARD_CONCURRENCY: usize = 8;
-
-/// How long one database gets before the walk leaves it and moves on. What
-/// it did not finish is retried by the catch-up
-/// ([`crate::tenant_forward`]).
-pub const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// Bring one target forward, bounded, and read back what it says it is at.
+///
+/// One database gets `evolve.forward_timeout_secs` before the walk leaves
+/// it and moves on; what it did not finish is retried by the catch-up
+/// ([`crate::tenant_forward`]). A walk works on
+/// `evolve.forward_concurrency` databases at once, so a slow one holds one
+/// of these, not the walk ([`crate::evolve_settings`]).
 pub async fn forward_target(
     target: ordo_exec::route::Target,
     registry: &Pool,
@@ -8571,8 +8568,9 @@ pub async fn forward_target(
 ) -> TenantApply {
     let outcome = match &target.pool {
         Ok(pool) => {
+            let settings = crate::evolve_settings::EvolveSettings::current();
             match tokio::time::timeout(
-                FORWARD_TIMEOUT,
+                settings.forward_timeout(),
                 bring_forward_from(pool, Some(registry), program, actor, op),
             )
             .await
@@ -8581,8 +8579,10 @@ pub async fn forward_target(
                 Err(_) => Err(ForwardRefused {
                     class: "timed_out",
                     why: format!(
-                        "no answer within {}s, so the walk moved on; it is retried",
-                        FORWARD_TIMEOUT.as_secs()
+                        "no answer within {}s, so the walk moved on; it is retried. A database \
+                         that needs longer: `ordo versions set {} <secs> --reason \"...\"`",
+                        settings.forward_timeout_secs,
+                        crate::evolve_settings::FORWARD_TIMEOUT_SETTING,
                     ),
                     transient: true,
                 }),
@@ -8653,7 +8653,7 @@ pub async fn apply_everywhere_except_default(
             .filter(|t| t.label != ordo_exec::route::DEFAULT_LABEL),
     )
     .map(|t| forward_target(t, registry, program, actor, op))
-    .buffer_unordered(FORWARD_CONCURRENCY)
+    .buffer_unordered(crate::evolve_settings::EvolveSettings::current().forward_concurrency)
     .collect::<Vec<_>>()
     .await;
     Ok(Forwarded { applied })

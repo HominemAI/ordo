@@ -82,6 +82,7 @@ pub mod enrolment;
 pub mod environments;
 pub mod every_tenant;
 pub mod evolve;
+pub mod evolve_settings;
 pub mod exit_ops;
 pub mod external_check;
 pub mod federation;

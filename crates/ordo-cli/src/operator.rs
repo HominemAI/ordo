@@ -3140,7 +3140,8 @@ const REHEARSALS_USAGE: &str =
 /// runs on staging, over clones; `accept` runs on production, which reads
 /// staging's signed rehearsal as you, with your own token for staging.
 /// `break-glass` runs on production when staging is down: the step's
-/// stored plan runs without a rehearsal for one hour, with your reason.
+/// stored plan runs without a rehearsal for `evolve.break_glass_secs` (1
+/// hour by default), with your reason.
 async fn rehearsals_cmd(flags: Flags) -> Outcome {
     let Some(sub) = flags.positional.first().cloned() else {
         return Outcome::usage(format!("{REHEARSALS_USAGE}\n"));
@@ -4500,19 +4501,35 @@ async fn versions_set(flags: Flags) -> Outcome {
         };
         return named_set(&flags, setting, value, reason).await;
     }
+    // The evolution machinery's numbers (owner, 2026-11-25).
+    if name.trim().starts_with("evolve.") {
+        let Some(setting) = ordo_host::evolve_settings::setting_name(&name) else {
+            return Outcome::usage(format!(
+                "`{name}` is not an evolution setting; there are {}\n",
+                ordo_host::evolve_settings::SETTINGS
+                    .map(|(n, ..)| n)
+                    .join(", ")
+            ));
+        };
+        return named_set(&flags, setting, value, reason).await;
+    }
     if name.trim() == ordo_host::dual_writes::SOAK_SETTING {
         return named_set(&flags, ordo_host::dual_writes::SOAK_SETTING, value, reason).await;
     }
     let Some(setting) = ordo_host::versions::VersionSetting::parse(&name) else {
         return Outcome::usage(format!(
             "`{name}` is not a version setting; there are {}, `soak.length`, the backfill \
-             settings {}, the window settings {} and the input caps {}\n",
+             settings {}, the window settings {}, the input caps {} and the evolution \
+             settings {}\n",
             ordo_host::versions::VersionSetting::ALL
                 .map(|s| format!("`{}`", s.command().trim_start_matches("ordo versions set ")))
                 .join(", "),
             ordo_host::backfill::SETTINGS.join(", "),
             ordo_host::windows::SETTINGS.map(|(n, ..)| n).join(", "),
-            ordo_host::input_caps::SETTINGS.map(|(n, ..)| n).join(", ")
+            ordo_host::input_caps::SETTINGS.map(|(n, ..)| n).join(", "),
+            ordo_host::evolve_settings::SETTINGS
+                .map(|(n, ..)| n)
+                .join(", ")
         ));
     };
     let host = match door_only(&flags) {

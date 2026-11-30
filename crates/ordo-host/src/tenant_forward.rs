@@ -351,7 +351,7 @@ impl CatchUp {
             Some(by_path) => Ok(by_path),
             None => {
                 tokio::time::timeout(
-                    sa::FORWARD_TIMEOUT,
+                    crate::evolve_settings::EvolveSettings::current().forward_timeout(),
                     sa::bring_forward_from(&pool, Some(&self.control), &program, ACTOR, OP),
                 )
                 .await
@@ -386,8 +386,9 @@ impl CatchUp {
                 Caught::Refused(why)
             }
             Err(_) => Caught::Waiting(format!(
-                "no answer within {}s",
-                sa::FORWARD_TIMEOUT.as_secs()
+                "no answer within {}s (`{}`)",
+                crate::evolve_settings::EvolveSettings::current().forward_timeout_secs,
+                crate::evolve_settings::FORWARD_TIMEOUT_SETTING,
             )),
         }
     }

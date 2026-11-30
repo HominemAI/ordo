@@ -1072,8 +1072,9 @@ Added by the review of 2026-11-23:
 ### 2.4 Every tenant database
 
 Today a transforming migration runs one database at a time with `--db`.
-`bring_forward` sends class A only, 8 at a time (`FORWARD_CONCURRENCY`),
-each under a 20-second timeout (`FORWARD_TIMEOUT`). With the pin:
+`bring_forward` sends class A only, 8 at a time (`evolve.forward_concurrency`),
+each under a 20-second timeout (`evolve.forward_timeout_secs`), both
+settings since 2026-11-30. With the pin:
 
 - the rollout (§3.5) picks which tenants move;
 - a **resumable backfill worker** runs each tenant's step in chunks, with a
@@ -1553,8 +1554,9 @@ What may change:
       stored plan: `break_glass_no_plan`, naming `ordo evolve`.
     - **The reason** is required. It is kept in `$rehearsal_break_glass`
       with the person, what staging's door said, the time and the end.
-    - **How long:** 1 hour (`BREAK_GLASS_SECS`, fixed). Then the gate
-      refuses the digest again.
+    - **How long:** 1 hour by default, the setting
+      `evolve.break_glass_secs` (60 to 86400 seconds, 2026-11-30). Then
+      the gate refuses the digest again.
     - **Audited and shown:** act `break-glass` on the deployment's stream,
       and `break-glass-refused` for each refused try. `ordo rehearsals
       list` shows each one, active or ended, with its reason.
@@ -2336,7 +2338,13 @@ Still open:
    have none in plaintext (D9).
 8. **Constants in code.** `schema_apply.rs` fixes `FORWARD_CONCURRENCY = 8`
    and `FORWARD_TIMEOUT = 20 s`, and `ordo apply` waits 300 seconds
-   (`ordo-cli/src/main.rs:127`). Each becomes a setting (§7).
+   (`ordo-cli/src/main.rs:127`). Each becomes a setting (§7). **Built
+   2026-11-30:** `evolve.forward_concurrency` and
+   `evolve.forward_timeout_secs`, with `evolve.load_wait_secs`,
+   `evolve.break_glass_secs` and `evolve.usage_window_days`
+   (`host/evolve_settings.rs`, `docs/settings.md`). The apply's wait was
+   already `--wait-secs` and `ORDO_APPLY_WAIT_SECS`. Test:
+   `input_caps.rs`, `the_evolution_numbers_are_settings`.
 9. **`ordo migrate --apply` runs only with `--direct`** (review
    2026-11-23). The owner ruled the CLI through the door on 2026-11-05 and
    kept `--direct` for 9 commands that must work with no server. A

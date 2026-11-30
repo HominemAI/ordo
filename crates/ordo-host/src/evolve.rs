@@ -433,15 +433,17 @@ impl std::fmt::Display for EvolveRefusal {
                  staging: `ordo rehearsals rehearse --from {from} --to {to} --clone <clone> \
                  --reason \"...\" --host <staging>`; then accept it here: `ordo rehearsals \
                  accept --from {from} --to {to}`. When staging is down, the deployment owner \
-                 may break glass for this step, for one hour: `ordo rehearsals break-glass \
-                 --from {from} --to {to} --reason \"...\"`. To promote from dev with no \
-                 staging, set promotion.skip_staging: `ordo environments set skip-staging on \
-                 --reason \"...\"`",
+                 may break glass for this step, for {bg} seconds (`{bg_setting}`): `ordo \
+                 rehearsals break-glass --from {from} --to {to} --reason \"...\"`. To promote \
+                 from dev with no staging, set promotion.skip_staging: `ordo environments set \
+                 skip-staging on --reason \"...\"`",
                 if signed.is_empty() {
                     String::new()
                 } else {
                     format!(" (accepted: {})", signed.join(", "))
-                }
+                },
+                bg = crate::evolve_settings::EvolveSettings::current().break_glass_secs,
+                bg_setting = crate::evolve_settings::BREAK_GLASS_SETTING,
             ),
         }
     }

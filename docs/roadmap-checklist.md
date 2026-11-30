@@ -13017,7 +13017,7 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       a stored plan. Ruled 2026-10-01: a plan with errors is refused, and
       `ordo plan` writes a committable receipt beside the sources.
       `plan-evolution-plans.md` §3.1 to §3.3. Board: `evolution-plans`.
-      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Not built:** backfill functions, and option expressions beyond `--places` (board `versions-remainders-the-build-left-with`).
+      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Built:** one-way backfill function fills (`schema_apply.rs`, `functions.rs`). **Not built:** a tenant move with a backfill function, its reverse, and one as a split mapping (plan owed, owner 2026-11-29), and option expressions beyond `--places` (board `versions-remainders-the-build-left-with`).
 - [x] **27b · Keep every artifact and plan; the app developer may prune.**
       Ruled 2026-10-01. A pruning setting, off by default, and step-by-step
       replay for a lagging tenant. §3.4. Board: `evolution-plans`.

@@ -2286,6 +2286,8 @@ pub(crate) async fn expand_step(
     }
     // Past staging, only a digest staging signed runs (§3.2, 12b).
     crate::rehearsals::require_rehearsed(registry, plan).await?;
+    // The step's digest, for what its run records outside the digest.
+    options.step = Some(plan.digest.clone());
     // A unique or a check the step holds to its close stays held on a run
     // again, which finds the new columns there and no backfill (11b part 4).
     options.held = held_of(&again.receipt)

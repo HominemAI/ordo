@@ -703,6 +703,11 @@ pub struct Choices {
     /// written: a row is in the first rule whose condition it meets. Each
     /// rule's entity and link are in [`Choices::correspond`] too.
     pub rules: Vec<CorrespondRule>,
+    /// The stored step's digest, set by its run (`crate::evolve`). An
+    /// entity split records it in `$renames`, a system statement outside
+    /// the digest, so each grant its mirror copies is logged with the
+    /// step's actor (owner, 2026-11-29). Never stated; not in the options.
+    pub step: Option<String>,
 }
 
 /// **A named correspondence rule** (`forward-gaps` ask 7, owner: *"dev
@@ -5103,6 +5108,9 @@ fn split_entity_steps(
     // copies each grant on the whole to the part.
     if let Some(a) = &access {
         shape["access"] = a.to_json();
+        if let Some(step) = &choices.step {
+            shape["step"] = step.as_str().into();
+        }
     }
     let shape = shape.to_string();
     let mut out: Vec<Step> = [

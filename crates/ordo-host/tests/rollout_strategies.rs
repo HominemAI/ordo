@@ -673,8 +673,8 @@ async fn the_least_used_and_the_most_rows_move_first() {
             "0.2.0",
             &StartOptions {
                 strategy: Some(Strategy::Query),
-                query: Some("requests30d is not null".into()),
-                order: Some("requests30d asc".into()),
+                query: Some("requests is not null".into()),
+                order: Some("requests asc".into()),
                 canary_wait: Some(0),
                 // No calls reach these tenants here: a quiet first stage passes.
                 health_min_calls: Some(0),

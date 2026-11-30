@@ -2002,13 +2002,13 @@ partners, health by error rate, the alert channel.
 - Fact names are lowerCamel, as every Ordo name is: `createdAt`,
   `ageDays`, `ownDatabase`. The first build's snake_case names did not
   parse in a condition.
-- **Usage**: `requests30d` (the usage ledger's requests, `$usage_replica`)
-  and `writes30d` (the rollup's writes, `$usage`), over the last 30 days.
+- **Usage**: `requests` (the usage ledger's requests, `$usage_replica`)
+  and `writes` (the rollup's writes, `$usage`), over `evolve.usage_window_days`, 30 by default. Named `requests30d` and `writes30d` until 2026-11-30.
   No value when the ledger was never on.
 - **Rows**: `rows.<entity>`, the tenant's rows of an entity of the version
   rolled out. Another entity is refused naming the ones there are.
 - **A limit**: `rollout.limit`, `--limit`. "The 5 least used" is `--query
-  true --order "requests30d asc" --limit 5`.
+  true --order "requests asc" --limit 5`.
 - **Tenants with their own database**: `members` and `rows.<entity>` are
   counted there, and their grants and members make share partners. The
   rollout client reaches them through the deployment's resolver

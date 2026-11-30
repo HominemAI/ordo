@@ -17,8 +17,8 @@ ordo rollout start <version> [--strategy rolling|all|canary|group|query] [--batc
     start a rollout of a stored version. One runs at a time. canary, group and query move
     a first stage, then the rest once it has been healthy for --canary-wait, with at least
     --health-min-calls calls; fewer pause it. A query reads
-    the tenant facts: tenant, name, version, createdAt, ageDays, members, requests30d,
-    writes30d, personal, ownDatabase, paused, and rows.<entity>. --limit keeps the first n:
+    the tenant facts: tenant, name, version, createdAt, ageDays, members, requests,
+    writes, personal, ownDatabase, paused, and rows.<entity>. --limit keeps the first n:
     --query true --order \"requests_30d asc\" --limit 5 moves the 5 least used first.
 ordo rollout status [--id <n>]
     the open rollout, or the newest, and where each tenant stands.

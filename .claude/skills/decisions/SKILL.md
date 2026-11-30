@@ -99,7 +99,7 @@ counted from the tasks.
 ruling is recorded on the task, the page shows the answer in place of the box
 and only the comment stays open. To ask one ask again and leave the rest closed,
 `reask <id> <n>` with the new `ask:` and `suggest:` on stdin; a number past
-the last adds an ask. `task --update <id>` reopens every ask. An `ask:` is always a question: a task that needs nothing
+the last adds an ask. `task --update <id>` opens only the asks whose question is new or reworded; every other answer stays closed. An `ask:` is always a question: a task that needs nothing
 from the owner has no asks, and notes go in `explain:` or `detail:`.
 
 **Write for a tired reader.** The owner reads the board at night (2026-09-29:
@@ -176,8 +176,9 @@ suggest: ...
 END
 ```
 
-Parts left out are kept. Asks are replaced as a set: give all of them or none. The task is marked `Yours`, its earlier answers stay
-in its history, and it shows under Needs me until the owner answers again.
+Parts left out are kept. Asks are replaced as a set: give all of them or none. Each ask is answered on its own, so only an ask
+whose question is new or reworded opens; an unchanged ask keeps its answer closed, and context alone opens nothing (owner,
+2026-11-30). When an ask opens, the task is marked `Yours` and shows under Needs me until the owner answers it.
 
 **2b. It does not exist: create it and flag it.**
 

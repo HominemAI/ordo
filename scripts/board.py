@@ -850,6 +850,11 @@ def cmd_similar(con, a):
     print("if one of these is the task: `task --update <id>`. If none is: `task \"<title>\"`.")
 
 
+def same_question(text):
+    """An ask's question as compared on update: tags and spacing ignored."""
+    return " ".join(html.unescape(TAG.sub("", text)).split())
+
+
 def reask(con, a, f):
     """Put an existing row to the owner again, with whatever was rewritten."""
     with write(con):
@@ -862,18 +867,34 @@ def reask(con, a, f):
             f["sub"] = a.sub
         if a.ref != "new":
             f["ref"] = a.ref
-        top = con.execute("select coalesce(max(seq),0) from answers").fetchone()[0]
-        f.update(status_cls="warn", status="Yours", decided="", asked_after=top)
+        asks = f.pop("asks", None)
+        # Each ask is answered on its own, so only a new or reworded ask
+        # opens; an ask whose question is unchanged keeps its answer closed
+        # (owner, 2026-11-30). Context alone opens nothing.
+        opened = []
+        if asks is not None:
+            top = con.execute("select coalesce(max(seq),0) from answers").fetchone()[0]
+            old = {same_question(x["text"]): x for x in json.loads(r["asks"])}
+            for n, ask in enumerate(asks, 1):
+                same = old.get(same_question(ask["text"]))
+                if same is not None:
+                    if "after" in same:
+                        ask["after"] = same["after"]
+                else:
+                    ask["after"] = max(top, r["asked_after"])
+                    opened.append(n)
+            set_asks(con, a.update, asks)
+        if opened:
+            f.update(status_cls="warn", status="Yours", decided="", work="waiting")
         if a.future:
             con.execute("update items set future=1 where id=?", (a.update,))
-        asks = f.pop("asks", None)
-        if asks is not None:
-            set_asks(con, a.update, asks)
         for k, v in f.items():
             con.execute(f"update items set {k}=? where id=?", (v, a.update))
     index(con, a.update)
     was = f"was {r['status']}" + (", decided" if r["decided"].strip() else "")
-    print(f"updated {a.update} and put it to the owner again ({was}); "
+    again = (f"and put ask {', '.join(map(str, opened))} to the owner again ({was})" if opened
+             else "and kept every answer closed")
+    print(f"updated {a.update} {again}; "
           f"rewrote: {', '.join([k for k in f if k in TEXT and k != 'decided'] + ([f'{len(asks)} asks'] if asks else [])) or 'nothing'}")
 
 

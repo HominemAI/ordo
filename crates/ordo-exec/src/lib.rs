@@ -3190,8 +3190,14 @@ impl Executor {
                 // **An entity split's dual writes**: the part kept current
                 // from the whole by the version before, the whole's moved
                 // columns from the part by the version after, in this
-                // transaction, until the split's soak closes.
+                // transaction, until the split's soak closes. The grants
+                // the mirror copied go on the log after this write's group.
+                let mut mirrored_grants = Vec::new();
                 if let (false, Some(group)) = (splits.is_empty(), scratch.pending()) {
+                    let at = group
+                        .commands
+                        .first()
+                        .map_or(ordo_commandlog::Timestamp(0), |c| c.at);
                     let (deleted, written): (Vec<_>, Vec<_>) = group
                         .commands
                         .iter()
@@ -3214,7 +3220,7 @@ impl Executor {
                             }
                         })
                         .collect();
-                    if let Err(e) = overlay::apply_splits(
+                    match overlay::apply_splits(
                         &tx,
                         &self.space.0,
                         &splits,
@@ -3222,15 +3228,23 @@ impl Executor {
                         &pairs(&deleted),
                         &links,
                         &capture,
+                        at,
                     )
                     .await
                     {
-                        let _ = tx.rollback().await;
-                        return Err(match e {
-                            overlay::OverlayError::Refused(r) => ExecFail::Compile(r.to_string()),
-                            overlay::OverlayError::Duplicate(d) => ExecFail::Compile(d.to_string()),
-                            overlay::OverlayError::Pool(p) => ExecFail::Pool(p),
-                        });
+                        Ok(groups) => mirrored_grants = groups,
+                        Err(e) => {
+                            let _ = tx.rollback().await;
+                            return Err(match e {
+                                overlay::OverlayError::Refused(r) => {
+                                    ExecFail::Compile(r.to_string())
+                                }
+                                overlay::OverlayError::Duplicate(d) => {
+                                    ExecFail::Compile(d.to_string())
+                                }
+                                overlay::OverlayError::Pool(p) => ExecFail::Pool(p),
+                            });
+                        }
                     }
                 }
                 // **A move through a link that is not unique**: each group
@@ -3403,6 +3417,20 @@ impl Executor {
                             }
                             other => ExecFail::Compile(format!("log_append_failed: {other}")),
                         });
+                    }
+                    // The grants a split's mirror copied, changed or
+                    // revoked, each on the log as a grant is, the actor
+                    // naming the step (owner, 2026-11-29).
+                    for g in &mirrored_grants {
+                        if let Err(e) = tx.append_group(g).await {
+                            let _ = tx.rollback().await;
+                            return Err(match e {
+                                ordo_commandlog::AppendError::Retryable(m) => {
+                                    ExecFail::Pool(PoolError::Serialization(m.into()))
+                                }
+                                other => ExecFail::Compile(format!("log_append_failed: {other}")),
+                            });
+                        }
                     }
                 }
                 tx.commit().await.map_err(ExecFail::Pool)?;

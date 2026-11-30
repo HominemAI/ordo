@@ -259,3 +259,65 @@ async fn the_query_cap_is_a_setting() {
     set(&ops, "limits.query_chars", None).await.unwrap();
     names(&query(2_001).await.unwrap_err(), "limits.query_chars");
 }
+
+/// **The evolution machinery's numbers are settings** (owner, 2026-11-25:
+/// *"Not number should be hard coded"*; plan §6 conflict 8). Each of
+/// `evolve.forward_concurrency`, `evolve.forward_timeout_secs`,
+/// `evolve.load_wait_secs`, `evolve.break_glass_secs` and
+/// `evolve.usage_window_days` defaults to the constant it replaced, is
+/// refused out of range naming itself and the command, is in force once
+/// set, is read back on `std.deployment.versionSettings`, and clears to
+/// its default.
+///
+/// A regression looks like a value set and not in force, or a refusal that
+/// names no setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_evolution_numbers_are_settings() {
+    use ordo_host::evolve_settings::{self as es, EvolveSettings};
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (pool, ops) = deployment("ordo_caps_evolve").await;
+    assert_eq!(es::refresh(&pool).await.unwrap(), EvolveSettings::default());
+    for (setting, bad) in [
+        (es::FORWARD_CONCURRENCY_SETTING, "0"),
+        (es::FORWARD_TIMEOUT_SETTING, "soon"),
+        (es::LOAD_WAIT_SETTING, "-1"),
+        (es::BREAK_GLASS_SETTING, "10"),
+        (es::USAGE_WINDOW_SETTING, "99999"),
+    ] {
+        let e = set(&ops, setting, Some(bad)).await.unwrap_err();
+        names(&e, setting);
+        assert!(e.message.contains("ordo versions set"), "{}", e.message);
+    }
+    let e = set(&ops, "evolve.nope", Some("5")).await.unwrap_err();
+    names(&e, es::FORWARD_CONCURRENCY_SETTING);
+
+    for (setting, value) in [
+        (es::FORWARD_CONCURRENCY_SETTING, "3"),
+        (es::FORWARD_TIMEOUT_SETTING, "45"),
+        (es::LOAD_WAIT_SETTING, "0"),
+        (es::BREAK_GLASS_SETTING, "600"),
+        (es::USAGE_WINDOW_SETTING, "7"),
+    ] {
+        set(&ops, setting, Some(value)).await.unwrap();
+    }
+    let now = EvolveSettings::current();
+    assert_eq!(now.forward_concurrency, 3);
+    assert_eq!(now.forward_timeout(), std::time::Duration::from_secs(45));
+    assert_eq!(now.load_wait(), std::time::Duration::ZERO);
+    assert_eq!(now.break_glass_secs, 600);
+    assert_eq!(now.usage_window_secs(), 7 * 86_400);
+    let read = door(&ops, deploy_ops::VERSION_SETTINGS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        read.rows[0]["evolve"]["breakGlassSecs"], 600,
+        "{:?}",
+        read.rows
+    );
+    assert_eq!(read.rows[0]["evolve"]["forwardConcurrency"], 3);
+
+    for (setting, ..) in es::SETTINGS {
+        set(&ops, setting, None).await.unwrap();
+    }
+    assert_eq!(EvolveSettings::current(), EvolveSettings::default());
+}

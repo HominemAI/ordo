@@ -309,12 +309,12 @@ pub const FACTS: [(&str, FactTy, &str); 11] = [
     ("ageDays", FactTy::Int, "whole days since it was made"),
     ("members", FactTy::Int, "its members"),
     (
-        "requests30d",
+        "requests",
         FactTy::Int,
         "requests served in the last 30 days, from the usage ledger",
     ),
     (
-        "writes30d",
+        "writes",
         FactTy::Int,
         "writes in the last 30 days, from the usage rollup",
     ),
@@ -326,7 +326,9 @@ pub const FACTS: [(&str, FactTy, &str); 11] = [
 /// `rows.<entity>`: how many rows of that entity the tenant holds.
 pub const ROWS_PREFIX: &str = "rows";
 
-/// The window the usage facts cover.
+/// The window the usage facts cover, by default: 30 days. The setting
+/// `evolve.usage_window_days` ([`crate::evolve_settings`]) changes it;
+/// the facts `requests` and `writes` cover that window (owner, 2026-11-30: no number in a name).
 pub const USAGE_WINDOW_SECS: u64 = 30 * 86_400;
 
 fn fact_ty(name: &str) -> Option<(&'static str, FactTy)> {
@@ -402,7 +404,7 @@ impl Needs {
     fn note(&mut self, fact: &str) {
         match fact {
             "members" => self.members = true,
-            "requests30d" | "writes30d" => self.usage = true,
+            "requests" | "writes" => self.usage = true,
             f => {
                 if let Some(e) = f.strip_prefix("rows.") {
                     self.rows.insert(e.to_string());
@@ -768,9 +770,10 @@ pub async fn facts(
         );
     }
     if needs.usage {
-        let since = now.saturating_sub(USAGE_WINDOW_SECS);
+        let since = now
+            .saturating_sub(crate::evolve_settings::EvolveSettings::current().usage_window_secs());
         shared.insert(
-            "requests30d".into(),
+            "requests".into(),
             counts_by_space(
                 pool,
                 &format!(
@@ -782,7 +785,7 @@ pub async fn facts(
             .await?,
         );
         shared.insert(
-            "writes30d".into(),
+            "writes".into(),
             counts_by_space(
                 pool,
                 &format!(
@@ -925,10 +928,7 @@ mod tests {
             "d" => Some(40),
             _ => None,
         };
-        values.insert(
-            "requests30d".into(),
-            used.map(Fact::Int).unwrap_or(Fact::Null),
-        );
+        values.insert("requests".into(), used.map(Fact::Int).unwrap_or(Fact::Null));
         values.insert("rows.task".into(), Fact::Int(id.len() as i64 * 7));
         Facts {
             tenant: id.into(),
@@ -954,7 +954,7 @@ mod tests {
         let q = Query::parse("version != \"0.2.0\"", None).unwrap();
         assert_eq!(q.select(all.clone()), ["a", "b", "c", "d"]);
         // "The 2 least used": an order and a limit. Never counted sorts last.
-        let q = Query::parse("true", Some("requests30d asc"))
+        let q = Query::parse("true", Some("requests asc"))
             .unwrap()
             .limited(Some(2));
         assert!(q.needs().usage);

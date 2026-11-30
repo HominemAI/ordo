@@ -521,7 +521,7 @@ async fn blob_gate(
     // close the file door as it closes the op door: the file of a row is the
     // row. Without this a revoked link would still serve every file it was
     // ever given.
-    match state.access.token_gate(token).await {
+    match state.access.token_gate_for(token, &op).await {
         TokenGate::Pass => {}
         TokenGate::Busy => return Err(ApiError::server_busy().with_op(&op)),
         TokenGate::ShareNotLive => return Err(denied_after_check(&op, Some(token))),
@@ -1033,7 +1033,7 @@ pub(crate) async fn token_refusal(
     name: &str,
 ) -> Option<ApiError> {
     let token = bearer(headers)?;
-    match state.access.token_gate(token).await {
+    match state.access.token_gate_for(token, name).await {
         TokenGate::Busy => Some(ApiError::server_busy().with_op(name)),
         TokenGate::ShareNotLive => Some(denied_after_check(name, Some(token))),
         TokenGate::DelegationNotLive => Some(ApiError::new(

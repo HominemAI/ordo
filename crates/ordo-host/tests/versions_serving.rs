@@ -633,6 +633,60 @@ async fn a_database_not_in_its_versions_shape_is_closed_naming_the_fix() {
     );
 }
 
+/// **A restored tenant is served the restored shape with no restart**
+/// (audit fix, 2026-11-30). The twin is pinned to v3 while its database
+/// holds `tags`, so this node caches its fit. Its database is restored to
+/// one without `tags`, and the pin follows the data to v1, a new epoch: it
+/// is served on v1. Pinned to v3 again, a new epoch, it is closed naming
+/// `tags`, as if the node had never seen it fit.
+///
+/// A regression looks like the twin served on v3 after the restore: the
+/// node kept the fit it learned before, with no table for `tags`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_tenant_is_served_the_restored_shape_with_no_restart() {
+    let db = "ordo_vserve_restored";
+    let h = harness(db).await;
+    let f3 = Fixture::from_source(&format!("{FIXTURE}\n{NOTES_V3}"), SEED).expect("v3");
+    let tags = ordo_schema::ddl::create_table(f3.schema.native("tags").expect("tags"))
+        .expect("the tags table");
+    let keys = h.deployment.current().fixture.keys.clone();
+    let v3 = deploy::verify_embedded_pinned(
+        f3,
+        &h.pool,
+        &cfg(db),
+        keys,
+        ordo_conformance::fixture_space(),
+        "v3",
+    )
+    .await
+    .expect("v3 gates in its shadow");
+    h.deployment.install(v3);
+    let pg = Pg::named(db);
+    pg.exec(&tags).expect("the twin's database holds tags");
+    h.deployment.note_pin(TWIN, "v3", 1, 0);
+    assert_eq!(list(&h, TWIN, TWIN_OWNER).await.len(), 0, "served on v3");
+
+    // The restore: the database no longer holds `tags`, and the pin
+    // follows the data to v1 under a new epoch, as `restore_pin` moves it
+    // and the pin stream brings it here.
+    pg.exec("DROP TABLE tags").expect("restored without tags");
+    h.deployment.note_pin(TWIN, "v1", 2, 0);
+    assert_eq!(list(&h, TWIN, TWIN_OWNER).await.len(), 0, "served on v1");
+
+    // Pinned to v3 again: the fit is asked again, and refused by name.
+    h.deployment.note_pin(TWIN, "v3", 3, 0);
+    let (st, body) = call(&h, Method::GET, "std.memos.list", TWIN, TWIN_OWNER, None).await;
+    assert_eq!(st, 503, "the node kept a fit the restore took: {body}");
+    let why = h
+        .spaces
+        .quarantined()
+        .into_iter()
+        .find(|(s, _)| s == TWIN)
+        .map(|(_, w)| w)
+        .expect("held, with a reason");
+    assert!(why.contains("`v3`") && why.contains("tags"), "{why}");
+}
+
 // ── the pin stream, over a real registry ─────────────────────────────────
 
 const V010: &str = "domain tasks @ 0.1.0

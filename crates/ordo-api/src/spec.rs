@@ -937,6 +937,15 @@ pub trait AccessChecker: Send + Sync {
         TokenGate::Pass
     }
 
+    /// [`Self::token_gate`], told the op the call names when the door knows
+    /// it (empty when it does not). Only a gate whose work depends on the
+    /// op uses it: another deployment's token on behalf of a person makes
+    /// that person's record here only for an op its grant covers (owner,
+    /// 2026-11-30). The default asks [`Self::token_gate`].
+    async fn token_gate_for(&self, token: &str, _op: &str) -> TokenGate {
+        self.token_gate(token).await
+    }
+
     /// Whether `token` is one this deployment issued: it verifies, whatever
     /// it may or may not be allowed to do.
     ///

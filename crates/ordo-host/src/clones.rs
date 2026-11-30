@@ -1314,6 +1314,10 @@ pub struct CloneInRequest<'a> {
     /// The new tenant's name here. [`default_name`] when left out.
     pub name: Option<&'a str>,
     pub reason: &'a str,
+    /// This deployment's client for other deployments' doors, when it has
+    /// one: a version that comes down with the clone has its `peer` blocks
+    /// checked through it, as a promotion does.
+    pub peers: Option<&'a crate::peer_client::PeerClient>,
 }
 
 /// One clone this deployment holds.
@@ -1529,6 +1533,7 @@ pub async fn clone_in(
                     token: req.token.to_string(),
                 },
                 &format!("with the clone of {}: {reason}", out.tenant),
+                req.peers,
                 actor,
                 at,
             )
@@ -2160,6 +2165,7 @@ impl CloneOps {
                         token: text(bound, "fromToken").unwrap_or_default(),
                         name: text(bound, "name"),
                         reason,
+                        peers: ops.peer_client.get().map(|c| c.as_ref()),
                     },
                     caller,
                     now,

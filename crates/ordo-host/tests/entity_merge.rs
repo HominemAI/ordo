@@ -236,6 +236,36 @@ fn has(errs: &[(String, String)], class: &str, text: &str) -> bool {
     errs.iter().any(|(c, w)| c == class && w.contains(text))
 }
 
+/// **A move out of an entity with `acl` is refused, naming the fix**
+/// (`move_acl`). Its rows' access would not follow the values into
+/// `person`, so the render refuses the merge and says to drop `acl` from
+/// `address` in a version before this one. Nothing is stored.
+///
+/// A regression looks like a merge stored from an entity with `acl`, whose
+/// grants would be lost, or a refusal that names no fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_out_of_an_entity_with_acl_is_refused_naming_the_fix() {
+    let x = parts_with(LINK, &format!("{ADDRESS}  acl (read, write, admin)\n"));
+    let (_pg, pool) = deployment("ordo_merge_acl", &x, &merged()).await;
+    let errs = errors_of(
+        render(&pool, "1.1.0", &options("address.person", false))
+            .await
+            .expect_err("a move out of an entity with acl"),
+    );
+    assert!(
+        has(&errs, "move_acl", "drop `acl` and the tree from `address`"),
+        "{errs:?}"
+    );
+    assert!(
+        evolve::Plans::on(&pool)
+            .latest("1.0.0", "1.1.0")
+            .await
+            .expect("reads")
+            .is_none(),
+        "nothing is stored"
+    );
+}
+
 /// **The render refuses what it cannot decide, naming the fix.** With no
 /// rule it names `--correspond address.person`; a stray rule, a rule naming
 /// a field that is no link, a link that is not unique, a field moved as it

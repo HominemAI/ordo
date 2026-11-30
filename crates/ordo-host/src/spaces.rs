@@ -414,10 +414,12 @@ pub struct Spaces {
     paused: Mutex<BTreeMap<String, crate::pause::PauseRecord>>,
     /// What a paused tenant answers, per reason: the app developer's setting.
     pause_answers: Mutex<crate::pause::PauseAnswers>,
-    /// `(space, version)` pairs whose database passed the shape
-    /// fingerprint on this node (§1.4 step 6). Asked once per pair per
-    /// process, like continuity.
-    fits: Mutex<HashSet<(String, String)>>,
+    /// `(space, version, pin epoch)` whose database passed the shape
+    /// fingerprint on this node (§1.4 step 6). Asked once per pin: every
+    /// pin move raises the epoch, a restore's and a move's close among
+    /// them, so a node never keeps a fit its database may have lost
+    /// ([`Spaces::forget_shape`]).
+    fits: Mutex<HashSet<(String, String, i64)>>,
     /// `(space, version, pin epoch)` whose kept blind indexes were asked
     /// about on this node ([`Spaces::kept_indexes`]).
     kept: Mutex<HashSet<(String, String, i64)>>,
@@ -689,7 +691,7 @@ impl Spaces {
         // A tenant pinned to a version other than the active one: its
         // database must be that version's shape. Asked once per node.
         if live.version != self.deployment.current().version {
-            if let Err(reason) = self.fits(space, &pool, &live).await {
+            if let Err(reason) = self.fits(space, &pool, &live, epoch).await {
                 let refusal = SpaceRefusal::Unfit {
                     space: space.to_string(),
                     version: live.version.clone(),
@@ -1133,7 +1135,7 @@ impl Spaces {
 
     /// **The shape fingerprint** (§1.4 step 6): does this tenant's
     /// database hold everything `live` declares? Read once per `(space,
-    /// version)` per node. The database's own `$migrations` naming the
+    /// version, pin epoch)` per node. The database's own `$migrations` naming the
     /// version is enough; otherwise its tables are read and diffed against
     /// the version's schema, with no prior, so a column the database holds
     /// and the version does not is never a difference.
@@ -1142,8 +1144,14 @@ impl Spaces {
     /// not know and that has no default. A version's inserts would fail on
     /// it. An additive change never adds one (`plan-schema-evolution.md`
     /// §5, class A); a transforming one is a move (increments 7 and 11).
-    async fn fits(&self, space: &str, pool: &Pool, live: &Loaded) -> Result<(), String> {
-        let key = (space.to_string(), live.version.clone());
+    async fn fits(
+        &self,
+        space: &str,
+        pool: &Pool,
+        live: &Loaded,
+        epoch: Option<i64>,
+    ) -> Result<(), String> {
+        let key = (space.to_string(), live.version.clone(), epoch.unwrap_or(-1));
         if self.fits.lock().expect("fit cache").contains(&key) {
             return Ok(());
         }
@@ -1299,11 +1307,37 @@ impl Spaces {
         Ok(())
     }
 
+    /// **Forget what this node learned of `space`'s database**: its shape
+    /// fits and its kept blind indexes, asked again on its next request.
+    /// Every pin move raises the epoch those answers are keyed by, so
+    /// another node asks again on its own. This drops them at once on the
+    /// node that moved the pin, restored the database, pruned it or closed
+    /// its move.
+    pub fn forget_shape(&self, space: &str) {
+        self.fits
+            .lock()
+            .expect("fit cache")
+            .retain(|(s, _, _)| s != space);
+        self.kept
+            .lock()
+            .expect("kept cache")
+            .retain(|(s, _, _)| s != space);
+    }
+
+    /// [`Spaces::forget_shape`] for every tenant: a prune changes
+    /// databases several tenants may share.
+    pub fn forget_shapes(&self) {
+        self.fits.lock().expect("fit cache").clear();
+        self.kept.lock().expect("kept cache").clear();
+    }
+
     /// Read one tenant's pin from the control database again and take it.
     /// The door calls this when a write was refused because the pin moved
     /// ([`ordo_exec::PoolError::PinMoved`]). Whether the pin this node
-    /// holds changed.
+    /// holds changed. What this node learned of the tenant's database is
+    /// forgotten first ([`Spaces::forget_shape`]).
     pub async fn reload_pin(&self, space: &str) -> bool {
+        self.forget_shape(space);
         // The tenant's move with dual writes rides its pin (increment 11a):
         // read first, so a write under the new pin carries its overlay.
         match crate::versions::Versions::on(self.witness.pool())

@@ -1311,6 +1311,7 @@ pub async fn execute(
                 .map_err(|e| e.to_exec_error("the window settings could not be read"))?
                 .to_json();
             row["limits"] = crate::input_caps::InputCaps::current().to_json();
+            row["evolve"] = crate::evolve_settings::EvolveSettings::current().to_json();
             row["soakSecs"] = json!(crate::dual_writes::stored_soak_secs(&ops.pool)
                 .await
                 .map_err(|e| e.to_exec_error("soak.length could not be read"))?);
@@ -1528,20 +1529,64 @@ pub async fn execute(
                     next_cursor: None,
                 });
             }
+            // And the evolution machinery's numbers (owner, 2026-11-25).
+            if named.trim().starts_with("evolve.") {
+                let value = text(bound, "value").filter(|v| !v.is_empty());
+                let reason = text(bound, "reason").unwrap_or_default();
+                let (changed, now) = crate::evolve_settings::set_setting(
+                    &ops.pool,
+                    named,
+                    value,
+                    caller,
+                    reason,
+                    crate::runtime::now_secs(),
+                )
+                .await
+                .map_err(|e| e.to_exec_error("the evolution setting was not changed"))?;
+                let setting = crate::evolve_settings::setting_name(named).unwrap_or_default();
+                let value = now.to_json()
+                    [crate::evolve_settings::EvolveSettings::json_key(setting)]
+                .clone();
+                if changed {
+                    ops.record(
+                        caller,
+                        SET_VERSION_SETTING,
+                        "version-setting",
+                        format!("setting={setting} value={value} by={caller}"),
+                    );
+                }
+                let v = crate::versions::Versions::on(&ops.pool);
+                let mut row = settings_json(
+                    &v.settings()
+                        .await
+                        .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
+                );
+                row["evolve"] = now.to_json();
+                row["setting"] = json!(setting);
+                row["value"] = value;
+                row["changed"] = json!(changed);
+                row["waiting"] = waiting_json(&ops.pool).await;
+                return Ok(ExecResult {
+                    position: None,
+                    rows: vec![row],
+                    next_cursor: None,
+                });
+            }
             let Some(setting) = crate::versions::VersionSetting::parse(named) else {
                 return Err(ExecError::new(
                     ordo_api::ErrorCode::InvalidParam,
                     format!(
                         "the version setting was not changed: `{named}` is not one. There are \
                          {}, soak.length, the rollout settings {}, the backfill settings {}, \
-                         the window settings {} and the input caps {}",
+                         the window settings {}, the input caps {} and the evolution settings {}",
                         crate::versions::VersionSetting::ALL
                             .map(|s| s.name())
                             .join(", "),
                         crate::rollouts::SETTINGS.join(", "),
                         crate::backfill::SETTINGS.join(", "),
                         crate::windows::SETTINGS.map(|(n, ..)| n).join(", "),
-                        crate::input_caps::SETTINGS.map(|(n, ..)| n).join(", ")
+                        crate::input_caps::SETTINGS.map(|(n, ..)| n).join(", "),
+                        crate::evolve_settings::SETTINGS.map(|(n, ..)| n).join(", ")
                     ),
                 ));
             };
@@ -1754,6 +1799,7 @@ pub async fn execute(
                     credential: &credential,
                     reason: &reason,
                     activate,
+                    peers: ops.peer_client.get().map(|c| c.as_ref()),
                 },
                 caller,
                 crate::runtime::now_secs(),

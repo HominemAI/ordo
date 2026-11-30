@@ -382,6 +382,7 @@ async fn promote_as(
             credential: &SourceCredential::Person { token: from_token },
             reason: "ready for staging",
             activate: true,
+            peers: None,
         },
         caller,
         1_000,

@@ -520,8 +520,8 @@ pub enum ApplyRefused {
     External(Vec<String>),
     /// A `grant` block cannot be expanded as written
     /// (`plan-federation-grants.md` §3): a pattern that matches nothing, a
-    /// line that changes nothing, a pattern that is not a regex, or a
-    /// `grant provider` that is not Ordo's identity service. One line each,
+    /// pattern that is not a regex, or a `grant provider` that is not
+    /// Ordo's identity service. One line each,
     /// leading with its class and ending with the fix. Nothing was applied.
     Grant(Vec<String>),
     /// A `peer` block the holder does not back (`plan-federation-grants.md`
@@ -2266,39 +2266,7 @@ impl ApplyOps {
         let Ok(program) = Program::compile(source) else {
             return Ok(Vec::new());
         };
-        // Step G5: an external read through a peer's door calls the
-        // holder's `std.<table>.list`, so that op is checked and recorded
-        // as if its `peer` block listed it.
-        let mut uses = program.schema.peer_uses.clone();
-        if let Some(client) = self.peer_client.get() {
-            for e in &program.schema.externals {
-                let Some(src) = &e.external else { continue };
-                let Some(p) = &src.peer else { continue };
-                if client.holder(&p.name).is_err() {
-                    continue;
-                }
-                let op = format!("std.{}.list", src.table);
-                match uses.iter_mut().find(|u| u.name == p.name) {
-                    Some(u) if u.ops.contains(&op) => {}
-                    Some(u) => u.ops.push(op),
-                    None => uses.push(ordo_schema::PeerUses {
-                        name: p.name.clone(),
-                        ops: vec![op],
-                    }),
-                }
-            }
-        }
-        let found = crate::peer_ops::check_uses(
-            self.peer_client.get().map(|c| c.as_ref()),
-            &uses,
-            &program.version,
-            record,
-        )
-        .await;
-        if !found.refusals.is_empty() {
-            return Err(ApplyRefused::Peer(found.refusals));
-        }
-        Ok(found.notes)
+        check_peer_blocks(self.peer_client.get().map(|c| c.as_ref()), &program, record).await
     }
 
     /// What a stored step runs its backfills with (10b): the backfill
@@ -2454,6 +2422,44 @@ impl ApplyOps {
             Err(refusal) => Err(ExecError::new(refusal.code(), refusal.to_string())),
         }
     }
+}
+
+/// Check the `peer` blocks of `program` against each holder through
+/// `client` (`crate::peer_ops::check_uses`), recording the use with each
+/// when `record` is set. What the apply, the plan and the promotion gate
+/// all call, so a promoted version is held to the grants an apply is.
+pub async fn check_peer_blocks(
+    client: Option<&crate::peer_client::PeerClient>,
+    program: &Program,
+    record: bool,
+) -> Result<Vec<String>, ApplyRefused> {
+    // Step G5: an external read through a peer's door calls the
+    // holder's `std.<table>.list`, so that op is checked and recorded
+    // as if its `peer` block listed it.
+    let mut uses = program.schema.peer_uses.clone();
+    if let Some(client) = client {
+        for e in &program.schema.externals {
+            let Some(src) = &e.external else { continue };
+            let Some(p) = &src.peer else { continue };
+            if client.holder(&p.name).is_err() {
+                continue;
+            }
+            let op = format!("std.{}.list", src.table);
+            match uses.iter_mut().find(|u| u.name == p.name) {
+                Some(u) if u.ops.contains(&op) => {}
+                Some(u) => u.ops.push(op),
+                None => uses.push(ordo_schema::PeerUses {
+                    name: p.name.clone(),
+                    ops: vec![op],
+                }),
+            }
+        }
+    }
+    let found = crate::peer_ops::check_uses(client, &uses, &program.version, record).await;
+    if !found.refusals.is_empty() {
+        return Err(ApplyRefused::Peer(found.refusals));
+    }
+    Ok(found.notes)
 }
 
 #[cfg(test)]

@@ -923,8 +923,8 @@ previous version a moment before a swap is behind the new one and is found
 the same way.
 
 **One database at a time, bounded.** The door's walk works on 8 databases at
-once and gives each 20 seconds (`schema_apply::FORWARD_CONCURRENCY`,
-`FORWARD_TIMEOUT`). A database that does not answer costs the walk its own
+once and gives each 20 seconds by default (`evolve.forward_concurrency`,
+`evolve.forward_timeout_secs`, settings since 2026-11-30). A database that does not answer costs the walk its own
 timeout and nothing else. The apply's answer carries `tenants`: how many were
 brought forward, how many were already there, and a line for each that was
 held with the refusal. `/health/ready` lists each closed tenant with its

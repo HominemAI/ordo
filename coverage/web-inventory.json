@@ -1,7 +1,7 @@
 {
   "version": 1,
   "status": "discovery-only",
-  "sourceDigest": "879d050434873be67b08effebb9a3898ffe0ebce43f571b0b92d08ec67e7117f",
+  "sourceDigest": "997e0e55f8f8984d29e2eaed8af87939e5dd1541d41b03dccc2976f6dded3244",
   "files": [
     {
       "file": "crates/ordo-api/src/attest.rs",
@@ -200,8 +200,8 @@
     },
     {
       "file": "crates/ordo-cli/src/operator.rs",
-      "sha256": "a8ffc19f9fad94a1f6bf1cc065e202a4209b038e8d5b588ad19fa0b2368a3287",
-      "lines": 5773
+      "sha256": "3ea097527443470f00e0d4a9f896b2ef022764661bb6fb3269ef4313b686135f",
+      "lines": 5852
     },
     {
       "file": "crates/ordo-cli/src/ops.rs",
@@ -330,8 +330,8 @@
     },
     {
       "file": "crates/ordo-conformance/src/write.rs",
-      "sha256": "ebe0ed6e151b94555c9a0ad73645f2125d053a164533a9582f759951fb6aa6aa",
-      "lines": 5531
+      "sha256": "290b52f38a62a7a2072bfddd58f3ef97cba09d482054e108bc96305da92d74d7",
+      "lines": 5564
     },
     {
       "file": "crates/ordo-console/src/codes.rs",
@@ -480,8 +480,8 @@
     },
     {
       "file": "crates/ordo-crypto/src/custody.rs",
-      "sha256": "0c94017a4cbf670a95d221f5f15542ba74184a832e2ae1796521a4577bf0d467",
-      "lines": 1251
+      "sha256": "2d543d9d5d2772a4fe17136a9368b11ca03afadbdfbb11acf8703af58f1294ab",
+      "lines": 1275
     },
     {
       "file": "crates/ordo-crypto/src/inline.rs",
@@ -560,8 +560,8 @@
     },
     {
       "file": "crates/ordo-env/src/lib.rs",
-      "sha256": "0cf237ae2f3ba8f6b4b85bb552a0d9f8f2975d58e501eaf739c64527f3fe56e8",
-      "lines": 244
+      "sha256": "e2750fee8cef6bb9f590465300f989052b3b10d594097281132dc04664d4be48",
+      "lines": 314
     },
     {
       "file": "crates/ordo-exec/src/blob.rs",
@@ -640,8 +640,8 @@
     },
     {
       "file": "crates/ordo-exec/src/keystore.rs",
-      "sha256": "0061d7392f7ef2477576de805f45eae4069694ee71406982f1ee8fa8e9a4e85e",
-      "lines": 638
+      "sha256": "3d408670d5ccb5c0449c3a542bdc91885496aebc90068d56af95de29aaf00581",
+      "lines": 649
     },
     {
       "file": "crates/ordo-exec/src/lib.rs",
@@ -1145,8 +1145,8 @@
     },
     {
       "file": "crates/ordo-host/src/exit_ops.rs",
-      "sha256": "d0975c7a5d16f7d2d403cf50b4d184b64ae20603cb23cb798688e10918caecc8",
-      "lines": 1028
+      "sha256": "c58b456e3324097defde1b04e158b80e4d8d6a99d15d80bb7854859bb1c88cac",
+      "lines": 1040
     },
     {
       "file": "crates/ordo-host/src/external_check.rs",
@@ -1225,8 +1225,8 @@
     },
     {
       "file": "crates/ordo-host/src/lib.rs",
-      "sha256": "e560dc17f5bf4de5a02954d2aa04da19e63cf6c80764744e9fc2bdcd5f00ee1b",
-      "lines": 3989
+      "sha256": "830f3065ee66c1cfa2f4ec975cba6958c1e57c8b88effd546ca8ca2455cf1a2a",
+      "lines": 4057
     },
     {
       "file": "crates/ordo-host/src/link_password.rs",
@@ -1250,8 +1250,8 @@
     },
     {
       "file": "crates/ordo-host/src/metrics.rs",
-      "sha256": "06b4a904f56e5e464f620782fa608f40058393e7d514b111f7fb4674cc294d28",
-      "lines": 2053
+      "sha256": "f3a6aafe3e9381b8d919679dc2b866e6b5f0f8b0bee14b68f822f512fcb4e70c",
+      "lines": 2059
     },
     {
       "file": "crates/ordo-host/src/node_status.rs",
@@ -1290,8 +1290,8 @@
     },
     {
       "file": "crates/ordo-host/src/peer_client.rs",
-      "sha256": "df3a842addb5e00209d57b14553a3f65393fdea1548577fc6dc0f928f3c3b70d",
-      "lines": 1402
+      "sha256": "fda9cbd6f743cb137ac150f33baf9bf3c62f2a6fdf27d962d218a0c8213b8cd9",
+      "lines": 1440
     },
     {
       "file": "crates/ordo-host/src/peer_door.rs",
@@ -1305,8 +1305,8 @@
     },
     {
       "file": "crates/ordo-host/src/peer_ops.rs",
-      "sha256": "ca3147be93fa982c00e9ec46d6c22072ebd42887931a9c41a474ca897e8295e7",
-      "lines": 716
+      "sha256": "1b1d49e83be4d025cd74c78d718f893c4723d6b27c6c474d23881a46b934886e",
+      "lines": 714
     },
     {
       "file": "crates/ordo-host/src/peer_reads.rs",
@@ -1455,18 +1455,18 @@
     },
     {
       "file": "crates/ordo-host/src/rollouts.rs",
-      "sha256": "27e812e2a6731b308719663fc3ae519eb3c088002792a2c51f033db509f36851",
-      "lines": 3680
+      "sha256": "157bb54460c5857238bb20b5a3f69ffdf41c5f4af45ea0fd4f2f3d39af15dcc5",
+      "lines": 3676
     },
     {
       "file": "crates/ordo-host/src/routines.rs",
-      "sha256": "3d4ffbb38082e7f9954e92e4c2410f195870fe5e51ce840a07b0942052139296",
-      "lines": 1418
+      "sha256": "45a77d2a9dcf135b6e3383b102b6e752ff749b1f87553cb2c0821298025f437b",
+      "lines": 1439
     },
     {
       "file": "crates/ordo-host/src/runtime.rs",
-      "sha256": "74e603020bf4176c3787d7fe892841c326e3a7903a6ae4725f99f79e3654aeef",
-      "lines": 8610
+      "sha256": "caf1e2fc71ab2994ffaded11ab197ed69d526a00f1e026d944b7d78f0db4c677",
+      "lines": 8680
     },
     {
       "file": "crates/ordo-host/src/schema_apply.rs",
@@ -1545,8 +1545,8 @@
     },
     {
       "file": "crates/ordo-host/src/share_links.rs",
-      "sha256": "c56a823d5edde9fcb829981ddf2ee9b96782c77ee6ea7dcfda53ac6d94e2fe8d",
-      "lines": 1793
+      "sha256": "a9e2fbf6aac0af49cc7b69497ed4ad192bb07d2818467415616503130a79cf96",
+      "lines": 1785
     },
     {
       "file": "crates/ordo-host/src/share_ops.rs",

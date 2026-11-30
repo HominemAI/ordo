@@ -1445,74 +1445,7 @@ impl RuntimeConfig {
         )?);
 
         // ── custody ──
-        let provider = required(
-            "ORDO_KEY_PROVIDER",
-            "custody is selected explicitly, never inferred from which other variables are set",
-        )?;
-        let dev_unsafe = ordo_crypto::master::dev_unsafe_from_env();
-        let mut tightened = Vec::new();
-        let custody = match provider.trim() {
-            "local" => {
-                // S6-009, ruled 2026-09-28: one HMAC is the whole stretch,
-                // so outside development the env master is refused. Since
-                // 2026-11-02 that refusal reaches a new deployment only; a
-                // running one serves with a warning. Which it is needs the
-                // database, so it is settled after the dial.
-                if !dev_unsafe {
-                    tightened.push(crate::tightened::Tightened::new(
-                        "ORDO_KEY_PROVIDER",
-                        "local",
-                        "2026-09-29",
-                        ordo_crypto::master::env_master_refusal(),
-                    ));
-                }
-                // Opened here rather than at construction so the refusal
-                // lands before the dial, with every other refusal. The
-                // bytes are dropped; `build_custody` opens the source again
-                // once the pool exists.
-                ordo_crypto::master::MasterKeySource::Env
-                    .open()
-                    .map_err(BootRefusal::Custody)?;
-                CustodyChoice::Local
-            }
-            "sealed-master" => {
-                let path = std::path::PathBuf::from(required(
-                    "ORDO_MASTER_KEY_FILE",
-                    "`sealed-master` needs the file `ordo keys seal-master` wrote",
-                )?);
-                let passphrase = std::path::PathBuf::from(required(
-                    "ORDO_MASTER_KEY_PASSPHRASE_FILE",
-                    "the sealed file and its passphrase are separable on purpose; \
-                     neither alone opens anything",
-                )?);
-                // Opened before the dial too — a wrong passphrase or a
-                // missing file should cost milliseconds, not a pool
-                // timeout. Argon2id at the pinned profile is ~50ms of the
-                // boot, once.
-                ordo_crypto::master::MasterKeySource::SealedFile {
-                    path: path.clone(),
-                    passphrase: passphrase.clone(),
-                }
-                .open()
-                .map_err(BootRefusal::Custody)?;
-                CustodyChoice::SealedMaster { path, passphrase }
-            }
-            "test" if dev_unsafe => CustodyChoice::Test,
-            "test" => {
-                return Err(BootRefusal::Invalid {
-                    var: "ORDO_KEY_PROVIDER",
-                    detail: "`test` seals under a master key published in this repository; \
-                             set ORDO_DEV_UNSAFE_TEST_KEYS=1 if that is genuinely what you want"
-                        .into(),
-                })
-            }
-            other => {
-                return Err(BootRefusal::Invalid {
-                    var: "ORDO_KEY_PROVIDER",
-                    detail: format!("`{other}` is not a provider (local | sealed-master | test)"),
-                })
-            }
-        };
+        let (custody, tightened) = custody_from_env()?;
 
         // ── the tenant credential provider (18d T3, 18e U4) ──
         //
@@ -5310,37 +5243,20 @@ async fn assemble_program(
         if let Some(door) = &peer_door {
             let _ = peer_ops.door.set(door.clone());
         }
-        let handle = std::env::var(crate::identity_keys::DEPLOYMENT_ENV)
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| crate::identity_keys::DEFAULT_DEPLOYMENT.to_string());
-        match crate::peer_client::consumer_key_from_custody(keys.as_ref(), &space.0, &handle) {
-            Ok(key) => {
-                let client = Arc::new(crate::peer_client::PeerClient::new(
-                    key,
-                    Arc::new(|k: &str| std::env::var(k).ok()),
-                    Arc::new(now_secs),
-                ));
-                // The key's version is kept in the control database, so a
-                // rotation lasts across restarts and reaches every node.
-                {
-                    let keys = keys.clone();
-                    let home = space.0.clone();
-                    let handle = handle.clone();
-                    let derive: crate::peer_client::Derive = Arc::new(move |version| {
-                        crate::peer_client::consumer_key_version(
-                            keys.as_ref(),
-                            &home,
-                            &handle,
-                            version,
-                        )
-                        .map_err(|e| e.to_string())
-                    });
-                    let store = Arc::new(crate::peer_key::KeyStore::new(peer_ops.pool.clone()));
-                    if let Err(e) = client.with_custody(store, derive).await {
-                        eprintln!("  the consumer key's version could not be read ({e})");
-                    }
+        // The one construction, which `ordo apply --direct` calls too
+        // (owner, 2026-11-30, ask 28).
+        match crate::peer_client::for_deployment(
+            keys.clone(),
+            &space.0,
+            peer_ops.pool.clone(),
+            Arc::new(|k: &str| std::env::var(k).ok()),
+            Arc::new(now_secs),
+        )
+        .await
+        {
+            Ok(crate::peer_client::ForDeployment { client, warning }) => {
+                if let Some(e) = warning {
+                    eprintln!("  the consumer key's version could not be read ({e})");
                 }
                 let _ = peer_ops.client.set(client.clone());
                 // Step G5: a peer with `ORDO_PEER_<NAME>_URL` is read
@@ -6216,14 +6132,47 @@ fn build_custody(
     cfg: &RuntimeConfig,
     store_pool: Pool,
 ) -> Result<Arc<dyn KeyProvider>, BootRefusal> {
-    let Some(source) = cfg.custody.source() else {
-        return Ok(Arc::new(ordo_crypto::TestProvider::with_space(
-            &cfg.space.0,
-        )));
+    open_custody(
+        &cfg.custody,
+        &cfg.space,
+        || ordo_exec::keystore::PgKeyStore::open_on(store_pool),
+        true,
+    )
+}
+
+/// Custody as the boot reads it, for a command that acts on the database
+/// with no host up (`ordo apply --direct`): the same settings
+/// (`ORDO_KEY_PROVIDER` and what each provider reads), the same master
+/// check, over a key store that dials `store` itself. It mints nothing:
+/// the system space is the boot's to create, and a space with no custody is
+/// refused naming `ordo keys init`.
+pub fn direct_custody(
+    space: &SpaceId,
+    store: PoolConfig,
+) -> Result<Arc<dyn KeyProvider>, BootRefusal> {
+    let (choice, _) = custody_from_env()?;
+    open_custody(
+        &choice,
+        space,
+        || ordo_exec::keystore::PgKeyStore::open(store),
+        false,
+    )
+}
+
+/// The one way custody is opened. `boot` creates the system space and
+/// probes it, as a starting deployment does; without it only `space` is
+/// probed and must already have custody.
+fn open_custody(
+    choice: &CustodyChoice,
+    space: &SpaceId,
+    store: impl FnOnce() -> Result<ordo_exec::keystore::PgKeyStore, ordo_crypto::KeyError>,
+    boot: bool,
+) -> Result<Arc<dyn KeyProvider>, BootRefusal> {
+    let Some(source) = choice.source() else {
+        return Ok(Arc::new(ordo_crypto::TestProvider::with_space(&space.0)));
     };
     let master = source.open().map_err(BootRefusal::Custody)?;
-    let store =
-        ordo_exec::keystore::PgKeyStore::open_on(store_pool).map_err(BootRefusal::Custody)?;
+    let store = store().map_err(BootRefusal::Custody)?;
 
     // `plan-production-ops.md` R1b: `$keycustody` holds wrapped keys, never
     // the master — that is what makes the table safe to sit inside the
@@ -6249,11 +6198,21 @@ fn build_custody(
     // whose `ORDO_SPACE` *is* the system space comes up on an empty
     // database. Idempotent: a space that already has an SMK keeps the one
     // it has.
-    provider
-        .create_space(&ordo_crypto::SpaceId(
-            crate::provision::SYSTEM_SPACE.to_string(),
-        ))
-        .map_err(BootRefusal::Custody)?;
+    if boot {
+        provider
+            .create_space(&ordo_crypto::SpaceId(
+                crate::provision::SYSTEM_SPACE.to_string(),
+            ))
+            .map_err(BootRefusal::Custody)?;
+    } else if provider.current_epoch(space).is_err() {
+        return Err(BootRefusal::Custody(ordo_crypto::KeyError::refused(
+            format!(
+                "no custody for space `{0}` (ORDO_SPACE). Fix: run `ordo keys init --direct \
+             --space {0} --as <who>`, or boot the deployment once",
+                space.0
+            ),
+        )));
+    }
 
     // **A tenant with no custody no longer stops the boot** (17ac). It was
     // the last refusal of the shape 17aa removed everywhere else: one
@@ -6282,12 +6241,16 @@ fn build_custody(
     // was not provisioned yet never checked its master key at all, and
     // that is now the ordinary first-boot state rather than an error.
     let system = ordo_crypto::SpaceId(crate::provision::SYSTEM_SPACE.to_string());
-    let mut probes = vec![system.clone()];
+    let mut probes = if boot {
+        vec![system.clone()]
+    } else {
+        Vec::new()
+    };
     // The configured space too, when it has custody of its own. A space
     // with none has nothing to probe, and its absence is the quarantine
     // above rather than a master-key fault.
-    if cfg.space != system && provider.current_epoch(&cfg.space).is_ok() {
-        probes.push(cfg.space.clone());
+    if (!boot || *space != system) && provider.current_epoch(space).is_ok() {
+        probes.push(space.clone());
     }
     for space in probes {
         if let Err(e) =
@@ -6304,6 +6267,83 @@ fn build_custody(
         }
     }
     Ok(Arc::new(provider))
+}
+
+/// The custody the boot selects (`ORDO_KEY_PROVIDER` and the settings each
+/// provider reads), and the tightened settings it uses. The master is
+/// opened once here so a wrong one is refused before the dial; nothing is
+/// kept. The boot calls it, and so does a command that acts with no host
+/// up ([`direct_custody`]), so both read the same settings.
+fn custody_from_env() -> Result<(CustodyChoice, Vec<crate::tightened::Tightened>), BootRefusal> {
+    let provider = required(
+        "ORDO_KEY_PROVIDER",
+        "custody is selected explicitly, never inferred from which other variables are set",
+    )?;
+    let dev_unsafe = ordo_crypto::master::dev_unsafe_from_env();
+    let mut tightened = Vec::new();
+    let custody = match provider.trim() {
+        "local" => {
+            // S6-009, ruled 2026-09-28: one HMAC is the whole stretch,
+            // so outside development the env master is refused. Since
+            // 2026-11-02 that refusal reaches a new deployment only; a
+            // running one serves with a warning. Which it is needs the
+            // database, so it is settled after the dial.
+            if !dev_unsafe {
+                tightened.push(crate::tightened::Tightened::new(
+                    "ORDO_KEY_PROVIDER",
+                    "local",
+                    "2026-09-29",
+                    ordo_crypto::master::env_master_refusal(),
+                ));
+            }
+            // Opened here rather than at construction so the refusal
+            // lands before the dial, with every other refusal. The
+            // bytes are dropped; `build_custody` opens the source again
+            // once the pool exists.
+            ordo_crypto::master::MasterKeySource::Env
+                .open()
+                .map_err(BootRefusal::Custody)?;
+            CustodyChoice::Local
+        }
+        "sealed-master" => {
+            let path = std::path::PathBuf::from(required(
+                "ORDO_MASTER_KEY_FILE",
+                "`sealed-master` needs the file `ordo keys seal-master` wrote",
+            )?);
+            let passphrase = std::path::PathBuf::from(required(
+                "ORDO_MASTER_KEY_PASSPHRASE_FILE",
+                "the sealed file and its passphrase are separable on purpose; \
+                 neither alone opens anything",
+            )?);
+            // Opened before the dial too — a wrong passphrase or a
+            // missing file should cost milliseconds, not a pool
+            // timeout. Argon2id at the pinned profile is ~50ms of the
+            // boot, once.
+            ordo_crypto::master::MasterKeySource::SealedFile {
+                path: path.clone(),
+                passphrase: passphrase.clone(),
+            }
+            .open()
+            .map_err(BootRefusal::Custody)?;
+            CustodyChoice::SealedMaster { path, passphrase }
+        }
+        "test" if dev_unsafe => CustodyChoice::Test,
+        "test" => {
+            return Err(BootRefusal::Invalid {
+                var: "ORDO_KEY_PROVIDER",
+                detail: "`test` seals under a master key published in this repository; \
+                         set ORDO_DEV_UNSAFE_TEST_KEYS=1 if that is genuinely what you want"
+                    .into(),
+            })
+        }
+        other => {
+            return Err(BootRefusal::Invalid {
+                var: "ORDO_KEY_PROVIDER",
+                detail: format!("`{other}` is not a provider (local | sealed-master | test)"),
+            })
+        }
+    };
+    Ok((custody, tightened))
 }
 
 /// The text Postgres returns for an authentication failure names neither

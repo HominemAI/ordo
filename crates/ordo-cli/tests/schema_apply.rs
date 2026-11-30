@@ -218,44 +218,10 @@ fn tables(pg: &Pg) -> Vec<String> {
     .collect()
 }
 
-/// **`ordo apply --direct` checks the holders as the door does** (owner,
-/// 2026-11-30, ask 26): the grant check sits in the one sequence that
-/// stores a version, so this path, which never checked before, cannot store
-/// a program that calls another deployment unchecked. It has no client for
-/// another deployment's door, so such a program is refused naming the door
-/// path, and nothing is stored. A regression is a version stored here with
-/// a `peer` block nobody checked.
-#[test]
-fn a_direct_apply_of_a_program_that_calls_another_deployment_is_refused() {
-    let _g = SETTING.lock().unwrap_or_else(|e| e.into_inner());
-    let db = "ordo_sapply_peer";
-    let pg = empty(db);
-    let calls = program(
-        db,
-        "peer",
-        "entity bookmark {\n  title: text\n}\n\nop bookmarks unbounded =\n  \
-         bookmark[title]\n\npeer notes {\n  archiveEntry\n}\n",
-    );
-    let out = apply(&calls, db);
-    assert_ne!(out.code, 0, "{}", out.report);
-    assert!(
-        out.report.contains("peer_unreachable in `peer notes`"),
-        "{}",
-        out.report
-    );
-    assert!(
-        out.report
-            .contains("apply through the deployment's door (`--host`)"),
-        "{}",
-        out.report
-    );
-    assert_eq!(
-        one(&pg, "SELECT count(*) FROM \"$artifacts\""),
-        "0",
-        "nothing stored"
-    );
-    assert!(tables(&pg).is_empty(), "no table made: {:?}", tables(&pg));
-}
+// `ordo apply --direct` of a program with a `peer` block is checked against
+// the holder as through the door (owner, 2026-11-30, ask 28): the tests are
+// in `ordo-host/tests/peer_direct.rs`, against a real identity service and
+// holder door.
 
 // ── the case this increment exists for ───────────────────────────────────
 

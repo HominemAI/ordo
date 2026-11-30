@@ -187,6 +187,44 @@ pub fn consumer_key_from_custody(
     consumer_key_version(keys, home, handle, 1)
 }
 
+/// The deployment's one client, built as the boot builds it and as `ordo
+/// apply --direct` builds it (owner, 2026-11-30, ask 28), so both sign with
+/// the same key and read the same settings.
+pub struct ForDeployment {
+    pub client: Arc<PeerClient>,
+    /// Why the key's stored version could not be read, when it could not:
+    /// the client signs with version 1 until it can.
+    pub warning: Option<PeerClientError>,
+}
+
+/// The client of the deployment whose home space is `home`: its handle
+/// from [`DEPLOYMENT_ENV`] through `var` (default
+/// [`DEFAULT_DEPLOYMENT`]), its key derived from `keys`
+/// ([`consumer_key_from_custody`]), and the key's version kept in the
+/// control database `control` ([`crate::peer_key::KeyStore`]), so a
+/// rotation lasts across restarts and reaches every node.
+pub async fn for_deployment(
+    keys: Arc<dyn ordo_crypto::KeyProvider>,
+    home: &str,
+    control: ordo_exec::Pool,
+    var: Settings,
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> Result<ForDeployment, ordo_crypto::KeyError> {
+    let handle = var(DEPLOYMENT_ENV)
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| DEFAULT_DEPLOYMENT.to_string());
+    let key = consumer_key_from_custody(keys.as_ref(), home, &handle)?;
+    let client = Arc::new(PeerClient::new(key, var, now));
+    let home = home.to_string();
+    let derive: Derive = Arc::new(move |version| {
+        consumer_key_version(keys.as_ref(), &home, &handle, version).map_err(|e| e.to_string())
+    });
+    let store = Arc::new(crate::peer_key::KeyStore::new(control));
+    let warning = client.with_custody(store, derive).await.err();
+    Ok(ForDeployment { client, warning })
+}
+
 /// The consumer key of label version `version` (`v1`, `v2`, ...): a
 /// rotation bumps the version and needs no new index key
 /// ([`crate::peer_key`]).

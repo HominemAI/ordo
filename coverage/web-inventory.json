@@ -1,7 +1,7 @@
 {
   "version": 1,
   "status": "discovery-only",
-  "sourceDigest": "8fbf00097cd758aa87f3242520abb307313315c3d46d5b8fbcea723b23199d1e",
+  "sourceDigest": "7793abd99c10d0687b3ae69363249f52be1a7ae16cbe6ca57ca01288d516d967",
   "files": [
     {
       "file": "crates/ordo-api/src/attest.rs",
@@ -160,8 +160,8 @@
     },
     {
       "file": "crates/ordo-cli/src/evolve.rs",
-      "sha256": "31cb3e5dcba7e13dd4589d4a00b90ec30a4431abe613cf612846af2a4c4a49ca",
-      "lines": 828
+      "sha256": "c42c9f6548ec849d0eb2ac448809fdd1f46f5e66000c337e1baa1eb50b76acec",
+      "lines": 840
     },
     {
       "file": "crates/ordo-cli/src/fix.rs",
@@ -1000,8 +1000,8 @@
     },
     {
       "file": "crates/ordo-host/src/backfill.rs",
-      "sha256": "f0016afb9a606adaa6d8d54217dbb0a0bfd3277e92eb09daf3cb9a3d04cb32e6",
-      "lines": 3316
+      "sha256": "ede969fd880770fb7688fcea01d369cc083a82a06835c2797d315947d3bd2cd0",
+      "lines": 3432
     },
     {
       "file": "crates/ordo-host/src/backups.rs",
@@ -1110,8 +1110,8 @@
     },
     {
       "file": "crates/ordo-host/src/dual_writes.rs",
-      "sha256": "ee3a9f01c493fa3f389cab439d76a3b64739502a562679bdbb90239728af9a37",
-      "lines": 1942
+      "sha256": "a24d9eb935a9b03898dad717c169920ba5a2ebb02bfacad6ad7157c0cb79d994",
+      "lines": 2447
     },
     {
       "file": "crates/ordo-host/src/email_code.rs",
@@ -1130,13 +1130,13 @@
     },
     {
       "file": "crates/ordo-host/src/every_tenant.rs",
-      "sha256": "6a8f0f9120ae80ca8051203706280e243a6bf443404316517f34784ac725f761",
-      "lines": 799
+      "sha256": "cf078c03e901bc48e06d0ba44dd15873be83b2a308c98f941863d529125b6484",
+      "lines": 830
     },
     {
       "file": "crates/ordo-host/src/evolve.rs",
-      "sha256": "9800418d2d98c76aebe49a92e62ac8f97a3ea48ffb47b52e693570e2327bc11a",
-      "lines": 4073
+      "sha256": "16faa3b3ddc6fecb52dcd4b40332b9bcb629c69e5d24649a05a0991aeb492c8b",
+      "lines": 4137
     },
     {
       "file": "crates/ordo-host/src/evolve_settings.rs",
@@ -1470,8 +1470,8 @@
     },
     {
       "file": "crates/ordo-host/src/schema_apply.rs",
-      "sha256": "90dd76f19fd0ee04ef579882d0541217ef59d7bb447919a3444c3d87098a3cd6",
-      "lines": 8785
+      "sha256": "cb92fcde9f85d817b615e065d7ec7deeb1dfe91c0a9a0dd852f0325450220323",
+      "lines": 8924
     },
     {
       "file": "crates/ordo-host/src/secdrain.rs",
@@ -1585,8 +1585,8 @@
     },
     {
       "file": "crates/ordo-host/src/tenant_forward.rs",
-      "sha256": "ea56e7e497f4da1dc50ce57765373ac795a6592cb18ec1fb26bb8ae4f9716b93",
-      "lines": 849
+      "sha256": "3891b8cf5e50cc7ae4274e19e2a0eeda58d5c4d514fc67ebf6c692b57224d1db",
+      "lines": 854
     },
     {
       "file": "crates/ordo-host/src/tenant_identities.rs",
@@ -4983,58 +4983,58 @@
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolve.rs",
-      "line": 3131,
+      "line": 3172,
       "expression": "std.deployment.evolve",
       "symbol": "EVOLVE",
-      "id": "crates/ordo-host/src/evolve.rs:3131:operation-candidate"
+      "id": "crates/ordo-host/src/evolve.rs:3172:operation-candidate"
     },
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolve.rs",
-      "line": 3133,
+      "line": 3174,
       "expression": "std.deployment.plans",
       "symbol": "PLANS",
-      "id": "crates/ordo-host/src/evolve.rs:3133:operation-candidate"
+      "id": "crates/ordo-host/src/evolve.rs:3174:operation-candidate"
     },
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolve.rs",
-      "line": 3136,
+      "line": 3177,
       "expression": "std.deployment.replay",
       "symbol": "REPLAY",
-      "id": "crates/ordo-host/src/evolve.rs:3136:operation-candidate"
+      "id": "crates/ordo-host/src/evolve.rs:3177:operation-candidate"
     },
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolve.rs",
-      "line": 3140,
+      "line": 3181,
       "expression": "std.deployment.backfillFailures",
       "symbol": "FAILURES",
-      "id": "crates/ordo-host/src/evolve.rs:3140:operation-candidate"
+      "id": "crates/ordo-host/src/evolve.rs:3181:operation-candidate"
     },
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolve.rs",
-      "line": 3145,
+      "line": 3186,
       "expression": "std.deployment.rollbackCheck",
       "symbol": "ROLLBACK_CHECK",
-      "id": "crates/ordo-host/src/evolve.rs:3145:operation-candidate"
+      "id": "crates/ordo-host/src/evolve.rs:3186:operation-candidate"
     },
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolve.rs",
-      "line": 3148,
+      "line": 3189,
       "expression": "std.deployment.revertSoak",
       "symbol": "REVERT_SOAK",
-      "id": "crates/ordo-host/src/evolve.rs:3148:operation-candidate"
+      "id": "crates/ordo-host/src/evolve.rs:3189:operation-candidate"
     },
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolve.rs",
-      "line": 3151,
+      "line": 3192,
       "expression": "std.deployment.closeSoak",
       "symbol": "CLOSE_SOAK",
-      "id": "crates/ordo-host/src/evolve.rs:3151:operation-candidate"
+      "id": "crates/ordo-host/src/evolve.rs:3192:operation-candidate"
     },
     {
       "kind": "operation-candidate",

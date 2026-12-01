@@ -523,7 +523,7 @@ package"):
 - A split's part may be filled by a function, with build 1's list, cap,
   handles and `else`.
 
-**Built (build 2, 2026-12-01, PR to `bleeding`).**
+**Built (build 2, 2026-12-01, PR 134, commit `31cc2d58`).**
 
 - **The move.** The forward overlay sets a new column a function fills to
   `NULL` on every row the version before writes, so an edit never keeps a

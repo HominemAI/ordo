@@ -111,7 +111,14 @@ pub fn group(
         tenants
             .iter()
             .find(|t| t.id == id)
-            .map(|t| t.name.clone())
+            .map(|t| {
+                // A deleted tenant keeps its id and no name.
+                if t.name.is_empty() {
+                    "(deleted)".to_string()
+                } else {
+                    t.name.clone()
+                }
+            })
             .unwrap_or_else(|| "(unnamed)".to_string())
     };
     let mut targets: Vec<Target> = vec![Target {
@@ -144,7 +151,7 @@ pub fn group(
     let attached: BTreeSet<&str> = attachments.iter().map(|(s, _)| s.0.as_str()).collect();
     for t in tenants {
         if !attached.contains(t.id.as_str()) {
-            targets[0].tenants.push((t.id.clone(), t.name.clone()));
+            targets[0].tenants.push((t.id.clone(), name_of(&t.id)));
         }
     }
     for t in &mut targets {

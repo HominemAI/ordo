@@ -167,6 +167,7 @@ async fn harness_full(db: &str, blob_dir: Option<&std::path::Path>, identities: 
             // not "we chose not to look".
             blobs: blob_tier.as_ref().map(|(p, _)| Arc::clone(p)),
             stores: blob_tier.as_ref().map(|(_, s)| Arc::clone(s)),
+            finish: None,
             now: Arc::new(|| NOW),
         }),
     );

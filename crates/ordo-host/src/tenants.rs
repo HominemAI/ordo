@@ -579,6 +579,13 @@ pub async fn reaped(pool: &Pool, id: &str, at: u64) -> Result<(), PoolError> {
 /// record that the tenant existed and was deleted would go with it. So the
 /// row is written back from `before` when it is gone. Answers whether a row
 /// is now `deleted` because of this call.
+///
+/// **The name is cleared** (owner, 2026-11-30): once the erasure is done
+/// the row keeps its id and nothing else a person chose. A person's own
+/// tenant is named after them, and the id alone is what keeps the id from
+/// being taken again. `name` is not unique, so clearing it frees nothing a
+/// later tenant waited on; it stops the registry holding a name nobody can
+/// read the tenant by. Readers show an empty name as deleted.
 pub async fn mark_deleted(pool: &Pool, before: &Tenant, at: u64) -> Result<bool, PoolError> {
     let own = before
         .own_of
@@ -589,12 +596,12 @@ pub async fn mark_deleted(pool: &Pool, before: &Tenant, at: u64) -> Result<bool,
             "INSERT INTO \"{SPACES_TABLE}\" \
              (\"$space\", \"name\", \"created_at\", \"created_by\", \"state\", \"phase\", \
               \"target\", \"state_at\", \"own_of\") \
-             VALUES ({id}, {}, {}, {}, 'deleted', {}, {}, {at}, {own}) \
-             ON CONFLICT (\"$space\") DO UPDATE SET \"state\" = 'deleted', \"state_at\" = {at}, \
+             VALUES ({id}, '', {}, {}, 'deleted', {}, {}, {at}, {own}) \
+             ON CONFLICT (\"$space\") DO UPDATE SET \"state\" = 'deleted', \"name\" = '', \
+               \"state_at\" = {at}, \
                \"paused_at\" = 0, \"paused_by\" = '', \"paused_note\" = '' \
              WHERE \"{SPACES_TABLE}\".\"state\" IN ('active', 'paused') \
              RETURNING \"$space\"",
-            sql_lit(&before.name),
             before.created_at,
             sql_lit(&before.created_by),
             sql_lit(before.phase.as_str()),

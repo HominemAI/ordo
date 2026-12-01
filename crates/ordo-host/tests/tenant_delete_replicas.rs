@@ -42,16 +42,32 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
     let settings = [
         ("ORDO_ACCESS_REFRESH_SECS", "3600"),
         ("ORDO_EXIT_BUNDLE_DIR", bundles.as_str()),
+        // The drop waits for the other replica to hear, then the leader
+        // finds it on its next sweep.
+        ("ORDO_ERASED_DROP_AFTER_SECS", "8"),
+        ("ORDO_ERASED_FINISH_SECS", "1"),
     ];
     let a = Deployment::boot_with(
         "ordo_delete_replicas",
-        &[settings[0], settings[1], ("ORDO_REPLICA_ID", "rep-a")],
+        &[
+            settings[0],
+            settings[1],
+            settings[2],
+            settings[3],
+            ("ORDO_REPLICA_ID", "rep-a"),
+        ],
     )
     .await;
     let olga = actors::found(&a, 2, "Olga");
     let space = olga.space.clone();
     let b = a
-        .replica(&[settings[0], settings[1], ("ORDO_REPLICA_ID", "rep-b")])
+        .replica(&[
+            settings[0],
+            settings[1],
+            settings[2],
+            settings[3],
+            ("ORDO_REPLICA_ID", "rep-b"),
+        ])
         .await;
     let on_b = {
         let s = actors::sign_in(&b, &olga.device, json!({"space": space}));
@@ -69,6 +85,30 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
     assert_eq!(unknown_a.0, 403, "{}", unknown_a.1);
     assert_eq!(unknown_b, unknown_a, "both replicas refuse alike");
 
+    // Olga's tenant has a database of its own.
+    let control = ordo_exec::Pool::connect(authz_support::cfg(&a.db))
+        .await
+        .expect("control pool");
+    let own_db = ordo_exec::spacedb::lookup(&control, &ordo_crypto::SpaceId(space.clone()))
+        .await
+        .expect("attachment read")
+        .expect("a tenant made by sign-up has a database of its own")
+        .db;
+    let exists = |name: String| {
+        let control = control.clone();
+        async move {
+            !control
+                .rows(&format!(
+                    "SELECT 1 FROM pg_database WHERE datname = {}",
+                    ordo_exec::sql_lit(&name)
+                ))
+                .await
+                .expect("pg_database")
+                .is_empty()
+        }
+    };
+    assert!(exists(own_db.clone()).await, "{own_db} should exist");
+
     // Olga deletes her tenant on A.
     let present = actors::step_up(&a, &olga.device, &olga.token);
     let gone = actors::op(
@@ -83,14 +123,15 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
 
     // The registry says `deleted`, not `active`, and keeps the row: the id
     // stays taken, and Olga's own-tenant latch no longer holds it.
-    let control = ordo_exec::Pool::connect(authz_support::cfg(&a.db))
-        .await
-        .expect("control pool");
     let row = ordo_host::tenants::lookup(&control, &space)
         .await
         .expect("registry read")
         .expect("the row stays");
     assert_eq!(row.state, ordo_host::tenants::State::Deleted, "{row:?}");
+    // The name is cleared (owner, 2026-11-30). The database is still there:
+    // it is dropped after the replicas have heard, checked at the end.
+    assert_eq!(row.name, "", "{row:?}");
+    assert!(exists(own_db.clone()).await, "dropped before the grace");
     let principal = actors::principal_of(&olga.token);
     assert!(
         ordo_host::tenants::own_of(&control, &principal)
@@ -125,4 +166,25 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    // Both replicas have stopped serving it. The tenant's own database is
+    // then dropped, since nothing in it can be read (owner, 2026-11-30),
+    // and the attachment to it released.
+    let started = Instant::now();
+    while exists(own_db.clone()).await {
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "{own_db} still exists {:?} after the delete; A's log:\n{}",
+            started.elapsed(),
+            a.log()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        ordo_exec::spacedb::lookup(&control, &ordo_crypto::SpaceId(space.clone()))
+            .await
+            .expect("attachment read")
+            .is_none(),
+        "the attachment to the dropped database stays"
+    );
 }

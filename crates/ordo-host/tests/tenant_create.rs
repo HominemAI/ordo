@@ -1327,9 +1327,9 @@ async fn reaping_never_drops_a_database_the_platform_did_not_create() {
 }
 
 /// **A deleted tenant is not reaped** (`plan-tenant-pause.md` §2's
-/// `deleted`). `std.space.delete` erased it and keeps its database; whether
-/// that database is ever dropped is not ruled, so a reap is refused by name,
-/// the database stays and the row stays `deleted`.
+/// `deleted`). `std.space.delete` erased it, and ending its database is the
+/// finisher's (`tenant_erased`), so a reap is refused by name, the database
+/// stays and the row stays `deleted`.
 ///
 /// A regression looks like a reap that drops a deleted tenant's database
 /// and frees its row.
@@ -1399,7 +1399,7 @@ async fn a_deleted_tenants_row_is_kept_and_only_a_serving_one_moves() {
         .unwrap()
         .unwrap();
     assert_eq!(after.state, tenants::State::Deleted);
-    assert_eq!(after.name, "Swept");
+    assert_eq!(after.name, "");
     assert_eq!(after.state_at, 9);
     // The person's latch is free: a deleted own tenant is not theirs now.
     assert!(tenants::own_of(&h.pool, "prn_swept")
@@ -1939,4 +1939,204 @@ async fn a_readable_provider_that_will_not_create_still_fails_in_phase_two() {
          a question it cannot answer: {troubled:?}"
     );
     assert_eq!(troubled[0].state, tenants::State::Failed);
+}
+
+/// After the marks these tests write (at 90).
+const LATER: u64 = 100;
+
+fn finisher(
+    h: &Harness,
+    credentials: Arc<dyn ordo_exec::route::DbCredentials>,
+) -> ordo_host::tenant_erased::Finisher {
+    ordo_host::tenant_erased::Finisher::new(
+        h.pool.clone(),
+        credentials,
+        ordo_exec::PoolConfig {
+            size: 2,
+            ..ordo_exec::PoolConfig::from_env()
+        },
+        0,
+    )
+}
+
+/// A tenant made through the door: its id, which is also its database's name.
+async fn made(h: &Harness, name: &str) -> (String, String) {
+    let (status, body) = call(&h.state, HOME, &token(DEP_OWNER), name, CUSTOMER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["rows"][0]["space"].as_str().unwrap().to_string();
+    let db = ordo_exec::spacedb::lookup(&h.pool, &ordo_crypto::SpaceId(id.clone()))
+        .await
+        .unwrap()
+        .expect("attached")
+        .db;
+    (id, db)
+}
+
+async fn delete_row(h: &Harness, id: &str) {
+    let before = tenants::lookup(&h.pool, id).await.unwrap().expect("row");
+    assert!(tenants::mark_deleted(&h.pool, &before, 90).await.unwrap());
+}
+
+/// **A deleted tenant's own database is dropped, its name is cleared and
+/// its id stays** (owner, 2026-11-30). The name can be taken by a new
+/// tenant, which gets a new id; the deleted id is never handed out again.
+///
+/// A regression looks like a database left behind after a delete, a name
+/// still on the row, or the row freed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_tenants_database_is_dropped_and_its_name_can_be_taken_again() {
+    let h = harness("ordo_tcreate_erased_drop").await;
+    let (id, db) = made(&h, "Acme").await;
+    assert!(database_exists(&h.pool, &db).await, "made with a database");
+
+    delete_row(&h, &id).await;
+    assert!(database_exists(&h.pool, &db).await, "marking drops nothing");
+    let done = finisher(&h, harness_credentials(true))
+        .finish(&id, LATER)
+        .await;
+    assert_eq!(
+        done,
+        Ok(ordo_host::tenant_erased::Finished::Dropped {
+            database: db.clone()
+        })
+    );
+    assert!(!database_exists(&h.pool, &db).await, "database still there");
+    assert!(
+        ordo_exec::spacedb::lookup(&h.pool, &ordo_crypto::SpaceId(id.clone()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let row = tenants::lookup(&h.pool, &id)
+        .await
+        .unwrap()
+        .expect("row stays");
+    assert_eq!(row.state, tenants::State::Deleted);
+    assert_eq!(row.name, "", "the name is cleared");
+
+    // Again is quiet, and the name is free: a new "Acme" is a new tenant.
+    assert_eq!(
+        finisher(&h, harness_credentials(true))
+            .finish(&id, LATER)
+            .await,
+        Ok(ordo_host::tenant_erased::Finished::NoOwnDatabase)
+    );
+    let (again, again_db) = made(&h, "Acme").await;
+    assert_ne!(again, id, "a deleted id was handed out again");
+    assert_eq!(
+        tenants::lookup(&h.pool, &again)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "Acme"
+    );
+    assert!(tenants::lookup(&h.pool, &id).await.unwrap().is_some());
+    drop_database(&again_db);
+}
+
+/// **A database a live tenant is in is not dropped.** It goes when the last
+/// tenant in it is deleted, and every attachment goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_shared_with_a_live_tenant_is_not_dropped() {
+    let h = harness("ordo_tcreate_erased_shared").await;
+    let (a, db) = made(&h, "Acme").await;
+    let attachment = ordo_exec::spacedb::lookup(&h.pool, &ordo_crypto::SpaceId(a.clone()))
+        .await
+        .unwrap()
+        .expect("attached");
+    // A second tenant in the same database.
+    tenants::reserve(&h.pool, "spc_sharer", "Sharer", "dev:ada", 1, None)
+        .await
+        .unwrap();
+    tenants::activate(&h.pool, "spc_sharer", 2).await.unwrap();
+    ordo_exec::spacedb::attach(
+        &h.pool,
+        &ordo_crypto::SpaceId("spc_sharer".into()),
+        &attachment,
+    )
+    .await
+    .expect("attached");
+
+    delete_row(&h, &a).await;
+    let f = finisher(&h, harness_credentials(true));
+    assert!(matches!(
+        f.finish(&a, LATER).await,
+        Ok(ordo_host::tenant_erased::Finished::Left { .. })
+    ));
+    assert_eq!(f.sweep(LATER).await, Ok(0));
+    assert!(
+        database_exists(&h.pool, &db).await,
+        "a live tenant's database was dropped"
+    );
+    assert!(
+        ordo_exec::spacedb::lookup(&h.pool, &ordo_crypto::SpaceId(a.clone()))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    delete_row(&h, "spc_sharer").await;
+    assert_eq!(f.sweep(LATER).await, Ok(1));
+    assert!(!database_exists(&h.pool, &db).await);
+    for id in [a.as_str(), "spc_sharer"] {
+        assert!(
+            ordo_exec::spacedb::lookup(&h.pool, &ordo_crypto::SpaceId(id.into()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// **A drop that fails leaves the delete standing and is tried again.** The
+/// attachment stays as the pointer the retry needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_drop_is_retried_by_the_sweep() {
+    let h = harness("ordo_tcreate_erased_retry").await;
+    let (id, db) = made(&h, "Acme").await;
+    delete_row(&h, &id).await;
+
+    // No credential for the label: the drop cannot be made.
+    let blind = finisher(&h, Arc::new(ordo_exec::route::Installed::new()));
+    assert!(blind.finish(&id, LATER).await.is_err());
+    assert_eq!(blind.sweep(LATER).await, Ok(0));
+    assert!(database_exists(&h.pool, &db).await);
+    assert_eq!(
+        tenants::lookup(&h.pool, &id).await.unwrap().unwrap().state,
+        tenants::State::Deleted,
+        "a failed drop undid the delete"
+    );
+
+    let sweeper = finisher(&h, harness_credentials(true));
+    assert_eq!(sweeper.sweep(LATER).await, Ok(1));
+    assert!(!database_exists(&h.pool, &db).await);
+}
+
+/// **The drop waits for the replicas.** Until the grace has passed the
+/// database stays, so a replica that has not yet heard of the delete never
+/// reads a dropped database.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_drop_waits_out_its_grace() {
+    let h = harness("ordo_tcreate_erased_grace").await;
+    let (id, db) = made(&h, "Acme").await;
+    delete_row(&h, &id).await;
+    let f = ordo_host::tenant_erased::Finisher::new(
+        h.pool.clone(),
+        harness_credentials(true),
+        ordo_exec::PoolConfig {
+            size: 2,
+            ..ordo_exec::PoolConfig::from_env()
+        },
+        30,
+    );
+    assert_eq!(
+        f.finish(&id, 100).await,
+        Ok(ordo_host::tenant_erased::Finished::Waiting { until: 120 })
+    );
+    assert_eq!(f.sweep(100).await, Ok(0));
+    assert!(database_exists(&h.pool, &db).await);
+    assert_eq!(f.sweep(120).await, Ok(1));
+    assert!(!database_exists(&h.pool, &db).await);
 }

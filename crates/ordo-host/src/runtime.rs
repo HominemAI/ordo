@@ -3093,6 +3093,12 @@ async fn platform_ops_for(
     let stream = w.access.recorder.clone();
     let pools = w.pools.clone();
     let delegations: Arc<dyn ordo_identity::delegation::DelegationRegistry> = w.delegations.clone();
+    let finisher = Arc::new(crate::tenant_erased::Finisher::new(
+        w.pool.clone(),
+        w.credentials.clone(),
+        ordo_exec::PoolConfig::from_env(),
+        crate::tenant_erased::Finisher::grace_from_env(),
+    ));
 
     let mut ops = crate::platform_ops::PlatformOps::new(
         w.access.current().engine.clone(),
@@ -3114,6 +3120,7 @@ async fn platform_ops_for(
             stream: Some(stream.clone()),
             blobs: w.pipeline,
             stores: w.stores,
+            finish: Some(finisher.clone()),
             now: now.clone(),
         }));
     }
@@ -7748,6 +7755,19 @@ async fn start_supervisor(rt: &Runtime) -> Result<Arc<crate::supervisor::Supervi
     // name it as not running either. Tenant reconciliation has nothing to
     // do with trigger listeners.
     workers.push(Arc::new(crate::workers::ProvisioningReconciler::from_env()));
+
+    // Owner, 2026-11-30: a deleted tenant's own database is dropped once
+    // its erasure is done. `std.space.delete` tries at once; this finds
+    // the ones whose drop failed and tries again, by name in the log.
+    workers.push(Arc::new(crate::tenant_erased::DeletedFinisher {
+        finisher: Arc::new(crate::tenant_erased::Finisher::new(
+            rt.pool.clone(),
+            rt.credentials.clone(),
+            ordo_exec::PoolConfig::from_env(),
+            crate::tenant_erased::Finisher::grace_from_env(),
+        )),
+        every: crate::tenant_erased::DeletedFinisher::period_from_env(),
+    }));
 
     // Owner, 2026-10-21: every running server sweeps for stalled setups of
     // a person's own tenant and keeps trying them, under a lease so two

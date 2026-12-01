@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "sourceDigest": "0e00442ff4fb6ff74a1b4251cd6a57956b73ebd8bda5319a44666a6e5c4bb96c",
+  "sourceDigest": "bb1e7bf03a671c1049edd7818b7b15aebb69c77c4ec2274c8f673d50deb8ee2a",
   "entries": [
     {
       "id": "crates/ordo-api/src/router.rs:153:route-candidate",

@@ -259,16 +259,14 @@ fn errors_of(e: EvolveRefusal) -> Vec<(String, String)> {
     }
 }
 
-/// **A split filled by a backend function is refused, naming the fix**
-/// (`map_function_not_built`). A function has no per-row rule for the write
-/// path, so both shapes could not stay current while the split moves. The
-/// refusal says to write the mapping as an expression over the old field,
-/// and nothing is stored.
+/// **A split's part filled by a function names a function the version
+/// declares** (`versions` ask 1). A part may be filled by a backend
+/// function (`backfill_moves.rs`); one the new version does not declare is
+/// a plan error naming the fix, and nothing is stored.
 ///
-/// A regression looks like a split stored with a function fill, or a
-/// refusal that names no fix.
+/// A regression looks like a split stored with a function nobody declared.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_split_filled_by_a_function_is_refused_naming_the_expression() {
+async fn a_split_filled_by_an_undeclared_function_is_refused() {
     let (_pg, pool) = deployment("ordo_maps_fn", &whole(), &split()).await;
     let err = evolve::evolve(
         &pool,
@@ -276,20 +274,20 @@ async fn a_split_filled_by_a_function_is_refused_naming_the_expression() {
         "1.1.0",
         &options(
             "person.first=fn splitName;person.last=after(fullName, \" \")",
-            "",
-            true,
+            JOIN,
+            false,
         ),
         None,
         OWNER,
         1,
     )
     .await
-    .expect_err("a function fill");
+    .expect_err("an undeclared function");
     let errs = errors_of(err);
     assert!(
-        errs.iter().any(|(c, w)| c == "map_function_not_built"
-            && w.contains("`person.first`")
-            && w.contains("Write it as an expression over")),
+        errs.iter().any(|(c, w)| c == "backfill_function_invalid"
+            && w.contains("splitName")
+            && w.contains("declare `function splitName`")),
         "{errs:?}"
     );
     assert!(

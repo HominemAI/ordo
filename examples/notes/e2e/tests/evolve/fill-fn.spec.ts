@@ -13,19 +13,25 @@
  * 0.3.0. The developer, signed in with `ordo login` (tests/developer.ts):
  *
  * 1. Stores 0.3.16 and its step with `--fill notes.excerpt=fn excerptOf`.
- * 2. `ordo evolve --tenant <Gil>`: the function fails on one row. That row
- *    is listed and the rest are filled, and the step refuses to finish,
- *    naming `ordo evolve --failures`. Gil is still on the version before.
+ * 2. `ordo evolve --tenant <Gil>` opens a move (build 2; owner ruling
+ *    2026-11-30, ask 1): the function fails on one row. That row is listed
+ *    and the rest are filled, and the move refuses to switch, naming
+ *    `ordo evolve --failures`. Gil is still on the version before.
  * 3. `ordo evolve --failures --tenant <Gil>` shows the one row and why,
  *    never its title.
- * 4. Gil retitles that note on the page.
- * 5. `ordo evolve --tenant <Gil>` again: only that row is called, the step
- *    finishes and Gil is pinned. After a reload every note shows its title,
- *    read from `excerpt`, and the list is empty.
+ * 4. Gil, mid-move and never held, retitles that note and writes a new one
+ *    on the page.
+ * 5. `ordo evolve --tenant <Gil>` again: the walk and the catch-up fill both
+ *    rows Gil wrote, the move switches and soaks. After a reload every note
+ *    shows its title, read from `excerpt`, the new one too, and the list is
+ *    empty.
+ * 6. `--close-soak` ends the move: the fill is verified and `excerpt` is
+ *    required.
  *
  * A regression looks like a step that finishes with an empty row, a list
- * that holds a note's title, or a run again that does not finish once the
- * row is fixed.
+ * that holds a note's title, a note written mid-move with no excerpt on
+ * the new version, or a run again that does not finish once the row is
+ * fixed.
  *
  * It stores 0.3.16, above `entity-merge`'s 0.3.15 and below `branch`'s
  * 0.5.x, so it runs between them. Chromium only.
@@ -75,7 +81,7 @@ test('a backfill function that fails on a row lists it, and the run after the fi
       expect(plan).toContain('backfill: notes.excerpt = fn excerptOf');
     });
 
-    await test.step('the function fails on one row: it is listed, and the step does not finish', () => {
+    await test.step('the function fails on one row: it is listed, and the move does not switch', () => {
       const r = dev.ordo(['evolve', '--tenant', space, '--to', to, ...door()]);
       const said = `${r.out}\n${r.err}`;
       expect(r.code, said).not.toBe(0);
@@ -93,24 +99,36 @@ test('a backfill function that fails on a row lists it, and the run after the fi
     });
 
     const fixed = unique('fixed-');
-    await test.step(`Gil, still on ${from}, retitles the note`, async () => {
+    const late = unique('mid-move-');
+    await test.step(`Gil, still on ${from} in the move, retitles the note and writes another`, async () => {
       await page.reload();
       await signedIn(page);
       for (const t of titles) await holds(page, t);
       await retitle(page, broken, fixed);
+      await addNote(page, late, 'Written while the tenant moves.');
     });
 
-    await test.step('a run again calls only that row, finishes, and pins Gil', () => {
+    await test.step('a run again fills both at the catch-up, switches, and pins Gil', () => {
       const ran = ordo(['evolve', '--tenant', space, '--to', to]);
       expect(ran).toContain(`pinned     ${to} (was ${from})`);
+      expect(ran).toContain('verified at the catch-up after the switch');
+      expect(ran).toContain('soaking');
       expect(ordo(['evolve', '--failures', '--tenant', space])).toContain('no backfill rows listed');
     });
 
-    await test.step(`on ${to}, every title is read from the filled field`, async () => {
+    await test.step(`on ${to}, every title is read from the filled field, the mid-move note too`, async () => {
       await page.reload();
       await signedIn(page);
-      for (const t of [...titles, fixed]) await holds(page, t);
+      for (const t of [...titles, fixed, late]) await holds(page, t);
       await expect(page.getByRole('alert')).toHaveCount(0);
+    });
+
+    await test.step('the soak closes: the fill is verified and the field required', async () => {
+      const closed = ordo(['evolve', '--tenant', space, '--close-soak']);
+      expect(closed).toContain('closed     the soak is over');
+      await page.reload();
+      await signedIn(page);
+      await holds(page, late);
     });
   } finally {
     await dev.close();

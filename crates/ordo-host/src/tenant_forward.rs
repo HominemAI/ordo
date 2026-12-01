@@ -528,11 +528,16 @@ impl CatchUp {
         let started = std::time::Instant::now();
         let mut out = Swept::default();
         // Soaks whose time has passed close on this tick (increment 11a).
-        crate::dual_writes::close_due(&crate::dual_writes::MoveContext {
-            control: &self.control,
-            pools: self.spaces.pools().as_ref(),
-            spaces: Some(self.spaces.as_ref()),
-        })
+        // A function fill's catch-up runs with this node's functions.
+        let ctx = self.step_context().await;
+        crate::dual_writes::close_due_with(
+            &crate::dual_writes::MoveContext {
+                control: &self.control,
+                pools: self.spaces.pools().as_ref(),
+                spaces: Some(self.spaces.as_ref()),
+            },
+            Some(&ctx),
+        )
         .await;
         let Some(program) = self.serving_program().await else {
             return out;

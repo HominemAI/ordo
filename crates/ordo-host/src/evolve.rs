@@ -884,6 +884,27 @@ pub async fn render_stored(
             Err(e) => errors.push(e),
         }
     }
+    // A reverse by a backend function (D16): checked as a fill's function
+    // is, against the version the step goes to.
+    let mut reverse_functions = Vec::new();
+    for m in &triaged.maps {
+        for r in &m.reverse {
+            let Some(bf) = r.fill(&m.entity, "") else {
+                continue;
+            };
+            match function_of(&bf, &y, b) {
+                Ok(Some(f)) => reverse_functions.push(f),
+                Ok(None) => {}
+                Err(mut e) => {
+                    e.change = format!("the reverse of `{}.{}`", m.entity, r.field);
+                    e.fix = e
+                        .fix
+                        .replace("fill with an expression", "reverse with an expression");
+                    errors.push(e);
+                }
+            }
+        }
+    }
     if !errors.is_empty() {
         return Err(EvolveRefusal::Errors {
             from: a.version.clone(),
@@ -1011,6 +1032,24 @@ pub async fn render_stored(
         // A split or a merge (15b): its reverses, and whether it is one way.
         if !triaged.maps.is_empty() {
             receipt["maps"] = Value::Array(triaged.maps.iter().map(sa::MapStep::to_json).collect());
+            // A reverse function's code hash, as a fill's: present only for
+            // one, so every plan stored before keeps its digest.
+            for m in receipt["maps"].as_array_mut().into_iter().flatten() {
+                let entity = m["entity"].as_str().unwrap_or_default().to_string();
+                for r in m["reverse"].as_array_mut().into_iter().flatten() {
+                    let field = r["field"].as_str().unwrap_or_default();
+                    if let Some(f) = reverse_functions
+                        .iter()
+                        .find(|f| f.entity == entity && f.field == field)
+                    {
+                        r["function"] = json!({
+                            "name": f.name, "codeHash": f.code_hash,
+                            "secrets": f.secrets, "hosts": f.hosts,
+                        });
+                        r["reproducible"] = json!(f.secrets.is_empty() && f.hosts.is_empty());
+                    }
+                }
+            }
         }
     }
     // An entity rename (`(prev: old)`): the step keeps both tables current
@@ -1191,7 +1230,9 @@ async fn reverse_errors(
             .filter(|b| b.code == "B12" && b.entity == m.entity)
             .map(|b| (b.column.clone(), b.column_ty.clone()))
             .collect();
-        for r in &m.reverse {
+        // A reverse function computes outside the database: checked as a
+        // function (`function_of`), not as SQL.
+        for r in m.reverse.iter().filter(|r| r.function().is_none()) {
             checks.push((
                 m.entity.clone(),
                 r.column.clone(),
@@ -3166,7 +3207,27 @@ pub(crate) fn dual_writes_step(p: &StoredPlan) -> bool {
                 || b["copyFrom"].is_string()
                 || b["partOf"].is_object()
                 || b["mergeFrom"].is_object()
+                // A backend function: the move's catch-up computes what the
+                // version before writes (owner ruling 2026-11-30, ask 1).
+                || b["function"].is_object()
         })
+}
+
+/// Whether a stored step fills a field with a backend function, or gives
+/// a split's old field back by one. Such a move keeps no other space's
+/// rows current, so it runs only on a tenant's own database.
+pub(crate) fn function_step(p: &StoredPlan) -> bool {
+    let Ok(receipt) = serde_json::from_str::<Value>(&p.receipt) else {
+        return false;
+    };
+    receipt["backfills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|b| b["function"].is_object())
+        || sa::MapStep::all_of(&receipt)
+            .iter()
+            .any(|m| m.reverse.iter().any(|r| r.function().is_some()))
 }
 
 /// Each move or entity merge a stored step makes, `(entity, from)`, as its
@@ -3774,10 +3835,13 @@ pub async fn execute(
                 pools: ops.pools.as_ref(),
                 spaces: ops.spaces.get().map(|s| s.as_ref()),
             };
+            // A reverse function's fill, or a function fill's catch-up,
+            // runs with this node's functions and key custody.
+            let ctx = ops.step_context().await.ok();
             let done = if name == REVERT_SOAK {
-                crate::dual_writes::revert(&cx, tenant, caller).await
+                crate::dual_writes::revert_with(&cx, tenant, caller, ctx.as_ref()).await
             } else {
-                crate::dual_writes::close(&cx, tenant, caller).await
+                crate::dual_writes::close_with(&cx, tenant, caller, ctx.as_ref()).await
             }
             .map_err(|e| e.to_exec_error(what))?;
             drop(lock);

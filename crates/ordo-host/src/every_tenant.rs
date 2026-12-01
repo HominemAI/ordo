@@ -100,7 +100,13 @@ pub async fn moves_there(control: &Pool, to: &str) -> bool {
         return false;
     };
     let one_move = match crate::evolve::path(control, &from, to).await {
-        Ok(steps) => steps.len() == 1 && crate::evolve::dual_writes_step(&steps[0]),
+        // A function step is run on that database instead: a move there
+        // keeps no other space's rows current (`function_move_shared`).
+        Ok(steps) => {
+            steps.len() == 1
+                && crate::evolve::dual_writes_step(&steps[0])
+                && !crate::evolve::function_step(&steps[0])
+        }
         Err(_) => false,
     };
     // A tenant there to move, whose move runs the expand.
@@ -450,6 +456,31 @@ pub async fn revert_soaks_from(
                  (`ordo evolve --tenant <id> --close-soak`), or render the step again with a \
                  `--reverse` for each old field; revert requires this or manual intervention",
                 one_way.len()
+            ),
+            transient: false,
+        });
+    }
+    // A reverse function (D16) runs over each tenant's rows before its pin
+    // moves back, with the node's functions: one tenant at a time, by its
+    // own revert, never inside a rollback's activation.
+    let by_function: Vec<String> = soaking
+        .iter()
+        .filter(|m| crate::dual_writes::has_reverse_function(m))
+        .map(|m| m.space.clone())
+        .collect();
+    if !by_function.is_empty() {
+        return Err(EvolveRefusal::Run {
+            database: by_function.join(", "),
+            from: version.to_string(),
+            to: soaking[0].to.clone(),
+            class: "reverse_function_revert",
+            why: format!(
+                "{} soak(s) on a split or merge whose reverse is a backend function, which \
+                 fills the old field of each row the new version wrote before the pin moves \
+                 back. Revert each first (`ordo evolve --tenant <id> --revert`: {}), then roll \
+                 back again",
+                by_function.len(),
+                by_function.join(", ")
             ),
             transient: false,
         });

@@ -817,18 +817,17 @@ async fn a_second_worker_is_busy_and_a_done_backfill_does_nothing() {
     assert!(w.verify_and_close().await.unwrap().already);
 }
 
-/// Increment 11a: **a move with dual writes is refused where it cannot keep
-/// both shapes current**, each refusal naming the fix. A step filled by a
-/// backend function has no per-row mapping for the write path (D16's
-/// one-way step), on a database of its own and on the deployment's own
-/// (where an expression fill moves since 11b part 4: `prev_rename.rs`).
+/// Build 2: **a move with a function fill is refused on the deployment's
+/// own database**, naming the fix: every space there writes the column,
+/// and only a move's catch-up computes it. On a database of its own the
+/// tenant moves (`backfill_moves.rs`).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_move_with_dual_writes_is_refused_where_it_cannot_keep_both_shapes() {
+async fn a_function_move_on_the_deployments_own_database_is_refused() {
     let choices = fills(
         "note.heading=fn headline secrets apiKey hosts api.example.com",
         "",
     );
-    let (_rpg, registry, _tpg, tenant, plan) =
+    let (_rpg, registry, _tpg, _tenant, plan) =
         setup("ordo_backfill_move", &v2_fn(), &choices).await;
     let ctx = settings(50, None);
 
@@ -843,26 +842,11 @@ async fn a_move_with_dual_writes_is_refused_where_it_cannot_keep_both_shapes() {
         .await
         .expect_err("a function fill on a shared database");
     let text = err.to_string();
-    assert!(text.starts_with("one_way_step"), "{text}");
-
-    // A database of its own, and a function fill: one way.
-    let own = ordo_exec::route::SinglePool::new(tenant.clone());
-    let cx = ordo_host::dual_writes::MoveContext {
-        control: &registry,
-        pools: &own,
-        spaces: None,
-    };
-    let err = ordo_host::dual_writes::run(&cx, "acme", &plan, &ctx, 0, OWNER)
-        .await
-        .expect_err("a function fill");
-    let text = err.to_string();
-    assert!(text.starts_with("one_way_step"), "{text}");
-    assert!(text.contains("backend function"), "{text}");
-    // The refusal names the field and its fix: an expression fill.
+    assert!(text.starts_with("function_move_shared"), "{text}");
+    // The refusal names the field and the fixes.
     assert!(text.contains("`note.heading`"), "{text}");
     assert!(
-        text.contains("--fill <entity>.<field>=<expression>")
-            && text.contains("ordo evolve --tenant acme"),
+        text.contains("ordo evolve --from 1.0.0 --to 1.1.0 --run"),
         "{text}"
     );
     // Nothing was opened.

@@ -67,6 +67,12 @@
 //! declares, and the plan shows both ([`BackfillFunctions`] is handed the
 //! declared lists and nothing else).
 //!
+//! A value is written only where the row's `rev` is still the one the
+//! chunk read, so a row written while the function ran waits for the next
+//! walk. A reverse function (`schema_apply::REVERSE_FILL_CODE`) fills an
+//! old column over the rows whose `rev` moved since
+//! [`Backfill::mark_revisions`] recorded them (build 2).
+//!
 //! # Live writes (increment 11a)
 //!
 //! A tenant that moves keeps writing while the worker runs. The move
@@ -140,6 +146,15 @@ CREATE TABLE IF NOT EXISTS \"$backfill_failures\" ( \
   \"attempts\" integer NOT NULL DEFAULT 1, \
   \"at\" bigint NOT NULL, \
   PRIMARY KEY (\"step\", \"entity\", \"field\", \"space\", \"row_id\") \
+); \
+CREATE TABLE IF NOT EXISTS \"$move_revs\" ( \
+  \"step\" text NOT NULL, \
+  \"entity\" text NOT NULL, \
+  \"field\" text NOT NULL, \
+  \"space\" text NOT NULL, \
+  \"id\" text NOT NULL, \
+  \"rev\" bigint NOT NULL, \
+  PRIMARY KEY (\"step\", \"entity\", \"field\", \"space\", \"id\") \
 )";
 
 /// The advisory-lock namespace of a database's backfill lock: `"BKFL"`.
@@ -785,6 +800,10 @@ fn listed_row(r: &[Option<String>]) -> ListedRow {
 struct FnRow {
     space: String,
     id: String,
+    /// The row's `rev` when it was read: the write lands only on that
+    /// revision, so a row written while the function ran is left for the
+    /// next walk, never filled from what it held before.
+    rev: Option<String>,
     img: ordo_commandlog::Image,
 }
 
@@ -1115,7 +1134,7 @@ impl<'a> Backfill<'a> {
     /// each space's hash. The values filled stay, and a fill writes only
     /// what is empty, so a walk again fills only what is left: the rows a
     /// function failed on, and any a write added behind the cursor.
-    async fn restart(&self) -> Result<(), BackfillRefusal> {
+    pub async fn restart(&self) -> Result<(), BackfillRefusal> {
         let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
         tx.rows(&format!(
             "DELETE FROM \"$backfill_spaces\" WHERE {}",
@@ -1132,6 +1151,68 @@ impl<'a> Backfill<'a> {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// A reverse function's fill ([`crate::schema_apply::REVERSE_FILL_CODE`]):
+    /// it overwrites an old column on the rows the new version wrote.
+    fn is_reverse(&self) -> bool {
+        self.fill.code == crate::schema_apply::REVERSE_FILL_CODE
+    }
+
+    /// Whether row `a` still waits for this fill: its column is empty, or,
+    /// for a reverse function, the new version wrote it since the switch
+    /// (its `rev` is not the one [`Backfill::mark_revisions`] recorded or the
+    /// reverse last filled).
+    fn pending(&self, a: &str) -> String {
+        if !self.is_reverse() {
+            return format!("{a}.{} IS NULL", self.col());
+        }
+        format!(
+            "NOT EXISTS (SELECT 1 FROM \"$move_revs\" m WHERE m.\"step\" = {} AND \
+             m.\"entity\" = {} AND m.\"field\" = {} AND m.\"space\" = {a}.{} AND \
+             m.\"id\" = {a}.\"id\" AND m.\"rev\" = {a}.\"rev\")",
+            sql_lit(self.step),
+            sql_lit(&self.fill.entity),
+            sql_lit(&self.fill.field),
+            q(SPACE),
+        )
+    }
+
+    /// **Each row's revision, recorded at a switch** for a reverse function:
+    /// a row whose `rev` differs at a revert, or that is not recorded, was
+    /// written by the new version, and the reverse fills its old column.
+    /// Taken before the pin moves, so a row the version before writes in
+    /// between is counted as written, never missed.
+    pub async fn mark_revisions(&self) -> Result<(), BackfillRefusal> {
+        self.pool.rows(BACKFILLS_DDL).await?;
+        let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
+        tx.rows(&format!("DELETE FROM \"$move_revs\" WHERE {}", self.key()))
+            .await?;
+        tx.rows(&format!(
+            "INSERT INTO \"$move_revs\" (\"step\", \"entity\", \"field\", \"space\", \"id\", \
+             \"rev\") SELECT {}, {}, {}, {sp}, \"id\", \"rev\" FROM {t}",
+            sql_lit(self.step),
+            sql_lit(&self.fill.entity),
+            sql_lit(&self.fill.field),
+            sp = q(SPACE),
+            t = self.table(),
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Forget the revisions [`Backfill::mark_revisions`] recorded: the move closed.
+    pub async fn forget_revisions(&self) -> Result<(), BackfillRefusal> {
+        match self
+            .pool
+            .rows(&format!("DELETE FROM \"$move_revs\" WHERE {}", self.key()))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_missing_table() => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn function_name(&self) -> Option<&str> {
@@ -1257,11 +1338,11 @@ impl<'a> Backfill<'a> {
                     .rows(&format!(
                         "DELETE FROM \"$backfill_failures\" f WHERE {} AND f.\"outcome\" = \
                          'listed' AND NOT EXISTS (SELECT 1 FROM {t} t WHERE t.{sp} = f.\"space\" \
-                         AND t.\"id\" = f.\"row_id\" AND t.{c} IS NULL)",
+                         AND t.\"id\" = f.\"row_id\" AND {pending})",
                         self.key_of("f"),
                         t = self.table(),
                         sp = q(SPACE),
-                        c = self.col(),
+                        pending = self.pending("t"),
                     ))
                     .await?;
             }
@@ -2201,13 +2282,13 @@ impl<'a> Backfill<'a> {
             .join(", ");
         let found = tx
             .rows(&format!(
-                "SELECT {sp}, {col_sql} FROM {t} WHERE {after} AND ({sp}, \"id\") <= ({}, {}) \
-                 AND {c} IS NULL ORDER BY {sp}, \"id\"",
+                "SELECT {sp}, {col_sql} FROM {t} t WHERE {after} AND ({sp}, \"id\") <= ({}, {}) \
+                 AND {pending} ORDER BY {sp}, \"id\"",
                 sql_lit(&us),
                 sql_lit(&ui),
                 sp = q(SPACE),
                 t = self.table(),
-                c = self.col(),
+                pending = self.pending("t"),
             ))
             .await?;
         let _ = tx.rollback().await;
@@ -2218,12 +2299,14 @@ impl<'a> Backfill<'a> {
         for r in found {
             let space = r.first().cloned().flatten().unwrap_or_default();
             let cells = &r[1..];
-            let id = cols
-                .iter()
-                .zip(cells)
-                .find(|(f, _)| f.name == "id")
-                .and_then(|(_, c)| c.clone())
-                .unwrap_or_default();
+            let cell = |name: &str| {
+                cols.iter()
+                    .zip(cells)
+                    .find(|(f, _)| f.name == name)
+                    .and_then(|(_, c)| c.clone())
+            };
+            let id = cell("id").unwrap_or_default();
+            let rev = cell("rev");
             let img = if sealed {
                 if lease.as_ref().is_none_or(|(s, _)| *s != space) {
                     lease = Some((space.clone(), self.lease(&space)?));
@@ -2245,7 +2328,12 @@ impl<'a> Backfill<'a> {
                 ordo_schema::image::image_of_row(self.entity, cells, &BTreeMap::new(), &mut NoSeal)
                     .map_err(|e| BackfillRefusal::Store(e.to_string()))?
             };
-            rows.push(FnRow { space, id, img });
+            rows.push(FnRow {
+                space,
+                id,
+                rev,
+                img,
+            });
         }
         Ok(Some((cursor, (us, ui), rows, plain)))
     }
@@ -2629,15 +2717,43 @@ impl<'a> Backfill<'a> {
                 Some(RowOutcome::Fill(v)) | Some(RowOutcome::Fallback { value: v, .. }) => v,
                 _ => continue,
             };
-            tx.rows(&format!(
-                "UPDATE {t} SET {c} = {value} WHERE {sp} = {} AND \"id\" = {} AND {c} IS NULL",
-                sql_lit(&r.space),
-                sql_lit(&r.id),
-                t = self.table(),
-                c = self.col(),
-                sp = q(SPACE),
-            ))
-            .await?;
+            let landed = tx
+                .rows(&format!(
+                    "UPDATE {t} t SET {c} = {value} WHERE t.{sp} = {} AND t.\"id\" = {} \
+                     AND {pending}{rev} RETURNING 1",
+                    sql_lit(&r.space),
+                    sql_lit(&r.id),
+                    t = self.table(),
+                    c = self.col(),
+                    sp = q(SPACE),
+                    pending = self.pending("t"),
+                    rev = r
+                        .rev
+                        .as_deref()
+                        .map(|v| format!(" AND t.\"rev\" = {}", sql_lit(v)))
+                        .unwrap_or_default(),
+                ))
+                .await?;
+            if landed.is_empty() {
+                // Written while the function ran: left for the next walk.
+                continue;
+            }
+            if self.is_reverse() {
+                // The row now holds what the reverse gives its revision.
+                tx.rows(&format!(
+                    "INSERT INTO \"$move_revs\" (\"step\", \"entity\", \"field\", \"space\", \
+                     \"id\", \"rev\") VALUES ({}, {}, {}, {}, {}, {}) ON CONFLICT (\"step\", \
+                     \"entity\", \"field\", \"space\", \"id\") DO UPDATE SET \"rev\" = \
+                     EXCLUDED.\"rev\"",
+                    sql_lit(self.step),
+                    sql_lit(&self.fill.entity),
+                    sql_lit(&self.fill.field),
+                    sql_lit(&r.space),
+                    sql_lit(&r.id),
+                    r.rev.as_deref().map(sql_lit).unwrap_or_else(|| "0".into()),
+                ))
+                .await?;
+            }
             filled.push((&r.space, &r.id));
         }
         // The list: a row filled is off it; a failed row is on it, or

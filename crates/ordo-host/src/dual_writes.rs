@@ -86,11 +86,29 @@
 //! The guard of a unique reads the table for each row written, with no
 //! index over the new column yet.
 //!
+//! # Backfill functions (D16; owner rulings 2026-11-30)
+//!
+//! A function is too slow for the write path, so it has no per-row
+//! overlay. A field one fills is emptied by each write of the version
+//! before (the forward overlay sets it `NULL`), and the move's **catch-up**
+//! computes it again ([`catch_up`]): once before the switch while the
+//! version before still writes, and once after it, when it writes no more,
+//! with verify. No write is held. A row the function fails on is listed
+//! (build 1's list); the switch and the close wait while the list holds
+//! it. The function reads the row as the new version declares it, with a
+//! split's old fields ([`function_entity`]).
+//!
+//! A split's or a merge's **reverse function** runs at a revert in the soak
+//! ([`revert_with`]): over each row whose `rev` differs from the one
+//! recorded before the switch, while the new version still serves, then
+//! once more after the pin moves back. With no reverse the step is one way
+//! (`--one-way`), and the revert is refused as before. A rollback across a
+//! reverse function is refused, naming the per-tenant revert. On the
+//! deployment's own database a function move is refused
+//! (`function_move_shared`).
+//!
 //! # What waits
 //!
-//! - A step filled by a backfill function has no per-row mapping for the
-//!   write path, so it runs as before, with no dual writes (D16's one-way
-//!   step).
 //! - A rollout drives moves of tenants with a database of their own
 //!   (`crate::every_tenant`); a tenant on the deployment's own database
 //!   is still pinned by the rollout once that database holds the target.
@@ -181,22 +199,191 @@ pub fn soak_secs(text: &str) -> Result<u64, EvolveRefusal> {
 
 /// The fields a step fills with a backend function, as a refusal names
 /// them: `` `entity.field` ``, joined.
-fn function_filled(backfills: &[BackfillStep]) -> String {
+fn function_filled(backfills: &[BackfillStep], maps: &[sa::MapStep]) -> String {
     let named: Vec<String> = backfills
         .iter()
         .filter(|b| matches!(b.mapping, sa::FillMapping::Function { .. }))
         .map(|b| format!("`{}.{}`", b.entity, b.field))
+        .chain(maps.iter().flat_map(|m| {
+            m.reverse
+                .iter()
+                .filter(|r| r.function().is_some())
+                .map(|r| format!("`{}.{}`", m.entity, r.field))
+        }))
         .collect();
-    if named.is_empty() {
-        "a field".into()
-    } else {
-        named.join(", ")
+    named.join(", ")
+}
+
+/// The entity a function fill reads and writes: as the version the step
+/// goes to declares it, with the old fields of a split or a merge of it
+/// that version no longer declares, as the version before does. A part's
+/// function reads them; a reverse function fills one.
+fn function_entity(
+    x: &Program,
+    y: &Program,
+    entity: &str,
+    maps: &[sa::MapStep],
+) -> Option<ordo_schema::Entity> {
+    let mut e = y.schema.native(entity)?.clone();
+    let was = x.schema.native(entity);
+    for m in maps.iter().filter(|m| m.entity == entity) {
+        for f in &m.from {
+            if e.field(f).is_none() {
+                if let Some(old) = was.and_then(|w| w.field(f)) {
+                    e.fields.push(old.clone());
+                }
+            }
+        }
     }
+    Some(e)
+}
+
+/// The fills a move runs with a backend function, from its overlays:
+/// each with the entity it reads.
+fn function_fills(
+    x: &Program,
+    y: &Program,
+    overlay: &Value,
+) -> Vec<(BackfillStep, ordo_schema::Entity)> {
+    let maps: Vec<sa::MapStep> = overlay["maps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(sa::MapStep::from_json)
+        .collect();
+    overlay["backfills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(BackfillStep::from_json)
+        .filter(|b| matches!(b.mapping, sa::FillMapping::Function { .. }))
+        .filter_map(|b| {
+            let e = function_entity(x, y, &b.entity, &maps)?;
+            Some((b, e))
+        })
+        .collect()
+}
+
+/// The reverse functions of a move's splits and merges, from its
+/// overlays: each as the fill a revert runs, with the entity it reads.
+fn reverse_fills(
+    x: &Program,
+    y: &Program,
+    overlay: &Value,
+) -> Vec<(BackfillStep, ordo_schema::Entity)> {
+    let maps: Vec<sa::MapStep> = overlay["maps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(sa::MapStep::from_json)
+        .collect();
+    let mut out = Vec::new();
+    for m in &maps {
+        for r in &m.reverse {
+            let Some(old) = x.schema.native(&m.entity).and_then(|e| e.field(&r.field)) else {
+                continue;
+            };
+            let Some(fill) = r.fill(&m.entity, &ordo_schema::ddl::column_ty(old)) else {
+                continue;
+            };
+            if let Some(e) = function_entity(x, y, &m.entity, &maps) {
+                out.push((fill, e));
+            }
+        }
+    }
+    out
+}
+
+/// The settings a pass that must reach the end runs with: the move's,
+/// with no budget.
+fn to_the_end(ctx: &StepContext) -> crate::backfill::BackfillSettings {
+    let mut s = ctx.settings.clone();
+    s.budget = None;
+    s
+}
+
+/// **One walk of each function fill over the rows still waiting**, to the
+/// end (owner ruling 2026-11-30, ask 1): the move's catch-up. A row the
+/// version before wrote after the copy was emptied by its write and is
+/// computed now from what it holds. With `verify`, each is verified under
+/// live writes and closed; a fill already closed is left. A row the
+/// function fails on is listed, and the walk refuses as build 1's does.
+async fn catch_up(
+    target: &Pool,
+    step: &str,
+    to: &str,
+    fills: &[(BackfillStep, ordo_schema::Entity)],
+    ctx: &StepContext,
+    verify: bool,
+) -> Result<Vec<Value>, crate::backfill::BackfillRefusal> {
+    let settings = to_the_end(ctx);
+    let mut reports = Vec::new();
+    for (bf, entity) in fills {
+        let worker = crate::backfill::Backfill {
+            pool: target,
+            step,
+            version: to,
+            fill: bf,
+            entity,
+            settings: &settings,
+            functions: ctx.functions.clone(),
+            keys: ctx.keys.clone(),
+        };
+        if worker.ensure().await?.finished() {
+            continue;
+        }
+        worker.restart().await?;
+        let progress = Box::pin(worker.run()).await?;
+        let mut report = json!({
+            "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
+            "audit": bf.audit.as_str(), "progress": progress.to_json(),
+            "catchUp": if verify { "after the switch" } else { "before the switch" },
+        });
+        if verify {
+            let verified = Box::pin(worker.verify_live_and_close()).await?;
+            report["verified"] = json!({
+                "rows": verified.rows,
+                "already": verified.already,
+                "spaces": verified.spaces.iter().map(|s| json!({
+                    "space": s.space, "rows": s.rows, "content": s.content,
+                })).collect::<Vec<_>>(),
+            });
+        }
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// Each fill's walk started over, so the next switch's catch-up reads
+/// every row again: a revert hands the rows back to the version before.
+async fn reopen(
+    target: &Pool,
+    step: &str,
+    to: &str,
+    fills: &[(BackfillStep, ordo_schema::Entity)],
+    ctx: &StepContext,
+) -> Result<(), crate::backfill::BackfillRefusal> {
+    for (bf, entity) in fills {
+        let worker = crate::backfill::Backfill {
+            pool: target,
+            step,
+            version: to,
+            fill: bf,
+            entity,
+            settings: &ctx.settings,
+            functions: ctx.functions.clone(),
+            keys: ctx.keys.clone(),
+        };
+        worker.ensure().await?;
+        worker.restart().await?;
+    }
+    Ok(())
 }
 
 /// Render the move's overlays and what its close needs, as `$moves.overlay`
-/// keeps them. `None` when a backfill has no per-row mapping (a backfill
-/// function): such a step runs with no dual writes.
+/// keeps them. A function fill has no per-row mapping: the forward
+/// overlay empties its column on each write, for the catch-up. `None`
+/// when the receipt names a field the versions do not declare.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     x: &Program,
@@ -261,6 +448,21 @@ pub fn render(
             }
             continue;
         }
+        // A field a backend function fills (owner ruling 2026-11-30, ask
+        // 1): no per-row rule for the write path. A write by the version
+        // before empties a new column it fills, so the move's catch-up
+        // computes it again from what the row holds then. An optional field
+        // made required (B5) keeps what the version before writes; an
+        // empty one is filled at the catch-up. Nothing is guarded: the new
+        // version's `required` waits for the catch-up and the close.
+        if matches!(bf.mapping, sa::FillMapping::Function { .. }) {
+            if bf.code != "B5" {
+                slot(&mut forward, &bf.entity)
+                    .1
+                    .push(json!([bf.column, "NULL"]));
+            }
+            continue;
+        }
         let sql = bf.sql.as_ref()?;
         let col = q(&bf.column);
         let set = match bf.code {
@@ -312,7 +514,9 @@ pub fn render(
     // at the close. An old field with no reverse (one way) is left to its
     // placeholder default, and the soak cannot be reverted.
     for m in maps {
-        for r in &m.reverse {
+        // A reverse by a backend function has no per-row rule: a revert
+        // runs it over the rows the new version wrote ([`revert_with`]).
+        for r in m.reverse.iter().filter(|r| r.function().is_none()) {
             let e = slot(&mut reverse, &m.entity);
             if r.required {
                 e.1.push(json!([
@@ -787,6 +991,27 @@ pub async fn run(
                     ));
                 }
             }
+            // A backend function keeps no other space's rows current: on
+            // the deployment's own database every space there writes the
+            // column, and only a move's catch-up computes it.
+            let functions = function_filled(&backfills, &maps);
+            if shared && !functions.is_empty() {
+                return Err(cx.err(
+                    tenant,
+                    &plan.from,
+                    &plan.to,
+                    "function_move_shared",
+                    format!(
+                        "the tenant's rows are in the deployment's own database, beside other \
+                         spaces, and the step fills {functions} with a backend function, which \
+                         keeps no other space's rows current there. Run the step on that \
+                         database (`ordo evolve --from {} --to {} --run`), fill with an \
+                         expression instead, or move a tenant with a database of its own",
+                        plan.from, plan.to,
+                    ),
+                    false,
+                ));
+            }
             let Some(overlay) = render(
                 &x,
                 &y,
@@ -801,17 +1026,11 @@ pub async fn run(
                     tenant,
                     &plan.from,
                     &plan.to,
-                    "one_way_step",
+                    "internal",
                     format!(
-                        "the step fills {} with a backend function, which has no per-row \
-                         mapping for the write path, so a tenant move cannot write both \
-                         shapes. Fill it with an expression instead: render the step again \
-                         with `ordo evolve --from {} --to {} --fill <entity>.<field>=<expression>`, \
-                         then run the move again (`ordo evolve --tenant {tenant} --to {}`)",
-                        function_filled(&backfills),
-                        plan.from,
-                        plan.to,
-                        plan.to,
+                        "the step's receipt names a field `{}` or `{}` does not declare; render \
+                         the step again (`ordo evolve --from {} --to {}`)",
+                        plan.from, plan.to, plan.from, plan.to,
                     ),
                     false,
                 ));
@@ -881,11 +1100,31 @@ pub async fn run(
             return Err(crate::versions::VersionRefusal::UnknownVersion(plan.to.clone()).into());
         };
         let y = crate::evolve::compiled(&b)?;
+        let x = match v.get(&plan.from).await? {
+            Some(a) => crate::evolve::compiled(&a)?,
+            None => {
+                return Err(
+                    crate::versions::VersionRefusal::UnknownVersion(plan.from.clone()).into(),
+                )
+            }
+        };
+        let maps: Vec<sa::MapStep> = overlay["maps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(sa::MapStep::from_json)
+            .collect();
         for r in overlay["backfills"].as_array().into_iter().flatten() {
             let Some(bf) = BackfillStep::from_json(r) else {
                 continue;
             };
-            let Some(entity) = y.schema.native(&bf.entity) else {
+            let by_function = matches!(bf.mapping, sa::FillMapping::Function { .. });
+            // A function reads the old fields of a split it fills a part of.
+            let Some(entity) = (if by_function {
+                function_entity(&x, &y, &bf.entity, &maps)
+            } else {
+                y.schema.native(&bf.entity).cloned()
+            }) else {
                 continue;
             };
             let worker = crate::backfill::Backfill {
@@ -893,7 +1132,7 @@ pub async fn run(
                 step: &plan.digest,
                 version: &plan.to,
                 fill: &bf,
-                entity,
+                entity: &entity,
                 settings: &ctx.settings,
                 functions: ctx.functions.clone(),
                 keys: ctx.keys.clone(),
@@ -937,6 +1176,13 @@ pub async fn run(
                     together: Vec::new(),
                 });
             }
+            if by_function {
+                // Verified after the switch, at the catch-up: a row the
+                // version before wrote since the copy waits for it.
+                report["catchUp"] = json!("the copy");
+                reports.push(report);
+                continue;
+            }
             let verified = match Box::pin(worker.verify_live_and_close()).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -959,7 +1205,54 @@ pub async fn run(
         m.phase = MovePhase::Gated;
     }
     let mut pinned = None;
+    let fail = |e: crate::backfill::BackfillRefusal| {
+        cx.err(
+            tenant,
+            &plan.from,
+            &plan.to,
+            e.class(),
+            e.to_string(),
+            e.transient(),
+        )
+    };
+    let (fx, fy) = programs(cx.control, &m.from, &m.to).await?;
+    let fills = function_fills(&fx, &fy, &overlay);
+    let reverses = reverse_fills(&fx, &fy, &overlay);
     if m.phase == MovePhase::Gated {
+        // A function fill's catch-up, once while the version before still
+        // writes, so few rows wait for the one after the switch (owner
+        // ruling 2026-11-30, ask 1: no write hold). A listed row keeps the
+        // tenant on the version before.
+        if !fills.is_empty() {
+            let caught = Box::pin(catch_up(
+                &target,
+                &plan.digest,
+                &plan.to,
+                &fills,
+                ctx,
+                false,
+            ))
+            .await
+            .map_err(fail)?;
+            reports.extend(caught);
+        }
+        // A reverse function reads, at a revert, which rows the new
+        // version wrote: each row's revision, recorded before the switch.
+        for (bf, entity) in &reverses {
+            crate::backfill::Backfill {
+                pool: &target,
+                step: &plan.digest,
+                version: &plan.to,
+                fill: bf,
+                entity,
+                settings: &ctx.settings,
+                functions: None,
+                keys: None,
+            }
+            .mark_revisions()
+            .await
+            .map_err(fail)?;
+        }
         // A unique or a check Y adds must hold over the copied rows before
         // Y serves them (11b part 4). One that would not is named, with its
         // rows, and the move waits here.
@@ -1002,7 +1295,7 @@ pub async fn run(
         m.soak_until = until;
         pinned = Some(change);
         if soak == 0 {
-            let closed = Box::pin(close(cx, tenant, actor)).await?;
+            let closed = Box::pin(close_with(cx, tenant, actor, Some(ctx))).await?;
             return Ok(Moved {
                 statements,
                 backfills: reports,
@@ -1010,6 +1303,27 @@ pub async fn run(
                 ..closed
             });
         }
+    }
+    if m.phase == MovePhase::Soaking && !fills.is_empty() {
+        // The catch-up after the switch: the version before writes no
+        // more, so every row it emptied is computed now and each fill is
+        // verified. A listed row leaves the tenant soaking on the new
+        // version, and the soak does not close while the list holds it.
+        let caught = Box::pin(catch_up(&target, &plan.digest, &plan.to, &fills, ctx, true))
+            .await
+            .map_err(|e| {
+                let soaking = format!(
+                    " The tenant serves `{}` in its soak, and the soak does not close while the \
+                 list holds a row",
+                    plan.to
+                );
+                let mut err = fail(e);
+                if let EvolveRefusal::Run { why, .. } = &mut err {
+                    why.push_str(&soaking);
+                }
+                err
+            })?;
+        reports.extend(caught);
     }
     Ok(Moved {
         tenant: tenant.to_string(),
@@ -1024,6 +1338,36 @@ pub async fn run(
         orphaned: Vec::new(),
         together: Vec::new(),
     })
+}
+
+/// The two versions of a move, compiled.
+async fn programs(
+    control: &Pool,
+    from: &str,
+    to: &str,
+) -> Result<(Program, Program), EvolveRefusal> {
+    let v = Versions::on(control);
+    match (v.get(from).await?, v.get(to).await?) {
+        (Some(a), Some(b)) => Ok((crate::evolve::compiled(&a)?, crate::evolve::compiled(&b)?)),
+        (None, _) => Err(crate::versions::VersionRefusal::UnknownVersion(from.to_string()).into()),
+        (_, None) => Err(crate::versions::VersionRefusal::UnknownVersion(to.to_string()).into()),
+    }
+}
+
+/// Whether a move's step has a split's or a merge's reverse by a backend
+/// function (D16): its revert runs the function ([`revert_with`]).
+pub fn has_reverse_function(m: &Move) -> bool {
+    serde_json::from_str::<Value>(&m.overlay)
+        .ok()
+        .map(|o| {
+            o["maps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(sa::MapStep::from_json)
+                .any(|m| m.reverse.iter().any(|r| r.function().is_some()))
+        })
+        .unwrap_or(false)
 }
 
 /// Whether a move's step is a split or merge accepted as one way (15b):
@@ -1043,6 +1387,23 @@ pub async fn revert(
     cx: &MoveContext<'_>,
     tenant: &str,
     actor: &str,
+) -> Result<Moved, EvolveRefusal> {
+    revert_with(cx, tenant, actor, None).await
+}
+
+/// [`revert`], with what a reverse function runs with (D16). A split's or
+/// a merge's old field with a reverse function is filled before the pin
+/// moves back: the function over every row the new version wrote, read by
+/// its revision ([`crate::backfill::Backfill::mark_revisions`]). A row it
+/// fails on is listed, and the revert waits for it, the tenant still on
+/// the new version. Once the pin is back, a last walk takes the rows the
+/// new version wrote meanwhile. With no `ctx`, a step with a reverse
+/// function is refused, naming why.
+pub async fn revert_with(
+    cx: &MoveContext<'_>,
+    tenant: &str,
+    actor: &str,
+    ctx: Option<&StepContext>,
 ) -> Result<Moved, EvolveRefusal> {
     let v = Versions::on(cx.control);
     let Some(m) = v.dual_move(tenant).await? else {
@@ -1072,11 +1433,83 @@ pub async fn revert(
         ));
     }
     let (target, _) = cx.target(tenant, &m.from, &m.to).await?;
+    let overlay: Value = serde_json::from_str(&m.overlay)
+        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}")))?;
+    let (fx, fy) = programs(cx.control, &m.from, &m.to).await?;
+    let reverses = reverse_fills(&fx, &fy, &overlay);
+    let fills = function_fills(&fx, &fy, &overlay);
+    let default_ctx;
+    let ctx = match ctx {
+        Some(c) => c,
+        None => {
+            default_ctx = StepContext {
+                settings: crate::backfill::stored_settings(cx.control)
+                    .await
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            &default_ctx
+        }
+    };
+    let fail = |e: crate::backfill::BackfillRefusal, serving: &str| {
+        let mut err = cx.err(
+            tenant,
+            &m.from,
+            &m.to,
+            e.class(),
+            e.to_string(),
+            e.transient(),
+        );
+        if let EvolveRefusal::Run { why, .. } = &mut err {
+            why.push_str(&format!(
+                " The tenant serves `{serving}`; revert again once the list is empty \
+                 (`ordo evolve --tenant {tenant} --revert`)"
+            ));
+        }
+        err
+    };
+    // The reverse functions, while the new version still serves.
+    for (bf, entity) in &reverses {
+        let worker = crate::backfill::Backfill {
+            pool: &target,
+            step: &m.step,
+            version: &m.to,
+            fill: bf,
+            entity,
+            settings: &to_the_end(ctx),
+            functions: ctx.functions.clone(),
+            keys: ctx.keys.clone(),
+        };
+        worker.ensure().await.map_err(|e| fail(e, &m.to))?;
+        worker.restart().await.map_err(|e| fail(e, &m.to))?;
+        Box::pin(worker.run()).await.map_err(|e| fail(e, &m.to))?;
+    }
     let change = v
         .revert_dual_move(tenant, actor, crate::runtime::now_secs())
         .await?;
     raise_fence(&target, tenant, change.epoch).await?;
     cx.take(tenant).await;
+    // The last walk: rows the new version wrote while the first ran. It
+    // writes no more there.
+    for (bf, entity) in &reverses {
+        let worker = crate::backfill::Backfill {
+            pool: &target,
+            step: &m.step,
+            version: &m.to,
+            fill: bf,
+            entity,
+            settings: &to_the_end(ctx),
+            functions: ctx.functions.clone(),
+            keys: ctx.keys.clone(),
+        };
+        worker.restart().await.map_err(|e| fail(e, &m.from))?;
+        Box::pin(worker.run()).await.map_err(|e| fail(e, &m.from))?;
+    }
+    // A function fill is computed again at the next switch's catch-up: the
+    // version before writes the rows again.
+    reopen(&target, &m.step, &m.to, &fills, ctx)
+        .await
+        .map_err(|e| fail(e, &m.from))?;
     Ok(Moved {
         tenant: tenant.to_string(),
         from: m.from,
@@ -1101,6 +1534,20 @@ pub async fn close(
     cx: &MoveContext<'_>,
     tenant: &str,
     actor: &str,
+) -> Result<Moved, EvolveRefusal> {
+    close_with(cx, tenant, actor, None).await
+}
+
+/// [`close`], with what a function fill's catch-up runs with (owner
+/// ruling 2026-11-30, ask 1). Every function fill not yet verified is
+/// caught up and verified first; a row on its list refuses the close
+/// (`backfill_rows_listed`), so the field's `NOT NULL` never lands over an
+/// empty row. With no `ctx`, such a fill refuses, naming why.
+pub async fn close_with(
+    cx: &MoveContext<'_>,
+    tenant: &str,
+    actor: &str,
+    ctx: Option<&StepContext>,
 ) -> Result<Moved, EvolveRefusal> {
     let v = Versions::on(cx.control);
     let Some(m) = v.dual_move(tenant).await? else {
@@ -1157,6 +1604,40 @@ pub async fn close(
         return Err(crate::versions::VersionRefusal::UnknownVersion(m.to.clone()).into());
     };
     let (x, y) = (crate::evolve::compiled(&a)?, crate::evolve::compiled(&b)?);
+    // A function fill's catch-up, verified, before anything lands.
+    let fills = function_fills(&x, &y, &overlay);
+    if !fills.is_empty() {
+        let default_ctx;
+        let ctx = match ctx {
+            Some(c) => c,
+            None => {
+                default_ctx = StepContext {
+                    settings: crate::backfill::stored_settings(cx.control)
+                        .await
+                        .unwrap_or_default(),
+                    ..Default::default()
+                };
+                &default_ctx
+            }
+        };
+        Box::pin(catch_up(&target, &m.step, &m.to, &fills, ctx, true))
+            .await
+            .map_err(|e| {
+                cx.err(
+                    tenant,
+                    &m.from,
+                    &m.to,
+                    e.class(),
+                    format!(
+                        "{e} Nothing closed: the tenant keeps its soak on `{}` until the list \
+                         is empty, then close it again (`ordo evolve --tenant {tenant} \
+                         --close-soak`)",
+                        m.to
+                    ),
+                    e.transient(),
+                )
+            })?;
+    }
     // What waited for the close: each new column's `NOT NULL`. Y has
     // written every row since the switch, and the backfill every row before.
     // And each unique or check Y adds, once the rows are checked against
@@ -1256,6 +1737,23 @@ pub async fn close(
     drop_held_indexes(&target, &overlay)
         .await
         .map_err(|e| run_err("internal", format!("the held indexes: {e}")))?;
+    // No revert reads the revisions a reverse function recorded now.
+    let none = crate::backfill::BackfillSettings::default();
+    for (bf, entity) in &reverse_fills(&x, &y, &overlay) {
+        crate::backfill::Backfill {
+            pool: &target,
+            step: &m.step,
+            version: &m.to,
+            fill: bf,
+            entity,
+            settings: &none,
+            functions: None,
+            keys: None,
+        }
+        .forget_revisions()
+        .await
+        .map_err(|e| run_err("internal", format!("$move_revs: {e}")))?;
+    }
     match sa::schema_state(&target, &y.schema).await {
         Ok(sa::SchemaState::Matches { .. }) => {}
         Ok(other) => {
@@ -1864,6 +2362,13 @@ pub async fn still_on(control: &Pool, m: &Move) -> Result<Vec<String>, EvolveRef
 /// nodes never close one twice. Run on the tenant catch-up's tick. Each
 /// close that fails is said and tried again on the next tick.
 pub async fn close_due(cx: &MoveContext<'_>) -> Vec<String> {
+    close_due_with(cx, None).await
+}
+
+/// [`close_due`], with what a function fill's catch-up runs with: a soak
+/// whose step fills a field by a backend function is caught up and
+/// verified before it closes ([`close_with`]).
+pub async fn close_due_with(cx: &MoveContext<'_>, ctx: Option<&StepContext>) -> Vec<String> {
     let now = crate::runtime::now_secs();
     let open: Vec<Move> = match Versions::on(cx.control).dual_moves().await {
         Ok(m) => m
@@ -1914,7 +2419,7 @@ pub async fn close_due(cx: &MoveContext<'_>) -> Vec<String> {
         if closed.contains(&m.space) {
             continue;
         }
-        match close(cx, &m.space, SOAK_ACTOR).await {
+        match close_with(cx, &m.space, SOAK_ACTOR, ctx).await {
             Ok(done) => {
                 println!(
                     "soaks: tenant {}'s soak on {} closed{}; {}'s columns are orphaned",

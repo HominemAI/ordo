@@ -187,7 +187,8 @@ between them is needed.
 - 1: the forward `SET` is the backfill's own SQL, the mapping lowered by
   `render_mapping`. A rename's reverse is the new column. A B5 fill keeps
   what a row holds (`coalesce`). A backfill function has no per-row
-  mapping, so its step runs as before, with no dual writes (D16).
+  mapping: since build 2 (§6) a write of the version before empties the
+  column it fills, and the move's catch-up computes it again.
 - 2: one `MoveOverlay` per move behind an `Arc`, a few hundred bytes: its
   SQL strings. A tenant's view is cut again when its overlay changes.
 - 3: a refused write answers `check_violation`, naming both versions, the
@@ -429,7 +430,9 @@ recorded, so sharing again reads. Test: `notes_app.rs`
 - Dual writes need the mapping on every live write. A function is too
   slow for the write path. So a step with a backfill function is a one-way
   step unless its forward mapping for single rows is also an expression.
-  The plan says so when it is rendered.
+  The plan says so when it is rendered. **Built differently (build 2,
+  below):** the move empties the column on each write and catches up; a
+  step is one way only when an old field has no reverse.
 
 **Built (10b, 2026-11-23).**
 
@@ -502,8 +505,79 @@ asks 2 to 4):
   `crates/ordo-fn/tests/ops.rs` (the handle in the engine). Example: no
   example filled by a function before this, so notes got one,
   `examples/notes/e2e/tests/evolve/fill-fn.spec.ts`.
-- Not built here (build 2): a tenant move with a function (still
-  `one_way_step`), a function as a split mapping, a reverse function.
+- Not built here: build 2, below.
+
+**Ruled for build 2** (board task `backfill-functions-the-10-choices-left`
+ask 1, 2026-11-30; `versions` ask 1, "released with the whole evolution
+package"):
+
+- A tenant move with a function: the fill runs over the copy taken when
+  the move starts. A row written after the copy gets its value at the
+  move's catch-up. No write hold, no per-write dual write by the function.
+- A row the function fails on follows build 1's list: the move does not
+  finish while the list holds it.
+- A reverse is optional (D16). With one, a revert in the soak runs it to
+  fill the old field of each row the new version wrote. With none, the
+  step is one way, and the confirmation says "revert requires this or
+  manual intervention".
+- A split's part may be filled by a function, with build 1's list, cap,
+  handles and `else`.
+
+**Built (build 2, 2026-12-01, PR to `bleeding`).**
+
+- **The move.** The forward overlay sets a new column a function fills to
+  `NULL` on every row the version before writes, so an edit never keeps a
+  value computed from what the row held before. A B5 field keeps what that
+  version writes. Nothing is guarded on that column until the close.
+- **The catch-up.** The walk runs over the copy and is not verified. In
+  `gated`, one walk again over the empty rows while the version before
+  still writes. Then the switch, after which it writes no more, and the
+  last walk, verified under live writes. A walk calls only rows still
+  empty. The close runs the catch-up again if it has not finished, and
+  refuses while the list holds a row (`backfill_rows_listed`), so the
+  `NOT NULL` never lands over an empty row.
+- **Revisions guard each write of the fill.** A chunk writes a value only
+  where the row's `rev` is still the one it read. A row written while the
+  function ran is left for the next walk. This holds outside a move too.
+- **A listed row** at the walk or at the catch-up before the switch keeps
+  the tenant on the version before. One listed at the catch-up after the
+  switch leaves it soaking, and the refusal says so.
+- **A split's part by a function** (`--fill person.first=fn firstName`).
+  The function reads the row as the new version declares it, with the old
+  fields the split replaces (`dual_writes::function_entity`). A required
+  part only: an optional one is refused (`map_function_optional`), since
+  an empty answer is a failure, never kept. The pre-check skips it; the
+  list takes its place.
+- **A reverse function** (`--reverse person.fullName=fn joinName`). The
+  receipt records its code hash, as a fill's. Before the switch, each
+  row's `rev` is recorded in `$move_revs` in the tenant's database. A
+  revert calls the function over every row whose `rev` differs or that is
+  not recorded, while the new version still serves, then once more after
+  the pin moves back. A row it fails on is listed, and the revert refuses,
+  the tenant still on the new version. Rows the new version never wrote
+  are never called. An insert by the new version holds the old field's
+  placeholder until then. `else` on a reverse is refused.
+- **Refused by name:** a function move on the deployment's own database
+  (`function_move_shared`, naming `--run`, an expression fill, or a
+  database of its own; a rollout runs such a step there as before); an
+  `ordo rollback` across a soak with a reverse function
+  (`reverse_function_revert`, naming `ordo evolve --tenant <id>
+  --revert`); a revert or close on a node with no backend functions.
+- The door's `revertSoak` and `closeSoak`, and the catch-up's tick that
+  closes a soak, run with the node's functions and key custody
+  (`revert_with`, `close_with`, `close_due_with`). A function step is now a
+  move (`evolve::dual_writes_step`).
+- Tests: `crates/ordo-host/tests/backfill_moves.rs` (a move whose rows
+  written mid-move are filled at the catch-up, with the shared refusal; a
+  listed row that keeps the move from switching; a split part and its
+  reverse by function, a revert calling only the rows the new version
+  wrote, the rollback and no-functions refusals; a function split with no
+  reverse is one way); `backfill.rs`, `field_maps.rs` updated. Example:
+  notes e2e `fill-fn` now runs as a move: Gil writes a note mid-move, the
+  catch-up fills it, and `--close-soak` ends it.
+- Not built: a function filling a blind-indexed field (out of scope); a
+  function move on the deployment's own database; a rollback that runs
+  reverse functions itself.
 
 ---
 

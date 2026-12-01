@@ -2575,6 +2575,43 @@ pub struct ReverseSet {
     pub required: bool,
 }
 
+/// The code of a reverse function's fill: a backfill of an old field from
+/// the new ones, over the rows the new version wrote, run by a revert.
+pub const REVERSE_FILL_CODE: &str = "B12R";
+
+impl ReverseSet {
+    /// A reverse by a backend function (`fn <name> ...`), or `None` for an
+    /// expression.
+    pub fn function(&self) -> Option<FillMapping> {
+        if !self.mapping.trim_start().starts_with("fn ") {
+            return None;
+        }
+        FillMapping::parse(&self.mapping)
+            .ok()
+            .filter(|m| matches!(m, FillMapping::Function { .. }))
+    }
+
+    /// The fill a revert runs for a reverse function: the old column of
+    /// `entity`, by the function, over the rows the new version wrote.
+    /// `ty` is the old column's type.
+    pub fn fill(&self, entity: &str, ty: &str) -> Option<BackfillStep> {
+        Some(BackfillStep {
+            code: REVERSE_FILL_CODE,
+            entity: entity.to_string(),
+            field: self.field.clone(),
+            column: self.column.clone(),
+            column_ty: ty.to_string(),
+            mapping: self.function()?,
+            sql: None,
+            fallback_sql: None,
+            audit: ordo_commandlog::BackfillAudit::Summarised,
+            sealing_from: None,
+            indexing_from: None,
+            kept_plaintext: None,
+        })
+    }
+}
+
 impl MapStep {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -6640,13 +6677,81 @@ pub fn map_step(
                 ),
             ));
         };
+        // A part filled by a backend function (owner ruling 2026-11-30,
+        // versions ask 1): the worker calls it over the old fields, with
+        // build 1's list, cap, handles and `else`. The version before's
+        // writes empty it, and the move's catch-up fills it again.
+        if let FillMapping::Function { fallback, .. } = &fill.mapping {
+            if f.optional {
+                return Err(refuse(
+                    "map_function_optional",
+                    format!(
+                        "`{}.{name}` is optional, and a backend function's empty answer is \
+                         listed as a failure, never kept. Fill it with an expression over \
+                         {old_names} (`--fill {}.{name}={example}`), or make it required",
+                        e.name, e.name
+                    ),
+                ));
+            }
+            if f.sealed || f.is_content() {
+                return Err(refuse(
+                    "map_function_not_built",
+                    format!(
+                        "`{}.{name}` is sealed or a file: a split's part filled by a function \
+                         is built for plain fields. Fill it with an expression over {old_names}",
+                        e.name
+                    ),
+                ));
+            }
+            let fallback_sql = match fallback {
+                Some(src) => {
+                    let expr = ordo_syntax::parse_expr(src).map_err(|err| {
+                        refuse(
+                            "mapping_invalid",
+                            format!("the fallback `{src}` does not parse: {err}"),
+                        )
+                    })?;
+                    let sql = ordo_schema::check::render_mapping(&e.name, &over, &expr).map_err(
+                        |err| refuse("mapping_invalid", format!("{}: {}", err.code, err.message)),
+                    )?;
+                    Some(stored_sql(f, &sql))
+                }
+                None => None,
+            };
+            let col = f.column();
+            let ty = ordo_schema::ddl::column_ty(f);
+            expand.push(format!(
+                "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {} {ty};\n",
+                ordo_schema::ddl::q(&col)
+            ));
+            close.push(format!(
+                "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL;\n",
+                ordo_schema::ddl::q(&col)
+            ));
+            bfs.push(BackfillStep {
+                code: c.code(),
+                entity: e.name.clone(),
+                field: name.clone(),
+                column: col,
+                column_ty: ty,
+                mapping: fill.mapping.clone(),
+                sql: None,
+                audit: fill.audit,
+                sealing_from: None,
+                kept_plaintext: None,
+                fallback_sql,
+                indexing_from: None,
+            });
+            continue;
+        }
         let FillMapping::Expr(src) = &fill.mapping else {
             return Err(refuse(
                 "map_function_not_built",
                 format!(
-                    "`{}.{name}` is filled by a backend function, which has no per-row rule \
-                     for the write path. Write it as an expression over {old_names}",
-                    e.name
+                    "`{}.{name}` is filled by `{}`, which is not a mapping. Write it as an \
+                     expression over {old_names}",
+                    e.name,
+                    fill.mapping.text()
                 ),
             ));
         };
@@ -6697,6 +6802,40 @@ pub fn map_step(
             missing.push(old.name.clone());
             continue;
         };
+        // A reverse by a backend function (D16: optional): a revert in the
+        // soak calls it over the rows the new version wrote, before the pin
+        // moves back. No per-write rule, so no SQL.
+        if let Ok(FillMapping::Function { fallback, .. }) = FillMapping::parse(src) {
+            if fallback.is_some() {
+                return Err(refuse(
+                    "mapping_invalid",
+                    format!(
+                        "the reverse of `{}.{}` declares `else`: a reverse function lists a \
+                         row it fails on, and the revert waits for it. Drop `else`, or write \
+                         the reverse as an expression",
+                        e.name, old.name
+                    ),
+                ));
+            }
+            if old.sealed || old.is_content() {
+                return Err(refuse(
+                    "map_function_not_built",
+                    format!(
+                        "`{}.{}` is sealed or a file: a reverse function is built for plain \
+                         fields. Write the reverse as an expression",
+                        e.name, old.name
+                    ),
+                ));
+            }
+            reverse.push(ReverseSet {
+                field: old.name.clone(),
+                column: old.column(),
+                mapping: src.trim().to_string(),
+                sql: String::new(),
+                required: !old.optional,
+            });
+            continue;
+        }
         let expr = ordo_syntax::parse_expr(src).map_err(|err| {
             refuse(
                 "mapping_invalid",

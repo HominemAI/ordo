@@ -294,6 +294,18 @@ fn backfill_line(b: &serde_json::Value) -> String {
                 .unwrap_or(0),
             b["audit"].as_str().unwrap_or("?"),
         ));
+    } else if let Some(at) = b["catchUp"].as_str() {
+        // A function fill in a move (owner ruling 2026-11-30, ask 1): rows
+        // written after the copy are filled at the catch-up after the
+        // switch, which verifies it.
+        line.push_str(&format!(
+            "; {}, verified at the catch-up after the switch",
+            if at == "the copy" {
+                "copied"
+            } else {
+                "caught up"
+            }
+        ));
     } else {
         line.push_str("; stopped at its budget, run the step again to resume from its cursor");
     }

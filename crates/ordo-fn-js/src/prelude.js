@@ -359,6 +359,21 @@
     try {
       const env = JSON.parse(envText);
       const ctx = makeCtx(env.ctx || {});
+      // A backfill's rows carry each sealed field as a handle the host
+      // holds the value of (owner, 2026-11-30): the same object a sealed
+      // field from ctx.op is, so ctx.sealed takes it and nothing reads it.
+      const sealedFields = Array.isArray(env.sealedFields) ? env.sealedFields : [];
+      if (sealedFields.length > 0 && env.input && Array.isArray(env.input.rows)) {
+        for (const row of env.input.rows) {
+          if (row === null || typeof row !== "object") continue;
+          for (const f of sealedFields) {
+            const v = row[f];
+            if (v !== null && typeof v === "object" && typeof v.$sealed === "number") {
+              row[f] = sealedOf(v.$sealed);
+            }
+          }
+        }
+      }
       let fn = null;
       let self = def;
       if (typeof def === "function") {

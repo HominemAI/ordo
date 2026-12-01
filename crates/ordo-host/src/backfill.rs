@@ -92,7 +92,15 @@ use serde_json::{json, Value};
 
 use crate::schema_apply::{BackfillStep, FillMapping};
 
-/// `$backfills` and `$backfill_spaces`, in the database the rows are in.
+/// `$backfills`, `$backfill_spaces` and `$backfill_failures`, in the
+/// database the rows are in.
+///
+/// `$backfill_failures` is **the list** (owner ruling 2026-11-30, ask 2):
+/// one row per row a backfill function failed on, by tenant (`space`) and
+/// row id, with the failure's class and a reason that never holds a value.
+/// `outcome` is `listed` (the row is still empty, and the step does not
+/// finish while it is) or `fallback` (the row took the plan's `else`
+/// value, kept as the record of it).
 pub const BACKFILLS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$backfills\" ( \
   \"step\" text NOT NULL, \
@@ -119,6 +127,19 @@ CREATE TABLE IF NOT EXISTS \"$backfill_spaces\" ( \
   \"rows\" bigint NOT NULL DEFAULT 0, \
   \"hash\" text NOT NULL, \
   PRIMARY KEY (\"step\", \"entity\", \"field\", \"space\") \
+); \
+CREATE TABLE IF NOT EXISTS \"$backfill_failures\" ( \
+  \"step\" text NOT NULL, \
+  \"entity\" text NOT NULL, \
+  \"field\" text NOT NULL, \
+  \"space\" text NOT NULL, \
+  \"row_id\" text NOT NULL, \
+  \"outcome\" text NOT NULL, \
+  \"class\" text NOT NULL, \
+  \"reason\" text NOT NULL, \
+  \"attempts\" integer NOT NULL DEFAULT 1, \
+  \"at\" bigint NOT NULL, \
+  PRIMARY KEY (\"step\", \"entity\", \"field\", \"space\", \"row_id\") \
 )";
 
 /// The advisory-lock namespace of a database's backfill lock: `"BKFL"`.
@@ -141,15 +162,35 @@ pub const CONCURRENCY_SETTING: &str = "backfill.concurrency";
 /// `plan-backfill-dual-writes.md` §2, default 2), so the tenants of one
 /// database do not take its whole pool.
 pub const PER_DATABASE_SETTING: &str = "backfill.per_database";
+/// **The rows a backfill function may fail on before the fill stops**
+/// (owner ruling 2026-11-30, ask 3; default 20). Each is listed in
+/// `$backfill_failures`, and the step does not finish while one is.
+pub const MAX_FAILED_ROWS_SETTING: &str = "backfill.max_failed_rows";
+/// How many times a backfill function's call is asked again after a
+/// timeout, a failed outside call or a busy engine (ask 2; default 3).
+pub const FUNCTION_RETRIES_SETTING: &str = "backfill.function_retries";
+/// The wait before the first of those, doubled before each next (default
+/// 1 second).
+pub const FUNCTION_BACKOFF_SETTING: &str = "backfill.function_backoff";
 
-pub const SETTINGS: [&str; 6] = [
+pub const SETTINGS: [&str; 9] = [
     CHUNK_ROWS_SETTING,
     CHUNK_TIMEOUT_SETTING,
     MAX_ATTEMPTS_SETTING,
     BUDGET_SETTING,
     CONCURRENCY_SETTING,
     PER_DATABASE_SETTING,
+    MAX_FAILED_ROWS_SETTING,
+    FUNCTION_RETRIES_SETTING,
+    FUNCTION_BACKOFF_SETTING,
 ];
+
+/// The most rows one run may list before it stops.
+pub const MAX_FAILED_ROWS: u32 = 10_000;
+/// The most retries of one function call.
+pub const MAX_FUNCTION_RETRIES: u32 = 20;
+/// The longest first wait before a retry, in seconds.
+pub const MAX_FUNCTION_BACKOFF: i64 = 600;
 
 /// The most moves a turn runs at once, and the most in one database.
 pub const MAX_CONCURRENCY: u32 = 64;
@@ -210,6 +251,23 @@ pub fn check_setting(
                 "it is a length from 1 second to 1 hour, like `20s` or `2m`",
             )),
         },
+        MAX_FAILED_ROWS_SETTING => count(1, MAX_FAILED_ROWS).map(Some).ok_or_else(|| {
+            bad(&format!(
+                "it is a whole number of rows, 1 to {MAX_FAILED_ROWS}"
+            ))
+        }),
+        FUNCTION_RETRIES_SETTING => count(0, MAX_FUNCTION_RETRIES).map(Some).ok_or_else(|| {
+            bad(&format!(
+                "it is a whole number of retries, 0 to {MAX_FUNCTION_RETRIES}"
+            ))
+        }),
+        FUNCTION_BACKOFF_SETTING => match crate::windows::parse_length(v) {
+            Ok(n) if (0..=MAX_FUNCTION_BACKOFF).contains(&n) => Ok(Some(n.to_string())),
+            _ => Err(bad(&format!(
+                "it is a length from 0 seconds to {} minutes, like `1s` or `30s`",
+                MAX_FUNCTION_BACKOFF / 60
+            ))),
+        },
         _ => Err(bad(&format!(
             "there is no such backfill setting; there are {}",
             SETTINGS.join(", ")
@@ -235,6 +293,15 @@ pub struct BackfillSettings {
     pub concurrency: u32,
     /// `backfill.per_database`: of those, the most in one database.
     pub per_database: u32,
+    /// `backfill.max_failed_rows`: rows a function fill lists in one run
+    /// before it stops.
+    pub max_failed_rows: u32,
+    /// `backfill.function_retries`: asks again of a call that timed out,
+    /// whose outside call failed, or that found the engine busy.
+    pub function_retries: u32,
+    /// `backfill.function_backoff`: the wait before the first retry,
+    /// doubled before each next.
+    pub function_backoff: Duration,
 }
 
 impl Default for BackfillSettings {
@@ -246,6 +313,9 @@ impl Default for BackfillSettings {
             budget: None,
             concurrency: 8,
             per_database: 2,
+            max_failed_rows: 20,
+            function_retries: 3,
+            function_backoff: Duration::from_secs(1),
         }
     }
 }
@@ -260,6 +330,9 @@ impl BackfillSettings {
             "budget": self.budget,
             "concurrency": self.concurrency,
             "perDatabase": self.per_database,
+            "maxFailedRows": self.max_failed_rows,
+            "functionRetries": self.function_retries,
+            "functionBackoff": self.function_backoff.as_secs(),
         })
     }
 
@@ -293,6 +366,24 @@ impl BackfillSettings {
                 self.per_database = n(value)
                     .map(|n| n.min(MAX_CONCURRENCY))
                     .unwrap_or(d.per_database)
+            }
+            MAX_FAILED_ROWS_SETTING => {
+                self.max_failed_rows = n(value)
+                    .map(|n| n.min(MAX_FAILED_ROWS))
+                    .unwrap_or(d.max_failed_rows)
+            }
+            // These two take 0.
+            FUNCTION_RETRIES_SETTING => {
+                self.function_retries = value
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .map(|n| n.min(MAX_FUNCTION_RETRIES))
+                    .unwrap_or(d.function_retries)
+            }
+            FUNCTION_BACKOFF_SETTING => {
+                self.function_backoff = value
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|s| Duration::from_secs(s.min(MAX_FUNCTION_BACKOFF as u64)))
+                    .unwrap_or(d.function_backoff)
             }
             _ => {}
         }
@@ -405,8 +496,20 @@ pub enum BackfillRefusal {
         row: Option<String>,
         why: String,
     },
-    /// The backfill function refused or failed.
+    /// The backfill function could not be called at all: no runner on
+    /// this node, no such function, the engine. Nothing was listed.
     Function { name: String, why: String },
+    /// **The function failed on rows, and they are listed** (owner ruling
+    /// 2026-11-30, asks 2 and 3). The step does not finish while the list
+    /// holds a row. `capped` when the run stopped at
+    /// `backfill.max_failed_rows`.
+    Listed {
+        entity: String,
+        field: String,
+        function: String,
+        rows: i64,
+        capped: Option<u32>,
+    },
     /// A sealed backfill (increment 13) could not take a key lease, seal
     /// or open a value. Names the space, never a value.
     Seal { space: String, why: String },
@@ -429,6 +532,7 @@ impl BackfillRefusal {
             BackfillRefusal::Dead { .. } => "backfill_dead",
             BackfillRefusal::Verify { .. } => "backfill_verify_failed",
             BackfillRefusal::Function { .. } => "backfill_function_failed",
+            BackfillRefusal::Listed { .. } => "backfill_rows_listed",
             BackfillRefusal::Seal { .. } => "backfill_seal_failed",
             BackfillRefusal::Store(_) => "store_failed",
             BackfillRefusal::Setting { .. } | BackfillRefusal::Reason(_) => "invalid_param",
@@ -476,8 +580,11 @@ impl std::fmt::Display for BackfillRefusal {
                 f,
                 "backfill_dead: the backfill of `{entity}.{field}` failed {attempts} chunks in \
                  a row and stopped at its cursor. The last error: {last_error}. Fix the cause \
-                 (a mapping the column's type refuses, a chunk too slow for \
-                 `backfill.chunk_timeout`), then run the step again; it retries from the cursor"
+                 (a database that refuses the write, a chunk too slow for \
+                 `backfill.chunk_timeout`, which `ordo versions set backfill.chunk_timeout \
+                 <length> --reason \"...\"` raises), then run the step again: `ordo evolve \
+                 --from <version> --to <version> --run`, or `ordo evolve --tenant <id>` for a \
+                 tenant. It retries from the cursor"
             ),
             BackfillRefusal::Verify {
                 entity,
@@ -495,7 +602,34 @@ impl std::fmt::Display for BackfillRefusal {
             ),
             BackfillRefusal::Function { name, why } => write!(
                 f,
-                "backfill_function_failed: backfill function `{name}`: {why}"
+                "backfill_function_failed: backfill function `{name}` could not be called: \
+                 {why}. No row was filled or listed. Fix it, then run the step again: `ordo \
+                 evolve --from <version> --to <version> --run`, or `ordo evolve --tenant <id>` \
+                 for a tenant"
+            ),
+            BackfillRefusal::Listed {
+                entity,
+                field,
+                function,
+                rows,
+                capped,
+            } => write!(
+                f,
+                "backfill_rows_listed: backfill function `{function}` failed on {rows} row(s) \
+                 of `{entity}.{field}`, each listed with its reason{}. The step does not finish \
+                 while a row is listed, so `{entity}.{field}` is not made required. Read the \
+                 list with `ordo evolve --failures` (add `--tenant <id>` for a tenant). Fix \
+                 those rows or the function, then run the step again (`ordo evolve --from \
+                 <version> --to <version> --run`, or `ordo evolve --tenant <id>`): it retries \
+                 only the listed rows and any still empty. Or declare a value for such rows in \
+                 the plan: `--fill {entity}.{field}=fn {function} else <expression>`",
+                match capped {
+                    Some(n) => format!(
+                        ". The fill stopped early at `backfill.max_failed_rows` ({n}); `ordo \
+                         versions set backfill.max_failed_rows <n> --reason \"...\"` changes it"
+                    ),
+                    None => String::new(),
+                }
             ),
             BackfillRefusal::Seal { space, why } => write!(
                 f,
@@ -520,20 +654,45 @@ impl std::fmt::Display for BackfillRefusal {
 
 // ── backfill functions (B6) ──────────────────────────────────────────────
 
-/// What a backfill function is handed, once per chunk.
+/// What a backfill function is handed, once per call.
 #[derive(Debug, Clone)]
 pub struct FunctionChunk {
     /// The version the step goes to: the function is its.
     pub version: String,
     pub name: String,
-    /// The space the chunk's rows are in. A chunk spanning spaces is called
+    /// The space the call's rows are in. A chunk spanning spaces is called
     /// once per space.
     pub space: String,
-    /// `{"rows": [{"id": ..., <field>: ...}, ...]}`.
+    /// `{"rows": [{"id": ..., <field>: ...}, ...]}`. A sealed field holds
+    /// `{"$sealed": n}`: a handle, never the value (owner ruling
+    /// 2026-11-30, ask 4).
     pub input: Value,
     /// What the plan declares it may use (Q14). Nothing else.
     pub secrets: Vec<String>,
     pub hosts: Vec<String>,
+    /// The values the handles name, by `n`. They stay in the host: the
+    /// code reaches one only through `ctx.sealed`, as a header to a
+    /// declared host, as it does a sealed field an op answered.
+    pub held: Vec<Vec<u8>>,
+    /// The entity's sealed fields: where in each row a handle is.
+    pub sealed_fields: Vec<String>,
+}
+
+/// **Why a backfill function's call failed**, as the fill reads it (owner
+/// ruling 2026-11-30, ask 2). One typed error for the one service (rule 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionFailure {
+    /// The call could not be made: no such function, no stored code, the
+    /// engine. Not the rows' fault; the fill stops, naming it.
+    Unavailable(String),
+    /// May pass if asked again: a timeout (`timeout`), a failed outside
+    /// call (`outside_call`), a busy engine (`busy`). Asked again with
+    /// backoff, `backfill.function_retries` times.
+    Transient { class: String, message: String },
+    /// The function failed on what it was given: it threw (`threw`), its
+    /// answer was not JSON (`bad_output`), it ran out of memory
+    /// (`out_of_memory`), its input was too large (`bad_input`).
+    Failed { class: String, message: String },
 }
 
 /// Runs a backfill function. The host's is
@@ -542,7 +701,156 @@ pub struct FunctionChunk {
 pub trait BackfillFunctions: Send + Sync {
     /// The function's answer: `{"values": [v0, v1, ...]}`, one per row, in
     /// the order given.
-    async fn call(&self, chunk: FunctionChunk) -> Result<Value, String>;
+    async fn call(&self, chunk: FunctionChunk) -> Result<Value, FunctionFailure>;
+}
+
+/// **One entry of the list**: a row a backfill function failed on, or one
+/// that took the plan's fallback. Never the row's value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedRow {
+    pub step: String,
+    pub entity: String,
+    pub field: String,
+    /// The tenant the row is in.
+    pub space: String,
+    pub row: String,
+    /// `listed`, or `fallback`.
+    pub outcome: String,
+    /// `threw`, `timeout`, `outside_call`, `busy`, `out_of_memory`,
+    /// `bad_output`, `bad_input`, `wrong_count`, `null`, `wrong_type`.
+    pub class: String,
+    pub reason: String,
+    /// Runs that failed on it.
+    pub attempts: i64,
+    pub at: i64,
+}
+
+impl ListedRow {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "step": self.step, "entity": self.entity, "field": self.field,
+            "space": self.space, "row": self.row, "outcome": self.outcome,
+            "class": self.class, "reason": self.reason, "attempts": self.attempts,
+            "at": self.at,
+        })
+    }
+}
+
+/// **The list of a database** (`ordo evolve --failures`): every row a
+/// backfill function failed on, then every row that took a fallback. With
+/// `space`, one tenant's. A database no backfill ran on answers none.
+pub async fn failures(
+    pool: &Pool,
+    space: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ListedRow>, BackfillRefusal> {
+    let rows = match pool
+        .rows(&format!(
+            "SELECT \"step\", \"entity\", \"field\", \"space\", \"row_id\", \"outcome\", \
+             \"class\", \"reason\", \"attempts\", \"at\" FROM \"$backfill_failures\" {} \
+             ORDER BY \"outcome\" DESC, \"entity\", \"field\", \"space\", \"row_id\" LIMIT {}",
+            space
+                .map(|s| format!("WHERE \"space\" = {}", sql_lit(s)))
+                .unwrap_or_default(),
+            limit.max(1)
+        ))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if e.is_missing_table() => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(rows.iter().map(|r| listed_row(r)).collect())
+}
+
+fn listed_row(r: &[Option<String>]) -> ListedRow {
+    let g = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+    ListedRow {
+        step: g(0),
+        entity: g(1),
+        field: g(2),
+        space: g(3),
+        row: g(4),
+        outcome: g(5),
+        class: g(6),
+        reason: g(7),
+        attempts: g(8).parse().unwrap_or(0),
+        at: g(9).parse().unwrap_or(0),
+    }
+}
+
+/// One row a function fill reads: its space, id and image, by the version
+/// the step goes to. A sealed field's image value is
+/// `SealedRef(slot)`, `slot` indexing the chunk's opened values.
+struct FnRow {
+    space: String,
+    id: String,
+    img: ordo_commandlog::Image,
+}
+
+/// What became of one row of a function chunk.
+#[derive(Debug, Clone)]
+enum RowOutcome {
+    /// Write this SQL value.
+    Fill(String),
+    /// Write the plan's fallback value, and list the row as `fallback`.
+    Fallback {
+        value: String,
+        class: String,
+        reason: String,
+    },
+    /// Leave it empty and list it.
+    Failed { class: String, reason: String },
+}
+
+/// A sealed value's slot, written into the 16 bytes of a `SealedRef`.
+fn slot_ref(n: usize) -> ordo_commandlog::Value {
+    let mut h = [0u8; 16];
+    h[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    ordo_commandlog::Value::SealedRef(h)
+}
+
+fn ref_slot(h: &[u8; 16]) -> usize {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&h[..8]);
+    u64::from_le_bytes(b) as usize
+}
+
+/// Opens each sealed value a function fill reads, under its space's
+/// migration lease, and keeps it in `plain`: the image holds its slot.
+struct HoldSink<'a> {
+    keys: &'a dyn ordo_crypto::KeyProvider,
+    lease: &'a ordo_crypto::KeyLease,
+    id: &'a str,
+    plain: &'a mut Vec<Vec<u8>>,
+}
+
+impl ordo_schema::image::SealSink for HoldSink<'_> {
+    fn seal_ref(
+        &mut self,
+        entity: &str,
+        field: &str,
+        _anchor: &str,
+        envelope: &[u8],
+    ) -> Result<ordo_commandlog::Value, ordo_schema::image::ImageError> {
+        let open = self
+            .keys
+            .open_at(
+                self.lease,
+                entity,
+                field,
+                ordo_crypto::Anchor::Row(self.id),
+                envelope,
+            )
+            .map_err(|e| {
+                ordo_schema::image::ImageError::Sink(format!(
+                    "`{entity}.{field}` of row `{}` does not open: {e}",
+                    self.id
+                ))
+            })?;
+        self.plain.push(open);
+        Ok(slot_ref(self.plain.len() - 1))
+    }
 }
 
 // ── the worker ───────────────────────────────────────────────────────────
@@ -588,6 +896,11 @@ pub struct Progress {
     /// No row is left after the cursor: the backfill is ready to verify.
     /// `false` when a run stopped at its budget.
     pub ended: bool,
+    /// A function fill: rows on the list, still empty.
+    pub listed: i64,
+    /// A function fill: rows that took the plan's fallback (`else`), as
+    /// the list records them.
+    pub fallbacks: Vec<ListedRow>,
 }
 
 impl Progress {
@@ -596,11 +909,24 @@ impl Progress {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut j = json!({
             "state": self.state, "rowsDone": self.rows_done, "rowsTotal": self.rows_total,
             "rowsThisRun": self.rows_this_run, "chunks": self.chunks,
             "attempts": self.attempts, "lastError": self.last_error,
-        })
+        });
+        // Present only for a function fill that listed or fell back.
+        if self.listed > 0 {
+            j["listed"] = json!(self.listed);
+        }
+        if !self.fallbacks.is_empty() {
+            j["fallbackRows"] = Value::Array(
+                self.fallbacks
+                    .iter()
+                    .map(|r| json!({ "space": r.space, "row": r.row, "class": r.class }))
+                    .collect(),
+            );
+        }
+        j
     }
 }
 
@@ -610,6 +936,9 @@ enum Chunk {
     Advanced { rows: i64 },
     /// No row is left after the cursor.
     End,
+    /// A function fill listed `backfill.max_failed_rows` rows this run and
+    /// stopped. What it filled is kept; the cursor did not move.
+    Capped { rows: i64 },
 }
 
 fn now() -> u64 {
@@ -777,16 +1106,54 @@ impl<'a> Backfill<'a> {
             attempts: g(5).and_then(|s| s.parse().ok()).unwrap_or(0),
             last_error: g(6),
             ended: g(0).as_deref() == Some("done"),
+            listed: 0,
+            fallbacks: Vec::new(),
         })
+    }
+
+    /// Start the walk over from the first row: the cursor, the count and
+    /// each space's hash. The values filled stay, and a fill writes only
+    /// what is empty, so a walk again fills only what is left: the rows a
+    /// function failed on, and any a write added behind the cursor.
+    async fn restart(&self) -> Result<(), BackfillRefusal> {
+        let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
+        tx.rows(&format!(
+            "DELETE FROM \"$backfill_spaces\" WHERE {}",
+            self.key()
+        ))
+        .await?;
+        tx.rows(&format!(
+            "UPDATE \"$backfills\" SET \"cursor_space\" = NULL, \"cursor_id\" = NULL, \
+             \"rows_done\" = 0, \"attempts\" = 0, \"state\" = 'running', \"updated_at\" = {} \
+             WHERE {}",
+            now(),
+            self.key()
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    fn function_name(&self) -> Option<&str> {
+        match &self.fill.mapping {
+            FillMapping::Function { name, .. } => Some(name),
+            _ => None,
+        }
     }
 
     /// **Run the chunk loop** to the end of the table, or to the budget.
     /// A dead cursor is retried from where it stopped: a run is asked for.
     /// A backfill already `done` does nothing.
+    ///
+    /// A function fill whose list holds rows (state `listed`) walks again
+    /// from the first row: only what is still empty is called again.
     pub async fn run(&self) -> Result<Progress, BackfillRefusal> {
         let start = self.ensure().await?;
         if start.finished() {
             return Ok(start);
+        }
+        if start.state == "listed" {
+            self.restart().await?;
         }
         if start.state == "dead" {
             self.pool
@@ -798,16 +1165,25 @@ impl<'a> Backfill<'a> {
                 ))
                 .await?;
         }
+        let function = self.function_name().map(str::to_string);
         let mut n = self.settings.chunk_rows.max(1);
         let mut chunks = 0u32;
         let mut rows_this_run = 0i64;
         let mut failures = 0u32;
         let mut ended = false;
+        let mut capped = false;
+        // Rows listed by this run, for `backfill.max_failed_rows`.
+        let mut listed_now = 0u32;
         loop {
             if self.settings.budget.is_some_and(|b| chunks >= b) {
                 break;
             }
-            match self.chunk(n).await {
+            let step = if function.is_some() {
+                self.function_chunk(n, &mut listed_now).await
+            } else {
+                self.chunk(n).await
+            };
+            match step {
                 Ok(Chunk::Advanced { rows }) => {
                     chunks += 1;
                     rows_this_run += rows;
@@ -817,7 +1193,31 @@ impl<'a> Backfill<'a> {
                     ended = true;
                     break;
                 }
+                Ok(Chunk::Capped { rows }) => {
+                    chunks += 1;
+                    rows_this_run += rows;
+                    capped = true;
+                    break;
+                }
                 Err(BackfillRefusal::Busy) => return Err(BackfillRefusal::Busy),
+                // Not the database's: retrying the chunk calls nothing
+                // better. Named as they are.
+                Err(
+                    e @ (BackfillRefusal::Function { .. }
+                    | BackfillRefusal::Seal { .. }
+                    | BackfillRefusal::Dead { .. }),
+                ) => {
+                    self.pool
+                        .rows(&format!(
+                            "UPDATE \"$backfills\" SET \"last_error\" = {}, \"updated_at\" = {} \
+                             WHERE {}",
+                            sql_lit(&e.to_string()),
+                            now(),
+                            self.key()
+                        ))
+                        .await?;
+                    return Err(e);
+                }
                 Err(e) => {
                     failures += 1;
                     let why = e.to_string();
@@ -840,16 +1240,89 @@ impl<'a> Backfill<'a> {
                             last_error: why,
                         });
                     }
-                    // Retried with half the rows (§2).
+                    // Retried with half the rows (§2). A function chunk
+                    // fails here only before it calls: a write that fails
+                    // after is retried alone (`function_chunk`).
                     n = (n / 2).max(1);
                 }
+            }
+        }
+        let mut listed = 0;
+        let mut fallbacks = Vec::new();
+        if let Some(name) = &function {
+            if ended {
+                // A row listed before and since filled, or removed, is off
+                // the list.
+                self.pool
+                    .rows(&format!(
+                        "DELETE FROM \"$backfill_failures\" f WHERE {} AND f.\"outcome\" = \
+                         'listed' AND NOT EXISTS (SELECT 1 FROM {t} t WHERE t.{sp} = f.\"space\" \
+                         AND t.\"id\" = f.\"row_id\" AND t.{c} IS NULL)",
+                        self.key_of("f"),
+                        t = self.table(),
+                        sp = q(SPACE),
+                        c = self.col(),
+                    ))
+                    .await?;
+            }
+            let rows = self.list().await?;
+            listed = rows.iter().filter(|r| r.outcome == "listed").count() as i64;
+            fallbacks = rows
+                .into_iter()
+                .filter(|r| r.outcome == "fallback")
+                .collect();
+            if listed > 0 && (ended || capped) {
+                let refusal = BackfillRefusal::Listed {
+                    entity: self.fill.entity.clone(),
+                    field: self.fill.field.clone(),
+                    function: name.clone(),
+                    rows: listed,
+                    capped: capped.then_some(self.settings.max_failed_rows),
+                };
+                self.pool
+                    .rows(&format!(
+                        "UPDATE \"$backfills\" SET \"state\" = 'listed', \"last_error\" = {}, \
+                         \"updated_at\" = {} WHERE {}",
+                        sql_lit(&refusal.to_string()),
+                        now(),
+                        self.key()
+                    ))
+                    .await?;
+                return Err(refusal);
             }
         }
         let mut p = self.progress().await?;
         p.rows_this_run = rows_this_run;
         p.chunks = chunks;
         p.ended = ended;
+        p.listed = listed;
+        p.fallbacks = fallbacks;
         Ok(p)
+    }
+
+    /// `$backfill_failures`'s key for this backfill, over alias `a`.
+    fn key_of(&self, a: &str) -> String {
+        format!(
+            "{a}.\"step\" = {} AND {a}.\"entity\" = {} AND {a}.\"field\" = {}",
+            sql_lit(self.step),
+            sql_lit(&self.fill.entity),
+            sql_lit(&self.fill.field)
+        )
+    }
+
+    /// **This backfill's list**: the rows its function failed on, and those
+    /// that took the fallback.
+    pub async fn list(&self) -> Result<Vec<ListedRow>, BackfillRefusal> {
+        let rows = self
+            .pool
+            .rows(&format!(
+                "SELECT \"step\", \"entity\", \"field\", \"space\", \"row_id\", \"outcome\", \
+                 \"class\", \"reason\", \"attempts\", \"at\" FROM \"$backfill_failures\" \
+                 WHERE {} ORDER BY \"space\", \"row_id\"",
+                self.key()
+            ))
+            .await?;
+        Ok(rows.iter().map(|r| listed_row(r)).collect())
     }
 
     /// One chunk, in one transaction with its cursor.
@@ -941,16 +1414,13 @@ impl<'a> Backfill<'a> {
                 ))
                 .await?;
             }
-            (
-                FillMapping::Function {
-                    name,
-                    secrets,
-                    hosts,
-                },
-                _,
-            ) => {
-                self.function_chunk(&tx, &range, name, secrets, hosts)
-                    .await?;
+            // A function is called outside any transaction
+            // (`function_chunk`), never under this chunk's row locks.
+            (FillMapping::Function { .. }, _) => {
+                let _ = tx.rollback().await;
+                return Err(BackfillRefusal::Store(
+                    "a function fill runs through `function_chunk`".into(),
+                ));
             }
             (FillMapping::Seal, _) => {
                 self.seal_chunk(&tx, &range).await?;
@@ -1113,6 +1583,29 @@ impl<'a> Backfill<'a> {
             ),
             (None, None) => range.clone(),
         };
+        let done = self.fold(&tx, &at).await?;
+        if images {
+            let after_rows = self.image_rows(&tx, &range).await?;
+            self.image_groups(&tx, &before, &after_rows).await?;
+        }
+        tx.rows(&format!(
+            "UPDATE \"$backfills\" SET \"cursor_space\" = {}, \"cursor_id\" = {}, \
+             \"rows_done\" = \"rows_done\" + {done}, \"attempts\" = 0, \"last_error\" = NULL, \
+             \"updated_at\" = {} WHERE {}",
+            sql_lit(&us),
+            sql_lit(&ui),
+            now(),
+            self.key()
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(Chunk::Advanced { rows: done })
+    }
+
+    /// Each row of `at`, its new value folded into its space's content
+    /// hash, in `($space, id)` order, and the hashes stored. Answers the
+    /// rows folded.
+    async fn fold(&self, tx: &ordo_exec::TxConn, at: &str) -> Result<i64, BackfillRefusal> {
         let filled = tx
             .rows(&format!(
                 "SELECT {sp}, \"id\", {v} FROM {t} WHERE {at} ORDER BY {sp}, \"id\"",
@@ -1128,12 +1621,12 @@ impl<'a> Backfill<'a> {
             .collect::<std::collections::BTreeSet<_>>()
         {
             let held = tx
-                .rows(&format!(
-                    "SELECT \"rows\", \"hash\" FROM \"$backfill_spaces\" WHERE {} AND \"space\" = {}",
-                    self.key(),
-                    sql_lit(&s)
-                ))
-                .await?;
+                    .rows(&format!(
+                        "SELECT \"rows\", \"hash\" FROM \"$backfill_spaces\" WHERE {} AND \"space\" = {}",
+                        self.key(),
+                        sql_lit(&s)
+                    ))
+                    .await?;
             let (rows, hash) = held
                 .first()
                 .and_then(|r| {
@@ -1158,9 +1651,9 @@ impl<'a> Backfill<'a> {
         for (s, (rows, hash)) in &spaces {
             tx.rows(&format!(
                 "INSERT INTO \"$backfill_spaces\" (\"step\", \"entity\", \"field\", \"space\", \
-                 \"rows\", \"hash\") VALUES ({}, {}, {}, {}, {rows}, {}) \
-                 ON CONFLICT (\"step\", \"entity\", \"field\", \"space\") DO UPDATE \
-                 SET \"rows\" = EXCLUDED.\"rows\", \"hash\" = EXCLUDED.\"hash\"",
+                     \"rows\", \"hash\") VALUES ({}, {}, {}, {}, {rows}, {}) \
+                     ON CONFLICT (\"step\", \"entity\", \"field\", \"space\") DO UPDATE \
+                     SET \"rows\" = EXCLUDED.\"rows\", \"hash\" = EXCLUDED.\"hash\"",
                 sql_lit(self.step),
                 sql_lit(&self.fill.entity),
                 sql_lit(&self.fill.field),
@@ -1169,23 +1662,7 @@ impl<'a> Backfill<'a> {
             ))
             .await?;
         }
-        if images {
-            let after_rows = self.image_rows(&tx, &range).await?;
-            self.image_groups(&tx, &before, &after_rows).await?;
-        }
-        let done = filled.len() as i64;
-        tx.rows(&format!(
-            "UPDATE \"$backfills\" SET \"cursor_space\" = {}, \"cursor_id\" = {}, \
-             \"rows_done\" = \"rows_done\" + {done}, \"attempts\" = 0, \"last_error\" = NULL, \
-             \"updated_at\" = {} WHERE {}",
-            sql_lit(&us),
-            sql_lit(&ui),
-            now(),
-            self.key()
-        ))
-        .await?;
-        tx.commit().await?;
-        Ok(Chunk::Advanced { rows: done })
+        Ok(filled.len() as i64)
     }
 
     /// The rows of `range`, each `(space, id, image)`, by the version the
@@ -1556,97 +2033,693 @@ impl<'a> Backfill<'a> {
         Ok(())
     }
 
-    /// B6: the function computes the chunk's values, one call per space.
-    async fn function_chunk(
-        &self,
-        tx: &ordo_exec::TxConn,
-        range: &str,
-        name: &str,
-        secrets: &[String],
-        hosts: &[String],
-    ) -> Result<(), BackfillRefusal> {
-        let Some(functions) = &self.functions else {
+    /// The entity's sealed fields.
+    fn sealed_fields(&self) -> Vec<String> {
+        self.entity
+            .fields
+            .iter()
+            .filter(|f| f.sealed)
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    /// The filled field, as the version the step goes to declares it.
+    fn field_decl(&self) -> Result<&ordo_schema::Field, BackfillRefusal> {
+        self.entity.field(&self.fill.field).ok_or_else(|| {
+            BackfillRefusal::Store(format!(
+                "`{}.{}` is not declared by the version the step goes to",
+                self.fill.entity, self.fill.field
+            ))
+        })
+    }
+
+    /// **B6: one chunk of a function fill** (owner ruling 2026-11-30, asks 2
+    /// to 4).
+    ///
+    /// 1. Read, in a short transaction under the backfill lock: the cursor,
+    ///    the chunk's last row and its rows still empty. A sealed field is
+    ///    opened in the host; the function gets a handle.
+    /// 2. Call the function outside any transaction, once per space. A
+    ///    timeout, a failed outside call or a busy engine is asked again
+    ///    with backoff (`backfill.function_retries`,
+    ///    `backfill.function_backoff`). A throw, a timeout or a wrong count
+    ///    narrows the call to halves, down to the row.
+    /// 3. Each answer is checked per row before any write: one value per
+    ///    row, not null, of the field's type. A failed row takes the plan's
+    ///    fallback (`else`), or is listed. Once this run has listed
+    ///    `backfill.max_failed_rows` rows, nothing more is called.
+    /// 4. Write, in a short transaction: each value where the row is still
+    ///    empty, the list, each space's hash and the cursor. A write that
+    ///    fails is retried alone: the function is never called again for
+    ///    it.
+    async fn function_chunk(&self, n: u32, listed_now: &mut u32) -> Result<Chunk, BackfillRefusal> {
+        let FillMapping::Function {
+            name,
+            secrets,
+            hosts,
+            ..
+        } = &self.fill.mapping
+        else {
+            return Err(BackfillRefusal::Store("not a function fill".into()));
+        };
+        let Some(functions) = self.functions.clone() else {
             return Err(BackfillRefusal::Function {
-                name: name.to_string(),
+                name: name.clone(),
                 why: "this node runs no backend functions; run the step where the host does".into(),
             });
         };
-        let rows = self.image_rows(tx, range).await?;
-        let mut by_space: BTreeMap<&str, Vec<&(String, String, ordo_commandlog::Image)>> =
-            BTreeMap::new();
-        for r in rows.iter() {
-            // Only the rows still to fill: a B5 row that holds a value keeps it.
-            if matches!(
-                r.2.get(&self.fill.field),
-                None | Some(ordo_commandlog::Value::Null)
-            ) {
-                by_space.entry(r.0.as_str()).or_default().push(r);
+        let Some((cursor, (us, ui), rows, plain)) = self.read_function_chunk(n).await? else {
+            return Ok(Chunk::End);
+        };
+        let range = format!(
+            "{} AND ({}, \"id\") <= ({}, {})",
+            Self::after(&cursor),
+            q(SPACE),
+            sql_lit(&us),
+            sql_lit(&ui)
+        );
+        let cap = self.settings.max_failed_rows.max(1);
+        let mut answers: Vec<Option<Answer>> = vec![None; rows.len()];
+        let call = FnCallSpec {
+            functions: &*functions,
+            name,
+            secrets,
+            hosts,
+        };
+        let mut i = 0;
+        while i < rows.len() {
+            let mut j = i;
+            while j < rows.len() && rows[j].space == rows[i].space {
+                j += 1;
+            }
+            self.call_space(&call, &rows, &plain, (i, j), &mut answers, listed_now, cap)
+                .await?;
+            i = j;
+        }
+        let outcomes = self.settle(&rows, answers, listed_now, cap).await?;
+        let capped = outcomes.iter().any(Option::is_none);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self
+                .write_function_chunk(&cursor, &range, (&us, &ui), &rows, &outcomes, capped)
+                .await
+            {
+                Ok(c) => return Ok(c),
+                Err(BackfillRefusal::Busy) => return Err(BackfillRefusal::Busy),
+                Err(e) => {
+                    let why = e.to_string();
+                    let dead = attempt >= self.settings.max_attempts.max(1);
+                    self.pool
+                        .rows(&format!(
+                            "UPDATE \"$backfills\" SET \"attempts\" = {attempt}, \
+                             \"last_error\" = {}, \"state\" = {}, \"updated_at\" = {} WHERE {}",
+                            sql_lit(&why),
+                            sql_lit(if dead { "dead" } else { "running" }),
+                            now(),
+                            self.key()
+                        ))
+                        .await?;
+                    if dead {
+                        return Err(BackfillRefusal::Dead {
+                            entity: self.fill.entity.clone(),
+                            field: self.fill.field.clone(),
+                            attempts: attempt,
+                            last_error: why,
+                        });
+                    }
+                }
             }
         }
-        for (space, rows) in by_space {
-            let input = json!({
-                "rows": rows.iter().map(|(_, _, img)| image_json(img)).collect::<Vec<_>>(),
-            });
-            let answer = functions
+    }
+
+    /// Step 1 of a function chunk. `None` when no row is left after the
+    /// cursor.
+    #[allow(clippy::type_complexity)]
+    async fn read_function_chunk(
+        &self,
+        n: u32,
+    ) -> Result<
+        Option<(
+            Option<(String, String)>,
+            (String, String),
+            Vec<FnRow>,
+            Vec<Vec<u8>>,
+        )>,
+        BackfillRefusal,
+    > {
+        let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
+        let ms = self.settings.chunk_timeout.as_millis().max(1);
+        tx.rows(&format!("SET LOCAL statement_timeout = {ms}"))
+            .await?;
+        if !self.try_lock(&tx).await? {
+            let _ = tx.rollback().await;
+            return Err(BackfillRefusal::Busy);
+        }
+        let cursor = self.cursor_of(&tx, false).await?;
+        let after = Self::after(&cursor);
+        let last = tx
+            .rows(&format!(
+                "SELECT {sp}, \"id\" FROM (SELECT {sp}, \"id\" FROM {t} WHERE {after} \
+                 ORDER BY {sp}, \"id\" LIMIT {n}) c ORDER BY {sp} DESC, \"id\" DESC LIMIT 1",
+                sp = q(SPACE),
+                t = self.table(),
+            ))
+            .await?;
+        let Some((us, ui)) = last
+            .first()
+            .and_then(|r| Some((r.first().cloned().flatten()?, r.get(1).cloned().flatten()?)))
+        else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        let cols = ordo_schema::image::image_columns(self.entity);
+        let col_sql = cols
+            .iter()
+            .map(|f| q(&f.column()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let found = tx
+            .rows(&format!(
+                "SELECT {sp}, {col_sql} FROM {t} WHERE {after} AND ({sp}, \"id\") <= ({}, {}) \
+                 AND {c} IS NULL ORDER BY {sp}, \"id\"",
+                sql_lit(&us),
+                sql_lit(&ui),
+                sp = q(SPACE),
+                t = self.table(),
+                c = self.col(),
+            ))
+            .await?;
+        let _ = tx.rollback().await;
+        let mut rows = Vec::with_capacity(found.len());
+        let mut plain: Vec<Vec<u8>> = Vec::new();
+        let mut lease: Option<(String, ordo_crypto::KeyLease)> = None;
+        let sealed = self.entity.fields.iter().any(|f| f.sealed);
+        for r in found {
+            let space = r.first().cloned().flatten().unwrap_or_default();
+            let cells = &r[1..];
+            let id = cols
+                .iter()
+                .zip(cells)
+                .find(|(f, _)| f.name == "id")
+                .and_then(|(_, c)| c.clone())
+                .unwrap_or_default();
+            let img = if sealed {
+                if lease.as_ref().is_none_or(|(s, _)| *s != space) {
+                    lease = Some((space.clone(), self.lease(&space)?));
+                }
+                let (_, l) = lease.as_ref().expect("taken just above");
+                let keys = self.keys.as_ref().expect("a lease was taken");
+                let mut sink = HoldSink {
+                    keys: &**keys,
+                    lease: l,
+                    id: &id,
+                    plain: &mut plain,
+                };
+                ordo_schema::image::image_of_row(self.entity, cells, &BTreeMap::new(), &mut sink)
+                    .map_err(|e| BackfillRefusal::Seal {
+                        space: space.clone(),
+                        why: e.to_string(),
+                    })?
+            } else {
+                ordo_schema::image::image_of_row(self.entity, cells, &BTreeMap::new(), &mut NoSeal)
+                    .map_err(|e| BackfillRefusal::Store(e.to_string()))?
+            };
+            rows.push(FnRow { space, id, img });
+        }
+        Ok(Some((cursor, (us, ui), rows, plain)))
+    }
+
+    /// This database's backfill lock for this field, tried and never
+    /// waited for.
+    async fn try_lock(&self, tx: &ordo_exec::TxConn) -> Result<bool, BackfillRefusal> {
+        let got = tx
+            .rows(&format!(
+                "SELECT pg_try_advisory_xact_lock({BACKFILL_LOCK_NS}, hashtext({}))",
+                sql_lit(&format!("{}/{}", self.fill.entity, self.fill.field))
+            ))
+            .await?;
+        Ok(got
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .as_deref()
+            == Some("t"))
+    }
+
+    /// The cursor, read in `tx`; `lock` holds its row until commit.
+    async fn cursor_of(
+        &self,
+        tx: &ordo_exec::TxConn,
+        lock: bool,
+    ) -> Result<Option<(String, String)>, BackfillRefusal> {
+        let cur = tx
+            .rows(&format!(
+                "SELECT \"cursor_space\", \"cursor_id\" FROM \"$backfills\" WHERE {}{}",
+                self.key(),
+                if lock { " FOR UPDATE" } else { "" }
+            ))
+            .await?;
+        match cur.first() {
+            Some(r) => Ok(
+                match (r.first().cloned().flatten(), r.get(1).cloned().flatten()) {
+                    (Some(s), Some(i)) => Some((s, i)),
+                    _ => None,
+                },
+            ),
+            None => Err(BackfillRefusal::Store(
+                "the `$backfills` row is gone".into(),
+            )),
+        }
+    }
+
+    /// The input of one call over `rows`: each row's fields, a sealed one
+    /// as `{"$sealed": n}`, and the values the handles name.
+    fn function_input(&self, rows: &[FnRow], plain: &[Vec<u8>]) -> (Value, Vec<Vec<u8>>) {
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        let input = json!({
+            "rows": rows
+                .iter()
+                .map(|r| {
+                    image_json(&r.img, &mut |h| {
+                        held.push(plain.get(ref_slot(h)).cloned().unwrap_or_default());
+                        json!({ "$sealed": held.len() - 1 })
+                    })
+                })
+                .collect::<Vec<_>>(),
+        });
+        (input, held)
+    }
+
+    /// One call over `rows`, asked again with backoff on a transient
+    /// failure. `Ok(Err((class, reason, narrow)))` is the rows' failure;
+    /// `narrow` asks for halves.
+    async fn call_with_retries(
+        &self,
+        call: &FnCallSpec<'_>,
+        rows: &[FnRow],
+        plain: &[Vec<u8>],
+    ) -> Result<Result<Vec<Value>, (String, String, bool)>, BackfillRefusal> {
+        let (input, held) = self.function_input(rows, plain);
+        let tries = self.settings.function_retries.saturating_add(1);
+        let mut wait = self.settings.function_backoff;
+        let mut t = 0u32;
+        loop {
+            t += 1;
+            let answer = call
+                .functions
                 .call(FunctionChunk {
                     version: self.version.to_string(),
-                    name: name.to_string(),
-                    space: space.to_string(),
-                    input,
-                    secrets: secrets.to_vec(),
-                    hosts: hosts.to_vec(),
+                    name: call.name.to_string(),
+                    space: rows.first().map(|r| r.space.clone()).unwrap_or_default(),
+                    input: input.clone(),
+                    secrets: call.secrets.to_vec(),
+                    hosts: call.hosts.to_vec(),
+                    held: held.clone(),
+                    sealed_fields: self.sealed_fields(),
                 })
-                .await
-                .map_err(|why| BackfillRefusal::Function {
-                    name: name.to_string(),
+                .await;
+            return match answer {
+                Ok(v) => match v.get("values").and_then(Value::as_array) {
+                    Some(values) => Ok(Ok(values.clone())),
+                    None => Ok(Err((
+                        "bad_output".into(),
+                        "it answered no `values` array: answer `{\"values\": [...]}`, one per \
+                         row in the order given"
+                            .into(),
+                        false,
+                    ))),
+                },
+                Err(FunctionFailure::Unavailable(why)) => Err(BackfillRefusal::Function {
+                    name: call.name.to_string(),
                     why,
-                })?;
-            let values = answer["values"].as_array().cloned().unwrap_or_default();
-            if values.len() != rows.len() {
-                return Err(BackfillRefusal::Function {
-                    name: name.to_string(),
-                    why: format!(
-                        "it answered {} value(s) for {} row(s); answer `{{\"values\": [...]}}`, \
-                         one per row in the order given",
-                        values.len(),
-                        rows.len()
-                    ),
-                });
+                }),
+                Err(FunctionFailure::Transient { .. }) if t < tries => {
+                    tokio::time::sleep(wait).await;
+                    wait = wait.saturating_mul(2);
+                    continue;
+                }
+                Err(FunctionFailure::Transient { class, .. }) => {
+                    let narrow = class == "timeout";
+                    let reason = failure_reason(&class, call.name, t);
+                    Ok(Err((class, reason, narrow)))
+                }
+                Err(FunctionFailure::Failed { class, .. }) => {
+                    let reason = failure_reason(&class, call.name, t);
+                    Ok(Err((class, reason, true)))
+                }
+            };
+        }
+    }
+
+    /// The calls for one space's rows `lo..hi`, narrowed to halves on a
+    /// failure that may be one row's, down to the row.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_space(
+        &self,
+        call: &FnCallSpec<'_>,
+        rows: &[FnRow],
+        plain: &[Vec<u8>],
+        (lo, hi): (usize, usize),
+        answers: &mut [Option<Answer>],
+        listed_now: &mut u32,
+        cap: u32,
+    ) -> Result<(), BackfillRefusal> {
+        let fallback = self.fill.fallback_sql.is_some();
+        let mut stack = vec![(lo, hi)];
+        while let Some((a, b)) = stack.pop() {
+            if !fallback && *listed_now >= cap {
+                break;
             }
-            for ((_, id, _), v) in rows.iter().zip(values) {
-                let lit = match &v {
-                    Value::Null => {
-                        return Err(BackfillRefusal::Function {
-                            name: name.to_string(),
-                            why: format!(
-                                "it answered null for row `{id}`, and the field is required"
-                            ),
-                        })
+            let (class, reason, narrow) =
+                match self.call_with_retries(call, &rows[a..b], plain).await? {
+                    Ok(values) if values.len() == b - a => {
+                        for (k, v) in values.into_iter().enumerate() {
+                            answers[a + k] = Some(Ok(v));
+                        }
+                        continue;
                     }
-                    Value::String(s) => sql_lit(s),
-                    other => sql_lit(&other.to_string()),
+                    Ok(values) => (
+                        "wrong_count".to_string(),
+                        format!(
+                            "it answered {} value(s) for {} row(s); answer `{{\"values\": \
+                             [...]}}`, one per row in the order given",
+                            values.len(),
+                            b - a
+                        ),
+                        true,
+                    ),
+                    Err(f) => f,
                 };
-                tx.rows(&format!(
-                    "UPDATE {t} SET {c} = {lit}::{ty} WHERE {sp} = {} AND \"id\" = {} AND {c} IS NULL",
-                    sql_lit(space),
-                    sql_lit(id),
-                    t = self.table(),
-                    c = self.col(),
-                    ty = self.fill.column_ty,
-                    sp = q(SPACE),
-                ))
-                .await?;
+            if narrow && b - a > 1 {
+                let mid = a + (b - a) / 2;
+                stack.push((mid, b));
+                stack.push((a, mid));
+                continue;
+            }
+            for answer in answers.iter_mut().take(b).skip(a) {
+                if !fallback && *listed_now >= cap {
+                    break;
+                }
+                *answer = Some(Err((class.clone(), reason.clone())));
+                if !fallback {
+                    *listed_now += 1;
+                }
             }
         }
         Ok(())
     }
 
+    /// Step 3: each answer checked against the field, then made the value
+    /// to write, the fallback, or a listed failure. `None` is a row this
+    /// run did not reach.
+    async fn settle(
+        &self,
+        rows: &[FnRow],
+        answers: Vec<Option<Answer>>,
+        listed_now: &mut u32,
+        cap: u32,
+    ) -> Result<Vec<Option<RowOutcome>>, BackfillRefusal> {
+        let f = self.field_decl()?;
+        let mut logical = f.clone();
+        logical.sealed = false;
+        let ty = ordo_schema::ddl::column_ty(&logical);
+        let mut texts: Vec<(usize, String)> = Vec::new();
+        let mut failed: Vec<(usize, String, String, bool)> = Vec::new();
+        for (i, a) in answers.into_iter().enumerate() {
+            match a {
+                None => {}
+                // Counted toward the cap where it was found.
+                Some(Err((class, reason))) => failed.push((i, class, reason, true)),
+                Some(Ok(v)) => match answer_text(&self.fill.entity, f, &v) {
+                    Ok(t) => texts.push((i, t)),
+                    Err((class, reason)) => failed.push((i, class, reason, false)),
+                },
+            }
+        }
+        // The database's own check of each value against the column's
+        // type, all at once and before any write: a value it refuses never
+        // reaches an `UPDATE`.
+        if !texts.is_empty() {
+            let values = texts
+                .iter()
+                .map(|(i, t)| format!("({i}, {})", sql_lit(t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let bad: std::collections::BTreeSet<usize> = self
+                .pool
+                .rows(&format!(
+                    "SELECT i FROM (VALUES {values}) v(i, t) WHERE NOT pg_input_is_valid(t, {})",
+                    sql_lit(&ty)
+                ))
+                .await?
+                .iter()
+                .filter_map(|r| r.first().cloned().flatten()?.parse().ok())
+                .collect();
+            texts.retain(|(i, _)| {
+                if bad.contains(i) {
+                    failed.push((
+                        *i,
+                        "wrong_type".into(),
+                        format!(
+                            "it answered a value `{ty}` does not take, for `{}.{}`",
+                            self.fill.entity, self.fill.field
+                        ),
+                        false,
+                    ));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        failed.sort_by_key(|x| x.0);
+        let mut out: Vec<Option<RowOutcome>> = vec![None; rows.len()];
+        for (i, t) in texts {
+            out[i] = Some(RowOutcome::Fill(self.value_sql(&rows[i], &t, &ty)?));
+        }
+        // The plan's fallback, read for the failed rows in one statement.
+        let fallbacks: BTreeMap<usize, Option<String>> = match &self.fill.fallback_sql {
+            Some(sql) if !failed.is_empty() => {
+                let keys = failed
+                    .iter()
+                    .map(|(i, ..)| {
+                        format!("({}, {})", sql_lit(&rows[*i].space), sql_lit(&rows[*i].id))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let got: BTreeMap<(String, String), Option<String>> = self
+                    .pool
+                    .rows(&format!(
+                        "SELECT {sp}, \"id\", ({sql})::text FROM {t} WHERE ({sp}, \"id\") IN ({keys})",
+                        sp = q(SPACE),
+                        t = self.table(),
+                    ))
+                    .await?
+                    .into_iter()
+                    .filter_map(|r| {
+                        Some((
+                            (r.first().cloned().flatten()?, r.get(1).cloned().flatten()?),
+                            r.get(2).cloned().flatten(),
+                        ))
+                    })
+                    .collect();
+                failed
+                    .iter()
+                    .map(|(i, ..)| {
+                        (
+                            *i,
+                            got.get(&(rows[*i].space.clone(), rows[*i].id.clone()))
+                                .cloned()
+                                .flatten(),
+                        )
+                    })
+                    .collect()
+            }
+            _ => BTreeMap::new(),
+        };
+        for (i, class, reason, counted) in failed {
+            match fallbacks.get(&i).cloned().flatten() {
+                Some(t) => {
+                    out[i] = Some(RowOutcome::Fallback {
+                        value: format!("{}::{}", sql_lit(&t), self.fill.column_ty),
+                        class,
+                        reason,
+                    });
+                }
+                None => {
+                    let fell = self.fill.fallback_sql.is_some();
+                    // A row past the cap is left as not reached.
+                    if !counted || fell {
+                        if *listed_now >= cap {
+                            continue;
+                        }
+                        *listed_now += 1;
+                    }
+                    let reason = if fell {
+                        format!("{reason}; the plan's `else` gives null for it")
+                    } else {
+                        reason
+                    };
+                    out[i] = Some(RowOutcome::Failed { class, reason });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// One checked answer as the SQL value written: cast to the column's
+    /// type, or for a sealed field sealed here under the row's space key
+    /// at its row, as `seal_chunk` seals (ask 4).
+    fn value_sql(&self, row: &FnRow, text: &str, ty: &str) -> Result<String, BackfillRefusal> {
+        if self.fill.column_ty != "bytea" || !self.field_decl()?.sealed {
+            return Ok(format!("{}::{ty}", sql_lit(text)));
+        }
+        let lease = self.lease(&row.space)?;
+        let keys = self.keys.as_ref().expect("a lease was taken");
+        let sealed = keys
+            .seal_at(
+                &lease,
+                &self.fill.entity,
+                &self.fill.field,
+                ordo_crypto::Anchor::Row(&row.id),
+                text.as_bytes(),
+            )
+            .map_err(|e| BackfillRefusal::Seal {
+                space: row.space.clone(),
+                why: format!("seal: {e}"),
+            })?;
+        Ok(format!("'\\x{}'::bytea", hex(&sealed)))
+    }
+
+    /// Step 4: the chunk's values, its list, its hashes and its cursor, in
+    /// one short transaction.
+    async fn write_function_chunk(
+        &self,
+        cursor: &Option<(String, String)>,
+        range: &str,
+        (us, ui): (&str, &str),
+        rows: &[FnRow],
+        outcomes: &[Option<RowOutcome>],
+        capped: bool,
+    ) -> Result<Chunk, BackfillRefusal> {
+        let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
+        let ms = self.settings.chunk_timeout.as_millis().max(1);
+        tx.rows(&format!("SET LOCAL statement_timeout = {ms}"))
+            .await?;
+        tx.rows(&format!("SET LOCAL lock_timeout = {ms}")).await?;
+        if !self.try_lock(&tx).await? {
+            let _ = tx.rollback().await;
+            return Err(BackfillRefusal::Busy);
+        }
+        // Another worker moved the cursor while the function ran.
+        if self.cursor_of(&tx, true).await? != *cursor {
+            let _ = tx.rollback().await;
+            return Err(BackfillRefusal::Busy);
+        }
+        let images = self.fill.audit == BackfillAudit::Images;
+        let before = if images {
+            self.image_rows(&tx, range).await?
+        } else {
+            Vec::new()
+        };
+        let at = now();
+        let mut filled: Vec<(&str, &str)> = Vec::new();
+        for (r, o) in rows.iter().zip(outcomes) {
+            let value = match o {
+                Some(RowOutcome::Fill(v)) | Some(RowOutcome::Fallback { value: v, .. }) => v,
+                _ => continue,
+            };
+            tx.rows(&format!(
+                "UPDATE {t} SET {c} = {value} WHERE {sp} = {} AND \"id\" = {} AND {c} IS NULL",
+                sql_lit(&r.space),
+                sql_lit(&r.id),
+                t = self.table(),
+                c = self.col(),
+                sp = q(SPACE),
+            ))
+            .await?;
+            filled.push((&r.space, &r.id));
+        }
+        // The list: a row filled is off it; a failed row is on it, or
+        // counted again; a fallback is recorded.
+        if !filled.is_empty() {
+            tx.rows(&format!(
+                "DELETE FROM \"$backfill_failures\" WHERE {} AND \"outcome\" = 'listed' \
+                 AND (\"space\", \"row_id\") IN ({})",
+                self.key(),
+                filled
+                    .iter()
+                    .map(|(s, i)| format!("({}, {})", sql_lit(s), sql_lit(i)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .await?;
+        }
+        for (r, o) in rows.iter().zip(outcomes) {
+            let (outcome, class, reason) = match o {
+                Some(RowOutcome::Failed { class, reason }) => ("listed", class, reason),
+                Some(RowOutcome::Fallback { class, reason, .. }) => ("fallback", class, reason),
+                _ => continue,
+            };
+            tx.rows(&format!(
+                "INSERT INTO \"$backfill_failures\" (\"step\", \"entity\", \"field\", \"space\", \
+                 \"row_id\", \"outcome\", \"class\", \"reason\", \"attempts\", \"at\") \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, 1, {at}) \
+                 ON CONFLICT (\"step\", \"entity\", \"field\", \"space\", \"row_id\") DO UPDATE \
+                 SET \"outcome\" = EXCLUDED.\"outcome\", \"class\" = EXCLUDED.\"class\", \
+                 \"reason\" = EXCLUDED.\"reason\", \"at\" = EXCLUDED.\"at\", \
+                 \"attempts\" = \"$backfill_failures\".\"attempts\" + 1",
+                sql_lit(self.step),
+                sql_lit(&self.fill.entity),
+                sql_lit(&self.fill.field),
+                sql_lit(&r.space),
+                sql_lit(&r.id),
+                sql_lit(outcome),
+                sql_lit(class),
+                sql_lit(reason),
+            ))
+            .await?;
+        }
+        if images {
+            // Only the rows this chunk filled.
+            let mine: std::collections::BTreeSet<(&str, &str)> = filled.iter().copied().collect();
+            let before: Vec<_> = before
+                .into_iter()
+                .filter(|(s, i, _)| mine.contains(&(s.as_str(), i.as_str())))
+                .collect();
+            let after_rows = self.image_rows(&tx, range).await?;
+            self.image_groups(&tx, &before, &after_rows).await?;
+        }
+        if capped {
+            // Stopped at the cap: what was filled is kept, and the cursor
+            // stays. A run again walks from the first row.
+            tx.commit().await?;
+            return Ok(Chunk::Capped {
+                rows: filled.len() as i64,
+            });
+        }
+        let done = self.fold(&tx, range).await?;
+        tx.rows(&format!(
+            "UPDATE \"$backfills\" SET \"cursor_space\" = {}, \"cursor_id\" = {}, \
+             \"rows_done\" = \"rows_done\" + {done}, \"attempts\" = 0, \"last_error\" = NULL, \
+             \"updated_at\" = {} WHERE {}",
+            sql_lit(us),
+            sql_lit(ui),
+            now(),
+            self.key()
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(Chunk::Advanced { rows: done })
+    }
+
     /// **Verify** (B3): the whole table, read once. Then the summarised
     /// record, and `done`, in one transaction.
     ///
-    /// A sealed backfill that fails verify starts over: every sealed value
-    /// beside the plaintext is cleared with the cursor and the space
-    /// hashes, so a run again seals each row's plaintext as it is then.
+    /// A backfill that fails verify starts over: the cursor and the space
+    /// hashes are cleared, so a run again walks every row and fills what is
+    /// empty. A sealed one also clears every sealed value beside the
+    /// plaintext, so a run again seals each row's plaintext as it is then.
     pub async fn verify_and_close(&self) -> Result<Verified, BackfillRefusal> {
         self.verify(false).await
     }
@@ -1664,28 +2737,23 @@ impl<'a> Backfill<'a> {
 
     async fn verify(&self, live: bool) -> Result<Verified, BackfillRefusal> {
         let out = self.verify_inner(live).await;
-        let sealed_kind = self.fill.sealing_from.is_some() || self.fill.indexing_from.is_some();
-        if let (Err(BackfillRefusal::Verify { .. }), true) = (&out, sealed_kind) {
-            let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
-            tx.rows(&format!(
-                "UPDATE {t} SET {c} = NULL WHERE {c} IS NOT NULL",
-                t = self.table(),
-                c = self.col()
-            ))
-            .await?;
-            tx.rows(&format!(
-                "DELETE FROM \"$backfill_spaces\" WHERE {}",
-                self.key()
-            ))
-            .await?;
-            tx.rows(&format!(
-                "UPDATE \"$backfills\" SET \"cursor_space\" = NULL, \"cursor_id\" = NULL, \
-                 \"rows_done\" = 0, \"state\" = 'running', \"updated_at\" = {} WHERE {}",
-                now(),
-                self.key()
-            ))
-            .await?;
-            tx.commit().await?;
+        if let Err(BackfillRefusal::Verify { .. }) = &out {
+            // A sealed backfill clears what it sealed, so a run again seals
+            // each row's plaintext as it is then.
+            if self.fill.sealing_from.is_some() || self.fill.indexing_from.is_some() {
+                self.pool
+                    .rows(&format!(
+                        "UPDATE {t} SET {c} = NULL WHERE {c} IS NOT NULL",
+                        t = self.table(),
+                        c = self.col()
+                    ))
+                    .await?;
+            }
+            // Any other keeps its values. Either way the walk starts over,
+            // as the refusal says: a row a write added behind the cursor,
+            // or a value changed after its chunk, is read again, and only
+            // an empty row is filled.
+            self.restart().await?;
         }
         out
     }
@@ -2111,8 +3179,9 @@ pub struct SpaceVerified {
     pub content: String,
 }
 
-/// A row's image as a function's input: field names to JSON values.
-fn image_json(img: &ordo_commandlog::Image) -> Value {
+/// A row's image as a function's input: field names to JSON values. A
+/// sealed value is what `sealed` makes of its handle.
+fn image_json(img: &ordo_commandlog::Image, sealed: &mut dyn FnMut(&[u8; 16]) -> Value) -> Value {
     Value::Object(
         img.iter()
             .map(|(k, v)| {
@@ -2126,12 +3195,93 @@ fn image_json(img: &ordo_commandlog::Image) -> Value {
                             Value::String(s.clone())
                         }
                         ordo_commandlog::Value::Decimal(d) => Value::String(d.to_string()),
-                        ordo_commandlog::Value::SealedRef(_) => Value::Null,
+                        ordo_commandlog::Value::SealedRef(h) => sealed(h),
                     },
                 )
             })
             .collect(),
     )
+}
+
+/// One row's answer from the function, or its failure `(class, reason)`.
+type Answer = Result<Value, (String, String)>;
+
+/// The function a fill calls and what the plan lets it use.
+struct FnCallSpec<'a> {
+    functions: &'a dyn BackfillFunctions,
+    name: &'a str,
+    secrets: &'a [String],
+    hosts: &'a [String],
+}
+
+/// What the list says of a failure: never the value, nor the function's
+/// own message, which may hold one. That message is in the function's run.
+fn failure_reason(class: &str, name: &str, tries: u32) -> String {
+    match class {
+        "threw" => {
+            format!("the function threw on it. Its message is in its run: `ordo fn runs {name}`")
+        }
+        "timeout" => format!("the call ran past the function's time limit, {tries} time(s)"),
+        "outside_call" => format!("an outside call failed, {tries} time(s)"),
+        "busy" => format!("the function engine was busy, {tries} time(s)"),
+        "out_of_memory" => "the call ran out of memory".into(),
+        "bad_output" => "its answer was not JSON, or over the function's output limit".into(),
+        "bad_input" => "its input was over the function's input limit".into(),
+        other => format!("the call failed: {other}"),
+    }
+}
+
+/// One answer as the text the column takes, checked against the field's
+/// type. The refusal names what came and what the field takes, never the
+/// value.
+fn answer_text(
+    entity: &str,
+    f: &ordo_schema::Field,
+    v: &Value,
+) -> Result<String, (String, String)> {
+    use ordo_syntax::decl::ScalarTy as T;
+    let kind = match v {
+        Value::Null => {
+            return Err((
+                "null".into(),
+                format!("it answered null, and `{entity}.{}` is required", f.name),
+            ))
+        }
+        Value::String(_) => "a string",
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "true or false",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    };
+    let wrong = |takes: &str| {
+        (
+            "wrong_type".to_string(),
+            format!(
+                "it answered {kind} where `{entity}.{}` takes {takes}",
+                f.name
+            ),
+        )
+    };
+    match f.ty.value_ty() {
+        T::Json => Ok(v.to_string()),
+        T::Int | T::Money(_) | T::Duration(_) => match v {
+            Value::Number(n) if n.is_i64() => Ok(n.to_string()),
+            _ => Err(wrong("a whole number")),
+        },
+        T::Decimal(_) => match v {
+            Value::Number(n) => Ok(n.to_string()),
+            Value::String(s) => Ok(s.clone()),
+            _ => Err(wrong("a number")),
+        },
+        T::Bool => match v {
+            Value::Bool(b) => Ok(b.to_string()),
+            _ => Err(wrong("true or false")),
+        },
+        _ => match v {
+            Value::String(s) => Ok(s.clone()),
+            _ => Err(wrong("a string")),
+        },
+    }
 }
 
 /// A logged value as the text its column renders, for the content hash.

@@ -146,6 +146,7 @@ fn command_switches(cmd: &str) -> &'static [&'static str] {
         "evolve" => &[
             "--run",
             "--list",
+            "--failures",
             "--orphans",
             "--revert",
             "--close-soak",
@@ -4742,13 +4743,17 @@ fn backfill_lines(b: &serde_json::Value) -> String {
     let n = |k: &str| b[k].as_u64().map(|n| n.to_string());
     format!(
         "BACKFILL\n  chunk rows    {}\n  chunk timeout {}s\n  max attempts  {}\n  budget        {}\n  \
-         concurrency   {}\n  per database  {}\n",
+         concurrency   {}\n  per database  {}\n  max failed rows   {}\n  function retries  {}\n  \
+         function backoff  {}s\n",
         n("chunkRows").unwrap_or_else(|| "?".into()),
         n("chunkTimeout").unwrap_or_else(|| "?".into()),
         n("maxAttempts").unwrap_or_else(|| "?".into()),
         n("budget").map(|b| format!("{b} chunks")).unwrap_or_else(|| "none".into()),
         n("concurrency").map(|b| format!("{b} moves")).unwrap_or_else(|| "?".into()),
         n("perDatabase").map(|b| format!("{b} moves")).unwrap_or_else(|| "?".into()),
+        n("maxFailedRows").unwrap_or_else(|| "?".into()),
+        n("functionRetries").unwrap_or_else(|| "?".into()),
+        n("functionBackoff").unwrap_or_else(|| "?".into()),
     )
 }
 
@@ -5855,4 +5860,23 @@ async fn space_create(flags: Flags) -> Outcome {
         return Outcome::usage(e);
     }
     crate::wire::create_space_over_the_wire(&flags).await
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::parse_flags_for;
+
+    /// `ordo evolve --failures --tenant <id>`: `--failures` is a switch, so
+    /// `--tenant` is not read as its value, and the tenant is the one
+    /// positional, as `ordo evolve --tenant <id>` reads it.
+    #[test]
+    fn evolve_failures_is_a_switch() {
+        let args: Vec<String> = ["--failures", "--tenant", "spc_1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let flags = parse_flags_for("evolve", &args).expect("parses");
+        assert!(flags.has("--failures") && flags.has("--tenant"));
+        assert_eq!(flags.positional, ["spc_1".to_string()]);
+    }
 }

@@ -77,6 +77,49 @@ export function filledExcerpt(version: string, sealed: boolean): string {
   return dir;
 }
 
+/** A title the backfill function `excerptOf` throws on. */
+export const UNEXCERPTABLE = 'unexcerptable-';
+
+/**
+ * [`filledExcerpt`] with a backend function the step fills `excerpt` with
+ * (`--fill notes.excerpt=fn excerptOf`; owner ruling 2026-11-30). It
+ * answers each row's title, and throws on a row whose title starts with
+ * [`UNEXCERPTABLE`], so that row is listed until it is fixed.
+ */
+export function functionExcerpt(version: string, sealed: boolean): string {
+  const dir = filledExcerpt(version, sealed);
+  const file = join(dir, 'notes.ordo');
+  writeFileSync(
+    file,
+    `${readFileSync(file, 'utf8')}
+# Fills \`excerpt\` for the notes written before it: a backfill function.
+function excerptOf in notes {
+  call() -> json
+  code "fn/excerpt-of.js"
+}
+`,
+  );
+  writeFileSync(
+    join(dir, 'fn', 'excerpt-of.js'),
+    `// excerptOf: each note's excerpt, its title. One call holds many rows,
+// and answers one value per row in their order.
+export default {
+  call(input) {
+    return {
+      values: input.rows.map((row) => {
+        if (String(row.title).startsWith(${JSON.stringify(UNEXCERPTABLE)})) {
+          throw new Error("this title has no excerpt");
+        }
+        return row.title;
+      }),
+    };
+  },
+};
+`,
+  );
+  return dir;
+}
+
 export async function openV2(page: Page): Promise<void> {
   await page.goto(stack().pageV2);
   const notes = page.getByLabel('New note', { exact: true });

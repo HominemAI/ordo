@@ -38,7 +38,7 @@ use crate::operator::{door_only, Flags, Outcome};
 
 pub(crate) const USAGE: &str = "\
 ordo evolve [<dir>] --from <version> --to <version> [--places <entity>.<field>=rescale|keep[,...]]
-            [--fill <entity>.<field>=<expression>|fn <name> [secrets a,b] [hosts h,i][;...]]
+            [--fill <entity>.<field>=<expression>|fn <name> [secrets a,b] [hosts h,i] [else <expression>][;...]]
             [--audit-images <entity>.<field>[,...]] [--keep-plaintext <entity>.<field>[,...]]
             [--reverse <entity>.<old field>=<expression>[;...]] [--one-way]
             [--correspond '<entity>.<link> [first|latest|all] [by <field>] [where <condition>][;...]']
@@ -53,6 +53,9 @@ ordo evolve [<dir>] --from <version> --to <version> [--places <entity>.<field>=r
     --fill states how every existing row gets a value for a field the step makes required:
     an expression over the row's own fields, or a backend function of the new version with
     the secrets and hosts it may use. A backfill runs in chunks and resumes from its cursor.
+    A row the function fails on is listed (`ordo evolve --failures`) and the fill goes on;
+    the step does not finish while one is. `else <expression>` gives such a row a value
+    instead, and the run's answer lists the rows that took it.
     Its audit record is one summary per tenant; --audit-images writes every row's images.
     A step that seals a field drops its plaintext column once every row is sealed;
     --keep-plaintext keeps it, orphaned, until pruned. Its values stay readable until then,
@@ -84,6 +87,10 @@ ordo evolve --tenant <id> --revert | --close-soak  --host <h> ...
     columns are orphaned and readers lose them.
 ordo evolve --list [--from <version>] [--to <version>]  --host <h> ...
     the stored plans.
+ordo evolve --failures [--tenant <id>]  --host <h> ...
+    the rows a backfill function failed on, by tenant and row id with the reason, never a
+    value, and the rows that took the plan's `else` value. The step does not finish while a
+    row is listed; a run again retries only those and any still empty.
 ordo evolve --orphans  --host <h> ...
     what versions left behind in every database: each orphan, its drop date, and the tombstones.
 ordo evolve --prune <entity.field> [--confirm <entity.field>] [--confirm-deployment <name>]  --host <h> ...
@@ -106,6 +113,7 @@ pub(crate) async fn run(flags: Flags) -> Outcome {
         "--digest",
         "--run",
         "--list",
+        "--failures",
         "--tenant",
         "--approve-sign-in-removal",
         "--orphans",
@@ -126,6 +134,9 @@ pub(crate) async fn run(flags: Flags) -> Outcome {
         Ok(h) => h,
         Err(o) => return o,
     };
+    if flags.has("--failures") {
+        return failures(&host, &flags).await;
+    }
     if flags.has("--list") {
         return list(&host, &flags).await;
     }
@@ -286,6 +297,22 @@ fn backfill_line(b: &serde_json::Value) -> String {
     } else {
         line.push_str("; stopped at its budget, run the step again to resume from its cursor");
     }
+    // Rows that took the plan's `else` value (owner ruling 2026-11-30).
+    if let Some(rows) = p["fallbackRows"].as_array().filter(|r| !r.is_empty()) {
+        line.push_str(&format!(
+            "; {} row(s) took the fallback: {}",
+            rows.len(),
+            rows.iter()
+                .map(|r| format!(
+                    "{}/{} ({})",
+                    r["space"].as_str().unwrap_or("?"),
+                    r["row"].as_str().unwrap_or("?"),
+                    r["class"].as_str().unwrap_or("?")
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     line
 }
 
@@ -375,6 +402,60 @@ fn write_receipt(dir: &str, row: &serde_json::Value) -> Result<String, String> {
     std::fs::write(&path, ordo_plan::artifact::to_bytes(&body))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path.display().to_string())
+}
+
+/// `ordo evolve --failures [--tenant <id>]`: the rows a backfill function
+/// failed on, and those that took the plan's fallback (owner ruling
+/// 2026-11-30). Never a value.
+async fn failures(host: &crate::wire::Host, flags: &Flags) -> Outcome {
+    let row = match crate::wire::door_op(
+        host,
+        flags,
+        ordo_host::deploy_ops::FAILURES,
+        // `--tenant` is a switch; the tenant is the one positional.
+        serde_json::json!({
+            "tenant": flags.has("--tenant").then(|| flags.positional.first()).flatten(),
+        }),
+        false,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(o) => return o,
+    };
+    Outcome::ok(failures_text(&row))
+}
+
+/// What `ordo evolve --failures` prints.
+pub(crate) fn failures_text(row: &serde_json::Value) -> String {
+    let rows = row["rows"].as_array().cloned().unwrap_or_default();
+    let database = row["database"].as_str().unwrap_or("default");
+    if rows.is_empty() {
+        return format!("no backfill rows listed in database `{database}`\n");
+    }
+    let mut out = format!(
+        "BACKFILL LIST, database `{database}`: {} listed, {} took the fallback\n",
+        row["listed"].as_u64().unwrap_or(0),
+        row["fallbacks"].as_u64().unwrap_or(0)
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "  {:<8} {}.{}  tenant {}  row {}  {}  ({} run(s)): {}\n",
+            r["outcome"].as_str().unwrap_or("?"),
+            r["entity"].as_str().unwrap_or("?"),
+            r["field"].as_str().unwrap_or("?"),
+            r["space"].as_str().unwrap_or("?"),
+            r["row"].as_str().unwrap_or("?"),
+            r["class"].as_str().unwrap_or("?"),
+            r["attempts"].as_i64().unwrap_or(0),
+            r["reason"].as_str().unwrap_or(""),
+        ));
+    }
+    out.push_str(
+        "Fix those rows or the function, then run the step again: it retries only the listed \
+         rows and any still empty.\n",
+    );
+    out
 }
 
 async fn list(host: &crate::wire::Host, flags: &Flags) -> Outcome {

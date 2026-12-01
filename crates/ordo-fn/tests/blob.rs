@@ -103,6 +103,8 @@ fn call(code: &str, input: Value, blobs: Arc<dyn FnBlobs>, ocr: Arc<Ocr>) -> FnC
         blob_args: vec![FILE.into()],
         uses: Vec::new(),
         ops: std::sync::Arc::new(ordo_fn::NoOps),
+        held: Vec::new(),
+        sealed_fields: Vec::new(),
     }
 }
 

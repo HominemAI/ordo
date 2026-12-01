@@ -33,7 +33,7 @@ use ordo_commandlog::{BackfillAudit, CommandGroup};
 use ordo_conformance::Pg;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::backfill::{
-    Backfill, BackfillFunctions, BackfillRefusal, BackfillSettings, FunctionChunk,
+    Backfill, BackfillFunctions, BackfillRefusal, BackfillSettings, FunctionChunk, FunctionFailure,
 };
 use ordo_host::evolve::{self, EvolveRefusal, StepContext, StepRun};
 use ordo_host::schema_apply::{self as sa, Choices, Program};
@@ -536,6 +536,11 @@ async fn five_failed_chunks_mark_the_cursor_dead_and_a_run_again_finishes() {
     assert!(text.contains("backfill_dead"), "{text}");
     assert!(text.contains("5 chunks"), "{text}");
     assert!(text.contains("timeout"), "names the error: {text}");
+    assert!(
+        text.contains("ordo evolve --from <version> --to <version> --run")
+            && text.contains("backfill.chunk_timeout"),
+        "names the setting and the run again: {text}"
+    );
     assert_eq!(
         one(&tpg, "SELECT state || ' ' || attempts FROM \"$backfills\""),
         "dead 5"
@@ -636,7 +641,7 @@ struct Upper {
 
 #[async_trait::async_trait]
 impl BackfillFunctions for Upper {
-    async fn call(&self, chunk: FunctionChunk) -> Result<Value, String> {
+    async fn call(&self, chunk: FunctionChunk) -> Result<Value, FunctionFailure> {
         let values: Vec<Value> = chunk.input["rows"]
             .as_array()
             .unwrap()
@@ -866,4 +871,737 @@ async fn a_move_with_dual_writes_is_refused_where_it_cannot_keep_both_shapes() {
         .await
         .expect("moves")
         .is_none());
+}
+
+// ── failing rows (owner ruling 2026-11-30, asks 2 to 4) ─────────────────
+
+type Answerer = dyn Fn(&FunctionChunk, usize) -> Result<Value, FunctionFailure> + Send + Sync;
+
+/// A runner a test scripts: `answer` is given each call and its number
+/// (from 1), and every call is kept.
+struct Script {
+    calls: Mutex<Vec<FunctionChunk>>,
+    answer: Box<Answerer>,
+}
+
+impl Script {
+    fn new(
+        answer: impl Fn(&FunctionChunk, usize) -> Result<Value, FunctionFailure> + Send + Sync + 'static,
+    ) -> Arc<Script> {
+        Arc::new(Script {
+            calls: Mutex::new(Vec::new()),
+            answer: Box::new(answer),
+        })
+    }
+
+    /// Each call's rows, as `space/id`.
+    fn rows(&self) -> Vec<Vec<String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                c.input["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| format!("{}/{}", c.space, r["id"].as_str().unwrap()))
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl BackfillFunctions for Script {
+    async fn call(&self, chunk: FunctionChunk) -> Result<Value, FunctionFailure> {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(chunk.clone());
+            calls.len()
+        };
+        (self.answer)(&chunk, n)
+    }
+}
+
+fn titles(c: &FunctionChunk) -> Vec<String> {
+    c.input["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["title"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+fn threw() -> FunctionFailure {
+    FunctionFailure::Failed {
+        class: "threw".into(),
+        // A function's own message may hold a value: the list never keeps it.
+        message: "Error: cannot headline secret-value".into(),
+    }
+}
+
+fn with(functions: Arc<Script>, s: BackfillSettings) -> StepContext {
+    StepContext {
+        settings: s,
+        functions: Some(functions),
+        keys: None,
+        fence: None,
+        fences: Vec::new(),
+    }
+}
+
+fn quick(chunk_rows: u32) -> BackfillSettings {
+    BackfillSettings {
+        chunk_rows,
+        function_backoff: Duration::ZERO,
+        ..BackfillSettings::default()
+    }
+}
+
+/// The list as the database holds it: `space/row class outcome`.
+fn the_list(pg: &Pg) -> Vec<String> {
+    pg.query(
+        "SELECT space || '/' || row_id || ' ' || class || ' ' || outcome \
+         FROM \"$backfill_failures\" ORDER BY space, row_id",
+    )
+    .expect("the list")
+    .into_iter()
+    .filter_map(|r| r.first().cloned().flatten())
+    .collect()
+}
+
+fn nullable(pg: &Pg) -> String {
+    one(
+        pg,
+        "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'note' \
+         AND column_name = 'heading'",
+    )
+}
+
+/// **A row the function fails on is listed, and the fill goes on** (ask
+/// 2). A throw is narrowed to its row; a null and a wrong type are known
+/// per row before any write. The step does not finish while the list holds
+/// a row, naming the list and the run again. A throw is never asked again,
+/// and no chunk is called 5 times. A run again, after the rows are fixed,
+/// calls only those rows and finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_row_is_listed_the_fill_goes_on_and_a_run_again_retries_only_it() {
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_listed", &v2_fn(), &choices).await;
+    let script = Script::new(|c, _| {
+        let t = titles(c);
+        if t.iter().any(|t| t == "acme 7" || t == "beta 3") {
+            return Err(threw());
+        }
+        let values: Vec<Value> = t
+            .iter()
+            .map(|t| match t.as_str() {
+                "acme 11" => Value::Null,
+                "acme 12" => json!(42),
+                t => json!(t.to_uppercase()),
+            })
+            .collect();
+        Ok(json!({ "values": values }))
+    });
+    let ctx = with(script.clone(), quick(100));
+    let err = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
+        .await
+        .expect_err("rows are listed");
+    let text = err.to_string();
+    assert!(text.contains("backfill_rows_listed"), "{text}");
+    assert!(text.contains("4 row(s)"), "{text}");
+    assert!(
+        text.contains("ordo evolve --failures") && text.contains("run the step again"),
+        "names the list and the run again: {text}"
+    );
+    assert!(text.contains("fn headline else <expression>"), "{text}");
+    assert_eq!(
+        the_list(&tpg),
+        [
+            "acme/n007 threw listed",
+            "acme/n011 null listed",
+            "acme/n012 wrong_type listed",
+            "beta/n003 threw listed",
+        ]
+    );
+    // Never a value, nor the function's own message.
+    let reasons = one(
+        &tpg,
+        "SELECT string_agg(reason, ' | ') FROM \"$backfill_failures\"",
+    );
+    assert!(!reasons.contains("secret-value"), "{reasons}");
+    assert!(
+        !reasons.contains("acme 7") && !reasons.contains("42"),
+        "{reasons}"
+    );
+    assert!(reasons.contains("ordo fn runs headline"), "{reasons}");
+    assert!(reasons.contains("takes a string"), "{reasons}");
+    // Every other row is filled; the field is not required; 1.0.0 is served.
+    assert_eq!(
+        one(&tpg, "SELECT count(*) FROM note WHERE heading IS NULL"),
+        "4"
+    );
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM note WHERE heading = upper(title)"
+        ),
+        "246"
+    );
+    assert_eq!(nullable(&tpg), "YES");
+    assert_eq!(recorded(&tpg), "1.0.0");
+    assert_eq!(one(&tpg, "SELECT state FROM \"$backfills\""), "listed");
+    // A chunk with no failing row is called once: no retry of the chunk.
+    let calls = script.rows();
+    for r in ["beta/n050", "beta/n099", "acme/n120"] {
+        assert_eq!(
+            calls.iter().filter(|c| c.contains(&r.to_string())).count(),
+            1,
+            "{r} is called once"
+        );
+    }
+    // A throw is narrowed to its row and that row is asked once.
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.as_slice() == ["acme/n007".to_string()])
+            .count(),
+        1
+    );
+    // The list through the door's reader.
+    let read = ordo_host::backfill::failures(&tenant, Some("beta"), 100)
+        .await
+        .expect("reads");
+    assert_eq!(read.len(), 1);
+    assert_eq!(
+        (read[0].row.as_str(), read[0].class.as_str()),
+        ("n003", "threw")
+    );
+
+    // The rows fixed, a run again calls only them, and the step finishes.
+    tpg.exec(
+        "UPDATE note SET title = 'fixed ' || id WHERE (\"$space\", id) IN \
+         (('acme', 'n007'), ('acme', 'n011'), ('acme', 'n012'), ('beta', 'n003'))",
+    )
+    .expect("fixed");
+    script.calls.lock().unwrap().clear();
+    let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
+        .await
+        .expect("finishes");
+    assert!(matches!(ran, StepRun::Ran { .. }), "{ran:?}");
+    let mut again: Vec<String> = script.rows().concat();
+    again.sort();
+    assert_eq!(again, ["acme/n007", "acme/n011", "acme/n012", "beta/n003"]);
+    assert!(the_list(&tpg).is_empty(), "a filled row is off the list");
+    assert_eq!(nullable(&tpg), "NO");
+    assert_eq!(recorded(&tpg), "1.1.0");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT heading FROM note WHERE \"$space\" = 'acme' AND id = 'n011'"
+        ),
+        "FIXED N011"
+    );
+    assert_eq!(
+        backfill_groups(&tpg, "acme").len(),
+        1,
+        "one record per space"
+    );
+}
+
+/// **The fill stops at `backfill.max_failed_rows`** (ask 3): a function
+/// that fails on every row lists that many and stops calling, and the
+/// refusal names the setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_stops_at_max_failed_rows() {
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) = setup("ordo_backfill_cap", &v2_fn(), &choices).await;
+    let script = Script::new(|_, _| Err(threw()));
+    let ctx = with(
+        script.clone(),
+        BackfillSettings {
+            max_failed_rows: 5,
+            ..quick(100)
+        },
+    );
+    let err = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
+        .await
+        .expect_err("stops");
+    let text = err.to_string();
+    assert!(text.contains("backfill_rows_listed"), "{text}");
+    assert!(
+        text.contains("`backfill.max_failed_rows` (5)")
+            && text.contains("ordo versions set backfill.max_failed_rows"),
+        "{text}"
+    );
+    assert_eq!(the_list(&tpg).len(), 5);
+    let calls = script.calls.lock().unwrap().len();
+    assert!(calls < 20, "it stopped calling: {calls} calls");
+    // No row of beta was reached.
+    assert!(script
+        .rows()
+        .concat()
+        .iter()
+        .all(|r| r.starts_with("acme/")));
+    assert_eq!(nullable(&tpg), "YES");
+    // The default is 20, and the setting refuses 0 by name.
+    assert_eq!(BackfillSettings::default().max_failed_rows, 20);
+    let refused = ordo_host::backfill::check_setting("backfill.max_failed_rows", Some("0"))
+        .expect_err("0 rows");
+    assert!(
+        refused.to_string().contains("ordo versions set"),
+        "{refused}"
+    );
+    for (s, v) in [
+        ("backfill.function_retries", "0"),
+        ("backfill.function_backoff", "0"),
+        ("backfill.function_backoff", "2s"),
+    ] {
+        ordo_host::backfill::check_setting(s, Some(v)).expect("takes it");
+    }
+}
+
+/// **A transient failure is asked again with backoff** (ask 2): an outside
+/// call that fails twice, then answers, fills every row. One that never
+/// answers is asked `backfill.function_retries` + 1 times, its rows listed
+/// as `outside_call`, never narrowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transient_failure_is_retried_with_backoff() {
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_transient", &v2_fn(), &choices).await;
+    let outside = || FunctionFailure::Transient {
+        class: "outside_call".into(),
+        message: "api.example.com: 503".into(),
+    };
+    let script = Script::new(move |c, n| {
+        if n <= 2 {
+            return Err(outside());
+        }
+        Ok(json!({ "values": titles(c).iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    });
+    let ran = evolve::run_step_with(
+        &registry,
+        &tenant,
+        "db",
+        &plan,
+        OWNER,
+        &with(script.clone(), quick(100)),
+    )
+    .await
+    .expect("the third try answers");
+    assert!(matches!(ran, StepRun::Ran { .. }), "{ran:?}");
+    // 2 failed tries, then one call per chunk per space.
+    assert_eq!(script.calls.lock().unwrap().len(), 2 + 4);
+    assert!(the_list(&tpg).is_empty());
+
+    // Never answering: 3 tries of the first call, its rows listed up to the
+    // cap, and the fill stops.
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_transient_out", &v2_fn(), &choices).await;
+    let script = Script::new(move |_, _| Err(outside()));
+    let ctx = with(
+        script.clone(),
+        BackfillSettings {
+            function_retries: 2,
+            ..quick(100)
+        },
+    );
+    let err = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
+        .await
+        .expect_err("listed");
+    assert!(err.to_string().contains("backfill_rows_listed"), "{err}");
+    assert_eq!(script.calls.lock().unwrap().len(), 3, "never narrowed");
+    let list = the_list(&tpg);
+    assert_eq!(list.len(), 20);
+    assert!(
+        list.iter().all(|l| l.ends_with("outside_call listed")),
+        "{list:?}"
+    );
+    assert!(one(&tpg, "SELECT reason FROM \"$backfill_failures\" LIMIT 1").contains("3 time(s)"));
+}
+
+/// **A wrong-type answer is listed, never sent to the database** (defect
+/// 2): it names what came and what the field takes, never the value, and
+/// it is not a store error retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_type_answer_is_listed_by_row() {
+    let v2_int = v2_fn().replace("heading: text", "heading: int");
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_wrong_type", &v2_int, &choices).await;
+    let script = Script::new(|c, _| {
+        let values: Vec<Value> = titles(c)
+            .iter()
+            .map(|t| match t.as_str() {
+                "acme 5" => json!("abc"),
+                "acme 6" => json!(1.5),
+                t => json!(t.len()),
+            })
+            .collect();
+        Ok(json!({ "values": values }))
+    });
+    let err = evolve::run_step_with(
+        &registry,
+        &tenant,
+        "db",
+        &plan,
+        OWNER,
+        &with(script.clone(), quick(100)),
+    )
+    .await
+    .expect_err("listed");
+    assert!(err.to_string().contains("backfill_rows_listed"), "{err}");
+    assert_eq!(
+        the_list(&tpg),
+        ["acme/n005 wrong_type listed", "acme/n006 wrong_type listed"]
+    );
+    let reason = one(
+        &tpg,
+        "SELECT reason FROM \"$backfill_failures\" WHERE row_id = 'n005'",
+    );
+    assert!(
+        reason.contains("a string") && reason.contains("a whole number"),
+        "{reason}"
+    );
+    assert!(!reason.contains("abc"), "{reason}");
+    assert_eq!(
+        script.calls.lock().unwrap().len(),
+        4,
+        "no chunk called twice"
+    );
+}
+
+/// **A declared fallback fills the row the function fails on** (ask 2):
+/// `else <expression>` is in the plan, its digest and the receipt; the
+/// step finishes; the run's answer and the list name each row that took
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_fallback_fills_a_failing_row_and_says_so() {
+    let (_pg, pool) = empty("ordo_backfill_fallback_render").await;
+    store(&pool, &v1()).await;
+    store(&pool, &v2_fn()).await;
+    let plain = evolve::render(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &fills("note.heading=fn headline", ""),
+        1,
+    )
+    .await
+    .expect("renders");
+    let fell = evolve::render(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &fills("note.heading=fn headline else title", ""),
+        1,
+    )
+    .await
+    .expect("renders");
+    assert_ne!(plain.digest, fell.digest, "the fallback is in the digest");
+    let b = &fell.receipt["backfills"][0];
+    assert_eq!(b["function"]["fallback"], "title");
+    assert_eq!(b["mapping"], "fn headline else title");
+    assert!(plain.receipt["backfills"][0]["function"]["fallback"].is_null());
+    // A fallback the database refuses is a plan error.
+    let err = evolve::render(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &fills("note.heading=fn headline else titel", ""),
+        1,
+    )
+    .await
+    .expect_err("no such field");
+    assert!(err.to_string().contains("mapping_unknown_field"), "{err}");
+
+    let choices = fills("note.heading=fn headline else title", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_fallback", &v2_fn(), &choices).await;
+    let script = Script::new(|c, _| {
+        let t = titles(c);
+        if t.iter().any(|t| t == "acme 7") {
+            return Err(threw());
+        }
+        Ok(json!({ "values": t.iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    });
+    let ran = evolve::run_step_with(
+        &registry,
+        &tenant,
+        "db",
+        &plan,
+        OWNER,
+        &with(script, quick(100)),
+    )
+    .await
+    .expect("finishes");
+    let StepRun::Ran { backfills, .. } = &ran else {
+        panic!("{ran:?}")
+    };
+    assert_eq!(
+        backfills[0]["progress"]["fallbackRows"],
+        json!([{ "space": "acme", "row": "n007", "class": "threw" }])
+    );
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT heading FROM note WHERE \"$space\" = 'acme' AND id = 'n007'"
+        ),
+        "acme 7"
+    );
+    assert_eq!(the_list(&tpg), ["acme/n007 threw fallback"]);
+    assert_eq!(nullable(&tpg), "NO");
+}
+
+/// **A row a write adds behind the cursor is filled by a run again**, with
+/// no dual writes: verify names it, the walk starts over, and the next run
+/// fills only what is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_added_behind_the_cursor_is_filled_by_a_run_again() {
+    let choices = fills("note.heading=title", "");
+    let (_rpg, registry, tpg, tenant, plan) = setup("ordo_backfill_behind", &v2(), &choices).await;
+    evolve::run_step_with(
+        &registry,
+        &tenant,
+        "db",
+        &plan,
+        OWNER,
+        &settings(100, Some(1)),
+    )
+    .await
+    .expect("one chunk");
+    tpg.exec("INSERT INTO note (\"$space\", id, rev, title) VALUES ('acme', 'm000', 1, 'late')")
+        .expect("a row behind the cursor");
+    let err = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &settings(100, None))
+        .await
+        .expect_err("verify names it");
+    let text = err.to_string();
+    assert!(
+        text.contains("backfill_verify_failed") && text.contains("acme/m000"),
+        "{text}"
+    );
+    let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &settings(100, None))
+        .await
+        .expect("a run again finishes");
+    assert!(matches!(ran, StepRun::Ran { .. }), "{ran:?}");
+    assert_eq!(
+        one(&tpg, "SELECT heading FROM note WHERE id = 'm000'"),
+        "late"
+    );
+    assert_eq!(nullable(&tpg), "NO");
+}
+
+// ── sealed fields (ask 4) ───────────────────────────────────────────────
+
+fn sealed_v1() -> String {
+    "domain notes @ 1.0.0\n\nentity note {\n  title: text\n  token: text sealed\n}\n\n\
+     op allNotes unbounded =\n  note[title]\n"
+        .into()
+}
+
+/// sealed_v1 with `heading`, filled by a function that may call one host.
+fn sealed_v2() -> String {
+    "domain notes @ 1.1.0\n\nentity note {\n  title: text\n  token: text sealed\n  \
+     heading: text\n}\n\nop allNotes unbounded =\n  note[title]\n\n\
+     function headline in notes {\n  call() -> json\n  code \"fn/headline.js\"\n  \
+     egress api.example.com\n}\n"
+        .into()
+}
+
+/// v1 with `heading` sealed, filled by a function.
+fn sealed_out_v2() -> String {
+    "domain notes @ 1.1.0\n\nentity note {\n  title: text\n  body: text?\n  \
+     heading: text sealed\n}\n\nop allNotes unbounded =\n  note[title]\n\n\
+     function headline in notes {\n  call() -> json\n  code \"fn/headline.js\"\n}\n"
+        .into()
+}
+
+/// **A sealed field reaches the function as a handle** (ask 4): each row's
+/// `token` is `{"$sealed": n}` and the value is held beside the call, never
+/// in its input. Without key custody the fill refuses, naming it, and
+/// lists nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_field_reaches_a_backfill_function_as_a_handle() {
+    use ordo_crypto::KeyProvider;
+    let (reg_pg, registry) = empty("ordo_backfill_sealed_in_reg").await;
+    let (tpg, tenant) = empty("ordo_backfill_sealed_in_tenant").await;
+    let _keep = reg_pg;
+    let first = store(&registry, &sealed_v1()).await;
+    store(&registry, &sealed_v2()).await;
+    let done = evolve::evolve(
+        &registry,
+        "1.0.0",
+        "1.1.0",
+        &fills("note.heading=fn headline hosts api.example.com", ""),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("the step stores");
+    let (_, created) = sa::apply(&tenant, &first, "test", "test").await;
+    assert!(
+        matches!(created, Ok(sa::Applied::Created(_))),
+        "{created:?}"
+    );
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::TestProvider::new());
+    for i in 0..30 {
+        let space = if i < 20 { "acme" } else { "beta" };
+        let id = format!("n{i:03}");
+        let lease = keys
+            .release(
+                &ordo_crypto::SpaceId(space.into()),
+                ordo_crypto::Purpose::Write,
+                "test",
+            )
+            .unwrap();
+        let sealed = keys
+            .seal_at(
+                &lease,
+                "note",
+                "token",
+                ordo_crypto::Anchor::Row(&id),
+                format!("tok-{space}-{i}").as_bytes(),
+            )
+            .unwrap();
+        let hexed: String = sealed.iter().map(|b| format!("{b:02x}")).collect();
+        tpg.exec(&format!(
+            "INSERT INTO note (\"$space\", id, rev, title, token) \
+             VALUES ('{space}', '{id}', 1, '{space} {i}', '\\x{hexed}'::bytea)"
+        ))
+        .expect("a sealed row");
+    }
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let script = {
+        let seen = seen.clone();
+        Script::new(move |c, _| {
+            assert!(
+                !c.input.to_string().contains("tok-"),
+                "no value in the input"
+            );
+            assert_eq!(c.sealed_fields, vec!["token".to_string()]);
+            let mut values = Vec::new();
+            for r in c.input["rows"].as_array().unwrap() {
+                let n = r["token"]["$sealed"].as_u64().expect("a handle") as usize;
+                let held = String::from_utf8(c.held[n].clone()).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push((r["id"].as_str().unwrap().to_string(), held));
+                values.push(json!(r["title"].as_str().unwrap().to_uppercase()));
+            }
+            Ok(json!({ "values": values }))
+        })
+    };
+    let mut ctx = with(script.clone(), quick(100));
+    // No custody: refused by name, nothing listed, nothing filled.
+    let err = evolve::run_step_with(&registry, &tenant, "db", &done.plan, OWNER, &ctx)
+        .await
+        .expect_err("no custody");
+    assert!(err.to_string().contains("no key custody"), "{err}");
+    assert!(the_list(&tpg).is_empty());
+    assert!(script.calls.lock().unwrap().is_empty());
+    ctx.keys = Some(keys.clone());
+    let ran = evolve::run_step_with(&registry, &tenant, "db", &done.plan, OWNER, &ctx)
+        .await
+        .expect("runs");
+    assert!(matches!(ran, StepRun::Ran { .. }), "{ran:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 30);
+    assert!(seen.contains(&("n021".to_string(), "tok-beta-21".to_string())));
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM note WHERE heading = upper(title)"
+        ),
+        "30"
+    );
+}
+
+/// **A function's answer for a sealed field is sealed by the fill**, under
+/// the row's space key at its row (ask 4), and verifies. A fallback for a
+/// sealed field is refused: it would compute plaintext in the database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_fills_a_sealed_field_and_the_fill_seals_it() {
+    use ordo_crypto::KeyProvider;
+    let (_pg, pool) = empty("ordo_backfill_sealed_out_render").await;
+    store(&pool, &v1()).await;
+    store(&pool, &sealed_out_v2()).await;
+    let err = evolve::render(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &fills("note.heading=fn headline else title", ""),
+        1,
+    )
+    .await
+    .expect_err("a fallback for a sealed field");
+    assert!(err.to_string().contains("plaintext"), "{err}");
+    // An expression fill of a sealed field is still not built.
+    let err = evolve::render(&pool, "1.0.0", "1.1.0", &fills("note.heading=title", ""), 1)
+        .await
+        .expect_err("an expression");
+    assert!(
+        err.to_string().contains("sealed_backfill_not_built"),
+        "{err}"
+    );
+
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_sealed_out", &sealed_out_v2(), &choices).await;
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::TestProvider::new());
+    let script = Script::new(|c, _| {
+        Ok(json!({ "values": titles(c).iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    });
+    let mut ctx = with(script, quick(100));
+    ctx.keys = Some(keys.clone());
+    let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
+        .await
+        .expect("runs");
+    assert!(matches!(ran, StepRun::Ran { .. }), "{ran:?}");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT data_type FROM information_schema.columns WHERE table_name = 'note' \
+             AND column_name = 'heading'"
+        ),
+        "bytea"
+    );
+    assert_eq!(nullable(&tpg), "NO");
+    // Each value opens at its own row to the function's answer.
+    for (space, i) in [("acme", 7), ("beta", 42)] {
+        let id = format!("n{i:03}");
+        let hexed = one(
+            &tpg,
+            &format!(
+                "SELECT encode(heading, 'hex') FROM note WHERE \"$space\" = '{space}' AND id = '{id}'"
+            ),
+        );
+        let bytes: Vec<u8> = (0..hexed.len())
+            .step_by(2)
+            .map(|k| u8::from_str_radix(&hexed[k..k + 2], 16).unwrap())
+            .collect();
+        let lease = keys
+            .release(
+                &ordo_crypto::SpaceId(space.into()),
+                ordo_crypto::Purpose::Read,
+                "test",
+            )
+            .unwrap();
+        let open = keys
+            .open_at(
+                &lease,
+                "note",
+                "heading",
+                ordo_crypto::Anchor::Row(&id),
+                &bytes,
+            )
+            .expect("opens at its row");
+        assert_eq!(
+            String::from_utf8(open).unwrap(),
+            format!("{} {i}", space.to_uppercase())
+        );
+    }
 }

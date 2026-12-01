@@ -191,6 +191,9 @@ const READS: &[&str] = &[
     // The stored plans and their receipts; deployment owner only, home
     // space (versions increment 8).
     "std.deployment.plans",
+    // The rows a backfill function failed on, by tenant and row id, never a
+    // value; deployment owner only, home space (owner ruling 2026-11-30).
+    "std.deployment.backfillFailures",
     // Whether a rollback's version still reads its externals and peers.
     "std.deployment.rollbackCheck",
     // Where the open or newest rollout stands, and its tenants; deployment

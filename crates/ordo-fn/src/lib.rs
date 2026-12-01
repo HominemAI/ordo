@@ -196,6 +196,14 @@ pub struct FnCall {
     /// Calls ops as the person calling. [`NoOps`] for a function with no
     /// `uses`.
     pub ops: Arc<dyn FnOps>,
+    /// **Sealed values the input carries as handles** (a backfill function,
+    /// owner ruling 2026-11-30): each input row's field named in
+    /// `sealed_fields` holds `{"$sealed": n}`, and `held[n]` is its value.
+    /// The value stays here: the code gets a handle, as for a sealed field
+    /// an op answered, and `ctx.sealed` puts it in a header. Empty for a
+    /// call from the door.
+    pub held: Vec<Vec<u8>>,
+    pub sealed_fields: Vec<String>,
 }
 
 /// Removes every live secret value of a tenant from text the function
@@ -591,6 +599,7 @@ async fn run_in(
 
     let env = serde_json::json!({
         "input": call.input,
+        "sealedFields": call.sealed_fields,
         "ctx": {
             "tenant": call.space,
             "function": call.function,
@@ -785,8 +794,8 @@ struct Guest {
     op_calls: u32,
     /// The `ctx.op` refusals issued during the call.
     op_refusals: Vec<OpError>,
-    /// Sealed values ops answered, by handle number. They never enter the
-    /// instance.
+    /// Sealed values ops answered, or the input carried, by handle number.
+    /// They never enter the instance.
     held: Vec<Vec<u8>>,
     result: Option<Vec<u8>>,
     limits_output: usize,
@@ -858,6 +867,7 @@ impl Guest {
         g.blob_limit = limits.blob_bytes;
         g.ops = Some(call.ops.clone());
         g.uses = call.uses.clone();
+        g.held = call.held.clone();
         g.max_ops = limits.max_ops;
         g.max_fetches = limits.max_fetches;
         g.limits_output = limits.output_bytes;

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "status": "discovery-only",
-  "sourceDigest": "bb1e7bf03a671c1049edd7818b7b15aebb69c77c4ec2274c8f673d50deb8ee2a",
+  "sourceDigest": "8fbf00097cd758aa87f3242520abb307313315c3d46d5b8fbcea723b23199d1e",
   "files": [
     {
       "file": "crates/ordo-api/src/attest.rs",
@@ -160,8 +160,8 @@
     },
     {
       "file": "crates/ordo-cli/src/evolve.rs",
-      "sha256": "f3c286bfd3376a6bbc543f24c58f7e81fc7edaa00cf54aba39994c0d9efc48a3",
-      "lines": 825
+      "sha256": "31cb3e5dcba7e13dd4589d4a00b90ec30a4431abe613cf612846af2a4c4a49ca",
+      "lines": 828
     },
     {
       "file": "crates/ordo-cli/src/fix.rs",
@@ -200,8 +200,8 @@
     },
     {
       "file": "crates/ordo-cli/src/operator.rs",
-      "sha256": "3db5ee95b610b7ddc9066c747bc6e217f00fde4d6116b676a888dc498014d9ba",
-      "lines": 5863
+      "sha256": "ff0610866791d13fbf74c0fc9ceebf8bf1acf8d36c2328d7aebf6e3a52a13810",
+      "lines": 5883
     },
     {
       "file": "crates/ordo-cli/src/ops.rs",

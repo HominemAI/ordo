@@ -146,6 +146,7 @@ fn command_switches(cmd: &str) -> &'static [&'static str] {
         "evolve" => &[
             "--run",
             "--list",
+            "--failures",
             "--orphans",
             "--revert",
             "--close-soak",
@@ -5859,4 +5860,23 @@ async fn space_create(flags: Flags) -> Outcome {
         return Outcome::usage(e);
     }
     crate::wire::create_space_over_the_wire(&flags).await
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::parse_flags_for;
+
+    /// `ordo evolve --failures --tenant <id>`: `--failures` is a switch, so
+    /// `--tenant` is not read as its value, and the tenant is the one
+    /// positional, as `ordo evolve --tenant <id>` reads it.
+    #[test]
+    fn evolve_failures_is_a_switch() {
+        let args: Vec<String> = ["--failures", "--tenant", "spc_1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let flags = parse_flags_for("evolve", &args).expect("parses");
+        assert!(flags.has("--failures") && flags.has("--tenant"));
+        assert_eq!(flags.positional, ["spc_1".to_string()]);
+    }
 }

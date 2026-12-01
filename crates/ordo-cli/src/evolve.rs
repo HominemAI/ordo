@@ -412,7 +412,10 @@ async fn failures(host: &crate::wire::Host, flags: &Flags) -> Outcome {
         host,
         flags,
         ordo_host::deploy_ops::FAILURES,
-        serde_json::json!({ "tenant": flags.named_value("--tenant") }),
+        // `--tenant` is a switch; the tenant is the one positional.
+        serde_json::json!({
+            "tenant": flags.has("--tenant").then(|| flags.positional.first()).flatten(),
+        }),
         false,
     )
     .await

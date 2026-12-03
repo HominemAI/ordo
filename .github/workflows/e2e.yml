@@ -261,7 +261,8 @@ jobs:
         if: env.RUNS == 'true'
         with:
           # two-images: the previous Ordo release is a tag in this history.
-          fetch-depth: ${{ matrix.group == 'two-images' && 0 || 1 }}
+          # '0' as a string: a number 0 is false, and `&& 0 || 1` gave 1.
+          fetch-depth: ${{ matrix.group == 'two-images' && '0' || '1' }}
       - name: Download the binaries
         if: env.RUNS == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

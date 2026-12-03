@@ -199,6 +199,27 @@ comments), and that module names evolution. 16 before stage 2, 13 after.
   `pause::roles`; `pause` names `tenants`) and `reap_op` (`branches`
   names `ReapOps`; `reap_op` names `tenants`).
 
+### Stage 3, 2026-12-03: `schema_apply` in
+
+- **Moved** `schema_apply` (8,923 lines) to `evolution/`, re-exported at
+  the old path. No behaviour change.
+- What it names outside evolution:
+  - `crate::Fixture` (`lib.rs`), the `ordo_conformance` re-export.
+    `grant_kills` already named it.
+  - `apply_op::ApplyLock`, the apply edge evolution already had.
+  - `external_check::{check, ExternalReport}`. It names nothing in the
+    host, so it is an edge, not a cycle. Left in the host: `serve`,
+    `runtime`, `evolve` and `promotion` name it too.
+  - `runtime::now_secs` (1 call). It now names `ordo_exec::clock::now_secs`,
+    the same function, so no `runtime` edge returns.
+- New edges for evolution: none.
+- Cycles, same count: 13 before, 12 after. `schema_apply` is gone.
+  Left: `apply_op`, `backups`, `deploy`, `functions`, `mail`, `pause`,
+  `platform_ops`, `reap_op`, `release_check`, `sinks`, `spaces`,
+  `tenant_ops`.
+- Edges with no cycle: `external_check`, `node_status`, `peer_client`,
+  `share_ops`.
+
 ### What evolution names in the host (step 1)
 
 Plain utilities, to move down:

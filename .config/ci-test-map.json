@@ -525,7 +525,7 @@
     "crates/ordo-host/src/replay.rs": "all",
     "crates/ordo-host/src/routines.rs": "all",
     "crates/ordo-host/src/runtime.rs": "all",
-    "crates/ordo-host/src/schema_apply.rs": "all",
+    "crates/ordo-host/src/evolution/schema_apply.rs": "all",
     "crates/ordo-host/src/secdrain.rs": "all",
     "crates/ordo-host/src/second_factor_store.rs": "all",
     "crates/ordo-host/src/second_factors.rs": "all",

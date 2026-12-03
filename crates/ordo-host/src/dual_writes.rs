@@ -1366,6 +1366,20 @@ pub async fn run(
                     true,
                 )
             };
+            // A bound at or above the statement timeout (stored before the
+            // timeout was lowered) would time held writes out: refused,
+            // nothing held, the tenant on the version before.
+            crate::backfill::check_hold_under_timeout(max, target.limits().statement_timeout)
+                .map_err(|e| {
+                    cx.err(
+                        tenant,
+                        &plan.from,
+                        &plan.to,
+                        "invalid_param",
+                        e.to_string(),
+                        false,
+                    )
+                })?;
             let held = match hold_writes(&target, max).await {
                 Ok(tx) => tx,
                 Err(e)

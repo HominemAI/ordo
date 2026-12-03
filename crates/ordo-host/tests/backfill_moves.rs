@@ -943,6 +943,51 @@ async fn a_hold_past_its_bound_releases_the_writes_and_keeps_the_tenant() {
             .expect("takes it"),
         Some("30".into())
     );
+    // At or above the database statement timeout: refused, naming both.
+    use ordo_host::backfill::check_hold_under_timeout;
+    check_hold_under_timeout(Duration::from_secs(10), Some(Duration::from_secs(30)))
+        .expect("under it");
+    check_hold_under_timeout(Duration::from_secs(600), None).expect("no timeout");
+    for hold in [30, 31] {
+        let said =
+            check_hold_under_timeout(Duration::from_secs(hold), Some(Duration::from_secs(30)))
+                .expect_err("at or above it")
+                .to_string();
+        assert!(said.contains("backfill.switch_hold_max"), "{said}");
+        assert!(said.contains("ORDO_PG_STATEMENT_TIMEOUT_MS"), "{said}");
+    }
+    // The pool's own timeout reaches the setting op.
+    let tight = Pool::connect_with(
+        cfg(&_rpg.db),
+        ordo_exec::PoolLimits {
+            statement_timeout: Some(Duration::from_secs(5)),
+            ..ordo_exec::PoolLimits::default()
+        },
+    )
+    .await
+    .expect("a pool");
+    let said = ordo_host::backfill::set_setting(
+        &tight,
+        "backfill.switch_hold_max",
+        Some("5s"),
+        OWNER,
+        "a hold at the timeout",
+        1,
+    )
+    .await
+    .expect_err("at the timeout")
+    .to_string();
+    assert!(said.contains("ORDO_PG_STATEMENT_TIMEOUT_MS"), "{said}");
+    ordo_host::backfill::set_setting(
+        &tight,
+        "backfill.switch_hold_max",
+        Some("4s"),
+        OWNER,
+        "a hold under the timeout",
+        1,
+    )
+    .await
+    .expect("under the timeout");
     for bad in ["0", "11m", "soon"] {
         let refused = ordo_host::backfill::check_setting("backfill.switch_hold_max", Some(bad))
             .expect_err(bad);

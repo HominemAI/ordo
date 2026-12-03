@@ -603,6 +603,10 @@ writes at the switch, just long enough for a last catch-up. The only hold.
   lock and the catch-up. Past it the hold is released, the tenant stays
   `gated` on the version before, and the move refuses
   `switch_hold_exceeded`, naming the setting and the run again.
+- **Under the statement timeout:** a value at or above the database
+  statement timeout (`ORDO_PG_STATEMENT_TIMEOUT_MS`, 30 s by default) is
+  refused, naming both, when set (`backfill::check_hold_under_timeout`)
+  and again at the move, so a held write waits and never times out.
 - **A listed row** at the held catch-up releases the hold and refuses as
   build 1 does (`backfill_rows_listed`).
 - The answer reports the held catch-up (`catchUp: "at the switch, writes

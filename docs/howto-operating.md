@@ -175,7 +175,7 @@ A program whose entities changed needs the database moved before the artifact ca
 - A row the function fails on during the hold also releases it. The tenant stays, and the refusal is `backfill_rows_listed`, as for any listed row.
 - Only that tenant's writes wait. Reads are never held, and other tenants are untouched.
 - What a client sees: a write sent during the hold takes longer, then succeeds. A write made under the old version lands again under the new one. If its op changed between the versions, the client gets `server_busy` (HTTP 503) and its retry is checked against the new version.
-- Keep the bound under the database statement timeout (30 seconds by default, `ORDO_PG_STATEMENT_TIMEOUT_MS`). A write that waits longer than that fails with a timeout, nothing written, and can be sent again.
+- The bound must be under the database statement timeout (30 seconds by default, `ORDO_PG_STATEMENT_TIMEOUT_MS`), so a held write waits and never times out. A value at or above it is refused, naming both settings, when it is set and again at the move if the timeout was lowered since.
 - `ordo evolve --tenant` reports how long the writes were held: `caught up at the switch, writes held <n> ms`.
 
 `ordo migrate --apply --direct` is removed (ruled 2026-11-05: every evolution command is a door op). Typed, it refuses and names `ordo evolve`.

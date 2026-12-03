@@ -309,6 +309,33 @@ pub fn check_setting(
     }
 }
 
+/// The database statement timeout's setting: every pooled connection's
+/// bound, which a held write waits under.
+pub const STATEMENT_TIMEOUT_SETTING: &str = "ORDO_PG_STATEMENT_TIMEOUT_MS";
+
+/// **A hold at the switch must end before a held write times out**: a
+/// write waits at the hold under the database statement timeout
+/// (`timeout`, `None` when it is off), so `backfill.switch_hold_max` at or
+/// above it is refused, naming both settings.
+pub fn check_hold_under_timeout(
+    hold: Duration,
+    timeout: Option<Duration>,
+) -> Result<(), BackfillRefusal> {
+    match timeout {
+        Some(t) if hold >= t => Err(BackfillRefusal::Setting {
+            setting: SWITCH_HOLD_MAX_SETTING.to_string(),
+            value: format!("{}s", hold.as_secs()),
+            why: format!(
+                "it must be under the database statement timeout, {} ms \
+                 (`{STATEMENT_TIMEOUT_SETTING}`), or a held write times out instead \
+                 of waiting. Lower it, or raise `{STATEMENT_TIMEOUT_SETTING}`",
+                t.as_millis()
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// The worker's settings (`plan-versions.md` §7). A stored step reads them
 /// from `$version_settings` ([`stored_settings`]); unset ones are
 /// [`BackfillSettings::default`], the plan's defaults.
@@ -483,6 +510,10 @@ pub async fn set_setting(
         });
     };
     let value = check_setting(name, value)?;
+    if let (SWITCH_HOLD_MAX_SETTING, Some(v)) = (name, value.as_deref()) {
+        let secs = v.parse::<u64>().unwrap_or(0);
+        check_hold_under_timeout(Duration::from_secs(secs), pool.limits().statement_timeout)?;
+    }
     pool.rows(crate::versions::SETTINGS_DDL).await?;
     let tx = pool.begin().await?;
     tx.rows(&format!(

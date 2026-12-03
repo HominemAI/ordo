@@ -281,3 +281,60 @@ It does not hold as stated.
   `tenant_ops` reads `versions` and `deploy`. Both point into evolution,
   so the traits are clean once `versions` is in the evolution crate.
   PinNotifier depends on DeployState and GrantSink.
+
+## Where this stands, 2026-12-03 (read this first in a new session)
+
+Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
+(flakes), PR 139 (`ordo-mail`), PR 141 to 143 (evolution moved under
+`src/evolution/`, the clock down to `ordo-exec`, 5 modules and
+`schema_apply` in).
+
+**The standing rules** (AGENTS.md):
+
+- Rule 11: reuse before writing; code in its layer; one set of checks per
+  end.
+- Rule 12: every crate states its layer; `node scripts/layers.mjs`
+  refuses a crate reaching up and a new cycle. The 12 cycles evolution
+  has left are listed in the root `Cargo.toml`
+  (`workspace.metadata.ordo.units`), and the list only shrinks.
+- Move first, interface last. For evolution expect about 3 interfaces
+  (the running deployment, the tenant directory, open connections), not
+  the 8 the stage 1 inventory suggested.
+
+**What the owner and Claude settled in conversation, and what is next:**
+
+1. `apply_op` is not moved into evolution whole, and gets no interface
+   over its 23 parts. It holds 3 things: the deployment's change lock
+   (`ApplyLock`, used by 6 evolution files), the context every deployment
+   op is given (`ApplyOps`, 8 files), and the apply sequence itself. The
+   lock and the context move down into evolution, renamed for what they
+   are. Apply stays a layer above. Not built.
+2. There are 3 layers: **carry out** (execute schema steps, activate a
+   version), **logistics** (apply, evolve steps, moves, rollouts: what to
+   do and in what order), **operations** (what users call: `deploy_ops`,
+   `branches`, `promotion`).
+3. **Next task: compare the routes, before any more moving.** Executing
+   steps has 3 routes (`apply_op` sequence, `evolve.rs` near line 2909,
+   `dual_writes.rs` in 3 places), each with its own checks before
+   `schema_apply::execute`. Activating has 3 (`apply_op` sequence with
+   `activate_with`; `apply_op::activate`, which restores kept indexes and
+   runs the gate; a rollout's end with `Versions::activate_alone`, which
+   runs neither). Report each difference and whether it is deliberate.
+   Then make each end one function with its checks inside. The rollout
+   skipping the gate is unproven either way.
+4. Then the remaining cycles, one small PR each: `deploy` (the running
+   deployment), `tenant_ops`, `spaces`, `functions`, then the small ones
+   (`backups`, `sinks`, `reap_op`, `pause`, `release_check`,
+   `platform_ops`, `mail`). `grant_kills` names `Fixture`, `build_specs`
+   and `op_pin` from `lib.rs`; they move down first.
+5. Then lift `src/evolution/` to the crate `ordo-evolution`, layer
+   `service`. Then auth (about 25k lines), then `runtime.rs` and
+   `platform_ops.rs`.
+
+**CI, still owed:** the owner makes `test (rest 2)` a required check
+(a ruleset change); coverage floors, `ordo-mail` included, are measured
+again on the release PR. `ordo-exec` depends on 11 workspace crates, the
+most below the host; not yet looked at.
+
+**Held, unchanged:** federation G8 (PR 117) until the owner says the
+codex app merge into notes-v2 is in.

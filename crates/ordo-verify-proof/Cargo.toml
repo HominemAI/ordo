@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ordo]
+layer = "language"
+
 [[bin]]
 name = "ordo-verify-proof"
 path = "src/main.rs"

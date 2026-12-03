@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ordo]
+layer = "service"
+
 [dependencies]
 # `ordo_blob::StoreResolver` is an `async_trait` (it reads `$spacebucket`),
 # and `bucket::AttachedStores` implements it. Same version as `ordo-blob`'s,

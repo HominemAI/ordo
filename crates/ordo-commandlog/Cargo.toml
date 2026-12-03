@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ordo]
+layer = "foundation"
+
 [dependencies]
 ordo-env = { path = "../ordo-env" }
 ed25519-dalek = "3"

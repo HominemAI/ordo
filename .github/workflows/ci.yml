@@ -105,9 +105,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
-      # `cargo metadata` maps paths to crates. Only a push is filtered.
+      # `cargo metadata` maps paths to crates, and the layer check reads it.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        if: github.event_name == 'push' || github.base_ref == 'bleeding'
+      # AGENTS.md rule 12: every crate states its layer and none reaches
+      # up; the cycles of a unit being split only shrink. Compiles nothing.
+      - name: Layers
+        run: node --test scripts/layers.test.mjs && node scripts/layers.mjs
       - name: What this change reaches
         id: affected
         env:

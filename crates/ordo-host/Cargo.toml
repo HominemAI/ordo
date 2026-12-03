@@ -7,6 +7,10 @@ license.workspace = true
 # The server. A library plus one binary: `plan-ci-images.md` §3.1 builds
 # the operator tool and the serving process as separate images with
 # different bases, because they have different blast radii.
+
+[package.metadata.ordo]
+layer = "host"
+
 [[bin]]
 name = "ordo-host"
 path = "src/main.rs"

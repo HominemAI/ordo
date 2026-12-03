@@ -8,6 +8,9 @@ license.workspace = true
 # checklist item 18o): its own server, its own Postgres database, its own
 # signing keys. It signs the short tokens the door and the console verify.
 
+[package.metadata.ordo]
+layer = "host"
+
 [[bin]]
 name = "ordo-identity-service"
 path = "src/main.rs"

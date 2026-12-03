@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ordo]
+layer = "service"
+
 [dependencies]
 argon2 = "0.5"
 async-trait = "0.1.92"

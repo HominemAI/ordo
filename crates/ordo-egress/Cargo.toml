@@ -15,6 +15,10 @@ license.workspace = true
 #
 # Adding an `ordo-*` path dependency to this file is the change that quietly
 # repeals the pin, which is why the assertion is a test and not a comment.
+
+[package.metadata.ordo]
+layer = "foundation"
+
 [dependencies]
 # TLS. rustls speaks TLS 1.2 and 1.3 **and nothing older** — it has no code
 # for SSLv3/TLS 1.0/1.1 — so §7b's "TLS 1.2 floor" is a property of the

@@ -11,6 +11,9 @@ license.workspace = true
 # and both build for `wasm32-unknown-unknown`. `ordo-playground` re-exports
 # it as `ordo_playground::decompile`, so every existing caller is unchanged.
 
+[package.metadata.ordo]
+layer = "language"
+
 [dependencies]
 ordo-schema = { path = "../ordo-schema" }
 ordo-syntax = { path = "../ordo-syntax" }

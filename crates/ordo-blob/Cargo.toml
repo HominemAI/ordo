@@ -20,6 +20,10 @@ license.workspace = true
 # dependency in this workspace (`chacha20poly1305`, `sha2`, `p256`,
 # `ed25519-dalek`) is a RustCrypto crate. A self-host that has to install a
 # C toolchain to serve a file is a self-host nobody completes.
+
+[package.metadata.ordo]
+layer = "service"
+
 [dependencies]
 ordo-crypto = { path = "../ordo-crypto" }
 # `StoreFault`: an upload intent that could not be recorded keeps its class

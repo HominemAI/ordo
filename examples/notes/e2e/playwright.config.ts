@@ -292,6 +292,17 @@ export default defineConfig({
       dependencies: after('fill-fn'),
       use: { ...devices['Desktop Chrome'] },
     },
+    // A split part with `acl` of its own starts with the grants of its
+    // whole (plan-versions.md, increment 15c), and a ladder that differs
+    // is refused. It takes its 3 versions from `nextVersion`, so it runs after
+    // `fill-fn` in the `merge` group. Locally,
+    // `--project=split-acl --no-deps`.
+    {
+      name: 'split-acl',
+      testMatch: /split-acl\/.*\.spec\.ts/,
+      dependencies: after('split-acl'),
+      use: { ...devices['Desktop Chrome'] },
+    },
     // Dev branches as tenants on their own version (plan-versions.md
     // increment 5): 2 branches served side by side while the stack serves
     // its own. It applies programs, so it runs after `fill-fn`.

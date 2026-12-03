@@ -25,7 +25,7 @@ export const GROUPS = [
   { name: 'orphans', projects: ['orphans', 'clone'] },
   { name: 'seal', projects: ['seal', 'rehearsal', 'moves'] },
   { name: 'rollout', projects: ['rollout-moves', 'fill', 'split', 'entity-split'] },
-  { name: 'merge', projects: ['entity-merge', 'fill-fn', 'branch'] },
+  { name: 'merge', projects: ['entity-merge', 'fill-fn', 'split-acl', 'branch'] },
   { name: 'tenant-build', projects: ['tenant-build'] },
   // Alone: after `tenant-build` on one stack it reads 0.6.1 as the sealed
   // notes the whole chain leaves, which `tenant-build` alone is not.

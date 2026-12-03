@@ -125,25 +125,69 @@ lines: 0`. Tests had been run locally; fmt and clippy had not. Code inserted
 by a script is the likeliest to need this, because nothing formatted it on
 the way in.
 
+## Before every push: scripts/pre-push.sh
+
+Owner, 2026-12-02 (AGENTS.md rule 10). 7 of the 9 extra CI rounds on pull
+requests 125 to 134 were catchable here. Commit, then:
+
+```
+bash scripts/pre-push.sh               # checks, clippy, the reached tests
+bash scripts/pre-push.sh --e2e v3      # plus one notes Playwright project, --no-deps
+bash scripts/pre-push.sh --no-tests    # checks and clippy only
+```
+
+It runs, against the merge-base with `origin/bleeding`:
+
+- `ci-affected --diff`, as the pull request into `bleeding` will see it.
+- `node scripts/ci-affected.test.mjs`: the CI filter and the ordo-host
+  test map (a new `crates/ordo-host/src` file must be in it).
+- Each new ordo-host test binary must be named in some list in
+  `.config/ci-test-map.json`.
+- `node scripts/web-coverage-inventory.mjs write`, then fails if the
+  committed inventory changed: commit the rewrite.
+- `node scripts/board-agrees.mjs`.
+- `cargo fmt --check`, clippy on the reached crates, and `cargo nextest
+  run` with the reached crates and filter. Tests that need Postgres read
+  `ORDO_PG_*` (below).
+
 ## What CI runs, and when
 
-Owner ruling, 2026-11-01. It holds for ci.yml, e2e.yml, console-e2e.yml
-and identity-e2e.yml.
+Owner rulings 2026-11-01 and 2026-12-02. They hold for ci.yml, e2e.yml,
+console-e2e.yml, identity-e2e.yml, federation-e2e.yml and examples-e2e.yml.
 
-| Trigger | Runs |
-|---|---|
-| Push to `bleeding` | What the change reaches |
-| Pull request to `main` | Everything. Every job is a required check |
-| Nightly on `main`, 09:00 UTC | Everything |
-| Run by hand (workflow_dispatch) | Everything |
-| Push with a `ci: full` trailer | Everything |
+| Trigger | Rust, clients, examples | e2e | perf |
+|---|---|---|---|
+| Pull request into `bleeding` | What the branch reaches (merge-base) | None | No |
+| Push to `bleeding` | What the push reaches | Notes evolution path only, when reached | No |
+| Push of docs alone | Nothing starts (`paths-ignore`) | None | No |
+| Pull request to `main` | Everything. Every job is a required check | Every suite | Yes |
+| Nightly on `main`, 09:00 UTC | Everything | Every suite | Yes |
+| Run by hand (workflow_dispatch) | Everything | Every suite | Yes |
+| `ci: full` trailer in a push or pull request | Everything | Every suite | Yes |
 
+- A whole unit of work goes through without e2e. An e2e break is found on
+  `bleeding` after the merge and fixed forward.
+- The notes evolution path is `upgrade`, `v2`, `evolve`, `v3`, in
+  Chromium: `E2E_PATH=evolution npx playwright test --project=v3`
+  (examples/notes/e2e/playwright.config.ts drops `upgrade`'s wait for the
+  browser projects).
+- A push that changes only `PUSH_PATHS_IGNORE` (scripts/ci-affected.mjs:
+  docs/, review/, security/, site-animations/, .claude/, root `*.md`,
+  board.py, board-agrees.mjs) starts no workflow, so a board commit never
+  cancels the merge's run. The next push that runs diffs back over those
+  commits, so a doc a crate reads still gets its tests.
+- refine_audit's whole matrix runs where perf does; elsewhere a 1 in 10
+  sample.
+- The nightly runs on `main`, the release branch (`schedule` always runs on
+  the default branch). Unchanged on 2026-12-02.
 - `main` moves only through a pull request from `bleeding`. Nothing runs on
   a push to `main` except images.yml and packages.yml.
-- Each workflow's `changes (...)` job runs `scripts/ci-affected.mjs`. It
-  diffs the push against the previous `bleeding` head. On a force-push or
-  a new branch it diffs against where the branch left `origin/main`. With
-  no base it runs everything.
+- Each workflow's `changes (...)` job runs `scripts/ci-affected.mjs`. A
+  push diffs against the previous `bleeding` head; on a force-push or a
+  new branch, against where the branch left `origin/main`. A pull request
+  into `bleeding` diffs against its merge-base with `bleeding`. With no
+  base it runs everything. Its `e2e` output is the tier (`none`,
+  `evolution`, `full`), and a skipped e2e job prints `e2e_note`.
 - A job the change does not reach still runs. It says "Not reached by this
   change" and passes, so every check name exists on every run.
 - To force a full run on `bleeding`, end a commit message with the line
@@ -171,6 +215,15 @@ How the filter reads a path:
   that depend on ordo-host still run whole.
 - The narrowing reaches the shards as `ORDO_CI_FILTER`, a nextest
   filterset (the `test_filter` output). Empty means every test.
+- The ordo-host tests that boot a whole example app (`e2e_tier` in
+  `.config/ci-test-map.json`: notes_app, teamspace_app,
+  marketing_site_app) are e2e in all but name (2026-12-02). A pull request
+  into `bleeding` leaves them out of `test_filter`; a push to `bleeding`
+  runs them when it reaches them; the release path always does.
+- `test (rest)` and `test (rest 2)` split the other crates' tests by
+  measured time (`rest 1 2`, `rest 2 2`), as the host shards do. `rest`
+  runs the once-only gates, `rest 2` the S3 contract.
+  `.config/ci-host-timings.json` holds both tiers' times.
 - `clients/<pkg>/`: that client's job. ordo-sdk and ordo-react also run
   every example, the notes e2e and ordo-host's tests.
 - `examples/<app>/`: that example's job. notes and notes-v2 also run the
@@ -204,8 +257,13 @@ job against its own leased CI Postgres server:
 - `test (rest)` runs fmt, clippy, every crate's tests but ordo-host's and
   the unit tier's, then the doc tests, the S3 contract, the C001 proof and
   the inventories.
-- `test (host K 4)` each run every 4th ordo-host integration test
-  (`--partition slice:K/4`).
+- `test (host K 4)` each run a quarter of ordo-host's integration tests
+  by measured time: `scripts/ci-shard-plan.mjs` puts the longest first on
+  the least loaded shard, from `.config/ci-host-timings.json`. A new test
+  counts as the median. When the shards drift apart, refresh it from a
+  full run (a pull request to `main`):
+  `node scripts/ci-shard-plan.mjs refresh <run-id>`, and commit the file.
+  The `alone` pass still takes every 4th test.
 - Each `test` job builds what it runs from the warm `rust-gates` cache.
   One shared build was tried on 2026-11-01 and dropped: its 1.74 GB took
   4.5 min per job to download, against about 1 min to build.
@@ -269,8 +327,14 @@ three are easy to reintroduce:
    by default; CI's `ci` profile (`NEXTEST_PROFILE=ci`) and the shard script
    both turn that off.
 3. **Disk.** The runner fills up and Postgres dies with
-   `PANIC ... No space left on device`. The workflow frees the preinstalled
-   SDKs and builds with `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=0`.
+   `PANIC ... No space left on device`. Each heavy job runs
+   `.github/actions/free-disk`, which removes the preinstalled SDKs only
+   when `/` has less than `ORDO_MIN_FREE_GB` (50, set at the top of each
+   workflow). A fresh hosted runner had about 85G free on 2026-12-01 and
+   the suite peaks at 15 to 38G, so it usually removes nothing and saves
+   about 2 minutes a job. `test` prints `df -h /` after the suite. The
+   builds use `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=0`.
+   images.yml still frees unconditionally.
 
 When a database error is unclear, `ordo_exec::described` appends the source
 chain; `e.to_string()` on a `tokio_postgres::Error` prints only the kind and

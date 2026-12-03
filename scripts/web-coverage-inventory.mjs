@@ -94,17 +94,39 @@ export function inventory(root) {
   const entries = files.flatMap(({ file }) => discover(file, readFileSync(join(root, file), 'utf8')));
   // Includes tests embedded in src and dynamic route expressions deliberately.
   // They remain candidates until caller/registration review resolves them.
-  for (const e of entries) e.id = `${e.file}:${e.line}:${e.kind}`;
-  return { version: 1, status: 'discovery-only', sourceDigest: hash(JSON.stringify({ files, buildInputs })), files, buildInputs, entries };
+  // An id names what the entry is, not where: a line moving keeps it. The
+  // same expression twice in one file gets #2, #3 in source order.
+  const seen = new Map();
+  for (const e of entries) {
+    const key = `${e.file}:${e.kind}:${e.expression}`;
+    const n = (seen.get(key) ?? 0) + 1;
+    seen.set(key, n);
+    e.id = n === 1 ? key : `${key}#${n}`;
+  }
+  return { version: 2, status: 'discovery-only', sourceDigest: hash(JSON.stringify({ files, buildInputs })), files, buildInputs, entries };
+}
+// What coverage/web-inventory.json holds: which files and which candidates,
+// without hashes, line counts or line numbers. Those change with nearly
+// every pull request; the live inventory above still has them, and the
+// release path checks them (ORDO_WEB_COVERAGE_HASHES, coverage.yml).
+export function committed(found) {
+  return {
+    version: found.version,
+    status: found.status,
+    files: found.files.map((f) => f.file),
+    entries: found.entries.map(({ line, ...e }) => e),
+  };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const [mode, target = 'coverage/web-inventory.json'] = process.argv.slice(2);
     if (!['write', 'check'].includes(mode)) throw new Error('Usage: web-coverage-inventory.mjs write|check [inventory.json]');
     const result = inventory(process.cwd());
-    const encoded = JSON.stringify(result, null, 2) + '\n';
+    const encoded = JSON.stringify(committed(result), null, 2) + '\n';
     if (mode === 'write') writeFileSync(target, encoded);
-    else if (readFileSync(target, 'utf8') !== encoded) throw new Error('Source inventory is stale; regenerate and review affected entries');
+    else if (readFileSync(target, 'utf8') !== encoded) {
+      throw new Error('coverage/web-inventory.json is stale: a Rust source file or a route/op candidate was added, removed or renamed. Run `node scripts/web-coverage-inventory.mjs write` and review the new entries.');
+    }
     console.log(`${result.files.length} Rust source files; ${result.entries.length} candidates. Registration and reachability remain unproven.`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

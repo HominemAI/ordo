@@ -12,8 +12,14 @@ node scripts/web-coverage-inventory.mjs check
 node --test scripts/web-coverage.test.mjs
 ```
 
-`web-inventory.json` records Rust source hashes, build-input hashes, route
-expressions and public `std.*` string constants. Dynamic paths are preserved.
+`web-inventory.json` records which Rust source files exist, route
+expressions and public `std.*` string constants. Since 2026-12-02 it holds
+no hashes, line counts or line numbers: those changed with nearly every pull
+request and made every merge conflict. An entry id is `file:kind:expression`,
+with `#2`, `#3` for a repeat in the same file, so a line moving keeps it.
+The live inventory (`inventory()`) still computes each file's SHA-256, its
+line count and the source digest; the report and run receipts use them.
+Dynamic paths are preserved.
 Comments and string examples are ignored. Source-embedded test routers and
 constants that are not actually registered can remain as candidates. Other
 registration forms, generated operations and mounted prefixes need runtime
@@ -23,11 +29,14 @@ and call-site review; this scanner is not a Rust parser or a call graph.
 6 reviews cover the generic op, live, blob-upload and function declarations.
 They do not establish runtime availability. All measured lines initially stay
 unresolved, with no exclusions. A range requires its source hash, reviewer and
-evidence. Overlaps, stale hashes, unknown files and out-of-bounds ranges fail.
+evidence. Overlaps, unknown files and unknown entries fail on every pull
+request (the `audit` job). Stale range hashes and out-of-bounds ranges fail on
+the release path: coverage.yml runs the test with
+`ORDO_WEB_COVERAGE_HASHES=1`, and the report always checks them.
 
-A source change requires inventory regeneration and review of affected mappings.
-Do not copy the new digest onto old range hashes or silently discard exclusions.
-The checks intentionally fail until the recorded source and review agree.
+A new or removed source file or candidate requires inventory regeneration
+(`scripts/pre-push.sh` does it) and review of affected mappings. Do not copy a
+new hash onto an old range or silently discard exclusions.
 
 ## Application-run evidence
 

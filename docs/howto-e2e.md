@@ -114,6 +114,31 @@ The ports are 4640 (door), 5190 (page), 4643 (stand-in provider), 4625 and
 4626 (mail). Each has an `E2E_*_PORT` variable in `stack.sh`. The stack
 refuses to start while a port is in use.
 
+### Groups
+
+The projects are split into groups (`examples/notes/e2e/groups.mjs`, added
+2026-12-02). Each group runs on a stack of its own: its own database,
+door, identity service, stand-ins, page and ports. So groups run side by
+side and never collide.
+
+```
+bash examples/notes/e2e/run.sh --groups             # every group at once
+bash examples/notes/e2e/run.sh --groups seal merge  # the groups named
+E2E_GROUP=seal npx playwright test                  # one group, from examples/notes/e2e
+```
+
+- Inside a group the projects run in order, each after the one before.
+- A group's first project starts on a fresh stack serving notes v1 and
+  sets up what it needs itself.
+- Group `k` (from 0) uses the default ports plus `100 * k`, and
+  `.stack-<group>/`, `report-<group>/` and `test-results-<group>/`.
+- A flow that stores versions of its own takes its numbers from
+  `nextVersion('0.3')` (`tests/support.ts`): one past the highest stored.
+  A fixed number collides when flows run in another order.
+- Without `E2E_GROUP`, every project runs on one stack in the old order.
+- Measured 2026-12-02 on a Mac: the chained groups at once took under 3
+  minutes; the same projects on one stack took about 30 minutes on CI.
+
 `E2E_HUMAN_CHECK=1` turns on Turnstile with Cloudflare's public always-pass
 test keys. It needs the internet, so it is off by default.
 
@@ -133,6 +158,19 @@ When CI runs (owner ruling, 2026-11-01):
 The notes e2e runs on a push when the change reaches ordo-host, ordo-cli
 or a crate they build on, `examples/notes`, `examples/notes-v2`,
 `clients/ordo-sdk` or `clients/ordo-react`.
+
+Since 2026-12-02 (owner rulings, the tiers in `scripts/ci-affected.mjs`):
+
+- A pull request into `bleeding` runs no e2e.
+- A push to `bleeding` runs the evolution path alone (upgrade, v2, evolve,
+  v3) in the `notes e2e` job, on one stack.
+- The release path (pull request to `main`, nightly, by hand, `ci: full`)
+  runs every group. `notes e2e (build)` builds the binaries once. Each
+  group then runs in a job of its own, `notes e2e (<group>)`, beside a
+  `notes e2e (two-images)` job for the release-to-release case. `notes e2e`
+  waits for them and fails when one did.
+- A coverage run, or a manual run with **browser** off, runs every project
+  on one stack in `notes e2e`, as before.
 
 To run it by hand:
 
@@ -155,7 +193,8 @@ project runs whenever the job runs.
 
 - **The job summary**, on the run's page: a table with each use case, passed
   or failed, and the first line of each failure.
-- **The artifact `notes-e2e-report`**, at the bottom of the run's page. It
+- **The artifact `notes-e2e-report`**, at the bottom of the run's page
+  (`notes-e2e-report-<group>` for each group on the release path). It
   holds:
   - `report/html/index.html`, Playwright's report;
   - `test-results/`, with a trace, a screenshot and a video of each failed

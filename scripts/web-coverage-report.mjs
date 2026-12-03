@@ -6,8 +6,12 @@ import { hash, inventory } from './web-coverage-inventory.mjs';
 import { mergeLcov } from './coverage-crates.mjs';
 const insist = (ok, message) => { if (!ok) throw new Error(message); };
 const text = value => typeof value === 'string' && value.trim().length > 0;
-export function validateScope(scope, source) {
-  insist(scope.version === 1 && scope.sourceDigest === source.sourceDigest, 'Scope source digest is stale');
+// The scope's structure is checked on every pull request. `hashes` also
+// checks each reviewed range against its file's current SHA-256: that
+// changes with every edit to the file, so it runs on the release path
+// (coverage.yml, ORDO_WEB_COVERAGE_HASHES=1) and when a report is made.
+export function validateScope(scope, source, { hashes = false } = {}) {
+  insist(scope.version === 2, 'Scope version must be 2 (ids name file, kind and expression)');
   insist(Array.isArray(scope.ranges) && Array.isArray(scope.entries), 'Scope requires ranges and entries');
   const files = new Map(source.files.map(f => [f.file, f.sha256]));
   const ids = new Set(source.entries.map(e => e.id)), seen = new Set();
@@ -21,8 +25,10 @@ export function validateScope(scope, source) {
   }
   const occupied = new Set();
   for (const r of scope.ranges) {
-    insist(files.get(r.file) === r.sha256, `Stale or unknown range: ${r.file}`);
-    insist(Number.isInteger(r.start) && Number.isInteger(r.end) && r.start > 0 && r.end >= r.start && r.end <= source.files.find(f => f.file === r.file).lines, 'Invalid source range');
+    insist(files.has(r.file), `Unknown range file: ${r.file}`);
+    if (hashes) insist(files.get(r.file) === r.sha256, `Stale range: ${r.file} changed since it was reviewed`);
+    insist(Number.isInteger(r.start) && Number.isInteger(r.end) && r.start > 0 && r.end >= r.start, 'Invalid source range');
+    if (hashes) insist(r.end <= source.files.find(f => f.file === r.file).lines, 'Invalid source range: past the end of the file');
     insist(['reachable', 'non-web', 'invariant'].includes(r.classification), 'Invalid range classification');
     insist(text(r.evidence) && text(r.reviewedBy), 'Range needs reachability/exclusion evidence and reviewer');
     for (let n = r.start; n <= r.end; n++) {
@@ -51,7 +57,7 @@ export function lcovLines(reports) {
   return files;
 }
 export function summarize(source, scope, reports) {
-  validateScope(scope, source);
+  validateScope(scope, source, { hashes: true });
   const files = lcovLines(reports), known = new Set(source.files.map(f => f.file));
   const groups = { reachable: { lines: 0, hit: 0 }, unresolved: { lines: 0, hit: 0 }, excluded: { lines: 0, hit: 0 } };
   const gaps = [];

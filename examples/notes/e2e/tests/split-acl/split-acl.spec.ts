@@ -22,8 +22,8 @@
  * no access rows (every star unreadable, an empty `starGrants`), grants of
  * another level or member, or a grant missing after the second move.
  *
- * It stores 0.3.17 to 0.3.19, above `fill-fn`'s 0.3.16 and below
- * `branch`'s 0.5.x, so it runs between them. Chromium only.
+ * It stores 3 versions from `nextVersion`, so it runs after `fill-fn`
+ * in the `merge` group. Chromium only.
  */
 
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -32,14 +32,15 @@ import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, servingVersion, signedIn, stack } from '../support.js';
+import { addNote, applyProgram, bump, ensureServing, nextVersion, servingVersion, signedIn, stack } from '../support.js';
 import { holds, openV2 } from '../evolve/moves.js';
 
 test.describe.configure({ mode: 'serial' });
 
-const SHORT = '0.3.17';
-const SHIFTED = '0.3.18';
-const TO = '0.3.19';
+// The 3 versions this flow stores, in a row from nextVersion, set as it runs.
+let SHORT = '';
+let SHIFTED = '';
+let TO = '';
 
 /** Notes v3 at `version` with `starred` split off into `stars`, which declares `acl (ladder)`. */
 function splitStarsAcl(version: string, ladder: string, sealed: boolean): string {
@@ -128,6 +129,9 @@ test('a split part with acl of its own starts with its whole grants, and a ladde
     applyProgram(stack().programV3);
   }
   const from = servingVersion() ?? '';
+  SHORT = nextVersion('0.3');
+  SHIFTED = bump(SHORT, 1);
+  TO = bump(SHORT, 2);
   const sealed = from === '0.3.4';
   const uma = await owner('Uma');
   const dev = await developer(browser);

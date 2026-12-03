@@ -1,8 +1,25 @@
 name: Example apps end-to-end
 
+# Owner ruling 2026-12-02: this suite runs only on the release path (a pull request to `main`, nightly,
+# by hand, `ci: full`). A pull request into `bleeding` runs no e2e, and a
+# push to `bleeding` runs only the notes evolution path (e2e.yml). The
+# `changes` job says so in the skipped run's summary.
+
 on:
   push:
     branches: [bleeding]
+    # A push of docs alone starts nothing, so it never cancels a code run
+    # (owner ruling 2026-12-02). PUSH_PATHS_IGNORE in scripts/ci-affected.mjs
+    # is the one list; its tests check this copy.
+    paths-ignore:
+      - 'docs/**'
+      - 'review/**'
+      - 'security/**'
+      - 'site-animations/**'
+      - '.claude/**'
+      - '*.md'
+      - 'scripts/board.py'
+      - 'scripts/board-agrees.mjs'
   pull_request:
     branches: [main, bleeding]
   workflow_dispatch:
@@ -24,6 +41,9 @@ on:
         default: false
 
 env:
+  # Free space on / below which a job removes the runner's preinstalled
+  # SDKs (.github/actions/free-disk, owner ask 2026-12-02).
+  ORDO_MIN_FREE_GB: '50'
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -46,6 +66,8 @@ jobs:
     runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
+      e2e: ${{ steps.affected.outputs.e2e }}
+      e2e_note: ${{ steps.affected.outputs.e2e_note }}
       reached: ${{ steps.affected.outputs.marketing_site_e2e }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -55,7 +77,7 @@ jobs:
         with:
           node-version: '20'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.base_ref == 'bleeding'
       - name: What this change reaches
         id: affected
         env:
@@ -63,6 +85,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "${{ inputs.coverage }}" = true ]; then
             echo 'marketing_site_e2e=true' >> "$GITHUB_OUTPUT"
@@ -102,17 +126,18 @@ jobs:
       ORDO_PSQL: psql
 
     steps:
-      - name: Free disk space (hosted runners)
-        if: ${{ vars.ORDO_RUNNERS != 'k8s' }}
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af || true
-          df -h /
       - name: Not reached by this change
         if: env.REACHED != 'true'
-        run: echo "Not reached by this change (scripts/ci-affected.mjs). Nothing ran." | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          NOTE: ${{ needs.changes-marketing.outputs.e2e_note }}
+        run: echo "${NOTE:-Not reached by this change (scripts/ci-affected.mjs). Nothing ran.}" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: env.REACHED == 'true'
+      - name: Free disk space below the threshold (hosted runners)
+        if: ${{ env.REACHED == 'true' && vars.ORDO_RUNNERS != 'k8s' }}
+        uses: ./.github/actions/free-disk
+        with:
+          min-free-gb: ${{ env.ORDO_MIN_FREE_GB }}
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: env.REACHED == 'true'
@@ -255,6 +280,8 @@ jobs:
     runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
+      e2e: ${{ steps.affected.outputs.e2e }}
+      e2e_note: ${{ steps.affected.outputs.e2e_note }}
       reached: ${{ steps.affected.outputs.teamspace_e2e }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -264,7 +291,7 @@ jobs:
         with:
           node-version: '20'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.base_ref == 'bleeding'
       - name: What this change reaches
         id: affected
         env:
@@ -272,6 +299,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "${{ inputs.coverage }}" = true ]; then
             echo 'teamspace_e2e=true' >> "$GITHUB_OUTPUT"
@@ -311,17 +340,18 @@ jobs:
       ORDO_PSQL: psql
 
     steps:
-      - name: Free disk space (hosted runners)
-        if: ${{ vars.ORDO_RUNNERS != 'k8s' }}
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af || true
-          df -h /
       - name: Not reached by this change
         if: env.REACHED != 'true'
-        run: echo "Not reached by this change (scripts/ci-affected.mjs). Nothing ran." | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          NOTE: ${{ needs.changes-teamspace.outputs.e2e_note }}
+        run: echo "${NOTE:-Not reached by this change (scripts/ci-affected.mjs). Nothing ran.}" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: env.REACHED == 'true'
+      - name: Free disk space below the threshold (hosted runners)
+        if: ${{ env.REACHED == 'true' && vars.ORDO_RUNNERS != 'k8s' }}
+        uses: ./.github/actions/free-disk
+        with:
+          min-free-gb: ${{ env.ORDO_MIN_FREE_GB }}
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: env.REACHED == 'true'

@@ -49,7 +49,7 @@
 import { expect, test } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { acceptInvitation, invitationFor, owner, sharedList } from '../people.js';
-import { addNote, applyProgram, ensureServing, noteInList, servingVersion, signedIn, stack, unique } from '../support.js';
+import { addNote, applyProgram, ensureServing, nextVersion, noteInList, servingVersion, signedIn, stack, unique } from '../support.js';
 import { holds, openV2, renamedTitle, retitle, watchTenant } from './moves.js';
 
 test.describe.configure({ mode: 'serial' });
@@ -68,7 +68,7 @@ test('a rollout moves 3 tenants through a rename under live writes, and a rollba
   }
   const from = servingVersion() ?? '';
   const sealed = from === '0.3.4';
-  const to = sealed ? '0.3.7' : '0.3.3';
+  const to = nextVersion('0.3');
   const people = await Promise.all(['Ann', 'Ben', 'Cat'].map((name) => owner(name)));
   const dev = await developer(browser);
   const ordo = (args: string[]) => {

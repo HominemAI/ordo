@@ -32,7 +32,7 @@
 import { expect, test } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, servingVersion, signedIn, stack, unique } from '../support.js';
+import { addNote, applyProgram, ensureServing, nextVersion, servingVersion, signedIn, stack, unique } from '../support.js';
 import { holds, openV2, renamedTitle, retitle, watchTenant } from './moves.js';
 
 test.describe.configure({ mode: 'serial' });
@@ -48,7 +48,7 @@ test('a rename on one tenant under live writes: nothing typed is lost, and a rev
   }
   const from = servingVersion() ?? '';
   const sealed = from === '0.3.4';
-  const to = sealed ? '0.3.6' : '0.3.2';
+  const to = nextVersion('0.3');
   const ada = await owner('Ada');
   const dev = await developer(browser);
   try {

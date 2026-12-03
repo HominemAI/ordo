@@ -43,7 +43,7 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { developerOfTwo, type TwoDeployments } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, servingVersion, stack, unique } from '../support.js';
+import { addNote, applyProgram, ensureServing, nextVersion, servingVersion, stack, unique } from '../support.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -108,7 +108,7 @@ test('production refuses a plan digest staging did not sign, and accepts the one
     applyProgram(stack().programV3);
   }
   const from = servingVersion() ?? '';
-  const to = from === '0.3.4' ? '0.3.5' : '0.3.3';
+  const to = nextVersion('0.3');
   const dir = from === '0.3.4' ? v3As(to, true, true, true) : v3As(to, false, true, false);
   const d = await developerOfTwo(browser, unique('Dev'), 'staging');
   dev = d;

@@ -1,4 +1,6 @@
-import { defineConfig, devices } from '@playwright/test';
+import { fileURLToPath } from 'node:url';
+import { defineConfig, devices, type PlaywrightTestConfig } from '@playwright/test';
+import { CHAIN, GROUPS, groupPorts } from './groups.mjs';
 
 // The throwaway stack (stack.sh) is Playwright's web server: it starts before
 // the first test and is stopped after the last. Locally, a stack already
@@ -18,12 +20,56 @@ import { defineConfig, devices } from '@playwright/test';
 //
 // E2E_TARGET picks the target. `throwaway` (the default) is the stack above.
 // `staging` is phase 2 and refused for now (tests/support.ts).
+// E2E_GROUP names one group of groups.mjs: only its projects, chained
+// inside the group alone, on a stack of its own (its own ports, database,
+// state folder, report and results). CI runs each group as a matrix job.
+// Without it every project runs on one stack, chained in the old order.
+const group = process.env['E2E_GROUP'] ? GROUPS.find((g) => g.name === process.env['E2E_GROUP']) : undefined;
+if (process.env['E2E_GROUP']) {
+  // groupPorts throws, naming the groups, when the name is not one.
+  const ports = groupPorts(process.env['E2E_GROUP']);
+  // Set here, so stack.sh and the test workers (which inherit this
+  // process's environment) see the same values. A value already set wins.
+  const here = fileURLToPath(new URL('.', import.meta.url));
+  const own: Record<string, string> = {
+    ...ports,
+    E2E_STATE: `${here}.stack-${group!.name}`,
+    E2E_PG_DB: `notes_e2e_${group!.name.replace(/-/g, '_')}`,
+    E2E_REPORT: `report-${group!.name}`,
+    E2E_OUTPUT: `test-results-${group!.name}`,
+  };
+  for (const [k, v] of Object.entries(own)) process.env[k] ??= v;
+}
 const page = `http://localhost:${process.env['E2E_PAGE_PORT'] ?? '5190'}`;
 const ci = !!process.env['CI'];
+const evolutionOnly = process.env['E2E_PATH'] === 'evolution';
 // The screenshot projects run in their own CI step, with their own report and
 // results, so they cannot overwrite or hide the main run's (docs/howto-e2e.md).
 const reportDir = process.env['E2E_REPORT'] ?? 'report';
 const outputDir = process.env['E2E_OUTPUT'] ?? 'test-results';
+
+/**
+ * What `name` waits for. In a group, the project before it in the group;
+ * a group's first project waits for nothing. With no group, the project
+ * before it in the whole chain, and `upgrade` waits for the browser
+ * projects (unless E2E_PATH=evolution).
+ */
+function after(name: string): string[] {
+  if (group) {
+    const i = group.projects.indexOf(name);
+    return group.parallel || i <= 0 ? [] : [group.projects[i - 1]!];
+  }
+  if (name === 'upgrade') return evolutionOnly ? [] : ['api', 'browser', 'phone', 'firefox', 'webkit'];
+  const i = CHAIN.indexOf(name);
+  return i <= 0 ? [] : [CHAIN[i - 1]!];
+}
+
+type Projects = NonNullable<PlaywrightTestConfig['projects']>;
+
+/** In a group, its projects and the screenshot projects (their own CI step); else all. */
+function inGroup(all: Projects): Projects {
+  return group ? all.filter((p) => group.projects.includes(p.name!) || p.name!.startsWith('screenshots')) : all;
+}
 
 export default defineConfig({
   testDir: 'tests',
@@ -61,7 +107,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
   },
-  projects: [
+  projects: inGroup([
     { name: 'api', testMatch: /api\/.*\.spec\.ts/ },
     // Chromium: the passkey flows (browser/) and the notes flows (ui/).
     { name: 'browser', testMatch: /(browser|ui)\/.*\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
@@ -78,10 +124,13 @@ export default defineConfig({
     // The upgrade check: v2 applied over a live v1. It changes the program for
     // the whole stack, so it depends on every other test project and runs last,
     // alone. Locally, `--project=upgrade --no-deps` runs it by itself.
+    // E2E_PATH=evolution (a push to bleeding, owner ruling 2026-12-02):
+    // it waits for nothing, so `--project=v3` runs the evolution path alone,
+    // upgrade then v2, evolve and v3, in order.
     {
       name: 'upgrade',
       testMatch: /upgrade\/.*\.spec\.ts/,
-      dependencies: ['api', 'browser', 'phone', 'firefox', 'webkit'],
+      dependencies: after('upgrade'),
       use: { ...devices['Desktop Chrome'] },
     },
     // What notes v2 adds after the upgrade: search, password links. It needs
@@ -90,7 +139,7 @@ export default defineConfig({
     {
       name: 'v2',
       testMatch: /v2\/.*\.spec\.ts/,
-      dependencies: ['upgrade'],
+      dependencies: after('v2'),
       use: { ...devices['Desktop Chrome'] },
     },
     // `ordo evolve` from v2 to v3 through the door, as a developer signed in
@@ -100,7 +149,7 @@ export default defineConfig({
     {
       name: 'evolve',
       testMatch: /evolve\/v2-to-v3\.spec\.ts/,
-      dependencies: ['v2'],
+      dependencies: after('evolve'),
       use: { ...devices['Desktop Chrome'] },
     },
     // Notes v3 over the running notes v2, with the page open (plan-versions.md,
@@ -109,7 +158,7 @@ export default defineConfig({
     {
       name: 'v3',
       testMatch: /v3\/.*\.spec\.ts/,
-      dependencies: ['evolve'],
+      dependencies: after('v3'),
       use: { ...devices['Desktop Chrome'] },
     },
     // The pre-checks of `ordo evolve` over bad data in a tenant (increment 9),
@@ -122,13 +171,13 @@ export default defineConfig({
     {
       name: 'restore',
       testMatch: /restore\/.*\.spec\.ts/,
-      dependencies: ['v3'],
+      dependencies: after('restore'),
       use: { ...devices['Desktop Chrome'] },
     },
     {
       name: 'evolve-checks',
       testMatch: /evolve\/prechecks\.spec\.ts/,
-      dependencies: ['restore'],
+      dependencies: after('evolve-checks'),
       use: { ...devices['Desktop Chrome'] },
     },
     // attachments.size, orphaned by v3: exported, erased, then pruned
@@ -136,7 +185,7 @@ export default defineConfig({
     {
       name: 'orphans',
       testMatch: /orphans\/.*\.spec\.ts/,
-      dependencies: ['evolve-checks'],
+      dependencies: after('orphans'),
       use: { ...devices['Desktop Chrome'] },
     },
     // A staging clone of a production tenant (plan-versions.md increment 12),
@@ -146,7 +195,7 @@ export default defineConfig({
     {
       name: 'clone',
       testMatch: /clone\/.*\.spec\.ts/,
-      dependencies: ['orphans'],
+      dependencies: after('clone'),
       use: { ...devices['Desktop Chrome'] },
     },
     // notes.body sealed on live data (plan-versions.md increment 13), from
@@ -155,7 +204,7 @@ export default defineConfig({
     {
       name: 'seal',
       testMatch: /seal\/.*\.spec\.ts/,
-      dependencies: ['clone'],
+      dependencies: after('seal'),
       use: { ...devices['Desktop Chrome'] },
     },
     // The signed rehearsal (plan-versions.md increment 12b): staging
@@ -165,7 +214,7 @@ export default defineConfig({
     {
       name: 'rehearsal',
       testMatch: /rehearsal\/.*\.spec\.ts/,
-      dependencies: ['seal'],
+      dependencies: after('rehearsal'),
       use: { ...devices['Desktop Chrome'] },
     },
     // A rename on one tenant under live writes (plan-versions.md, increment
@@ -176,7 +225,7 @@ export default defineConfig({
     {
       name: 'moves',
       testMatch: /evolve\/dual-writes\.spec\.ts/,
-      dependencies: ['rehearsal'],
+      dependencies: after('moves'),
       use: { ...devices['Desktop Chrome'] },
     },
     // A rename on 3 tenants moved by a rollout, and a rollback in the soak
@@ -186,7 +235,7 @@ export default defineConfig({
     {
       name: 'rollout-moves',
       testMatch: /evolve\/every-tenant\.spec\.ts/,
-      dependencies: ['moves'],
+      dependencies: after('rollout-moves'),
       use: { ...devices['Desktop Chrome'] },
     },
     // A `--fill` backfill on one tenant under live writes (plan-versions.md
@@ -197,7 +246,7 @@ export default defineConfig({
     {
       name: 'fill',
       testMatch: /evolve\/fill\.spec\.ts/,
-      dependencies: ['rollout-moves'],
+      dependencies: after('fill'),
       use: { ...devices['Desktop Chrome'] },
     },
     // Notes v3 splits a field (plan-versions.md, increment 15b): the
@@ -207,7 +256,7 @@ export default defineConfig({
     {
       name: 'split',
       testMatch: /evolve\/split\.spec\.ts/,
-      dependencies: ['fill'],
+      dependencies: after('split'),
       use: { ...devices['Desktop Chrome'] },
     },
     // Notes v3 splits an entity (plan-versions.md, increment 15c): the
@@ -217,7 +266,7 @@ export default defineConfig({
     {
       name: 'entity-split',
       testMatch: /evolve\/entity-split\.spec\.ts/,
-      dependencies: ['split'],
+      dependencies: after('entity-split'),
       use: { ...devices['Desktop Chrome'] },
     },
     // Notes v3 merges an entity (plan-versions.md, increment 15d): labels
@@ -229,7 +278,7 @@ export default defineConfig({
     {
       name: 'entity-merge',
       testMatch: /evolve\/entity-merge\.spec\.ts/,
-      dependencies: ['entity-split'],
+      dependencies: after('entity-merge'),
       use: { ...devices['Desktop Chrome'] },
     },
     // A backfill function that fails on one row (owner ruling 2026-11-30):
@@ -240,18 +289,18 @@ export default defineConfig({
     {
       name: 'fill-fn',
       testMatch: /evolve\/fill-fn\.spec\.ts/,
-      dependencies: ['entity-merge'],
+      dependencies: after('fill-fn'),
       use: { ...devices['Desktop Chrome'] },
     },
     // A split part with `acl` of its own starts with the grants of its
     // whole (plan-versions.md, increment 15c), and a ladder that differs
-    // is refused. It stores 0.3.17 to 0.3.19, above `fill-fn`'s 0.3.16 and
-    // below `branch`'s 0.5.x, so it runs between them. Locally,
+    // is refused. It takes its 3 versions from `nextVersion`, so it runs after
+    // `fill-fn` in the `merge` group. Locally,
     // `--project=split-acl --no-deps`.
     {
       name: 'split-acl',
       testMatch: /split-acl\/.*\.spec\.ts/,
-      dependencies: ['fill-fn'],
+      dependencies: after('split-acl'),
       use: { ...devices['Desktop Chrome'] },
     },
     // Dev branches as tenants on their own version (plan-versions.md
@@ -261,7 +310,7 @@ export default defineConfig({
     {
       name: 'branch',
       testMatch: /branch\/.*\.spec\.ts/,
-      dependencies: ['split-acl'],
+      dependencies: after('branch'),
       use: { ...devices['Desktop Chrome'] },
     },
     // Tenant builds (plan-versions.md increment 16): a beta tenant serves the
@@ -272,7 +321,7 @@ export default defineConfig({
     {
       name: 'tenant-build',
       testMatch: /tenant-build\/.*\.spec\.ts/,
-      dependencies: ['branch'],
+      dependencies: after('tenant-build'),
       use: { ...devices['Desktop Chrome'] },
     },
     // A version that drops a `public` field (plan-versions.md §2.7): the public
@@ -282,7 +331,7 @@ export default defineConfig({
     {
       name: 'public-drop',
       testMatch: /public-drop\/.*\.spec\.ts/,
-      dependencies: ['tenant-build'],
+      dependencies: after('public-drop'),
       use: { ...devices['Desktop Chrome'] },
     },
     {
@@ -303,7 +352,7 @@ export default defineConfig({
       testMatch: /screenshots\/phone\.spec\.ts/,
       use: { ...devices['Pixel 7'], locale: 'en-US', timezoneId: 'UTC', colorScheme: 'light', reducedMotion: 'reduce' },
     },
-  ],
+  ]),
   webServer:
     (process.env['E2E_TARGET'] ?? 'throwaway') === 'throwaway'
       ? {

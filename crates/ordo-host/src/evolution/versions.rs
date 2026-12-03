@@ -1871,7 +1871,7 @@ pub enum VersionRefusal {
     /// move could land: the change is refused, naming the active version.
     MinimumAboveActive { minimum: String, active: String },
     /// A production deployment pins only a version that arrived through the
-    /// promotion gate (`crate::promotion`). The text says which, and the
+    /// promotion gate (`crate::evolution::promotion`). The text says which, and the
     /// command that promotes it.
     NotPromoted(String),
     /// **One deployment-wide rollout at a time** (ruled 2026-11-23, Q3):
@@ -2788,12 +2788,12 @@ impl<'a> Versions<'a> {
     /// Every tenant moves, a tenant `versions.new_tenant` started elsewhere
     /// included, because rollouts do not exist yet (increment 10).
     /// **A production deployment pins only what arrived through the
-    /// promotion gate** ([`crate::promotion::require_arrival`]).
+    /// promotion gate** ([`crate::evolution::promotion::require_arrival`]).
     pub async fn require_arrival(&self, version: &str) -> Result<(), VersionRefusal> {
-        crate::promotion::require_arrival(self.pool, version)
+        crate::evolution::promotion::require_arrival(self.pool, version)
             .await
             .map_err(|e| match e {
-                crate::promotion::PromotionRefusal::Store(p) => VersionRefusal::Store(p),
+                crate::evolution::promotion::PromotionRefusal::Store(p) => VersionRefusal::Store(p),
                 other => VersionRefusal::NotPromoted(other.to_string()),
             })
     }

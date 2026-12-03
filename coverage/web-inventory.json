@@ -206,6 +206,7 @@
     "crates/ordo-host/src/backups.rs",
     "crates/ordo-host/src/blob.rs",
     "crates/ordo-host/src/boot_record.rs",
+    "crates/ordo-host/src/branch_ops.rs",
     "crates/ordo-host/src/bucket_ops.rs",
     "crates/ordo-host/src/ceremonies.rs",
     "crates/ordo-host/src/consent.rs",
@@ -224,6 +225,7 @@
     "crates/ordo-host/src/directory.rs",
     "crates/ordo-host/src/email_code.rs",
     "crates/ordo-host/src/enrolment.rs",
+    "crates/ordo-host/src/evolution/apply_refused.rs",
     "crates/ordo-host/src/evolution/backfill.rs",
     "crates/ordo-host/src/evolution/branches.rs",
     "crates/ordo-host/src/evolution/change_lock.rs",
@@ -292,6 +294,7 @@
     "crates/ordo-host/src/presence.rs",
     "crates/ordo-host/src/principal_directory.rs",
     "crates/ordo-host/src/profile_ops.rs",
+    "crates/ordo-host/src/promotion_ops.rs",
     "crates/ordo-host/src/provision.rs",
     "crates/ordo-host/src/proxy.rs",
     "crates/ordo-host/src/public.rs",
@@ -2399,6 +2402,34 @@
     },
     {
       "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/branch_ops.rs",
+      "expression": "std.deployment.branches",
+      "symbol": "BRANCHES",
+      "id": "crates/ordo-host/src/branch_ops.rs:operation-candidate:std.deployment.branches"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/branch_ops.rs",
+      "expression": "std.deployment.deleteBranch",
+      "symbol": "DELETE_BRANCH",
+      "id": "crates/ordo-host/src/branch_ops.rs:operation-candidate:std.deployment.deleteBranch"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/branch_ops.rs",
+      "expression": "std.deployment.setBranchSetting",
+      "symbol": "SET_SETTING",
+      "id": "crates/ordo-host/src/branch_ops.rs:operation-candidate:std.deployment.setBranchSetting"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/branch_ops.rs",
+      "expression": "std.deployment.apply --branch",
+      "symbol": "BRANCH_OP_LABEL",
+      "id": "crates/ordo-host/src/branch_ops.rs:operation-candidate:std.deployment.apply --branch"
+    },
+    {
+      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/bucket_ops.rs",
       "expression": "std.space.attachBucket",
       "symbol": "ATTACH_BUCKET",
@@ -2648,34 +2679,6 @@
       "expression": "std.deployment.setPromotionSetting",
       "symbol": "SET_PROMOTION_SETTING",
       "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.setPromotionSetting"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/branches.rs",
-      "expression": "std.deployment.branches",
-      "symbol": "BRANCHES",
-      "id": "crates/ordo-host/src/evolution/branches.rs:operation-candidate:std.deployment.branches"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/branches.rs",
-      "expression": "std.deployment.deleteBranch",
-      "symbol": "DELETE_BRANCH",
-      "id": "crates/ordo-host/src/evolution/branches.rs:operation-candidate:std.deployment.deleteBranch"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/branches.rs",
-      "expression": "std.deployment.setBranchSetting",
-      "symbol": "SET_SETTING",
-      "id": "crates/ordo-host/src/evolution/branches.rs:operation-candidate:std.deployment.setBranchSetting"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/branches.rs",
-      "expression": "std.deployment.apply --branch",
-      "symbol": "BRANCH_OP_LABEL",
-      "id": "crates/ordo-host/src/evolution/branches.rs:operation-candidate:std.deployment.apply --branch"
     },
     {
       "kind": "operation-candidate",

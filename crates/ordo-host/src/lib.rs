@@ -57,6 +57,7 @@ pub mod auth;
 pub mod backups;
 pub mod blob;
 pub mod boot_record;
+pub mod branch_ops;
 pub mod bucket_ops;
 pub mod ceremonies;
 pub mod consent;
@@ -112,6 +113,7 @@ pub mod platform_ops;
 pub mod presence;
 pub mod principal_directory;
 pub mod profile_ops;
+pub mod promotion_ops;
 pub mod provision;
 pub mod proxy;
 pub mod public;
@@ -163,12 +165,25 @@ pub mod workers;
 // Evolution moved under `evolution/` (plan-host-split.md, "Evolution");
 // the old paths stay so no caller changes.
 pub use evolution::{
-    backfill, branches, change_lock, clones, deployment_ops, dual_writes, environments,
+    apply_refused, backfill, change_lock, clones, deployment_ops, dual_writes, environments,
     every_tenant, evolve, evolve_settings, grant_kills, input_caps, orphan_ops, precheck,
-    prev_offer, promotion, rehearsals, revoked_moves, rollout_strategies, rollouts, schema_apply,
-    step_door, tenant_builds, tenants, version_removal, versions, versions_diff, window_ops,
-    windows,
+    prev_offer, rehearsals, revoked_moves, rollout_strategies, rollouts, schema_apply, step_door,
+    tenant_builds, tenants, version_removal, versions, versions_diff, window_ops, windows,
 };
+
+/// The branches: the record in evolution, the ops in the host
+/// (`branch_ops`). One path for both, so no caller changes.
+pub mod branches {
+    pub use crate::branch_ops::*;
+    pub use crate::evolution::branches::*;
+}
+
+/// The promotion gate: the gate in evolution, the op in the host
+/// (`promotion_ops`). One path for both, so no caller changes.
+pub mod promotion {
+    pub use crate::evolution::promotion::*;
+    pub use crate::promotion_ops::*;
+}
 
 use std::sync::Arc;
 

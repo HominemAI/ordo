@@ -43,7 +43,7 @@
 //! The clone carries its version's source identity. Staging finds the
 //! version it holds with that identity and pins the clone to it. A version
 //! staging does not hold comes down with the clone through the promotion
-//! gate ([`crate::promotion::arrive_with_clone`]): read from production as
+//! gate ([`crate::evolution::promotion::arrive_with_clone`]): read from production as
 //! the same person, checked, compiled and gated as a promotion is, stored
 //! and never activated, and recorded in `$promotions` as a clone.
 
@@ -252,7 +252,7 @@ pub enum CloneRefusal {
     Version {
         version: String,
         from: String,
-        refusal: Box<crate::promotion::PromotionRefusal>,
+        refusal: Box<crate::evolution::promotion::PromotionRefusal>,
     },
     /// A setting that does not exist, or a value it does not take.
     Setting(String),
@@ -359,7 +359,7 @@ impl CloneRefusal {
             CloneRefusal::Source { error, .. } => error.retryable(),
             CloneRefusal::Version { refusal, .. } => matches!(
                 refusal.as_ref(),
-                crate::promotion::PromotionRefusal::Store(_)
+                crate::evolution::promotion::PromotionRefusal::Store(_)
             ),
             CloneRefusal::Store(_) => true,
             _ => false,
@@ -1524,12 +1524,12 @@ pub async fn clone_in(
     let local = match version_here(pool, &out.source_id).await? {
         Some(local) => local,
         None => {
-            let p = crate::promotion::arrive_with_clone(
+            let p = crate::evolution::promotion::arrive_with_clone(
                 pool,
                 pools,
                 &from,
                 &out.version,
-                &crate::promotion::SourceCredential::Person {
+                &crate::evolution::promotion::SourceCredential::Person {
                     token: req.token.to_string(),
                 },
                 &format!("with the clone of {}: {reason}", out.tenant),
@@ -1858,7 +1858,7 @@ pub async fn clones(pool: &Pool) -> Result<Vec<CloneRecord>, CloneRefusal> {
 /// Held in memory, because the door's check is synchronous. Loaded at boot
 /// and after every clone ([`CloneAccess::refresh`]).
 ///
-/// **Dev branch tenants are opened the same way** (`crate::branches`,
+/// **Dev branch tenants are opened the same way** (`crate::evolution::branches`,
 /// increment 5): a deployment admin of dev opens one as its founding owner,
 /// the person who first applied it. `clone.readers` does not reach them.
 #[derive(Debug, Default)]
@@ -1881,7 +1881,7 @@ impl CloneAccess {
             .map(|c| (c.space, c.opens_as))
             .collect();
         let readers = settings(pool).await?.readers;
-        let branches: BTreeMap<String, String> = crate::branches::list(pool)
+        let branches: BTreeMap<String, String> = crate::evolution::branches::list(pool)
             .await
             .map_err(|e| CloneRefusal::Data(format!("the branches could not be read: {e}")))?
             .into_iter()

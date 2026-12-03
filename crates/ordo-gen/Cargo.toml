@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ordo]
+layer = "language"
+
 [dependencies]
 # The closed language tables. This crate exists to be their *second* reader,
 # so it depends on the producer and never restates one.

@@ -11,6 +11,10 @@ description = "Runs a backend function: wasmtime, a fresh instance per call, lim
 # `crates/ordo-fn-js` by `scripts/build-fn-engine.sh` and committed at
 # `engine/ordo_fn_js.wasm`, the way `crates/ordo-wasm/demo.html` is, so a
 # workspace build needs no wasm toolchain.
+
+[package.metadata.ordo]
+layer = "service"
+
 [dependencies]
 # Only what a host for one JS engine needs. No `cache` (it pulls a disk cache
 # and its config parser), no `component-model`, no WASI: the guest gets nine

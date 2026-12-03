@@ -9,6 +9,9 @@ license.workspace = true
 # split out of `ordo-host` (`docs/plan-host-split.md`). It must never depend
 # on `ordo-host`; what it needs from the host comes through `ordo-exec`.
 
+[package.metadata.ordo]
+layer = "service"
+
 [dependencies]
 ordo-egress = { path = "../ordo-egress" }
 ordo-exec = { path = "../ordo-exec" }

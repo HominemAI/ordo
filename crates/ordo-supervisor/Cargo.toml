@@ -9,6 +9,9 @@ license.workspace = true
 # deployment as siblings, each as its own unix user. It was the console's
 # `supervisor/` module; the console no longer runs the thing it manages.
 
+[package.metadata.ordo]
+layer = "service"
+
 [[bin]]
 name = "ordo-supervisor"
 path = "src/main.rs"

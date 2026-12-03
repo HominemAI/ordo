@@ -8,6 +8,10 @@ license.workspace = true
 # `<NAME>` (console step 2b). Every crate that reads a key, a password or a
 # token from the deployment's environment reads it here, so each one takes
 # the file form the same way. No dependencies.
+
+[package.metadata.ordo]
+layer = "foundation"
+
 [dependencies]
 
 [lints]

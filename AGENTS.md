@@ -61,6 +61,21 @@ limits, the marks, the work states and what each command costs.
     goes in the layer it belongs to (carry out, logistics, operations), not
     beside its caller. A type is named for what it is, not for its first
     user. A PR description names anything it found duplicated and left.
+12. **Every crate states its layer, and none reaches up** (owner,
+    2026-12-03). The layers, lowest first, are in the root `Cargo.toml`
+    (`workspace.metadata.ordo.layers`): foundation, language, service,
+    host, tool. A crate's own `Cargo.toml` carries
+    `[package.metadata.ordo] layer = "..."`, and it depends on its own
+    layer and lower ones. `node scripts/layers.mjs` checks it in under a
+    second, in `pre-push.sh` and CI, and its refusal says what to add.
+    - **Move first, interface last.** Code that a lower crate needs moves
+      down. An interface (the lower crate defines it, the higher one
+      implements it) is for what truly lives higher: live state, wiring.
+      Too many interfaces is as bad as none.
+    - **An exception is stated with its reason**, beside the layer:
+      `up = { "ordo-x" = "why" }`. Tests and build scripts may reach up.
+    - **A unit being split out** lists its cycles in the root `Cargo.toml`
+      (`workspace.metadata.ordo.units`). The list only shrinks.
 
 ## Web and design work
 

@@ -45,7 +45,7 @@ report() {
 
 TOTAL=0
 FREED=0
-default="${TMPDIR:-/tmp}/ordo-conformance-pgdata"
+default="$HOME/.ordo-pg/default"
 if [ -d "$default" ]; then
   read -r state kib _ < <(report "$default")
   echo "  $(human "$kib")  $state  $default  (the default cluster; kept)"
@@ -54,6 +54,8 @@ fi
 for dir in "$HOME"/.ordo-pg/*/; do
   [ -d "$dir" ] || continue
   dir="${dir%/}"
+  # The default cluster is reported above and never removed.
+  [ "$dir" = "$default" ] && continue
   read -r state kib _ < <(report "$dir")
   TOTAL=$((TOTAL + kib))
   if [ "$state" = stopped ] && [ "$REMOVE" = 1 ]; then

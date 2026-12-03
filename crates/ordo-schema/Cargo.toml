@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ordo]
+layer = "language"
+
 [dependencies]
 ordo-commandlog = { path = "../ordo-commandlog" }
 ordo-syntax = { path = "../ordo-syntax" }

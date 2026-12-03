@@ -35,6 +35,28 @@ members = [
 # `scripts/build-wasm.sh`. See its manifest for the full reasoning.
 exclude = ["crates/ordo-wasm"]
 
+# The layers, lowest first (AGENTS.md rule 12; `scripts/layers.mjs`). Each
+# crate states its own in `[package.metadata.ordo] layer`. A crate depends
+# on its own layer and lower ones, never a higher one.
+#
+# - foundation: knows nothing of a program (settings, faults, keys, the log)
+# - language:   the definition file, from text to a plan
+# - service:    one job each, over the language (the store, mail, identity)
+# - host:       a running server, wiring services together
+# - tool:       what a developer runs
+[workspace.metadata.ordo]
+layers = ["foundation", "language", "service", "host", "tool"]
+
+# A unit being taken out of a crate (`docs/plan-host-split.md`). `cycles`
+# is every module the unit names that names it back. It may only shrink.
+[[workspace.metadata.ordo.units]]
+crate = "ordo-host"
+dir = "src/evolution"
+cycles = [
+  "apply_op", "backups", "deploy", "functions", "mail", "pause",
+  "platform_ops", "reap_op", "release_check", "sinks", "spaces", "tenant_ops",
+]
+
 [workspace.package]
 edition = "2021"
 # A release sets this and `RELEASE_DATE` in crates/ordo-plan/src/edition.rs

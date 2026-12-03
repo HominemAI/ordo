@@ -8,6 +8,9 @@ license.workspace = true
 # (`docs/plan-console.md`, checklist item 18o). Step 1a is the server, the
 # store and sign-in; step 1b adds the page it serves and the image.
 
+[package.metadata.ordo]
+layer = "host"
+
 [[bin]]
 name = "ordo-console"
 path = "src/main.rs"

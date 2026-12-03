@@ -187,8 +187,16 @@ pub const FUNCTION_RETRIES_SETTING: &str = "backfill.function_retries";
 /// The wait before the first of those, doubled before each next (default
 /// 1 second).
 pub const FUNCTION_BACKOFF_SETTING: &str = "backfill.function_backoff";
+/// **The longest a move with a backfill function holds the tenant's
+/// writes at its switch** (owner ruling 2026-12-02, board task
+/// `backfill-functions-the-10-choices-left` ask 5; default 10 seconds).
+/// The hold lets a last catch-up fill the rows written since the one
+/// before, so the new version never serves an empty required field. Past
+/// it the switch is abandoned, the writes are released and the tenant
+/// stays on the version before (`switch_hold_exceeded`).
+pub const SWITCH_HOLD_MAX_SETTING: &str = "backfill.switch_hold_max";
 
-pub const SETTINGS: [&str; 9] = [
+pub const SETTINGS: [&str; 10] = [
     CHUNK_ROWS_SETTING,
     CHUNK_TIMEOUT_SETTING,
     MAX_ATTEMPTS_SETTING,
@@ -198,6 +206,7 @@ pub const SETTINGS: [&str; 9] = [
     MAX_FAILED_ROWS_SETTING,
     FUNCTION_RETRIES_SETTING,
     FUNCTION_BACKOFF_SETTING,
+    SWITCH_HOLD_MAX_SETTING,
 ];
 
 /// The most rows one run may list before it stops.
@@ -206,6 +215,9 @@ pub const MAX_FAILED_ROWS: u32 = 10_000;
 pub const MAX_FUNCTION_RETRIES: u32 = 20;
 /// The longest first wait before a retry, in seconds.
 pub const MAX_FUNCTION_BACKOFF: i64 = 600;
+/// The longest hold at a switch `backfill.switch_hold_max` takes, in
+/// seconds.
+pub const MAX_SWITCH_HOLD: i64 = 600;
 
 /// The most moves a turn runs at once, and the most in one database.
 pub const MAX_CONCURRENCY: u32 = 64;
@@ -283,6 +295,13 @@ pub fn check_setting(
                 MAX_FUNCTION_BACKOFF / 60
             ))),
         },
+        SWITCH_HOLD_MAX_SETTING => match crate::windows::parse_length(v) {
+            Ok(n) if (1..=MAX_SWITCH_HOLD).contains(&n) => Ok(Some(n.to_string())),
+            _ => Err(bad(&format!(
+                "it is a length from 1 second to {} minutes, like `10s` or `1m`",
+                MAX_SWITCH_HOLD / 60
+            ))),
+        },
         _ => Err(bad(&format!(
             "there is no such backfill setting; there are {}",
             SETTINGS.join(", ")
@@ -317,6 +336,9 @@ pub struct BackfillSettings {
     /// `backfill.function_backoff`: the wait before the first retry,
     /// doubled before each next.
     pub function_backoff: Duration,
+    /// `backfill.switch_hold_max`: the longest a function move holds the
+    /// tenant's writes at its switch.
+    pub switch_hold_max: Duration,
 }
 
 impl Default for BackfillSettings {
@@ -331,6 +353,7 @@ impl Default for BackfillSettings {
             max_failed_rows: 20,
             function_retries: 3,
             function_backoff: Duration::from_secs(1),
+            switch_hold_max: Duration::from_secs(10),
         }
     }
 }
@@ -348,6 +371,7 @@ impl BackfillSettings {
             "maxFailedRows": self.max_failed_rows,
             "functionRetries": self.function_retries,
             "functionBackoff": self.function_backoff.as_secs(),
+            "switchHoldMax": self.switch_hold_max.as_secs(),
         })
     }
 
@@ -399,6 +423,11 @@ impl BackfillSettings {
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .map(|s| Duration::from_secs(s.min(MAX_FUNCTION_BACKOFF as u64)))
                     .unwrap_or(d.function_backoff)
+            }
+            SWITCH_HOLD_MAX_SETTING => {
+                self.switch_hold_max = n(value)
+                    .map(|s| Duration::from_secs(u64::from(s).min(MAX_SWITCH_HOLD as u64)))
+                    .unwrap_or(d.switch_hold_max)
             }
             _ => {}
         }

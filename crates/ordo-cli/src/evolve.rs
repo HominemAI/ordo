@@ -298,13 +298,15 @@ fn backfill_line(b: &serde_json::Value) -> String {
         // A function fill in a move (owner ruling 2026-11-30, ask 1): rows
         // written after the copy are filled at the catch-up after the
         // switch, which verifies it.
+        // The catch-up at the switch held the tenant's writes (owner
+        // ruling 2026-12-02, ask 5): how long, so the wait is seen.
+        let what = match (at, b["heldMs"].as_u64()) {
+            ("the copy", _) => "copied".to_string(),
+            (_, Some(ms)) => format!("caught up at the switch, writes held {ms} ms"),
+            _ => "caught up".to_string(),
+        };
         line.push_str(&format!(
-            "; {}, verified at the catch-up after the switch",
-            if at == "the copy" {
-                "copied"
-            } else {
-                "caught up"
-            }
+            "; {what}, verified at the catch-up after the switch"
         ));
     } else {
         line.push_str("; stopped at its budget, run the step again to resume from its cursor");

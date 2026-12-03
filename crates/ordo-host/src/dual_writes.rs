@@ -93,9 +93,14 @@
 //! before (the forward overlay sets it `NULL`), and the move's **catch-up**
 //! computes it again ([`catch_up`]): once before the switch while the
 //! version before still writes, and once after it, when it writes no more,
-//! with verify. No write is held. A row the function fails on is listed
-//! (build 1's list); the switch and the close wait while the list holds
-//! it. The function reads the row as the new version declares it, with a
+//! with verify. The fill holds no write. At the switch alone the tenant's
+//! writes are held ([`hold_writes`], owner ruling 2026-12-02, ask 5) while
+//! one more catch-up fills the rows written since the one before, so the
+//! new version never serves an empty required field. The hold is bounded
+//! by `backfill.switch_hold_max` (`switch_hold_exceeded`). A held write
+//! waits, then lands under the new version. A row the function fails on is
+//! listed (build 1's list); the switch and the close wait while the list
+//! holds it. The function reads the row as the new version declares it, with a
 //! split's old fields ([`function_entity`]).
 //!
 //! A split's or a merge's **reverse function** runs at a revert in the soak
@@ -314,8 +319,9 @@ async fn catch_up(
     to: &str,
     fills: &[(BackfillStep, ordo_schema::Entity)],
     ctx: &StepContext,
-    verify: bool,
+    at: CatchUp,
 ) -> Result<Vec<Value>, crate::backfill::BackfillRefusal> {
+    let verify = at == CatchUp::After;
     let settings = to_the_end(ctx);
     let mut reports = Vec::new();
     for (bf, entity) in fills {
@@ -337,7 +343,7 @@ async fn catch_up(
         let mut report = json!({
             "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
             "audit": bf.audit.as_str(), "progress": progress.to_json(),
-            "catchUp": if verify { "after the switch" } else { "before the switch" },
+            "catchUp": at.as_str(),
         });
         if verify {
             let verified = Box::pin(worker.verify_live_and_close()).await?;
@@ -352,6 +358,53 @@ async fn catch_up(
         reports.push(report);
     }
     Ok(reports)
+}
+
+/// Which of a move's catch-ups runs ([`catch_up`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchUp {
+    /// While the version before still writes, no write held.
+    Before,
+    /// At the switch, the tenant's writes held ([`hold_writes`]).
+    Held,
+    /// After the switch, verified.
+    After,
+}
+
+impl CatchUp {
+    fn as_str(self) -> &'static str {
+        match self {
+            CatchUp::Before => "before the switch",
+            CatchUp::Held => "at the switch, writes held",
+            CatchUp::After => "after the switch",
+        }
+    }
+}
+
+/// **Hold the tenant's writes for the switch** (owner ruling 2026-12-02,
+/// board task `backfill-functions-the-10-choices-left` ask 5): take
+/// `"$renames"` in `EXCLUSIVE` mode in the tenant's database. Every write
+/// takes it in `ROW SHARE` mode as its first statement
+/// (`ordo_exec::overlay::renames_in`), so this waits for the writes in
+/// flight to end and holds each new one at its first statement, before its
+/// snapshot, until the transaction ends. A function move runs only on a
+/// database of the tenant's own (`function_move_shared`), so only its
+/// writes wait. The backfill's own chunks do not take the lock and run.
+///
+/// The wait for the lock is bounded by `max` too. Ending the transaction,
+/// or dropping it, releases every write held.
+async fn hold_writes(
+    target: &Pool,
+    max: std::time::Duration,
+) -> Result<ordo_exec::TxConn, ordo_exec::PoolError> {
+    target.rows(ordo_exec::overlay::RENAMES_DDL).await?;
+    let tx = target.begin().await?;
+    let ms = max.as_millis().max(1);
+    tx.rows(&format!("SET LOCAL lock_timeout = {ms}")).await?;
+    tx.rows(&format!("SET LOCAL statement_timeout = {ms}"))
+        .await?;
+    tx.rows("LOCK TABLE \"$renames\" IN EXCLUSIVE MODE").await?;
+    Ok(tx)
 }
 
 /// Each fill's walk started over, so the next switch's catch-up reads
@@ -1230,7 +1283,7 @@ pub async fn run(
                 &plan.to,
                 &fills,
                 ctx,
-                false,
+                CatchUp::Before,
             ))
             .await
             .map_err(fail)?;
@@ -1279,6 +1332,91 @@ pub async fn run(
         land_uniques(&target, &overlay)
             .await
             .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, false))?;
+        // **The hold at the switch** (owner ruling 2026-12-02, ask 5): a
+        // row the version before wrote since the catch-up above is empty,
+        // and the new version must never serve it so. The tenant's writes
+        // wait, the last catch-up fills those rows, the pin moves, and the
+        // writes are released. Bounded by `backfill.switch_hold_max`:
+        // past it, or at a listed row, the writes are released and the
+        // tenant stays on the version before. The only write hold a move
+        // takes; the fill above held none (ask 1).
+        let hold = if fills.is_empty() {
+            None
+        } else {
+            let max = ctx.settings.switch_hold_max;
+            let started = std::time::Instant::now();
+            let exceeded = || {
+                cx.err(
+                    tenant,
+                    &plan.from,
+                    &plan.to,
+                    "switch_hold_exceeded",
+                    format!(
+                        "the switch held the tenant's writes for {}s, the most \
+                         `{}` allows, and the last catch-up had not ended. The writes \
+                         were released and the tenant serves `{}`. Run the move again \
+                         (`ordo evolve --tenant {tenant} --to {}`), or raise the bound \
+                         (`ordo versions set {} 30s --reason \"...\"`)",
+                        max.as_secs(),
+                        crate::backfill::SWITCH_HOLD_MAX_SETTING,
+                        plan.from,
+                        plan.to,
+                        crate::backfill::SWITCH_HOLD_MAX_SETTING,
+                    ),
+                    true,
+                )
+            };
+            let held = match hold_writes(&target, max).await {
+                Ok(tx) => tx,
+                Err(e)
+                    if e.is_lock_timeout()
+                        || matches!(e, ordo_exec::PoolError::StatementTimeout(_)) =>
+                {
+                    return Err(exceeded())
+                }
+                Err(e) => {
+                    return Err(cx.err(
+                        tenant,
+                        &plan.from,
+                        &plan.to,
+                        "store_failed",
+                        format!("holding the tenant's writes for the switch: {e}"),
+                        true,
+                    ))
+                }
+            };
+            let left = max.saturating_sub(started.elapsed());
+            let caught = tokio::time::timeout(
+                left,
+                Box::pin(catch_up(
+                    &target,
+                    &plan.digest,
+                    &plan.to,
+                    &fills,
+                    ctx,
+                    CatchUp::Held,
+                )),
+            )
+            .await;
+            match caught {
+                Ok(Ok(mut caught)) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    for r in &mut caught {
+                        r["heldMs"] = json!(ms);
+                    }
+                    reports.extend(caught);
+                }
+                Ok(Err(e)) => {
+                    let _ = held.rollback().await;
+                    return Err(fail(e));
+                }
+                Err(_) => {
+                    let _ = held.rollback().await;
+                    return Err(exceeded());
+                }
+            }
+            Some(held)
+        };
         // The switch (§2.1 step 5).
         let at = crate::runtime::now_secs();
         let until = at.saturating_add(soak).max(at);
@@ -1290,6 +1428,14 @@ pub async fn run(
             .map_err(EvolveRefusal::Store)?;
         let change = v.switch_dual_move(tenant, actor, at, until).await?;
         raise_fence(&target, tenant, change.epoch).await?;
+        // Released once the fence names the new pin: a write held under
+        // the version before is refused by the fence, and its node writes
+        // it again under the new version.
+        if let Some(held) = hold {
+            held.commit()
+                .await
+                .map_err(|e| EvolveRefusal::Store(format!("releasing the held writes: {e}")))?;
+        }
         cx.take(tenant).await;
         m.phase = MovePhase::Soaking;
         m.soak_until = until;
@@ -1309,20 +1455,27 @@ pub async fn run(
         // more, so every row it emptied is computed now and each fill is
         // verified. A listed row leaves the tenant soaking on the new
         // version, and the soak does not close while the list holds it.
-        let caught = Box::pin(catch_up(&target, &plan.digest, &plan.to, &fills, ctx, true))
-            .await
-            .map_err(|e| {
-                let soaking = format!(
-                    " The tenant serves `{}` in its soak, and the soak does not close while the \
+        let caught = Box::pin(catch_up(
+            &target,
+            &plan.digest,
+            &plan.to,
+            &fills,
+            ctx,
+            CatchUp::After,
+        ))
+        .await
+        .map_err(|e| {
+            let soaking = format!(
+                " The tenant serves `{}` in its soak, and the soak does not close while the \
                  list holds a row",
-                    plan.to
-                );
-                let mut err = fail(e);
-                if let EvolveRefusal::Run { why, .. } = &mut err {
-                    why.push_str(&soaking);
-                }
-                err
-            })?;
+                plan.to
+            );
+            let mut err = fail(e);
+            if let EvolveRefusal::Run { why, .. } = &mut err {
+                why.push_str(&soaking);
+            }
+            err
+        })?;
         reports.extend(caught);
     }
     Ok(Moved {
@@ -1620,23 +1773,30 @@ pub async fn close_with(
                 &default_ctx
             }
         };
-        Box::pin(catch_up(&target, &m.step, &m.to, &fills, ctx, true))
-            .await
-            .map_err(|e| {
-                cx.err(
-                    tenant,
-                    &m.from,
-                    &m.to,
-                    e.class(),
-                    format!(
-                        "{e} Nothing closed: the tenant keeps its soak on `{}` until the list \
+        Box::pin(catch_up(
+            &target,
+            &m.step,
+            &m.to,
+            &fills,
+            ctx,
+            CatchUp::After,
+        ))
+        .await
+        .map_err(|e| {
+            cx.err(
+                tenant,
+                &m.from,
+                &m.to,
+                e.class(),
+                format!(
+                    "{e} Nothing closed: the tenant keeps its soak on `{}` until the list \
                          is empty, then close it again (`ordo evolve --tenant {tenant} \
                          --close-soak`)",
-                        m.to
-                    ),
-                    e.transient(),
-                )
-            })?;
+                    m.to
+                ),
+                e.transient(),
+            )
+        })?;
     }
     // What waited for the close: each new column's `NOT NULL`. Y has
     // written every row since the switch, and the backfill every row before.

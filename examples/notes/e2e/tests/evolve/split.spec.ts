@@ -30,14 +30,15 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, servingVersion, signedIn, stack } from '../support.js';
+import { addNote, applyProgram, ensureServing, nextVersion, servingVersion, signedIn, stack } from '../support.js';
 import { holds, openV2, watchTenant } from './moves.js';
 
 test.describe.configure({ mode: 'serial' });
 
-const TO = '0.3.9';
+/** The version this flow stores (nextVersion), set as it starts. */
+let TO = '';
 
-/** Notes v3 at 0.3.9 with `title` split, made from v3's own file. */
+/** Notes v3 at TO with `title` split, made from v3's own file. */
 function splitTitle(sealed: boolean): string {
   const v3 = readFileSync(join(stack().programV3, 'notes.ordo'), 'utf8');
   const swaps: [string, string][] = [
@@ -76,6 +77,7 @@ test('notes v3 splits a field: the mapping is asked for, every note reads, and a
     applyProgram(stack().programV3);
   }
   const from = servingVersion() ?? '';
+  TO = nextVersion('0.3');
   const ivy = await owner('Ivy');
   const dev = await developer(browser);
   try {

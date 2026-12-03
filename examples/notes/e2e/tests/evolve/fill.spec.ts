@@ -33,7 +33,7 @@
 import { expect, test } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, servingVersion, signedIn, stack, unique } from '../support.js';
+import { addNote, applyProgram, ensureServing, nextVersion, servingVersion, signedIn, stack, unique } from '../support.js';
 import { filledExcerpt, holds, openV2, retitle, watchTenant } from './moves.js';
 
 test.describe.configure({ mode: 'serial' });
@@ -49,7 +49,7 @@ test('a fill on one tenant under live writes: every row ends filled, what was ty
   }
   const from = servingVersion() ?? '';
   const sealed = from === '0.3.4';
-  const to = '0.3.8';
+  const to = nextVersion('0.3');
   const fay = await owner('Fay');
   const dev = await developer(browser);
   const ordo = (args: string[]) => {

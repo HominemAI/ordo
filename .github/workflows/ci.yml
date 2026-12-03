@@ -215,10 +215,10 @@ jobs:
     # `.config/nextest.toml` caps the deployment-booting files at 4 at once
     # and names the files whose tests take turns.
     #
-    # `rest` is every crate's test files but ordo-host's, and the unit
-    # tests that need Postgres (DB_UNIT in scripts/ci-test-shard.sh). It
-    # also runs the once-only gates: format, clippy, the doc tests, the S3
-    # contract and the inventories. The `host` shards each take every 4th of ordo-host's
+    # `rest` and `rest 2` are every crate's test files but ordo-host's, and
+    # the unit tests that need Postgres (DB_UNIT in scripts/ci-test-shard.sh),
+    # split by measured time. `rest` also runs the once-only gates: format,
+    # clippy, the doc tests and the inventories; `rest 2` the S3 contract. The `host` shards each take every 4th of ordo-host's
     # integration tests, then notes_app's `connections_*` tests alone, one
     # at a time. fail-fast is off so every shard reports. The load and
     # stress tests (PERF in scripts/ci-test-shard.sh) run in `test (perf)`
@@ -238,7 +238,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [rest, host 1 4, host 2 4, host 3 4, host 4 4]
+        # `rest` and `rest 2` split the other crates' tests by measured time
+        # (owner ask 2026-12-02: no Rust job over about 12 minutes); the
+        # name `test (rest)` is kept for the required checks.
+        shard: [rest, rest 2, host 1 4, host 2 4, host 3 4, host 4 4]
 
     # The conformance harness executes planned SQL against a real server.
     # A run without one would silently degrade to compile-only coverage,
@@ -250,7 +253,7 @@ jobs:
     # of shared memory, and no durable commits. They are defined in
     # smg_infrastructure, gha-runner/ci-postgres.yaml.
     env:
-      REACHED: ${{ (matrix.shard == 'rest' && needs.changes.outputs.rest) || needs.changes.outputs.host }}
+      REACHED: ${{ (startsWith(matrix.shard, 'rest') && needs.changes.outputs.rest) || needs.changes.outputs.host }}
       ORDO_CI_CRATES: ${{ needs.changes.outputs.crates }}
       ORDO_CI_FILTER: ${{ needs.changes.outputs.test_filter }}
       ORDO_CI_TESTS_ONLY: ${{ needs.changes.outputs.tests_only }}
@@ -416,7 +419,7 @@ jobs:
         # run stops at the first failure, and everything after it goes
         # unreported. That hid all of ordo-exec, ordo-host and the corpus
         # behind one ordo-cli failure.
-        run: bash scripts/ci-test-shard.sh ${{ matrix.shard }}
+        run: bash scripts/ci-test-shard.sh ${{ matrix.shard == 'rest' && 'rest 1 2' || matrix.shard == 'rest 2' && 'rest 2 2' || matrix.shard }}
 
       # nextest runs no doc tests. They need no database.
       - name: Doc tests
@@ -432,11 +435,12 @@ jobs:
       # loopback. SeaweedFS reads its one access key from AWS_ACCESS_KEY_ID
       # and AWS_SECRET_ACCESS_KEY, so no config file is mounted.
       # After the suite, so a stand-in that will not start never blocks the
-      # Rust tests; `!cancelled()` runs it even when the suite failed.
+      # Rust tests; `!cancelled()` runs it even when the suite failed. In
+      # `rest 2`, which runs no once-only gates.
       # MinIO is not used: it left Docker Hub and quay.io refuses these
       # runners (run 39868104415 and its successor).
       - name: Start a local S3 (SeaweedFS) and create the bucket
-        if: ${{ env.REACHED == 'true' && !cancelled() && matrix.shard == 'rest' && needs.changes.outputs.s3 == 'true' }}
+        if: ${{ env.REACHED == 'true' && !cancelled() && matrix.shard == 'rest 2' && needs.changes.outputs.s3 == 'true' }}
         run: |
           docker run -d --name ordo-s3 -p 8333:8333 -p 9333:9333 \
             -e AWS_ACCESS_KEY_ID=ordo-ci-key \
@@ -472,7 +476,7 @@ jobs:
       # itself for a loopback endpoint, so no extra variable is needed.
       # `--no-tests fail`: a filter that matches nothing fails the step.
       - name: S3 contract
-        if: ${{ env.REACHED == 'true' && !cancelled() && matrix.shard == 'rest' && needs.changes.outputs.s3 == 'true' }}
+        if: ${{ env.REACHED == 'true' && !cancelled() && matrix.shard == 'rest 2' && needs.changes.outputs.s3 == 'true' }}
         env:
           ORDO_REQUIRE_S3_TESTS: '1'
           ORDO_BLOB_S3_ENDPOINT: http://localhost:8333

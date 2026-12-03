@@ -111,6 +111,12 @@ jobs:
       e2e_note: ${{ steps.affected.outputs.e2e_note }}
       notes_e2e: ${{ steps.affected.outputs.notes_e2e }}
       authz: ${{ steps.affected.outputs.authz }}
+      # How the notes e2e runs: `groups` (the release path, one matrix job
+      # per group of examples/notes/e2e/groups.mjs), `evolution` (a push to
+      # bleeding: the evolution path in one job), `chain` (coverage, or a
+      # manual run without browsers: every project on one stack, in one
+      # job) or `none`.
+      notes_mode: ${{ steps.mode.outputs.mode }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -136,11 +142,270 @@ jobs:
           else
             node scripts/ci-affected.mjs
           fi
+      - name: How the notes e2e runs
+        id: mode
+        env:
+          REACHED: ${{ steps.affected.outputs.notes_e2e }}
+          TIER: ${{ steps.affected.outputs.e2e }}
+          COVERAGE: ${{ inputs.coverage }}
+          BROWSER: ${{ inputs.browser }}
+        run: |
+          if [ "$REACHED" != true ]; then mode=none
+          elif [ "$TIER" = evolution ]; then mode=evolution
+          elif [ "$COVERAGE" = true ] || [ "$BROWSER" = false ]; then mode=chain
+          else mode=groups
+          fi
+          echo "notes e2e: $mode" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
-  throwaway:
-    name: notes e2e
+  # **The release path in groups** (owner ask 2026-12-02: the full notes
+  # e2e under about 10 minutes). One job builds the binaries; each group of
+  # examples/notes/e2e/groups.mjs then runs on a runner and a stack of its
+  # own, side by side. `notes e2e` below waits for them and fails when one
+  # did, so its check still covers the whole suite.
+  build:
+    name: notes e2e (build)
     needs: changes
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'workflow_dispatch' || inputs.target == 'throwaway') }}
+    runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      RUNS: ${{ needs.changes.outputs.notes_mode == 'groups' }}
+    steps:
+      - name: Not on this run
+        if: env.RUNS != 'true'
+        run: echo "The notes e2e runs in groups on the release path only (pull request to main, nightly, by hand, ci full). Nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.RUNS == 'true'
+      - name: Free disk space below the threshold (hosted runners)
+        if: ${{ env.RUNS == 'true' && vars.ORDO_RUNNERS != 'k8s' }}
+        uses: ./.github/actions/free-disk
+        with:
+          min-free-gb: ${{ env.ORDO_MIN_FREE_GB }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: env.RUNS == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.RUNS == 'true'
+        with:
+          shared-key: e2e-host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build ordo-host, ordo and the identity service
+        if: env.RUNS == 'true'
+        run: |
+          cargo build -p ordo-host -p ordo-cli -p ordo-identity-service
+          mkdir -p e2e-bin
+          cp target/debug/ordo target/debug/ordo-host target/debug/ordo-identity-service e2e-bin/
+      - name: Upload the binaries
+        if: env.RUNS == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: notes-e2e-bin
+          path: e2e-bin/
+          retention-days: 1
+          if-no-files-found: error
+
+  # One job per group (examples/notes/e2e/groups.mjs; ci-affected.test.mjs
+  # checks this list against it), plus `two-images`, the release-to-release
+  # case: the stack runs the previous Ordo release (built here from its
+  # tag) and swaps this build in under a signed-in person (tests/two-images).
+  # A run that is not the release path says so and passes.
+  groups:
+    name: notes e2e (${{ matrix.group }})
+    needs: [changes, build]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'workflow_dispatch' || inputs.target == 'throwaway') }}
+    runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [browsers, upgrade, evolve, orphans, seal, rollout, merge, tenant-build, public-drop, two-images]
+    services:
+      postgres:
+        image: ${{ needs.changes.outputs.notes_mode == 'groups' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_USER: ordo
+          POSTGRES_PASSWORD: ordo
+          POSTGRES_DB: postgres
+        ports: ['5432:5432']
+        options: >-
+          --shm-size=1g
+          --health-cmd "pg_isready -U ordo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RUNS: ${{ needs.changes.outputs.notes_mode == 'groups' }}
+      CI: '1'
+      ORDO_PG_HOST: localhost
+      ORDO_PG_PORT: '5432'
+      ORDO_PG_USER: ordo
+      ORDO_PG_PASSWORD: ordo
+      ORDO_PSQL: psql
+      GROUP: ${{ matrix.group }}
+      # Only the browsers group needs Firefox and WebKit.
+      BROWSER_SET: ${{ matrix.group == 'browsers' && 'chromium webkit firefox' || 'chromium' }}
+    steps:
+      - name: The jobs this one needs
+        if: env.RUNS == 'true'
+        env:
+          BUILD: ${{ needs.build.result }}
+        run: |
+          if [ "$BUILD" != success ]; then
+            echo "notes e2e (build) did not succeed ($BUILD)."
+            exit 1
+          fi
+      - name: Not on this run
+        if: env.RUNS != 'true'
+        run: echo "The notes e2e runs in groups on the release path only (pull request to main, nightly, by hand, ci full). Nothing ran here." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.RUNS == 'true'
+        with:
+          # two-images: the previous Ordo release is a tag in this history.
+          fetch-depth: ${{ matrix.group == 'two-images' && 0 || 1 }}
+      - name: Download the binaries
+        if: env.RUNS == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: notes-e2e-bin
+          path: ${{ runner.temp }}/e2e-bin
+      - name: Where the binaries are
+        if: env.RUNS == 'true'
+        run: |
+          chmod +x "$RUNNER_TEMP"/e2e-bin/*
+          {
+            echo "ORDO=$RUNNER_TEMP/e2e-bin/ordo"
+            echo "ORDO_HOST_BIN=$RUNNER_TEMP/e2e-bin/ordo-host"
+            echo "E2E_IDENTITY_BIN=$RUNNER_TEMP/e2e-bin/ordo-identity-service"
+          } >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.RUNS == 'true'
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            examples/notes/web/package-lock.json
+            examples/notes/e2e/package-lock.json
+      - name: Install psql
+        if: env.RUNS == 'true'
+        run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+      - name: Postgres without durable commits (CI only)
+        if: env.RUNS == 'true'
+        run: bash scripts/ci-pg-fast-commits.sh
+      - name: Install the page and the tests
+        if: env.RUNS == 'true'
+        run: |
+          (cd examples/notes/web && npm ci)
+          (cd examples/notes/e2e && npm ci)
+      - name: Keep the browsers
+        if: env.RUNS == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ matrix.group == 'browsers' && 'chromium-webkit-firefox' || 'chromium' }}-${{ hashFiles('examples/notes/e2e/package-lock.json') }}
+      - name: Install the browsers
+        if: env.RUNS == 'true'
+        working-directory: examples/notes/e2e
+        run: npx playwright install --with-deps $BROWSER_SET
+
+      # The group's projects on a stack of its own (playwright.config.ts,
+      # E2E_GROUP). Playwright starts the stack and stops it at the end.
+      - name: Run the group
+        if: ${{ env.RUNS == 'true' && matrix.group != 'two-images' }}
+        working-directory: examples/notes/e2e
+        env:
+          E2E_GROUP: ${{ matrix.group }}
+        run: npx playwright test
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: ${{ env.RUNS == 'true' && matrix.group == 'two-images' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ env.RUNS == 'true' && matrix.group == 'two-images' }}
+        with:
+          shared-key: e2e-host
+          save-if: false
+      - name: Build the previous Ordo release
+        if: ${{ env.RUNS == 'true' && matrix.group == 'two-images' }}
+        env:
+          ORDO_UPGRADE_DIR: ${{ runner.temp }}/ordo-previous
+        run: bash scripts/previous-ordo.sh
+      - name: Ordo upgraded under a signed-in person (2 images)
+        if: ${{ env.RUNS == 'true' && matrix.group == 'two-images' }}
+        working-directory: examples/notes/e2e
+        env:
+          E2E_STATE: ${{ github.workspace }}/examples/notes/e2e/.stack-ordo-upgrade
+        run: npx playwright test -c playwright.ordo-upgrade.config.ts
+
+      - name: Postgres activity and locks
+        if: ${{ env.RUNS == 'true' && failure() }}
+        continue-on-error: true
+        run: bash scripts/pg-snapshot.sh "examples/notes/e2e/.stack-$GROUP/pg-after-failure.log" "after the failed run"
+
+      # Screenshots of key screens (owner ruling, 2026-10-21), with the
+      # browsers group. Report only: the step may fail and the job stays
+      # green. Its own stack, report and results.
+      - name: Screenshots (report only)
+        if: ${{ env.RUNS == 'true' && matrix.group == 'browsers' }}
+        continue-on-error: true
+        working-directory: examples/notes/e2e
+        env:
+          E2E_SCREENSHOTS: '1'
+          E2E_REPORT: report-screenshots
+          E2E_OUTPUT: test-results-screenshots
+          E2E_STATE: ${{ github.workspace }}/examples/notes/e2e/.stack-screenshots
+          UPDATING: ${{ inputs.update-screenshots && '--update-snapshots=changed' || '' }}
+          E2E_UPDATING_SCREENSHOTS: ${{ inputs.update-screenshots && '1' || '' }}
+        run: npx playwright test --project=screenshots --project=screenshots-phone $UPDATING
+
+      - name: Job summary
+        if: ${{ env.RUNS == 'true' && always() && matrix.group != 'two-images' }}
+        working-directory: examples/notes/e2e
+        run: node summary.mjs "report-$GROUP/results.json"
+      - name: Screenshots summary (report only)
+        if: ${{ env.RUNS == 'true' && always() && matrix.group == 'browsers' }}
+        continue-on-error: true
+        working-directory: examples/notes/e2e
+        env:
+          E2E_UPDATING_SCREENSHOTS: ${{ inputs.update-screenshots && '1' || '' }}
+        run: node summary.mjs --screenshots
+      - name: Upload the pictures and what changed
+        if: ${{ env.RUNS == 'true' && always() && matrix.group == 'browsers' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: notes-e2e-screenshots
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+          path: |
+            examples/notes/e2e/screenshots/
+            examples/notes/e2e/test-results-screenshots/
+            examples/notes/e2e/report-screenshots/
+            examples/notes/e2e/.stack-screenshots/*.log
+      - name: Upload the report, traces and stack logs
+        if: ${{ env.RUNS == 'true' && always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: notes-e2e-report-${{ matrix.group }}
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+          path: |
+            examples/notes/e2e/report-${{ matrix.group }}/
+            examples/notes/e2e/test-results-${{ matrix.group }}/
+            examples/notes/e2e/.stack-${{ matrix.group }}/*.log
+            examples/notes/e2e/.stack-${{ matrix.group }}/stack.json
+            examples/notes/e2e/report-ordo-upgrade/
+            examples/notes/e2e/test-results-ordo-upgrade/
+            examples/notes/e2e/.stack-ordo-upgrade/*.log
+
+  # `notes e2e`, the required check. On the release path it waits for the
+  # groups above and fails when one did. On a push to bleeding it runs the
+  # evolution path itself; with coverage, or a manual run without
+  # browsers, every project on one stack (`chain`).
+  throwaway:
+    name: notes e2e
+    needs: [changes, groups]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'workflow_dispatch' || inputs.target == 'throwaway') }}
     # The same runner as ci.yml. Service containers run on its Docker sidecar
     # and share the pod's network, so Postgres is at localhost:5432.
     runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
@@ -150,8 +415,8 @@ jobs:
 
     services:
       postgres:
-        # An empty image skips the service when the change does not reach this.
-        image: ${{ needs.changes.outputs.notes_e2e == 'true' && 'postgres:17' || '' }}
+        # An empty image skips the service when this job runs no stack.
+        image: ${{ (needs.changes.outputs.notes_mode == 'evolution' || needs.changes.outputs.notes_mode == 'chain') && 'postgres:17' || '' }}
         env:
           POSTGRES_USER: ordo
           POSTGRES_PASSWORD: ordo
@@ -165,7 +430,9 @@ jobs:
           --health-retries 10
 
     env:
-      REACHED: ${{ needs.changes.outputs.notes_e2e }}
+      MODE: ${{ needs.changes.outputs.notes_mode }}
+      # This job runs a stack itself on the evolution path and in `chain`.
+      REACHED: ${{ needs.changes.outputs.notes_mode == 'evolution' || needs.changes.outputs.notes_mode == 'chain' }}
       CI: '1'
       # stack.sh uses this Postgres instead of starting its own. The door
       # reads ORDO_PG_PASSWORD; psql reads PGPASSWORD (stack.sh sets it).
@@ -178,16 +445,33 @@ jobs:
       # evolution path alone: `--project=v3` with E2E_PATH=evolution runs
       # upgrade, v2, evolve and v3 in order, in Chromium, without the
       # browser projects `upgrade` otherwise waits for (playwright.config.ts).
-      # The release path (pull request to main, nightly, by hand) runs all.
-      E2E_PATH: ${{ needs.changes.outputs.e2e == 'evolution' && 'evolution' || '' }}
-      BROWSER_SET: ${{ needs.changes.outputs.e2e == 'evolution' && 'chromium' || 'chromium webkit firefox' }}
-      # The screenshot projects run in their own step below, never here.
-      PROJECTS: ${{ needs.changes.outputs.e2e == 'evolution' && '--project=v3' || (github.event_name == 'workflow_dispatch' && !inputs.browser) && '--project=api' || '--project=api --project=browser --project=phone --project=firefox --project=webkit --project=upgrade --project=v2 --project=evolve --project=v3 --project=restore --project=evolve-checks --project=orphans --project=clone --project=seal --project=rehearsal --project=moves --project=rollout-moves --project=branch --project=tenant-build --project=public-drop' }}
+      E2E_PATH: ${{ needs.changes.outputs.notes_mode == 'evolution' && 'evolution' || '' }}
+      BROWSER_SET: ${{ needs.changes.outputs.notes_mode == 'evolution' && 'chromium' || 'chromium webkit firefox' }}
+      # `chain`: every project on one stack, the screenshots skipping (they
+      # run in their own step below). A manual run without browsers runs
+      # the request-level tests alone.
+      PROJECTS: ${{ needs.changes.outputs.notes_mode == 'evolution' && '--project=v3' || (github.event_name == 'workflow_dispatch' && !inputs.browser) && '--project=api' || '' }}
       BROWSERS: ${{ (github.event_name == 'workflow_dispatch' && !inputs.browser) && 'off' || 'on' }}
 
     steps:
+      - name: The jobs this one needs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          GROUPS: ${{ needs.groups.result }}
+        run: |
+          if [ "$CHANGES" != success ]; then
+            echo "changes (notes e2e) did not succeed ($CHANGES)."
+            exit 1
+          fi
+          if [ "$MODE" = groups ]; then
+            if [ "$GROUPS" != success ]; then
+              echo "A notes e2e group did not succeed ($GROUPS). Each group's job, notes e2e (<group>), has its report."
+              exit 1
+            fi
+            echo "Every notes e2e group passed (the notes e2e (<group>) jobs)." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Not reached by this change
-        if: env.REACHED != 'true'
+        if: ${{ env.REACHED != 'true' && env.MODE != 'groups' }}
         env:
           NOTE: ${{ needs.changes.outputs.e2e_note }}
         run: echo "${NOTE:-Not reached by this change (scripts/ci-affected.mjs). Nothing ran.}" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -22,7 +22,9 @@ import {
   PUSH_PATHS_IGNORE,
   pushIgnores,
   testFilter,
+  withoutE2eTier,
 } from './ci-affected.mjs';
+import { GROUPS } from '../examples/notes/e2e/groups.mjs';
 import { filterset, listed, parseLog, plan } from './ci-shard-plan.mjs';
 
 const packages = [
@@ -490,7 +492,39 @@ console.log('ok   testFilter');
   });
   assert.match(tiered('none', 'docs/x.md').e2e_note, /pull request into bleeding/);
   assert.equal(run('crates/ordo-host/src/lib.rs').e2e, 'full', 'no tier given means full');
+
+  // The whole-app ordo-host tests (e2e_tier in the map) stay out of a pull
+  // request into bleeding, and run on a push that reaches them and on the
+  // release path (owner ask 2026-12-02).
+  const apps = (e2e, ...files) => outputs({ ...affected({ files, packages, readersOf, io, hostMap }), e2e, e2eTierTests: ['notes_app'] });
+  const notesOff = 'not (binary_id(ordo-host::notes_app))';
+  assert.equal(apps('none', 'crates/ordo-host/src/lib.rs').test_filter, `(${testFilter(affected({ files: ['crates/ordo-host/src/lib.rs'], packages, readersOf, io, hostMap }))}) & ${notesOff}`);
+  assert.equal(apps('none', '.github/workflows/ci.yml').test_filter, notesOff, 'a full pull request into bleeding leaves them out too');
+  assert.equal(apps('evolution', 'crates/ordo-host/src/lib.rs').test_filter.includes('notes_app'), false, 'a push runs what it reaches');
+  assert.equal(apps('full', '.github/workflows/ci.yml').test_filter, '', 'the release path runs them');
+  assert.equal(withoutE2eTier('none()', ['notes_app']), 'none()');
+  assert.equal(withoutE2eTier('package(x)', []), 'package(x)');
   console.log('ok   tiers');
+}
+
+// The notes e2e's groups: e2e.yml runs one job per group of
+// examples/notes/e2e/groups.mjs, plus two-images, and every chained
+// project is in exactly one group.
+{
+  const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const yml = readFileSync(join(repo, '.github/workflows/e2e.yml'), 'utf8');
+  const m = yml.match(/^ {8}group: \[([^\]]+)\]$/m);
+  const got = m ? m[1].split(',').map((x) => x.trim()) : [];
+  const want = [...GROUPS.map((g) => g.name), 'two-images'];
+  if (JSON.stringify(got) !== JSON.stringify(want)) {
+    failed++;
+    console.log(`FAIL e2e.yml groups matrix is ${JSON.stringify(got)}, want ${JSON.stringify(want)} (examples/notes/e2e/groups.mjs)`);
+  }
+  const config = readFileSync(join(repo, 'examples/notes/e2e/playwright.config.ts'), 'utf8');
+  const projects = [...config.matchAll(/name: '([a-z0-9-]+)'/g)].map((x) => x[1]).filter((n) => !n.startsWith('screenshots'));
+  const grouped = GROUPS.flatMap((g) => g.projects);
+  assert.deepEqual([...grouped].sort(), [...projects].sort(), 'every notes e2e project is in exactly one group');
+  console.log(`ok   notes e2e groups: ${GROUPS.length} groups and two-images in e2e.yml`);
 }
 
 // A push of docs alone starts no workflow (paths-ignore), and every

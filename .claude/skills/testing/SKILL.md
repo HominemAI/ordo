@@ -215,6 +215,15 @@ How the filter reads a path:
   that depend on ordo-host still run whole.
 - The narrowing reaches the shards as `ORDO_CI_FILTER`, a nextest
   filterset (the `test_filter` output). Empty means every test.
+- The ordo-host tests that boot a whole example app (`e2e_tier` in
+  `.config/ci-test-map.json`: notes_app, teamspace_app,
+  marketing_site_app) are e2e in all but name (2026-12-02). A pull request
+  into `bleeding` leaves them out of `test_filter`; a push to `bleeding`
+  runs them when it reaches them; the release path always does.
+- `test (rest)` and `test (rest 2)` split the other crates' tests by
+  measured time (`rest 1 2`, `rest 2 2`), as the host shards do. `rest`
+  runs the once-only gates, `rest 2` the S3 contract.
+  `.config/ci-host-timings.json` holds both tiers' times.
 - `clients/<pkg>/`: that client's job. ordo-sdk and ordo-react also run
   every example, the notes e2e and ordo-host's tests.
 - `examples/<app>/`: that example's job. notes and notes-v2 also run the

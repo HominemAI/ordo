@@ -251,6 +251,34 @@ export function servingVersion(): string | undefined {
   return /^active +(?:#\d+ · )?(\S+)/m.exec(out)?.[1];
 }
 
+/** Every version the stack has stored, from `ordo deploys`, in the order listed. */
+export function storedVersions(): string[] {
+  const out = execFileSync(stack().ordo, ['deploys', '--limit', '1'], { env: ordoEnv(), encoding: 'utf8' });
+  const stored = out.split(/^STORED\b/m)[1]?.split(/^ACTIVATIONS\b/m)[0] ?? '';
+  return [...stored.matchAll(/^ +(?:#\d+ · )?(\d+\.\d+\.\d+)\b/gm)].map((m) => m[1]!);
+}
+
+/**
+ * The next version on `line` (`0.3`) that the stack has not stored: one
+ * past the highest patch stored on that line, and at least `line.min`.
+ * A flow that stores versions of its own takes its numbers from here, so
+ * it never collides with a flow that ran before it on the same stack,
+ * whichever flows ran (PR 133 collided on a fixed 0.3.15). A flow that
+ * needs several in a row takes this one and `bump`s it.
+ */
+export function nextVersion(line: string, min = 0): string {
+  const patches = storedVersions()
+    .filter((v) => v.startsWith(`${line}.`))
+    .map((v) => Number(v.slice(line.length + 1)));
+  return `${line}.${Math.max(min, ...patches.map((p) => p + 1))}`;
+}
+
+/** `version` with its patch moved on by `by`: `bump('0.3.11', 2)` is `0.3.13`. */
+export function bump(version: string, by: number): string {
+  const at = version.lastIndexOf('.');
+  return `${version.slice(0, at)}.${Number(version.slice(at + 1)) + by}`;
+}
+
 /** What a harness `ordo` command run against the stack's database needs. */
 export function ordoEnv(): NodeJS.ProcessEnv {
   const s = stack();

@@ -61,7 +61,9 @@
 // e2e; e2e is found on `bleeding` after the merge and fixed forward.
 //
 // - A pull request into `bleeding`: what the branch reaches, diffed against
-//   its merge-base with the base branch. No perf, no e2e (`e2e=none`).
+//   its merge-base with the base branch. No perf, no e2e (`e2e=none`), and
+//   none of the ordo-host tests that boot a whole example app (`e2e_tier`
+//   in .config/ci-test-map.json: left out of test_filter).
 // - A push to `bleeding`: what the push reaches. Of the e2e suites, only
 //   the notes evolution path (upgrade, v2, evolve, v3) runs, when the push
 //   reaches the notes e2e (`e2e=evolution`).
@@ -75,7 +77,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const CLIENT_JOBS = ['ordo-sdk', 'ordo-cdk', 'ordo-react'];
 export const EXAMPLE_JOBS = ['notes', 'notes-v2', 'note-viewer', 'teamspace', 'shopfront'];
@@ -159,7 +161,7 @@ export const pushIgnores = (files) => files.length > 0 && files.every((f) => IGN
 // evolution path alone. `none`: no e2e suite.
 const E2E_FLAGS = ['notesE2e', 'consoleE2e', 'identityE2e', 'federationE2e', 'marketingSiteE2e', 'teamspaceE2e'];
 export const E2E_NOTE = {
-  none: 'No e2e on a pull request into bleeding (owner ruling 2026-12-02). The push to bleeding runs the notes evolution path; the pull request to main and the nightly run every e2e suite.',
+  none: 'No e2e on a pull request into bleeding (owner ruling 2026-12-02), and none of the whole-app ordo-host tests (e2e_tier in .config/ci-test-map.json). The push to bleeding runs the notes evolution path and the whole-app tests it reaches; the pull request to main and the nightly run every e2e suite.',
   evolution: 'A push to bleeding runs one e2e path, the notes evolution path (upgrade, v2, evolve, v3), when the push reaches it (owner ruling 2026-12-02). Every e2e suite runs on the pull request to main and nightly.',
   full: '',
 };
@@ -272,6 +274,18 @@ export function checkMap(map, srcFiles, binaries) {
     return ['.config/ci-test-map.json has no "files" object. Restore it from git.'];
   }
   const bins = new Set(binaries);
+  const tier = map.e2e_tier ?? [];
+  if (!Array.isArray(tier)) problems.push('.config/ci-test-map.json: "e2e_tier" must be a list of ordo-host test binaries.');
+  else {
+    for (const b of tier) {
+      if (!bins.has(b)) {
+        problems.push(
+          `.config/ci-test-map.json: e2e_tier names test binary ${b}, which does not exist ` +
+            `(no crates/ordo-host/tests/${b}.rs). Fix the name or remove it.`,
+        );
+      }
+    }
+  }
   for (const f of srcFiles) {
     if (!(f in files)) {
       problems.push(
@@ -550,6 +564,18 @@ export function testFilter(r) {
   return parts.join(' | ');
 }
 
+/**
+ * test_filter on the `none` tier (a pull request into bleeding): the
+ * whole-app ordo-host tests (e2e_tier in .config/ci-test-map.json) left
+ * out. They run on a push to bleeding that reaches them and on the
+ * release path (owner ask 2026-12-02).
+ */
+export function withoutE2eTier(filter, bins) {
+  if (!bins?.length || filter === 'none()') return filter;
+  const off = bins.map((b) => `binary_id(${HOST}::${b})`).join(' | ');
+  return filter ? `(${filter}) & not (${off})` : `not (${off})`;
+}
+
 /** The workflow outputs. Lists are space-padded so `contains` matches whole names. */
 export function outputs(r) {
   const list = (s) => (s.size ? ` ${[...s].sort().join(' ')} ` : '');
@@ -567,7 +593,7 @@ export function outputs(r) {
     perf: b(r.perf),
     reason: r.reason,
     crates: r.full ? 'all' : list(r.crates),
-    test_filter: testFilter(r),
+    test_filter: tier === 'none' ? withoutE2eTier(testFilter(r), r.e2eTierTests) : testFilter(r),
     tests_only: list(testsOnly),
     unit: b(r.full || r.crates.size > 0),
     rest: b(r.full || r.crates.size > 0),
@@ -734,7 +760,9 @@ function decide(argv, env) {
   const intoBleeding = env.EVENT === 'pull_request' && env.BASE_REF === 'bleeding';
   // The tier a local run reports: EVENT and BASE_REF when set, else full.
   const tier = (ciFull) => e2eTier({ event: env.EVENT, baseRef: env.BASE_REF, ciFull });
-  const tiered = (r, ciFull = false) => Object.assign(r, { e2e: tier(ciFull) });
+  // The whole-app ordo-host tests the `none` tier leaves out (outputs).
+  const e2eTierTests = hostMapAt(fileURLToPath(new URL('../', import.meta.url)))?.e2e_tier ?? [];
+  const tiered = (r, ciFull = false) => Object.assign(r, { e2e: tier(ciFull), e2eTierTests });
   if (!local && env.EVENT !== 'push' && !intoBleeding) {
     // Needs neither git history nor cargo.
     return tiered(everything(`a ${env.EVENT || 'local'} run runs everything`, [], { perf: true }));

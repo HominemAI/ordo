@@ -47,16 +47,18 @@ import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, servingVersion, signedIn, stack } from '../support.js';
+import { addNote, applyProgram, bump, ensureServing, nextVersion, servingVersion, signedIn, stack } from '../support.js';
 import { holds, openV2 } from './moves.js';
 
 test.describe.configure({ mode: 'serial' });
 
-const SPLIT = '0.3.11';
-const TO = '0.3.12';
-const MARKS = '0.3.13';
-const MARKED = '0.3.14';
-const MARKS_MERGED = '0.3.15';
+// The 5 versions this flow stores, in a row from nextVersion, set as it
+// starts. After `entity-split` they are 0.3.11 to 0.3.15.
+let SPLIT = '';
+let TO = '';
+let MARKS = '';
+let MARKED = '';
+let MARKS_MERGED = '';
 
 /**
  * Notes v3 at `version`, made from v3's own file, off the reader line:
@@ -236,6 +238,8 @@ test('notes v3 merges an entity: the rule is asked for, every label reads, and a
   }
   const from = servingVersion() ?? '';
   const sealed = from === '0.3.4';
+  SPLIT = nextVersion('0.3');
+  [TO, MARKS, MARKED, MARKS_MERGED] = [1, 2, 3, 4].map((n) => bump(SPLIT, n)) as [string, string, string, string];
   const vera = await owner('Vera');
   const dev = await developer(browser);
   try {

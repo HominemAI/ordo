@@ -1,14 +1,15 @@
 #!/usr/bin/env node
-// Split ordo-host's integration tests over the `host` shards by measured
-// time (owner ask 2026-12-02). `--partition slice` took every 4th test: on
-// 2026-12-01 shard 1 ran 598s and shard 3 299s, because a few long tests
-// fell on one shard.
+// Split ordo-host's integration tests over the `host` shards, and the
+// other crates' tests over the `rest` shards, by measured time (owner asks
+// 2026-12-02). `--partition slice` took every 4th test: on 2026-12-01 host
+// shard 1 ran 598s and shard 3 299s, because a few long tests fell on one
+// shard.
 //
 //   cargo nextest list ... --message-format json | node scripts/ci-shard-plan.mjs plan K N
 //       prints the nextest filterset of shard K of N (1-based)
 //   node scripts/ci-shard-plan.mjs refresh <run-id> [<run-id>...]
 //       rewrites .config/ci-host-timings.json from the `test (host K N)`
-//       logs of those CI runs (`gh` must be signed in)
+//       and `test (rest ...)` logs of those CI runs (`gh` must be signed in)
 //
 // The plan: every test the shard's filter matches and does not ignore,
 // longest first, each onto the shard with the least time so far (ties go
@@ -19,6 +20,8 @@
 // A test that sends a sample unless the release path asks for all of it
 // (refine_audit, ORDO_REFINE_AUDIT_FULL) is listed under `sampled` with the
 // share it runs: its time is divided by that unless ORDO_REFINE_AUDIT_FULL=1.
+// A refresh keeps the larger of its old and new time, since a run that sent
+// a sample measured the sample.
 //
 // Refresh after a run of the whole suite (a pull request to main, nightly
 // or `ci: full`), when the shards' times drift apart. A run that narrowed
@@ -102,17 +105,20 @@ function refresh(runs) {
   let n = 0;
   for (const run of runs) {
     const jobs = JSON.parse(execFileSync('gh', ['run', 'view', run, '--json', 'jobs'], { encoding: 'utf8' })).jobs;
-    for (const job of jobs.filter((j) => /^test \(host \d+ \d+\)$/.test(j.name))) {
+    for (const job of jobs.filter((j) => /^test \((host \d+ \d+|rest( \d+)?)\)$/.test(j.name))) {
       const repo = execFileSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], { encoding: 'utf8' }).trim();
       const log = execFileSync('gh', ['api', `repos/${repo}/actions/jobs/${job.databaseId}/logs`], { encoding: 'utf8', maxBuffer: 256 << 20 });
       const got = parseLog(log);
+      for (const key of Object.keys(sampled)) {
+        if (key in got && typeof seconds[key] === 'number') got[key] = Math.max(got[key], seconds[key]);
+      }
       Object.assign(seconds, got);
       n += Object.keys(got).length;
     }
   }
   const sorted = Object.fromEntries(Object.entries(seconds).sort(([a], [b]) => a.localeCompare(b)));
   const file = {
-    about: 'Seconds per ordo-host integration test, from CI logs. scripts/ci-shard-plan.mjs splits the host shards by these. Refresh: node scripts/ci-shard-plan.mjs refresh <run-id>.',
+    about: 'Seconds per test of the host and rest shards, from CI logs. scripts/ci-shard-plan.mjs splits those shards by these. Refresh: node scripts/ci-shard-plan.mjs refresh <run-id>.',
     runs: runs.map(String),
     sampled,
     seconds: sorted,
@@ -141,7 +147,7 @@ function main(argv) {
       // no timings: every test counts the same
     }
     const { shards, load } = plan(tests, timings, n);
-    console.error(`host shard ${k}/${n}: ${shards[k - 1].length} of ${tests.length} tests, about ${Math.round(load[k - 1])}s of test time (shards: ${load.map((x) => Math.round(x)).join(', ')}s)`);
+    console.error(`shard ${k}/${n}: ${shards[k - 1].length} of ${tests.length} tests, about ${Math.round(load[k - 1])}s of test time (shards: ${load.map((x) => Math.round(x)).join(', ')}s)`);
     console.log(filterset(shards[k - 1], tests));
   } else if (mode === 'refresh') {
     if (!rest.length) throw new Error('usage: ci-shard-plan.mjs refresh <run-id> [<run-id>...]');

@@ -3,8 +3,10 @@
     "Which ordo-host test binaries each ordo-host source file reaches (owner ruling 2026-11-02, board task test-in-proportion-to-the-change ask 2).",
     "A push to bleeding that changes a mapped file runs only those binaries of ordo-host (scripts/ci-affected.mjs). \"all\" runs every one, and is always safe.",
     "Every file under crates/ordo-host/src must be here; node scripts/ci-affected.test.mjs fails otherwise.",
-    "First made 2026-11-02: a file maps to the tests that name its module or its public items, plus the tests that boot a whole app, plus the tests of the feature files that call it. Files on every request path, and files no test names, are \"all\"."
+    "First made 2026-11-02: a file maps to the tests that name its module or its public items, plus the tests that boot a whole app, plus the tests of the feature files that call it. Files on every request path, and files no test names, are \"all\".",
+    "e2e_tier: the ordo-host test binaries that boot a whole example app and drive it as its people do, e2e in all but name (owner ask 2026-12-02). A pull request into bleeding runs none of them. A push to bleeding runs them when it reaches them; the release path (pull request to main, nightly, by hand, ci: full) always does. scripts/ci-affected.mjs leaves them out of test_filter on the `none` tier."
   ],
+  "e2e_tier": ["marketing_site_app", "notes_app", "teamspace_app"],
   "files": {
     "crates/ordo-host/src/access_template.rs": "all",
     "crates/ordo-host/src/account_removal.rs": "all",

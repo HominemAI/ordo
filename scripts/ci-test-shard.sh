@@ -7,13 +7,17 @@
 #   scripts/ci-test-shard.sh unit --list    print the unit tier's tests only
 #   scripts/ci-test-shard.sh doc            the doc tests (nextest runs none)
 #   scripts/ci-test-shard.sh rest           every other test but ordo-host's
+#   scripts/ci-test-shard.sh rest K N       the same, shard K of N (1-based);
+#                                           CI runs `rest 1 2` and `rest 2 2`
+#   scripts/ci-test-shard.sh rest K N --list    print shard K's tests only
 #   scripts/ci-test-shard.sh host K N       ordo-host's other test files,
 #                                           shard K of N (1-based)
 #   scripts/ci-test-shard.sh host K N --list    print shard K's tests only
 #   scripts/ci-test-shard.sh perf           the load and stress tests, alone
 #   scripts/ci-test-shard.sh perf --list    print the perf tests only
-#   scripts/ci-test-shard.sh run ARGS...    `nextest run ARGS`, for the
-#                                           workflow's named checks
+#   scripts/ci-test-shard.sh run ARGS...    `nextest run ARGS` over every crate
+#                                           but ordo-host, for the workflow's
+#                                           named checks
 #
 # The tiers (owner ruling 2026-11-02, board task
 # `test-in-proportion-to-the-change` asks 4 and 5): `unit` needs no
@@ -28,9 +32,11 @@
 # Each mode builds what it runs. One build shipped to every shard was
 # tried and dropped (ask 5): its download took longer than the build.
 #
-# The `host` shards split ordo-host's integration tests by measured time
+# The `host` and `rest` shards split their tests by measured time
 # (scripts/ci-shard-plan.mjs, .config/ci-host-timings.json), so each shard
-# gets about the same test time. Refresh the timings with
+# gets about the same test time. The plan is joined to the mode's own
+# filter, so a whole binary in a plan never brings back a test the mode
+# leaves out. Refresh the timings with
 # `node scripts/ci-shard-plan.mjs refresh <run-id>` after a full run.
 # Which tests must not run at once is in .config/nextest.toml. The tests
 # that need the server to themselves run in a second pass, alone.
@@ -88,7 +94,7 @@ DB_UNIT='binary_id(ordo-cli) & (
   | test(=dev::tests::the_printed_token_calls_a_real_op_over_real_http)
   | test(=dev_db::tests::a_foreign_table_survives_a_reset_and_ordos_own_are_reset))'
 
-mode="${1:?usage: ci-test-shard.sh unit | doc | rest | host K N [--list] | perf [--list] | run ARGS}"
+mode="${1:?usage: ci-test-shard.sh unit | doc | rest [K N [--list]] | host K N [--list] | perf [--list] | run ARGS}"
 crates="${ORDO_CI_CRATES:-all}"
 reach="${ORDO_CI_FILTER:-}"
 tests_only=" ${ORDO_CI_TESTS_ONLY:-} "
@@ -156,11 +162,16 @@ case "$mode" in
     fi
     ;;
   rest)
-    # These run after the rest, one at a time, with nothing beside them.
-    # route_many_tenants counts the server's connections (its peak count is
-    # in PERF). group(timing-alone) is the tests that wait on real time and
-    # cannot use a test clock, each with its reason in .config/nextest.toml.
-    # pool_idle runs on a test clock now and needs no pass of its own.
+    # Shard K of N (owner ask 2026-12-02: no Rust job over about 12
+    # minutes); with no K, every test of the tier.
+    k="${2:-1}"
+    n="${3:-1}"
+    # These run after the rest, one at a time, with nothing beside them,
+    # in shard 1 only. route_many_tenants counts the server's connections
+    # (its peak count is in PERF). group(timing-alone) is the tests that
+    # wait on real time and cannot use a test clock, each with its reason
+    # in .config/nextest.toml. pool_idle runs on a test clock now and needs
+    # no pass of its own.
     alone='binary_id(ordo-exec::route_many_tenants) | group(timing-alone)'
     filter=$(narrow "not package(ordo-host) & ((not (kind(lib) | kind(bin)) & not ($no_db)) | ($DB_UNIT)) & not ($alone) & not ($PERF)")
     alone=$(narrow "not package(ordo-host) & ($alone) & not ($PERF)")
@@ -177,11 +188,28 @@ case "$mode" in
         exit 0
       fi
     fi
+    main_run=(-E "$filter")
+    if [ "$n" -gt 1 ]; then
+      if listed=$(nextest list "${build[@]}" -- -E "$filter" --message-format json) \
+        && mine=$(printf '%s' "$listed" | node "$(dirname "$0")/ci-shard-plan.mjs" plan "$k" "$n"); then
+        main_run=(-E "($filter) & ($mine)")
+      else
+        echo "No time-balanced plan; taking every ${n}th test instead." >&2
+        main_run=(-E "$filter" --partition "slice:$k/$n")
+      fi
+    fi
+    if [ "${4:-}" = "--list" ]; then
+      nextest list "${build[@]}" -- "${main_run[@]}"
+      [ "$k" = 1 ] && nextest list "${build[@]}" -- -E "$alone"
+      exit 0
+    fi
     # A reached crate may have no tests here at all; that is not a failure.
     status=0
-    nextest run "${build[@]}" -- --no-fail-fast --no-tests warn -E "$filter" || status=$?
-    nextest run "${build[@]}" -- --no-fail-fast --no-tests warn --test-threads 1 \
-      -E "$alone" || status=$?
+    nextest run "${build[@]}" -- --no-fail-fast --no-tests warn "${main_run[@]}" || status=$?
+    if [ "$k" = 1 ]; then
+      nextest run "${build[@]}" -- --no-fail-fast --no-tests warn --test-threads 1 \
+        -E "$alone" || status=$?
+    fi
     exit "$status"
     ;;
   host)
@@ -200,7 +228,7 @@ case "$mode" in
     mine=""
     if listed=$(nextest list -p ordo-host -- -E "$main" --message-format json) \
       && mine=$(printf '%s' "$listed" | node "$(dirname "$0")/ci-shard-plan.mjs" plan "$k" "$n"); then
-      main_run=(-E "$mine")
+      main_run=(-E "($main) & ($mine)")
     else
       echo "No time-balanced plan; taking every ${n}th test instead." >&2
       main_run=(-E "$main" "${part[@]}")
@@ -227,11 +255,14 @@ case "$mode" in
       --run-ignored all -E "$PERF"
     ;;
   run)
+    # The workflow's named checks after `rest`: the build `rest` made
+    # (every crate but ordo-host), so nothing is compiled again. With
+    # --workspace each one built ordo-host's tests first, about 2 minutes.
     shift
-    nextest run --workspace -- "$@"
+    nextest run --workspace --exclude ordo-host -- "$@"
     ;;
   *)
-    echo "unknown mode: $mode (unit | doc | rest | host K N | perf | run)" >&2
+    echo "unknown mode: $mode (unit | doc | rest [K N] | host K N | perf | run)" >&2
     exit 2
     ;;
 esac

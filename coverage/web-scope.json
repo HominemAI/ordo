@@ -1,9 +1,8 @@
 {
-  "version": 1,
-  "sourceDigest": "7793abd99c10d0687b3ae69363249f52be1a7ae16cbe6ca57ca01288d516d967",
+  "version": 2,
   "entries": [
     {
-      "id": "crates/ordo-api/src/router.rs:153:route-candidate",
+      "id": "crates/ordo-api/src/router.rs:route-candidate:\"/op/{name}\", any(dispatch)",
       "status": "source-reviewed",
       "registration": "Configured generated op registry; router or router_with_blobs",
       "actors": "Anonymous for declared public ops; authenticated callers according to op access",
@@ -17,7 +16,7 @@
       "profile": "Runtime registration must be reconciled per enabled stack profile"
     },
     {
-      "id": "crates/ordo-api/src/router.rs:154:route-candidate",
+      "id": "crates/ordo-api/src/router.rs:route-candidate:\"/live\", get(live_open)",
       "status": "source-reviewed",
       "registration": "Generated router mounted; live authorization remains per call",
       "actors": "Authenticated callers with access to each subscribed op",
@@ -30,7 +29,7 @@
       "profile": "Runtime registration must be reconciled per enabled stack profile"
     },
     {
-      "id": "crates/ordo-api/src/router.rs:170:route-candidate",
+      "id": "crates/ordo-api/src/router.rs:route-candidate:\"/op/{name}\", any(dispatch)#2",
       "status": "source-reviewed",
       "registration": "Configured generated op registry; router or router_with_blobs",
       "actors": "Anonymous for declared public ops; authenticated callers according to op access",
@@ -44,7 +43,7 @@
       "profile": "Runtime registration must be reconciled per enabled stack profile"
     },
     {
-      "id": "crates/ordo-api/src/router.rs:171:route-candidate",
+      "id": "crates/ordo-api/src/router.rs:route-candidate:\"/live\", get(live_open)#2",
       "status": "source-reviewed",
       "registration": "Generated router mounted; live authorization remains per call",
       "actors": "Authenticated callers with access to each subscribed op",
@@ -57,7 +56,7 @@
       "profile": "Runtime registration must be reconciled per enabled stack profile"
     },
     {
-      "id": "crates/ordo-api/src/router.rs:186:route-candidate",
+      "id": "crates/ordo-api/src/router.rs:route-candidate:\"/blob/{entity}/{field}/{id}\", put(blob_put)",
       "status": "source-reviewed",
       "registration": "router_with_blobs with configured BlobPort",
       "actors": "Authorized writer for the target tenant row",
@@ -70,7 +69,7 @@
       "profile": "Runtime registration must be reconciled per enabled stack profile"
     },
     {
-      "id": "crates/ordo-api/src/router.rs:211:route-candidate",
+      "id": "crates/ordo-api/src/router.rs:route-candidate:\"/fn/{name}\", any(fn_dispatch)",
       "status": "source-reviewed",
       "registration": "function_routes with configured FunctionRunner",
       "actors": "Caller authorized by registered function spec",

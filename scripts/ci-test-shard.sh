@@ -28,8 +28,10 @@
 # Each mode builds what it runs. One build shipped to every shard was
 # tried and dropped (ask 5): its download took longer than the build.
 #
-# The `host` shards take every Nth test of ordo-host's integration tests
-# (`--partition slice`), so a long test file is spread over all shards.
+# The `host` shards split ordo-host's integration tests by measured time
+# (scripts/ci-shard-plan.mjs, .config/ci-host-timings.json), so each shard
+# gets about the same test time. Refresh the timings with
+# `node scripts/ci-shard-plan.mjs refresh <run-id>` after a full run.
 # Which tests must not run at once is in .config/nextest.toml. The tests
 # that need the server to themselves run in a second pass, alone.
 #
@@ -192,13 +194,24 @@ case "$mode" in
     alone='(binary_id(ordo-host::notes_app) & test(/^connections_/)) | group(timing-alone)'
     main=$(narrow "package(ordo-host) & kind(test) & not ($alone) & not ($no_db) & not ($PERF)")
     alone=$(narrow "($alone) & not ($PERF)")
+    # The main pass is split by measured time (.config/ci-host-timings.json,
+    # scripts/ci-shard-plan.mjs), not every Nth test. When the plan cannot
+    # be made it falls back to `--partition slice`.
+    mine=""
+    if listed=$(nextest list -p ordo-host -- -E "$main" --message-format json) \
+      && mine=$(printf '%s' "$listed" | node "$(dirname "$0")/ci-shard-plan.mjs" plan "$k" "$n"); then
+      main_run=(-E "$mine")
+    else
+      echo "No time-balanced plan; taking every ${n}th test instead." >&2
+      main_run=(-E "$main" "${part[@]}")
+    fi
     if [ "${4:-}" = "--list" ]; then
-      nextest list -p ordo-host -- -E "$main" "${part[@]}"
+      nextest list -p ordo-host -- "${main_run[@]}"
       nextest list -p ordo-host -- -E "$alone" "${part[@]}"
       exit 0
     fi
     status=0
-    nextest run -p ordo-host -- --no-fail-fast --no-tests warn -E "$main" "${part[@]}" || status=$?
+    nextest run -p ordo-host -- --no-fail-fast --no-tests warn "${main_run[@]}" || status=$?
     nextest run -p ordo-host -- --no-fail-fast --no-tests warn --test-threads 1 \
       -E "$alone" "${part[@]}" || status=$?
     exit "$status"

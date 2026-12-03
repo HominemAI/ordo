@@ -20,6 +20,7 @@ import { defineConfig, devices } from '@playwright/test';
 // `staging` is phase 2 and refused for now (tests/support.ts).
 const page = `http://localhost:${process.env['E2E_PAGE_PORT'] ?? '5190'}`;
 const ci = !!process.env['CI'];
+const evolutionOnly = process.env['E2E_PATH'] === 'evolution';
 // The screenshot projects run in their own CI step, with their own report and
 // results, so they cannot overwrite or hide the main run's (docs/howto-e2e.md).
 const reportDir = process.env['E2E_REPORT'] ?? 'report';
@@ -78,10 +79,13 @@ export default defineConfig({
     // The upgrade check: v2 applied over a live v1. It changes the program for
     // the whole stack, so it depends on every other test project and runs last,
     // alone. Locally, `--project=upgrade --no-deps` runs it by itself.
+    // E2E_PATH=evolution (a push to bleeding, owner ruling 2026-12-02):
+    // it waits for nothing, so `--project=v3` runs the evolution path alone,
+    // upgrade then v2, evolve and v3, in order.
     {
       name: 'upgrade',
       testMatch: /upgrade\/.*\.spec\.ts/,
-      dependencies: ['api', 'browser', 'phone', 'firefox', 'webkit'],
+      dependencies: evolutionOnly ? [] : ['api', 'browser', 'phone', 'firefox', 'webkit'],
       use: { ...devices['Desktop Chrome'] },
     },
     // What notes v2 adds after the upgrade: search, password links. It needs

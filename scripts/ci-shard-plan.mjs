@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+// Split ordo-host's integration tests over the `host` shards by measured
+// time (owner ask 2026-12-02). `--partition slice` took every 4th test: on
+// 2026-12-01 shard 1 ran 598s and shard 3 299s, because a few long tests
+// fell on one shard.
+//
+//   cargo nextest list ... --message-format json | node scripts/ci-shard-plan.mjs plan K N
+//       prints the nextest filterset of shard K of N (1-based)
+//   node scripts/ci-shard-plan.mjs refresh <run-id> [<run-id>...]
+//       rewrites .config/ci-host-timings.json from the `test (host K N)`
+//       logs of those CI runs (`gh` must be signed in)
+//
+// The plan: every test the shard's filter matches and does not ignore,
+// longest first, each onto the shard with the least time so far (ties go
+// to the lowest shard, then by name). A test with no timing counts as the
+// median. Every shard computes the same plan from the same list, so each
+// test runs on exactly one.
+//
+// A test that sends a sample unless the release path asks for all of it
+// (refine_audit, ORDO_REFINE_AUDIT_FULL) is listed under `sampled` with the
+// share it runs: its time is divided by that unless ORDO_REFINE_AUDIT_FULL=1.
+//
+// Refresh after a run of the whole suite (a pull request to main, nightly
+// or `ci: full`), when the shards' times drift apart. A run that narrowed
+// the suite measures only part of it; refresh merges into the old file, so
+// tests it did not run keep their old time.
+
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const TIMINGS = join(dirname(fileURLToPath(import.meta.url)), '..', '.config', 'ci-host-timings.json');
+
+/** [{ binary, test }] from `cargo nextest list --message-format json`. */
+export function listed(json) {
+  const out = [];
+  for (const [binary, suite] of Object.entries(json['rust-suites'] ?? {})) {
+    for (const [test, t] of Object.entries(suite.testcases ?? {})) {
+      if (t['filter-match']?.status === 'matches' && !t.ignored) out.push({ binary, test });
+    }
+  }
+  return out;
+}
+
+/** Shard index (0-based) for each test, longest first onto the least loaded. */
+export function plan(tests, timings, n) {
+  const known = tests.map((t) => timings[`${t.binary} ${t.test}`]).filter((x) => typeof x === 'number').sort((a, b) => a - b);
+  const median = known.length ? known[Math.floor(known.length / 2)] : 1;
+  const time = (t) => timings[`${t.binary} ${t.test}`] ?? median;
+  const order = [...tests].sort((a, b) => time(b) - time(a) || `${a.binary} ${a.test}`.localeCompare(`${b.binary} ${b.test}`));
+  const load = Array(n).fill(0);
+  const shards = Array.from({ length: n }, () => []);
+  for (const t of order) {
+    let k = 0;
+    for (let i = 1; i < n; i++) if (load[i] < load[k]) k = i;
+    load[k] += time(t);
+    shards[k].push(t);
+  }
+  return { shards, load };
+}
+
+/** A nextest filterset for these tests: whole binaries where it can. */
+export function filterset(mine, all) {
+  if (mine.length === 0) return 'none()';
+  const per = (list) => list.reduce((m, t) => m.set(t.binary, (m.get(t.binary) ?? 0) + 1), new Map());
+  const total = per(all);
+  const have = per(mine);
+  const parts = [];
+  for (const [binary, count] of [...have].sort(([a], [b]) => a.localeCompare(b))) {
+    if (count === total.get(binary)) parts.push(`binary_id(${binary})`);
+    else {
+      const names = mine.filter((t) => t.binary === binary).map((t) => `test(=${t.test})`).sort();
+      parts.push(`(binary_id(${binary}) & (${names.join(' | ')}))`);
+    }
+  }
+  return parts.join(' | ');
+}
+
+/** { "binary test": seconds } from nextest's PASS/FAIL lines in a log. */
+export function parseLog(text) {
+  const out = {};
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, '');
+    const m = line.match(/\s(PASS|FAIL)\s+\[\s*([\d.]+)s\]\s+(?:\(\s*\d+\/\s*\d+\)\s+)?(\S+)\s+(\S+)\s*$/);
+    if (m) out[`${m[3]} ${m[4]}`] = Math.round(Number(m[2]) * 10) / 10;
+  }
+  return out;
+}
+
+function refresh(runs) {
+  let old = {};
+  let sampled = {};
+  try {
+    const prev = JSON.parse(readFileSync(TIMINGS, 'utf8'));
+    old = prev.seconds ?? {};
+    sampled = prev.sampled ?? {};
+  } catch {
+    // a first refresh
+  }
+  const seconds = { ...old };
+  let n = 0;
+  for (const run of runs) {
+    const jobs = JSON.parse(execFileSync('gh', ['run', 'view', run, '--json', 'jobs'], { encoding: 'utf8' })).jobs;
+    for (const job of jobs.filter((j) => /^test \(host \d+ \d+\)$/.test(j.name))) {
+      const repo = execFileSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], { encoding: 'utf8' }).trim();
+      const log = execFileSync('gh', ['api', `repos/${repo}/actions/jobs/${job.databaseId}/logs`], { encoding: 'utf8', maxBuffer: 256 << 20 });
+      const got = parseLog(log);
+      Object.assign(seconds, got);
+      n += Object.keys(got).length;
+    }
+  }
+  const sorted = Object.fromEntries(Object.entries(seconds).sort(([a], [b]) => a.localeCompare(b)));
+  const file = {
+    about: 'Seconds per ordo-host integration test, from CI logs. scripts/ci-shard-plan.mjs splits the host shards by these. Refresh: node scripts/ci-shard-plan.mjs refresh <run-id>.',
+    runs: runs.map(String),
+    sampled,
+    seconds: sorted,
+  };
+  writeFileSync(TIMINGS, JSON.stringify(file, null, 1) + '\n');
+  console.log(`${n} timings read from ${runs.length} run(s); ${Object.keys(sorted).length} in ${TIMINGS}.`);
+}
+
+function main(argv) {
+  const [mode, ...rest] = argv;
+  if (mode === 'plan') {
+    const k = Number(rest[0]);
+    const n = Number(rest[1]);
+    if (!(n >= 1 && k >= 1 && k <= n)) throw new Error('usage: ci-shard-plan.mjs plan K N < nextest-list.json');
+    const tests = listed(JSON.parse(readFileSync(0, 'utf8')));
+    let timings = {};
+    try {
+      const file = JSON.parse(readFileSync(TIMINGS, 'utf8'));
+      timings = { ...(file.seconds ?? {}) };
+      if (process.env.ORDO_REFINE_AUDIT_FULL !== '1') {
+        for (const [key, divisor] of Object.entries(file.sampled ?? {})) {
+          if (typeof timings[key] === 'number') timings[key] /= divisor;
+        }
+      }
+    } catch {
+      // no timings: every test counts the same
+    }
+    const { shards, load } = plan(tests, timings, n);
+    console.error(`host shard ${k}/${n}: ${shards[k - 1].length} of ${tests.length} tests, about ${Math.round(load[k - 1])}s of test time (shards: ${load.map((x) => Math.round(x)).join(', ')}s)`);
+    console.log(filterset(shards[k - 1], tests));
+  } else if (mode === 'refresh') {
+    if (!rest.length) throw new Error('usage: ci-shard-plan.mjs refresh <run-id> [<run-id>...]');
+    refresh(rest);
+  } else throw new Error('usage: ci-shard-plan.mjs plan K N | refresh <run-id>...');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    main(process.argv.slice(2));
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
+  }
+}

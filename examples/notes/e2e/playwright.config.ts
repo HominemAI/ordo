@@ -116,7 +116,22 @@ export default defineConfig({
     // Firefox and Safari (WebKit). The virtual authenticator is Chromium only,
     // so these run the notes flows (ui/) with an emailed code for sign-in.
     // Passkey specs (browser/) never run here.
-    { name: 'firefox', testMatch: /ui\/.*\.spec\.ts/, use: { ...devices['Desktop Firefox'] } },
+    //
+    // Firefox keeps form history for the whole browser, not per context, and
+    // records a field at submit even when the page cancels the submit. So a
+    // second context typing the same address got the first context's
+    // autocomplete list, and the click on "Email me a code" only closed it
+    // (`notes-page-catch-up-flake`: every failure was the second sign-in of
+    // "after the network returns"). Two contexts stand for two devices,
+    // which share no history, so form history is off.
+    {
+      name: 'firefox',
+      testMatch: /ui\/.*\.spec\.ts/,
+      use: {
+        ...devices['Desktop Firefox'],
+        launchOptions: { firefoxUserPrefs: { 'browser.formfill.enable': false } },
+      },
+    },
     { name: 'webkit', testMatch: /ui\/.*\.spec\.ts/, use: { ...devices['Desktop Safari'] } },
     // Pictures of key screens, report only. Chromium, a fixed desktop window,
     // one locale, one time zone, light, no motion. The specs skip unless

@@ -136,8 +136,8 @@ is the user's call only when the worktree may hold uncommitted work.
 
 Source, `.git`, Docker, and the Postgres test clusters. The clusters are
 `scripts/clean-test-clusters.sh`'s and Docker is pruned by hand, both above. The default cluster lives in
-`$TMPDIR` and has its own failure mode; see `scripts/conformance-pg.sh` and
-note that macOS reaps it independently.
+`~/.ordo-pg/default` (out of `$TMPDIR` since 2026-12-03, where macOS deleted
+its files); `scripts/clean-test-clusters.sh` reports it and never removes it.
 
 ## It walks every worktree
 

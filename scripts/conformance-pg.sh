@@ -5,10 +5,16 @@
 # socket in /tmp (the socket path has a 103-byte limit, which a data directory
 # under a long scratch path will exceed). It is not registered with
 # `brew services` and needs no sudo, so `stop` really does remove it.
+#
+# The data directory is `~/.ordo-pg/default`, never the temp folder (owner,
+# 2026-12-03). macOS deletes temp files untouched for about 3 days, and it
+# took this cluster's PG_VERSION, postgresql.conf and postmaster.pid while it
+# ran, most recently around 2026-12-01. A server keeps touching its socket in
+# /tmp, so that survives.
 set -euo pipefail
 
 PGBIN="${ORDO_PGBIN:-/opt/homebrew/opt/postgresql@17/bin}"
-PGDATA="${ORDO_PGDATA:-${TMPDIR:-/tmp}/ordo-conformance-pgdata}"
+PGDATA="${ORDO_PGDATA:-$HOME/.ordo-pg/default}"
 SOCKET="${ORDO_PG_HOST:-/tmp/ordo-pg}"
 PORT="${ORDO_PG_PORT:-55432}"
 USER_NAME="${ORDO_PG_USER:-ordo}"
@@ -17,6 +23,7 @@ DB="${ORDO_PG_DB:-ordo_conformance}"
 case "${1:-}" in
   start)
     mkdir -p "$SOCKET"
+    mkdir -p "$(dirname "$PGDATA")"
     if [ ! -d "$PGDATA" ]; then
       "$PGBIN/initdb" -D "$PGDATA" -U "$USER_NAME" --auth=trust >/dev/null
     fi

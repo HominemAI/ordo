@@ -653,17 +653,25 @@ async fn a_panicking_worker_is_restarted_and_does_not_poison_the_door() {
     .await
     .expect("the supervisor starts");
 
-    // `backoff_secs` is 1, 2, 4 …, so three attempts is seven seconds of
-    // real backoff. The mechanism is what is under test; the quarantine
-    // threshold is asserted from the constant rather than waited out.
-    let restarted = wait_for(Duration::from_secs(20), || {
-        exploder.0.load(Ordering::SeqCst) >= 3
-    })
-    .await;
+    // The wait is on the third *recorded* failure, not the third attempt.
+    // The worker counts an attempt when its unit starts, and the
+    // supervisor records the failure only after the panic has unwound and
+    // been caught. Waiting on the attempt counter let the health assertion
+    // below read 2 failures while the third panic was still unwinding on a
+    // loaded runner (`supervisor-worker-restart-flake`). The mechanism is
+    // what is under test; the quarantine threshold is asserted from the
+    // constant rather than waited out.
+    let failures = || {
+        sup.health()["test.exploder"]["failures"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let restarted = wait_for(Duration::from_secs(20), || failures() >= 3).await;
     assert!(
         restarted,
-        "a panicking worker was not restarted: {} attempts",
-        exploder.0.load(Ordering::SeqCst)
+        "a panicking worker was not restarted: {} attempts, {} failures recorded",
+        exploder.0.load(Ordering::SeqCst),
+        failures()
     );
 
     let series = metrics.render_prometheus();

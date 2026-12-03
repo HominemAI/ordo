@@ -561,23 +561,13 @@ async fn loading_a_version_beside_the_active_one_drops_no_public_cache() {
     // The deployment's own space moves: everything drops.
     apply(&node.pool, V030, &v020_files()).await;
     wait(|| node.deployment.current().version == "0.3.0").await;
-    // The swap sets the version a moment before it drops the cache (seen on
-    // CI, PR 37), so the first answer after it may still be a hit. Each
-    // read before the drop is a hit; the first after it is a miss.
-    let mut seen = Vec::new();
-    for _ in 0..50 {
-        let moved = call(&node, "GET", "/op/noticeList", None, None, None).await;
-        seen.push(cache(&moved));
-        if seen.last().map(String::as_str) == Some("miss") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(
-        seen.last().map(String::as_str),
-        Some("miss"),
-        "an activation drops the cache: {seen:?}"
-    );
+    // The first read after the version moved misses. The swap drops the
+    // cache under its own lock, so no read sees the new version beside the
+    // old version's cache. It once dropped it after the swap returned and
+    // after a database round trip, and a read in between was a hit
+    // (`versions-loaded-cache-flake`, PR 37 and PR 41).
+    let moved = call(&node, "GET", "/op/noticeList", None, None, None).await;
+    assert_eq!(cache(&moved), "miss", "an activation drops the cache");
 }
 
 /// Read SSE frames until one named `event`, or `limit` passes. Answers

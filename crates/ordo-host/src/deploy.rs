@@ -1571,6 +1571,17 @@ impl Deployment {
     /// serving the old one. Without this the boot's refusal would be a
     /// check a deploy could walk around.
     pub fn swap(&self, next: Verified) -> Swapped {
+        self.swap_then(next, |_| {})
+    }
+
+    /// [`Self::swap`], running `installed` on the incoming version **before
+    /// any reader can see it**: the write lock is still held, so a reader
+    /// that gets the new version also sees what `installed` did. The deploy
+    /// path drops the public cache here; dropped after the swap returned, a
+    /// public read in between was answered from the old version's cache
+    /// (`versions-loaded-cache-flake`). `installed` must be quick and must
+    /// not read this deployment: it runs under the lock.
+    pub fn swap_then(&self, next: Verified, installed: impl FnOnce(&Loaded)) -> Swapped {
         if !self.platform.is_empty() {
             if let Err(refusal) = Self::vet_names(&next.0, &self.platform) {
                 return Swapped::Refused(refusal.to_string());
@@ -1596,6 +1607,7 @@ impl Deployment {
             others.insert(old.version.clone(), old);
         }
         drop(others);
+        installed(&slot);
         drop(slot);
         self.retain_pinned();
         Swapped::Installed { from, to }

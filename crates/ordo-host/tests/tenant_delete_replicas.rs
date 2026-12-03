@@ -169,22 +169,32 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
 
     // Both replicas have stopped serving it. The tenant's own database is
     // then dropped, since nothing in it can be read (owner, 2026-11-30),
-    // and the attachment to it released.
+    // and the attachment to it released. The release is the finisher's
+    // last step, after the drop (`tenant_erased::Finisher`), so the wait is
+    // on the release. Waiting on the drop and then reading the attachment
+    // read it between the two steps once, under load.
+    let attached = || {
+        let control = control.clone();
+        let space = ordo_crypto::SpaceId(space.clone());
+        async move {
+            ordo_exec::spacedb::lookup(&control, &space)
+                .await
+                .expect("attachment read")
+                .is_some()
+        }
+    };
     let started = Instant::now();
-    while exists(own_db.clone()).await {
+    while attached().await {
         assert!(
             started.elapsed() < Duration::from_secs(40),
-            "{own_db} still exists {:?} after the delete; A's log:\n{}",
+            "the attachment to {own_db} is still held {:?} after the delete; A's log:\n{}",
             started.elapsed(),
             a.log()
         );
         std::thread::sleep(Duration::from_millis(250));
     }
     assert!(
-        ordo_exec::spacedb::lookup(&control, &ordo_crypto::SpaceId(space.clone()))
-            .await
-            .expect("attachment read")
-            .is_none(),
-        "the attachment to the dropped database stays"
+        !exists(own_db.clone()).await,
+        "the attachment was released and {own_db} was not dropped"
     );
 }

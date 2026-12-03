@@ -7600,7 +7600,16 @@ async fn spawn_deploy_listener(
                 Ok(read) => rebuild(read).await,
                 Err(e) => eprintln!("pins: not read before the swap ({e})"),
             }
-            match deployment.swap(verified) {
+            // The bus learns the new version's ops and entities, and the
+            // public cache drops everything: a deploy may move rows, and one
+            // rule is easier to trust than a per-op diff
+            // (`design-public-path.md` §3, ruled ask 11). Done inside the
+            // swap, so no public read under the new version is answered
+            // from the old version's cache (`versions-loaded-cache-flake`).
+            let swapped = deployment.swap_then(verified, |next| {
+                crate::public::after_deploy(&pg_bus, &public, &next.fixture)
+            });
+            match swapped {
                 Swapped::AlreadyServing(v) => println!("deploy {v}: already serving"),
                 Swapped::Refused(why) => {
                     metrics.incr(crate::metrics::SHAPE_FAILURES, &[]);
@@ -7623,11 +7632,6 @@ async fn spawn_deploy_listener(
                     // opened under the old one closes with
                     // `version_changed`.
                     live_streams.recheck_now();
-                    // The bus learns the new version's ops and entities, and
-                    // the public cache drops everything: a deploy may move
-                    // rows, and one rule is easier to trust than a per-op
-                    // diff (`design-public-path.md` §3, ruled ask 11).
-                    crate::public::after_deploy(&pg_bus, &public, &deployment.current().fixture);
                     // Every tenant's database that has not followed is
                     // closed as behind until it does. Asked for here, on
                     // every replica, because an apply made straight against

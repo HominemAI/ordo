@@ -931,11 +931,11 @@ Owner rule 2026-11-23: behaviour is tested through the example apps. PRs 121 and
 
 | Behaviour | Example, project | Test |
 |---|---|---|
-| A split part with `acl` of its own starts with its whole's grants (PR 122) | notes, `split-acl` | `split-acl/split-acl.spec.ts`: one `starsAccess` row per note at the whole's level, the star set before the move reads by them, a revert and a second move make them again |
+| A split part with `acl` of its own starts with its whole's grants (PR 122) | notes, `split-acl` | `split-acl/split-acl.spec.ts`: one `starsAccess` row per note at the whole's level, the star set before the move reads by them, a revert and a second move make them again. In the `merge` group, versions from `nextVersion` |
 | A ladder that lacks a level, or holds one at another place, is refused as `split_acl_level` (PR 122) | notes, `split-acl` | same file, 2 refusal steps; each names the level or the place |
 | A merge through a link that is not unique (PR 121) | notes, `entity-merge` | built with PR 121 (0.3.15 step) |
 | `$backups` and `std.deployment.backups` list each export (PR 120) | marketing-site, browser `portability.spec.ts` | the export's `manifest_sha256` is on the owner's list, with its kind, tenant and location |
-| An import names the record it matched (`cameFrom`) | same test | the import after the page's export matches that digest; a bundle edited after it was taken answers `matched: null` and says there is no record |
+| An import names the record it matched (`cameFrom`) | same test | the import after the page's export matches that digest; a bundle edited after it was taken, imported into an empty tenant, answers `matched: null` and says there is no record |
 | Only the deployment owner lists the bundles | same test | no token is refused like an op that does not exist |
 | An orphaned `public` field stops being served at once | notes, `public-drop` | built with PR 120 |
 | Teamspace has its own stack and suite | teamspace, `api` | `isolation.spec.ts` (S1 steps 11 and 12) and `task-writes.spec.ts`: a stale save is refused `cas_miss` and keeps the first text, a move with no `rev` is refused `missing_param`, a status outside the check is refused `check_violation` (X3 steps 5 and 8, on the API) |

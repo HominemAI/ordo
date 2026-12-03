@@ -599,6 +599,434 @@ async fn a_listed_row_keeps_the_move_from_switching() {
     );
 }
 
+// ── the hold at the switch (ask 5) ───────────────────────────────────────
+
+/// What the held catch-up's script does when it meets the row raced twice.
+#[derive(Clone, Copy, PartialEq)]
+enum AtHold {
+    /// Fill it, with writes sent from both versions while it is held.
+    Fill,
+    /// Take longer than `backfill.switch_hold_max`, once.
+    Stall,
+    /// Throw on it: it is listed.
+    Throw,
+}
+
+/// What the race saw.
+#[derive(Default)]
+struct Race {
+    /// The pin when each call with rows was made.
+    pins: Vec<String>,
+    /// Writes that had landed 500 ms into the hold.
+    landed_in_hold: Option<String>,
+    /// The writes sent during the hold: one under 1.0.0's pin, one by 1.1.0.
+    x_write: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    y_write: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    stalled: bool,
+}
+
+/// A tenant in `backfilling` through `headline`, with a note `trigger` the
+/// copy has not reached, and the script that races the switch.
+///
+/// The version before writes the row each time the function is called over
+/// it, after the call read it, as a write landing just after each walk
+/// passed: `trigger` becomes `raced` during the walk, and `raced` becomes
+/// `raced again` during the catch-up before the switch. So when the switch
+/// comes the row is empty, and only the catch-up under the hold reaches it.
+/// The raw `UPDATE`s run outside any hold, as that version's writes would.
+async fn switch_race(
+    stem: &str,
+    at_hold: AtHold,
+) -> (
+    Pg,
+    Pool,
+    Pg,
+    Pool,
+    evolve::StoredPlan,
+    Arc<Script>,
+    Arc<Mutex<Race>>,
+    Arc<Node>,
+    Arc<Node>,
+) {
+    let (rpg, registry, tpg, tenant) = deployment(stem, &notes_x(), &notes_y()).await;
+    tpg.exec(
+        "INSERT INTO note (\"$space\", id, rev, title) \
+         SELECT 'acme', 'n' || lpad(i::text, 3, '0'), 1, 'note ' || i FROM generate_series(0, 39) i; \
+         INSERT INTO note (\"$space\", id, rev, title) VALUES ('acme', 't000', 1, 'trigger')",
+    )
+    .expect("rows");
+    let plan = evolve::evolve(
+        &registry,
+        "1.0.0",
+        "1.1.0",
+        &options("note.heading=fn headline", "", false),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("stores")
+    .plan;
+    let race = Arc::new(Mutex::new(Race::default()));
+    // The nodes, made once the move is open: the copy stops at its budget.
+    let own = ordo_exec::route::SinglePool::new(tenant.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &own,
+        spaces: None,
+    };
+    let opened = dual_writes::run(
+        &cx,
+        "acme",
+        &plan,
+        &with(Some(headline()), 20, Some(1)),
+        WEEK,
+        OWNER,
+    )
+    .await
+    .expect("the copy starts");
+    assert_eq!(opened.phase, MovePhase::Backfilling);
+    let epoch: i64 = one(
+        &rpg,
+        "SELECT pin_epoch FROM \"$spaces\" WHERE \"$space\" = 'acme'",
+    )
+    .parse()
+    .expect("an epoch");
+    let mut x = moving_node(&registry, &tpg.db, &notes_x(), "acme", false).await;
+    // 1.0.0's node writes under the pin it read, as the door does.
+    x.exec.pool = x
+        .exec
+        .pool
+        .for_space(&ordo_crypto::SpaceId("acme".into()))
+        .with_pin_epoch(epoch)
+        .with_overlay(
+            dual_writes::overlays_of(
+                &Versions::on(&registry)
+                    .dual_move("acme")
+                    .await
+                    .expect("read")
+                    .expect("a move"),
+            )
+            .map(|o| o.forward),
+        );
+    let x = Arc::new(x);
+    let y = Arc::new(moving_node(&registry, &tpg.db, &notes_y(), "acme", true).await);
+
+    let (r, t, rc, xn, yn) = (rpg.clone(), tpg.clone(), race.clone(), x.clone(), y.clone());
+    let script = Script::new(move |c| {
+        let titles = field_of(c, "title");
+        rc.lock().unwrap().pins.push(one(
+            &r,
+            "SELECT version FROM \"$spaces\" WHERE \"$space\" = 'acme'",
+        ));
+        for (from, to) in [("trigger", "raced"), ("raced", "raced again")] {
+            if titles.iter().any(|t| t == from) {
+                t.exec(&format!(
+                    "UPDATE note SET title = '{to}', heading = NULL, rev = rev + 1 \
+                     WHERE title = '{from}'"
+                ))
+                .expect("1.0.0 writes the row");
+            }
+        }
+        if titles.iter().any(|t| t == "raced again") {
+            match at_hold {
+                AtHold::Fill => {
+                    // Both versions write while the tenant's writes are held.
+                    let h = tokio::runtime::Handle::current();
+                    let (xn, yn) = (xn.clone(), yn.clone());
+                    let xw = h.spawn(async move {
+                        xn.write(r#"addNote($title: "at the switch, 1.0.0")"#).await
+                    });
+                    let yw = h.spawn(async move {
+                        yn.write(r#"addNote($title: "at the switch", $heading: "AT THE SWITCH")"#)
+                            .await
+                    });
+                    std::thread::sleep(Duration::from_millis(500));
+                    let mut g = rc.lock().unwrap();
+                    g.landed_in_hold = Some(one(
+                        &t,
+                        "SELECT count(*) FROM note WHERE title LIKE 'at the switch%'",
+                    ));
+                    g.x_write = Some(xw);
+                    g.y_write = Some(yw);
+                }
+                AtHold::Stall => {
+                    let mut g = rc.lock().unwrap();
+                    if !g.stalled {
+                        g.stalled = true;
+                        drop(g);
+                        std::thread::sleep(Duration::from_millis(2_500));
+                    }
+                }
+                AtHold::Throw => {
+                    return Err(FunctionFailure::Failed {
+                        class: "threw".into(),
+                        message: "Error: no headline".into(),
+                    })
+                }
+            }
+        }
+        Ok(json!({ "values": titles.iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    });
+    (rpg, registry, tpg, tenant, plan, script, race, x, y)
+}
+
+/// Run the move, again while another worker still holds the backfill lock
+/// a cancelled chunk left behind.
+async fn run_move(
+    cx: &MoveContext<'_>,
+    plan: &evolve::StoredPlan,
+    ctx: &StepContext,
+) -> Result<dual_writes::Moved, evolve::EvolveRefusal> {
+    for _ in 0..20 {
+        match dual_writes::run(cx, "acme", plan, ctx, WEEK, OWNER).await {
+            Err(e) if e.class() == "backfill_busy" => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            other => return other,
+        }
+    }
+    dual_writes::run(cx, "acme", plan, ctx, WEEK, OWNER).await
+}
+
+/// A write lands at once: no hold is left behind.
+async fn lands_at_once(node: &Node, call: &str) {
+    tokio::time::timeout(Duration::from_secs(5), node.write(call))
+        .await
+        .expect("the write is not held")
+        .expect("the write lands");
+}
+
+/// **A write racing the switch is never served empty on the new version**
+/// (owner ruling 2026-12-02, ask 5). A row 1.0.0 writes after the catch-up
+/// before the switch is empty at the switch. The tenant's writes are held,
+/// the last catch-up fills it, the pin moves, and the writes are released.
+/// No call is made after the pin moved: nothing was left for 1.1.0 to
+/// serve empty. Writes sent during the hold wait and do not land in it;
+/// 1.1.0's lands after it, and 1.0.0's is refused by the pin fence, so its
+/// node writes it again under 1.1.0 and it never lands empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_racing_the_switch_waits_at_the_hold_and_is_never_served_empty() {
+    let (_rpg, registry, tpg, tenant, plan, script, race, x, y) =
+        switch_race("ordo_bfm_hold", AtHold::Fill).await;
+    let own = ordo_exec::route::SinglePool::new(tenant.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &own,
+        spaces: None,
+    };
+    let moved = run_move(&cx, &plan, &with(Some(script.clone()), 20, None))
+        .await
+        .expect("acme moves");
+    assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+    assert_eq!(pinned(&registry, "acme").await, "1.1.0");
+    let held: Vec<&Value> = moved
+        .backfills
+        .iter()
+        .filter(|b| b["catchUp"] == "at the switch, writes held")
+        .collect();
+    assert_eq!(held.len(), 1, "{:?}", moved.backfills);
+    assert!(held[0]["heldMs"].as_u64().is_some(), "{:?}", held[0]);
+
+    let (pins, landed, xw, yw) = {
+        let mut g = race.lock().unwrap();
+        (
+            g.pins.clone(),
+            g.landed_in_hold.clone(),
+            g.x_write.take(),
+            g.y_write.take(),
+        )
+    };
+    assert_eq!(landed.as_deref(), Some("0"), "no write landed in the hold");
+    assert!(
+        pins.iter().all(|p| p == "1.0.0"),
+        "every row was filled before the pin moved: {pins:?}"
+    );
+    assert_eq!(
+        one(&tpg, "SELECT heading FROM note WHERE title = 'raced again'"),
+        "RACED AGAIN"
+    );
+    yw.expect("sent")
+        .await
+        .expect("joined")
+        .expect("1.1.0's held write lands after the hold");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT heading FROM note WHERE title = 'at the switch'"
+        ),
+        "AT THE SWITCH"
+    );
+    let refused = xw
+        .expect("sent")
+        .await
+        .expect("joined")
+        .expect_err("fenced");
+    assert!(refused.contains("pin_moved"), "{refused}");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM note WHERE title = 'at the switch, 1.0.0'"
+        ),
+        "0",
+        "1.0.0's held write never lands under 1.1.0's pin"
+    );
+    assert_eq!(
+        one(&tpg, "SELECT count(*) FROM note WHERE heading IS NULL"),
+        "0"
+    );
+    // Released: a write lands at once.
+    lands_at_once(&y, r#"addNote($title: "after", $heading: "AFTER")"#).await;
+    drop(x);
+}
+
+/// **A hold past `backfill.switch_hold_max` is abandoned** (ask 5). The
+/// held catch-up stalls past the 1 s bound: the switch is refused by name,
+/// naming the setting and the run again, the writes are released at once,
+/// and the tenant stays on 1.0.0. The run again switches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_past_its_bound_releases_the_writes_and_keeps_the_tenant() {
+    let (_rpg, registry, tpg, tenant, plan, script, _race, x, _y) =
+        switch_race("ordo_bfm_hold_max", AtHold::Stall).await;
+    let own = ordo_exec::route::SinglePool::new(tenant.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &own,
+        spaces: None,
+    };
+    let mut ctx = with(Some(script.clone()), 20, None);
+    ctx.settings.switch_hold_max = Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let err = run_move(&cx, &plan, &ctx)
+        .await
+        .expect_err("the hold ran out");
+    assert_eq!(err.class(), "switch_hold_exceeded", "{err}");
+    let said = err.to_string();
+    assert!(said.contains("backfill.switch_hold_max"), "{said}");
+    assert!(
+        said.contains("ordo evolve --tenant acme --to 1.1.0"),
+        "{said}"
+    );
+    assert!(said.contains("serves `1.0.0`"), "{said}");
+    assert!(started.elapsed() < Duration::from_secs(30), "bounded");
+    assert_eq!(pinned(&registry, "acme").await, "1.0.0", "no switch");
+    let phase = Versions::on(&registry)
+        .dual_move("acme")
+        .await
+        .expect("read")
+        .expect("open")
+        .phase;
+    assert_eq!(phase, MovePhase::Gated);
+    // Released: 1.0.0 writes at once, under its pin.
+    lands_at_once(&x, r#"addNote($title: "after the hold")"#).await;
+
+    let moved = run_move(&cx, &plan, &ctx)
+        .await
+        .expect("the run again moves");
+    assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM note WHERE heading IS DISTINCT FROM upper(title)"
+        ),
+        "0"
+    );
+
+    // The setting: 10 s by default, a length from 1 second to 10 minutes,
+    // anything else refused by name.
+    assert_eq!(
+        BackfillSettings::default().switch_hold_max,
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        ordo_host::backfill::check_setting("backfill.switch_hold_max", Some("30s"))
+            .expect("takes it"),
+        Some("30".into())
+    );
+    // At or above the database statement timeout: refused, naming both.
+    use ordo_host::backfill::check_hold_under_timeout;
+    check_hold_under_timeout(Duration::from_secs(10), Some(Duration::from_secs(30)))
+        .expect("under it");
+    check_hold_under_timeout(Duration::from_secs(600), None).expect("no timeout");
+    for hold in [30, 31] {
+        let said =
+            check_hold_under_timeout(Duration::from_secs(hold), Some(Duration::from_secs(30)))
+                .expect_err("at or above it")
+                .to_string();
+        assert!(said.contains("backfill.switch_hold_max"), "{said}");
+        assert!(said.contains("ORDO_PG_STATEMENT_TIMEOUT_MS"), "{said}");
+    }
+    // The pool's own timeout reaches the setting op.
+    let tight = Pool::connect_with(
+        cfg(&_rpg.db),
+        ordo_exec::PoolLimits {
+            statement_timeout: Some(Duration::from_secs(5)),
+            ..ordo_exec::PoolLimits::default()
+        },
+    )
+    .await
+    .expect("a pool");
+    let said = ordo_host::backfill::set_setting(
+        &tight,
+        "backfill.switch_hold_max",
+        Some("5s"),
+        OWNER,
+        "a hold at the timeout",
+        1,
+    )
+    .await
+    .expect_err("at the timeout")
+    .to_string();
+    assert!(said.contains("ORDO_PG_STATEMENT_TIMEOUT_MS"), "{said}");
+    ordo_host::backfill::set_setting(
+        &tight,
+        "backfill.switch_hold_max",
+        Some("4s"),
+        OWNER,
+        "a hold under the timeout",
+        1,
+    )
+    .await
+    .expect("under the timeout");
+    for bad in ["0", "11m", "soon"] {
+        let refused = ordo_host::backfill::check_setting("backfill.switch_hold_max", Some(bad))
+            .expect_err(bad);
+        let said = refused.to_string();
+        assert!(said.contains("backfill.switch_hold_max"), "{said}");
+        assert!(said.contains("ordo versions set"), "{said}");
+    }
+}
+
+/// **A row listed at the hold releases it** (asks 2 and 5). The function
+/// throws on the row the held catch-up reaches: the switch refuses as build
+/// 1's list does, the writes are released at once, and the tenant stays on
+/// 1.0.0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_listed_at_the_hold_releases_the_writes() {
+    let (_rpg, registry, tpg, tenant, plan, script, _race, x, _y) =
+        switch_race("ordo_bfm_hold_listed", AtHold::Throw).await;
+    let own = ordo_exec::route::SinglePool::new(tenant.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &own,
+        spaces: None,
+    };
+    let err = run_move(&cx, &plan, &with(Some(script.clone()), 20, None))
+        .await
+        .expect_err("a row is listed");
+    assert_eq!(err.class(), "backfill_rows_listed", "{err}");
+    assert!(err.to_string().contains("ordo evolve --failures"), "{err}");
+    assert_eq!(pinned(&registry, "acme").await, "1.0.0", "no switch");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM \"$backfill_failures\" WHERE outcome = 'listed'"
+        ),
+        "1"
+    );
+    lands_at_once(&x, r#"addNote($title: "after the listed row")"#).await;
+}
+
 // ── splits and reverses by function ──────────────────────────────────────
 
 /// `firstName` gives the first word of `fullName`; `joinName` gives

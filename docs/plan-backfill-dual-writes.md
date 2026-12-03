@@ -579,6 +579,52 @@ package"):
   function move on the deployment's own database; a rollback that runs
   reverse functions itself.
 
+**Ruled 2026-12-02** (board task `backfill-functions-the-10-choices-left`
+ask 5, "yes document it"): a row written between the last catch-up before
+the switch and the switch read empty on the new version until the
+catch-up after it. That broke ask 2's promise. Fix: hold that tenant's
+writes at the switch, just long enough for a last catch-up. The only hold.
+
+**Built (the switch hold, 2026-12-02, PR to `bleeding`).**
+
+- **The hold** reuses the write fence on `"$renames"`. Every write takes
+  it in `ROW SHARE` mode as its first statement, before its snapshot. The
+  switch takes it in `EXCLUSIVE` mode in the tenant's database
+  (`dual_writes::hold_writes`). In-flight writes end first; new ones wait.
+  A function move runs only on a database of the tenant's own, so only
+  its writes wait. The backfill's chunks do not take the lock.
+- **Under the hold:** a last catch-up over the empty rows, then the grant
+  kills, the pin switch and the fence raised to the new epoch. Then the
+  hold is released. A write held under the old pin is refused by the
+  fence, and its node writes it again under the new version (the door
+  answers `server_busy` when the op changed).
+- **The bound:** `backfill.switch_hold_max`, default 10 s, 1 s to 10 min,
+  set like the other `backfill.*` settings. It bounds the wait for the
+  lock and the catch-up. Past it the hold is released, the tenant stays
+  `gated` on the version before, and the move refuses
+  `switch_hold_exceeded`, naming the setting and the run again.
+- **Under the statement timeout:** a value at or above the database
+  statement timeout (`ORDO_PG_STATEMENT_TIMEOUT_MS`, 30 s by default) is
+  refused, naming both, when set (`backfill::check_hold_under_timeout`)
+  and again at the move, so a held write waits and never times out.
+- **A listed row** at the held catch-up releases the hold and refuses as
+  build 1 does (`backfill_rows_listed`).
+- The answer reports the held catch-up (`catchUp: "at the switch, writes
+  held"`, `heldMs`); the CLI prints `writes held <n> ms`.
+- Tests: `crates/ordo-host/tests/backfill_moves.rs`. A row the old version
+  writes after the catch-up before the switch is filled under the hold,
+  and no function call is made after the pin moved. Writes from both
+  versions sent during the hold do not land in it; the new version's
+  lands after, the old one's is refused by the fence. A hold past a 1 s
+  bound is abandoned and released, the tenant stays, and the run again
+  switches. A row listed at the hold releases it. The setting's refusals.
+- Known limits: the held catch-up walks every row of the table to find
+  the empty ones, so a large table needs a longer bound. Held writes keep
+  their pool connections while they wait, so under heavy load the
+  catch-up may wait for one and the hold may run out; the move then stays
+  on the version before. The notes e2e `fill-fn` does not race a write at
+  the switch: a page write cannot be timed to the hold from the CLI.
+
 ---
 
 ## 7 · Sealed fields, blobs and tenant storage

@@ -4744,7 +4744,7 @@ fn backfill_lines(b: &serde_json::Value) -> String {
     format!(
         "BACKFILL\n  chunk rows    {}\n  chunk timeout {}s\n  max attempts  {}\n  budget        {}\n  \
          concurrency   {}\n  per database  {}\n  max failed rows   {}\n  function retries  {}\n  \
-         function backoff  {}s\n",
+         function backoff  {}s\n  switch hold max   {}s\n",
         n("chunkRows").unwrap_or_else(|| "?".into()),
         n("chunkTimeout").unwrap_or_else(|| "?".into()),
         n("maxAttempts").unwrap_or_else(|| "?".into()),
@@ -4754,6 +4754,7 @@ fn backfill_lines(b: &serde_json::Value) -> String {
         n("maxFailedRows").unwrap_or_else(|| "?".into()),
         n("functionRetries").unwrap_or_else(|| "?".into()),
         n("functionBackoff").unwrap_or_else(|| "?".into()),
+        n("switchHoldMax").unwrap_or_else(|| "?".into()),
     )
 }
 

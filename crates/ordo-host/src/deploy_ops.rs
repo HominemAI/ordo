@@ -1392,6 +1392,7 @@ pub async fn execute(
                     crate::backfill::MAX_FAILED_ROWS_SETTING => "maxFailedRows",
                     crate::backfill::FUNCTION_RETRIES_SETTING => "functionRetries",
                     crate::backfill::FUNCTION_BACKOFF_SETTING => "functionBackoff",
+                    crate::backfill::SWITCH_HOLD_MAX_SETTING => "switchHoldMax",
                     _ => "budget",
                 }]
                 .clone();

@@ -2358,6 +2358,11 @@ impl<'a> Rollouts<'a> {
         at: u64,
     ) -> Result<Option<String>, RolloutRefusal> {
         let warning = self.end_check(r).await?;
+        // The trade every activation makes (`sa::trade_kept`): a rollout
+        // back across B10 reads a whole index on the own database.
+        sa::trade_kept(self.pool, self.pool, &r.target)
+            .await
+            .map_err(|e| RolloutRefusal::Store(PoolError::db(e)))?;
         Versions::on(self.pool)
             .activate_alone(&r.target, actor, Timestamp(at))
             .await?;

@@ -1134,9 +1134,17 @@ pub async fn run(
         }
         // The plain index each held unique's guard reads, once the expand
         // has made its columns (11b part 5). Run again, it is found there.
-        index_held(&target, &overlay)
-            .await
-            .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, true))?;
+        index_held(
+            &target,
+            &overlay,
+            &sa::Sent {
+                actor,
+                op: crate::evolve::OP,
+                what: &format!("held indexes, move {} → {}", plan.from, plan.to),
+            },
+        )
+        .await
+        .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, true))?;
         if shared {
             // Every space there writes under a check the step holds, once
             // the expand has made the columns it reads (11b): a space on
@@ -1314,7 +1322,7 @@ pub async fn run(
              `{}` meanwhile",
             plan.to, plan.from
         );
-        check_held(&target, &overlay, &m.to, &fix)
+        sa::check_held(&target, &held_in(&overlay), &m.to, &fix)
             .await
             .map_err(|why| {
                 cx.err(
@@ -1329,9 +1337,20 @@ pub async fn run(
         // A unique lands now, before Y serves: Y's writes that converge on
         // its key (`INSERT … ON CONFLICT`) need its index. A check waits for
         // the close.
-        land_uniques(&target, &overlay)
-            .await
-            .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, false))?;
+        land_uniques(
+            &target,
+            &overlay,
+            &sa::Sent {
+                actor,
+                op: crate::evolve::OP,
+                what: &format!(
+                    "held uniques at the switch, move {} → {}",
+                    plan.from, plan.to
+                ),
+            },
+        )
+        .await
+        .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, false))?;
         // **The hold at the switch** (owner ruling 2026-12-02, ask 5): a
         // row the version before wrote since the catch-up above is empty,
         // and the new version must never serve it so. The tenant's writes
@@ -1861,25 +1880,34 @@ pub async fn close_with(
             ));
         }
     }
-    check_held(&target, &overlay, &m.to, &fix)
-        .await
-        .map_err(|why| run_err("held_constraint_broken", why))?;
-    if !after.is_empty() {
-        sa::execute(&target, &after)
-            .await
-            .map_err(|f| run_err("execute_failed", f.to_string()))?;
-    }
-    // Each fill's `NOT NULL` has landed: no space there writes it by its
-    // mapping any more.
     let filled: Vec<BackfillStep> = overlay["backfills"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(BackfillStep::from_json)
         .collect();
-    forget_fills(&target, &filled)
-        .await
-        .map_err(|e| run_err("internal", format!("$fills: {e}")))?;
+    let what = format!("soak closed, step {}", m.step);
+    let sent = || sa::Sent {
+        actor,
+        op: crate::evolve::OP,
+        what: &what,
+    };
+    // The close lands the one way a step finishes (`sa::land_step`): the
+    // held rows checked, the statements sent, each fill and held check
+    // forgotten.
+    sa::land_step(
+        &target,
+        &sa::Landing {
+            held: &held_in(&overlay),
+            after: &after,
+            fills: &filled,
+            to: &m.to,
+            fix: &fix,
+            sent: sent(),
+        },
+    )
+    .await
+    .map_err(|e| run_err(e.class(), e.to_string()))?;
     // A split's or a merge's old fields (15b): orphaned now, never kept
     // current again.
     for m in overlay["maps"]
@@ -1903,10 +1931,6 @@ pub async fn close_with(
             }
         }
     }
-    // Each held check has landed: the database holds every space to it.
-    forget_held(&target, &held_in(&overlay))
-        .await
-        .map_err(|e| run_err("internal", format!("$held: {e}")))?;
     // The guards end with the move: their plain indexes go (11b part 5).
     drop_held_indexes(&target, &overlay)
         .await
@@ -1928,39 +1952,18 @@ pub async fn close_with(
         .await
         .map_err(|e| run_err("internal", format!("$move_revs: {e}")))?;
     }
-    match sa::schema_state(&target, &y.schema).await {
-        Ok(sa::SchemaState::Matches { .. }) => {}
-        Ok(other) => {
-            return Err(run_err(
+    sa::record_step(&target, &y.schema, &m.from, &m.to, &sent())
+        .await
+        .map_err(|e| match e {
+            sa::NotRecorded::StillBehind(other) => run_err(
                 "still_behind",
                 format!(
                     "the database lacks part of `{}` at the close: {other:?}",
                     m.to
                 ),
-            ))
-        }
-        Err(e) => return Err(run_err("internal", e)),
-    }
-    if ordo_exec::spacedb::recorded_version(&target).await.ok()
-        != Some(ordo_exec::spacedb::TargetVersion::At(m.to.clone()))
-    {
-        sa::record(
-            &target,
-            &sa::Record {
-                kind: ordo_exec::migrate::kind::VERSION,
-                from: Some(&m.from),
-                to: &m.to,
-                actor,
-                op: crate::evolve::OP,
-                changes: &format!("soak closed, step {}", m.step),
-                ddl: "",
-                phase: ordo_exec::migrate::phase::APPLIED,
-                note: "",
-            },
-        )
-        .await
-        .map_err(|e| run_err("internal", e))?;
-    }
+            ),
+            sa::NotRecorded::Internal(e) => run_err("internal", e),
+        })?;
     // The old columns: kept, never written again, and recorded (§2.7).
     let mut left: Vec<ordo_exec::orphans::Left> = overlay["orphans"]
         .as_array()
@@ -2307,54 +2310,6 @@ async fn record_held(target: &Pool, overlay: &Value, from: &str, to: &str) -> Re
     tx.commit().await.map_err(e)
 }
 
-/// **A held check leaves `$held`** once it has landed: at the close of the
-/// step's soaks on a shared database, or at the end of the step run there
-/// with `ordo evolve --run`. Nothing when none was recorded.
-pub(crate) async fn forget_held(
-    target: &Pool,
-    held: &[sa::Held],
-) -> Result<(), ordo_exec::PoolError> {
-    for h in held {
-        match target
-            .rows(&format!(
-                "DELETE FROM \"$held\" WHERE \"entity\" = {} AND \"name\" = {}",
-                sql_lit(&h.entity),
-                sql_lit(&h.name)
-            ))
-            .await
-        {
-            Ok(_) => {}
-            Err(e) if e.is_missing_table() => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-/// **A fill's record leaves `$fills`** once its `NOT NULL` has landed: at
-/// the close of the step's soaks on a shared database, or at the end of the
-/// step run there with `ordo evolve --run`. Nothing when none was recorded.
-pub(crate) async fn forget_fills(
-    target: &Pool,
-    backfills: &[BackfillStep],
-) -> Result<(), ordo_exec::PoolError> {
-    for b in backfills.iter().filter(|b| b.code != "B4") {
-        match target
-            .rows(&format!(
-                "DELETE FROM \"$fills\" WHERE \"entity\" = {} AND \"field\" = {}",
-                sql_lit(&b.entity),
-                sql_lit(&b.field)
-            ))
-            .await
-        {
-            Ok(_) => {}
-            Err(e) if e.is_missing_table() => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 /// What the move holds (`$moves.overlay`'s `held`, 11b part 4).
 fn held_in(overlay: &Value) -> Vec<sa::Held> {
     overlay["held"]
@@ -2370,7 +2325,7 @@ fn held_in(overlay: &Value) -> Vec<sa::Held> {
 /// Without it the guard reads the whole table for each row written. Made
 /// once the expand has made the columns; found there on a run again or by a
 /// later tenant's move on the same database.
-async fn index_held(target: &Pool, overlay: &Value) -> Result<(), String> {
+async fn index_held(target: &Pool, overlay: &Value, sent: &sa::Sent<'_>) -> Result<(), String> {
     let steps: Vec<sa::Step> = held_in(overlay)
         .iter()
         .filter_map(|h| {
@@ -2388,7 +2343,7 @@ async fn index_held(target: &Pool, overlay: &Value) -> Result<(), String> {
     if steps.is_empty() {
         return Ok(());
     }
-    sa::execute(target, &steps)
+    sa::execute_recorded(target, &steps, sent)
         .await
         .map(|_| ())
         .map_err(|f| f.to_string())
@@ -2405,11 +2360,6 @@ async fn drop_held_indexes(target: &Pool, overlay: &Value) -> Result<(), ordo_ex
         }
     }
     Ok(())
-}
-
-/// The rows checked against each unique or check the move holds.
-async fn check_held(target: &Pool, overlay: &Value, to: &str, fix: &str) -> Result<(), String> {
-    crate::evolve::check_held(target, &held_in(overlay), to, fix).await
 }
 
 /// The held constraints the database already has, by name.
@@ -2439,7 +2389,7 @@ async fn existing_constraints(target: &Pool, overlay: &Value) -> Result<Vec<Stri
 /// the version after converges on its key (`INSERT … ON CONFLICT`), which
 /// needs its index. Once there, a later switch on the same database finds
 /// it and sends nothing.
-async fn land_uniques(target: &Pool, overlay: &Value) -> Result<(), String> {
+async fn land_uniques(target: &Pool, overlay: &Value, sent: &sa::Sent<'_>) -> Result<(), String> {
     let landed = existing_constraints(target, overlay).await?;
     let steps: Vec<sa::Step> = held_in(overlay)
         .into_iter()
@@ -2458,7 +2408,7 @@ async fn land_uniques(target: &Pool, overlay: &Value) -> Result<(), String> {
     if steps.is_empty() {
         return Ok(());
     }
-    sa::execute(target, &steps)
+    sa::execute_recorded(target, &steps, sent)
         .await
         .map(|_| ())
         .map_err(|f| f.to_string())

@@ -3738,6 +3738,45 @@ pub struct KeptIndex {
     pub live: Option<String>,
 }
 
+/// **The trade every activation makes** on the deployment's own database
+/// ([`restore_kept_indexes`]): a blind index kept under the normalization
+/// `version` declares is traded back in before "active" moves to it, so
+/// `==` under `version` finds every row. `registry` holds the stored
+/// versions; the version leaving is the active one. Called by every route
+/// to "active": an apply that activates, the activation of a stored
+/// version, and a rollout's end. Nothing when no index was kept, or when
+/// `version` is not stored or does not compile (the gate, [`holds`],
+/// refuses those by name). The fields traded, `entity.field`.
+pub async fn trade_kept(
+    pool: &Pool,
+    registry: &Pool,
+    version: &str,
+) -> Result<Vec<String>, String> {
+    let v = crate::versions::Versions::on(registry);
+    let compile = |source: &str| {
+        crate::Fixture::from_source(source, "")
+            .ok()
+            .map(|f| f.schema)
+    };
+    let Some(target) = v
+        .get(version)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|a| compile(&a.source))
+    else {
+        return Ok(Vec::new());
+    };
+    let leaving = match v.active_version().await.map_err(|e| e.to_string())? {
+        Some(a) if a != version => v
+            .get(&a)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|a| compile(&a.source)),
+        _ => None,
+    };
+    restore_kept_indexes(pool, &target, leaving.as_ref(), None).await
+}
+
 /// The kept blind indexes [`restore_kept_indexes`] would trade in for
 /// `schema`. Reads; changes nothing. Empty on a database with no `$seals`.
 /// The database's own error, so a caller can tell a busy pool apart.
@@ -7950,6 +7989,275 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// ── finishing a step ────────────────────────────────────────────────────
+
+impl ExecFailure {
+    /// The `$migrations` phase this failure is recorded under.
+    pub fn phase(&self) -> &'static str {
+        match self {
+            // A lock that never came: every attempt rolled back, and
+            // an index attempt dropped what it had started, so the
+            // database is as it was.
+            ExecFailure::Transaction { .. } | ExecFailure::LockTimeout { .. } => {
+                migrate::phase::FAILED
+            }
+            // The transaction committed; the constraint was dropped
+            // again, so the table holds the other changes and nothing
+            // of it.
+            ExecFailure::Validate { .. } => migrate::phase::VALIDATE_FAILED,
+            ExecFailure::Index { .. } => migrate::phase::INDEX_INVALID,
+        }
+    }
+}
+
+/// Who sent a set of steps outside an apply, and what they were for. It is
+/// what the `$migrations` row says when they fail.
+pub struct Sent<'a> {
+    pub actor: &'a str,
+    pub op: &'a str,
+    /// One line: `end of step 0.1.0 → 0.2.0`.
+    pub what: &'a str,
+}
+
+/// [`execute`], and a `$migrations` row when it fails. An apply writes its
+/// own row ([`apply_planned`]); every other sender of steps calls this, so
+/// a failure of theirs is on the record too.
+///
+/// The row's version is the one the database already records: a failed
+/// send never moves it, whatever the phase.
+pub async fn execute_recorded(
+    pool: &Pool,
+    steps: &[Step],
+    sent: &Sent<'_>,
+) -> Result<Executed, ExecFailure> {
+    let failure = match execute(pool, steps).await {
+        Ok(done) => return Ok(done),
+        Err(f) => f,
+    };
+    // With no recorded version there is nothing a row could keep in place,
+    // and a row would give the database one. The failure is returned alone.
+    if let Ok(ordo_exec::spacedb::TargetVersion::At(at)) =
+        ordo_exec::spacedb::recorded_version(pool).await
+    {
+        let ddl: String = steps.iter().map(|s| s.sql.as_str()).collect();
+        // The failure is what the caller is told. A row that could not be
+        // written does not replace it.
+        let _ = record(
+            pool,
+            &Record {
+                kind: migrate::kind::ADDITIVE,
+                from: Some(&at),
+                to: &at,
+                actor: sent.actor,
+                op: sent.op,
+                changes: sent.what,
+                ddl: &ddl,
+                phase: failure.phase(),
+                note: &failure.to_string(),
+            },
+        )
+        .await;
+    }
+    Err(failure)
+}
+
+/// **The rows checked against what a step held**, before the uniques and
+/// checks land: one that would not land refuses, naming it and the first
+/// rows that break it, `space/id`, with `fix`. Nothing lands then.
+pub async fn check_held(pool: &Pool, held: &[Held], to: &str, fix: &str) -> Result<(), String> {
+    for h in held {
+        let rows = h.breaking(pool, 5).await?;
+        if rows.is_empty() {
+            continue;
+        }
+        let (rule, asks) = h.rule(to);
+        return Err(format!(
+            "`{}` {rule} ({asks}), and it cannot land: {} break{} it: {}. Nothing \
+             landed. Change those rows, then {fix}",
+            h.entity,
+            if rows.len() >= 5 {
+                "these rows and maybe more".to_string()
+            } else if rows.len() == 1 {
+                "1 row".to_string()
+            } else {
+                format!("{} rows", rows.len())
+            },
+            if rows.len() == 1 { "s" } else { "" },
+            rows.join(", "),
+        ));
+    }
+    Ok(())
+}
+
+/// **A held check leaves `$held`** once it has landed. Nothing when none
+/// was recorded.
+async fn forget_held(pool: &Pool, held: &[Held]) -> Result<(), PoolError> {
+    for h in held {
+        match pool
+            .rows(&format!(
+                "DELETE FROM \"$held\" WHERE \"entity\" = {} AND \"name\" = {}",
+                ordo_exec::sql_lit(&h.entity),
+                ordo_exec::sql_lit(&h.name)
+            ))
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.is_missing_table() => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// **A fill's record leaves `$fills`** once its `NOT NULL` has landed.
+/// Nothing when none was recorded.
+async fn forget_fills(pool: &Pool, fills: &[BackfillStep]) -> Result<(), PoolError> {
+    for b in fills.iter().filter(|b| b.code != "B4") {
+        match pool
+            .rows(&format!(
+                "DELETE FROM \"$fills\" WHERE \"entity\" = {} AND \"field\" = {}",
+                ordo_exec::sql_lit(&b.entity),
+                ordo_exec::sql_lit(&b.field)
+            ))
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.is_missing_table() => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// What a step's end lands, for [`land_step`].
+pub struct Landing<'a> {
+    /// The uniques and checks the step held to its end.
+    pub held: &'a [Held],
+    /// The statements kept for the end: each `NOT NULL`, each held
+    /// constraint, each drop.
+    pub after: &'a [Step],
+    /// The fills whose `NOT NULL` lands here.
+    pub fills: &'a [BackfillStep],
+    /// The version the step leads to.
+    pub to: &'a str,
+    /// What to do after changing the rows that break a held constraint.
+    pub fix: &'a str,
+    pub sent: Sent<'a>,
+}
+
+/// Why a step's end did not land.
+#[derive(Debug, Clone)]
+pub enum NotLanded {
+    /// Rows break a unique or a check the step held. Nothing landed.
+    HeldBroken(String),
+    /// The statements failed. `$migrations` holds a row saying so.
+    ExecFailed(ExecFailure),
+    /// The statements landed, and a record of the step could not be
+    /// cleared. Running the end again clears it.
+    Internal(String),
+}
+
+impl NotLanded {
+    /// The greppable class, the one both callers always reported.
+    pub fn class(&self) -> &'static str {
+        match self {
+            NotLanded::HeldBroken(_) => "held_constraint_broken",
+            NotLanded::ExecFailed(_) => "execute_failed",
+            NotLanded::Internal(_) => "internal",
+        }
+    }
+
+    /// Asking again may succeed with nothing changed.
+    pub fn transient(&self) -> bool {
+        matches!(self, NotLanded::Internal(_))
+    }
+}
+
+impl std::fmt::Display for NotLanded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotLanded::HeldBroken(why) | NotLanded::Internal(why) => f.write_str(why),
+            NotLanded::ExecFailed(failure) => write!(f, "{failure}"),
+        }
+    }
+}
+
+/// **Land a step's end on one database.** The one way a step finishes,
+/// for a step run there (`ordo evolve --run`) and for the close of a
+/// dual-write move's soak:
+///
+/// 1. the rows are checked against each held unique and check;
+/// 2. the end's statements are sent, and a failure is recorded;
+/// 3. each fill and each held check leaves its record, having landed.
+///
+/// It does not record the version: the caller has its own leavings to
+/// record first, then calls [`record_step`].
+pub async fn land_step(pool: &Pool, l: &Landing<'_>) -> Result<(), NotLanded> {
+    check_held(pool, l.held, l.to, l.fix)
+        .await
+        .map_err(NotLanded::HeldBroken)?;
+    if !l.after.is_empty() {
+        execute_recorded(pool, l.after, &l.sent)
+            .await
+            .map_err(NotLanded::ExecFailed)?;
+    }
+    forget_fills(pool, l.fills)
+        .await
+        .map_err(|e| NotLanded::Internal(format!("$fills: {e}")))?;
+    forget_held(pool, l.held)
+        .await
+        .map_err(|e| NotLanded::Internal(format!("$held: {e}")))?;
+    Ok(())
+}
+
+/// Why a finished step was not recorded.
+#[derive(Debug, Clone)]
+pub enum NotRecorded {
+    /// The database does not hold the version the step leads to.
+    StillBehind(SchemaState),
+    Internal(String),
+}
+
+/// **Record that a database holds `to`**, once a step's end has landed.
+/// What was applied is checked, not assumed: the database is read against
+/// `schema` first, and one that lacks part of it is refused. Nothing is
+/// written when the database already records `to`.
+pub async fn record_step(
+    pool: &Pool,
+    schema: &Schema,
+    from: &str,
+    to: &str,
+    sent: &Sent<'_>,
+) -> Result<(), NotRecorded> {
+    match schema_state(pool, schema).await {
+        Ok(SchemaState::Matches { .. }) => {}
+        Ok(other) => return Err(NotRecorded::StillBehind(other)),
+        Err(e) => return Err(NotRecorded::Internal(e)),
+    }
+    match ordo_exec::spacedb::recorded_version(pool).await {
+        Ok(ordo_exec::spacedb::TargetVersion::At(v)) if v == to => return Ok(()),
+        Ok(_) => {}
+        Err(e) => return Err(NotRecorded::Internal(e.to_string())),
+    }
+    record(
+        pool,
+        &Record {
+            kind: migrate::kind::VERSION,
+            from: Some(from),
+            to,
+            actor: sent.actor,
+            op: sent.op,
+            changes: sent.what,
+            ddl: "",
+            phase: migrate::phase::APPLIED,
+            note: "",
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(NotRecorded::Internal)
+}
+
 // ── the whole apply, as one call ────────────────────────────────────────
 
 /// What an apply did.
@@ -8301,19 +8609,7 @@ async fn apply_planned_tables(
     let (outcome, phase, note) = match execute(pool, &triaged.steps).await {
         Ok(executed) => (Ok(executed), migrate::phase::APPLIED, String::new()),
         Err(failure) => {
-            let phase = match &failure {
-                // A lock that never came: every attempt rolled back, and
-                // an index attempt dropped what it had started, so the
-                // database is as it was.
-                ExecFailure::Transaction { .. } | ExecFailure::LockTimeout { .. } => {
-                    migrate::phase::FAILED
-                }
-                // The transaction committed; the constraint was dropped
-                // again, so the table holds the other changes and nothing
-                // of it.
-                ExecFailure::Validate { .. } => migrate::phase::VALIDATE_FAILED,
-                ExecFailure::Index { .. } => migrate::phase::INDEX_INVALID,
-            };
+            let phase = failure.phase();
             let note = failure.to_string();
             (Err(failure), phase, note)
         }

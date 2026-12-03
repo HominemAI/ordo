@@ -139,14 +139,21 @@ test('a tenant exports real data and imports a staged bundle without duplicating
       expect((await read(source)).find(row => row.id === id)).toMatchObject({ title });
     }
     // A bundle edited after it was taken has another digest, and no record
-    // answers for it. The import still runs and says so.
-    const edited = resolve(state, 'imports', destination, 'edited');
+    // answers for it. The import still runs, into an empty tenant, and says so.
+    const made = await rows(await request.post(`${stack().door}/op/std.space.create`, {
+      headers: { ...headers, 'Idempotency-Key': randomUUID() }, data: { name: `Portability edited ${randomUUID()}`, owner: principal },
+    }));
+    const third = made[0].space as string;
+    tenants.push(third);
+    const member = (await rows(await request.get(`${stack().door}/op/people`, { headers: scoped(third) })))[0].id;
+    const edited = resolve(state, 'imports', third, 'edited');
+    await mkdir(resolve(edited, '..'), { recursive: true });
     await cp(path, edited, { recursive: true, errorOnExist: true, force: false });
     const manifestPath = resolve(edited, 'manifest.json');
     await writeFile(manifestPath, JSON.stringify({ ...JSON.parse(await readFile(manifestPath, 'utf8')), note: 'edited by hand' }));
-    await writeFile(`${edited}.people`, JSON.stringify(people));
+    await writeFile(`${edited}.people`, JSON.stringify(Object.fromEntries(Object.keys(people).map(k => [k, member]))));
     const twice = (await rows(await request.post(`${stack().door}/op/std.space.import`, {
-      headers: scoped(destination), data: { bundle: 'edited', name: `edited-${randomUUID()}` },
+      headers: scoped(third), data: { bundle: 'edited', name: `edited-${randomUUID()}` },
     })))[0].cameFrom;
     expect(twice.matched).toBeNull();
     expect(twice.digest).not.toBe(exported.manifest_sha256);

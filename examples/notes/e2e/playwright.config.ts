@@ -243,6 +243,17 @@ export default defineConfig({
       dependencies: ['entity-merge'],
       use: { ...devices['Desktop Chrome'] },
     },
+    // A split part with `acl` of its own starts with the grants of its
+    // whole (plan-versions.md, increment 15c), and a ladder that differs
+    // is refused. It stores 0.3.17 to 0.3.19, above `fill-fn`'s 0.3.16 and
+    // below `branch`'s 0.5.x, so it runs between them. Locally,
+    // `--project=split-acl --no-deps`.
+    {
+      name: 'split-acl',
+      testMatch: /split-acl\/.*\.spec\.ts/,
+      dependencies: ['fill-fn'],
+      use: { ...devices['Desktop Chrome'] },
+    },
     // Dev branches as tenants on their own version (plan-versions.md
     // increment 5): 2 branches served side by side while the stack serves
     // its own. It applies programs, so it runs after `fill-fn`.
@@ -250,7 +261,7 @@ export default defineConfig({
     {
       name: 'branch',
       testMatch: /branch\/.*\.spec\.ts/,
-      dependencies: ['fill-fn'],
+      dependencies: ['split-acl'],
       use: { ...devices['Desktop Chrome'] },
     },
     // Tenant builds (plan-versions.md increment 16): a beta tenant serves the

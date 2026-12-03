@@ -4,7 +4,7 @@ import { resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { state, stack, rows, refused } from '../support.js';
+import { state, stack, rows, refused, sameRefusal } from '../support.js';
 
 test('a tenant exports real data and imports a staged bundle without duplicating it on retry', async ({ ownerPage, request }) => {
   const saved = await ownerPage.evaluate(() => JSON.parse(sessionStorage.getItem('lumen.studio')!));
@@ -71,8 +71,16 @@ test('a tenant exports real data and imports a staged bundle without duplicating
     // The operator stages it beside the bundle, as the page asks.
     await writeFile(`${stage}.people`, JSON.stringify(people));
     await ownerPage.getByLabel('Import name (required)').fill(input.name);
-    await ownerPage.getByRole('button', { name: 'Import staged bundle' }).click();
+    const [importResponse] = await Promise.all([
+      ownerPage.waitForResponse(r => r.url().endsWith('/op/std.space.import') && r.status() === 200),
+      ownerPage.getByRole('button', { name: 'Import staged bundle' }).click(),
+    ]);
     await expect(ownerPage.getByRole('status')).toContainText('Import complete.');
+    // Ordo took this bundle, so the import names the record of it.
+    const cameFrom = (await importResponse.json()).rows[0].cameFrom;
+    expect(exported.manifest_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(cameFrom.matched).toMatchObject({ digest: exported.manifest_sha256, kind: 'export', space: source });
+    expect(cameFrom.note).toContain(source);
     const read = async (space: string) => rows(await request.get(`${stack().door}/op/campaignList`, { headers: scoped(space) }));
     // Import remaps row IDs. Verify values and remapped relationships rather
     // than assuming the destination reuses the source's primary keys.
@@ -112,6 +120,17 @@ test('a tenant exports real data and imports a staged bundle without duplicating
       }), 409, 'import_refused');
       expect(await read(destination)).toEqual(before);
     }
+    // The deployment owner lists the bundles Ordo took, this export among them.
+    const listed = (await rows(await request.get(`${stack().door}/op/std.deployment.backups`, { headers })))[0].backups;
+    expect(listed.filter((b: { digest: string }) => b.digest === exported.manifest_sha256)).toEqual([
+      expect.objectContaining({ kind: 'export', space: source, location: exported.bundle }),
+    ]);
+    // Nobody else may: with no token it looks like an op that does not exist.
+    const noOne = { Origin: stack().page, 'X-Ordo-Space': 'system' };
+    await sameRefusal(
+      await request.get(`${stack().door}/op/std.deployment.backups`, { headers: noOne }),
+      await request.get(`${stack().door}/op/noSuchOp`, { headers: noOne }),
+    );
     for (const bundle of ['../source', '/absolute', 'missing-bundle']) {
       await refused(await request.post(`${stack().door}/op/std.space.import`, {
         headers: scoped(destination), data: { bundle, name: `refusal-${randomUUID()}` },
@@ -119,6 +138,19 @@ test('a tenant exports real data and imports a staged bundle without duplicating
       expect(await read(destination)).toEqual(before);
       expect((await read(source)).find(row => row.id === id)).toMatchObject({ title });
     }
+    // A bundle edited after it was taken has another digest, and no record
+    // answers for it. The import still runs and says so.
+    const edited = resolve(state, 'imports', destination, 'edited');
+    await cp(path, edited, { recursive: true, errorOnExist: true, force: false });
+    const manifestPath = resolve(edited, 'manifest.json');
+    await writeFile(manifestPath, JSON.stringify({ ...JSON.parse(await readFile(manifestPath, 'utf8')), note: 'edited by hand' }));
+    await writeFile(`${edited}.people`, JSON.stringify(people));
+    const twice = (await rows(await request.post(`${stack().door}/op/std.space.import`, {
+      headers: scoped(destination), data: { bundle: 'edited', name: `edited-${randomUUID()}` },
+    })))[0].cameFrom;
+    expect(twice.matched).toBeNull();
+    expect(twice.digest).not.toBe(exported.manifest_sha256);
+    expect(twice.note).toContain('no record of a bundle');
   } finally {
     for (const tenant of tenants.reverse()) {
       await rows(await request.delete(`${stack().door}/op/std.space.delete`, { headers: scoped(tenant), params: { confirm: tenant } }));

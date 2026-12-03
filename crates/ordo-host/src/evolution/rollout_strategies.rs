@@ -225,7 +225,7 @@ pub fn check_channel(text: &str) -> Result<String, String> {
         return Ok(t.to_string());
     }
     match t.strip_prefix("mail:") {
-        Some(addr) => crate::mail::MailAddress::parse(addr.trim())
+        Some(addr) => ordo_mail::MailAddress::parse(addr.trim())
             .map(|a| format!("mail:{}", a.as_str()))
             .map_err(|e| format!("`{}` is not a mail address ({e})", addr.trim())),
         None => Err(
@@ -249,10 +249,10 @@ pub async fn tell(
     let Some(addr) = channel.strip_prefix("mail:") else {
         return Ok(false);
     };
-    let to = crate::mail::MailAddress::parse(addr).map_err(|e| e.to_string())?;
+    let to = ordo_mail::MailAddress::parse(addr).map_err(|e| e.to_string())?;
     let payload: String = format!("{subject}\n{body}").chars().take(4000).collect();
-    let job = crate::mail::MailJob::new(ALERT_KIND, to, &payload).map_err(|e| e.to_string())?;
-    crate::mail::enqueue(pool, &job, now)
+    let job = ordo_mail::MailJob::new(ALERT_KIND, to, &payload).map_err(|e| e.to_string())?;
+    ordo_mail::enqueue(pool, &job, now)
         .await
         .map_err(|e| format!("the alert mail was not queued: {e}"))?;
     Ok(true)
@@ -262,17 +262,17 @@ pub async fn tell(
 /// subject, the rest the text.
 pub struct RolloutAlert;
 
-impl crate::mail::Composer for RolloutAlert {
+impl ordo_mail::Composer for RolloutAlert {
     fn compose(
         &self,
-        job: &crate::mail::QueuedMail,
+        job: &ordo_mail::QueuedMail,
         _now: u64,
-    ) -> Result<Option<crate::mail::Message>, crate::mail::MailError> {
+    ) -> Result<Option<ordo_mail::Message>, ordo_mail::MailError> {
         let (subject, body) = job
             .payload
             .split_once('\n')
             .unwrap_or((job.payload.as_str(), ""));
-        crate::mail::Message::new(
+        ordo_mail::Message::new(
             job.to.clone(),
             subject.trim(),
             &format!(

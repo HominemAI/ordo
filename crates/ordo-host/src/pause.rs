@@ -402,27 +402,7 @@ pub struct PausePolicy {
     answers: PauseAnswers,
 }
 
-pub(crate) fn roles(list: &str, var: &str) -> Result<Vec<Role>, String> {
-    let mut out = Vec::new();
-    for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
-        let role = match word {
-            "owner" => Role::Owner,
-            "manager" => Role::Manager,
-            "editor" => Role::Editor,
-            "viewer" => Role::Viewer,
-            other => {
-                return Err(format!(
-                    "{var}: `{other}` is not a role. The roles are owner, manager, editor \
-                     and viewer"
-                ))
-            }
-        };
-        if !out.contains(&role) {
-            out.push(role);
-        }
-    }
-    Ok(out)
-}
+pub(crate) use crate::revoked_moves::roles;
 
 impl PausePolicy {
     /// Only the deployment owner pauses and resumes. The default.

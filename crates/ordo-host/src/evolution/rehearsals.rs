@@ -794,7 +794,7 @@ pub async fn rehearse(
         return Err(crate::versions::VersionRefusal::UnknownVersion(plan.from.clone()).into());
     };
     let receipt: Value = serde_json::from_str(&plan.receipt).unwrap_or(Value::Null);
-    let release = crate::release_check::release();
+    let release = ordo_plan::artifact::ORDO_RELEASE;
     let body = json!({
         "format": FORMAT,
         "env": own.name,
@@ -1133,7 +1133,7 @@ pub async fn accept(
     // Release and age.
     let s = settings(pool).await?;
     let mut warnings = Vec::new();
-    let here = crate::release_check::release();
+    let here = ordo_plan::artifact::ORDO_RELEASE;
     let signed_release = text("release");
     if signed_release != here {
         if !s.release_warn {
@@ -1478,7 +1478,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     };
     let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
         name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind,
         params,
         output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),

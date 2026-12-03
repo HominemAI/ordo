@@ -119,6 +119,7 @@
     "crates/ordo-exec/src/bridge.rs",
     "crates/ordo-exec/src/bucket.rs",
     "crates/ordo-exec/src/cadence.rs",
+    "crates/ordo-exec/src/clock.rs",
     "crates/ordo-exec/src/commandlog.rs",
     "crates/ordo-exec/src/creds.rs",
     "crates/ordo-exec/src/dburl.rs",

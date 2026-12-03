@@ -1443,7 +1443,7 @@ pub async fn require_rehearsed(pool: &Pool, plan: &StoredPlan) -> Result<(), Evo
     if signed.contains(&plan.digest) {
         return Ok(());
     }
-    let now = crate::runtime::now_secs();
+    let now = ordo_exec::clock::now_secs();
     if broken_glass_digests(pool, &plan.from, &plan.to, now)
         .await?
         .contains(&plan.digest)
@@ -1580,7 +1580,7 @@ pub async fn execute(
 ) -> Result<ExecResult, ExecError> {
     let apply: &Arc<crate::apply_op::ApplyOps> = &ops.apply;
     apply.home_only(space)?;
-    let now = crate::runtime::now_secs();
+    let now = ordo_exec::clock::now_secs();
     let pool = &apply.pool;
     let row = match name {
         REHEARSE => {

@@ -59,6 +59,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_crypto::{KeyProvider, SpaceId};
+use ordo_exec::clock::now_secs;
 use ordo_exec::jobs::Leadership;
 use ordo_exec::triggers::{self, Run};
 use ordo_exec::{Pool, PoolConfig};
@@ -1078,13 +1079,6 @@ impl Overseer {
             Err(p) => *p.into_inner() = found,
         }
     }
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// One worker's loop. Every obligation that is not about scheduling is

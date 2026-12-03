@@ -420,7 +420,12 @@ pub async fn execute(
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
     let moved = Versions::on(&ops.pool)
-        .move_off_revoked(space, caller, PinCause::Tenant, crate::runtime::now_secs())
+        .move_off_revoked(
+            space,
+            caller,
+            PinCause::Tenant,
+            ordo_exec::clock::now_secs(),
+        )
         .await
         .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
     ops.record(

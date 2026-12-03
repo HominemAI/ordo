@@ -3599,14 +3599,10 @@ async fn platform_ops_for(
     Ok(Arc::new(ops))
 }
 
-/// Wall clock in seconds since the epoch: the one the door, the auth
-/// routes and the Postgres-backed stores all read.
-pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+/// Wall clock in seconds since the epoch. It lives in `ordo_exec::clock`
+/// so evolution can read it without naming the host; this path stays for
+/// the host's callers.
+pub use ordo_exec::clock::now_secs;
 
 // ── assembly ─────────────────────────────────────────────────────────────
 

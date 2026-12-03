@@ -56,6 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_exec::clock::now_secs;
 use ordo_exec::{sql_lit, Pool, PoolError};
 use sha2::{Digest, Sha256};
 
@@ -416,13 +417,6 @@ pub struct GuessLimits {
 
 fn unavailable(e: impl crate::auth::store_failure::IntoFault) -> ExecError {
     crate::auth::store_failure::exec_unavailable(e)
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 impl GuessLimits {

@@ -240,7 +240,7 @@ impl PinStream {
         read.refused = refused;
         read.pushed_out = pushed;
         read.dropped = self.deployment.retain_pinned();
-        read.evicted = self.deployment.evict_idle(crate::runtime::now_secs());
+        read.evicted = self.deployment.evict_idle(ordo_exec::clock::now_secs());
         self.evict_views();
     }
 
@@ -352,7 +352,7 @@ impl PinStream {
             let room = match guards.at_capacity {
                 crate::versions::AtCapacity::EvictIdle => self
                     .deployment
-                    .evict_for_room(crate::runtime::now_secs(), version),
+                    .evict_for_room(ordo_exec::clock::now_secs(), version),
                 crate::versions::AtCapacity::Refuse => None,
             };
             match room {

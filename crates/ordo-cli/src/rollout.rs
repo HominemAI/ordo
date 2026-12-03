@@ -40,7 +40,9 @@ ordo rollout set <setting> <value> --reason \"...\" | ordo rollout set <setting>
     change one: rollout.strategy, rollout.batch_interval, rollout.window,
     rollout.failure_threshold, rollout.deployment_space, rollout.canary_count,
     rollout.canary_wait, rollout.health_error_rate, rollout.health_min_calls, rollout.alert_channel,
-    rollout.share_partners, rollout.group, rollout.query, rollout.order, rollout.limit.
+    rollout.share_partners, rollout.group, rollout.query, rollout.order, rollout.limit,
+    rollout.end_when_behind (wait or warn: a rollout's end when the deployment's own
+    database does not hold the target).
 Every subcommand takes --host <h> (or ORDO_HOST), and --token or a signed-in session.";
 
 /// `ordo rollout`.
@@ -289,6 +291,7 @@ fn settings(r: &serde_json::Value) -> String {
          rollout.window             {}\n\
          rollout.failure_threshold  {}\n\
          rollout.deployment_space   {}\n\
+         rollout.end_when_behind    {}\n\
          rollout.canary_count       {}\n\
          rollout.canary_wait        {}\n\
          rollout.health_error_rate  {}\n\
@@ -315,6 +318,7 @@ fn settings(r: &serde_json::Value) -> String {
         ordo_host::windows::format_length(r["window"].as_i64().unwrap_or(0)),
         r["failureThreshold"].as_i64().unwrap_or(0),
         r["deploymentSpace"].as_str().unwrap_or("?"),
+        r["endWhenBehind"].as_str().unwrap_or("wait"),
         r["canaryCount"].as_i64().unwrap_or(0),
         ordo_host::windows::format_length(r["canaryWait"].as_i64().unwrap_or(0)),
         r["healthErrorRate"].as_str().unwrap_or("?"),

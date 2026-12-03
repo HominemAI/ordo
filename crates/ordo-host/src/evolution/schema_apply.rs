@@ -2382,6 +2382,77 @@ pub async fn schema_state(pool: &Pool, schema: &Schema) -> Result<SchemaState, S
     })
 }
 
+/// Why a database does not hold a stored version ([`holds`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotHeld {
+    /// Nothing is stored under the name.
+    Unknown(String),
+    /// The stored program no longer compiles with this build.
+    Uncompilable(String),
+    /// The registry names a serving version and none of its tables exist.
+    Ghost { serving: String },
+    /// None of the version's tables exist.
+    Empty,
+    /// The database lacks something the version declares.
+    Behind(Vec<Change>),
+    /// The registry or the database could not be read. Asking again may
+    /// succeed.
+    Unread(String),
+}
+
+impl std::fmt::Display for NotHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotHeld::Unknown(v) => write!(f, "no version is stored as {v}"),
+            NotHeld::Uncompilable(e) => {
+                write!(
+                    f,
+                    "the stored program no longer compiles with this build: {e}"
+                )
+            }
+            NotHeld::Ghost { serving } => write!(
+                f,
+                "the registry says {serving} is serving and none of its tables exist"
+            ),
+            NotHeld::Empty => write!(f, "none of its tables exist"),
+            NotHeld::Behind(changes) => write!(
+                f,
+                "it lacks {}",
+                changes
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            NotHeld::Unread(e) => write!(f, "it could not be read: {e}"),
+        }
+    }
+}
+
+/// **The load gate every activation passes**: `version` is stored in
+/// `registry`, compiles with this build, and `pool` holds every table and
+/// column it declares, so a node could load it. Read-only.
+///
+/// One function for every route to "active" (AGENTS.md rule 11): the
+/// activation of a stored version and a revoke's move
+/// (`crate::apply_op`), and a rollout's end (`crate::rollouts`).
+pub async fn holds(pool: &Pool, registry: &Pool, version: &str) -> Result<(), NotHeld> {
+    let stored = crate::versions::Versions::on(registry)
+        .get(version)
+        .await
+        .map_err(|e| NotHeld::Unread(e.to_string()))?
+        .ok_or_else(|| NotHeld::Unknown(version.to_string()))?;
+    let schema = crate::Fixture::from_source(&stored.source, "")
+        .map_err(|e| NotHeld::Uncompilable(e.to_string()))?
+        .schema;
+    match schema_state(pool, &schema).await.map_err(NotHeld::Unread)? {
+        SchemaState::Matches { .. } => Ok(()),
+        SchemaState::Ghost { serving } => Err(NotHeld::Ghost { serving }),
+        SchemaState::Empty => Err(NotHeld::Empty),
+        SchemaState::Behind(changes) => Err(NotHeld::Behind(changes)),
+    }
+}
+
 // ── the first apply ─────────────────────────────────────────────────────
 
 /// What a first apply did.

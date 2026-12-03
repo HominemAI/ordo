@@ -1323,22 +1323,11 @@ op openTasks unbounded =
   task[heading, done]
 ";
 
-/// Increment 11b part 3: **a rollout moves the tenants on the deployment's
-/// own database with dual writes**, as each tenant with a database of its
-/// own moves. 0.2.0 renames `task.title`, stored and not run: the
-/// deployment's own database still records 0.1.0, and the rollout starts
-/// all the same. Its first turn moves both tenants there through the
-/// stored step, the first running the expand and the copy; the own space
-/// waits for that copy, then moves. Each tenant soaks; the soaks close
-/// together once due, and only then does `heading` become required.
-///
-/// A regression looks like a rollout refused as `DeploymentBehind`, a
-/// tenant pinned with no move, the own space served on 0.2.0 before its
-/// columns exist, or the `NOT NULL` landing before the soaks close.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_rollout_moves_tenants_on_the_deployments_own_database_with_dual_writes() {
-    use ordo_host::versions::MovePhase;
-    let pool = fresh("ordo_ro_shared_moves").await;
+/// 2 tenants and the own space on 0.1.0 in the deployment's own database,
+/// with rows, and 0.2.0 (`title` renamed) stored with its step and not run:
+/// that database does not hold `heading`.
+async fn renamed_and_stored(stem: &str) -> Pool {
+    let pool = fresh(stem).await;
     for t in ["spc_a", "spc_b"] {
         tenant(&pool, t).await;
     }
@@ -1375,6 +1364,25 @@ async fn a_rollout_moves_tenants_on_the_deployments_own_database_with_dual_write
     )
     .await
     .expect("rows");
+    pool
+}
+
+/// Increment 11b part 3: **a rollout moves the tenants on the deployment's
+/// own database with dual writes**, as each tenant with a database of its
+/// own moves. 0.2.0 renames `task.title`, stored and not run: the
+/// deployment's own database still records 0.1.0, and the rollout starts
+/// all the same. Its first turn moves both tenants there through the
+/// stored step, the first running the expand and the copy; the own space
+/// waits for that copy, then moves. Each tenant soaks; the soaks close
+/// together once due, and only then does `heading` become required.
+///
+/// A regression looks like a rollout refused as `DeploymentBehind`, a
+/// tenant pinned with no move, the own space served on 0.2.0 before its
+/// columns exist, or the `NOT NULL` landing before the soaks close.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollout_moves_tenants_on_the_deployments_own_database_with_dual_writes() {
+    use ordo_host::versions::MovePhase;
+    let pool = renamed_and_stored("ordo_ro_shared_moves").await;
 
     let r = Rollouts::on(&pool);
     let all = StartOptions {
@@ -1443,6 +1451,105 @@ async fn a_rollout_moves_tenants_on_the_deployments_own_database_with_dual_write
     for t in ["spc_a", "spc_b"] {
         assert_eq!(on(&pool, t).await.as_deref(), Some("0.2.0"), "{t}");
     }
+}
+
+/// **A rollout's end waits while the deployment's own database does not
+/// hold the target** (owner, 2026-12-03: "It should wait or warn of a
+/// possible failure. (make it configurable)"). 0.2.0 renames a field and
+/// its step has not run there. Finishing by hand before any tenant moved
+/// is refused, naming `rollout.end_when_behind`; nothing is marked skipped
+/// and "active" stays. The worker, with nothing left to move, keeps the
+/// rollout open and says why, once. With the setting at `warn` the rollout
+/// finishes and its reason carries the warning.
+///
+/// Found 2026-12-03 comparing the 3 routes to "active": this route ran no
+/// load gate. A regression looks like "active" on 0.2.0 over a database
+/// with no `heading` column, with the setting unset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollouts_end_waits_while_the_own_database_is_behind() {
+    let pool = renamed_and_stored("ordo_ro_end_behind").await;
+    let r = Rollouts::on(&pool);
+    let v = Versions::on(&pool);
+    let all = StartOptions {
+        strategy: Some(Strategy::All),
+        ..Default::default()
+    };
+    let started = r.start("0.2.0", &all, OWNER, NOW).await.expect("starts");
+
+    // By hand: refused before anything is marked.
+    let e = r
+        .finish("home", OWNER, Some("skip them"), NOW + 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, RolloutRefusal::EndBehind { .. }), "{e}");
+    let text = e.to_string();
+    assert!(
+        text.contains("ordo rollout set rollout.end_when_behind warn"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ordo evolve --from 0.1.0 --to 0.2.0 --run"),
+        "{text}"
+    );
+    assert_eq!(v.active_version().await.unwrap().as_deref(), Some("0.1.0"));
+    let s = r.status(Some(started.id)).await.unwrap().unwrap();
+    assert_eq!(
+        s.counts.get("skipped").copied().unwrap_or(0),
+        0,
+        "{:?}",
+        s.counts
+    );
+
+    // The worker: every tenant skipped by hand, so nothing is left to
+    // move. It waits, open, and tells the stream once.
+    for t in ["spc_a", "spc_b"] {
+        r.skip(t, OWNER, Some("not this one"), NOW + 2)
+            .await
+            .expect("skipped");
+    }
+    let (ops, stream) = shared_ops(&pool);
+    let t = rollouts::tick(&ops, "n", NOW + 3).await.expect("tick");
+    assert!(!t.finished, "{t:?}");
+    assert!(t.end_waits.is_some(), "{t:?}");
+    let t = rollouts::tick(&ops, "n", NOW + 4).await.expect("tick");
+    assert!(t.end_waits.is_some(), "{t:?}");
+    assert_eq!(v.active_version().await.unwrap().as_deref(), Some("0.1.0"));
+    let open = r.open().await.unwrap().expect("still open");
+    assert!(open.reason.contains("rollout.end_when_behind"), "{open:?}");
+    let told = acts(&stream)
+        .iter()
+        .filter(|a| *a == "rollout-end-waits")
+        .count();
+    assert_eq!(told, 1, "told once, not on every turn");
+
+    // `warn`: it finishes, and says what may fail.
+    let e = r
+        .set_setting(
+            rollouts::END_WHEN_BEHIND_SETTING,
+            Some("later"),
+            OWNER,
+            "t",
+            NOW + 5,
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("`wait` or `warn`"), "{e}");
+    r.set_setting(
+        rollouts::END_WHEN_BEHIND_SETTING,
+        Some("warn"),
+        OWNER,
+        "t",
+        NOW + 5,
+    )
+    .await
+    .expect("set");
+    let t = rollouts::tick(&ops, "n", NOW + 6).await.expect("tick");
+    assert!(t.finished, "{t:?}");
+    assert_eq!(v.active_version().await.unwrap().as_deref(), Some("0.2.0"));
+    let done = r.get(started.id).await.unwrap().unwrap();
+    assert_eq!(done.state, RolloutState::Finished);
+    assert!(done.reason.contains("Warning"), "{done:?}");
+    assert!(done.reason.contains("does not hold"), "{done:?}");
 }
 
 /// **`soak.length` is a setting** (owner, 2026-11-25: no number is hard

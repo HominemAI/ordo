@@ -2503,6 +2503,7 @@ Added by the review of 2026-11-23:
 | Setting | Default | Layer |
 |---|---|---|
 | `rollout.deployment_space` | `first` (ruled 2026-11-23, Q4) | environment |
+| `rollout.end_when_behind` | `wait` (ruled 2026-12-03): a rollout's end when the deployment's own database does not hold the target. `warn` ends it and says so | environment |
 | `rollout.unreachable` | `wait` (ruled 2026-11-23, Q10; built as fixed, not a setting) | environment |
 | `backfill.per_database` | 2 moves at once in one database (built with 11b: `ordo versions set backfill.per_database`) | environment |
 | `backfill.function_egress` | off unless the backfill declares it (ruled 2026-11-23, Q14) | plan |

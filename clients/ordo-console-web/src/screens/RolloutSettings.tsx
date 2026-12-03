@@ -18,6 +18,7 @@ const ROWS: Row[] = [
   { name: 'rollout.window', group: 'rollout', key: 'window', length: true, hint: 'like 24h' },
   { name: 'rollout.failure_threshold', group: 'rollout', key: 'failureThreshold', hint: '1 or more' },
   { name: 'rollout.deployment_space', group: 'rollout', key: 'deploymentSpace', hint: 'first or last' },
+  { name: 'rollout.end_when_behind', group: 'rollout', key: 'endWhenBehind', hint: 'wait or warn' },
   { name: 'rollout.canary_count', group: 'rollout', key: 'canaryCount', hint: '1 or more' },
   { name: 'rollout.canary_wait', group: 'rollout', key: 'canaryWait', length: true, hint: 'like 30m' },
   { name: 'rollout.health_error_rate', group: 'rollout', key: 'healthErrorRate', hint: 'like 1%' },

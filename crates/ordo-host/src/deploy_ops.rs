@@ -135,8 +135,7 @@ pub const SET_OWN_ENVIRONMENT: &str = "std.deployment.setOwnEnvironment";
 pub const REMOVE_ENVIRONMENT: &str = "std.deployment.removeEnvironment";
 /// Rename an environment in the chain.
 pub const RENAME_ENVIRONMENT: &str = "std.deployment.renameEnvironment";
-/// **A stored version as a promotion's source.**
-pub const VERSION_SOURCE: &str = "std.deployment.versionSource";
+pub use crate::step_door::VERSION_SOURCE;
 /// **Promote a version into this deployment**, through the gate.
 pub const PROMOTE: &str = "std.deployment.promote";
 /// Where an environment's deployment answers.

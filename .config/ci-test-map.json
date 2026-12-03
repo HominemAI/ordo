@@ -290,7 +290,7 @@
     "crates/ordo-host/src/delegable.rs": "all",
     "crates/ordo-host/src/delegation.rs": "all",
     "crates/ordo-host/src/deploy.rs": "all",
-    "crates/ordo-host/src/evolution/deploy_ops.rs": [
+    "crates/ordo-host/src/deploy_ops.rs": [
       "deploy_apply",
       "marketing_site_app",
       "notes_app",

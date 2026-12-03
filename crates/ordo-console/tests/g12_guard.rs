@@ -70,7 +70,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.activate",
         Write {
             act: "activated",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "deploy_apply.rs",
         },
     ),
@@ -80,7 +80,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.revoke",
         Write {
             act: "revoked",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "versions_revoke.rs",
         },
     ),
@@ -88,7 +88,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.unrevoke",
         Write {
             act: "unrevoked",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "versions_revoke.rs",
         },
     ),
@@ -211,7 +211,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setVersionSetting",
         Write {
             act: "version-setting",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "versions_settings.rs",
         },
     ),
@@ -221,7 +221,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.registerEnvironment",
         Write {
             act: "environment-registered",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "environments.rs",
         },
     ),
@@ -230,7 +230,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setOwnEnvironment",
         Write {
             act: "environment-own",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -238,7 +238,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.removeEnvironment",
         Write {
             act: "environment-removed",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -246,7 +246,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.renameEnvironment",
         Write {
             act: "environment-renamed",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -254,7 +254,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.promote",
         Write {
             act: "promoted",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -262,7 +262,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setEnvironmentDoor",
         Write {
             act: "environment-door",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -270,7 +270,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setPromotionSetting",
         Write {
             act: "promotion-setting",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -279,7 +279,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.pin",
         Write {
             act: "pinned",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "versions_pins.rs",
         },
     ),
@@ -287,7 +287,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.moveOffRevoked",
         Write {
             act: "moved-off-revoked",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "versions_moves.rs",
         },
     ),
@@ -295,7 +295,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setMoveTarget",
         Write {
             act: "move-target",
-            src: "evolution/deploy_ops.rs",
+            src: "deploy_ops.rs",
             test: "versions_moves.rs",
         },
     ),

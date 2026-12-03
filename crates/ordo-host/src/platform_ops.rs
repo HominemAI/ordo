@@ -181,14 +181,7 @@ pub fn person_scoped(name: &str) -> bool {
     name == MY_TENANTS
 }
 
-/// The version hash platform ops carry.
-///
-/// Not a content hash of anything, because there is no artifact to hash: a
-/// platform op's behaviour is this binary's, not a deployed program's. The
-/// word is deliberately not a version *number* — a caller comparing two
-/// deployments' `callersOf` is comparing binaries, and a fake semver would
-/// invite them to think otherwise.
-pub const PLATFORM_VERSION: &str = "platform";
+pub use crate::deployment_ops::PLATFORM_VERSION;
 
 /// The platform ops this build serves.
 ///

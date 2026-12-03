@@ -9,6 +9,15 @@ use ordo_api::{ErrorCode, ExecError};
 use ordo_exec::clock::now_secs;
 use ordo_exec::Pool;
 
+/// The version hash platform ops carry.
+///
+/// Not a content hash of anything, because there is no artifact to hash: a
+/// platform op's behaviour is this binary's, not a deployed program's. The
+/// word is deliberately not a version *number* — a caller comparing two
+/// deployments' `callersOf` is comparing binaries, and a fake semver would
+/// invite them to think otherwise.
+pub const PLATFORM_VERSION: &str = "platform";
+
 /// **What every deployment op is given**: the deployment's own database,
 /// every database it serves from, its own space, its security record,
 /// and what the runtime sets once built. It was `DeploymentOps` in `apply_op`.

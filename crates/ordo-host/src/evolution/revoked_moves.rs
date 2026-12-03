@@ -80,11 +80,34 @@ pub struct MovePolicy {
     roles: Vec<Role>,
 }
 
+/// A comma list of roles, as an env var `var` holds it.
+pub(crate) fn roles(list: &str, var: &str) -> Result<Vec<Role>, String> {
+    let mut out = Vec::new();
+    for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        let role = match word {
+            "owner" => Role::Owner,
+            "manager" => Role::Manager,
+            "editor" => Role::Editor,
+            "viewer" => Role::Viewer,
+            other => {
+                return Err(format!(
+                    "{var}: `{other}` is not a role. The roles are owner, manager, editor \
+                     and viewer"
+                ))
+            }
+        };
+        if !out.contains(&role) {
+            out.push(role);
+        }
+    }
+    Ok(out)
+}
+
 impl MovePolicy {
     /// From a comma list of roles, as [`ROLES_ENV`] holds it.
     pub fn parse(list: Option<&str>) -> Result<MovePolicy, String> {
         Ok(MovePolicy {
-            roles: crate::pause::roles(list.unwrap_or(""), ROLES_ENV)?,
+            roles: roles(list.unwrap_or(""), ROLES_ENV)?,
         })
     }
 
@@ -338,7 +361,7 @@ pub fn specs() -> Vec<OpSpec> {
 fn version_spec() -> OpSpec {
     OpSpec {
         name: VERSION_SELF.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Read,
         params: vec![],
         output_fields: ["tenant", "version", "ordinal", "label", "revoked"]
@@ -392,7 +415,7 @@ pub async fn version(ops: &DeploymentOps, space: &str) -> Result<ExecResult, Exe
 fn move_spec() -> OpSpec {
     OpSpec {
         name: MOVE_SELF.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Write,
         params: vec![],
         output_fields: ["tenant", "from", "to", "epoch", "ordinal", "chosenBy"]

@@ -4075,12 +4075,12 @@ async fn take_own(
     let Some(s) = ops.spaces.get() else {
         return;
     };
-    s.deployment().note_pin(&ops.home, version, epoch, 0);
+    s.note_pin(&ops.home, version, epoch, 0);
     if !wait {
         return;
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while s.deployment().for_space(&ops.home).is_err() && std::time::Instant::now() < deadline {
+    while !s.serves(&ops.home) && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }

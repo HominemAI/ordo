@@ -332,7 +332,7 @@ async fn serve(
     )
     .expect("platform specs");
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let apply_ops = apply_op::ApplyOps::recording(
+    let apply_ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         Arc::new(SinglePool::new(pool.clone())),
         HOME,

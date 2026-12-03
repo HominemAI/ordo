@@ -3309,7 +3309,7 @@ pub(crate) fn reindex_only(p: &StoredPlan) -> bool {
 /// What a move command runs its backfills with: the step's settings, with
 /// the caller's `budget` and `chunkRows` when given.
 async fn move_context(
-    ops: &crate::apply_op::ApplyOps,
+    ops: &crate::deployment_ops::DeploymentOps,
     bound: &ordo_api::BoundParams,
 ) -> Result<StepContext, ExecError> {
     const WHAT: &str = "the move was not run";
@@ -3521,7 +3521,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
 /// [`execute`], its future made and boxed in a frame of its own
 /// (`crate::deploy_ops::execute_boxed` says why).
 pub fn execute_boxed<'a>(
-    ops: &'a crate::apply_op::ApplyOps,
+    ops: &'a crate::deployment_ops::DeploymentOps,
     name: &'a str,
     bound: &'a ordo_api::BoundParams,
     caller: &'a str,
@@ -3530,7 +3530,7 @@ pub fn execute_boxed<'a>(
 }
 
 pub async fn execute(
-    ops: &crate::apply_op::ApplyOps,
+    ops: &crate::deployment_ops::DeploymentOps,
     name: &str,
     bound: &ordo_api::BoundParams,
     caller: &str,
@@ -4054,8 +4054,8 @@ pub async fn execute(
     }
 }
 
-async fn take_lock(pool: &Pool) -> Result<crate::apply_op::ApplyLock, EvolveRefusal> {
-    match crate::apply_op::ApplyLock::take(pool).await {
+async fn take_lock(pool: &Pool) -> Result<crate::change_lock::ChangeLock, EvolveRefusal> {
+    match crate::change_lock::ChangeLock::take(pool).await {
         Ok(Some(l)) => Ok(l),
         Ok(None) => Err(EvolveRefusal::Busy),
         Err(e) => Err(EvolveRefusal::Store(e)),
@@ -4066,7 +4066,12 @@ async fn take_lock(pool: &Pool) -> Result<crate::apply_op::ApplyLock, EvolveRefu
 /// the pin stream's next read (other nodes take it from the nudge). With
 /// `wait`, wait up to 60 seconds for this node to serve the version it
 /// names, so the command answers once the own space is served again.
-async fn take_own(ops: &crate::apply_op::ApplyOps, version: &str, epoch: i64, wait: bool) {
+async fn take_own(
+    ops: &crate::deployment_ops::DeploymentOps,
+    version: &str,
+    epoch: i64,
+    wait: bool,
+) {
     let Some(s) = ops.spaces.get() else {
         return;
     };

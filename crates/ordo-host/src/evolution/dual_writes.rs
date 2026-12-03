@@ -2534,7 +2534,7 @@ pub async fn close_due_with(cx: &MoveContext<'_>, ctx: Option<&StepContext>) -> 
     if due.is_empty() {
         return Vec::new();
     }
-    let lock = match crate::apply_op::ApplyLock::take(cx.control).await {
+    let lock = match crate::change_lock::ChangeLock::take(cx.control).await {
         Ok(Some(l)) => l,
         _ => return Vec::new(),
     };

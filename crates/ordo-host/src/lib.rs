@@ -161,10 +161,11 @@ pub mod workers;
 // Evolution moved under `evolution/` (plan-host-split.md, "Evolution");
 // the old paths stay so no caller changes.
 pub use evolution::{
-    backfill, branches, clones, deploy_ops, dual_writes, environments, every_tenant, evolve,
-    evolve_settings, grant_kills, input_caps, orphan_ops, pin_stream, precheck, prev_offer,
-    promotion, rehearsals, revoked_moves, rollout_strategies, rollouts, schema_apply, step_door,
-    tenant_builds, tenants, version_removal, versions, versions_diff, window_ops, windows,
+    backfill, branches, change_lock, clones, deploy_ops, deployment_ops, dual_writes, environments,
+    every_tenant, evolve, evolve_settings, grant_kills, input_caps, orphan_ops, pin_stream,
+    precheck, prev_offer, promotion, rehearsals, revoked_moves, rollout_strategies, rollouts,
+    schema_apply, step_door, tenant_builds, tenants, version_removal, versions, versions_diff,
+    window_ops, windows,
 };
 
 use std::sync::Arc;

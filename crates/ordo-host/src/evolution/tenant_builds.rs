@@ -46,7 +46,8 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_fault::FaultClass;
 use serde_json::json;
 
-use crate::apply_op::{ApplyLock, ApplyOps};
+use crate::change_lock::ChangeLock;
+use crate::deployment_ops::DeploymentOps;
 use crate::schema_apply::{self as sa, Program};
 use crate::versions::{PinCause, VersionRefusal, Versions};
 
@@ -246,11 +247,11 @@ pub struct Moved {
 /// **The one client for tenant builds** (AGENTS.md rule 9). Pins go
 /// through [`Versions::pin_as`] with [`PinCause::Build`].
 pub struct TenantBuilds<'a> {
-    ops: &'a ApplyOps,
+    ops: &'a DeploymentOps,
 }
 
 impl<'a> TenantBuilds<'a> {
-    pub fn on(ops: &'a ApplyOps) -> TenantBuilds<'a> {
+    pub fn on(ops: &'a DeploymentOps) -> TenantBuilds<'a> {
         TenantBuilds { ops }
     }
 
@@ -527,7 +528,7 @@ impl<'a> TenantBuilds<'a> {
 /// forward records. Shared by the tenant builds and the removal of a
 /// version (`crate::version_removal`).
 pub(crate) async fn ready_for(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     spaces: &[String],
     version: &str,
     actor: &str,
@@ -583,7 +584,7 @@ impl<'a> TenantBuilds<'a> {
         if theirs.is_empty() {
             return Ok(());
         }
-        let Some(_lock) = ApplyLock::take(self.pool()).await.ok().flatten() else {
+        let Some(_lock) = ChangeLock::take(self.pool()).await.ok().flatten() else {
             return Err(BuildRefusal::Busy);
         };
         for space in theirs {
@@ -678,7 +679,7 @@ pub fn specs() -> Vec<OpSpec> {
 
 /// Run one of them. `caller` is the principal the door proved.
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     space: &str,
     bound: &BoundParams,

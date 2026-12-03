@@ -27,7 +27,7 @@ use ordo_api::BoundParams;
 use ordo_conformance::Pg;
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::{self, Activation, ApplyOps};
+use ordo_host::apply_op::{self, Activation, DeploymentOps};
 use ordo_host::deploy_ops;
 use ordo_host::environments::Environments;
 use ordo_host::rollout_strategies as strategies;
@@ -107,8 +107,8 @@ async fn fresh(stem: &str) -> Pool {
     pool
 }
 
-fn ops(pool: &Pool) -> Arc<ApplyOps> {
-    ApplyOps::recording(
+fn ops(pool: &Pool) -> Arc<DeploymentOps> {
+    DeploymentOps::recording(
         pool.clone(),
         Arc::new(SinglePool::new(pool.clone())),
         "home",
@@ -159,7 +159,7 @@ async fn tenants_on_v1(stem: &str, n: usize) -> Pool {
 
 /// A door op on the home space, as the deployment owner's machine key.
 async fn door(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     v: serde_json::Value,
 ) -> Result<serde_json::Value, String> {

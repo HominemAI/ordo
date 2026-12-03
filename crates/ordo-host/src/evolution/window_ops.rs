@@ -24,7 +24,7 @@ use ordo_api::{
 };
 use serde_json::json;
 
-use crate::apply_op::ApplyOps;
+use crate::deployment_ops::DeploymentOps;
 use crate::windows::{self, Schedule, Target, WindowSpec, Windows};
 
 /// Every window, skip and time, for one tenant or all.
@@ -149,7 +149,7 @@ pub fn specs() -> Vec<OpSpec> {
 
 /// Run one of them. `caller` is the principal the door proved.
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     space: &str,
     bound: &BoundParams,

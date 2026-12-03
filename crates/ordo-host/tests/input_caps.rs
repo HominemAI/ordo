@@ -22,7 +22,7 @@ use ordo_api::{BoundParams, ErrorCode, ExecError};
 use ordo_conformance::Pg;
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::{self, ApplyOps};
+use ordo_host::apply_op::{self, DeploymentOps};
 use ordo_host::deploy_ops;
 use ordo_host::input_caps::{self, InputCaps};
 use ordo_host::tenant_builds;
@@ -41,7 +41,7 @@ op openTasks unbounded =
   task[title, done]
 ";
 
-async fn deployment(stem: &str) -> (Pool, std::sync::Arc<ApplyOps>) {
+async fn deployment(stem: &str) -> (Pool, std::sync::Arc<DeploymentOps>) {
     let pg = Pg::scoped(stem);
     let pool = Pool::connect(PoolConfig {
         db: pg.db.clone(),
@@ -62,7 +62,7 @@ async fn deployment(stem: &str) -> (Pool, std::sync::Arc<ApplyOps>) {
     )
     .await
     .expect("applies");
-    let ops = ApplyOps::recording(
+    let ops = DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",
@@ -72,7 +72,7 @@ async fn deployment(stem: &str) -> (Pool, std::sync::Arc<ApplyOps>) {
 }
 
 async fn door(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     v: serde_json::Value,
 ) -> Result<ordo_api::ExecResult, ExecError> {
@@ -84,7 +84,7 @@ async fn door(
 }
 
 /// Set a cap through the door, with a short reason.
-async fn set(ops: &ApplyOps, name: &str, value: Option<&str>) -> Result<(), ExecError> {
+async fn set(ops: &DeploymentOps, name: &str, value: Option<&str>) -> Result<(), ExecError> {
     door(
         ops,
         deploy_ops::SET_VERSION_SETTING,

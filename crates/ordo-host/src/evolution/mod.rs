@@ -11,8 +11,10 @@
 
 pub mod backfill;
 pub mod branches;
+pub mod change_lock;
 pub mod clones;
 pub mod deploy_ops;
+pub mod deployment_ops;
 pub mod dual_writes;
 pub mod environments;
 pub mod every_tenant;

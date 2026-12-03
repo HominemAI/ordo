@@ -32,7 +32,7 @@ use ordo_crypto::SpaceId;
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver, SinglePool};
 use ordo_exec::spacedb::{DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::{self, Activation, ApplyOps};
+use ordo_host::apply_op::{self, Activation, DeploymentOps};
 use ordo_host::deploy_ops;
 use ordo_host::rollouts::{
     self, DeploymentSpace, RolloutRefusal, RolloutState, Rollouts, StartOptions, Strategy,
@@ -116,15 +116,15 @@ async fn fresh(stem: &str) -> Pool {
 fn ops_on(
     pool: &Pool,
     pools: Arc<dyn PoolResolver>,
-) -> (Arc<ApplyOps>, Arc<ordo_secevent::Recorder>) {
+) -> (Arc<DeploymentOps>, Arc<ordo_secevent::Recorder>) {
     let stream = Arc::new(ordo_secevent::Recorder::default());
     (
-        ApplyOps::recording(pool.clone(), pools, "home", Some(stream.clone())),
+        DeploymentOps::recording(pool.clone(), pools, "home", Some(stream.clone())),
         stream,
     )
 }
 
-fn shared_ops(pool: &Pool) -> (Arc<ApplyOps>, Arc<ordo_secevent::Recorder>) {
+fn shared_ops(pool: &Pool) -> (Arc<DeploymentOps>, Arc<ordo_secevent::Recorder>) {
     ops_on(pool, Arc::new(SinglePool::new(pool.clone())))
 }
 

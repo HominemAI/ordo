@@ -56,7 +56,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use ordo_api::{AccessChecker, AccessDecision, BoundParams};
-use ordo_host::apply_op::{ApplyOps, APPLY};
+use ordo_host::apply_op::{DeploymentOps, APPLY};
 use ordo_host::auth::AuthState;
 use ordo_host::console_keys::{ConsoleKeyOps, ConsoleKeyStore, ConsoleKeys, ADD, LIST, REVOKE};
 use ordo_host::deploy_ops::{ACTIVATE, PLAN, REVOKED, VERSIONS};
@@ -129,7 +129,7 @@ use shares_door::Shares;
 
 struct Door {
     ops: ConsoleKeyOps,
-    deploys: Arc<ApplyOps>,
+    deploys: Arc<DeploymentOps>,
     node: Arc<NodeStatus>,
     tenants: Tenants,
     settings: SettingsDoor,
@@ -309,7 +309,7 @@ async fn op(
     }
     let bound = BoundParams(params);
     let done = if name == APPLY {
-        d.deploys.apply(&space, &bound, &principal).await
+        ordo_host::apply_op::apply(&d.deploys, &space, &bound, &principal).await
     } else if window_ops::OPS.contains(&name.as_str()) {
         window_ops::execute(&d.deploys, &name, &space, &bound, &principal).await
     } else if tenant_builds::OPS.contains(&name.as_str()) {
@@ -572,7 +572,7 @@ async fn main() {
     })
     .await
     .expect("e2e door: the app database (ORDO_PG_*)");
-    let deploys = ApplyOps::new(
+    let deploys = DeploymentOps::new(
         app.clone(),
         Arc::new(ordo_exec::route::SinglePool::new(app.clone())),
         HOME,

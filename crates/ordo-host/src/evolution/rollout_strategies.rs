@@ -237,7 +237,7 @@ pub fn check_channel(text: &str) -> Result<String, String> {
 }
 
 /// **Tell the deployment owner** on the rollout's channel. The stream entry
-/// is the caller's (`ApplyOps::record`); this queues the mail when the
+/// is the caller's (`DeploymentOps::record`); this queues the mail when the
 /// channel has one. `Ok(true)` when a mail was queued.
 pub async fn tell(
     pool: &Pool,

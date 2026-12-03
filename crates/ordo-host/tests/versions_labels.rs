@@ -170,7 +170,7 @@ async fn the_door_labels_and_compares_as_the_client_does() {
     let pool = fresh("ordo_labels_door").await;
     apply(&pool, V010, None, None).await.expect("applies");
     apply(&pool, V020, None, None).await.expect("applies");
-    let ops = apply_op::ApplyOps::new(
+    let ops = apply_op::DeploymentOps::new(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",

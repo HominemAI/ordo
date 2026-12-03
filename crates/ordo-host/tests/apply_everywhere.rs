@@ -16,7 +16,7 @@ use ordo_exec::{Pool, PoolConfig};
 use ordo_host::schema_apply::{apply_everywhere, apply_everywhere_except_default, Program};
 
 /// The apply lock, which R-S5 makes the walk's precondition.
-async fn routing_lock() -> ordo_host::apply_op::ApplyLock {
+async fn routing_lock() -> ordo_host::apply_op::ChangeLock {
     // One connection, which is all the lock rides on. Sized deliberately:
     // the conformance cluster's `max_connections` is Postgres's default
     // 100, and a whole-workspace run is already close to it.
@@ -26,7 +26,7 @@ async fn routing_lock() -> ordo_host::apply_op::ApplyLock {
     })
     .await
     .expect("a pool for the lock");
-    ordo_host::apply_op::ApplyLock::take(&pool)
+    ordo_host::apply_op::ChangeLock::take(&pool)
         .await
         .expect("taking the apply lock")
         .expect("the apply lock is free in this test")
@@ -495,7 +495,7 @@ async fn each_target_reports_its_own_version_to_the_walk() {
     );
 
     // **The same claim for `apply_everywhere_except_default`**, which is the
-    // one `ApplyOps::sequence` actually calls. The two walks are near
+    // one `DeploymentOps::sequence` actually calls. The two walks are near
     // duplicates, so a property asserted only on this one is a property the
     // production path does not have — and the first attempt to falsify this
     // test patched that copy and failed to fail, which is how the gap was

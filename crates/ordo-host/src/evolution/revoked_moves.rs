@@ -37,7 +37,7 @@ use ordo_exec::Pool;
 use ordo_identity::principal::Role;
 use serde_json::json;
 
-use crate::apply_op::ApplyOps;
+use crate::deployment_ops::DeploymentOps;
 use crate::versions::{MovedOff, PinCause, VersionRefusal, Versions};
 use crate::windows::Windows;
 
@@ -360,7 +360,7 @@ fn version_spec() -> OpSpec {
 /// Answer [`VERSION_SELF`] for the tenant `space` the call is bound to: its
 /// version as pinned, the order number, the label, and whether it is
 /// revoked. Nothing about other versions or tenants.
-pub async fn version(ops: &ApplyOps, space: &str) -> Result<ExecResult, ExecError> {
+pub async fn version(ops: &DeploymentOps, space: &str) -> Result<ExecResult, ExecError> {
     let v = Versions::on(&ops.pool);
     let read = |e: VersionRefusal| e.to_exec_error("the tenant's version could not be read");
     let pinned = v.pin_of(space).await.map_err(read)?.and_then(|p| p.version);
@@ -414,7 +414,7 @@ fn move_spec() -> OpSpec {
 /// Run [`MOVE_SELF`] for the tenant `space` the call is bound to. The door
 /// has granted it only to the roles [`ROLES_ENV`] names.
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     space: &str,
     _bound: &BoundParams,
     caller: &str,

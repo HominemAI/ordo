@@ -1502,7 +1502,7 @@ async fn the_own_space_moves_with_a_seal_on_its_database_and_its_writes_land_sea
             .expect("the own space writes before the seal");
     }
 
-    let ops = ordo_host::apply_op::ApplyOps::recording(
+    let ops = ordo_host::apply_op::DeploymentOps::recording(
         pool.clone(),
         Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
         "home",

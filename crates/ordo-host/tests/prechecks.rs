@@ -145,7 +145,7 @@ impl PoolResolver for PerTenant {
 }
 
 async fn run(
-    ops: &apply_op::ApplyOps,
+    ops: &apply_op::DeploymentOps,
     name: &str,
     v: serde_json::Value,
 ) -> Result<ordo_api::ExecResult, ordo_api::ExecError> {
@@ -233,7 +233,7 @@ async fn a_plan_over_three_tenants_with_two_bad_lists_both_issues() {
 
     // The door: stored, both issues listed, and `--run` refused.
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         registry.clone(),
         Arc::new(PerTenant {
             control: registry.clone(),
@@ -362,7 +362,7 @@ async fn a_removed_sign_in_method_stops_until_approved() {
     store(&pool, &with_auth("1.0.0", "passkey, password")).await;
     store(&pool, &with_auth("1.1.0", "passkey")).await;
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         Arc::new(SinglePool::new(pool.clone())),
         "home",

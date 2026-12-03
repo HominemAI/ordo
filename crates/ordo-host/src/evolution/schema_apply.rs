@@ -9206,10 +9206,10 @@ pub async fn apply_everywhere_except_default(
     op: &str,
     // **Proof the caller holds the apply lock** (18d R-S5), not a thing
     // this function uses. A parameter rather than something taken here,
-    // for a reason the type then enforces: `ApplyLock` is
+    // for a reason the type then enforces: `ChangeLock` is
     // `pg_advisory_xact_lock` on a dedicated connection, so taking it
     // inside a caller that already holds it would block on itself.
-    _lock: &crate::apply_op::ApplyLock,
+    _lock: &crate::change_lock::ChangeLock,
 ) -> Result<Forwarded, String> {
     use futures::StreamExt;
     let targets = resolver
@@ -9235,13 +9235,13 @@ pub async fn apply_everywhere(
     op: &str,
     // **Proof the caller holds the apply lock** (18d R-S5), not a thing
     // this function uses. A parameter rather than something taken here,
-    // for a reason the type then enforces: `ApplyLock` is
+    // for a reason the type then enforces: `ChangeLock` is
     // `pg_advisory_xact_lock` on a dedicated connection, so taking it
     // inside a caller that already holds it would block on itself. And
-    // `ApplyOps::sequence` must hold it wider than this walk — across the
+    // `DeploymentOps::sequence` must hold it wider than this walk — across the
     // activation too — so it could not live in here even if it were
     // re-entrant. As an argument, no caller can forget it.
-    _lock: &crate::apply_op::ApplyLock,
+    _lock: &crate::change_lock::ChangeLock,
 ) -> Result<Everywhere, String> {
     let targets = resolver
         .targets()

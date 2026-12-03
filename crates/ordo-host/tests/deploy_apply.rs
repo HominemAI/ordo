@@ -26,7 +26,7 @@
 //! databases here, and deliberately: an apply's target starts **empty**, so
 //! it holds no `members` table for a directory to be read from. Splitting
 //! them is what lets the first-apply case be tested through a door that
-//! still knows who anybody is. `ApplyOps` takes its own pool, so this is
+//! still knows who anybody is. `DeploymentOps` takes its own pool, so this is
 //! the shape rather than a workaround.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
@@ -218,7 +218,7 @@ async fn harness(db: &str) -> Harness {
 
     let ops = Arc::new(
         PlatformOps::new(engine.clone(), grants, Arc::new(|| NOW)).with_apply(
-            apply_op::ApplyOps::recording(
+            apply_op::DeploymentOps::recording(
                 target.clone(),
                 std::sync::Arc::new(ordo_exec::route::SinglePool::new(target.clone())),
                 HOME,
@@ -555,14 +555,14 @@ async fn two_applies_serialize_rather_than_interleave() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lock_is_held_while_an_apply_is_running() {
     let h = harness("ordo_dapply_lock").await;
-    let held = apply_op::ApplyLock::take(&h.target)
+    let held = apply_op::ChangeLock::take(&h.target)
         .await
         .expect("take")
         .expect("free");
     let second = tokio::time::timeout(
         // 30 s of slack: a loaded runner took over 5 s (run 41364786104).
         std::time::Duration::from_millis(apply_op::LOCK_WAIT_MS + 30_000),
-        apply_op::ApplyLock::take(&h.target),
+        apply_op::ChangeLock::take(&h.target),
     )
     .await
     .expect("the wait is bounded, so this never reaches the timeout")
@@ -571,7 +571,7 @@ async fn the_lock_is_held_while_an_apply_is_running() {
 
     held.release().await;
     // And released: the next one takes it.
-    let third = apply_op::ApplyLock::take(&h.target).await.expect("take");
+    let third = apply_op::ChangeLock::take(&h.target).await.expect("take");
     assert!(third.is_some(), "a released lock is a free lock");
 }
 
@@ -672,7 +672,7 @@ async fn an_apply_waits_for_an_attach_in_flight() {
     let h = harness("ordo_dapply_rs5").await;
 
     // Whoever is attaching.
-    let held = ordo_host::apply_op::ApplyLock::take(&h.target)
+    let held = ordo_host::apply_op::ChangeLock::take(&h.target)
         .await
         .expect("no error")
         .expect("the lock is free to start with");

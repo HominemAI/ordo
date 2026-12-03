@@ -147,7 +147,7 @@ async fn an_environment_not_registered_is_refused_with_its_command() {
 async fn the_door_lists_and_registers_environments() {
     let pool = fresh("ordo_env_door").await;
     let stream = std::sync::Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",

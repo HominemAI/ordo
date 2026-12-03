@@ -262,7 +262,7 @@ impl PoolResolver for Routed {
 }
 
 async fn run(
-    ops: &apply_op::ApplyOps,
+    ops: &apply_op::DeploymentOps,
     name: &str,
     v: serde_json::Value,
 ) -> Result<serde_json::Value, ordo_api::ExecError> {
@@ -299,7 +299,7 @@ async fn pruning_asks_twice_then_removes_the_column_and_keeps_a_tombstone() {
         .expect("a row");
     tenants::ensure_table(&pool).await.expect("$spaces");
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         Arc::new(Routed {
             control: pool.clone(),

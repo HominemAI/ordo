@@ -30,7 +30,7 @@ use ordo_crypto::SpaceId;
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver, SinglePool};
 use ordo_exec::spacedb::{DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::ApplyOps;
+use ordo_host::apply_op::DeploymentOps;
 use ordo_host::environments::Environments;
 use ordo_host::rollouts::{self, Rollouts, StartOptions, Strategy};
 use ordo_host::schema_apply::Program;
@@ -125,8 +125,8 @@ async fn on(pool: &Pool, id: &str) -> String {
         .expect("pinned")
 }
 
-fn ops_on(pool: &Pool, pools: Arc<dyn PoolResolver>) -> Arc<ApplyOps> {
-    ApplyOps::recording(
+fn ops_on(pool: &Pool, pools: Arc<dyn PoolResolver>) -> Arc<DeploymentOps> {
+    DeploymentOps::recording(
         pool.clone(),
         pools,
         "home",
@@ -134,7 +134,7 @@ fn ops_on(pool: &Pool, pools: Arc<dyn PoolResolver>) -> Arc<ApplyOps> {
     )
 }
 
-fn shared(pool: &Pool) -> Arc<ApplyOps> {
+fn shared(pool: &Pool) -> Arc<DeploymentOps> {
     ops_on(pool, Arc::new(SinglePool::new(pool.clone())))
 }
 
@@ -354,7 +354,7 @@ async fn a_build_takes_only_a_version_that_came_through_the_gate() {
 async fn the_door_lists_sets_joins_and_leaves() {
     let pool = three("ordo_tb_door").await;
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let ops = ApplyOps::recording(
+    let ops = DeploymentOps::recording(
         pool.clone(),
         Arc::new(SinglePool::new(pool.clone())),
         "home",

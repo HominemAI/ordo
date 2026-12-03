@@ -83,7 +83,7 @@ use ordo_api::{
 };
 use serde_json::json;
 
-use crate::apply_op::{self, Activation, ApplyOps};
+use crate::apply_op::{self, Activation, DeploymentOps};
 
 /// G1.
 pub const VERSIONS: &str = "std.deployment.versions";
@@ -757,7 +757,7 @@ fn settings_json(s: &crate::versions::VersionSettings) -> serde_json::Value {
 /// in, for every space at once. Refused by name; the node refuses to serve
 /// such a pin too (`crate::spaces::Spaces::resolve`), however it was made.
 async fn refuse_pin_apart_from_kept(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     tenant: &str,
     version: &str,
 ) -> Result<(), ExecError> {
@@ -863,7 +863,7 @@ fn flag_param(name: &str) -> ParamSpec {
 /// (`ordo-cli` `schema_apply` overflowed on CI). A future made in this plain
 /// function lives in its short frame, popped before the step is polled.
 pub fn execute_boxed<'a>(
-    ops: &'a ApplyOps,
+    ops: &'a DeploymentOps,
     name: &'a str,
     space: &'a str,
     bound: &'a BoundParams,
@@ -892,7 +892,7 @@ pub fn execute_boxed<'a>(
 }
 
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     space: &str,
     bound: &BoundParams,
@@ -1019,8 +1019,10 @@ pub async fn execute(
                 .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
             // The holders this program calls, checked as the apply checks
             // them, recording nothing (step G4).
-            preview.notes.extend(ops.peer_key_note(source).await);
-            match ops.check_peers(source, false).await {
+            preview
+                .notes
+                .extend(apply_op::peer_key_note(ops, source).await);
+            match apply_op::check_peers(ops, source, false).await {
                 Ok(notes) => preview.notes.extend(notes),
                 Err(refusal) => {
                     if !matches!(preview.would, apply_op::Would::Refuse(_)) {
@@ -1971,7 +1973,7 @@ pub async fn execute(
 /// What `revoke` and `unrevoke` answer: the version, its order number,
 /// its mark now (`null` when lifted) and where the deployment moved.
 async fn revoked_row(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     version: &str,
     moved: Option<&str>,
 ) -> Result<serde_json::Value, ExecError> {

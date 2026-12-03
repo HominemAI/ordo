@@ -250,7 +250,7 @@ async fn serve(
             grants,
             Arc::new(ordo_host::runtime::now_secs),
         )
-        .with_apply(apply_op::ApplyOps::recording(
+        .with_apply(apply_op::DeploymentOps::recording(
             pool.clone(),
             Arc::new(SinglePool::new(pool.clone())),
             HOME,
@@ -873,8 +873,8 @@ async fn ordo_apply_goes_to_the_first_step_of_the_chain() {
 
 // ── the chain's own changes ──────────────────────────────────────────────
 
-fn ops(pool: &Pool, stream: Arc<ordo_secevent::Recorder>) -> Arc<apply_op::ApplyOps> {
-    apply_op::ApplyOps::recording(
+fn ops(pool: &Pool, stream: Arc<ordo_secevent::Recorder>) -> Arc<apply_op::DeploymentOps> {
+    apply_op::DeploymentOps::recording(
         pool.clone(),
         Arc::new(SinglePool::new(pool.clone())),
         "home",
@@ -883,7 +883,7 @@ fn ops(pool: &Pool, stream: Arc<ordo_secevent::Recorder>) -> Arc<apply_op::Apply
 }
 
 async fn run(
-    ops: &apply_op::ApplyOps,
+    ops: &apply_op::DeploymentOps,
     name: &str,
     v: Value,
 ) -> Result<ordo_api::ExecResult, ordo_api::ExecError> {

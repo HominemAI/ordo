@@ -47,7 +47,7 @@ use ordo_crypto::SpaceId;
 use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::{json, Value};
 
-use crate::apply_op::{self, ApplyOps, ApplyRefused};
+use crate::apply_op::{self, ApplyRefused, DeploymentOps};
 use crate::environments::{EnvironmentRefusal, Environments};
 
 /// The branches this deployment holds, with which are idle.
@@ -461,7 +461,7 @@ pub async fn set_idle(
 /// databases, and who holds the name. Answers the tenant name and the
 /// branch already recorded, if any.
 async fn check(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     gives_databases: bool,
     branch: &str,
 ) -> Result<(String, Option<Branch>), BranchRefusal> {
@@ -535,7 +535,7 @@ impl Applied {
 /// version and pin it there.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     tenants: &crate::tenant_ops::TenantOps,
     branch: &str,
     source: &str,
@@ -679,7 +679,7 @@ pub async fn apply(
 /// **Delete a branch**: its tenant is retired and reaped, so its database
 /// is dropped and its keys destroyed, and the name is free again.
 pub async fn delete(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     reap: &crate::reap_op::ReapOps,
     branch: &str,
     reason: &str,
@@ -738,7 +738,7 @@ pub fn names_branch(bound: &BoundParams) -> bool {
 /// `std.deployment.apply` with `branch`. Bound to the deployment's own
 /// space, on the apply's terms.
 pub async fn apply_op(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     tenants: &crate::tenant_ops::TenantOps,
     space: &str,
     bound: &BoundParams,
@@ -783,7 +783,7 @@ pub async fn apply_op(
 
 /// Run one branch op. Bound to the deployment's own space.
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     reap: Option<&crate::reap_op::ReapOps>,
     name: &str,
     space: &str,

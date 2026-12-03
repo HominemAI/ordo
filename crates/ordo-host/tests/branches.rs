@@ -28,7 +28,7 @@ use std::sync::Arc;
 use ordo_conformance::{Fixture, Pg};
 use ordo_crypto::{KeyProvider, LocalKeyProvider, MemoryKeyStore, SpaceId};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::{self, ApplyOps};
+use ordo_host::apply_op::{self, DeploymentOps};
 use ordo_host::branches::{self, BranchRefusal};
 use ordo_host::environments::Environments;
 use ordo_host::platform_ops;
@@ -60,7 +60,7 @@ fn branch_b() -> String {
 struct Dev {
     pool: Pool,
     pg: Pg,
-    apply: Arc<ApplyOps>,
+    apply: Arc<DeploymentOps>,
     tenants: Arc<TenantOps>,
     reap: ordo_host::reap_op::ReapOps,
 }
@@ -157,7 +157,7 @@ async fn dev(stem: &str, routed: bool) -> Dev {
         now: Arc::new(ordo_host::runtime::now_secs),
     };
     Dev {
-        apply: ApplyOps::new(pool.clone(), resolver, HOME),
+        apply: DeploymentOps::new(pool.clone(), resolver, HOME),
         pool,
         pg,
         tenants,

@@ -62,7 +62,7 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_fault::FaultClass;
 use serde_json::{json, Value};
 
-use crate::apply_op::ApplyOps;
+use crate::deployment_ops::DeploymentOps;
 use crate::schema_apply::{self as sa, Program};
 use crate::versions::{Remedy, VersionRefusal, Versions};
 use crate::windows::Windows;
@@ -2494,7 +2494,7 @@ enum Outcome {
 /// 5. When a batch is due, move the next tenants that may move now: a held
 ///    tenant or one outside its window waits, and does not count.
 /// 6. Pause at the failure threshold; finish when nothing is left.
-pub async fn tick(ops: &ApplyOps, node: &str, now: u64) -> Result<Ticked, RolloutRefusal> {
+pub async fn tick(ops: &DeploymentOps, node: &str, now: u64) -> Result<Ticked, RolloutRefusal> {
     let pool = &ops.pool;
     let mut out = Ticked::default();
     let there = pool
@@ -2526,7 +2526,7 @@ pub async fn tick(ops: &ApplyOps, node: &str, now: u64) -> Result<Ticked, Rollou
 }
 
 async fn lead(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     node: &str,
     now: u64,
     out: &mut Ticked,
@@ -2879,7 +2879,14 @@ async fn lead(
 
 /// Tell the deployment owner on the rollout's channel beyond the stream
 /// entry its caller wrote (§3.5 "told").
-async fn alert(ops: &ApplyOps, r: &Rollout, subject: &str, body: &str, now: u64, out: &mut Ticked) {
+async fn alert(
+    ops: &DeploymentOps,
+    r: &Rollout,
+    subject: &str,
+    body: &str,
+    now: u64,
+    out: &mut Ticked,
+) {
     if let Err(why) =
         crate::rollout_strategies::tell(&ops.pool, &r.alert_channel, subject, body, now).await
     {
@@ -2895,7 +2902,7 @@ async fn alert(ops: &ApplyOps, r: &Rollout, subject: &str, body: &str, now: u64,
 
 /// Move the next batch of rollout `r`.
 async fn batch(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     r: &Rollout,
     now: u64,
     out: &mut Ticked,
@@ -2988,7 +2995,7 @@ async fn batch(
     let at_once = limits.concurrency.max(1) as usize;
     let per_database = limits.per_database.max(1) as usize;
     let mut program: Option<Program> = None;
-    let mut apply_lock: Option<Option<crate::apply_op::ApplyLock>> = None;
+    let mut apply_lock: Option<Option<crate::change_lock::ChangeLock>> = None;
     let mut tried = 0i64;
     let mut work: std::collections::VecDeque<(RolloutTenant, bool)> =
         candidates.into_iter().map(|t| (t, false)).collect();
@@ -3091,7 +3098,12 @@ async fn batch(
                 })?);
             }
             if apply_lock.is_none() {
-                apply_lock = Some(crate::apply_op::ApplyLock::take(pool).await.ok().flatten());
+                apply_lock = Some(
+                    crate::change_lock::ChangeLock::take(pool)
+                        .await
+                        .ok()
+                        .flatten(),
+                );
             }
             match apply_lock.as_ref().and_then(|l| l.as_ref()) {
                 None => Outcome::Waiting(
@@ -3109,7 +3121,12 @@ async fn batch(
             // with dual writes when its path is one (11b part 3), under the
             // apply lock; else a pin, that database holding the target.
             if apply_lock.is_none() {
-                apply_lock = Some(crate::apply_op::ApplyLock::take(pool).await.ok().flatten());
+                apply_lock = Some(
+                    crate::change_lock::ChangeLock::take(pool)
+                        .await
+                        .ok()
+                        .flatten(),
+                );
             }
             match apply_lock.as_ref().and_then(|l| l.as_ref()) {
                 None => Outcome::Waiting(
@@ -3206,7 +3223,7 @@ impl Settle<'_> {
 /// database (`backfill.per_database`). Each tenant's outcome, in the order
 /// given, and the most that ran at once.
 async fn wave_of(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     r: &Rollout,
     program: &Program,
     wave: Vec<RolloutTenant>,
@@ -3271,7 +3288,7 @@ async fn pin(pool: &Pool, r: &Rollout, space: &str, now: u64) -> Result<Outcome,
 /// (`schema_apply::bring_forward_from`); gate it, then pin it. A database
 /// that cannot be reached waits (Q10); a change refused by name fails.
 async fn move_own(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     r: &Rollout,
     space: &str,
     program: &Program,
@@ -3322,7 +3339,7 @@ async fn move_own(
 /// backfill takes `backfill.budget` chunks per turn, and the tenant is
 /// `moving` until its switch. `None` when no stored path leads there.
 async fn by_stored_path(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     r: &Rollout,
     space: &str,
     now: u64,
@@ -3562,7 +3579,7 @@ fn secs_param(bound: &BoundParams, key: &str, setting: &str) -> Result<Option<i6
 /// with the `deployment` grant, on the home space (`deploy_ops::execute`
 /// checked). No reauth (owner, 2026-11-05).
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     bound: &BoundParams,
     caller: &str,

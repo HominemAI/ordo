@@ -1880,7 +1880,7 @@ pub fn owner_only(name: &str) -> bool {
         || name == crate::bucket_ops::ATTACH_BUCKET
         // Detaching is the same decision run back (owner, 2026-10-05).
         || name == crate::bucket_ops::DETACH_BUCKET
-        // 18l. Owner, and then narrower still: `ApplyOps::apply` refuses
+        // 18l. Owner, and then narrower still: `DeploymentOps::apply` refuses
         // unless the bound space is the platform's own, because this list
         // decides a ROLE and the question here is also WHOSE deployment.
         // A manager administers who may do what inside a space; replacing
@@ -2266,7 +2266,7 @@ pub struct PlatformOps {
     /// `exit`: a deployment that registers `std.deployment.apply` and
     /// wires nothing for it is a bug in the deployment, not a state a
     /// caller reaches on a correct one.
-    pub apply: Option<Arc<crate::apply_op::ApplyOps>>,
+    pub apply: Option<Arc<crate::apply_op::DeploymentOps>>,
     /// The ops between Ordo deployments (`plan-federation-grants.md` §4,
     /// step G4): a holder's grant and recorded uses, and registering this
     /// deployment's consumer key.
@@ -2478,7 +2478,7 @@ impl PlatformOps {
 
     /// Wire the deploy door (18l). Same builder shape: a deployment that
     /// serves no control plane needs no change.
-    pub fn with_apply(mut self, apply: Arc<crate::apply_op::ApplyOps>) -> PlatformOps {
+    pub fn with_apply(mut self, apply: Arc<crate::apply_op::DeploymentOps>) -> PlatformOps {
         self.apply = Some(apply);
         self
     }
@@ -2756,7 +2756,7 @@ impl PlatformOps {
         })
     }
 
-    fn apply_ops(&self) -> Result<&crate::apply_op::ApplyOps, ExecError> {
+    fn apply_ops(&self) -> Result<&crate::apply_op::DeploymentOps, ExecError> {
         self.apply.as_deref().ok_or_else(|| {
             ExecError::internal(
                 "this deployment registered `std.deployment.apply` and wired no state for \
@@ -2872,7 +2872,9 @@ impl PlatformOps {
                 self.refresh_branch_access().await;
                 out
             }
-            crate::apply_op::APPLY => self.apply_ops()?.apply(space, bound, caller).await,
+            crate::apply_op::APPLY => {
+                crate::apply_op::apply(self.apply_ops()?, space, bound, caller).await
+            }
             name if crate::peer_ops::OPS.contains(&name) => {
                 let peer = self.peer.as_deref().ok_or_else(|| {
                     ExecError::internal(

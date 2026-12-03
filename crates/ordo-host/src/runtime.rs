@@ -3150,7 +3150,7 @@ async fn platform_ops_for(
     // T7 R-S3: the deploy door applies to every database this deployment
     // serves from, through the same resolver everything else resolves
     // through, and holds the activation back unless every one took it.
-    let apply = crate::apply_op::ApplyOps::recording(
+    let apply = crate::apply_op::DeploymentOps::recording(
         w.pool.clone(),
         w.pools.clone(),
         &w.home.0,
@@ -7019,7 +7019,7 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
             detail,
         })?;
     {
-        let ops = crate::apply_op::ApplyOps::recording(
+        let ops = crate::apply_op::DeploymentOps::recording(
             rt.pool.clone(),
             rt.spaces.pools().clone(),
             &rt.space.0,

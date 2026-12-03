@@ -516,7 +516,7 @@ impl PoolResolver for Routed {
 }
 
 async fn run(
-    ops: &apply_op::ApplyOps,
+    ops: &apply_op::DeploymentOps,
     name: &str,
     v: serde_json::Value,
 ) -> Result<ordo_api::ExecResult, ordo_api::ExecError> {
@@ -573,7 +573,7 @@ async fn the_door_stores_lists_and_replays() {
     );
 
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         registry.clone(),
         Arc::new(Routed {
             control: registry.clone(),

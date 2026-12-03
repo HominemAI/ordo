@@ -82,7 +82,7 @@ pub const MAX_NAME_LEN: u32 = 256;
 
 /// What `std.space.create` needs, and nothing else.
 ///
-/// The `KeyProvider` is the ingredient `ApplyOps` does not carry and this
+/// The `KeyProvider` is the ingredient `DeploymentOps` does not carry and this
 /// op cannot do without: custody is minted before any row, so a struct
 /// with a pool and no provider could write a founding member into a space
 /// whose sealed fields can never be written.
@@ -578,7 +578,7 @@ impl TenantOps {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         // Check 3. `not_found` rather than `access_denied`, for the two
-        // reasons `ApplyOps::apply` states: an executor may not say the
+        // reasons `DeploymentOps::apply` states: an executor may not say the
         // door's word, and this op genuinely does not exist in a tenant's
         // space — no membership change there will ever make it answer.
         if space != self.home {

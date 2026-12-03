@@ -281,7 +281,7 @@ async fn the_door_sets_and_lists_as_the_client_does() {
     let pool = fresh("ordo_windows_door").await;
     tenant(&pool, "spc_a").await;
     let stream = std::sync::Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",

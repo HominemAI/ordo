@@ -752,7 +752,7 @@ pub async fn rehearse(
             spaces.push(c.space.clone());
         }
     }
-    let lock = match crate::apply_op::ApplyLock::take(pool).await {
+    let lock = match crate::change_lock::ChangeLock::take(pool).await {
         Ok(Some(l)) => l,
         Ok(None) => return Err(EvolveRefusal::Busy.into()),
         Err(e) => return Err(EvolveRefusal::Store(e.to_string()).into()),
@@ -1578,7 +1578,7 @@ pub async fn execute(
     bound: &BoundParams,
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
-    let apply: &Arc<crate::apply_op::ApplyOps> = &ops.apply;
+    let apply: &Arc<crate::deployment_ops::DeploymentOps> = &ops.apply;
     apply.home_only(space)?;
     let now = ordo_exec::clock::now_secs();
     let pool = &apply.pool;

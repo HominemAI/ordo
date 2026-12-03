@@ -1947,7 +1947,7 @@ impl CloneAccess {
 /// What the clone ops need: the deploy door's state, the deployment's
 /// keys, and who opens a clone.
 pub struct CloneOps {
-    pub apply: Arc<crate::apply_op::ApplyOps>,
+    pub apply: Arc<crate::deployment_ops::DeploymentOps>,
     pub keys: Arc<dyn KeyProvider>,
     pub access: Arc<CloneAccess>,
     /// What gives a clone a database of its own, when production's tenant

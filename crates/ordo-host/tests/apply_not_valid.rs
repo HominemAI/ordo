@@ -515,6 +515,76 @@ async fn a_lock_released_during_the_retries_lets_the_validate_through() {
     assert_eq!(validated(&pg, "widgets$n$chk"), "t");
 }
 
+/// Steps sent outside an apply (a step's end, a soak's close, a move's
+/// held indexes) go through `execute_recorded`: a failure leaves a
+/// `$migrations` row, and the version the database records stays put.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_send_outside_an_apply_is_recorded_and_moves_no_version() {
+    let (pg, pool) = widgets_db("ordo_apply_nv_recorded", &[1, -5, 3]).await;
+    let steps = [add_check_not_valid(), validate_check()];
+    let sent = sa::Sent {
+        actor: "tester",
+        op: "std.deployment.evolve",
+        what: "end of step 0.1.0 to 0.2.0",
+    };
+
+    // No recorded version: the failure comes back, and no row gives the
+    // database a version it never had.
+    let err = sa::execute_recorded(&pool, &steps, &sent)
+        .await
+        .expect_err("a row breaks the check");
+    assert!(matches!(err, ExecFailure::Validate { .. }), "{err:?}");
+    assert_eq!(
+        one(&pg, "SELECT to_regclass('\"$migrations\"') IS NULL"),
+        "t",
+        "nothing was recorded on a database with no version"
+    );
+
+    sa::record(
+        &pool,
+        &sa::Record {
+            kind: ordo_exec::migrate::kind::VERSION,
+            from: None,
+            to: "0.1.0",
+            actor: "tester",
+            op: "test",
+            changes: "",
+            ddl: "",
+            phase: ordo_exec::migrate::phase::APPLIED,
+            note: "",
+        },
+    )
+    .await
+    .expect("a recorded version");
+
+    let err = sa::execute_recorded(&pool, &steps, &sent)
+        .await
+        .expect_err("a row still breaks the check");
+    assert_eq!(err.phase(), ordo_exec::migrate::phase::VALIDATE_FAILED);
+    let row = pg
+        .query(
+            "SELECT \"phase\", \"from_version\", \"to_version\", \"actor\", \"changes\", \"note\" \
+             FROM \"$migrations\" ORDER BY \"seq\" DESC LIMIT 1",
+        )
+        .expect("the row")
+        .into_iter()
+        .next()
+        .expect("one row")
+        .into_iter()
+        .map(|c| c.unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(row[0], "validate_failed");
+    assert_eq!(row[1], "0.1.0");
+    assert_eq!(row[2], "0.1.0", "a failed send moves no version");
+    assert_eq!(row[3], "tester");
+    assert_eq!(row[4], "end of step 0.1.0 to 0.2.0");
+    assert!(row[5].contains("widgets$n$chk"), "{}", row[5]);
+    assert_eq!(
+        ordo_exec::spacedb::recorded_version(&pool).await.ok(),
+        Some(ordo_exec::spacedb::TargetVersion::At("0.1.0".into()))
+    );
+}
+
 /// CI's toolchain refuses an `Err` of 128 bytes or more (`result_large_err`),
 /// and an older local toolchain did not say so: the failure reached CI only.
 /// Pin the size here so a new field shows up in `cargo test` on any machine.

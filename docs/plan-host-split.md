@@ -318,15 +318,16 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    activation of a stored version, a revoke's move and a rollout's end,
    and the setting `rollout.end_when_behind` (owner, 2026-12-03: "It
    should wait or warn of a possible failure. (make it configurable)").
-   **Next, in order:**
-   - One "finish a step" function in `schema_apply` for the tail the
-     evolve end (`evolve.rs`, after the backfills) and the soak close
-     (`dual_writes::close_with`) both write out: `check_held`, execute,
-     forget fills and held, `schema_state` must match, record the
-     version, record orphans. A failed execute there records a
-     `$migrations` row, as `apply_planned` does. Size S.
-   - A test for the kept-index trade (gap 2 below), then the trade
-     inside the one activation. Size S, then M.
+   **Built next, 2026-12-03 (branch `finish-step`):** a step finishes
+   one way. `schema_apply::land_step` checks the held rows, sends the
+   end's statements, and clears `$fills` and `$held`.
+   `schema_apply::record_step` reads the database against the schema,
+   then records the version. The evolve end and the soak close call
+   both. Every send of steps outside an apply goes through
+   `schema_apply::execute_recorded`, which writes a `$migrations` row
+   when it fails and never moves the recorded version.
+   **Next:** a test for the kept-index trade (gap 2 below), then the
+   trade inside the one activation. Size S, then M.
 4. Then the remaining cycles, one small PR each: `deploy` (the running
    deployment), `tenant_ops`, `spaces`, `functions`, then the small ones
    (`backups`, `sinks`, `reap_op`, `pause`, `release_check`,
@@ -380,10 +381,23 @@ Every route runs under the apply lock.
 |---|---|---|
 | Apply and the tenant walk, through `sa::apply_planned` | externals, ghost, plan refusals, serving drift, triage | yes |
 | Evolve expand (`expand_step`), through `apply_planned` | those, and stale, digest, rehearsed, kept index, pre-checks | yes |
-| Evolve end | sealed-unique duplicates, `check_held` | no |
-| Soak close (`close_with`) | fill catch-up, unmatched rows, `check_held`, already landed | no |
-| `index_held`, `land_uniques` | none, or `check_held` | no |
+| Evolve end, through `sa::land_step` | sealed-unique duplicates, `check_held` | yes since 2026-12-03 |
+| Soak close (`close_with`), through `sa::land_step` | fill catch-up, unmatched rows, `check_held`, already landed | yes since 2026-12-03 |
+| `index_held`, `land_uniques`, through `sa::execute_recorded` | none, or `check_held` | yes since 2026-12-03 |
 
 - The expand is one function already.
-- The evolve end and the soak close repeat one tail. The 4 direct calls
-  leave no record of a failed validate or an invalid index.
+- The evolve end and the soak close repeated one tail, and the 4 direct
+  calls left no record of a failed validate or an invalid index. Both
+  fixed 2026-12-03 (`land_step`, `record_step`, `execute_recorded`;
+  test `a_failed_send_outside_an_apply_is_recorded_and_moves_no_version`
+  in `tests/apply_not_valid.rs`).
+- The failure row names the version the database already records, as
+  both its from and its to. A database with no recorded version gets no
+  row.
+- Left apart on purpose: what each caller records between landing and
+  recording. The evolve end records kept plaintext and old blind
+  indexes as orphans. The soak close drops the held indexes, forgets
+  the reverse revisions, lands entity renames and closes the move.
+- Left duplicated: `apply_planned` writes its own `$migrations` row,
+  because it writes one on success too and names the version it leads
+  to. It shares the phase of a failure (`ExecFailure::phase`).

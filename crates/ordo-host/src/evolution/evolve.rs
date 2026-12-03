@@ -2892,33 +2892,31 @@ pub async fn run_step_with(
     // A unique or a check the step held lands with `after`: the rows are
     // checked first, so one that would not land is named (11b part 4).
     let held = held_of(&receipt);
-    if !held.is_empty() {
-        check_held(
-            target,
-            &held,
-            &plan.to,
-            &format!(
+    let what = format!("stored plan {} ({})", plan.seq, plan.digest);
+    let sent = || sa::Sent {
+        actor,
+        op: OP,
+        what: &what,
+    };
+    // The end lands the one way a step finishes (`sa::land_step`): the
+    // held rows checked, the statements sent, each fill and held check
+    // forgotten.
+    sa::land_step(
+        target,
+        &sa::Landing {
+            held: &held,
+            after: &after,
+            fills: &backfills,
+            to: &plan.to,
+            fix: &format!(
                 "run the step again (`ordo evolve --from {} --to {} --run`)",
                 plan.from, plan.to
             ),
-        )
-        .await
-        .map_err(|why| run_err("held_constraint_broken", why, false))?;
-    }
-    if !after.is_empty() {
-        sa::execute(target, &after)
-            .await
-            .map_err(|f| run_err("execute_failed", f.to_string(), false))?;
-    }
-    // A fill a move on this database recorded is done: its `NOT NULL` has
-    // landed (11b part 4).
-    crate::dual_writes::forget_fills(target, &backfills)
-        .await
-        .map_err(|e| run_err("internal", e.to_string(), true))?;
-    // A check a move held there has landed too.
-    crate::dual_writes::forget_held(target, &held)
-        .await
-        .map_err(|e| run_err("internal", e.to_string(), true))?;
+            sent: sent(),
+        },
+    )
+    .await
+    .map_err(|e| run_err(e.class(), e.to_string(), e.transient()))?;
     // `seal.keep_plaintext`: the kept plaintext column is an orphan, for
     // erasure, export and pruning (increment 14's table).
     // B10's old blind index too: kept and written until it is pruned, so a
@@ -2951,40 +2949,20 @@ pub async fn run_step_with(
         .await
         .map_err(|e| run_err("internal", e.to_string(), true))?;
     }
-    // What was applied is checked rather than assumed: the record below
-    // says the database holds Y.
-    match sa::schema_state(target, &y.schema).await {
-        Ok(sa::SchemaState::Matches { .. }) => {}
-        Ok(other) => {
-            return Err(run_err(
+    // What was applied is checked rather than assumed, then recorded.
+    sa::record_step(target, &y.schema, &plan.from, &plan.to, &sent())
+        .await
+        .map_err(|e| match e {
+            sa::NotRecorded::StillBehind(other) => run_err(
                 "still_behind",
                 format!(
                     "the database still lacks part of `{}` after the step: {other:?}",
                     plan.to
                 ),
                 false,
-            ))
-        }
-        Err(e) => return Err(run_err("internal", e, true)),
-    }
-    if recorded(target).await.map_err(with_label)?.as_deref() != Some(plan.to.as_str()) {
-        sa::record(
-            target,
-            &sa::Record {
-                kind: ordo_exec::migrate::kind::VERSION,
-                from: Some(&plan.from),
-                to: &plan.to,
-                actor,
-                op: OP,
-                changes: &format!("stored plan {} ({})", plan.seq, plan.digest),
-                ddl: "",
-                phase: ordo_exec::migrate::phase::APPLIED,
-                note: "",
-            },
-        )
-        .await
-        .map_err(|e| run_err("internal", e, true))?;
-    }
+            ),
+            sa::NotRecorded::Internal(e) => run_err("internal", e, true),
+        })?;
     // What the step leaves behind (§2.7): a removed field or entity is
     // orphaned, and `$orphans` records it for erasure, export and pruning.
     sa::record_orphans(target, &x.schema, &y, Some(&plan.from), actor)
@@ -3280,7 +3258,7 @@ pub(crate) fn entity_renames(receipt: &Value) -> Vec<(String, String)> {
 
 /// **A unique or a check a step holds is not probed before its copy**
 /// (11b part 4): its probe would read a column the expand has not made,
-/// and the copied rows are checked against it instead ([`check_held`]).
+/// and the copied rows are checked against it instead ([`sa::check_held`]).
 pub(crate) fn release_held(a: &mut sa::Assessed, held: &std::collections::BTreeSet<String>) {
     let is_held = match &a.change {
         Change::AddUnique { object, .. }
@@ -3304,39 +3282,6 @@ pub(crate) fn held_of(receipt: &Value) -> Vec<sa::Held> {
         .flatten()
         .filter_map(sa::Held::from_json)
         .collect()
-}
-
-/// **The rows checked against what a step held**, before the uniques and
-/// checks land: one that would not land refuses, naming it and the first
-/// rows that break it, `space/id`, with `fix`. Nothing lands then.
-pub(crate) async fn check_held(
-    target: &Pool,
-    held: &[sa::Held],
-    to: &str,
-    fix: &str,
-) -> Result<(), String> {
-    for h in held {
-        let rows = h.breaking(target, 5).await?;
-        if rows.is_empty() {
-            continue;
-        }
-        let (rule, asks) = h.rule(to);
-        return Err(format!(
-            "`{}` {rule} ({asks}), and it cannot land: {} break{} it: {}. Nothing \
-             landed. Change those rows, then {fix}",
-            h.entity,
-            if rows.len() >= 5 {
-                "these rows and maybe more".to_string()
-            } else if rows.len() == 1 {
-                "1 row".to_string()
-            } else {
-                format!("{} rows", rows.len())
-            },
-            if rows.len() == 1 { "s" } else { "" },
-            rows.join(", "),
-        ));
-    }
-    Ok(())
 }
 
 /// A stored step that seals a field (increment 13). Its end drops the

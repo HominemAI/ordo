@@ -10,7 +10,22 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { affected, checkMap, deferToPullRequest, everything as runAll, outputs, prefixes, testFilter } from './ci-affected.mjs';
+import {
+  affected,
+  checkMap,
+  deferToPullRequest,
+  e2eTier,
+  everything as runAll,
+  globRegex,
+  outputs,
+  prefixes,
+  PUSH_PATHS_IGNORE,
+  pushIgnores,
+  testFilter,
+  withoutE2eTier,
+} from './ci-affected.mjs';
+import { GROUPS } from '../examples/notes/e2e/groups.mjs';
+import { filterset, listed, parseLog, plan } from './ci-shard-plan.mjs';
 
 const packages = [
   { name: 'ordo-syntax', dir: 'crates/ordo-syntax', deps: [] },
@@ -442,6 +457,126 @@ console.log('ok   testFilter');
     failed += 1;
     console.log(`FAIL perf: ${bad.map((k) => `${k}=${got[k]}`).join(' ')}`);
   } else console.log('ok   perf: only a pull request, nightly, manual or ci: full run runs the perf tests');
+}
+
+// The tiers (owner rulings 2026-12-02): which event gets which e2e.
+{
+  const cases = [
+    [{ event: 'pull_request', baseRef: 'bleeding' }, 'none'],
+    [{ event: 'pull_request', baseRef: 'bleeding', ciFull: true }, 'full'],
+    [{ event: 'pull_request', baseRef: 'main' }, 'full'],
+    [{ event: 'push' }, 'evolution'],
+    [{ event: 'push', ciFull: true }, 'full'],
+    [{ event: 'schedule' }, 'full'],
+    [{ event: 'workflow_dispatch' }, 'full'],
+  ];
+  for (const [env, want] of cases) check(`e2eTier ${JSON.stringify(env)}`, { tier: e2eTier(env) }, { tier: want });
+
+  // An ordo-host change reaches every e2e suite; the tier keeps what it allows.
+  const tiered = (e2e, ...files) => outputs({ ...affected({ files, packages, readersOf, io, hostMap }), e2e });
+  const off = { console_e2e: 'false', identity_e2e: 'false', federation_e2e: 'false', marketing_site_e2e: 'false', teamspace_e2e: 'false' };
+  check('pull request into bleeding: reach, no e2e', tiered('none', 'crates/ordo-host/src/lib.rs'), {
+    full: 'false', host: 'true', perf: 'false', notes_e2e: 'false', authz: 'true', upgrade: 'true', e2e: 'none', ...off,
+  });
+  check('push to bleeding: the notes evolution path only', tiered('evolution', 'crates/ordo-host/src/lib.rs'), {
+    host: 'true', notes_e2e: 'true', e2e: 'evolution', ...off,
+  });
+  check('push to bleeding: no e2e when the notes e2e is not reached', tiered('evolution', 'crates/ordo-blob/src/lib.rs'), {
+    notes_e2e: 'false', s3: 'true', ...off,
+  });
+  check('pull request into bleeding that runs everything by path: still no e2e or perf', tiered('none', '.github/workflows/ci.yml'), {
+    full: 'true', crates: 'all', perf: 'false', notes_e2e: 'false', e2e: 'none', ...off,
+  });
+  check('full tier: every e2e suite', tiered('full', 'crates/ordo-host/src/lib.rs'), {
+    notes_e2e: 'true', console_e2e: 'true', federation_e2e: 'true', e2e: 'full', e2e_note: '',
+  });
+  assert.match(tiered('none', 'docs/x.md').e2e_note, /pull request into bleeding/);
+  assert.equal(run('crates/ordo-host/src/lib.rs').e2e, 'full', 'no tier given means full');
+
+  // The whole-app ordo-host tests (e2e_tier in the map) stay out of a pull
+  // request into bleeding, and run on a push that reaches them and on the
+  // release path (owner ask 2026-12-02).
+  const apps = (e2e, ...files) => outputs({ ...affected({ files, packages, readersOf, io, hostMap }), e2e, e2eTierTests: ['notes_app'] });
+  const notesOff = 'not (binary_id(ordo-host::notes_app))';
+  assert.equal(apps('none', 'crates/ordo-host/src/lib.rs').test_filter, `(${testFilter(affected({ files: ['crates/ordo-host/src/lib.rs'], packages, readersOf, io, hostMap }))}) & ${notesOff}`);
+  assert.equal(apps('none', '.github/workflows/ci.yml').test_filter, notesOff, 'a full pull request into bleeding leaves them out too');
+  assert.equal(apps('evolution', 'crates/ordo-host/src/lib.rs').test_filter.includes('notes_app'), false, 'a push runs what it reaches');
+  assert.equal(apps('full', '.github/workflows/ci.yml').test_filter, '', 'the release path runs them');
+  assert.equal(withoutE2eTier('none()', ['notes_app']), 'none()');
+  assert.equal(withoutE2eTier('package(x)', []), 'package(x)');
+  console.log('ok   tiers');
+}
+
+// The notes e2e's groups: e2e.yml runs one job per group of
+// examples/notes/e2e/groups.mjs, plus two-images, and every chained
+// project is in exactly one group.
+{
+  const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const yml = readFileSync(join(repo, '.github/workflows/e2e.yml'), 'utf8');
+  const m = yml.match(/^ {8}group: \[([^\]]+)\]$/m);
+  const got = m ? m[1].split(',').map((x) => x.trim()) : [];
+  const want = [...GROUPS.map((g) => g.name), 'two-images'];
+  if (JSON.stringify(got) !== JSON.stringify(want)) {
+    failed++;
+    console.log(`FAIL e2e.yml groups matrix is ${JSON.stringify(got)}, want ${JSON.stringify(want)} (examples/notes/e2e/groups.mjs)`);
+  }
+  const config = readFileSync(join(repo, 'examples/notes/e2e/playwright.config.ts'), 'utf8');
+  const projects = [...config.matchAll(/name: '([a-z0-9-]+)'/g)].map((x) => x[1]).filter((n) => !n.startsWith('screenshots'));
+  const grouped = GROUPS.flatMap((g) => g.projects);
+  assert.deepEqual([...grouped].sort(), [...projects].sort(), 'every notes e2e project is in exactly one group');
+  console.log(`ok   notes e2e groups: ${GROUPS.length} groups and two-images in e2e.yml`);
+}
+
+// A push of docs alone starts no workflow (paths-ignore), and every
+// workflow that runs on a push to bleeding ignores exactly PUSH_PATHS_IGNORE.
+{
+  assert.equal(pushIgnores(['docs/board.jsonl', 'docs/roadmap-checklist.md', 'AGENTS.md', '.claude/skills/x/SKILL.md']), true);
+  for (const f of ['crates/ordo-host/README.md', 'scripts/ci-affected.mjs', 'Cargo.lock','examples/notes/README.md']) {
+    assert.equal(pushIgnores(['docs/x.md', f]), false, f);
+  }
+  assert.equal(pushIgnores([]), false);
+  assert.equal(globRegex('*.md').test('a/b.md'), false);
+  assert.equal(globRegex('docs/**').test('docs/a/b.json'), true);
+  const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const dir = join(repo, '.github/workflows');
+  let seen = 0;
+  for (const name of readdirSync(dir).filter((n) => n.endsWith('.yml'))) {
+    const text = readFileSync(join(dir, name), 'utf8');
+    const push = text.match(/^on:\n {2}push:\n((?: {4}.*\n|\s*#.*\n)+)/m);
+    if (!push || !/branches: \[bleeding\]/.test(push[1])) continue;
+    seen++;
+    const block = push[1].match(/ {4}paths-ignore:\n((?: {6}- .*\n)+)/);
+    const got = block ? [...block[1].matchAll(/- '([^']+)'/g)].map((m) => m[1]) : [];
+    if (JSON.stringify(got) !== JSON.stringify(PUSH_PATHS_IGNORE)) {
+      failed++;
+      console.log(`FAIL ${name}: push paths-ignore is ${JSON.stringify(got)}, want PUSH_PATHS_IGNORE ${JSON.stringify(PUSH_PATHS_IGNORE)}`);
+    }
+  }
+  assert.ok(seen >= 6, `found ${seen} workflows that run on a push to bleeding`);
+  console.log(`ok   paths-ignore: ${seen} workflows ignore the same docs-only pushes`);
+}
+
+// The host shards' time-balanced plan (scripts/ci-shard-plan.mjs).
+{
+  const t = (binary, test) => ({ binary, test });
+  const tests = [t('h::a', 'x'), t('h::a', 'y'), t('h::b', 'long'), t('h::c', 'new')];
+  const { shards, load } = plan(tests, { 'h::a x': 2, 'h::a y': 3, 'h::b long': 10 }, 2);
+  // Longest first onto the least loaded; a test with no timing counts as the median (3).
+  assert.deepEqual(shards.map((s) => s.map((x) => `${x.binary} ${x.test}`)), [['h::b long'], ['h::a y', 'h::c new', 'h::a x']]);
+  assert.deepEqual(load, [10, 8]);
+  // Every test on exactly one shard.
+  assert.equal(shards.flat().length, tests.length);
+  assert.equal(filterset(shards[0], tests), 'binary_id(h::b)');
+  assert.equal(filterset(shards[1], tests), 'binary_id(h::a) | binary_id(h::c)');
+  assert.equal(filterset([tests[0]], tests), '(binary_id(h::a) & (test(=x)))');
+  assert.equal(filterset([], tests), 'none()');
+  const json = { 'rust-suites': { 'h::a': { testcases: { x: { ignored: false, 'filter-match': { status: 'matches' } }, z: { ignored: true, 'filter-match': { status: 'matches' } }, w: { ignored: false, 'filter-match': { status: 'mismatch' } } } } } };
+  assert.deepEqual(listed(json), [t('h::a', 'x')]);
+  assert.deepEqual(parseLog('2026Z \x1b[32;1m        PASS\x1b[0m [  12.345s] (  3/450) ordo-host::notes_app a_test\n        FAIL [   1.000s] ordo-host::x b\n'), {
+    'ordo-host::notes_app a_test': 12.3,
+    'ordo-host::x b': 1,
+  });
+  console.log('ok   host shard plan');
 }
 
 if (failed) {

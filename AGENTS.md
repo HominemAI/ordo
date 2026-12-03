@@ -47,6 +47,12 @@ limits, the marks, the work states and what each command costs.
    handling and custom errors at every call site. Callers use the client;
    errors keep their cause and say what a caller can do (retry, refuse, fix
    input); one place at the edge turns them into an HTTP answer.
+10. **Run `scripts/pre-push.sh` before every push** (owner, 2026-12-02). It
+    runs what cost extra CI rounds: the test map, the coverage inventory,
+    the board check, fmt, clippy and the tests the branch reaches. Add
+    `--e2e <project>` to run one notes Playwright project. A pull request
+    into `bleeding` runs no e2e; e2e breaks are found on `bleeding` after
+    the merge and fixed forward.
 
 ## Web and design work
 

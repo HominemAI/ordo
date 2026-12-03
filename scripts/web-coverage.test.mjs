@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { discover, hash, inventory } from './web-coverage-inventory.mjs';
+import { committed, discover, hash, inventory } from './web-coverage-inventory.mjs';
 import { summarize, validateScope, readRun } from './web-coverage-report.mjs';
 const file = 'crates/ordo-host/src/serve.rs';
 const source = { sourceDigest: 'revision-a', files: [{ file, sha256: 'abc', lines: 10 }, { file: 'crates/other/src/lib.rs', sha256: 'def', lines: 5 }], entries: [{ id: 'route-a' }] };
-const scope = () => ({ version: 1, sourceDigest: source.sourceDigest, entries: [], ranges: [] });
+const scope = () => ({ version: 2, entries: [], ranges: [] });
 const lcov = (rows, path = file) => `SF:/runner/${path}\n${rows.map(([n, h]) => `DA:${n},${h}`).join('\n')}\nend_of_record\n`;
 const range = (classification, start = 1, end = 1) => ({ file, sha256: 'abc', start, end, classification, evidence: 'reviewed caller chain', reviewedBy: 'reviewer' });
 test('discovery handles nested calls, chained verbs, dynamic paths, comments, raw strings and Unicode offsets', () => {
@@ -41,12 +41,21 @@ test('reviewed exclusions remain explicit and observed hits contradict them', ()
 });
 test('stale, overlapping, unsubstantiated and out-of-bounds classifications fail', () => {
   for (const mutate of [
-    s => { s.sourceDigest = 'old'; },
-    s => { s.ranges = [{ ...range('non-web'), sha256: 'old' }]; },
+    s => { s.version = 1; },
+    s => { s.ranges = [{ ...range('non-web'), file: 'crates/gone/src/lib.rs' }]; },
     s => { s.ranges = [range('reachable', 1, 2), range('non-web', 2, 3)]; },
     s => { s.ranges = [{ ...range('non-web'), evidence: '' }]; },
-    s => { s.ranges = [range('reachable', 1, 11)]; },
   ]) { const s = scope(); mutate(s); assert.throws(() => validateScope(s, source)); }
+  // Hashes and line counts change with every edit: only the release path
+  // (ORDO_WEB_COVERAGE_HASHES=1) and a report check them.
+  for (const mutate of [
+    s => { s.ranges = [{ ...range('non-web'), sha256: 'old' }]; },
+    s => { s.ranges = [range('reachable', 1, 11)]; },
+  ]) {
+    const s = scope(); mutate(s);
+    validateScope(s, source);
+    assert.throws(() => validateScope(s, source, { hashes: true }));
+  }
 });
 test('unreviewed entries cannot be marked as reviewed without contracts and journeys', () => {
   const s = scope(); s.entries = [{ id: 'route-a' }];
@@ -76,9 +85,36 @@ test('run provenance rejects unit/setup/stale reports and changed artifacts, ret
   } finally { rmSync(dir, {recursive:true,force:true}); }
 });
 test('checked-in inventory and review ledger match current source', () => {
+  // Which files and which candidates: no hash, line count or line number,
+  // so an ordinary edit leaves it current. On the release path
+  // (coverage.yml) ORDO_WEB_COVERAGE_HASHES=1 checks the reviewed ranges'
+  // hashes too.
   const found = inventory(process.cwd());
-  assert.deepEqual(found, JSON.parse(readFileSync('coverage/web-inventory.json')));
-  validateScope(JSON.parse(readFileSync('coverage/web-scope.json')), found);
+  const stored = JSON.parse(readFileSync('coverage/web-inventory.json'));
+  assert.deepEqual(committed(found), stored,
+    'coverage/web-inventory.json is stale: run `node scripts/web-coverage-inventory.mjs write` and review the new entries');
+  assert.equal('sourceDigest' in stored || stored.files.some(f => typeof f !== 'string'), false, 'no hashes in the committed inventory');
+  const scopeFile = JSON.parse(readFileSync('coverage/web-scope.json'));
+  assert.equal('sourceDigest' in scopeFile, false, 'no source digest in the committed scope');
+  validateScope(scopeFile, found, { hashes: process.env.ORDO_WEB_COVERAGE_HASHES === '1' });
+});
+
+test('an entry id survives its line moving', () => {
+  const code = 'router.route("/a", get(a));\n';
+  const [before] = discover(file, code), [after] = discover(file, '\n\n' + code);
+  assert.notEqual(before.line, after.line);
+  const dir = mkdtempSync(join(tmpdir(), 'ordo-web-inv-'));
+  try {
+    const at = (text) => {
+      writeFileSync(join(dir, 'crates/x/src/lib.rs'), text);
+      return inventory(dir);
+    };
+    mkdirSync(join(dir, 'crates/x/src'), { recursive: true });
+    const one = at(code + code), two = at('\n// moved\n' + code + code);
+    assert.deepEqual(committed(one), committed(two));
+    assert.deepEqual(one.entries.map(e => e.id), ['crates/x/src/lib.rs:route-candidate:"/a", get(a)', 'crates/x/src/lib.rs:route-candidate:"/a", get(a)#2']);
+    assert.notEqual(one.sourceDigest, two.sourceDigest);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 

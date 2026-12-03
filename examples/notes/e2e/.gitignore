@@ -8,3 +8,8 @@ test-results-screenshots/
 .stack-ordo-upgrade/
 report-ordo-upgrade/
 test-results-ordo-upgrade/
+# A group of groups.mjs: its own stack, report and results (E2E_GROUP).
+.stack-*/
+report-*/
+test-results-*/
+group-*.log

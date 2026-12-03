@@ -150,7 +150,7 @@ fn only_the_write_protocol_updates_entity_rows() {
              variable, never an entity table",
         ),
         (
-            "ordo-host/src/schema_apply.rs",
+            "ordo-host/src/evolution/schema_apply.rs",
             "a money or decimal places change the app developer stated with \
              `--places <entity>.<field>=rescale` (25aa): one statement multiplies or divides \
              every stored amount so each keeps its value in the new unit. Like the re-seal \

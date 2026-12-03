@@ -621,7 +621,7 @@ pub async fn record_orphans(
         from,
         &program.version,
         actor,
-        crate::runtime::now_secs(),
+        ordo_exec::clock::now_secs(),
     )
     .await
     .map_err(|e| format!("$orphans: {e}"))?;

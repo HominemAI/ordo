@@ -18,6 +18,21 @@ use ordo_exec::Pool;
 /// invite them to think otherwise.
 pub const PLATFORM_VERSION: &str = "platform";
 
+/// **This node, as it serves tenants**: the live state a move, a rollback
+/// or a prune touches so this node takes a change at once rather than on
+/// the pin stream's next read. The host's resolver implements it.
+pub trait ServingNode: Send + Sync {
+    /// Whether this node serves `space` now: a version is loaded for its pin.
+    fn serves(&self, space: &str) -> bool;
+    /// Take one pin change for `space`. An epoch no newer than the one held
+    /// is ignored.
+    fn note_pin(&self, space: &str, version: &str, epoch: i64, seq: i64);
+    /// Forget what this node learned of every tenant's database shape.
+    fn forget_shapes(&self);
+    /// Read `space`'s pin from the control database again and take it.
+    fn reload_pin<'a>(&'a self, space: &'a str) -> futures::future::BoxFuture<'a, ()>;
+}
+
 /// **What every deployment op is given**: the deployment's own database,
 /// every database it serves from, its own space, its security record,
 /// and what the runtime sets once built. It was `DeploymentOps` in `apply_op`.
@@ -60,7 +75,7 @@ pub struct DeploymentOps {
     /// (increment 11a) has this node take each pin and overlay change at
     /// once, rather than on the pin stream's next read. Unset, the stream
     /// takes them.
-    pub spaces: std::sync::OnceLock<Arc<crate::spaces::Spaces>>,
+    pub spaces: std::sync::OnceLock<Arc<dyn ServingNode>>,
     /// Key custody for a step that seals a field (increment 13), set by the
     /// runtime. Unset, such a step is refused naming why.
     pub backfill_keys: std::sync::OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,

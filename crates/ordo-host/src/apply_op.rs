@@ -1377,7 +1377,7 @@ pub struct Reverted {
 pub async fn activate_reverting(
     pool: &Pool,
     pools: Option<&dyn ordo_exec::route::PoolResolver>,
-    spaces: Option<&crate::spaces::Spaces>,
+    spaces: Option<&dyn crate::deployment_ops::ServingNode>,
     version: &str,
     actor: &str,
 ) -> Result<(Activation, Reverted), ApplyRefused> {

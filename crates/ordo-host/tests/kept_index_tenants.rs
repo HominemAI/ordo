@@ -215,7 +215,9 @@ impl World {
         );
         let ops = DeploymentOps::recording(control.clone(), pools, "home", None);
         let _ = ops.backfill_keys.set(keys.clone());
-        let _ = ops.spaces.set(spaces.clone());
+        let _ = ops
+            .spaces
+            .set(spaces.clone() as Arc<dyn ordo_host::deployment_ops::ServingNode>);
         let w = World {
             control,
             control_db,

@@ -1411,6 +1411,23 @@ fn serving_log() -> WriteLog {
     )
 }
 
+impl crate::deployment_ops::ServingNode for Spaces {
+    fn serves(&self, space: &str) -> bool {
+        self.deployment().for_space(space).is_ok()
+    }
+    fn note_pin(&self, space: &str, version: &str, epoch: i64, seq: i64) {
+        self.deployment().note_pin(space, version, epoch, seq);
+    }
+    fn forget_shapes(&self) {
+        Spaces::forget_shapes(self)
+    }
+    fn reload_pin<'a>(&'a self, space: &'a str) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            Spaces::reload_pin(self, space).await;
+        })
+    }
+}
+
 /// Why a tenant on the deployment's own database is not served, or not
 /// pinned, on `version`: only B10's kept index holds `version`'s
 /// normalization of `entity.field` there, and the activation trades it

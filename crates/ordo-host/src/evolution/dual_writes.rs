@@ -877,7 +877,7 @@ pub struct MoveContext<'a> {
     pub pools: &'a dyn ordo_exec::route::PoolResolver,
     /// This node's resolver, to take each change at once. `None` leaves it
     /// to the pin stream.
-    pub spaces: Option<&'a crate::spaces::Spaces>,
+    pub spaces: Option<&'a dyn crate::deployment_ops::ServingNode>,
 }
 
 impl MoveContext<'_> {
@@ -929,7 +929,7 @@ impl MoveContext<'_> {
         s.reload_pin(tenant).await;
         let deadline = std::time::Instant::now()
             + crate::evolve_settings::EvolveSettings::current().load_wait();
-        while s.deployment().for_space(tenant).is_err() && std::time::Instant::now() < deadline {
+        while !s.serves(tenant) && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }

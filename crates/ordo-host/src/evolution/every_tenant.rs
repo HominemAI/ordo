@@ -424,7 +424,7 @@ pub async fn forward_database(
 pub async fn revert_soaks_from(
     control: &Pool,
     pools: Option<&dyn PoolResolver>,
-    spaces: Option<&crate::spaces::Spaces>,
+    spaces: Option<&dyn crate::deployment_ops::ServingNode>,
     version: &str,
     actor: &str,
 ) -> Result<Vec<String>, EvolveRefusal> {

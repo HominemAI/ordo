@@ -133,8 +133,10 @@ test('a split part with acl of its own starts with its whole grants, and a ladde
   SHIFTED = bump(SHORT, 1);
   TO = bump(SHORT, 2);
   const sealed = from === '0.3.4';
-  const uma = await owner('Uma');
+  // The developer joins first: her sign-up waits on the identity service, and
+  // Uma's tenant being made at the same moment slows it past the page's wait.
   const dev = await developer(browser);
+  const uma = await owner('Uma');
   try {
     const page = uma.page;
     const session = watchSession(page);

@@ -9,6 +9,7 @@
 //! re-exports each module at its old path, so `crate::backfill::...` and
 //! `ordo_host::versions::...` still name the same items.
 
+pub mod apply_refused;
 pub mod backfill;
 pub mod branches;
 pub mod change_lock;

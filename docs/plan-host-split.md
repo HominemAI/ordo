@@ -326,8 +326,8 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    both. Every send of steps outside an apply goes through
    `schema_apply::execute_recorded`, which writes a `$migrations` row
    when it fails and never moves the recorded version.
-   **Next:** a test for the kept-index trade (gap 2 below), then the
-   trade inside the one activation. Size S, then M.
+   Gap 2 was proven and fixed in the same PR: every route to "active"
+   calls one trade, `schema_apply::trade_kept`.
 4. Then the remaining cycles, one small PR each: `deploy` (the running
    deployment), `tenant_ops`, `spaces`, `functions`, then the small ones
    (`backups`, `sinks`, `reap_op`, `pause`, `release_check`,
@@ -353,7 +353,7 @@ codex app merge into notes-v2 is in.
 |---|---|---|---|
 | Apply lock held | yes | yes | no, the pin lock only |
 | The own database holds the version | yes, in the schema step | yes, `sa::holds` | yes since 2026-12-03, `sa::holds`; before, at start only |
-| Kept blind indexes traded back (B10) | no | yes | no |
+| Kept blind indexes traded back (B10) | yes since 2026-12-03 | yes | yes since 2026-12-03 |
 | Stored, not revoked, through promotion | yes | yes | yes |
 | Below `versions.minimum` | yes | yes | no, at start only |
 | Another rollout open | refused | refused | skipped: it is that rollout |
@@ -363,9 +363,14 @@ codex app merge into notes-v2 is in.
 - Gap 1, proven and fixed: a rollout finished by hand flipped "active"
   over a database missing the target's columns (`tests/rollouts.rs`,
   `a_rollouts_end_waits_while_the_own_database_is_behind`).
-- Gap 2, unproven: only `apply_op::activate` trades kept indexes back on
-  the deployment's own database. An apply of an older program, or a
-  rollout back across a `normalize` change, skips it.
+- Gap 2, proven and fixed 2026-12-03: only `apply_op::activate` traded
+  kept indexes back on the deployment's own database. A rollout back
+  across a `normalize` change, and an at-once apply of the older
+  program, left `==` finding no row. All 3 now call
+  `schema_apply::trade_kept` (`tests/sealed_backfill.rs`, the 3 tests
+  named `..._across_a_new_normalize_finds_every_row`). Unchanged and by
+  design: during a rollout back, a tenant on the own database is
+  refused its pin until the end, naming `ordo rollback`.
 - Gap 3, small: `versions.minimum` raised during a rollout is not read
   again at its end.
 - Left duplicated: `Rollouts::start` reads `schema_state` itself, because

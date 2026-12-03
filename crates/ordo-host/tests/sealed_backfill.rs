@@ -1679,6 +1679,134 @@ async fn a_rollback_across_a_new_normalize_finds_every_row() {
     }
 }
 
+/// 1.1.0 active over a kept index, with rows written under both
+/// versions. For the probes of the other 2 routes back to 1.0.0.
+async fn renormalized(stem: &str) -> (Pg, Pool, Node, Program) {
+    let (pg, pool) = empty(stem).await;
+    ordo_host::tenants::ensure_table(&pool)
+        .await
+        .expect("$spaces");
+    let x = Program::compile(&sealed_indexed_v1(false)).expect("1.0.0");
+    ordo_host::apply_op::run_program(
+        &pool,
+        &ordo_exec::route::SinglePool::new(pool.clone()),
+        &x,
+        vec![],
+        "dev:ada",
+        "t",
+        true,
+    )
+    .await
+    .expect("1.0.0 is active");
+    store(&pool, &normalized_v2(false)).await;
+    let keys: Arc<dyn KeyProvider> = Arc::new(TestProvider::new());
+    let old = node(&pg.db, &sealed_indexed_v1(false), "old", keys.clone()).await;
+    old.write(r#"addNote($title: "a", $body: "Mixed-A")"#.into())
+        .await
+        .expect("a write before");
+    let plan = evolve::evolve(&pool, "1.0.0", "1.1.0", &Choices::default(), None, OWNER, 1)
+        .await
+        .expect("stored")
+        .plan;
+    evolve::run_step_with(
+        &pool,
+        &pool,
+        "default",
+        &plan,
+        OWNER,
+        &ctx(Some(keys.clone()), 100, None),
+    )
+    .await
+    .expect("the reindex runs");
+    ordo_host::apply_op::activate(&pool, "1.1.0", "dev:ada")
+        .await
+        .expect("1.1.0 is active");
+    let new = node(&pg.db, &normalized_v2(false), "new", keys.clone()).await;
+    new.write(r#"addNote($title: "d", $body: "NeW-D")"#.into())
+        .await
+        .expect("a write on 1.1.0");
+    (pg, pool, old, x)
+}
+
+/// Every row under 1.0.0, by its exact value, and none by another case.
+async fn whole_under_v1(old: &Node) {
+    assert_eq!(found(old, "Mixed-A").await, ["a"], "written under 1.0.0");
+    assert_eq!(found(old, "NeW-D").await, ["d"], "written under 1.1.0");
+    assert!(
+        found(old, "mixed-a").await.is_empty(),
+        "1.0.0 compares exactly"
+    );
+}
+
+/// **A rollout back across B10 trades the kept index at its end** (found
+/// 2026-12-03 comparing the routes to "active"). Before, only `ordo
+/// rollback` traded it: a rollout's end moved "active" to 1.0.0 over
+/// 1.1.0's index, and `==` under 1.0.0 found no row.
+///
+/// A regression looks like "active" on 1.0.0 and an exact match that
+/// finds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollout_back_across_a_new_normalize_finds_every_row() {
+    let (_pg, pool, old, _x) = renormalized("ordo_seal_renorm_rollout").await;
+    let r = ordo_host::rollouts::Rollouts::on(&pool);
+    r.start(
+        "1.0.0",
+        &ordo_host::rollouts::StartOptions {
+            strategy: Some(ordo_host::rollouts::Strategy::All),
+            ..Default::default()
+        },
+        OWNER,
+        1_000,
+    )
+    .await
+    .expect("the rollout back starts");
+    r.finish("home", OWNER, Some("no tenant to move"), 1_001)
+        .await
+        .expect("it ends");
+    assert_eq!(
+        Versions::on(&pool)
+            .active_version()
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1.0.0")
+    );
+    whole_under_v1(&old).await;
+}
+
+/// **An apply back to a stored program trades it too**, where an apply
+/// activates at once with no rollout (`rollout.strategy` is `all`, dev's
+/// default).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_apply_back_across_a_new_normalize_finds_every_row() {
+    let (_pg, pool, old, x) = renormalized("ordo_seal_renorm_apply").await;
+    ordo_host::rollouts::Rollouts::on(&pool)
+        .set_setting("rollout.strategy", Some("all"), OWNER, "at once", 1_000)
+        .await
+        .expect("set");
+    let report = ordo_host::apply_op::run_program(
+        &pool,
+        &ordo_exec::route::SinglePool::new(pool.clone()),
+        &x,
+        vec![],
+        "dev:ada",
+        "t",
+        true,
+    )
+    .await
+    .expect("the apply back");
+    assert_eq!(report.to_json()["activation"]["state"], "switched");
+    assert_eq!(
+        Versions::on(&pool)
+            .active_version()
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1.0.0")
+    );
+    whole_under_v1(&old).await;
+}
+
 /// Increment 11b part 2: **a seal on a database 3 tenants share fences
 /// each of them in its end's transaction.** Part 1 refused it as
 /// `seal_shared_database`. The end drops the plaintext, so every tenant

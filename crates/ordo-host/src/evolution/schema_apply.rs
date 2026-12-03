@@ -3738,6 +3738,45 @@ pub struct KeptIndex {
     pub live: Option<String>,
 }
 
+/// **The trade every activation makes** on the deployment's own database
+/// ([`restore_kept_indexes`]): a blind index kept under the normalization
+/// `version` declares is traded back in before "active" moves to it, so
+/// `==` under `version` finds every row. `registry` holds the stored
+/// versions; the version leaving is the active one. Called by every route
+/// to "active": an apply that activates, the activation of a stored
+/// version, and a rollout's end. Nothing when no index was kept, or when
+/// `version` is not stored or does not compile (the gate, [`holds`],
+/// refuses those by name). The fields traded, `entity.field`.
+pub async fn trade_kept(
+    pool: &Pool,
+    registry: &Pool,
+    version: &str,
+) -> Result<Vec<String>, String> {
+    let v = crate::versions::Versions::on(registry);
+    let compile = |source: &str| {
+        crate::Fixture::from_source(source, "")
+            .ok()
+            .map(|f| f.schema)
+    };
+    let Some(target) = v
+        .get(version)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|a| compile(&a.source))
+    else {
+        return Ok(Vec::new());
+    };
+    let leaving = match v.active_version().await.map_err(|e| e.to_string())? {
+        Some(a) if a != version => v
+            .get(&a)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|a| compile(&a.source)),
+        _ => None,
+    };
+    restore_kept_indexes(pool, &target, leaving.as_ref(), None).await
+}
+
 /// The kept blind indexes [`restore_kept_indexes`] would trade in for
 /// `schema`. Reads; changes nothing. Empty on a database with no `$seals`.
 /// The database's own error, so a caller can tell a busy pool apart.

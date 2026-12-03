@@ -1278,6 +1278,9 @@ async fn sequence(
             Err(e) => return Err(ApplyRefused::Internal(e.to_string())),
         }
     } else {
+        // The trade every activation makes: an apply back to a stored
+        // program across B10 reads a whole index too.
+        restore_kept_indexes(pool, &program.version).await?;
         // Every tenant whose database holds it is re-pinned to it in the
         // same transaction (`plan-versions.md` §1.3, §2.1).
         match Versions::on(pool)
@@ -1559,33 +1562,7 @@ async fn activate_locked(
 /// gate, so `==` under `version` finds every row
 /// ([`sa::restore_kept_indexes`]). Nothing when no index was kept.
 async fn restore_kept_indexes(pool: &Pool, version: &str) -> Result<(), ApplyRefused> {
-    let v = Versions::on(pool);
-    let compile = |source: &str| {
-        crate::Fixture::from_source(source, "")
-            .ok()
-            .map(|f| f.schema)
-    };
-    let Some(target) = v
-        .get(version)
-        .await
-        .map_err(|e| ApplyRefused::Internal(e.to_string()))?
-        .and_then(|a| compile(&a.source))
-    else {
-        return Ok(());
-    };
-    let leaving = match v
-        .active_version()
-        .await
-        .map_err(|e| ApplyRefused::Internal(e.to_string()))?
-    {
-        Some(a) if a != version => v
-            .get(&a)
-            .await
-            .map_err(|e| ApplyRefused::Internal(e.to_string()))?
-            .and_then(|a| compile(&a.source)),
-        _ => None,
-    };
-    sa::restore_kept_indexes(pool, &target, leaving.as_ref(), None)
+    sa::trade_kept(pool, pool, version)
         .await
         .map(|_| ())
         .map_err(ApplyRefused::Internal)

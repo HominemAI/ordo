@@ -218,6 +218,7 @@
     "crates/ordo-host/src/delegable.rs",
     "crates/ordo-host/src/delegation.rs",
     "crates/ordo-host/src/deploy.rs",
+    "crates/ordo-host/src/deploy_ops.rs",
     "crates/ordo-host/src/deployment_access.rs",
     "crates/ordo-host/src/direct_uses.rs",
     "crates/ordo-host/src/directory.rs",
@@ -225,8 +226,9 @@
     "crates/ordo-host/src/enrolment.rs",
     "crates/ordo-host/src/evolution/backfill.rs",
     "crates/ordo-host/src/evolution/branches.rs",
+    "crates/ordo-host/src/evolution/change_lock.rs",
     "crates/ordo-host/src/evolution/clones.rs",
-    "crates/ordo-host/src/evolution/deploy_ops.rs",
+    "crates/ordo-host/src/evolution/deployment_ops.rs",
     "crates/ordo-host/src/evolution/dual_writes.rs",
     "crates/ordo-host/src/evolution/environments.rs",
     "crates/ordo-host/src/evolution/every_tenant.rs",
@@ -2495,6 +2497,160 @@
     },
     {
       "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.versions",
+      "symbol": "VERSIONS",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.versions"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.activate",
+      "symbol": "ACTIVATE",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.activate"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.plan",
+      "symbol": "PLAN",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.plan"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.label",
+      "symbol": "LABEL",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.label"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.diff",
+      "symbol": "DIFF",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.diff"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.revoke",
+      "symbol": "REVOKE",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.revoke"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.unrevoke",
+      "symbol": "UNREVOKE",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.unrevoke"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.revoked",
+      "symbol": "REVOKED",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.revoked"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.pin",
+      "symbol": "PIN",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.pin"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.tenantVersion",
+      "symbol": "TENANT_VERSION",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.tenantVersion"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.moveOffRevoked",
+      "symbol": "MOVE_OFF_REVOKED",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.moveOffRevoked"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.setMoveTarget",
+      "symbol": "SET_MOVE_TARGET",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.setMoveTarget"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.versionSettings",
+      "symbol": "VERSION_SETTINGS",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.versionSettings"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.setVersionSetting",
+      "symbol": "SET_VERSION_SETTING",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.setVersionSetting"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.environments",
+      "symbol": "ENVIRONMENTS",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.environments"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.registerEnvironment",
+      "symbol": "REGISTER_ENVIRONMENT",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.registerEnvironment"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.setOwnEnvironment",
+      "symbol": "SET_OWN_ENVIRONMENT",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.setOwnEnvironment"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.removeEnvironment",
+      "symbol": "REMOVE_ENVIRONMENT",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.removeEnvironment"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.renameEnvironment",
+      "symbol": "RENAME_ENVIRONMENT",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.renameEnvironment"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.promote",
+      "symbol": "PROMOTE",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.promote"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.setEnvironmentDoor",
+      "symbol": "SET_ENVIRONMENT_DOOR",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.setEnvironmentDoor"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/deploy_ops.rs",
+      "expression": "std.deployment.setPromotionSetting",
+      "symbol": "SET_PROMOTION_SETTING",
+      "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.setPromotionSetting"
+    },
+    {
+      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolution/branches.rs",
       "expression": "std.deployment.branches",
       "symbol": "BRANCHES",
@@ -2569,167 +2725,6 @@
       "expression": "std.deployment.sinks",
       "symbol": "SINKS",
       "id": "crates/ordo-host/src/evolution/clones.rs:operation-candidate:std.deployment.sinks"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.versions",
-      "symbol": "VERSIONS",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.versions"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.activate",
-      "symbol": "ACTIVATE",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.activate"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.plan",
-      "symbol": "PLAN",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.plan"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.label",
-      "symbol": "LABEL",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.label"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.diff",
-      "symbol": "DIFF",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.diff"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.revoke",
-      "symbol": "REVOKE",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.revoke"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.unrevoke",
-      "symbol": "UNREVOKE",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.unrevoke"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.revoked",
-      "symbol": "REVOKED",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.revoked"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.pin",
-      "symbol": "PIN",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.pin"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.tenantVersion",
-      "symbol": "TENANT_VERSION",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.tenantVersion"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.moveOffRevoked",
-      "symbol": "MOVE_OFF_REVOKED",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.moveOffRevoked"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.setMoveTarget",
-      "symbol": "SET_MOVE_TARGET",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.setMoveTarget"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.versionSettings",
-      "symbol": "VERSION_SETTINGS",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.versionSettings"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.setVersionSetting",
-      "symbol": "SET_VERSION_SETTING",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.setVersionSetting"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.environments",
-      "symbol": "ENVIRONMENTS",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.environments"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.registerEnvironment",
-      "symbol": "REGISTER_ENVIRONMENT",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.registerEnvironment"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.setOwnEnvironment",
-      "symbol": "SET_OWN_ENVIRONMENT",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.setOwnEnvironment"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.removeEnvironment",
-      "symbol": "REMOVE_ENVIRONMENT",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.removeEnvironment"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.renameEnvironment",
-      "symbol": "RENAME_ENVIRONMENT",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.renameEnvironment"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.versionSource",
-      "symbol": "VERSION_SOURCE",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.versionSource"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.promote",
-      "symbol": "PROMOTE",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.promote"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.setEnvironmentDoor",
-      "symbol": "SET_ENVIRONMENT_DOOR",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.setEnvironmentDoor"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/evolution/deploy_ops.rs",
-      "expression": "std.deployment.setPromotionSetting",
-      "symbol": "SET_PROMOTION_SETTING",
-      "id": "crates/ordo-host/src/evolution/deploy_ops.rs:operation-candidate:std.deployment.setPromotionSetting"
     },
     {
       "kind": "operation-candidate",
@@ -2912,6 +2907,13 @@
       "expression": "std.deployment.rollout.hold",
       "symbol": "HOLD",
       "id": "crates/ordo-host/src/evolution/rollouts.rs:operation-candidate:std.deployment.rollout.hold"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution/step_door.rs",
+      "expression": "std.deployment.versionSource",
+      "symbol": "VERSION_SOURCE",
+      "id": "crates/ordo-host/src/evolution/step_door.rs:operation-candidate:std.deployment.versionSource"
     },
     {
       "kind": "operation-candidate",

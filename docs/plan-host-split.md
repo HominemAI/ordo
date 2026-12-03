@@ -213,6 +213,8 @@ comments), and that module names evolution. 16 before stage 2, 13 after.
   - `runtime::now_secs` (1 call). It now names `ordo_exec::clock::now_secs`,
     the same function, so no `runtime` edge returns.
 - New edges for evolution: none.
+- `deploy_ops` moved up to the host as the operations layer, 2026-12-03.
+  `VERSION_SOURCE` moved down to `step_door`, re-exported by `deploy_ops`.
 - Cycles, same count: 13 before, 12 after. `schema_apply` is gone.
   Left: `apply_op`, `backups`, `deploy`, `functions`, `mail`, `pause`,
   `platform_ops`, `reap_op`, `release_check`, `sinks`, `spaces`,

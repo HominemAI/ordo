@@ -1178,17 +1178,7 @@ pub struct Deployment {
     peer_reads: std::sync::OnceLock<Arc<dyn ordo_exec::peer_reads::PeerFetch>>,
 }
 
-/// A tenant's move with dual writes, as a node serves it (increment 11a,
-/// [`ordo_exec::overlay`]).
-#[derive(Debug, Clone)]
-pub struct MoveOverlays {
-    pub from: String,
-    pub to: String,
-    /// What a write on `from` also writes: the new shape.
-    pub forward: Arc<ordo_exec::overlay::MoveOverlay>,
-    /// What a write on `to` also writes: the old shape.
-    pub reverse: Arc<ordo_exec::overlay::MoveOverlay>,
-}
+pub use crate::dual_writes::MoveOverlays;
 
 /// The pins a node holds. See [`Deployment`]'s `pins`.
 #[derive(Debug, Default, Clone)]

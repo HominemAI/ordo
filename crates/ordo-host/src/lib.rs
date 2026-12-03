@@ -106,6 +106,7 @@ pub mod peer_ops;
 pub mod peer_reads;
 pub mod people_ops;
 pub mod pgsync;
+pub mod pin_stream;
 pub mod platform_ops;
 pub mod presence;
 pub mod principal_directory;
@@ -162,10 +163,10 @@ pub mod workers;
 // the old paths stay so no caller changes.
 pub use evolution::{
     backfill, branches, change_lock, clones, deploy_ops, deployment_ops, dual_writes, environments,
-    every_tenant, evolve, evolve_settings, grant_kills, input_caps, orphan_ops, pin_stream,
-    precheck, prev_offer, promotion, rehearsals, revoked_moves, rollout_strategies, rollouts,
-    schema_apply, step_door, tenant_builds, tenants, version_removal, versions, versions_diff,
-    window_ops, windows,
+    every_tenant, evolve, evolve_settings, grant_kills, input_caps, orphan_ops, precheck,
+    prev_offer, promotion, rehearsals, revoked_moves, rollout_strategies, rollouts, schema_apply,
+    step_door, tenant_builds, tenants, version_removal, versions, versions_diff, window_ops,
+    windows,
 };
 
 use std::sync::Arc;

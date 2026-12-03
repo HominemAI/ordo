@@ -126,7 +126,6 @@ use ordo_exec::{sql_lit, Pool};
 use ordo_schema::ddl::q;
 use serde_json::{json, Value};
 
-use crate::deploy::MoveOverlays;
 use crate::evolve::{EvolveRefusal, StepContext, StoredPlan};
 use crate::schema_apply::{self as sa, BackfillStep, Program};
 use crate::versions::{Move, MovePhase, PinChange, Versions};
@@ -720,6 +719,18 @@ fn overlay_of(v: &Value) -> Option<MoveOverlay> {
             })
             .collect::<Option<Vec<_>>>()?,
     })
+}
+
+/// A tenant's move with dual writes, as a node serves it (increment 11a,
+/// [`ordo_exec::overlay`]).
+#[derive(Debug, Clone)]
+pub struct MoveOverlays {
+    pub from: String,
+    pub to: String,
+    /// What a write on `from` also writes: the new shape.
+    pub forward: Arc<ordo_exec::overlay::MoveOverlay>,
+    /// What a write on `to` also writes: the old shape.
+    pub reverse: Arc<ordo_exec::overlay::MoveOverlay>,
 }
 
 /// A move's overlays as a node serves them, read from `$moves.overlay`.

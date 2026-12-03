@@ -23,7 +23,6 @@ pub mod evolve_settings;
 pub mod grant_kills;
 pub mod input_caps;
 pub mod orphan_ops;
-pub mod pin_stream;
 pub mod precheck;
 pub mod prev_offer;
 pub mod promotion;

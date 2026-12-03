@@ -1591,45 +1591,28 @@ async fn restore_kept_indexes(pool: &Pool, version: &str) -> Result<(), ApplyRef
         .map_err(ApplyRefused::Internal)
 }
 
-/// The load gate an activation passes: a stored version whose tables this
-/// database holds, so a node could load it.
+/// The load gate an activation passes ([`sa::holds`]), as this door
+/// refuses it.
 async fn gate(pool: &Pool, version: &str) -> Result<(), ApplyRefused> {
-    let stored = Versions::on(pool)
-        .get(version)
-        .await
-        .map_err(|e| ApplyRefused::Internal(e.to_string()))?
-        .ok_or_else(|| ApplyRefused::UnknownVersion(version.to_string()))?;
-    let schema = crate::Fixture::from_source(&stored.source, "")
-        .map_err(|e| {
-            ApplyRefused::Internal(format!(
-                "the stored program {version} no longer compiles with this build: {e}"
-            ))
-        })?
-        .schema;
-    match sa::schema_state(pool, &schema)
-        .await
-        .map_err(ApplyRefused::Internal)?
-    {
-        SchemaState::Matches { .. } => {}
-        SchemaState::Ghost { serving } => return Err(ApplyRefused::Ghost { serving }),
-        SchemaState::Behind(changes) => {
-            return Err(ApplyRefused::NotActivated {
-                version: version.to_string(),
-                changes: changes.iter().map(named).collect(),
-            })
-        }
-        SchemaState::Empty => {
-            return Err(ApplyRefused::NotActivated {
-                version: version.to_string(),
-                changes: vec![(
-                    String::new(),
-                    "none of this version's tables exist; apply the program to create them"
-                        .to_string(),
-                )],
-            })
-        }
-    }
-    Ok(())
+    sa::holds(pool, pool, version).await.map_err(|e| match e {
+        sa::NotHeld::Unknown(v) => ApplyRefused::UnknownVersion(v),
+        sa::NotHeld::Uncompilable(e) => ApplyRefused::Internal(format!(
+            "the stored program {version} no longer compiles with this build: {e}"
+        )),
+        sa::NotHeld::Ghost { serving } => ApplyRefused::Ghost { serving },
+        sa::NotHeld::Behind(changes) => ApplyRefused::NotActivated {
+            version: version.to_string(),
+            changes: changes.iter().map(named).collect(),
+        },
+        sa::NotHeld::Empty => ApplyRefused::NotActivated {
+            version: version.to_string(),
+            changes: vec![(
+                String::new(),
+                "none of this version's tables exist; apply the program to create them".to_string(),
+            )],
+        },
+        sa::NotHeld::Unread(e) => ApplyRefused::Internal(e),
+    })
 }
 
 /// Why a revoke did not happen: the apply lock or the load gate the move

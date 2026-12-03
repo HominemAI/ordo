@@ -136,8 +136,11 @@ pub const ORDER_SETTING: &str = "rollout.order";
 pub const LIMIT_SETTING: &str = "rollout.limit";
 /// Ruled 2026-11-25: the calls a first stage must have before it passes.
 pub const HEALTH_MIN_CALLS_SETTING: &str = "rollout.health_min_calls";
+/// Ruled 2026-12-03: what a rollout's end does when the deployment's own
+/// database does not hold the target. `wait` or `warn`.
+pub const END_WHEN_BEHIND_SETTING: &str = "rollout.end_when_behind";
 
-pub const SETTINGS: [&str; 15] = [
+pub const SETTINGS: [&str; 16] = [
     STRATEGY_SETTING,
     BATCH_INTERVAL_SETTING,
     WINDOW_SETTING,
@@ -153,6 +156,7 @@ pub const SETTINGS: [&str; 15] = [
     ORDER_SETTING,
     LIMIT_SETTING,
     HEALTH_MIN_CALLS_SETTING,
+    END_WHEN_BEHIND_SETTING,
 ];
 
 /// The key a setting answers under in [`RolloutSettings::to_json`].
@@ -172,6 +176,7 @@ pub fn json_key(setting: &str) -> &'static str {
         ORDER_SETTING => "order",
         LIMIT_SETTING => "limit",
         HEALTH_MIN_CALLS_SETTING => "healthMinCalls",
+        END_WHEN_BEHIND_SETTING => "endWhenBehind",
         _ => "deploymentSpace",
     }
 }
@@ -261,6 +266,36 @@ impl DeploymentSpace {
         match text.trim() {
             "first" => Some(DeploymentSpace::First),
             "last" => Some(DeploymentSpace::Last),
+            _ => None,
+        }
+    }
+}
+
+/// What a rollout's end does when the deployment's own database does not
+/// hold the target (owner, 2026-12-03: "It should wait or warn of a possible
+/// failure. (make it configurable)").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndWhenBehind {
+    /// "Active" does not flip and the rollout stays open, saying why. The
+    /// default.
+    Wait,
+    /// "Active" flips, and the rollout's reason, the stream and the alert
+    /// channel carry the warning.
+    Warn,
+}
+
+impl EndWhenBehind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndWhenBehind::Wait => "wait",
+            EndWhenBehind::Warn => "warn",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<EndWhenBehind> {
+        match text.trim() {
+            "wait" => Some(EndWhenBehind::Wait),
+            "warn" => Some(EndWhenBehind::Warn),
             _ => None,
         }
     }
@@ -375,6 +410,8 @@ pub struct RolloutSettings {
     pub window: i64,
     pub failure_threshold: i64,
     pub deployment_space: DeploymentSpace,
+    /// The end, when the deployment's own database does not hold the target.
+    pub end_when_behind: EndWhenBehind,
     pub canary_count: i64,
     /// Seconds a first stage stays healthy before the rest move.
     pub canary_wait: i64,
@@ -405,6 +442,7 @@ impl Default for RolloutSettings {
             window: WINDOW_DEFAULT,
             failure_threshold: FAILURE_THRESHOLD_DEFAULT,
             deployment_space: DeploymentSpace::First,
+            end_when_behind: EndWhenBehind::Wait,
             canary_count: CANARY_COUNT_DEFAULT,
             canary_wait: CANARY_WAIT_DEFAULT,
             health_error_rate: crate::rollout_strategies::HEALTH_ERROR_RATE_DEFAULT,
@@ -472,6 +510,7 @@ impl RolloutSettings {
             "window": self.window,
             "failureThreshold": self.failure_threshold,
             "deploymentSpace": self.deployment_space.as_str(),
+            "endWhenBehind": self.end_when_behind.as_str(),
             "canaryCount": self.canary_count,
             "canaryWait": self.canary_wait,
             "healthErrorRate": crate::rollout_strategies::format_rate(self.health_error_rate),
@@ -502,6 +541,11 @@ impl RolloutSettings {
                 self.deployment_space = v
                     .and_then(DeploymentSpace::parse)
                     .unwrap_or(DeploymentSpace::First)
+            }
+            (END_WHEN_BEHIND_SETTING, v) => {
+                self.end_when_behind = v
+                    .and_then(EndWhenBehind::parse)
+                    .unwrap_or(EndWhenBehind::Wait)
             }
             (CANARY_COUNT_SETTING, v) => {
                 self.canary_count = v
@@ -590,6 +634,15 @@ pub fn check_setting(setting: &str, value: Option<&str>) -> Result<Option<String
         DEPLOYMENT_SPACE_SETTING => DeploymentSpace::parse(v)
             .map(|d| Some(d.as_str().to_string()))
             .ok_or_else(|| bad("it is `first` or `last`")),
+        END_WHEN_BEHIND_SETTING => EndWhenBehind::parse(v)
+            .map(|d| Some(d.as_str().to_string()))
+            .ok_or_else(|| {
+                bad(
+                    "it is `wait` or `warn`. `wait` keeps a rollout open while the \
+                     deployment's own database does not hold the target; `warn` finishes it \
+                     and says so",
+                )
+            }),
         CANARY_COUNT_SETTING => match v.parse::<i64>() {
             Ok(n) if n >= 1 => Ok(Some(n.to_string())),
             _ => Err(bad("it is a whole number of tenants, 1 or more")),
@@ -775,7 +828,8 @@ pub struct Rollout {
     pub failure_threshold: i64,
     pub deployment_space: DeploymentSpace,
     pub state: RolloutState,
-    /// Why it paused, was aborted or finished. Empty while it runs.
+    /// Why it paused, was aborted or finished. Empty while it runs, unless
+    /// its end waits for the deployment's own database.
     pub reason: String,
     pub actor: String,
     pub started_at: u64,
@@ -1019,6 +1073,28 @@ pub enum Retried {
     Move { to: String },
 }
 
+/// What a rollout that waits at its end says (`rollout.end_when_behind`
+/// `wait`): the cause, what ends the wait, and the setting that ends it
+/// anyway.
+fn behind_at_end(version: &str, from: &str, why: &str) -> String {
+    format!(
+        "The deployment's own database does not hold {version} ({why}), so sign-in, new \
+         tenants and every tenant there could fail on it. The rollout stays open. Bring the \
+         database there (`ordo evolve --from {from} --to {version} --run`) and it finishes, \
+         or finish it anyway with a warning: `ordo rollout set {END_WHEN_BEHIND_SETTING} \
+         warn --reason \"...\"`"
+    )
+}
+
+/// What a rollout that ended anyway says (`rollout.end_when_behind` `warn`).
+fn warned_at_end(version: &str, from: &str, why: &str) -> String {
+    format!(
+        "Warning: \"active\" is {version} and the deployment's own database does not hold \
+         it ({why}). Sign-in, new tenants and every tenant there may fail until it does: \
+         `ordo evolve --from {from} --to {version} --run` ({END_WHEN_BEHIND_SETTING} is `warn`)"
+    )
+}
+
 // ── the refusal ──────────────────────────────────────────────────────────
 
 /// The one error of [`Rollouts`] (rule 9).
@@ -1037,6 +1113,13 @@ pub enum RolloutRefusal {
     Nothing { version: String },
     /// The deployment's own database does not hold the target yet.
     DeploymentBehind {
+        version: String,
+        from: String,
+        why: String,
+    },
+    /// The rollout's end, with the deployment's own database not holding
+    /// the target and `rollout.end_when_behind` at `wait`.
+    EndBehind {
         version: String,
         from: String,
         why: String,
@@ -1115,6 +1198,7 @@ impl RolloutRefusal {
             | RolloutRefusal::NotPaused { .. }
             | RolloutRefusal::Nothing { .. }
             | RolloutRefusal::DeploymentBehind { .. }
+            | RolloutRefusal::EndBehind { .. }
             | RolloutRefusal::Stranded { .. } => ExecError::new(ErrorCode::ApplyRefused, message),
         }
     }
@@ -1154,6 +1238,11 @@ impl std::fmt::Display for RolloutRefusal {
                 "deployment_behind: the deployment's own database does not hold {version} \
                  yet ({why}). Bring it there first: `ordo evolve --from {from} --to {version} \
                  --run`, or `ordo apply` the program"
+            ),
+            RolloutRefusal::EndBehind { version, from, why } => write!(
+                f,
+                "end_behind: \"active\" stays on {from}. {}",
+                behind_at_end(version, from, why)
             ),
             RolloutRefusal::Stranded {
                 version,
@@ -2108,6 +2197,8 @@ impl<'a> Rollouts<'a> {
                 }
             }
         }
+        // Refused before any tenant is marked skipped.
+        self.end_check(&r).await?;
         let why = match &reason {
             Some(t) => format!("finished by hand by {actor}: {t}"),
             None => format!("finished by hand by {actor}"),
@@ -2124,7 +2215,10 @@ impl<'a> Rollouts<'a> {
             ))
             .await?;
         self.deployment_step(&r, home, actor, at).await?;
-        self.activate(&r, actor, at).await?;
+        let why = match self.activate(&r, actor, at).await? {
+            Some(warning) => format!("{why}. {warning}"),
+            None => why,
+        };
         self.set_state(r.id, RolloutState::Finished, &why, at, "")
             .await?;
         self.get(r.id)
@@ -2221,13 +2315,53 @@ impl<'a> Rollouts<'a> {
         Ok(true)
     }
 
+    /// **Whether the rollout may end**: the deployment's own database holds
+    /// the target, by the load gate every activation passes ([`sa::holds`]).
+    /// A move with dual writes there that has copied its rows serves the
+    /// target before its soak closes, as for the own space's step
+    /// ([`crate::every_tenant::copied_there`]).
+    ///
+    /// `None`: it holds it. A warning: it does not, and
+    /// `rollout.end_when_behind` is `warn`. Refused
+    /// ([`RolloutRefusal::EndBehind`]) when it is `wait`, the default
+    /// (owner, 2026-12-03).
+    async fn end_check(&self, r: &Rollout) -> Result<Option<String>, RolloutRefusal> {
+        let why = match sa::holds(self.pool, self.pool, &r.target).await {
+            Ok(()) => return Ok(None),
+            Err(sa::NotHeld::Unread(e)) => return Err(RolloutRefusal::Store(PoolError::db(e))),
+            Err(sa::NotHeld::Behind(_))
+                if crate::every_tenant::copied_there(self.pool, &r.target).await =>
+            {
+                return Ok(None)
+            }
+            Err(e) => e.to_string(),
+        };
+        let from = r.from.clone().unwrap_or_default();
+        match self.settings().await?.end_when_behind {
+            EndWhenBehind::Wait => Err(RolloutRefusal::EndBehind {
+                version: r.target.clone(),
+                from,
+                why,
+            }),
+            EndWhenBehind::Warn => Ok(Some(warned_at_end(&r.target, &from, &why))),
+        }
+    }
+
     /// The end of a rollout: "active" flips to the target, so sign-in and
-    /// new tenants follow it (Q5). No tenant moves.
-    async fn activate(&self, r: &Rollout, actor: &str, at: u64) -> Result<(), RolloutRefusal> {
+    /// new tenants follow it (Q5). No tenant moves. Its check is inside
+    /// ([`Rollouts::end_check`]), so no route to the end skips it; the
+    /// warning it gave comes back.
+    async fn activate(
+        &self,
+        r: &Rollout,
+        actor: &str,
+        at: u64,
+    ) -> Result<Option<String>, RolloutRefusal> {
+        let warning = self.end_check(r).await?;
         Versions::on(self.pool)
             .activate_alone(&r.target, actor, Timestamp(at))
             .await?;
-        Ok(())
+        Ok(warning)
     }
 }
 
@@ -2251,6 +2385,9 @@ pub struct Ticked {
     /// The threshold paused it in this tick.
     pub paused: bool,
     pub finished: bool,
+    /// Nothing is left to move, and the end waits: the deployment's own
+    /// database does not hold the target (`rollout.end_when_behind`).
+    pub end_waits: Option<String>,
     /// The first stage's health paused it in this tick (10c).
     pub unhealthy: bool,
     /// The first stage had fewer calls than `rollout.health_min_calls`
@@ -2298,6 +2435,9 @@ impl Ticked {
         }
         for (t, why) in &self.skipped {
             out.push(format!("rollout {id}: tenant {t} skipped: {why}"));
+        }
+        if let Some(why) = &self.end_waits {
+            out.push(format!("rollout {id}: waits to finish: {why}"));
         }
         if self.paused && self.unhealthy {
             out.push(format!(
@@ -2672,11 +2812,43 @@ async fn lead(
             out.deployment_moved |= rollouts.deployment_step(&r, &ops.home, ACTOR, now).await?;
         }
         // "Active" flips last (Q5): sign-in and new tenants follow now.
-        rollouts.activate(&r, ACTOR, now).await?;
+        let warning = match rollouts.activate(&r, ACTOR, now).await {
+            Ok(w) => w,
+            // The deployment's own database does not hold the target: the
+            // rollout stays open and says why, told once.
+            Err(e @ RolloutRefusal::EndBehind { .. }) => {
+                let why = e.to_string();
+                if r.reason != why {
+                    rollouts.set_state(r.id, r.state, &why, now, "").await?;
+                    ops.record(
+                        ACTOR,
+                        STATUS,
+                        "rollout-end-waits",
+                        format!("rollout={} target={} {why}", r.id, r.target),
+                    );
+                    alert(
+                        ops,
+                        &r,
+                        &format!("Rollout {} to {} waits to finish", r.id, r.target),
+                        &why,
+                        now,
+                        out,
+                    )
+                    .await;
+                }
+                out.end_waits = Some(why);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         let moved = rollouts.count(r.id, TenantState::Moved).await?;
         let failed = rollouts.count(r.id, TenantState::Failed).await?;
         let skipped = rollouts.count(r.id, TenantState::Skipped).await?;
         let why = format!("{moved} moved, {failed} failed, {skipped} skipped");
+        let why = match warning {
+            Some(warning) => format!("{why}. {warning}"),
+            None => why,
+        };
         rollouts
             .set_state(r.id, RolloutState::Finished, &why, now, "")
             .await?;
@@ -3659,6 +3831,20 @@ mod tests {
         assert_eq!(e.to_exec_error("x").code, ErrorCode::InvalidParam);
         assert!(check_setting(FAILURE_THRESHOLD_SETTING, Some("0")).is_err());
         assert_eq!(check_setting(DEPLOYMENT_SPACE_SETTING, None).unwrap(), None);
+        assert_eq!(
+            setting_name("end-when-behind"),
+            Some(END_WHEN_BEHIND_SETTING)
+        );
+        assert_eq!(
+            check_setting(END_WHEN_BEHIND_SETTING, Some("warn")).unwrap(),
+            Some("warn".to_string())
+        );
+        assert!(check_setting(END_WHEN_BEHIND_SETTING, Some("ignore")).is_err());
+        assert_eq!(json_key(END_WHEN_BEHIND_SETTING), "endWhenBehind");
+        assert_eq!(
+            RolloutSettings::default().end_when_behind,
+            EndWhenBehind::Wait
+        );
     }
 
     #[test]

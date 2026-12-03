@@ -2331,7 +2331,7 @@ pub(crate) async fn expand_step(
         &a,
         &b,
         &options,
-        crate::runtime::now_secs(),
+        ordo_exec::clock::now_secs(),
     ))
     .await?;
     if again.digest != plan.digest {
@@ -2946,7 +2946,7 @@ pub async fn run_step_with(
             Some(&plan.from),
             &plan.to,
             actor,
-            crate::runtime::now_secs(),
+            ordo_exec::clock::now_secs(),
         )
         .await
         .map_err(|e| run_err("internal", e.to_string(), true))?;
@@ -3650,7 +3650,7 @@ pub async fn execute(
                 text("expectDigest"),
                 approved,
                 caller,
-                crate::runtime::now_secs(),
+                ordo_exec::clock::now_secs(),
             ))
             .await
             .map_err(|e| e.to_exec_error(WHAT))?;
@@ -3716,7 +3716,7 @@ pub async fn execute(
                 let sealing = sealing_step(&done.plan) && !reindex_only(&done.plan);
                 if sealing {
                     let own = Versions::on(pool)
-                        .own_pin_made(&ops.home, caller, crate::runtime::now_secs())
+                        .own_pin_made(&ops.home, caller, ordo_exec::clock::now_secs())
                         .await
                         .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
                     if let Some((version, epoch)) = own {
@@ -3730,7 +3730,7 @@ pub async fn execute(
                 .await
                 .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
                 let own_moved = if sealing && !matches!(ran, StepRun::Backfilling { .. }) {
-                    let at = crate::runtime::now_secs();
+                    let at = ordo_exec::clock::now_secs();
                     Versions::on(pool)
                         .pin_own_for_step(&ops.home, &done.plan.to, caller, at)
                         .await
@@ -4065,7 +4065,7 @@ pub async fn execute(
                 Err(e) => return Err(EvolveRefusal::Store(e).to_exec_error(WHAT)),
             }
             let moved = v
-                .pin(tenant, &to, caller, crate::runtime::now_secs())
+                .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| {
                     e.to_exec_error(

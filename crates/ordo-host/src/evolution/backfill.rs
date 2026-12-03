@@ -1021,7 +1021,7 @@ enum Chunk {
 }
 
 fn now() -> u64 {
-    crate::runtime::now_secs()
+    ordo_exec::clock::now_secs()
 }
 
 fn hex(b: &[u8]) -> String {

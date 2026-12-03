@@ -311,7 +311,7 @@
     "crates/ordo-host/src/directory.rs": "all",
     "crates/ordo-host/src/evolution/dual_writes.rs": "all",
     "crates/ordo-host/src/evolution/every_tenant.rs": "all",
-    "crates/ordo-host/src/grant_kills.rs": "all",
+    "crates/ordo-host/src/evolution/grant_kills.rs": "all",
     "crates/ordo-host/src/email_code.rs": [
       "attest",
       "attest_webhook",
@@ -582,7 +582,7 @@
     "crates/ordo-host/src/tenant_providers.rs": "all",
     "crates/ordo-host/src/tenant_setup.rs": "all",
     "crates/ordo-host/src/tenant_touches.rs": "all",
-    "crates/ordo-host/src/tenants.rs": "all",
+    "crates/ordo-host/src/evolution/tenants.rs": "all",
     "crates/ordo-host/src/tickets.rs": "all",
     "crates/ordo-host/src/tightened.rs": [
       "runtime"
@@ -590,11 +590,11 @@
     "crates/ordo-host/src/evolution/version_removal.rs": "all",
     "crates/ordo-host/src/evolution/versions.rs": "all",
     "crates/ordo-host/src/evolution/versions_diff.rs": "all",
-    "crates/ordo-host/src/window_ops.rs": "all",
+    "crates/ordo-host/src/evolution/window_ops.rs": "all",
     "crates/ordo-host/src/evolution/evolve_settings.rs": "all",
     "crates/ordo-host/src/evolution/mod.rs": "all",
-    "crates/ordo-host/src/input_caps.rs": "all",
-    "crates/ordo-host/src/windows.rs": "all",
+    "crates/ordo-host/src/evolution/input_caps.rs": "all",
+    "crates/ordo-host/src/evolution/windows.rs": "all",
     "crates/ordo-host/src/workers.rs": "all"
   }
 }

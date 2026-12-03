@@ -165,12 +165,46 @@ need the `scrub_fault`/`StoreFault` path, which today is host code over
 - Host `src/` lines: 160,374 before, 160,414 after (`evolution/mod.rs`
   is 34, the re-export block in `lib.rs` 6 more).
 
+### Stage 2, 2026-12-03: the clock down, 5 modules in
+
+- **Clock.** `now_secs` is `ordo_exec::clock::now_secs`;
+  `runtime::now_secs` re-exports it. Evolution's 47 calls name the
+  ordo-exec path, so evolution no longer names `runtime` at all. The
+  identical private copies in `supervisor` and `guess_limits` use it too.
+  `ordo-exec`'s `undo.rs` keeps its own: it returns a `Timestamp`.
+- **Moved** to `evolution/`, re-exported at the old paths: `tenants`,
+  `windows`, `window_ops`, `input_caps`, `grant_kills` (3,797 lines).
+  - `tenants`, `windows`, `input_caps` name only evolution.
+  - `window_ops` is the op surface for `windows`, like `deploy_ops`. It
+    names `apply_op::ApplyOps` and `PLATFORM_VERSION`, 2 edges evolution
+    already had.
+  - `grant_kills` names `crate::{Fixture, build_specs, op_pin}` in
+    `lib.rs`: pure functions over `ordo_conformance::Fixture`, no host
+    wiring. A new edge to move down before the crate split.
+- Left: nothing from the list.
+- Host `src/` lines: 160,395 before, 160,384 after. `evolution/` is
+  39,343 of them (29 files); the host outside it is 121,041.
+
+Cycles, counted as: evolution names a host module in code (not doc
+comments), and that module names evolution. 16 before stage 2, 13 after.
+
+- Gone: `runtime` (the clock), and `grant_kills`, `input_caps`,
+  `tenants`, `windows` (now inside).
+- Of stage 1's 7: `schema_apply`, `apply_op`, `deploy`, `spaces` and
+  `functions` remain. `grant_kills` is gone. `tenant_forward` was never a
+  code cycle: evolution names it only in a doc comment in `versions`.
+- Also remaining: `platform_ops` (`PLATFORM_VERSION`), `backups`,
+  `release_check`, `mail`, `sinks`, `tenant_ops`.
+- New, because `tenants` is now inside: `pause` (`revoked_moves` names
+  `pause::roles`; `pause` names `tenants`) and `reap_op` (`branches`
+  names `ReapOps`; `reap_op` names `tenants`).
+
 ### What evolution names in the host (step 1)
 
 Plain utilities, to move down:
 
 - `runtime::now_secs` (13 files). It reads `SystemTime`; there is no
-  clock seam today.
+  clock seam today. Moved down in stage 2.
 - `platform_ops::PLATFORM_VERSION` (9), a constant.
 - `release_check::release` (rehearsals), `ORDO_RELEASE` from ordo-plan.
 - `share_ops::duration_secs`, `windows::{parse_length, format_utc}`,
@@ -181,7 +215,7 @@ Code that depends only on `versions` and could join evolution:
 - `tenants` (the registry table), `windows` (`Windows` client),
   `input_caps` (also `evolve_settings`), `grant_kills` (also
   `build_specs` and `op_pin` in `lib.rs`), `backups` (also
-  `PLATFORM_VERSION`).
+  `PLATFORM_VERSION`). All but `backups` joined in stage 2.
 
 Host services, future traits:
 
@@ -208,7 +242,7 @@ Host services, future traits:
   depending on evolution, never the reverse.
 - Cycles to break: `schema_apply`, `apply_op`, `tenant_forward`,
   `deploy`, `spaces`, `functions` and `grant_kills` all name evolution
-  and are named by it.
+  and are named by it. Stage 2 recounted them (see above).
 - `lib.rs` names `rehearsals` and `revoked_moves` (boot wiring);
   `runtime` names 11 evolution modules (workers, routes).
 

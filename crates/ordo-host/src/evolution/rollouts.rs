@@ -3401,7 +3401,7 @@ pub async fn execute(
     let int = |k: &str| bound.0.get(k).and_then(|v| v.as_i64());
     let pool = &ops.pool;
     let rollouts = Rollouts::on(pool).reaching(ops.pools.as_ref());
-    let now = crate::runtime::now_secs();
+    let now = ordo_exec::clock::now_secs();
     let status_of = |id: i64| async move {
         Rollouts::on(pool)
             .status(Some(id))

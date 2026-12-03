@@ -42,6 +42,7 @@ pub mod blobgc;
 pub mod bridge;
 pub mod bucket;
 pub mod cadence;
+pub mod clock;
 pub mod commandlog;
 pub mod creds;
 pub mod dburl;

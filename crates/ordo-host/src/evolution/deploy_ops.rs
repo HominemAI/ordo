@@ -806,7 +806,7 @@ async fn refuse_pin_apart_from_kept(
 /// The tenants waiting to move off a revoked or too-old version, and how
 /// many of them no window covers. Best effort: unreadable counts as none.
 async fn waiting_json(pool: &ordo_exec::Pool) -> serde_json::Value {
-    let w = crate::revoked_moves::waiting(pool, crate::runtime::now_secs())
+    let w = crate::revoked_moves::waiting(pool, ordo_exec::clock::now_secs())
         .await
         .unwrap_or_default();
     json!({ "tenants": w.tenants, "noWindow": w.no_window, "line": w.line() })
@@ -1099,7 +1099,7 @@ pub async fn execute(
             let version = text(bound, "version").unwrap_or_default();
             let reason = text(bound, "reason").unwrap_or_default();
             let version = crate::versions::Versions::on(&ops.pool)
-                .unrevoke(version, reason, caller, crate::runtime::now_secs())
+                .unrevoke(version, reason, caller, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| e.to_exec_error("the revoke mark was not lifted"))?;
             ops.record(
@@ -1134,7 +1134,7 @@ pub async fn execute(
                 move_to,
                 reason,
                 caller,
-                crate::runtime::now_secs(),
+                ordo_exec::clock::now_secs(),
             )
             .await
             .map_err(|e| e.to_exec_error())?;
@@ -1163,7 +1163,7 @@ pub async fn execute(
             let v = crate::versions::Versions::on(&ops.pool);
             refuse_pin_apart_from_kept(ops, tenant, version).await?;
             let moved = v
-                .pin(tenant, version, caller, crate::runtime::now_secs())
+                .pin(tenant, version, caller, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
             ops.record(
@@ -1228,7 +1228,7 @@ pub async fn execute(
             crate::revoked_moves::note_next_windows(
                 &ops.pool,
                 &mut list,
-                crate::runtime::now_secs(),
+                ordo_exec::clock::now_secs(),
             )
             .await;
             json!({ "versions": list.iter().map(revoked_json).collect::<Vec<_>>() })
@@ -1240,7 +1240,7 @@ pub async fn execute(
                     tenant,
                     caller,
                     crate::versions::PinCause::Demand,
-                    crate::runtime::now_secs(),
+                    ordo_exec::clock::now_secs(),
                 )
                 .await
                 .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
@@ -1261,7 +1261,7 @@ pub async fn execute(
             let version = text(bound, "version").filter(|v| !v.is_empty());
             let v = crate::versions::Versions::on(&ops.pool);
             let set = v
-                .set_move_target(tenant, version, caller, crate::runtime::now_secs())
+                .set_move_target(tenant, version, caller, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| e.to_exec_error("the tenant's move target was not set"))?;
             ops.record(
@@ -1338,7 +1338,7 @@ pub async fn execute(
                 let value = text(bound, "value").filter(|v| !v.is_empty());
                 let reason = text(bound, "reason").unwrap_or_default();
                 let (changed, now) = crate::rollouts::Rollouts::on(&ops.pool)
-                    .set_setting(setting, value, caller, reason, crate::runtime::now_secs())
+                    .set_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
                     .await
                     .map_err(|e| e.to_exec_error("the rollout setting was not changed"))?;
                 let value = now.to_json()[crate::rollouts::json_key(setting)].clone();
@@ -1378,7 +1378,7 @@ pub async fn execute(
                     value,
                     caller,
                     reason,
-                    crate::runtime::now_secs(),
+                    ordo_exec::clock::now_secs(),
                 )
                 .await
                 .map_err(|e| e.to_exec_error("the backfill setting was not changed"))?;
@@ -1430,7 +1430,7 @@ pub async fn execute(
                     value,
                     caller,
                     reason,
-                    crate::runtime::now_secs(),
+                    ordo_exec::clock::now_secs(),
                 )
                 .await
                 .map_err(|e| e.to_exec_error("soak.length was not changed"))?;
@@ -1465,7 +1465,7 @@ pub async fn execute(
                 let value = text(bound, "value").filter(|v| !v.is_empty());
                 let reason = text(bound, "reason").unwrap_or_default();
                 let (changed, now) = crate::windows::Windows::on(&ops.pool)
-                    .set_setting(named, value, caller, reason, crate::runtime::now_secs())
+                    .set_setting(named, value, caller, reason, ordo_exec::clock::now_secs())
                     .await
                     .map_err(|e| e.to_exec_error("the window setting was not changed"))?;
                 let setting = crate::windows::setting_name(named).unwrap_or_default();
@@ -1505,7 +1505,7 @@ pub async fn execute(
                     value,
                     caller,
                     reason,
-                    crate::runtime::now_secs(),
+                    ordo_exec::clock::now_secs(),
                 )
                 .await
                 .map_err(|e| e.to_exec_error("the input cap was not changed"))?;
@@ -1546,7 +1546,7 @@ pub async fn execute(
                     value,
                     caller,
                     reason,
-                    crate::runtime::now_secs(),
+                    ordo_exec::clock::now_secs(),
                 )
                 .await
                 .map_err(|e| e.to_exec_error("the evolution setting was not changed"))?;
@@ -1600,7 +1600,7 @@ pub async fn execute(
             let value = text(bound, "value").filter(|v| !v.is_empty());
             let reason = text(bound, "reason").unwrap_or_default();
             let set = crate::versions::Versions::on(&ops.pool)
-                .set_setting(setting, value, caller, reason, crate::runtime::now_secs())
+                .set_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| e.to_exec_error("the version setting was not changed"))?;
             let changed = matches!(set, crate::versions::SettingSet::Changed(_));
@@ -1661,7 +1661,7 @@ pub async fn execute(
                     door,
                     caller,
                     reason,
-                    crate::runtime::now_secs(),
+                    ordo_exec::clock::now_secs(),
                 )
                 .await
                 .map_err(refused)?;
@@ -1809,7 +1809,7 @@ pub async fn execute(
                     peers: ops.peer_client.get().map(|c| c.as_ref()),
                 },
                 caller,
-                crate::runtime::now_secs(),
+                ordo_exec::clock::now_secs(),
             )
             .await
             .map_err(|e| e.to_exec_error("the version was not promoted"))?;
@@ -1869,7 +1869,7 @@ pub async fn execute(
             let reason = text(bound, "reason").unwrap_or_default();
             let envs = crate::environments::Environments::on(&ops.pool);
             let (on, changed) = envs
-                .set_prune_enabled(value, caller, reason, crate::runtime::now_secs())
+                .set_prune_enabled(value, caller, reason, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| e.to_exec_error("the prune setting was not changed"))?;
             let shown = if on { "on" } else { "off" };
@@ -1903,7 +1903,7 @@ pub async fn execute(
             let reason = text(bound, "reason").unwrap_or_default();
             let envs = crate::environments::Environments::on(&ops.pool);
             let (on, changed) = envs
-                .set_preview_values(value, caller, reason, crate::runtime::now_secs())
+                .set_preview_values(value, caller, reason, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| e.to_exec_error("the preview setting was not changed"))?;
             let shown = if on { "on" } else { "off" };
@@ -1933,7 +1933,7 @@ pub async fn execute(
             let value = text(bound, "value").unwrap_or_default();
             let reason = text(bound, "reason").unwrap_or_default();
             let (settings, changed) = crate::environments::Environments::on(&ops.pool)
-                .set_promotion_setting(setting, value, caller, reason, crate::runtime::now_secs())
+                .set_promotion_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
                 .await
                 .map_err(|e| e.to_exec_error("the promotion setting was not changed"))?;
             let (name, shown) = match crate::environments::rehearsal_setting(setting) {

@@ -230,7 +230,7 @@ fn orphan_json(o: &Orphan) -> Value {
         "to": o.to_version,
         "orphanedAt": o.orphaned_at,
         "dropAfter": o.drop_after,
-        "due": o.is_live() && o.drop_after.is_some_and(|d| d <= crate::runtime::now_secs()),
+        "due": o.is_live() && o.drop_after.is_some_and(|d| d <= ordo_exec::clock::now_secs()),
         "prunedAt": o.pruned_at,
         "prunedBy": o.pruned_by,
     })
@@ -401,7 +401,7 @@ pub async fn prune(
             versions: still,
         });
     }
-    let holds = restorable_declaring(pool, first, crate::runtime::now_secs()).await?;
+    let holds = restorable_declaring(pool, first, ordo_exec::clock::now_secs()).await?;
     if !holds.is_empty() {
         return Err(PruneRefusal::Restorable {
             name: name.to_string(),
@@ -476,7 +476,7 @@ pub async fn prune(
         Ok(None) => return Err(PruneRefusal::Busy),
         Err(e) => return Err(PruneRefusal::Store(e.to_string())),
     };
-    let at = crate::runtime::now_secs();
+    let at = ordo_exec::clock::now_secs();
     let mut pruned = Vec::new();
     for (d, o) in &holding {
         let Some(p) = &d.pool else { continue };

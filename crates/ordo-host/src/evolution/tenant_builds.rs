@@ -686,7 +686,7 @@ pub async fn execute(
 ) -> Result<ExecResult, ExecError> {
     ops.home_only(space)?;
     let b = TenantBuilds::on(ops);
-    let now = crate::runtime::now_secs();
+    let now = ordo_exec::clock::now_secs();
     let text = |k: &str| {
         bound
             .0

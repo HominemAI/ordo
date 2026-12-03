@@ -497,7 +497,7 @@ pub async fn revert_soaks_from(
                 crate::dual_writes::revert(&cx, &m.space, actor).await?;
             }
             None => {
-                v.revert_dual_move(&m.space, actor, crate::runtime::now_secs())
+                v.revert_dual_move(&m.space, actor, ordo_exec::clock::now_secs())
                     .await?;
             }
         }
@@ -757,7 +757,7 @@ pub async fn rollout_pins_back(
         return Ok(back);
     }
     Ok(Versions::on(control)
-        .pin_back_from_rollout(&back, version, actor, crate::runtime::now_secs())
+        .pin_back_from_rollout(&back, version, actor, ordo_exec::clock::now_secs())
         .await?)
 }
 

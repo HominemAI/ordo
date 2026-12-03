@@ -313,7 +313,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setWindow",
         Write {
             act: "window-set",
-            src: "window_ops.rs",
+            src: "evolution/window_ops.rs",
             test: "windows.rs",
         },
     ),
@@ -321,7 +321,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.deleteWindow",
         Write {
             act: "window-deleted",
-            src: "window_ops.rs",
+            src: "evolution/window_ops.rs",
             test: "windows.rs",
         },
     ),
@@ -329,7 +329,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.skipWindow",
         Write {
             act: "window-skipped",
-            src: "window_ops.rs",
+            src: "evolution/window_ops.rs",
             test: "windows.rs",
         },
     ),
@@ -337,7 +337,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.deleteSkip",
         Write {
             act: "skip-deleted",
-            src: "window_ops.rs",
+            src: "evolution/window_ops.rs",
             test: "windows.rs",
         },
     ),

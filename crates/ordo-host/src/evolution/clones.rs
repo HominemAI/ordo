@@ -1253,7 +1253,7 @@ pub async fn clone_out(
                 version: &version,
                 actor: caller,
                 location: None,
-                at: crate::runtime::now_secs(),
+                at: ordo_exec::clock::now_secs(),
             },
         )
         .await?;
@@ -2084,7 +2084,7 @@ impl CloneOps {
     ) -> Result<ExecResult, ExecError> {
         let ops = &self.apply;
         ops.home_only(space)?;
-        let now = crate::runtime::now_secs();
+        let now = ordo_exec::clock::now_secs();
         let row = match name {
             CLONE_KEY => {
                 let key = own_key(&ops.pool, self.keys.as_ref(), &ops.home, now)

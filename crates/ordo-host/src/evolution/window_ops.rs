@@ -157,7 +157,7 @@ pub async fn execute(
 ) -> Result<ExecResult, ExecError> {
     ops.home_only(space)?;
     let w = Windows::on(&ops.pool);
-    let now = i64::try_from(crate::runtime::now_secs()).unwrap_or(i64::MAX);
+    let now = i64::try_from(ordo_exec::clock::now_secs()).unwrap_or(i64::MAX);
     let time = |k: &str| -> Result<Option<i64>, ExecError> {
         text(bound, k)
             .map(windows::parse_utc)

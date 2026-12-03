@@ -1088,7 +1088,7 @@ pub async fn run(
                     false,
                 ));
             };
-            let at = crate::runtime::now_secs();
+            let at = ordo_exec::clock::now_secs();
             let epoch = v
                 .open_dual_move(
                     tenant,
@@ -1432,7 +1432,7 @@ pub async fn run(
             Some(held)
         };
         // The switch (§2.1 step 5).
-        let at = crate::runtime::now_secs();
+        let at = ordo_exec::clock::now_secs();
         let until = at.saturating_add(soak).max(at);
         // The grants Y refuses die at the switch, and stay dead after a
         // revert (§2.5). Recorded before the pin moves, so a node that reads
@@ -1652,7 +1652,7 @@ pub async fn revert_with(
         Box::pin(worker.run()).await.map_err(|e| fail(e, &m.to))?;
     }
     let change = v
-        .revert_dual_move(tenant, actor, crate::runtime::now_secs())
+        .revert_dual_move(tenant, actor, ordo_exec::clock::now_secs())
         .await?;
     raise_fence(&target, tenant, change.epoch).await?;
     cx.take(tenant).await;
@@ -2061,7 +2061,7 @@ pub async fn close_with(
             });
         }
     }
-    let at = crate::runtime::now_secs();
+    let at = ordo_exec::clock::now_secs();
     ordo_exec::orphans::record(&target, &left, Some(&m.from), &m.to, actor, at)
         .await
         .map_err(|e| run_err("internal", format!("$orphans: {e}")))?;
@@ -2543,7 +2543,7 @@ pub async fn close_due(cx: &MoveContext<'_>) -> Vec<String> {
 /// whose step fills a field by a backend function is caught up and
 /// verified before it closes ([`close_with`]).
 pub async fn close_due_with(cx: &MoveContext<'_>, ctx: Option<&StepContext>) -> Vec<String> {
-    let now = crate::runtime::now_secs();
+    let now = ordo_exec::clock::now_secs();
     let open: Vec<Move> = match Versions::on(cx.control).dual_moves().await {
         Ok(m) => m
             .into_iter()

@@ -770,7 +770,7 @@ pub async fn apply_op(
         &code,
         &provenance,
         caller,
-        crate::runtime::now_secs(),
+        ordo_exec::clock::now_secs(),
     )
     .await
     .map_err(|e| e.to_exec_error("the branch was not applied"))?;
@@ -791,7 +791,7 @@ pub async fn execute(
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
     ops.home_only(space)?;
-    let now = crate::runtime::now_secs();
+    let now = ordo_exec::clock::now_secs();
     let text = |k: &str| bound.0.get(k).and_then(|v| v.as_str()).unwrap_or_default();
     let row = match name {
         BRANCHES => {

@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-// Which CI jobs a push to `bleeding` reaches (owner ruling, 2026-11-01).
+// Which CI jobs a change reaches (owner rulings 2026-11-01 and 2026-12-02).
 //
-// A push to `bleeding` runs only what its change reaches. A pull request to
-// `main`, the nightly run on `main` and a manual run run everything. So
-// does a push whose commits carry the trailer line `ci: full`.
+// A push to `bleeding` and a pull request into `bleeding` run only what
+// their change reaches. A pull request to `main`, the nightly run on `main`
+// and a manual run run everything. So does a push or pull request whose
+// commits carry the trailer line `ci: full`. The e2e tiers are below.
 //
 //   node scripts/ci-affected.mjs                  in CI (reads the env below)
 //   node scripts/ci-affected.mjs --files list.txt one changed path per line
 //   node scripts/ci-affected.mjs --diff <base>    diff <base> against HEAD
 //
 // CI env: EVENT (github.event_name), BEFORE (github.event.before), AFTER
-// (github.sha). Writes its answer to $GITHUB_OUTPUT when that is set, and
+// (github.sha), BASE_REF (github.base_ref, a pull request's base branch) and
+// PR_BASE (github.event.pull_request.base.sha). A local run reports the tier
+// of EVENT and BASE_REF when they are set. Writes its answer to $GITHUB_OUTPUT when that is set, and
 // prints it either way.
 //
 // How a path is read:
@@ -50,9 +53,25 @@
 //
 // The load and stress tests (`perf`, owner ruling 2026-11-02, board task
 // `time-sensitive-tests-fail-when-other-tests` ask 1) run on a pull
-// request, the nightly run, a manual run and a push carrying `ci: full`.
-// A push that runs everything because of the paths it changed (rule 1)
-// does not run them.
+// request to `main`, the nightly run, a manual run and a push or pull
+// request carrying `ci: full`. A run that covers everything because of the
+// paths it changed (rule 1) does not run them.
+//
+// The tiers (owner rulings 2026-12-02). A unit of work goes through without
+// e2e; e2e is found on `bleeding` after the merge and fixed forward.
+//
+// - A pull request into `bleeding`: what the branch reaches, diffed against
+//   its merge-base with the base branch. No perf, no e2e (`e2e=none`).
+// - A push to `bleeding`: what the push reaches. Of the e2e suites, only
+//   the notes evolution path (upgrade, v2, evolve, v3) runs, when the push
+//   reaches the notes e2e (`e2e=evolution`).
+// - A pull request into `main`, nightly, a manual run: everything, perf and
+//   every e2e suite (`e2e=full`).
+// - `ci: full` in any commit of a push or pull request: everything.
+//
+// Pushes to `bleeding` that change only PUSH_PATHS_IGNORE start no workflow
+// at all (each workflow's `paths-ignore`), so they never cancel a code run.
+// The next push that does run diffs back over them (pushBase).
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
@@ -83,6 +102,8 @@ const RUN_EVERYTHING = [
   /^\.config\/nextest\.toml$/,
   // Which ordo-host tests each of its source files reaches (rule 7).
   /^\.config\/ci-test-map\.json$/,
+  // How the host shards split ordo-host's tests (scripts/ci-shard-plan.mjs).
+  /^\.config\/ci-host-timings\.json$/,
   /^docker\//,
   /^scripts\/ci-/,
   // The Postgres the suites and e2e stacks start when CI gives none.
@@ -101,11 +122,55 @@ const INERT = [
   /^\.claude\//,
   /\.md$/,
   /^(LICENSE[^/]*|NOTICE|\.gitignore|clean-build-artifacts\.sh)$/,
-  /^scripts\/(board\.py|board-agrees\.mjs|ai-guide\.sh|watch-ci\.sh|clean-test-clusters\.sh|reap-test-dbs\.sh|stress-store-pool\.sh|two-instances\.sh|guard-index-bench\.sh|make-secrets-test\.sh|make-secrets\.sh|check-sql-corpus\.py|check-sql-corpus-probes\.txt|build-fn-engine\.sh|build-wasm\.sh)$/,
+  /^scripts\/(board\.py|board-agrees\.mjs|pre-push\.sh|ai-guide\.sh|watch-ci\.sh|clean-test-clusters\.sh|reap-test-dbs\.sh|stress-store-pool\.sh|two-instances\.sh|guard-index-bench\.sh|make-secrets-test\.sh|make-secrets\.sh|check-sql-corpus\.py|check-sql-corpus-probes\.txt|build-fn-engine\.sh|build-wasm\.sh)$/,
   /^scripts\/rehearse\//,
 ];
 
 const TEST_DIRS = /^(tests|benches|examples|e2e)\//;
+
+// The paths a push to `bleeding` may change and start no workflow: every
+// workflow that runs on such a push lists exactly these under
+// `push: paths-ignore:` (ci-affected.test.mjs checks it). Each is inert
+// above; board commits touch nothing else.
+export const PUSH_PATHS_IGNORE = [
+  'docs/**',
+  'review/**',
+  'security/**',
+  'site-animations/**',
+  '.claude/**',
+  '*.md',
+  'scripts/board.py',
+  'scripts/board-agrees.mjs',
+];
+
+/** A GitHub `paths` glob as a regular expression: `**` any depth, `*` one part. */
+export function globRegex(glob) {
+  const s = glob
+    .split('**')
+    .map((part) => part.split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*'))
+    .join('.*');
+  return new RegExp(`^${s}$`);
+}
+const IGNORED_ON_PUSH = PUSH_PATHS_IGNORE.map(globRegex);
+/** Whether a push of these paths alone starts no workflow. */
+export const pushIgnores = (files) => files.length > 0 && files.every((f) => IGNORED_ON_PUSH.some((r) => r.test(f)));
+
+// The e2e tiers. `full`: every suite. `evolution`: the notes e2e's
+// evolution path alone. `none`: no e2e suite.
+const E2E_FLAGS = ['notesE2e', 'consoleE2e', 'identityE2e', 'federationE2e', 'marketingSiteE2e', 'teamspaceE2e'];
+export const E2E_NOTE = {
+  none: 'No e2e on a pull request into bleeding (owner ruling 2026-12-02). The push to bleeding runs the notes evolution path; the pull request to main and the nightly run every e2e suite.',
+  evolution: 'A push to bleeding runs one e2e path, the notes evolution path (upgrade, v2, evolve, v3), when the push reaches it (owner ruling 2026-12-02). Every e2e suite runs on the pull request to main and nightly.',
+  full: '',
+};
+
+/** The e2e tier for a run: event, the pull request's base branch, `ci: full`. */
+export function e2eTier({ event, baseRef, ciFull }) {
+  if (ciFull) return 'full';
+  if (event === 'pull_request' && baseRef === 'bleeding') return 'none';
+  if (event === 'push') return 'evolution';
+  return 'full';
+}
 
 /**
  * The answer for a run that covers everything. `perf`: the load and stress
@@ -489,6 +554,12 @@ export function testFilter(r) {
 export function outputs(r) {
   const list = (s) => (s.size ? ` ${[...s].sort().join(' ')} ` : '');
   const b = (x) => (x ? 'true' : 'false');
+  // The tier keeps the e2e suites it allows and turns the rest off.
+  const tier = r.e2e ?? 'full';
+  if (tier !== 'full') {
+    r = { ...r };
+    for (const k of E2E_FLAGS) if (tier === 'none' || k !== 'notesE2e') r[k] = false;
+  }
   // Crates whose code did not change: their doc tests stay out.
   const testsOnly = r.full ? new Set() : new Set([...r.crates].filter((c) => r.scope?.get(c) && !r.scope.get(c).unit));
   return {
@@ -513,6 +584,8 @@ export function outputs(r) {
     federation_e2e: b(r.federationE2e),
     marketing_site_e2e: b(r.marketingSiteE2e),
     teamspace_e2e: b(r.teamspaceE2e),
+    e2e: tier,
+    e2e_note: E2E_NOTE[tier],
   };
 }
 
@@ -607,10 +680,30 @@ function gitReaders(path) {
   return [...found].map(([file, include]) => ({ file, include }));
 }
 
+/**
+ * Walk back from `base` over commits that change only PUSH_PATHS_IGNORE.
+ * Their pushes started no workflow, so this run covers them: a doc a crate
+ * reads (rule 5) still gets its tests. At most 100 commits.
+ */
+function overIgnoredPushes(base) {
+  for (let i = 0; i < 100; i++) {
+    if (!gitOk(['rev-parse', '--verify', '-q', `${base}^1`])) return base;
+    let files;
+    try {
+      files = git(['diff', '--name-only', `${base}^1`, base]).split('\n').filter(Boolean);
+    } catch {
+      return base;
+    }
+    if (!pushIgnores(files)) return base;
+    base = git(['rev-parse', `${base}^1`]);
+  }
+  return base;
+}
+
 /** The base to diff against, or null when there is none to trust. */
 function pushBase(before, after) {
   if (before && !/^0+$/.test(before) && gitOk(['cat-file', '-e', `${before}^{commit}`])) {
-    if (gitOk(['merge-base', '--is-ancestor', before, after])) return before;
+    if (gitOk(['merge-base', '--is-ancestor', before, after])) return overIgnoredPushes(before);
   }
   // A force-push or a new branch: what the branch holds beyond main.
   if (gitOk(['rev-parse', '--verify', '-q', 'origin/main'])) {
@@ -623,22 +716,39 @@ function pushBase(before, after) {
   return null;
 }
 
+/** A pull request into `bleeding`: its merge-base with the base branch. */
+function pullRequestBase(baseSha, after) {
+  for (const b of [baseSha, 'origin/bleeding']) {
+    if (!b) continue;
+    try {
+      return git(['merge-base', b, after]);
+    } catch {
+      // try the next
+    }
+  }
+  return null;
+}
+
 function decide(argv, env) {
   const local = argv.includes('--files') || argv.includes('--diff');
-  if (!local && env.EVENT !== 'push') {
+  const intoBleeding = env.EVENT === 'pull_request' && env.BASE_REF === 'bleeding';
+  // The tier a local run reports: EVENT and BASE_REF when set, else full.
+  const tier = (ciFull) => e2eTier({ event: env.EVENT, baseRef: env.BASE_REF, ciFull });
+  const tiered = (r, ciFull = false) => Object.assign(r, { e2e: tier(ciFull) });
+  if (!local && env.EVENT !== 'push' && !intoBleeding) {
     // Needs neither git history nor cargo.
-    return everything(`a ${env.EVENT || 'local'} run runs everything`, [], { perf: true });
+    return tiered(everything(`a ${env.EVENT || 'local'} run runs everything`, [], { perf: true }));
   }
   let packages;
   try {
     packages = workspacePackages();
   } catch (e) {
-    return everything(`cargo metadata failed (${e.message.split('\n')[0]})`, []);
+    return tiered(everything(`cargo metadata failed (${e.message.split('\n')[0]})`, []));
   }
   const i = argv.indexOf('--files');
   if (i >= 0) {
     const files = readFileSync(argv[i + 1], 'utf8').split('\n').map((s) => s.trim()).filter(Boolean);
-    return affected({ files, packages, readersOf: gitReaders, io: fsIo(repoRoot), hostMap: hostMapAt(repoRoot) });
+    return tiered(affected({ files, packages, readersOf: gitReaders, io: fsIo(repoRoot), hostMap: hostMapAt(repoRoot) }));
   }
   const d = argv.indexOf('--diff');
   let base;
@@ -646,20 +756,20 @@ function decide(argv, env) {
   if (d >= 0) {
     base = argv[d + 1];
   } else {
-    base = pushBase(env.BEFORE, after);
-    if (!base) return everything('no base commit to diff against', packages);
+    base = intoBleeding ? pullRequestBase(env.PR_BASE, after) : pushBase(env.BEFORE, after);
+    if (!base) return tiered(everything('no base commit to diff against', packages));
     const messages = git(['log', '--format=%B', `${base}..${after}`]);
-    if (/^ci: full\s*$/m.test(messages)) return everything('a commit asks for it (ci: full)', packages, { perf: true });
+    if (/^ci: full\s*$/m.test(messages)) return tiered(everything('a commit asks for it (ci: full)', packages, { perf: true }), true);
   }
   let files;
   try {
     files = git(['diff', '--name-only', base, after]).split('\n').filter(Boolean);
   } catch {
-    return everything(`git diff ${base} failed`, packages);
+    return tiered(everything(`git diff ${base} failed`, packages));
   }
   const r = affected({ files, packages, readersOf: gitReaders, io: fsIo(repoRoot), hostMap: hostMapAt(repoRoot) });
   if (!r.full) r.reason = `${files.length} changed paths since ${base.slice(0, 12)}`;
-  return r;
+  return tiered(r);
 }
 
 /**
@@ -702,7 +812,10 @@ async function main() {
     r = decide(process.argv.slice(2), process.env);
   } catch (e) {
     // A filter that cannot decide runs everything rather than nothing.
-    r = everything(`the filter failed (${String(e.message).split('\n')[0]})`, [], { perf: process.env.EVENT !== 'push' });
+    const env = process.env;
+    const intoBleeding = env.EVENT === 'pull_request' && env.BASE_REF === 'bleeding';
+    r = everything(`the filter failed (${String(e.message).split('\n')[0]})`, [], { perf: env.EVENT !== 'push' && !intoBleeding });
+    r.e2e = e2eTier({ event: env.EVENT, baseRef: env.BASE_REF, ciFull: false });
   }
   let out = outputs(r);
   if (process.env.EVENT === 'push' && r.full && (await pullRequestOpen(process.env))) {

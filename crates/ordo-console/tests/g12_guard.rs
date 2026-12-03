@@ -70,7 +70,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.activate",
         Write {
             act: "activated",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "deploy_apply.rs",
         },
     ),
@@ -80,7 +80,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.revoke",
         Write {
             act: "revoked",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "versions_revoke.rs",
         },
     ),
@@ -88,7 +88,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.unrevoke",
         Write {
             act: "unrevoked",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "versions_revoke.rs",
         },
     ),
@@ -101,7 +101,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.start",
         Write {
             act: "rollout-started",
-            src: "rollouts.rs",
+            src: "evolution/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -109,7 +109,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.resume",
         Write {
             act: "rollout-resumed",
-            src: "rollouts.rs",
+            src: "evolution/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -117,7 +117,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.skip",
         Write {
             act: "rollout-skipped",
-            src: "rollouts.rs",
+            src: "evolution/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -125,7 +125,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.retry",
         Write {
             act: "rollout-retried",
-            src: "rollouts.rs",
+            src: "evolution/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -133,7 +133,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.abort",
         Write {
             act: "rollout-aborted",
-            src: "rollouts.rs",
+            src: "evolution/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -141,7 +141,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.finish",
         Write {
             act: "rollout-finished",
-            src: "rollouts.rs",
+            src: "evolution/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -149,7 +149,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.hold",
         Write {
             act: "rollout-held",
-            src: "rollouts.rs",
+            src: "evolution/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -159,7 +159,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.revertSoak",
         Write {
             act: "soak-reverted",
-            src: "evolve.rs",
+            src: "evolution/evolve.rs",
             test: "prev_rename.rs",
         },
     ),
@@ -167,7 +167,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.closeSoak",
         Write {
             act: "soak-closed",
-            src: "evolve.rs",
+            src: "evolution/evolve.rs",
             test: "prev_rename.rs",
         },
     ),
@@ -177,7 +177,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setTenantBuild",
         Write {
             act: "tenant-build-set",
-            src: "tenant_builds.rs",
+            src: "evolution/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -185,7 +185,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.joinTenantBuild",
         Write {
             act: "tenant-build-joined",
-            src: "tenant_builds.rs",
+            src: "evolution/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -193,7 +193,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.leaveTenantBuild",
         Write {
             act: "tenant-build-left",
-            src: "tenant_builds.rs",
+            src: "evolution/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -201,7 +201,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.removeTenantBuild",
         Write {
             act: "tenant-build-removed",
-            src: "tenant_builds.rs",
+            src: "evolution/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -211,7 +211,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setVersionSetting",
         Write {
             act: "version-setting",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "versions_settings.rs",
         },
     ),
@@ -221,7 +221,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.registerEnvironment",
         Write {
             act: "environment-registered",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "environments.rs",
         },
     ),
@@ -230,7 +230,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setOwnEnvironment",
         Write {
             act: "environment-own",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -238,7 +238,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.removeEnvironment",
         Write {
             act: "environment-removed",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -246,7 +246,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.renameEnvironment",
         Write {
             act: "environment-renamed",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -254,7 +254,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.promote",
         Write {
             act: "promoted",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -262,7 +262,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setEnvironmentDoor",
         Write {
             act: "environment-door",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -270,7 +270,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setPromotionSetting",
         Write {
             act: "promotion-setting",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -279,7 +279,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.pin",
         Write {
             act: "pinned",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "versions_pins.rs",
         },
     ),
@@ -287,7 +287,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.moveOffRevoked",
         Write {
             act: "moved-off-revoked",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "versions_moves.rs",
         },
     ),
@@ -295,7 +295,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setMoveTarget",
         Write {
             act: "move-target",
-            src: "deploy_ops.rs",
+            src: "evolution/deploy_ops.rs",
             test: "versions_moves.rs",
         },
     ),

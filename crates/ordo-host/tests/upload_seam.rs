@@ -161,19 +161,19 @@ fn only_the_write_protocol_updates_entity_rows() {
              value keeps its meaning under a new name, so no group is appended",
         ),
         (
-            "ordo-host/src/evolve.rs",
+            "ordo-host/src/evolution/evolve.rs",
             "the reverse of a declared rename, rendered into a stored plan's receipt as a \
              record for the deployment owner. It is text in the receipt and is never sent \
              to a database",
         ),
         (
-            "ordo-host/src/evolve.rs",
+            "ordo-host/src/evolution/evolve.rs",
             "the render of a stored plan types each backfill mapping with `EXPLAIN UPDATE` \
              against an empty shadow namespace built from the earlier version's DDL and \
              dropped after. It is planned, never run, and no entity row exists there",
         ),
         (
-            "ordo-host/src/backfill.rs",
+            "ordo-host/src/evolution/backfill.rs",
             "the backfill worker (plan-versions.md increment 10b): it fills a column a \
              stored plan makes required, from a mapping over each row's own fields, in \
              chunks under the migration's own lock. Only rows whose new column is null are \

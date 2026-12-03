@@ -139,3 +139,90 @@ Evolution and auth are larger and more tangled than mail: expect more
 edges in step 1, and more of them to be traits than utilities. Auth will
 need the `scrub_fault`/`StoreFault` path, which today is host code over
 `ordo-identity`.
+
+## Evolution
+
+### Stage 1, 2026-12-03: moved inside the host
+
+23 files, 35,502 lines, moved to `crates/ordo-host/src/evolution/`.
+`lib.rs` re-exports each at its old path, so no caller or test changed.
+
+- Moved: `versions`, `versions_diff`, `version_removal`, `pin_stream`,
+  `deploy_ops`, `evolve`, `evolve_settings`, `precheck`, `prev_offer`,
+  `orphan_ops`, `backfill`, `dual_writes`, `every_tenant`,
+  `revoked_moves`, `rollouts`, `rollout_strategies`, `branches`,
+  `tenant_builds`, `clones`, `rehearsals`, `promotion`, `step_door`,
+  `environments`.
+- Left out, borderline:
+  - `schema_apply` (8,923) and `external_check` (1,124). They form a
+    cycle with evolution (see below); the next stage decides.
+  - `apply_op` (2,676), the apply door. It is the hub that calls 9
+    evolution modules.
+  - `tenant_forward` (853), the catch-up after an apply. It names 6
+    evolution modules and `supervisor`.
+  - `deploy` (2,264), the node's loaded program. Every request path uses it.
+  - `release_check`, `windows`, `window_ops`, `tightened`, `fleet`.
+- Host `src/` lines: 160,374 before, 160,414 after (`evolution/mod.rs`
+  is 34, the re-export block in `lib.rs` 6 more).
+
+### What evolution names in the host (step 1)
+
+Plain utilities, to move down:
+
+- `runtime::now_secs` (13 files). It reads `SystemTime`; there is no
+  clock seam today.
+- `platform_ops::PLATFORM_VERSION` (9), a constant.
+- `release_check::release` (rehearsals), `ORDO_RELEASE` from ordo-plan.
+- `share_ops::duration_secs`, `windows::{parse_length, format_utc}`,
+  `pause::roles`: text parsing.
+
+Code that depends only on `versions` and could join evolution:
+
+- `tenants` (the registry table), `windows` (`Windows` client),
+  `input_caps` (also `evolve_settings`), `grant_kills` (also
+  `build_specs` and `op_pin` in `lib.rs`), `backups` (also
+  `PLATFORM_VERSION`).
+
+Host services, future traits:
+
+- **Apply** (14 files): `apply_op::{ApplyOps, ApplyLock, ApplyRefused,
+  Activation, CodeFiles}`. Not in the estimate, and the largest edge.
+- **Schema** (14 files): `schema_apply::{Program, BackfillStep,
+  SchemaState, bring_forward_from, ...}`. Better moved than traited.
+- **TenantDirectory**: `tenant_ops::TenantOps` (branches, clones),
+  `spaces::Spaces` (4 files), `tenants::*` (3).
+- **DeployState**: `deploy::{Deployment, PinMap, Swapped, MoveOverlays,
+  announce_members}` (pin_stream, dual_writes, branches).
+- **GrantSink**: `grant_kills::{record_at_switch, read_all}`
+  (dual_writes, pin_stream).
+- **CodeStore**: `functions::{load_code, store_code, HostFunctions}`.
+- **Peers**: `peer_client::PeerClient` (clones, promotion).
+- Smaller: `backups::record`, `sinks::*` (clones), `reap_op::ReapOps`
+  (branches), `node_status::NodeStatus` (pin_stream).
+- Mail: `rollout_strategies` sends an alert through `crate::mail`. That is
+  `ordo-mail` now, a direct dependency, no trait.
+
+### What the host names in evolution (step 2)
+
+- `versions` is named by 22 host files. Every split keeps the host
+  depending on evolution, never the reverse.
+- Cycles to break: `schema_apply`, `apply_op`, `tenant_forward`,
+  `deploy`, `spaces`, `functions` and `grant_kills` all name evolution
+  and are named by it.
+- `lib.rs` names `rehearsals` and `revoked_moves` (boot wiring);
+  `runtime` names 11 evolution modules (workers, routes).
+
+### The 5-trait estimate
+
+It does not hold as stated.
+
+- Clock is not a seam: one `SystemTime` read. Move it down.
+- PinNotifier is `pin_stream` applying pins to `Deployment`. It is the
+  same edge as DeployState; fold the two, or keep `pin_stream` in the host
+  as wiring.
+- TenantDirectory, DeployState and GrantSink hold.
+- Missing: Apply and Schema (the largest), CodeStore, Peers.
+- Dependencies: DeployState's `deploy` reads `versions` settings, and
+  `tenant_ops` reads `versions` and `deploy`. Both point into evolution,
+  so the traits are clean once `versions` is in the evolution crate.
+  PinNotifier depends on DeployState and GrantSink.

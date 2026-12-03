@@ -1,0 +1,34 @@
+//! **Evolution**: how a deployment moves from one program version to the
+//! next. Stored versions and the pins, activation, stored plans and their
+//! pre-checks, backfill and dual writes, moving tenants, rollouts, branches,
+//! tenant builds, clones, rehearsals and promotion along the chain of
+//! environments.
+//!
+//! Stage 1 of taking it out of the host (`docs/plan-host-split.md`,
+//! "Evolution"): the files moved here and nothing else changed. `lib.rs`
+//! re-exports each module at its old path, so `crate::backfill::...` and
+//! `ordo_host::versions::...` still name the same items.
+
+pub mod backfill;
+pub mod branches;
+pub mod clones;
+pub mod deploy_ops;
+pub mod dual_writes;
+pub mod environments;
+pub mod every_tenant;
+pub mod evolve;
+pub mod evolve_settings;
+pub mod orphan_ops;
+pub mod pin_stream;
+pub mod precheck;
+pub mod prev_offer;
+pub mod promotion;
+pub mod rehearsals;
+pub mod revoked_moves;
+pub mod rollout_strategies;
+pub mod rollouts;
+pub mod step_door;
+pub mod tenant_builds;
+pub mod version_removal;
+pub mod versions;
+pub mod versions_diff;

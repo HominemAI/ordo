@@ -318,7 +318,7 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    activation of a stored version, a revoke's move and a rollout's end,
    and the setting `rollout.end_when_behind` (owner, 2026-12-03: "It
    should wait or warn of a possible failure. (make it configurable)").
-   **Built next, 2026-12-03 (branch `finish-step`):** a step finishes
+   **Built next, 2026-12-03 (PR 146):** a step finishes
    one way. `schema_apply::land_step` checks the held rows, sends the
    end's statements, and clears `$fills` and `$held`.
    `schema_apply::record_step` reads the database against the schema,

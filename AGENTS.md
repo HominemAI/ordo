@@ -53,6 +53,14 @@ limits, the marks, the work states and what each command costs.
     `--e2e <project>` to run one notes Playwright project. A pull request
     into `bleeding` runs no e2e; e2e breaks are found on `bleeding` after
     the merge and fixed forward.
+11. **Reuse before writing; put code in its layer** (owner, 2026-12-03).
+    Before writing a check, a lock, a refusal or a helper, search for one
+    that already does it and call that. Two paths to the same end share one
+    set of checks: a second route to executing steps or activating a
+    version calls the first route's checks, never its own copy. New code
+    goes in the layer it belongs to (carry out, logistics, operations), not
+    beside its caller. A type is named for what it is, not for its first
+    user. A PR description names anything it found duplicated and left.
 
 ## Web and design work
 

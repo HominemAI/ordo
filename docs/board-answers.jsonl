@@ -1920,3 +1920,4 @@
 {"seq": 1922, "item": "backfill-functions-the-10-choices-left", "ask": 4, "at": "2026-11-30", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 1923, "item": "backfill-functions-the-10-choices-left", "ask": 5, "at": "2026-12-03T00:55:12Z", "status": "open", "text": "yes document it", "source": "page", "read": true}
 {"seq": 1924, "item": "backfill-functions-the-10-choices-left", "ask": 5, "at": "2026-12-03", "status": "decided", "text": "yes document it", "source": "record", "read": true}
+{"seq": 1925, "item": "ci-rounds-take-too-long", "ask": 0, "at": "2026-12-03", "status": "decided", "text": "Add the rile", "source": "record", "read": true}

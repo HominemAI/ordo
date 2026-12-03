@@ -1064,6 +1064,14 @@ fn escape(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// The counter seam crates below this one count through (the mail outbox,
+/// `ordo_mail::run_pass`). [`Metrics::incr`], unchanged.
+impl ordo_exec::metrics::Counters for Metrics {
+    fn incr(&self, name: &str, labels: &[(&str, &str)]) {
+        Metrics::incr(self, name, labels);
+    }
+}
+
 // ── the chain-append lock's observer ─────────────────────────────────────
 
 /// The registry IS the sink `ordo-exec` reports lock timings to (5f).

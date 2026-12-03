@@ -35,6 +35,7 @@ ordo-fn = { path = "../ordo-fn" }
 ordo-fault = { path = "../ordo-fault" }
 ordo-env = { path = "../ordo-env" }
 ordo-identity = { path = "../ordo-identity" }
+ordo-mail = { path = "../ordo-mail" }
 ordo-plan = { path = "../ordo-plan" }
 ordo-schema = { path = "../ordo-schema" }
 ordo-secevent = { path = "../ordo-secevent" }
@@ -72,6 +73,8 @@ ordo-identity = { path = "../ordo-identity", features = ["test-support"] }
 # `ordo-egress/tests/holds_nothing.rs` asserts no crate in the workspace
 # enables it as a real one.
 ordo-egress = { path = "../ordo-egress", features = ["test-pin"] }
+# `tests/mail_support` re-exports `ordo_mail::testing`, the fake relay and API.
+ordo-mail = { path = "../ordo-mail", features = ["test-support"] }
 # The published verifier, run against a proof this crate produced. The whole
 # claim of layer 4 is that a third party can check a chain with a binary that
 # cannot reach the deployment, and this is where that is exercised rather

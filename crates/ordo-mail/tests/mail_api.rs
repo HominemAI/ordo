@@ -2,14 +2,12 @@
 //! step 4, §7.6): one JSON `POST` with a bearer key through the egress pins,
 //! to a real TLS listener standing in for the provider.
 
-mod mail_support;
-
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use mail_support::{deny, roots, FakeApi, FROM, TO};
 use ordo_egress::HttpsUrl;
-use ordo_host::mail::{ApiKey, ApiMailer, MailAddress, MailApi, MailError, Mailer, Message};
+use ordo_mail::testing::{deny, roots, FakeApi, FROM, TO};
+use ordo_mail::{ApiKey, ApiMailer, MailAddress, MailApi, MailError, Mailer, Message};
 
 const KEY: &str = "re_test_9d1f-never-printed";
 

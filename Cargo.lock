@@ -1555,6 +1555,7 @@ dependencies = [
  "ordo-fn",
  "ordo-identity",
  "ordo-identity-service",
+ "ordo-mail",
  "ordo-plan",
  "ordo-schema",
  "ordo-secevent",
@@ -1610,6 +1611,21 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "ordo-mail"
+version = "0.5.1"
+dependencies = [
+ "ordo-conformance",
+ "ordo-egress",
+ "ordo-exec",
+ "ordo-fault",
+ "ordo-mail",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

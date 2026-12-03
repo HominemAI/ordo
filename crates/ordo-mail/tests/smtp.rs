@@ -3,18 +3,16 @@
 //! pins, and the refusals that keep a message, a credential or an address
 //! from going anywhere it should not.
 
-mod mail_support;
-
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mail_support::{
+use ordo_egress::smtp::{self, Mail, SmtpLogin, SmtpTls};
+use ordo_mail::testing::{
     deny, roots, FakeRelay, PlainRelay, StartTlsMode, StartTlsRelay, FROM, PASSWORD, PLAIN, TO,
     USER,
 };
-use ordo_egress::smtp::{self, Mail, SmtpLogin, SmtpTls};
-use ordo_host::mail::{
+use ordo_mail::{
     MailAddress, MailChannel, MailError, Mailer, Message, SmtpMailer, CREDENTIALS_FILE_ENV,
     FROM_ENV, HOST_ENV, KIND_ENV, PORT_ENV, TLS_ENV,
 };

@@ -72,6 +72,7 @@ pub mod secevent;
 pub mod shape;
 pub mod sign_in_contract;
 pub mod spacedb;
+pub mod sync_pg;
 pub mod triggers;
 pub mod undo;
 pub mod usage;

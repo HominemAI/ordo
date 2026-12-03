@@ -2,7 +2,7 @@
 //! (AGENTS.md rule 9, owner 2026-10-23; `docs/audit-service-interfaces.md`,
 //! fix order step 5).
 //!
-//! `ordo_host::mail::MailError` keeps its cause (`source()`), the relay's
+//! `ordo_mail::MailError` keeps its cause (`source()`), the relay's
 //! SMTP code or HTTP status (`relay_code()`), and answers through
 //! `class()` and the `is_*` methods. The outbox decides retry or drop from
 //! `SendPolicy::retries` alone. This scan reads the non-test source of the
@@ -13,6 +13,9 @@
 use std::path::Path;
 
 const FILES: &[&str] = &[
+    // The mail channel is its own crate since 2026-12-02; the host keeps the
+    // worker and the composers' wiring.
+    "ordo-mail/src/lib.rs",
     "ordo-host/src/mail.rs",
     "ordo-host/src/email_code.rs",
     "ordo-host/src/contact_email.rs",

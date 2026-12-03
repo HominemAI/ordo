@@ -23,6 +23,7 @@ members = [
   "crates/ordo-console",
   "crates/ordo-supervisor",
   "crates/ordo-exec",
+  "crates/ordo-mail",
   "crates/ordo-gen",
   "crates/ordo-host",
   "crates/ordo-verify-proof",

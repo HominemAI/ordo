@@ -9,8 +9,8 @@
 //! A table of its own in the control database (`P1`, *"service owns the
 //! credentialing"*), a thread of its own with a current-thread runtime, and
 //! synchronous trait methods that hand that thread a statement and block on
-//! the answer. [`SyncPg`] is that bridge, written once here and used by
-//! [`crate::ceremonies::PgCeremonyStore`] too. It is
+//! the answer. [`SyncPg`] is that bridge, written first here, used by
+//! [`crate::ceremonies::PgCeremonyStore`] too, and now in `ordo_exec::sync_pg`. It is
 //! [`crate::credentials::PgCredentialStore`]'s pattern with the statement
 //! source made generic, and it opens on the same shared single-connection
 //! pool (`open_on`).
@@ -35,9 +35,11 @@
 //! flags. The table is safe in a backup in the only sense that matters: what
 //! leaks verifies nothing.
 
-use std::sync::mpsc::SyncSender;
-
 use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError, TextRow};
+
+// The bridge and the scrub moved to `ordo_exec::sync_pg` with the mail split
+// (`docs/plan-host-split.md`); the stores here still name them from this module.
+pub(crate) use ordo_exec::sync_pg::{scrub, Source, SyncPg};
 use ordo_identity::passkey::{
     KeyRole, PasskeyCredential, PasskeyStore, PasskeyStoreError, StoredPasskey,
 };
@@ -77,126 +79,6 @@ pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
         pool.rows(PASSKEY_ROLE_DDL).await?;
     }
     Ok(())
-}
-
-/// One statement handed to a store's own thread, and where its answer goes.
-struct Job {
-    sql: String,
-    reply: SyncSender<Result<Vec<TextRow>, PoolError>>,
-}
-
-/// Where the store's connection comes from: one it dials, or one the
-/// deployment already holds and its stores share.
-pub(crate) enum Source {
-    Dial(PoolConfig),
-    Shared(Pool),
-}
-
-/// A thread with its own current-thread runtime, and a channel of
-/// statements to run on the pool it holds. Synchronous callers hand it one
-/// statement and block on the reply.
-///
-/// **Joining while still holding the sender is a deadlock**, so [`Drop`]
-/// closes the channel first. A dropped bridge has released its connection by
-/// the time the drop returns, which is what a restart test needs.
-pub(crate) struct SyncPg {
-    jobs: Option<tokio::sync::mpsc::UnboundedSender<Job>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl SyncPg {
-    pub(crate) fn start(source: Source, name: &str) -> Result<SyncPg, String> {
-        let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-        let (ready, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-        let label = name.to_string();
-        let thread = std::thread::Builder::new()
-            .name(name.to_string())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = ready.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    let pool = match source {
-                        Source::Shared(p) => p.labelled(&label),
-                        Source::Dial(cfg) => {
-                            match Pool::connect(PoolConfig { size: 1, ..cfg }).await {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    let _ = ready.send(Err(e.to_string()));
-                                    return;
-                                }
-                            }
-                        }
-                    };
-                    let _ = ready.send(Ok(()));
-                    while let Some(job) = rx.recv().await {
-                        let out = pool.rows(&job.sql).await;
-                        let _ = job.reply.send(out);
-                    }
-                });
-            })
-            .map_err(|e| format!("{name} thread: {e}"))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(format!("{name} thread died")),
-        }
-        Ok(SyncPg {
-            jobs: Some(jobs),
-            thread: Some(thread),
-        })
-    }
-
-    /// Run one statement on this bridge's connection and wait for it.
-    pub(crate) fn sql(&self, sql: &str) -> Result<Vec<TextRow>, PoolError> {
-        let (reply, rx) = std::sync::mpsc::sync_channel(1);
-        let closed = || PoolError::Db("the store is closed".into());
-        self.jobs
-            .as_ref()
-            .ok_or_else(closed)?
-            .send(Job {
-                sql: sql.to_string(),
-                reply,
-            })
-            .map_err(|_| closed())?;
-        ordo_exec::bridge::wait(&rx).map_err(|_| closed())?
-    }
-}
-
-impl Drop for SyncPg {
-    fn drop(&mut self) {
-        self.jobs.take();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-/// A store error that names the table and nothing else. A `PoolError` can
-/// carry the statement that failed, and a statement here carries a credential
-/// id, which is the input to the enumeration the whole sign-in path is
-/// careful about.
-pub(crate) fn scrub(table: &str, e: PoolError) -> String {
-    // A full pool names no table and no statement, and the door answers it
-    // as `server_busy`, so its fixed words are kept whole.
-    if e.is_busy() {
-        return e.to_string();
-    }
-    // Missing is told by SQLSTATE; the text only says whether it is this
-    // store's table that is missing.
-    if e.is_missing_table() && e.to_string().contains(table) {
-        return format!(
-            "`{table}` does not exist: the deployment has not created its platform tables"
-        );
-    }
-    format!("the `{table}` table could not be read")
 }
 
 /// [`scrub`], typed: the store's sentence, the client's class

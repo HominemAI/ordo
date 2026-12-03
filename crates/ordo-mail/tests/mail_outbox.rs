@@ -9,11 +9,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::mail::{
-    self, Composer, Composers, MailAddress, MailError, MailJob, MailQueue, Mailer, Message,
+use ordo_mail::{
+    self as mail, Composer, Composers, MailAddress, MailError, MailJob, MailQueue, Mailer, Message,
     PgMailQueue, QueuedMail, SendPolicy,
 };
-use ordo_host::metrics::Metrics;
+
+/// The outbox counts through this seam; these tests read the rows, not the
+/// counts, so the counts go nowhere.
+struct Metrics;
+
+impl Metrics {
+    fn new() -> Metrics {
+        Metrics
+    }
+}
+
+impl ordo_exec::metrics::Counters for Metrics {
+    fn incr(&self, _name: &str, _labels: &[(&str, &str)]) {}
+}
 
 const NOW: u64 = 1_800_000_000;
 const KIND: &str = "test.note";
@@ -317,7 +330,7 @@ async fn two_replicas_draining_one_outbox_send_each_row_once() {
         tokio::spawn(async move {
             let mut sent = 0;
             loop {
-                let p = mail::run_pass(&pool, &mailer, &composers, &policy, &metrics, NOW)
+                let p = mail::run_pass(&pool, &mailer, &composers, &policy, &*metrics, NOW)
                     .await
                     .unwrap();
                 sent += p.sent;
@@ -421,7 +434,7 @@ async fn a_lease_shorter_than_a_batch_still_sends_each_row_once() {
             // Both replicas read one clock: the test's start plus real time.
             while start.elapsed() < std::time::Duration::from_secs(8) {
                 let now = NOW + start.elapsed().as_secs();
-                mail::run_pass(&pool, &mailer, &composers, &policy, &metrics, now)
+                mail::run_pass(&pool, &mailer, &composers, &policy, &*metrics, now)
                     .await
                     .unwrap();
                 if rows(&pool).await.is_empty() {

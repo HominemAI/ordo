@@ -82,3 +82,14 @@ pub trait AppendObserver: Send + Sync {
     /// `space` is empty for a handle charged to none.
     fn write_conflict(&self, _space: &str) {}
 }
+
+/// A sink for named counters, for code below `ordo-host` that counts what it
+/// did (the mail outbox's sent, skipped, retried and dropped). The registry,
+/// `ordo_host::metrics::Metrics`, implements it. The same seam as
+/// [`AppendObserver`], for the same reason: the counting crate does not
+/// depend on the crate that owns the registry. Each call is a `Mutex` and a
+/// map entry, so it is safe to call from a worker's loop.
+pub trait Counters: Send + Sync {
+    /// Add 1 to the series `name` with these labels.
+    fn incr(&self, name: &str, labels: &[(&str, &str)]);
+}

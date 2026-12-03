@@ -232,6 +232,8 @@
     "crates/ordo-host/src/evolution/every_tenant.rs",
     "crates/ordo-host/src/evolution/evolve.rs",
     "crates/ordo-host/src/evolution/evolve_settings.rs",
+    "crates/ordo-host/src/evolution/grant_kills.rs",
+    "crates/ordo-host/src/evolution/input_caps.rs",
     "crates/ordo-host/src/evolution/mod.rs",
     "crates/ordo-host/src/evolution/orphan_ops.rs",
     "crates/ordo-host/src/evolution/pin_stream.rs",
@@ -244,22 +246,23 @@
     "crates/ordo-host/src/evolution/rollouts.rs",
     "crates/ordo-host/src/evolution/step_door.rs",
     "crates/ordo-host/src/evolution/tenant_builds.rs",
+    "crates/ordo-host/src/evolution/tenants.rs",
     "crates/ordo-host/src/evolution/version_removal.rs",
     "crates/ordo-host/src/evolution/versions.rs",
     "crates/ordo-host/src/evolution/versions_diff.rs",
+    "crates/ordo-host/src/evolution/window_ops.rs",
+    "crates/ordo-host/src/evolution/windows.rs",
     "crates/ordo-host/src/exit_ops.rs",
     "crates/ordo-host/src/external_check.rs",
     "crates/ordo-host/src/federation.rs",
     "crates/ordo-host/src/fleet.rs",
     "crates/ordo-host/src/fn_runs.rs",
     "crates/ordo-host/src/functions.rs",
-    "crates/ordo-host/src/grant_kills.rs",
     "crates/ordo-host/src/grants.rs",
     "crates/ordo-host/src/guess_limits.rs",
     "crates/ordo-host/src/identity_keys.rs",
     "crates/ordo-host/src/identity_ops.rs",
     "crates/ordo-host/src/identity_removal.rs",
-    "crates/ordo-host/src/input_caps.rs",
     "crates/ordo-host/src/invalidation.rs",
     "crates/ordo-host/src/invite_ops.rs",
     "crates/ordo-host/src/layered_limits.rs",
@@ -331,11 +334,8 @@
     "crates/ordo-host/src/tenant_providers.rs",
     "crates/ordo-host/src/tenant_setup.rs",
     "crates/ordo-host/src/tenant_touches.rs",
-    "crates/ordo-host/src/tenants.rs",
     "crates/ordo-host/src/tickets.rs",
     "crates/ordo-host/src/tightened.rs",
-    "crates/ordo-host/src/window_ops.rs",
-    "crates/ordo-host/src/windows.rs",
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-identity-service/src/audit.rs",
     "crates/ordo-identity-service/src/cli.rs",
@@ -2957,6 +2957,41 @@
     },
     {
       "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution/window_ops.rs",
+      "expression": "std.deployment.windows",
+      "symbol": "WINDOWS",
+      "id": "crates/ordo-host/src/evolution/window_ops.rs:operation-candidate:std.deployment.windows"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution/window_ops.rs",
+      "expression": "std.deployment.setWindow",
+      "symbol": "SET_WINDOW",
+      "id": "crates/ordo-host/src/evolution/window_ops.rs:operation-candidate:std.deployment.setWindow"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution/window_ops.rs",
+      "expression": "std.deployment.deleteWindow",
+      "symbol": "DELETE_WINDOW",
+      "id": "crates/ordo-host/src/evolution/window_ops.rs:operation-candidate:std.deployment.deleteWindow"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution/window_ops.rs",
+      "expression": "std.deployment.skipWindow",
+      "symbol": "SKIP_WINDOW",
+      "id": "crates/ordo-host/src/evolution/window_ops.rs:operation-candidate:std.deployment.skipWindow"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution/window_ops.rs",
+      "expression": "std.deployment.deleteSkip",
+      "symbol": "DELETE_SKIP",
+      "id": "crates/ordo-host/src/evolution/window_ops.rs:operation-candidate:std.deployment.deleteSkip"
+    },
+    {
+      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/exit_ops.rs",
       "expression": "std.space.export",
       "symbol": "EXPORT",
@@ -3673,41 +3708,6 @@
       "expression": "std.space.setTouch",
       "symbol": "SET_TOUCH",
       "id": "crates/ordo-host/src/tenant_touches.rs:operation-candidate:std.space.setTouch"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/window_ops.rs",
-      "expression": "std.deployment.windows",
-      "symbol": "WINDOWS",
-      "id": "crates/ordo-host/src/window_ops.rs:operation-candidate:std.deployment.windows"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/window_ops.rs",
-      "expression": "std.deployment.setWindow",
-      "symbol": "SET_WINDOW",
-      "id": "crates/ordo-host/src/window_ops.rs:operation-candidate:std.deployment.setWindow"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/window_ops.rs",
-      "expression": "std.deployment.deleteWindow",
-      "symbol": "DELETE_WINDOW",
-      "id": "crates/ordo-host/src/window_ops.rs:operation-candidate:std.deployment.deleteWindow"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/window_ops.rs",
-      "expression": "std.deployment.skipWindow",
-      "symbol": "SKIP_WINDOW",
-      "id": "crates/ordo-host/src/window_ops.rs:operation-candidate:std.deployment.skipWindow"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/window_ops.rs",
-      "expression": "std.deployment.deleteSkip",
-      "symbol": "DELETE_SKIP",
-      "id": "crates/ordo-host/src/window_ops.rs:operation-candidate:std.deployment.deleteSkip"
     },
     {
       "kind": "route-candidate",

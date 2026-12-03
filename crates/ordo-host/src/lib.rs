@@ -81,13 +81,11 @@ pub mod federation;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
-pub mod grant_kills;
 pub mod grants;
 pub mod guess_limits;
 pub mod identity_keys;
 pub mod identity_ops;
 pub mod identity_removal;
-pub mod input_caps;
 pub mod invalidation;
 pub mod invite_ops;
 pub mod layered_limits;
@@ -157,20 +155,17 @@ pub mod tenant_origins;
 pub mod tenant_providers;
 pub mod tenant_setup;
 pub mod tenant_touches;
-pub mod tenants;
 pub mod tickets;
 pub mod tightened;
-pub mod window_ops;
-pub mod windows;
 pub mod workers;
 
 // Evolution moved under `evolution/` (plan-host-split.md, "Evolution");
 // the old paths stay so no caller changes.
 pub use evolution::{
     backfill, branches, clones, deploy_ops, dual_writes, environments, every_tenant, evolve,
-    evolve_settings, orphan_ops, pin_stream, precheck, prev_offer, promotion, rehearsals,
-    revoked_moves, rollout_strategies, rollouts, step_door, tenant_builds, version_removal,
-    versions, versions_diff,
+    evolve_settings, grant_kills, input_caps, orphan_ops, pin_stream, precheck, prev_offer,
+    promotion, rehearsals, revoked_moves, rollout_strategies, rollouts, step_door, tenant_builds,
+    tenants, version_removal, versions, versions_diff, window_ops, windows,
 };
 
 use std::sync::Arc;

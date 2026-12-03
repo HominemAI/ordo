@@ -4,7 +4,7 @@
 //! tenant builds, clones, rehearsals and promotion along the chain of
 //! environments.
 //!
-//! Stage 1 of taking it out of the host (`docs/plan-host-split.md`,
+//! Stages 1 and 2 of taking it out of the host (`docs/plan-host-split.md`,
 //! "Evolution"): the files moved here and nothing else changed. `lib.rs`
 //! re-exports each module at its old path, so `crate::backfill::...` and
 //! `ordo_host::versions::...` still name the same items.
@@ -18,6 +18,8 @@ pub mod environments;
 pub mod every_tenant;
 pub mod evolve;
 pub mod evolve_settings;
+pub mod grant_kills;
+pub mod input_caps;
 pub mod orphan_ops;
 pub mod pin_stream;
 pub mod precheck;
@@ -29,6 +31,9 @@ pub mod rollout_strategies;
 pub mod rollouts;
 pub mod step_door;
 pub mod tenant_builds;
+pub mod tenants;
 pub mod version_removal;
 pub mod versions;
 pub mod versions_diff;
+pub mod window_ops;
+pub mod windows;

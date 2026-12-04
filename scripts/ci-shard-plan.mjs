@@ -7,6 +7,8 @@
 //
 //   cargo nextest list ... --message-format json | node scripts/ci-shard-plan.mjs plan K N
 //       prints the nextest filterset of shard K of N (1-based)
+//   node scripts/ci-shard-plan.mjs files K N <test file name>...
+//       prints the ordo-host test files of shard K of N, one per line
 //   node scripts/ci-shard-plan.mjs refresh <run-id> [<run-id>...]
 //       rewrites .config/ci-host-timings.json from the `test (host K N)`
 //       and `test (rest ...)` logs of those CI runs (`gh` must be signed in)
@@ -61,6 +63,36 @@ export function plan(tests, timings, n) {
     shards[k].push(t);
   }
   return { shards, load };
+}
+
+/**
+ * Shard index (0-based) for each test FILE of a package: a file's time is
+ * the sum of its tests' times, longest file first onto the least loaded.
+ * A file with no timing counts as the median file. Splitting by file lets
+ * a shard build only the files it runs: split by test, every shard built
+ * all 200 of ordo-host's test programs and ran a quarter of the tests
+ * (3m19s of each shard's 9m38s, 2026-12-04).
+ */
+export function planFiles(files, timings, n, pkg = 'ordo-host') {
+  const total = new Map();
+  for (const [key, secs] of Object.entries(timings)) {
+    if (typeof secs !== 'number') continue;
+    const binary = key.slice(0, key.indexOf(' '));
+    if (binary.startsWith(`${pkg}::`)) total.set(binary.slice(pkg.length + 2), (total.get(binary.slice(pkg.length + 2)) ?? 0) + secs);
+  }
+  const known = files.map((f) => total.get(f)).filter((x) => typeof x === 'number').sort((a, b) => a - b);
+  const median = known.length ? known[Math.floor(known.length / 2)] : 1;
+  const time = (f) => total.get(f) ?? median;
+  const order = [...new Set(files)].sort((a, b) => time(b) - time(a) || a.localeCompare(b));
+  const load = Array(n).fill(0);
+  const shards = Array.from({ length: n }, () => []);
+  for (const f of order) {
+    let k = 0;
+    for (let i = 1; i < n; i++) if (load[i] < load[k]) k = i;
+    load[k] += time(f);
+    shards[k].push(f);
+  }
+  return { shards: shards.map((s) => s.sort()), load };
 }
 
 /** A nextest filterset for these tests: whole binaries where it can. */
@@ -129,11 +161,7 @@ function refresh(runs) {
 
 function main(argv) {
   const [mode, ...rest] = argv;
-  if (mode === 'plan') {
-    const k = Number(rest[0]);
-    const n = Number(rest[1]);
-    if (!(n >= 1 && k >= 1 && k <= n)) throw new Error('usage: ci-shard-plan.mjs plan K N < nextest-list.json');
-    const tests = listed(JSON.parse(readFileSync(0, 'utf8')));
+  const readTimings = () => {
     let timings = {};
     try {
       const file = JSON.parse(readFileSync(TIMINGS, 'utf8'));
@@ -146,13 +174,30 @@ function main(argv) {
     } catch {
       // no timings: every test counts the same
     }
+    return timings;
+  };
+  if (mode === 'files') {
+    // files K N <file>...: the test files of shard K of N, one per line.
+    const k = Number(rest[0]);
+    const n = Number(rest[1]);
+    const files = rest.slice(2);
+    if (!(n >= 1 && k >= 1 && k <= n) || !files.length) throw new Error('usage: ci-shard-plan.mjs files K N <test file name>...');
+    const { shards, load } = planFiles(files, readTimings(), n);
+    console.error(`shard ${k}/${n}: ${shards[k - 1].length} of ${files.length} test files, about ${Math.round(load[k - 1])}s of test time (shards: ${load.map((x) => Math.round(x)).join(', ')}s)`);
+    console.log(shards[k - 1].join('\n'));
+  } else if (mode === 'plan') {
+    const k = Number(rest[0]);
+    const n = Number(rest[1]);
+    if (!(n >= 1 && k >= 1 && k <= n)) throw new Error('usage: ci-shard-plan.mjs plan K N < nextest-list.json');
+    const tests = listed(JSON.parse(readFileSync(0, 'utf8')));
+    const timings = readTimings();
     const { shards, load } = plan(tests, timings, n);
     console.error(`shard ${k}/${n}: ${shards[k - 1].length} of ${tests.length} tests, about ${Math.round(load[k - 1])}s of test time (shards: ${load.map((x) => Math.round(x)).join(', ')}s)`);
     console.log(filterset(shards[k - 1], tests));
   } else if (mode === 'refresh') {
     if (!rest.length) throw new Error('usage: ci-shard-plan.mjs refresh <run-id> [<run-id>...]');
     refresh(rest);
-  } else throw new Error('usage: ci-shard-plan.mjs plan K N | refresh <run-id>...');
+  } else throw new Error('usage: ci-shard-plan.mjs plan K N | files K N <file>... | refresh <run-id>...');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

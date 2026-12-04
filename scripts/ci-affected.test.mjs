@@ -25,7 +25,7 @@ import {
   withoutE2eTier,
 } from './ci-affected.mjs';
 import { GROUPS } from '../examples/notes/e2e/groups.mjs';
-import { filterset, listed, parseLog, plan } from './ci-shard-plan.mjs';
+import { filterset, listed, parseLog, plan, planFiles } from './ci-shard-plan.mjs';
 
 const packages = [
   { name: 'ordo-syntax', dir: 'crates/ordo-syntax', deps: [] },
@@ -576,6 +576,11 @@ console.log('ok   testFilter');
     'ordo-host::notes_app a_test': 12.3,
     'ordo-host::x b': 1,
   });
+  // By file: a file's time is the sum of its tests; no timing counts as the median file.
+  const byFile = planFiles(['a', 'b', 'c', 'd'], { 'ordo-host::a x': 2, 'ordo-host::a y': 3, 'ordo-host::b long': 10, 'ordo-exec::a z': 99 }, 2);
+  assert.deepEqual(byFile.shards, [['b', 'd'], ['a', 'c']]);
+  assert.deepEqual(byFile.load, [20, 15]);
+  assert.equal(byFile.shards.flat().length, 4);
   console.log('ok   host shard plan');
 }
 

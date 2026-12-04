@@ -116,7 +116,7 @@ pub mod tenant_forward;
 pub mod tenant_identities;
 pub mod tenant_ops;
 pub mod tenant_origins;
-pub mod tenant_providers;
+pub mod tenant_provider_ops;
 pub mod tenant_setup;
 pub mod tenant_touches;
 pub mod tightened;
@@ -188,6 +188,15 @@ pub mod console_keys {
 pub mod self_serve {
     pub use crate::self_serve_ops::*;
     pub use ordo_signin::self_serve::*;
+}
+
+/// Tenant-owned sign-in providers: the settings, the rows, the sealed
+/// secret, the built providers and the originating-admin check in sign-in;
+/// the ops, the tenant's database and the arrival in the host
+/// (`tenant_provider_ops`). One path for both, so no caller changes.
+pub mod tenant_providers {
+    pub use crate::tenant_provider_ops::*;
+    pub use ordo_signin::tenant_providers::*;
 }
 
 /// The branches: the record in evolution, the ops in the host

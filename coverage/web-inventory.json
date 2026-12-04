@@ -301,7 +301,7 @@
     "crates/ordo-host/src/tenant_identities.rs",
     "crates/ordo-host/src/tenant_ops.rs",
     "crates/ordo-host/src/tenant_origins.rs",
-    "crates/ordo-host/src/tenant_providers.rs",
+    "crates/ordo-host/src/tenant_provider_ops.rs",
     "crates/ordo-host/src/tenant_setup.rs",
     "crates/ordo-host/src/tenant_touches.rs",
     "crates/ordo-host/src/tightened.rs",
@@ -468,6 +468,7 @@
     "crates/ordo-signin/src/session_policy.rs",
     "crates/ordo-signin/src/sessions.rs",
     "crates/ordo-signin/src/store_failure.rs",
+    "crates/ordo-signin/src/tenant_providers.rs",
     "crates/ordo-signin/src/tickets.rs",
     "crates/ordo-supervisor/src/bin/fake_child.rs",
     "crates/ordo-supervisor/src/child.rs",
@@ -3523,34 +3524,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_providers.rs",
-      "expression": "std.space.addConnection",
-      "symbol": "ADD",
-      "id": "crates/ordo-host/src/tenant_providers.rs:operation-candidate:std.space.addConnection"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_providers.rs",
-      "expression": "std.space.updateConnection",
-      "symbol": "UPDATE",
-      "id": "crates/ordo-host/src/tenant_providers.rs:operation-candidate:std.space.updateConnection"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_providers.rs",
-      "expression": "std.space.retireConnection",
-      "symbol": "RETIRE",
-      "id": "crates/ordo-host/src/tenant_providers.rs:operation-candidate:std.space.retireConnection"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_providers.rs",
-      "expression": "std.space.connections",
-      "symbol": "LIST",
-      "id": "crates/ordo-host/src/tenant_providers.rs:operation-candidate:std.space.connections"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/tenant_touches.rs",
       "expression": "std.deployment.tenantTouches",
       "symbol": "TOUCHES",
@@ -4168,6 +4141,34 @@
       "expression": "std.space.sessionPolicy",
       "symbol": "READ_TENANT",
       "id": "crates/ordo-signin/src/session_policy.rs:operation-candidate:std.space.sessionPolicy"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/tenant_providers.rs",
+      "expression": "std.space.addConnection",
+      "symbol": "ADD",
+      "id": "crates/ordo-signin/src/tenant_providers.rs:operation-candidate:std.space.addConnection"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/tenant_providers.rs",
+      "expression": "std.space.updateConnection",
+      "symbol": "UPDATE",
+      "id": "crates/ordo-signin/src/tenant_providers.rs:operation-candidate:std.space.updateConnection"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/tenant_providers.rs",
+      "expression": "std.space.retireConnection",
+      "symbol": "RETIRE",
+      "id": "crates/ordo-signin/src/tenant_providers.rs:operation-candidate:std.space.retireConnection"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/tenant_providers.rs",
+      "expression": "std.space.connections",
+      "symbol": "LIST",
+      "id": "crates/ordo-signin/src/tenant_providers.rs:operation-candidate:std.space.connections"
     }
   ]
 }

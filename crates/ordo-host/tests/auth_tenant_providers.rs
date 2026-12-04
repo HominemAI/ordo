@@ -1207,12 +1207,12 @@ async fn the_tenant_lock_wait_is_the_setting_and_its_refusal_names_it() {
     let short = TenantConnections::new(
         true,
         h.tc.members.clone(),
-        h.tc.directory.clone(),
-        h.tc.keys.clone(),
-        h.tc.ceremonies.clone(),
-        h.tc.transports.clone(),
+        h.tc.resolver.directory.clone(),
+        h.tc.resolver.store.keys.clone(),
+        h.tc.resolver.ceremonies.clone(),
+        h.tc.resolver.transports.clone(),
         PUBLIC,
-        h.tc.returns.clone(),
+        h.tc.resolver.returns.clone(),
         HOME,
     )
     .with_lock_wait_ms(100);
@@ -1287,12 +1287,12 @@ async fn replica(
     TenantConnections::new(
         true,
         members,
-        h.tc.directory.clone(),
-        h.tc.keys.clone(),
-        h.tc.ceremonies.clone(),
-        h.tc.transports.clone(),
+        h.tc.resolver.directory.clone(),
+        h.tc.resolver.store.keys.clone(),
+        h.tc.resolver.ceremonies.clone(),
+        h.tc.resolver.transports.clone(),
         PUBLIC,
-        h.tc.returns.clone(),
+        h.tc.resolver.returns.clone(),
         HOME,
     )
     .with_lock_wait_ms(wait_ms)
@@ -1303,12 +1303,12 @@ fn warm(h: &H, wait_ms: u64) -> TenantConnections {
     TenantConnections::new(
         true,
         h.tc.members.clone(),
-        h.tc.directory.clone(),
-        h.tc.keys.clone(),
-        h.tc.ceremonies.clone(),
-        h.tc.transports.clone(),
+        h.tc.resolver.directory.clone(),
+        h.tc.resolver.store.keys.clone(),
+        h.tc.resolver.ceremonies.clone(),
+        h.tc.resolver.transports.clone(),
         PUBLIC,
-        h.tc.returns.clone(),
+        h.tc.resolver.returns.clone(),
         HOME,
     )
     .with_lock_wait_ms(wait_ms)

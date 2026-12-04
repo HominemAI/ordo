@@ -302,7 +302,6 @@
     ],
     "crates/ordo-host/src/tenant_ops.rs": "all",
     "crates/ordo-host/src/tenant_origins.rs": "all",
-    "crates/ordo-host/src/tenant_providers.rs": "all",
     "crates/ordo-host/src/tenant_setup.rs": "all",
     "crates/ordo-host/src/tenant_touches.rs": "all",
     "crates/ordo-host/src/tightened.rs": [
@@ -310,6 +309,7 @@
     ],
     "crates/ordo-host/src/workers.rs": "all",
     "crates/ordo-host/src/console_key_ops.rs": "all",
-    "crates/ordo-host/src/self_serve_ops.rs": "all"
+    "crates/ordo-host/src/self_serve_ops.rs": "all",
+    "crates/ordo-host/src/tenant_provider_ops.rs": "all"
   }
 }

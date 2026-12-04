@@ -446,6 +446,42 @@ Cycles for `src/signin`: 8 before, 0 after. The folder is 18,558 lines.
   both halves at the old paths. `ordo-signin` gained `getrandom`.
 - Followed the move: `.config/ci-test-map.json`, `g12_guard`,
   `coverage/web-inventory.json`.
+
+### Stage 6, 2026-12-04: `tenant_providers` cut by responsibility
+
+- **`tenant_providers`** (1,476 lines) had one type, `TenantConnections`,
+  holding storage, the sign-in resolver and the op bodies in one `impl`.
+  Its one host tie below the ops was `pool()`, which asks `MemberOps`
+  for the tenant's database. The cut: the pool is passed in, no trait.
+- **Down** to `ordo-signin/src/tenant_providers.rs` (1,029 lines): the
+  setting, op names, `Kind`, `Settings` and its JSON, `Row`, `Live`,
+  `Resolved`, `Without`, the lock settings, all 4 unit tests, and 2 types:
+  - `TenantProviderStore` (`keys`, the made-table set): `ensure`, `rows`,
+    `insert`, `rewrite`, `retire`, `seal`, `open`. Each takes the pool.
+  - `TenantProviderResolver` (holds the store, `directory`, `ceremonies`,
+    `transports`, `returns`, `oidc`, the built-provider cache): `check`,
+    `build`, `resolve_row`, `forget`, `tenant_owned`, `keeps_on`,
+    `lock_on`, `release`, `callback_url`.
+- **Up** in `ordo-host/src/tenant_provider_ops.rs` (650 lines):
+  `TenantConnections` (`enabled`, `members`, `resolver`, `home`,
+  `admission`, `lock_wait_ms`) and `specs`. It finds the pool through
+  `MemberOps` and keeps `resolve`, `public_list`, `lock`, `guarded`,
+  `hold_if_kept`, `member_change` (names `member_ops`), `arrive` (names
+  `admission_ops`) and the ops `execute`, `add`, `update`, `retire`,
+  `list`, which note through `MemberOps`.
+- `guarded`, `hold_if_kept` and `lock` stayed up: the lock is taken on the
+  pool `MemberOps` finds. `lock` still starts its deadline before it asks
+  for the pool, so the wait is measured from the call as before.
+- Every old method keeps its name and caller; `tenant_owned`, `release`
+  and `callback_url` are 1-line delegations.
+- Callers changed: only `tests/auth_tenant_providers.rs`, which read the
+  moved fields (`h.tc.keys` is now `h.tc.resolver.store.keys`).
+- Made `pub` for the host: `refused`, `list`, `Kind::parse`,
+  `Settings::to_json`, `Row` and its fields. No marker removed.
+- Followed the move: `.config/ci-test-map.json`,
+  `custody_error_text_scan`, `provider_client_scan`,
+  `coverage/web-inventory.json`, `plan-tenant-providers.md`.
+
 ## Observability
 
 ### 2026-12-04: the crate `ordo-metrics`

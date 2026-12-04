@@ -1923,3 +1923,6 @@
 {"seq": 1925, "item": "ci-rounds-take-too-long", "ask": 0, "at": "2026-12-03", "status": "decided", "text": "Add the rile", "source": "record", "read": true}
 {"seq": 1926, "item": "ci-rounds-take-too-long", "ask": 0, "at": "2026-12-03", "status": "decided", "text": "lets add this as a semi-hard check and implement what we need to make it the standard accross the repo", "source": "record", "read": true}
 {"seq": 1927, "item": "rollout-end-ran-no-load-gate", "ask": 0, "at": "2026-12-03", "status": "decided", "text": "correct. It should wait or warn of a possible failure. (make it configurable)", "source": "record", "read": true}
+{"seq": 1928, "item": "deployment-core-crate", "ask": 0, "at": "2026-12-04", "status": "decided", "text": "i'll commit to ordo-deployment-core for the program ask", "source": "record", "read": true}
+{"seq": 1929, "item": "deployment-core-crate", "ask": 0, "at": "2026-12-04", "status": "decided", "text": "it isn't really the deployment it's what holds the deployment's loaded programs/versions and the routing of incoming calls (from the adaptrt) to down stream ops", "source": "record", "read": true}
+{"seq": 1930, "item": "deployment-core-crate", "ask": 0, "at": "2026-12-04", "status": "decided", "text": "we can just move this into the ops crate then since that is when it would be relevant", "source": "record", "read": true}

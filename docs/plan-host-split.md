@@ -714,6 +714,36 @@ verifier must not pull a database driver), and `ordo-metrics` would gain
 - Host `src/` lines: 89,328 before, 85,856 after. `ordo-secstream/src`:
   3,489.
 
+## The crate `ordo-deployment-core` (ruled 2026-12-04, not built)
+
+The owner's name and scope (board `deployment-core-crate`): what holds
+the deployment's loaded programs and versions, and routes an incoming
+call to its space and version.
+
+- **In:** `deploy.rs` (load, check, hold, swap, pins), `shape.rs` (the
+  load gate), `spaces.rs` (routing), the pause state from `pause.rs`
+  (about 240 lines), `invalidation.rs` (its index is derived from the
+  loaded program and must change with a swap).
+- **Out:** running ops (`ordo-exec` is the engine; the door's adapter
+  `executor.rs` and `refine_call.rs` stay in the host), changing the
+  program (`ordo-evolution`), the workers, the function engine.
+- **`replay.rs` moves to `ordo-exec`**, with op writes. `ordo-exec`
+  takes `ordo-api` as a dependency for the interface; every crate that
+  uses `ordo-exec` already uses `ordo-api`.
+- **Before the lift, so the crate does not depend on `ordo-signin`:**
+  1. `deploy` is handed the platform op specs and manifests at the 2
+     places it still calls `platform_ops` (it already takes them as a
+     parameter elsewhere).
+  2. `shape` is handed sign-in's table definitions, not
+     `principal_directory::directory_ddl()`.
+  3. `Faulty` and `op_store_unavailable` move from `ordo-signin` to
+     `ordo-fault`.
+  4. The untyped `peer_client` slot leaves `DeploymentOps`; the host's
+     op surfaces hold the client.
+  5. `compile_stored` (14 lines) moves down from `release_check`.
+- Only 2 or 3 of the 64 test files naming `deploy` or `spaces` can move
+  with it; the rest also need the access engine and the grants registry.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140

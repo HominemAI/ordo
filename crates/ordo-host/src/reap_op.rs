@@ -73,6 +73,50 @@ impl ReapOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let target = self.reap_target(space, bound)?;
+        let tenant = self.registered(target).await?;
+        refuse_unreapable(&tenant)?;
+        if tenant.state == State::Reaped {
+            // Idempotent: the work is already done and saying so is the
+            // honest answer, not an error.
+            return Ok(self.answer(&tenant.id, "already reaped", vec![]));
+        }
+
+        let sid = SpaceId(tenant.id.clone());
+        let mut did: Vec<serde_json::Value> = Vec::new();
+
+        // ── the attachment, first, so nothing resolves to the database
+        // while it is being dropped ──────────────────────────────────────
+        let attachment = self.detach(&sid, &mut did).await?;
+
+        // ── the database ────────────────────────────────────────────────
+        self.release_database(&tenant, &attachment, &mut did).await;
+
+        // ── the fleet view's cached row ─────────────────────────────────
+        self.forget_fleet_row(&tenant, &mut did).await;
+
+        // ── custody ─────────────────────────────────────────────────────
+        self.destroy_custody(&sid, &mut did);
+
+        // ── the registry row, last ──────────────────────────────────────
+        let settled = self.settle_registry(&tenant, &did).await?;
+
+        self.record_reap(&tenant, caller, &settled);
+
+        Ok(self.answer(
+            &tenant.id,
+            if settled.clean {
+                "reaped"
+            } else {
+                "incomplete"
+            },
+            did,
+        ))
+    }
+
+    /// The tenant named to reap, refused unless this op is bound to the
+    /// deployment's own space and a tenant is named.
+    fn reap_target<'b>(&self, space: &str, bound: &'b BoundParams) -> Result<&'b str, ExecError> {
         if space != self.home {
             return Err(ExecError::new(
                 ErrorCode::NotFound,
@@ -93,12 +137,14 @@ impl ReapOps {
                      a thing this op does",
                 )
             })?;
+        Ok(target)
+    }
 
+    /// The tenant's registry row, refused when there is none.
+    async fn registered(&self, target: &str) -> Result<tenants::Tenant, ExecError> {
         let tenant = tenants::lookup(&self.pool, target)
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?
+            .map_err(crate::op_store_unavailable)?
             .ok_or_else(|| {
                 ExecError::new(
                     ErrorCode::NotFound,
@@ -106,59 +152,38 @@ impl ReapOps {
                      its making to release",
                 )
             })?;
+        Ok(tenant)
+    }
 
-        // **An active tenant is somebody's world.** §4.5 puts the whole
-        // weight of the design on this line: cleaning up a failed
-        // provision and destroying a customer's data must never be one
-        // button, and the button is chosen here.
-        // A paused tenant is held still on purpose and is somebody's world
-        // as much as an active one (27ar).
-        if matches!(tenant.state, State::Active | State::Paused) {
-            return Err(ExecError::new(
-                ErrorCode::TenantRefused,
-                "that tenant is active or paused, and reaping is for a provision that failed. \
-                 Destroying an active space is `std.space.delete`, which is the owner's \
-                 and goes through crypto-erasure with a confirmation window",
-            ));
-        }
-        // **A deleted tenant was ended by its owner**, through erasure, and
-        // its row is the record of that. Reaping it would drop its database
-        // and free the row, which nobody has ruled on (`std.space.delete`
-        // keeps the database). Refused by name until that is decided.
-        if tenant.state == State::Deleted {
-            return Err(ExecError::new(
-                ErrorCode::TenantRefused,
-                "that tenant was deleted by `std.space.delete`, and reaping is for a provision \
-                 that failed. Its keys and rows are already gone; its row stays as the record \
-                 that it was deleted",
-            ));
-        }
-        if tenant.state == State::Reaped {
-            // Idempotent: the work is already done and saying so is the
-            // honest answer, not an error.
-            return Ok(self.answer(&tenant.id, "already reaped", vec![]));
-        }
-
-        let sid = SpaceId(tenant.id.clone());
-        let mut did: Vec<serde_json::Value> = Vec::new();
-
-        // ── the attachment, first, so nothing resolves to the database
-        // while it is being dropped ──────────────────────────────────────
-        let attachment = spacedb::lookup(&self.pool, &sid).await.map_err(|e| {
-            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-        })?;
-        match spacedb::detach(&self.pool, &sid).await {
+    /// The attachment as it was recorded, then released.
+    async fn detach(
+        &self,
+        sid: &SpaceId,
+        did: &mut Vec<serde_json::Value>,
+    ) -> Result<Option<spacedb::DbAttachment>, ExecError> {
+        let attachment = spacedb::lookup(&self.pool, sid)
+            .await
+            .map_err(crate::op_store_unavailable)?;
+        match spacedb::detach(&self.pool, sid).await {
             Ok(true) => did.push(json!({"step": "detach", "outcome": "released"})),
             Ok(false) => did.push(json!({"step": "detach", "outcome": "nothing to release"})),
             Err(e) => did.push(json!({"step": "detach", "outcome": format!("failed: {e}")})),
         }
+        Ok(attachment)
+    }
 
-        // ── the database ────────────────────────────────────────────────
-        //
-        // Only one this deployment made. A tenant whose custody says the
-        // perimeter is theirs has a database the platform did not create,
-        // and §4.3 forbids an unattended drop against it.
-        match &attachment {
+    /// The tenant's database, dropped when this deployment made it.
+    ///
+    /// Only one this deployment made. A tenant whose custody says the
+    /// perimeter is theirs has a database the platform did not create,
+    /// and §4.3 forbids an unattended drop against it.
+    async fn release_database(
+        &self,
+        tenant: &tenants::Tenant,
+        attachment: &Option<spacedb::DbAttachment>,
+        did: &mut Vec<serde_json::Value>,
+    ) {
+        match attachment {
             Some(a) if a.custody == DbCustody::OwnPerimeter => {
                 did.push(json!({
                     "step": "database",
@@ -208,31 +233,41 @@ impl ReapOps {
                 "recorded_target": tenant.target,
             })),
         }
+    }
 
-        // ── the fleet view's cached row ─────────────────────────────────
+    /// The fleet view's cached row for the tenant's target, forgotten.
+    async fn forget_fleet_row(&self, tenant: &tenants::Tenant, did: &mut Vec<serde_json::Value>) {
         if !tenant.target.is_empty() {
             match ordo_exec::fleet::forget(&self.pool, &tenant.target).await {
                 Ok(()) => did.push(json!({"step": "fleet", "outcome": "forgotten"})),
                 Err(e) => did.push(json!({"step": "fleet", "outcome": format!("failed: {e}")})),
             }
         }
+    }
 
-        // ── custody ─────────────────────────────────────────────────────
-        //
-        // Last of the resources, and deliberately after the database: keys
-        // destroyed before the rows they seal would leave unreadable data
-        // standing, which is a worse residue than a database with no keys.
-        match self.keys.destroy_space(&sid) {
+    /// The tenant's keys, destroyed.
+    ///
+    /// Last of the resources, and deliberately after the database: keys
+    /// destroyed before the rows they seal would leave unreadable data
+    /// standing, which is a worse residue than a database with no keys.
+    fn destroy_custody(&self, sid: &SpaceId, did: &mut Vec<serde_json::Value>) {
+        match self.keys.destroy_space(sid) {
             Ok(()) => did.push(json!({"step": "custody", "outcome": "destroyed"})),
             Err(e) => did.push(json!({"step": "custody", "outcome": format!("failed: {e}")})),
         }
+    }
 
-        // ── the registry row, last ──────────────────────────────────────
-        //
-        // The row is what names everything above, so it is released only
-        // once they are. A step that failed leaves the space `failed` with
-        // what happened on it, rather than `reaped`, which would be a
-        // claim that nothing is left.
+    /// The registry row, released only when every step above was.
+    ///
+    /// The row is what names everything above, so it is released only
+    /// once they are. A step that failed leaves the space `failed` with
+    /// what happened on it, rather than `reaped`, which would be a
+    /// claim that nothing is left.
+    async fn settle_registry(
+        &self,
+        tenant: &tenants::Tenant,
+        did: &[serde_json::Value],
+    ) -> Result<Settled, ExecError> {
         let clean = did.iter().all(|d| {
             !d["outcome"]
                 .as_str()
@@ -243,14 +278,20 @@ impl ReapOps {
         if clean {
             tenants::reaped(&self.pool, &tenant.id, at)
                 .await
-                .map_err(|e| {
-                    ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-                })?;
+                .map_err(crate::op_store_unavailable)?;
         } else {
-            let note = format!("reap incomplete: {}", serde_json::Value::Array(did.clone()));
+            let note = format!(
+                "reap incomplete: {}",
+                serde_json::Value::Array(did.to_vec())
+            );
             let _ = tenants::fail(&self.pool, &tenant.id, &note, at).await;
         }
+        Ok(Settled { clean, at })
+    }
 
+    /// The reap, on the security stream.
+    fn record_reap(&self, tenant: &tenants::Tenant, caller: &str, settled: &Settled) {
+        let Settled { clean, at } = *settled;
         if let Some(stream) = &self.stream {
             stream.observe(
                 ordo_secevent::Observation {
@@ -270,8 +311,6 @@ impl ReapOps {
                 ordo_secevent::Relationship::None,
             );
         }
-
-        Ok(self.answer(&tenant.id, if clean { "reaped" } else { "incomplete" }, did))
     }
 
     fn answer(&self, id: &str, outcome: &str, did: Vec<serde_json::Value>) -> ExecResult {
@@ -281,4 +320,43 @@ impl ReapOps {
             next_cursor: None,
         }
     }
+}
+
+/// How the registry row was left: `reaped` when every step was clean,
+/// `failed` otherwise, and when.
+#[derive(Clone, Copy)]
+struct Settled {
+    clean: bool,
+    at: u64,
+}
+
+/// Refuses a tenant that is somebody's world or was ended by its owner.
+fn refuse_unreapable(tenant: &tenants::Tenant) -> Result<(), ExecError> {
+    // **An active tenant is somebody's world.** §4.5 puts the whole
+    // weight of the design on this line: cleaning up a failed
+    // provision and destroying a customer's data must never be one
+    // button, and the button is chosen here.
+    // A paused tenant is held still on purpose and is somebody's world
+    // as much as an active one (27ar).
+    if matches!(tenant.state, State::Active | State::Paused) {
+        return Err(ExecError::new(
+            ErrorCode::TenantRefused,
+            "that tenant is active or paused, and reaping is for a provision that failed. \
+                 Destroying an active space is `std.space.delete`, which is the owner's \
+                 and goes through crypto-erasure with a confirmation window",
+        ));
+    }
+    // **A deleted tenant was ended by its owner**, through erasure, and
+    // its row is the record of that. Reaping it would drop its database
+    // and free the row, which nobody has ruled on (`std.space.delete`
+    // keeps the database). Refused by name until that is decided.
+    if tenant.state == State::Deleted {
+        return Err(ExecError::new(
+            ErrorCode::TenantRefused,
+            "that tenant was deleted by `std.space.delete`, and reaping is for a provision \
+                 that failed. Its keys and rows are already gone; its row stays as the record \
+                 that it was deleted",
+        ));
+    }
+    Ok(())
 }

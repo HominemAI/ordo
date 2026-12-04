@@ -245,6 +245,91 @@ enum Verdict {
 /// string says.
 const STOPPED: &str = "release_stopped";
 
+/// Who is leaving which tenant, as the leave read it before the
+/// transaction: the seat, its principal, and whether the tenant is theirs.
+#[derive(Clone, Copy)]
+struct Leaver<'a> {
+    space: &'a str,
+    caller: &'a str,
+    principal: &'a str,
+    own: bool,
+}
+
+/// What one attempt at a leave carries into the transaction's blocking
+/// thread.
+struct Attempt {
+    f: Arc<Fixture>,
+    /// Where the verdict is left for the caller of the write.
+    slot: Arc<Mutex<Option<Verdict>>>,
+    /// Set when the release's writes were refused by a constraint.
+    held: Arc<std::sync::atomic::AtomicBool>,
+    space: String,
+    caller: String,
+    principal: String,
+    left_name: Option<String>,
+    own: bool,
+}
+
+impl Attempt {
+    /// Decide the leave against the locked seat and, when nothing stands in
+    /// the way, write it through the protocol.
+    fn run(self, db: &dyn WriteDb, log: &mut ordo_conformance::WriteLog) -> Result<Value, String> {
+        let Attempt {
+            f,
+            slot,
+            held,
+            space,
+            caller,
+            principal,
+            left_name,
+            own,
+        } = self;
+        let stop = |v: Verdict| {
+            *slot.lock().expect("verdict") = Some(v);
+            Err(STOPPED.to_string())
+        };
+        let Some(s) = seat(db, &space, &caller)? else {
+            return stop(Verdict::NoSeat);
+        };
+        // Idempotent: a second leave from a seat that has left
+        // answers the same, and changes nothing.
+        if is_gone(&s.status) {
+            return stop(Verdict::AlreadyLeft);
+        }
+        if s.principal != principal {
+            return stop(Verdict::Moved);
+        }
+        let bar = assess(db, &f, &space, &caller, &s, own)?;
+        if bar != Bar::Open {
+            return stop(Verdict::Refused(bar));
+        }
+        let rule = match f.schema.release.as_ref().map(|r| &r.mode) {
+            Some(ReleaseMode::Open { .. }) => "open",
+            _ => "rule",
+        };
+        // The outer `?` is the database; the inner is a `reassign` that
+        // names nobody, its text the refusal.
+        let mut steps = program_steps(db, &f, &space, &caller)??;
+        let program = steps
+            .iter()
+            .map(|s| match s {
+                ReleaseStep::Remove { .. } => "remove".to_string(),
+                ReleaseStep::Reassign { .. } => "reassign".to_string(),
+            })
+            .collect();
+        steps.extend(platform_steps(&f));
+        let out = f
+            .run_release_on(db, log, &caller, &steps, left_name.as_deref())
+            .inspect_err(|_| {
+                if db.refused_by_constraint() {
+                    held.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })?;
+        *slot.lock().expect("verdict") = Some(Verdict::Released { rule, program });
+        Ok(out)
+    }
+}
+
 /// An open transaction, for the reads `bar_for` makes. The same bridge the
 /// executor's `BlockingTx` is, read-only, and only ever built inside
 /// `spawn_blocking`.
@@ -583,96 +668,16 @@ impl ReleaseOps {
         let own = self.own_tenant(space, &principal).await?;
         let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
         let f = bound.view.fixture.clone();
+        let leaver = Leaver {
+            space,
+            caller,
+            principal: &principal,
+            own,
+        };
 
         // Retried on a serialization conflict, from scratch: the decision
         // and the write are one attempt, so a retry decides again.
-        let mut tries = 0;
-        let (summaries, verdict) = loop {
-            tries += 1;
-            let slot: Arc<Mutex<Option<Verdict>>> = Arc::new(Mutex::new(None));
-            // Whether the release's writes were refused by a foreign key or
-            // a unique constraint, from the database's typed error
-            // (`WriteDb::refused_by_constraint`).
-            let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let work = {
-                let (f, slot, held) = (f.clone(), slot.clone(), held.clone());
-                let (space, caller, principal) =
-                    (space.to_string(), caller.to_string(), principal.clone());
-                let left_name = self.left_name.clone();
-                move |db: &dyn WriteDb, log: &mut ordo_conformance::WriteLog| {
-                    let stop = |v: Verdict| {
-                        *slot.lock().expect("verdict") = Some(v);
-                        Err(STOPPED.to_string())
-                    };
-                    let Some(s) = seat(db, &space, &caller)? else {
-                        return stop(Verdict::NoSeat);
-                    };
-                    // Idempotent: a second leave from a seat that has left
-                    // answers the same, and changes nothing.
-                    if is_gone(&s.status) {
-                        return stop(Verdict::AlreadyLeft);
-                    }
-                    if s.principal != principal {
-                        return stop(Verdict::Moved);
-                    }
-                    let bar = assess(db, &f, &space, &caller, &s, own)?;
-                    if bar != Bar::Open {
-                        return stop(Verdict::Refused(bar));
-                    }
-                    let rule = match f.schema.release.as_ref().map(|r| &r.mode) {
-                        Some(ReleaseMode::Open { .. }) => "open",
-                        _ => "rule",
-                    };
-                    let mut steps = match program_steps(db, &f, &space, &caller)? {
-                        Ok(steps) => steps,
-                        Err(held) => return Err(held),
-                    };
-                    let program = steps
-                        .iter()
-                        .map(|s| match s {
-                            ReleaseStep::Remove { .. } => "remove".to_string(),
-                            ReleaseStep::Reassign { .. } => "reassign".to_string(),
-                        })
-                        .collect();
-                    steps.extend(platform_steps(&f));
-                    let out = f
-                        .run_release_on(db, log, &caller, &steps, left_name.as_deref())
-                        .inspect_err(|_| {
-                            if db.refused_by_constraint() {
-                                held.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        })?;
-                    *slot.lock().expect("verdict") = Some(Verdict::Released { rule, program });
-                    Ok(out)
-                }
-            };
-            let result = bound
-                .view
-                .exec
-                .platform_write(bound.log.clone(), work)
-                .await;
-            let verdict = slot.lock().expect("verdict").take();
-            match (result, verdict) {
-                (Ok(v), Some(verdict @ Verdict::Released { .. })) => break (v, verdict),
-                (Ok(_), _) => {
-                    return Err(ExecError::internal("a leave wrote with no verdict"));
-                }
-                // Stopped before writing: the verdict is the answer.
-                (Err(_), Some(verdict)) if !matches!(verdict, Verdict::Released { .. }) => {
-                    break (Value::Null, verdict)
-                }
-                // Anything else did not commit, a `Released` slot included:
-                // the protocol finished and the append or the commit did not.
-                (Err(ordo_exec::ExecFail::Pool(PoolError::Serialization(_))), _) if tries < 3 => {
-                    continue;
-                }
-                (Err(ordo_exec::ExecFail::Compile(m)), _) => {
-                    let constraint = held.load(std::sync::atomic::Ordering::Relaxed);
-                    return Err(refusal_of(&m, constraint));
-                }
-                (Err(e), _) => return Err(unavailable(e)),
-            }
-        };
+        let (summaries, verdict) = self.decide_and_write(&leaver, &bound, &f).await?;
 
         let (rule, program) = match verdict {
             Verdict::Released { rule, program } => (rule, program),
@@ -701,9 +706,95 @@ impl ReleaseOps {
             }
         };
 
-        let grants = self.revoke_grants(space, &principal).await;
-        let identity = self.settle_identity(space, &principal).await;
-        let mut all = effects_of(&summaries, &program);
+        Ok(self
+            .after_release(&leaver, &summaries, rule, &program)
+            .await)
+    }
+
+    /// One leave decided and written in one transaction, tried again from
+    /// scratch on a serialization conflict, up to 3 tries. The protocol's
+    /// summaries (`Null` when it stopped before writing) and the verdict.
+    async fn decide_and_write(
+        &self,
+        leaver: &Leaver<'_>,
+        bound: &crate::spaces::Bound,
+        f: &Arc<Fixture>,
+    ) -> Result<(Value, Verdict), ExecError> {
+        let Leaver {
+            space,
+            caller,
+            principal,
+            own,
+        } = *leaver;
+        let mut tries = 0;
+        let decided = loop {
+            tries += 1;
+            let slot: Arc<Mutex<Option<Verdict>>> = Arc::new(Mutex::new(None));
+            // Whether the release's writes were refused by a foreign key or
+            // a unique constraint, from the database's typed error
+            // (`WriteDb::refused_by_constraint`).
+            let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let work = {
+                let attempt = Attempt {
+                    f: f.clone(),
+                    slot: slot.clone(),
+                    held: held.clone(),
+                    space: space.to_string(),
+                    caller: caller.to_string(),
+                    principal: principal.to_string(),
+                    left_name: self.left_name.clone(),
+                    own,
+                };
+                move |db: &dyn WriteDb, log: &mut ordo_conformance::WriteLog| attempt.run(db, log)
+            };
+            let result = bound
+                .view
+                .exec
+                .platform_write(bound.log.clone(), work)
+                .await;
+            let verdict = slot.lock().expect("verdict").take();
+            match (result, verdict) {
+                (Ok(v), Some(verdict @ Verdict::Released { .. })) => break (v, verdict),
+                (Ok(_), _) => {
+                    return Err(ExecError::internal("a leave wrote with no verdict"));
+                }
+                // Stopped before writing: the verdict is the answer.
+                (Err(_), Some(verdict)) if !matches!(verdict, Verdict::Released { .. }) => {
+                    break (Value::Null, verdict)
+                }
+                // Anything else did not commit, a `Released` slot included:
+                // the protocol finished and the append or the commit did not.
+                (Err(ordo_exec::ExecFail::Pool(PoolError::Serialization(_))), _) if tries < 3 => {
+                    continue;
+                }
+                (Err(ordo_exec::ExecFail::Compile(m)), _) => {
+                    let constraint = held.load(std::sync::atomic::Ordering::Relaxed);
+                    return Err(refusal_of(&m, constraint));
+                }
+                (Err(e), _) => return Err(unavailable(e)),
+            }
+        };
+        Ok(decided)
+    }
+
+    /// After the commit: the person's share grants revoked, a managed
+    /// identity settled, the act recorded and the door rebuilt.
+    async fn after_release(
+        &self,
+        leaver: &Leaver<'_>,
+        summaries: &Value,
+        rule: &'static str,
+        program: &[String],
+    ) -> ExecResult {
+        let Leaver {
+            space,
+            caller,
+            principal,
+            ..
+        } = *leaver;
+        let grants = self.revoke_grants(space, principal).await;
+        let identity = self.settle_identity(space, principal).await;
+        let mut all = effects_of(summaries, program);
         all["shareGrants"] = json!(grants);
         if let Some(id) = &identity {
             all["identity"] = json!(id);
@@ -718,7 +809,7 @@ impl ReleaseOps {
             ),
         );
         let door = self.members.rebuilt(space).await;
-        Ok(answer(caller, "left", rule, all, door))
+        answer(caller, "left", rule, all, door)
     }
 
     /// The person's live share grants in the tenant, revoked. The door

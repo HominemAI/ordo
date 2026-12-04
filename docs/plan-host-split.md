@@ -912,6 +912,19 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
       at its call, matches the old function's source order. `.clone()`
       count is 282 before and after.
 
+12. Tenant lifecycle's long functions are broken up, moves only
+    (2026-12-04). `tenant_ops::create` 358 lines to 99, `target_for` 153
+    to 39, `build_own` 124 to 64; `provision::preflight` 223 to 64,
+    `commit_target` 149 to 72; `tenant_forward::sweep` 269 to 51;
+    `reap_op::reap` 206 to 46; `exit_ops::delete` 151 to 68, `import`
+    129 to 73; `release_ops::leave` 151 to 56. No function in those 6
+    files is over 99 lines. Helpers for real copies: `routed`,
+    `Routing::target`, `TenantOps::preflight` (4 sites each),
+    `import_refused` (11), `op_store_unavailable` reused in reap (3).
+    Left: the "reserved before this failed" answer (2 sites), the
+    reserve race in `provision_own` and `start_own` (2), the
+    enrolment-record shape (3).
+
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured
 again on the release PR. `ordo-exec` depends on 11 workspace crates, the

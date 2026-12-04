@@ -361,6 +361,17 @@ impl CatchUp {
             }
         };
         lock.release().await;
+        self.settle_forward(space, &program, out).await
+    }
+
+    /// What bringing `space` forward came to: the fleet view confirmed and
+    /// the hold lifted when it moved, the refusal noted when it was refused.
+    async fn settle_forward(
+        &self,
+        space: &str,
+        program: &Program,
+        out: Result<Result<Forward, sa::ForwardRefused>, tokio::time::error::Elapsed>,
+    ) -> Caught {
         match out {
             Ok(Ok(forward)) => {
                 self.confirm_in_fleet(space, &program.version).await;
@@ -413,7 +424,7 @@ impl CatchUp {
             return;
         };
         if ordo_exec::fleet::ensure_table(&self.control).await.is_ok() {
-            let at = crate::runtime::now_secs() as i64;
+            let at = ordo_exec::clock::now_secs() as i64;
             let _ = ordo_exec::fleet::confirm(&self.control, &label, &v, at).await;
         }
     }
@@ -474,7 +485,7 @@ impl CatchUp {
         out: &mut Swept,
     ) {
         let versions = crate::versions::Versions::on(&self.control);
-        let at = crate::runtime::now_secs();
+        let at = ordo_exec::clock::now_secs();
         for (label, spaces) in movers {
             if done.contains(label) {
                 match versions.finish_moves(spaces, version, ACTOR, at).await {
@@ -527,8 +538,57 @@ impl CatchUp {
         let _one = self.sweeping.lock().await;
         let started = std::time::Instant::now();
         let mut out = Swept::default();
-        // Soaks whose time has passed close on this tick (increment 11a).
-        // A function fill's catch-up runs with this node's functions.
+        self.close_due_soaks().await;
+        let Some(program) = self.serving_program().await else {
+            return out;
+        };
+        let Some(fleet) = self.read_fleet(&mut out).await else {
+            return out;
+        };
+        let Fleet {
+            targets,
+            cap,
+            occupants,
+            deleted,
+        } = fleet;
+        let erased = erased_labels(&occupants, &deleted);
+        let OpenMoves { moves, dual } = self.open_moves(&program, &mut out).await;
+        let movers = movers_by_database(&occupants, &moves, &mut out);
+        let pinned = self.pinned_versions(occupants, &moves, &dual, &program);
+        let targets: Vec<_> = targets
+            .into_iter()
+            .filter(|t| t.label != ordo_exec::route::DEFAULT_LABEL)
+            .filter(|t| !erased.contains(&t.label))
+            .collect();
+        let moving_labels: HashSet<String> = movers.keys().cloned().collect();
+        let plan = SweepPlan {
+            program: &program,
+            pinned,
+            moving_labels,
+            movers,
+        };
+        // Databases that hold the serving version after this sweep, and
+        // those that did not take it, with whether asking again may help.
+        let mut tally = Tally::default();
+        let mut rest = targets.into_iter().peekable();
+        while rest.peek().is_some() {
+            let batch: Vec<_> = rest.by_ref().take(cap).collect();
+            if self.sweep_batch(batch, &plan, &mut out, &mut tally).await == Batch::VersionMoved {
+                return out;
+            }
+        }
+        let Tally { done, failed } = tally;
+        self.finish_moves(&program.version, &plan.movers, &done, &failed, &mut out)
+            .await;
+        self.lift_holds().await;
+        log_sweep(&program, &out);
+        self.report_swept(&program, &out, started).await;
+        out
+    }
+
+    /// Soaks whose time has passed close on this tick (increment 11a).
+    /// A function fill's catch-up runs with this node's functions.
+    async fn close_due_soaks(&self) {
         let ctx = self.step_context().await;
         crate::dual_writes::close_due_with(
             &crate::dual_writes::MoveContext {
@@ -539,15 +599,18 @@ impl CatchUp {
             Some(&ctx),
         )
         .await;
-        let Some(program) = self.serving_program().await else {
-            return out;
-        };
+    }
+
+    /// The databases the resolver lists, how many may move at once, which
+    /// tenant each database holds and which tenants were deleted. `None`,
+    /// with the sweep marked transient, when one could not be read.
+    async fn read_fleet(&self, out: &mut Swept) -> Option<Fleet> {
         let targets = match self.spaces.pools().targets().await {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("tenant catch-up: the databases could not be listed ({e})");
                 out.transient = true;
-                return out;
+                return None;
             }
         };
         let cap = self.spaces.pools().walk_concurrency().max(1);
@@ -561,7 +624,7 @@ impl CatchUp {
             Err(e) => {
                 eprintln!("tenant catch-up: the tenant databases could not be read ({e})");
                 out.transient = true;
-                return out;
+                return None;
             }
         };
         // **A database whose every tenant was deleted is left where it is.**
@@ -574,27 +637,24 @@ impl CatchUp {
             Err(e) => {
                 eprintln!("tenant catch-up: the deleted tenants could not be read ({e})");
                 out.transient = true;
-                return out;
+                return None;
             }
         };
-        let erased: HashSet<String> = {
-            let mut live: HashSet<String> = HashSet::new();
-            let mut all: HashSet<String> = HashSet::new();
-            for (space, a) in &occupants {
-                let label = ordo_exec::route::target_label(&a.host, a.port, &a.db);
-                if !deleted.contains(&space.0) {
-                    live.insert(label.clone());
-                }
-                all.insert(label);
-            }
-            all.difference(&live).cloned().collect()
-        };
-        // **Open moves to the serving version** (`plan-versions.md` §2.1):
-        // a tenant still on its old version while its database is brought
-        // forward. Its database counts as behind, not as on its pin. A move
-        // refused by name is not tried again for this version, and is said.
-        // A move with dual writes (increment 11a) is its own: its database
-        // holds both its versions, and only its own commands move it.
+        Some(Fleet {
+            targets,
+            cap,
+            occupants,
+            deleted,
+        })
+    }
+
+    /// **Open moves to the serving version** (`plan-versions.md` §2.1):
+    /// a tenant still on its old version while its database is brought
+    /// forward. Its database counts as behind, not as on its pin. A move
+    /// refused by name is not tried again for this version, and is said.
+    /// A move with dual writes (increment 11a) is its own: its database
+    /// holds both its versions, and only its own commands move it.
+    async fn open_moves(&self, program: &Program, out: &mut Swept) -> OpenMoves {
         let (moves, dual): (
             HashMap<String, crate::versions::Move>,
             HashMap<String, crate::versions::Move>,
@@ -615,169 +675,177 @@ impl CatchUp {
                 (HashMap::new(), HashMap::new())
             }
         };
-        let mut movers: HashMap<String, Vec<String>> = HashMap::new();
-        for (space, a) in &occupants {
-            let Some(m) = moves.get(&space.0) else {
-                continue;
-            };
-            if m.phase == crate::versions::MovePhase::Refused {
-                out.held.push((space.0.clone(), m.line()));
-                continue;
-            }
-            movers
-                .entry(ordo_exec::route::target_label(&a.host, a.port, &a.db))
-                .or_default()
-                .push(space.0.clone());
-        }
+        OpenMoves { moves, dual }
+    }
+
+    /// Each database's own tenants' versions other than the serving one,
+    /// by database label: a database at one of them is on its pin, not
+    /// behind. A tenant moving to the serving version counts for none; a
+    /// tenant with dual writes counts for both its versions.
+    fn pinned_versions(
+        &self,
+        occupants: Occupants,
+        moves: &HashMap<String, crate::versions::Move>,
+        dual: &HashMap<String, crate::versions::Move>,
+        program: &Program,
+    ) -> HashMap<String, HashSet<String>> {
         let moving = |space: &str| {
             moves
                 .get(space)
                 .is_some_and(|m| m.phase != crate::versions::MovePhase::Refused)
         };
-        let pinned: HashMap<String, HashSet<String>> = {
-            let d = self.spaces.deployment();
-            let pins = d.pins().by_space;
-            let fresh = d.new_tenant();
-            let mut m: HashMap<String, HashSet<String>> = HashMap::new();
-            for (space, a) in occupants {
-                if moving(&space.0) {
-                    continue;
-                }
-                if let Some(mv) = dual.get(&space.0) {
-                    let label = ordo_exec::route::target_label(&a.host, a.port, &a.db);
-                    for v in [&mv.from, &mv.to] {
-                        if *v != program.version {
-                            m.entry(label.clone()).or_default().insert(v.clone());
-                        }
-                    }
-                    continue;
-                }
-                let v = match pins.get(&space.0) {
-                    Some((v, _)) => Some(v.clone()),
-                    None => fresh.clone(),
-                };
-                if let Some(v) = v.filter(|v| *v != program.version) {
-                    m.entry(ordo_exec::route::target_label(&a.host, a.port, &a.db))
-                        .or_default()
-                        .insert(v);
-                }
-            }
-            m
-        };
-        let targets: Vec<_> = targets
-            .into_iter()
-            .filter(|t| t.label != ordo_exec::route::DEFAULT_LABEL)
-            .filter(|t| !erased.contains(&t.label))
-            .collect();
-        // Databases that hold the serving version after this sweep, and
-        // those that did not take it, with whether asking again may help.
-        let moving_labels: HashSet<String> = movers.keys().cloned().collect();
-        let mut done: HashSet<String> = HashSet::new();
-        let mut failed: HashMap<String, (bool, String)> = HashMap::new();
-        let mut rest = targets.into_iter().peekable();
-        while rest.peek().is_some() {
-            let batch: Vec<_> = rest.by_ref().take(cap).collect();
-            let checks = futures::future::join_all(
-                batch
-                    .into_iter()
-                    .map(|t| self.check_target(t, &program, &pinned, &moving_labels)),
-            )
-            .await;
-            let mut behind = Vec::new();
-            for c in checks {
-                match c {
-                    Ok(Checked::Behind(t)) => behind.push(t),
-                    Ok(Checked::Current(label)) => {
-                        out.current += 1;
-                        done.insert(label);
-                    }
-                    Ok(Checked::OnPin) => out.current += 1,
-                    Err(held) => {
-                        out.transient = true;
-                        failed.insert(held.0.clone(), (true, held.1.clone()));
-                        out.held.push(held);
-                    }
-                }
-            }
-            if behind.is_empty() {
+        let d = self.spaces.deployment();
+        let pins = d.pins().by_space;
+        let fresh = d.new_tenant();
+        let mut m: HashMap<String, HashSet<String>> = HashMap::new();
+        for (space, a) in occupants {
+            if moving(&space.0) {
                 continue;
             }
-            let lock = match ChangeLock::take(&self.control).await {
-                Ok(Some(l)) => l,
-                Ok(None) => {
-                    out.transient = true;
-                    for t in behind {
-                        out.held
-                            .push((t.label, "an apply holds the deployment".into()));
+            if let Some(mv) = dual.get(&space.0) {
+                let label = ordo_exec::route::target_label(&a.host, a.port, &a.db);
+                for v in [&mv.from, &mv.to] {
+                    if *v != program.version {
+                        m.entry(label.clone()).or_default().insert(v.clone());
                     }
-                    continue;
                 }
-                Err(e) => {
-                    out.transient = true;
-                    for t in behind {
-                        out.held.push((t.label, e.clone()));
-                    }
-                    continue;
-                }
-            };
-            if self.spaces.deployment().current().version != program.version {
-                // The version moved: the swap that moved it asks for its own
-                // sweep.
-                lock.release().await;
-                out.transient = true;
-                return out;
+                continue;
             }
-            let ctx = self.step_context().await;
-            let forwarded = futures::future::join_all(behind.into_iter().map(|t| async {
-                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak.fetch_max(now, Ordering::SeqCst);
-                let tenants = movers.get(&t.label).cloned().unwrap_or_default();
-                let d = self.forward_target(t, &tenants, &program, &ctx).await;
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                d
-            }))
-            .await;
+            let v = match pins.get(&space.0) {
+                Some((v, _)) => Some(v.clone()),
+                None => fresh.clone(),
+            };
+            if let Some(v) = v.filter(|v| *v != program.version) {
+                m.entry(ordo_exec::route::target_label(&a.host, a.port, &a.db))
+                    .or_default()
+                    .insert(v);
+            }
+        }
+        m
+    }
+
+    /// One batch of databases: each asked what it records, then those
+    /// behind brought forward together under the apply lock, which is held
+    /// for the batch only. A database that fails is held and reported while
+    /// the rest go on.
+    async fn sweep_batch(
+        &self,
+        batch: Vec<Target>,
+        plan: &SweepPlan<'_>,
+        out: &mut Swept,
+        tally: &mut Tally,
+    ) -> Batch {
+        let program = plan.program;
+        let behind = self.check_batch(batch, plan, out, tally).await;
+        if behind.is_empty() {
+            return Batch::Next;
+        }
+        let lock = match ChangeLock::take(&self.control).await {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                out.transient = true;
+                for t in behind {
+                    out.held
+                        .push((t.label, "an apply holds the deployment".into()));
+                }
+                return Batch::Next;
+            }
+            Err(e) => {
+                out.transient = true;
+                for t in behind {
+                    out.held.push((t.label, e.clone()));
+                }
+                return Batch::Next;
+            }
+        };
+        if self.spaces.deployment().current().version != program.version {
+            // The version moved: the swap that moved it asks for its own
+            // sweep.
             lock.release().await;
-            for d in forwarded {
-                match d.outcome {
-                    Ok(Forward::Advanced { .. }) => {
-                        out.advanced += 1;
-                        done.insert(d.label);
-                    }
-                    Ok(Forward::Current) => {
-                        out.current += 1;
-                        done.insert(d.label);
-                    }
-                    Err(r) => {
-                        out.transient |= r.transient;
-                        failed.insert(d.label.clone(), (r.transient, r.to_string()));
-                        out.held.push((d.label, r.to_string()));
-                    }
+            out.transient = true;
+            return Batch::VersionMoved;
+        }
+        let forwarded = self.forward_batch(behind, plan).await;
+        lock.release().await;
+        tally_forwarded(forwarded, out, tally);
+        Batch::Next
+    }
+
+    /// Ask each database in the batch what it records, at once. Those
+    /// behind are returned; the rest are counted.
+    async fn check_batch(
+        &self,
+        batch: Vec<Target>,
+        plan: &SweepPlan<'_>,
+        out: &mut Swept,
+        tally: &mut Tally,
+    ) -> Vec<Target> {
+        let SweepPlan {
+            program,
+            pinned,
+            moving_labels,
+            ..
+        } = plan;
+        let Tally { done, failed } = tally;
+        let checks = futures::future::join_all(
+            batch
+                .into_iter()
+                .map(|t| self.check_target(t, program, pinned, moving_labels)),
+        )
+        .await;
+        let mut behind = Vec::new();
+        for c in checks {
+            match c {
+                Ok(Checked::Behind(t)) => behind.push(t),
+                Ok(Checked::Current(label)) => {
+                    out.current += 1;
+                    done.insert(label);
+                }
+                Ok(Checked::OnPin) => out.current += 1,
+                Err(held) => {
+                    out.transient = true;
+                    failed.insert(held.0.clone(), (true, held.1.clone()));
+                    out.held.push(held);
                 }
             }
         }
-        self.finish_moves(&program.version, &movers, &done, &failed, &mut out)
-            .await;
-        // Every hold this node keeps for a database that is now current is
-        // asked again, which lifts it.
+        behind
+    }
+
+    /// Bring the batch's databases that are behind forward at once, under
+    /// the lock the caller holds, counting how many are in flight.
+    async fn forward_batch(
+        &self,
+        behind: Vec<Target>,
+        plan: &SweepPlan<'_>,
+    ) -> Vec<sa::TenantApply> {
+        let SweepPlan {
+            program, movers, ..
+        } = plan;
+        let ctx = self.step_context().await;
+        futures::future::join_all(behind.into_iter().map(|t| async {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            let tenants = movers.get(&t.label).cloned().unwrap_or_default();
+            let d = self.forward_target(t, &tenants, program, &ctx).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            d
+        }))
+        .await
+    }
+
+    /// Every hold this node keeps for a database that is now current is
+    /// asked again, which lifts it.
+    async fn lift_holds(&self) {
         for space in self.spaces.awaiting_schema() {
             self.spaces.reconcile(&space).await;
         }
-        if out.advanced > 0 || !out.held.is_empty() {
-            println!(
-                "tenant catch-up: {} database(s) brought to {}, {} already there, {} held",
-                out.advanced,
-                program.version,
-                out.current,
-                out.held.len()
-            );
-        }
-        for (target, why) in &out.held {
-            eprintln!("tenant catch-up: {target} not brought forward: {why}");
-        }
-        // Said in `$nodes`, which is what `ordo apply` waits on. Only when
-        // the version swept is still the one served: a sweep for a version
-        // this node has moved past says nothing about the new one.
+    }
+
+    /// Said in `$nodes`, which is what `ordo apply` waits on. Only when
+    /// the version swept is still the one served: a sweep for a version
+    /// this node has moved past says nothing about the new one.
+    async fn report_swept(&self, program: &Program, out: &Swept, started: std::time::Instant) {
         if let Some(status) = self.status.get() {
             if self.spaces.deployment().current().version == program.version {
                 status
@@ -790,7 +858,6 @@ impl CatchUp {
                     .await;
             }
         }
-        out
     }
 
     /// One tick: a sweep when one is due, then each space this node holds
@@ -810,6 +877,140 @@ impl CatchUp {
             }
         }
         moved
+    }
+}
+
+type Target = ordo_exec::route::Target;
+
+/// Each tenant database and the tenant it holds, as the control database
+/// records them.
+type Occupants = Vec<(
+    ordo_crypto::custody::SpaceId,
+    ordo_exec::spacedb::DbAttachment,
+)>;
+
+/// What a sweep reads before it asks any database.
+struct Fleet {
+    /// The databases the resolver lists.
+    targets: Vec<Target>,
+    /// How many are brought forward at once.
+    cap: usize,
+    occupants: Occupants,
+    /// The tenants `std.space.delete` ended.
+    deleted: HashSet<String>,
+}
+
+/// The open moves a sweep reads: to the serving version, by space, and
+/// those with dual writes, by space.
+struct OpenMoves {
+    moves: HashMap<String, crate::versions::Move>,
+    dual: HashMap<String, crate::versions::Move>,
+}
+
+/// What every batch of one sweep is decided against.
+struct SweepPlan<'a> {
+    program: &'a Program,
+    /// Each database's own tenants' versions other than the serving one.
+    pinned: HashMap<String, HashSet<String>>,
+    /// The databases with a tenant moving to the serving version.
+    moving_labels: HashSet<String>,
+    /// Those tenants, by database label.
+    movers: HashMap<String, Vec<String>>,
+}
+
+/// What a sweep's batches found, for the moves it decided.
+#[derive(Default)]
+struct Tally {
+    /// Databases that hold the serving version after this sweep.
+    done: HashSet<String>,
+    /// Those that did not take it, with whether asking again may help.
+    failed: HashMap<String, (bool, String)>,
+}
+
+/// How one batch ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Batch {
+    /// Go on to the next batch.
+    Next,
+    /// The served version moved while the batch waited for the lock: the
+    /// sweep stops, and the swap that moved it asks for its own.
+    VersionMoved,
+}
+
+/// The labels of the databases whose every tenant was deleted.
+fn erased_labels(occupants: &Occupants, deleted: &HashSet<String>) -> HashSet<String> {
+    let mut live: HashSet<String> = HashSet::new();
+    let mut all: HashSet<String> = HashSet::new();
+    for (space, a) in occupants {
+        let label = ordo_exec::route::target_label(&a.host, a.port, &a.db);
+        if !deleted.contains(&space.0) {
+            live.insert(label.clone());
+        }
+        all.insert(label);
+    }
+    all.difference(&live).cloned().collect()
+}
+
+/// The tenants moving to the serving version, by database label. A move
+/// refused by name is held and said instead.
+fn movers_by_database(
+    occupants: &Occupants,
+    moves: &HashMap<String, crate::versions::Move>,
+    out: &mut Swept,
+) -> HashMap<String, Vec<String>> {
+    let mut movers: HashMap<String, Vec<String>> = HashMap::new();
+    for (space, a) in occupants {
+        let Some(m) = moves.get(&space.0) else {
+            continue;
+        };
+        if m.phase == crate::versions::MovePhase::Refused {
+            out.held.push((space.0.clone(), m.line()));
+            continue;
+        }
+        movers
+            .entry(ordo_exec::route::target_label(&a.host, a.port, &a.db))
+            .or_default()
+            .push(space.0.clone());
+    }
+    movers
+}
+
+/// Each database brought forward, or held, into the sweep's counts.
+fn tally_forwarded(forwarded: Vec<sa::TenantApply>, out: &mut Swept, tally: &mut Tally) {
+    let Tally { done, failed } = tally;
+    for d in forwarded {
+        match d.outcome {
+            Ok(Forward::Advanced { .. }) => {
+                out.advanced += 1;
+                done.insert(d.label);
+            }
+            Ok(Forward::Current) => {
+                out.current += 1;
+                done.insert(d.label);
+            }
+            Err(r) => {
+                out.transient |= r.transient;
+                failed.insert(d.label.clone(), (r.transient, r.to_string()));
+                out.held.push((d.label, r.to_string()));
+            }
+        }
+    }
+}
+
+/// The sweep's summary line, when it moved or held anything, and a line
+/// for each database held.
+fn log_sweep(program: &Program, out: &Swept) {
+    if out.advanced > 0 || !out.held.is_empty() {
+        println!(
+            "tenant catch-up: {} database(s) brought to {}, {} already there, {} held",
+            out.advanced,
+            program.version,
+            out.current,
+            out.held.len()
+        );
+    }
+    for (target, why) in &out.held {
+        eprintln!("tenant catch-up: {target} not brought forward: {why}");
     }
 }
 

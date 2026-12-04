@@ -304,11 +304,10 @@ impl ExitOps {
         if wanted == current.version {
             return Ok((current, None));
         }
-        let refused = |text: String| ExecError::new(ErrorCode::ImportRefused, text);
         let v = Versions::on(&self.pool);
         match v.restore_check(space, &wanted).await {
             Ok(registry_pin::Held { why, .. }) => {
-                return Err(refused(format!(
+                return Err(import_refused(format!(
                     "version_not_served: the bundle was exported from {wanted}, and this \
                      space cannot be pinned to it now: {why}. Nothing was written"
                 )))
@@ -319,7 +318,7 @@ impl ExitOps {
             Err(registry::VersionRefusal::RestoreNotStored { newer: true, .. })
             | Err(registry::VersionRefusal::NoTenant { .. }) => return Ok((current, None)),
             Err(registry::VersionRefusal::RestoreNotStored { stored, .. }) => {
-                return Err(refused(format!(
+                return Err(import_refused(format!(
                     "version_not_stored: the bundle was exported from {wanted}, which this \
                      deployment does not store (stored: {}). Bring it here first (`ordo \
                      promote {wanted}`, or `ordo apply` its source), then import again. \
@@ -333,65 +332,25 @@ impl ExitOps {
             .get(&wanted)
             .await
             .map_err(|e| store_fault("the artifact registry", e.class(), &e))?
-            .ok_or_else(|| refused(format!("version_not_stored: {wanted} is not stored")))?;
+            .ok_or_else(|| import_refused(format!("version_not_stored: {wanted} is not stored")))?;
         let schema = crate::Fixture::from_source(&stored.source, "")
             .map_err(|e| {
                 ExecError::internal(format!("version `{wanted}` does not compile here: {e}"))
             })?
             .schema;
+        let restore = Restore {
+            space,
+            pool,
+            schema: &schema,
+            wanted: &wanted,
+            current: &current,
+        };
         // **Empty first.** The pin moves before a row is written, so a
         // space that holds rows is refused while nothing has moved.
-        for e in schema.entities.iter().filter(|e| !e.platform) {
-            let table = ordo_exec::sql_lit(&format!("{}.\"{}\"", pool.schema_ident(), e.name));
-            let there = pool
-                .rows(&format!("SELECT to_regclass({table}) IS NOT NULL"))
-                .await
-                .map_err(|e| store_fault("the space's database", e.class(), &e))?;
-            if there
-                .first()
-                .and_then(|r| r.first().cloned().flatten())
-                .as_deref()
-                != Some("t")
-            {
-                continue;
-            }
-            let rows = pool
-                .rows(&format!(
-                    "SELECT count(*) FROM \"{}\" WHERE \"$space\" = {}",
-                    e.name,
-                    ordo_exec::sql_lit(space)
-                ))
-                .await
-                .map_err(|e| store_fault("the space's database", e.class(), &e))?;
-            let n: i64 = rows
-                .first()
-                .and_then(|r| r.first().cloned().flatten())
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-            if n > 0 {
-                return Err(refused(format!(
-                    "space_not_empty: the bundle was exported from {wanted} and this space is \
-                     served {}; it holds {n} `{}` row(s), and an import onto another version \
-                     goes only into an empty space. Nothing was written",
-                    current.version, e.name
-                )));
-            }
-        }
+        refuse_unless_empty(&restore).await?;
         // **The database takes X's rows.** The question `Spaces::fits` asks
         // before it serves a tenant on a version that is not active.
-        let shape = ordo_exec::migrate::live_shape(pool, pool.schema())
-            .await
-            .map_err(|e| store_fault("the space's database", e.class(), &e))?;
-        let changes = ordo_schema::diff(&shape, None, &schema);
-        if let Some(first) = changes.first() {
-            return Err(refused(format!(
-                "version_unfit: the bundle was exported from {wanted}, and this space's \
-                 database is not that version's shape ({first}). Restore it as a database \
-                 instead (`ordo restore --record --tenant`), or export it again from a \
-                 tenant on {}. Nothing was written",
-                current.version
-            )));
-        }
+        refuse_unless_fits(&restore).await?;
         let pin = v
             .restore_pin(space, &wanted, caller, (self.now)())
             .await
@@ -405,7 +364,95 @@ impl ExitOps {
         };
         Ok((stored, moved))
     }
+}
 
+/// What an import onto another version is checked against: the space, its
+/// database, the bundle's version and its schema, and the version the space
+/// is served now.
+#[derive(Clone, Copy)]
+struct Restore<'a> {
+    space: &'a str,
+    pool: &'a Pool,
+    schema: &'a ordo_schema::Schema,
+    wanted: &'a str,
+    current: &'a registry::Artifact,
+}
+
+/// Refused while the space holds a row of any of the bundle version's
+/// entities.
+async fn refuse_unless_empty(restore: &Restore<'_>) -> Result<(), ExecError> {
+    let Restore {
+        space,
+        pool,
+        schema,
+        wanted,
+        current,
+    } = *restore;
+    for e in schema.entities.iter().filter(|e| !e.platform) {
+        let table = ordo_exec::sql_lit(&format!("{}.\"{}\"", pool.schema_ident(), e.name));
+        let there = pool
+            .rows(&format!("SELECT to_regclass({table}) IS NOT NULL"))
+            .await
+            .map_err(|e| store_fault("the space's database", e.class(), &e))?;
+        if there
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .as_deref()
+            != Some("t")
+        {
+            continue;
+        }
+        let rows = pool
+            .rows(&format!(
+                "SELECT count(*) FROM \"{}\" WHERE \"$space\" = {}",
+                e.name,
+                ordo_exec::sql_lit(space)
+            ))
+            .await
+            .map_err(|e| store_fault("the space's database", e.class(), &e))?;
+        let n: i64 = rows
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        if n > 0 {
+            return Err(import_refused(format!(
+                "space_not_empty: the bundle was exported from {wanted} and this space is \
+                     served {}; it holds {n} `{}` row(s), and an import onto another version \
+                     goes only into an empty space. Nothing was written",
+                current.version, e.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refused unless the space's database is the bundle version's shape.
+async fn refuse_unless_fits(restore: &Restore<'_>) -> Result<(), ExecError> {
+    let Restore {
+        pool,
+        schema,
+        wanted,
+        current,
+        ..
+    } = *restore;
+    let shape = ordo_exec::migrate::live_shape(pool, pool.schema())
+        .await
+        .map_err(|e| store_fault("the space's database", e.class(), &e))?;
+    let changes = ordo_schema::diff(&shape, None, schema);
+    if let Some(first) = changes.first() {
+        return Err(import_refused(format!(
+            "version_unfit: the bundle was exported from {wanted}, and this space's \
+                 database is not that version's shape ({first}). Restore it as a database \
+                 instead (`ordo restore --record --tenant`), or export it again from a \
+                 tenant on {}. Nothing was written",
+            current.version
+        )));
+    }
+    Ok(())
+}
+
+impl ExitOps {
     /// A fresh directory for one bundle: `<root>/<space>/<n>`, numbered
     /// from the directories already there.
     ///
@@ -590,8 +637,7 @@ impl ExitOps {
         let legal = plain(bundle) && plain(space);
         let dir = root.join(space).join(bundle);
         if !legal || !dir.is_dir() {
-            return Err(ExecError::new(
-                ErrorCode::ImportRefused,
+            return Err(import_refused(
                 "bundle_unknown: no bundle of that name is staged for import".to_string(),
             ));
         }
@@ -629,33 +675,24 @@ impl ExitOps {
             Err(_) => return Ok(Vec::new()),
         };
         let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            ExecError::new(
-                ErrorCode::ImportRefused,
-                format!(
-                    "people_unreadable: `{bundle}.people` is not JSON ({e}). It is an object \
+            import_refused(format!(
+                "people_unreadable: `{bundle}.people` is not JSON ({e}). It is an object \
                      of source member id to destination member id"
-                ),
-            )
+            ))
         })?;
         let object = parsed.as_object().ok_or_else(|| {
-            ExecError::new(
-                ErrorCode::ImportRefused,
-                format!(
-                    "people_unreadable: `{bundle}.people` is JSON but not an object of source \
+            import_refused(format!(
+                "people_unreadable: `{bundle}.people` is JSON but not an object of source \
                      member id to destination member id"
-                ),
-            )
+            ))
         })?;
         let mut out = Vec::with_capacity(object.len());
         for (source, destination) in object {
             let destination = destination.as_str().ok_or_else(|| {
-                ExecError::new(
-                    ErrorCode::ImportRefused,
-                    format!(
-                        "people_unreadable: `{bundle}.people` maps `{source}` to something \
+                import_refused(format!(
+                    "people_unreadable: `{bundle}.people` maps `{source}` to something \
                          that is not a member id"
-                    ),
-                )
+                ))
             })?;
             out.push((source.clone(), destination.to_string()));
         }
@@ -693,44 +730,9 @@ impl ExitOps {
             .get("bundle")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        // The import's name, which scopes `$importmap` and every batch
-        // lease, so it is what makes a re-run a resume rather than a second
-        // import. Required at the door; an empty string would still bind, so
-        // it is checked here and refused as the bundle name is, because an
-        // unnamed import cannot be resumed and the operator has to know
-        // that before the first row lands rather than after the last.
-        let name = bound
-            .0
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            return Err(ExecError::new(
-                ErrorCode::ImportRefused,
-                "unnamable_import: an import's name scopes its resume, so it must be a \
-                 plain name of at most 64 characters"
-                    .to_string(),
-            ));
-        }
+        let name = import_name(bound)?;
         let dir = self.staged(root, space, bundle)?;
-        // The record of the bundle taken here, by its manifest's digest.
-        let came_from = match std::fs::read(dir.join("manifest.json")) {
-            Ok(bytes) => {
-                let digest = export::bundle_digest(&bytes);
-                crate::backups::matched(&self.pool, &digest)
-                    .await
-                    .map_err(|e| {
-                        crate::backups::fault("the backup records could not be read", &e)
-                    })?
-            }
-            // An unreadable manifest is `import_space`'s to refuse, by name.
-            Err(_) => serde_json::Value::Null,
-        };
+        let came_from = self.came_from(&dir).await?;
         let people = self.people_for(root, space, bundle)?;
 
         let sid = SpaceId(space.to_string());
@@ -776,28 +778,24 @@ impl ExitOps {
         // reads in the log as ordinary traffic from one principal.
         self.record(space, caller, IMPORT, "space_imported", &correlation);
 
-        Ok(ExecResult {
-            position: None,
-            rows: vec![json!({
-                "space": report.space,
-                "name": report.name,
-                "bundle": bundle,
-                "entities": report.entities.iter().map(|(n, c)| json!({
-                    "entity": n, "rows": c,
-                })).collect::<Vec<_>>(),
-                "rows": report.rows(),
-                "groups": report.groups,
-                "batchesWritten": report.batches_written,
-                "batchesSkipped": report.batches_skipped,
-                "objectsAttached": report.objects_attached,
-                "objectsSkipped": report.objects_skipped,
-                "peopleMapped": report.people_mapped,
-                "profileRows": report.profile_rows,
-                "pinned": pinned,
-                "cameFrom": came_from,
-            })],
-            next_cursor: None,
-        })
+        Ok(imported_answer(&report, bundle, pinned, came_from))
+    }
+
+    /// The record of the bundle taken here, by its manifest's digest.
+    async fn came_from(&self, dir: &std::path::Path) -> Result<serde_json::Value, ExecError> {
+        let came_from = match std::fs::read(dir.join("manifest.json")) {
+            Ok(bytes) => {
+                let digest = export::bundle_digest(&bytes);
+                crate::backups::matched(&self.pool, &digest)
+                    .await
+                    .map_err(|e| {
+                        crate::backups::fault("the backup records could not be read", &e)
+                    })?
+            }
+            // An unreadable manifest is `import_space`'s to refuse, by name.
+            Err(_) => serde_json::Value::Null,
+        };
+        Ok(came_from)
     }
 
     /// `std.space.delete`.
@@ -828,15 +826,7 @@ impl ExitOps {
         // look" are different facts that read identically if nobody states
         // one.
         let pool = self.space_pool(&sid).await?;
-        // The registry row as it stands before the erasure, which may sweep
-        // it (`tenants::mark_deleted` says when). `None` for a space this
-        // deployment never minted, such as one an operator named.
-        // A deployment with no registry table has nothing to mark.
-        let registered = match crate::tenants::lookup(&self.pool, space).await {
-            Ok(t) => t,
-            Err(e) if e.is_missing_table() => None,
-            Err(e) => return Err(store_fault("the tenant registry", e.class(), &e)),
-        };
+        let registered = self.registered(space).await?;
         let erased = erase::erase_space(
             &pool,
             &sid,
@@ -850,21 +840,7 @@ impl ExitOps {
         .await
         .map_err(erase_refusal)?;
 
-        // The registry says `deleted` (`plan-tenant-pause.md` §2), so every
-        // listing shows it as deleted and nothing that walks live tenants
-        // reaches it. The row stays: the id stays taken, and the deployment
-        // keeps the record that it was deleted. A failed write refuses
-        // nothing, as the announcement below: the erasure is done, and the
-        // keys being gone already keeps the tenant from being served.
-        if let Some(before) = &registered {
-            if let Err(e) = crate::tenants::mark_deleted(&self.pool, before, now).await {
-                eprintln!(
-                    "space {space}: erased, and the registry could not be marked deleted ({e}); \
-                     it still lists the tenant as {}",
-                    before.state.as_str()
-                );
-            }
-        }
+        self.mark_registry_deleted(space, &registered, now).await;
 
         self.record(
             space,
@@ -873,34 +849,8 @@ impl ExitOps {
             "space_erased",
             &format!("del_{space}_{now}"),
         );
-        // Tell every replica, as a pause is told (PR 59 finding). Each
-        // forgets the keys it holds of this space and rebuilds its door for
-        // it, so none goes on serving the space or running its routines
-        // until its next access refresh. A failed announcement refuses
-        // nothing: the erasure is done, and the other replicas follow at
-        // their refresh.
-        if let Err(e) = crate::deploy::announce_members(&self.pool, space).await {
-            eprintln!(
-                "space {space}: erased, and the announcement to the other replicas failed ({e}); \
-                 they follow at their next access refresh"
-            );
-        }
-        // The tenant's own database is dropped, since nothing in it can be
-        // read (owner, 2026-11-30). A failure undoes nothing: the erasure
-        // stands, and `tenant_erased::DeletedFinisher` tries again.
-        let database = match (&self.finish, &registered) {
-            (Some(f), Some(_)) => match f.finish(space, now).await {
-                Ok(done) => format!("{done:?}"),
-                Err(e) => {
-                    eprintln!(
-                        "space {space}: erased, and its database was not dropped yet ({e}); \
-                         it is tried again by the deleted-tenant sweep"
-                    );
-                    "not dropped yet; tried again".to_string()
-                }
-            },
-            _ => "not dropped".to_string(),
-        };
+        self.announce_erased(space).await;
+        let database = self.drop_erased_database(space, &registered, now).await;
         // D-S5: objects left in a bucket the tenant owns are recorded
         // beside the erasure itself, one entry per bucket. What it says is
         // Ordo's own act: these were not deleted, and the keys that open
@@ -915,43 +865,190 @@ impl ExitOps {
             );
         }
 
-        Ok(ExecResult {
-            position: None,
-            rows: vec![json!({
-                "space": erased.space,
-                "rowsDeleted": erased.total_deleted(),
-                // What versions left behind here, reached with the rest
-                // (`$orphans`, plan-versions.md §2.7).
-                "orphans": erased.orphans,
-                "database": database,
-                "deleted": erased.deleted.iter().map(|(t, n)| json!({
-                    "table": t, "rows": n,
-                })).collect::<Vec<_>>(),
-                "retained": erased.retained,
-                "logGroups": erased.disclosure.log_groups,
-                "insideUndoHorizon": erased.disclosure.inside_undo_horizon,
-                "sealedPayloads": erased.disclosure.sealed_payloads,
-                "strandedMirrors": erased.disclosure.stranded_mirrors.iter()
-                    .map(|c| c.name.clone()).collect::<Vec<_>>(),
-                // Reported, not silent. An owner ending a space is owed the
-                // count of files that went with it — and a deployment with
-                // no blob tier reports `0` for a stated reason rather than
-                // omitting the key, so a reader never has to decide whether
-                // absence meant "none" or "not looked at".
-                "objectsDeleted": erased.objects_deleted,
-                // D-S5: files in a bucket the tenant owns are not deleted.
-                // Reported with the same count, store and digest the custody
-                // entry holds, so the app can hand it to its own user.
-                "objectsLeft": erased.objects_left.iter().map(|l| json!({
-                    "store": l.store,
-                    "count": l.count,
-                    "epochs": l.epochs,
-                    "digest": l.digest,
-                })).collect::<Vec<_>>(),
-            })],
-            next_cursor: None,
-        })
+        Ok(deleted_answer(erased, database))
     }
+
+    /// The registry row as it stands before the erasure, which may sweep
+    /// it (`tenants::mark_deleted` says when). `None` for a space this
+    /// deployment never minted, such as one an operator named.
+    /// A deployment with no registry table has nothing to mark.
+    async fn registered(&self, space: &str) -> Result<Option<crate::tenants::Tenant>, ExecError> {
+        let registered = match crate::tenants::lookup(&self.pool, space).await {
+            Ok(t) => t,
+            Err(e) if e.is_missing_table() => None,
+            Err(e) => return Err(store_fault("the tenant registry", e.class(), &e)),
+        };
+        Ok(registered)
+    }
+
+    /// The registry says `deleted` (`plan-tenant-pause.md` §2), so every
+    /// listing shows it as deleted and nothing that walks live tenants
+    /// reaches it. The row stays: the id stays taken, and the deployment
+    /// keeps the record that it was deleted. A failed write refuses
+    /// nothing, as the announcement below: the erasure is done, and the
+    /// keys being gone already keeps the tenant from being served.
+    async fn mark_registry_deleted(
+        &self,
+        space: &str,
+        registered: &Option<crate::tenants::Tenant>,
+        now: u64,
+    ) {
+        if let Some(before) = registered {
+            if let Err(e) = crate::tenants::mark_deleted(&self.pool, before, now).await {
+                eprintln!(
+                    "space {space}: erased, and the registry could not be marked deleted ({e}); \
+                     it still lists the tenant as {}",
+                    before.state.as_str()
+                );
+            }
+        }
+    }
+
+    /// Tell every replica, as a pause is told (PR 59 finding). Each
+    /// forgets the keys it holds of this space and rebuilds its door for
+    /// it, so none goes on serving the space or running its routines
+    /// until its next access refresh. A failed announcement refuses
+    /// nothing: the erasure is done, and the other replicas follow at
+    /// their refresh.
+    async fn announce_erased(&self, space: &str) {
+        if let Err(e) = crate::deploy::announce_members(&self.pool, space).await {
+            eprintln!(
+                "space {space}: erased, and the announcement to the other replicas failed ({e}); \
+                 they follow at their next access refresh"
+            );
+        }
+    }
+
+    /// The tenant's own database is dropped, since nothing in it can be
+    /// read (owner, 2026-11-30). A failure undoes nothing: the erasure
+    /// stands, and `tenant_erased::DeletedFinisher` tries again. What
+    /// became of it, in the answer's words.
+    async fn drop_erased_database(
+        &self,
+        space: &str,
+        registered: &Option<crate::tenants::Tenant>,
+        now: u64,
+    ) -> String {
+        match (&self.finish, registered) {
+            (Some(f), Some(_)) => match f.finish(space, now).await {
+                Ok(done) => format!("{done:?}"),
+                Err(e) => {
+                    eprintln!(
+                        "space {space}: erased, and its database was not dropped yet ({e}); \
+                         it is tried again by the deleted-tenant sweep"
+                    );
+                    "not dropped yet; tried again".to_string()
+                }
+            },
+            _ => "not dropped".to_string(),
+        }
+    }
+}
+
+/// `std.space.delete`'s answer: what the erasure did and left, and what
+/// became of the tenant's database.
+fn deleted_answer(erased: erase::Erased, database: String) -> ExecResult {
+    ExecResult {
+        position: None,
+        rows: vec![json!({
+            "space": erased.space,
+            "rowsDeleted": erased.total_deleted(),
+            // What versions left behind here, reached with the rest
+            // (`$orphans`, plan-versions.md §2.7).
+            "orphans": erased.orphans,
+            "database": database,
+            "deleted": erased.deleted.iter().map(|(t, n)| json!({
+                "table": t, "rows": n,
+            })).collect::<Vec<_>>(),
+            "retained": erased.retained,
+            "logGroups": erased.disclosure.log_groups,
+            "insideUndoHorizon": erased.disclosure.inside_undo_horizon,
+            "sealedPayloads": erased.disclosure.sealed_payloads,
+            "strandedMirrors": erased.disclosure.stranded_mirrors.iter()
+                .map(|c| c.name.clone()).collect::<Vec<_>>(),
+            // Reported, not silent. An owner ending a space is owed the
+            // count of files that went with it — and a deployment with
+            // no blob tier reports `0` for a stated reason rather than
+            // omitting the key, so a reader never has to decide whether
+            // absence meant "none" or "not looked at".
+            "objectsDeleted": erased.objects_deleted,
+            // D-S5: files in a bucket the tenant owns are not deleted.
+            // Reported with the same count, store and digest the custody
+            // entry holds, so the app can hand it to its own user.
+            "objectsLeft": erased.objects_left.iter().map(|l| json!({
+                "store": l.store,
+                "count": l.count,
+                "epochs": l.epochs,
+                "digest": l.digest,
+            })).collect::<Vec<_>>(),
+        })],
+        next_cursor: None,
+    }
+}
+
+/// The import's name, which scopes `$importmap` and every batch
+/// lease, so it is what makes a re-run a resume rather than a second
+/// import. Required at the door; an empty string would still bind, so
+/// it is checked here and refused as the bundle name is, because an
+/// unnamed import cannot be resumed and the operator has to know
+/// that before the first row lands rather than after the last.
+fn import_name(bound: &BoundParams) -> Result<&str, ExecError> {
+    let name = bound
+        .0
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(import_refused(
+            "unnamable_import: an import's name scopes its resume, so it must be a \
+             plain name of at most 64 characters"
+                .to_string(),
+        ));
+    }
+    Ok(name)
+}
+
+/// `std.space.import`'s answer: what the import loaded, the pin it moved
+/// and the backup record the bundle matched.
+fn imported_answer(
+    report: &ordo_exec::import::ImportReport,
+    bundle: &str,
+    pinned: Option<serde_json::Value>,
+    came_from: serde_json::Value,
+) -> ExecResult {
+    ExecResult {
+        position: None,
+        rows: vec![json!({
+            "space": report.space,
+            "name": report.name,
+            "bundle": bundle,
+            "entities": report.entities.iter().map(|(n, c)| json!({
+                "entity": n, "rows": c,
+            })).collect::<Vec<_>>(),
+            "rows": report.rows(),
+            "groups": report.groups,
+            "batchesWritten": report.batches_written,
+            "batchesSkipped": report.batches_skipped,
+            "objectsAttached": report.objects_attached,
+            "objectsSkipped": report.objects_skipped,
+            "peopleMapped": report.people_mapped,
+            "profileRows": report.profile_rows,
+            "pinned": pinned,
+            "cameFrom": came_from,
+        })],
+        next_cursor: None,
+    }
+}
+
+/// An import refused for something outside the request, the class first
+/// in `text`.
+fn import_refused(text: String) -> ExecError {
+    ExecError::new(ErrorCode::ImportRefused, text)
 }
 
 /// A store's fault, told to the caller in fixed words that keep its class;

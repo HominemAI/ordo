@@ -120,7 +120,7 @@ async fn harness_with(
         ordo_host::deployment_engine_delegating(&f, &pg, &DelegablePolicy::closed())
             .expect("engine"),
     );
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "consent-test",
         f.clone(),
         ordo_exec::Executor {

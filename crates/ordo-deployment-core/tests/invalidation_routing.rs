@@ -16,10 +16,10 @@ use std::time::Duration;
 use ordo_api::InvalidationBus;
 use ordo_conformance::{Fixture, Pg};
 use ordo_crypto::SpaceId;
+use ordo_deployment_core::invalidation::{entity_index, PgInvalidationBus};
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::invalidation::{entity_index, PgInvalidationBus};
 
 const CONTROL: &str = "ordo_inval_route_control";
 

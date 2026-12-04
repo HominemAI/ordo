@@ -714,7 +714,7 @@ verifier must not pull a database driver), and `ordo-metrics` would gain
 - Host `src/` lines: 89,328 before, 85,856 after. `ordo-secstream/src`:
   3,489.
 
-## The crate `ordo-deployment-core` (ruled 2026-12-04, not built)
+## The crate `ordo-deployment-core` (ruled 2026-12-04, built 2026-12-04)
 
 The owner's name and scope (board `deployment-core-crate`): what holds
 the deployment's loaded programs and versions, and routes an incoming
@@ -760,6 +760,50 @@ call to its space and version.
      `release_check` re-exports both.
 - Only 2 or 3 of the 64 test files naming `deploy` or `spaces` can move
   with it; the rest also need the access engine and the grants registry.
+
+### 2026-12-04: built
+
+Layer `service`. What a replica holds of its deployment.
+
+- **Moved whole** to `crates/ordo-deployment-core/src/`: `deploy`
+  (2,322 lines), `spaces` (1,444), `invalidation` (670), `shape` (557)
+  and `pause_state` (184). In code they named only each other and
+  modules the host re-exports from lower crates; those paths now name
+  `ordo_evolution` and `ordo_metrics`. 10 doc links to host items
+  (`serve`, `provision`, `platform_ops`, `pin_stream`, `tenant_forward`,
+  `FixtureExecutor`) became code spans; 2 spans (`pause::gate`,
+  `apply_op`) lost their `crate::`.
+- **Dependencies:** futures, getrandom, serde_json, tokio, and ordo-api,
+  -commandlog, -conformance, -crypto, -evolution, -exec, -fault,
+  -identity, -metrics, -plan, -schema, -sema, -syntax. No `ordo-host`,
+  `ordo-signin`, `ordo-peer` or `ordo-secstream`
+  (`cargo tree -p ordo-deployment-core -e normal`).
+- The host re-exports the 5 modules at their old paths. No caller
+  changed its imports except for the constructors below.
+- **Constructors:** `Deployment::{boot,empty,pinned}_with_platform_ops`
+  were inherent methods in `platform_ops.rs` on what is now a foreign
+  type. They are free functions in `platform_ops` with the same names
+  and arguments. 42 call sites changed: 4 in host `src`, 36 in host
+  tests, 2 in `ordo-cli` tests, 0 in `ordo-console` and
+  `ordo-playground`.
+- **Moved down:** `impl Faulty for SpaceRefusal`, from the host's
+  `executor.rs` to `spaces.rs` beside the type.
+- **Made `pub`:** `spaces::kept_on_shared` (the deploy op reads it). No
+  `#[non_exhaustive]` came off. No trait was added.
+- **Tests moved** to `crates/ordo-deployment-core/tests/`:
+  `deployment_schema` (7), `invalidation_routing` (1), `money_places`
+  (8), `schema_behind` (6). 22 tests, all on Postgres, in the `rest`
+  shards; their timings are renamed in `.config/ci-host-timings.json`.
+  `versions_memory` could move too but stays: `scripts/ci-test-shard.sh`
+  names it as a host binary in `PERF`, `PERF_ONLY_HOST` and the `perf`
+  build, which is more than a rename.
+- **Followed the move:** `.config/ci-test-map.json` (5 entries out; a
+  change to the crate reaches the host's tests whole, as for
+  `ordo-evolution`), `edge_scan` and `stored_bytes_scan` (read the new
+  crate's `src` too), `coverage/web-inventory.json`, a path in
+  `health.rs`.
+- Host `src/` lines: 84,477 before, 79,293 after.
+  `ordo-deployment-core/src`: 5,208.
 
 ## Where this stands, 2026-12-03 (read this first in a new session)
 

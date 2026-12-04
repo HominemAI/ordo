@@ -98,7 +98,7 @@ async fn harness(db: &str, owner_there: bool) -> Harness {
         Box::new(ordo_host::runtime::now_secs),
         Arc::new(ordo_host::metrics::Metrics::new()),
     ));
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "deployment-tenants-test",
         f.clone(),
         ordo_exec::Executor {

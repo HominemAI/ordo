@@ -71,7 +71,7 @@ pub type SharedIndex = Arc<std::sync::RwLock<Arc<EntityIndex>>>;
 /// is ever published for one.
 pub fn entity_index(f: &Fixture) -> EntityIndex {
     let mut index: EntityIndex = BTreeMap::new();
-    for spec in crate::build_specs(f) {
+    for spec in ordo_evolution::op_catalog::build_specs(f) {
         if spec.kind != OpKind::Read {
             continue;
         }
@@ -90,7 +90,7 @@ pub fn entity_index(f: &Fixture) -> EntityIndex {
 /// through its guard walk (G16).
 pub fn subscribed_entities(f: &Fixture, op: &str) -> BTreeSet<String> {
     let mut base: Vec<String> = Vec::new();
-    crate::collect_entities(f, op, &mut base, &mut Vec::new());
+    ordo_evolution::catalog::collect_entities(f, op, &mut base, &mut Vec::new());
     let mut out: BTreeSet<String> = BTreeSet::new();
     for e in base {
         if out.insert(e.clone()) {
@@ -223,7 +223,7 @@ pub struct PgInvalidationBus {
     /// nothing else does.
     local: Arc<MemoryBus>,
     index: SharedIndex,
-    metrics: Option<Arc<crate::metrics::Metrics>>,
+    metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
     /// Where the databases come from, for a routed bus. `None` for a bus on
     /// one database, which listens to it for its life.
     pools: Option<Arc<dyn ordo_exec::route::PoolResolver>>,
@@ -347,7 +347,7 @@ fn forward(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<ordo_exec::jobs::Notification>,
     index: SharedIndex,
     publish: Arc<MemoryBus>,
-    metrics: Option<Arc<crate::metrics::Metrics>>,
+    metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
     ended: impl FnOnce() + Send + 'static,
 ) {
     tokio::spawn(async move {
@@ -361,7 +361,7 @@ fn forward(
             }
             if let Some(metrics) = &metrics {
                 metrics.incr(
-                    crate::metrics::INVALIDATIONS,
+                    ordo_metrics::metrics::INVALIDATIONS,
                     &[("source", "listener"), ("entity", &n.payload)],
                 );
             }
@@ -384,7 +384,7 @@ impl PgInvalidationBus {
     fn new(
         f: &Fixture,
         pools: Option<Arc<dyn ordo_exec::route::PoolResolver>>,
-        metrics: Option<Arc<crate::metrics::Metrics>>,
+        metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
     ) -> PgInvalidationBus {
         PgInvalidationBus {
             local: Arc::new(MemoryBus::new()),
@@ -481,7 +481,7 @@ impl PgInvalidationBus {
     pub async fn connect(
         f: &Fixture,
         cfg: &PoolConfig,
-        metrics: Option<Arc<crate::metrics::Metrics>>,
+        metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
     ) -> Result<PgInvalidationBus, ordo_exec::PoolError> {
         let bus = PgInvalidationBus::new(f, None, metrics);
         bus.hold_for_life(cfg.clone()).await?;
@@ -500,7 +500,7 @@ impl PgInvalidationBus {
     pub async fn connect_routed(
         f: &Fixture,
         pools: Arc<dyn ordo_exec::route::PoolResolver>,
-        metrics: Option<Arc<crate::metrics::Metrics>>,
+        metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
     ) -> Result<PgInvalidationBus, ordo_exec::PoolError> {
         let default = pools.default_pool().await?.config();
         let bus = PgInvalidationBus::new(f, Some(pools), metrics);

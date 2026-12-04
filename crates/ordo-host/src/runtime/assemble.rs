@@ -960,13 +960,13 @@ async fn load_program(
                     // Refuses a program that compiled a reserved
                     // `std.space.*` name, rather than letting either side
                     // shadow the other.
-                    Deployment::boot_with_platform_ops(verified, platform)
+                    crate::platform_ops::boot_with_platform_ops(verified, platform)
                         .map_err(BootRefusal::Load)?
                 }
                 // Not a boot failure. A database nobody has run `ordo apply`
                 // against yet is a deployment waiting for one, and refusing
                 // here would make the ordinary first deploy impossible.
-                Err(LoadRefusal::NoActiveVersion) => Deployment::empty_with_platform_ops(
+                Err(LoadRefusal::NoActiveVersion) => crate::platform_ops::empty_with_platform_ops(
                     cfg.space.clone(),
                     pool.clone(),
                     keys.clone(),
@@ -986,7 +986,7 @@ async fn load_program(
                          tenants are closed until they move; every other tenant serves: {e}",
                         crate::release_check::release()
                     );
-                    let d = Deployment::empty_with_platform_ops(
+                    let d = crate::platform_ops::empty_with_platform_ops(
                         cfg.space.clone(),
                         pool.clone(),
                         keys.clone(),
@@ -1021,7 +1021,8 @@ async fn load_program(
             // because there is no path here that could hand back a
             // candidate `verify_embedded` did not already build `keys`
             // into.
-            Deployment::boot_with_platform_ops(verified, platform).map_err(BootRefusal::Load)?
+            crate::platform_ops::boot_with_platform_ops(verified, platform)
+                .map_err(BootRefusal::Load)?
         }
     };
     Ok(LoadedProgram {

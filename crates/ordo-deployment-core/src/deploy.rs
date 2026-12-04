@@ -10,7 +10,7 @@
 //!
 //! `ordo_api::RegistryHandle::swap` takes any `Arc<dyn OpRegistry>`. Nothing
 //! asked where it came from. So the load gate — which is otherwise
-//! enforced *by type*, since [`crate::serve::PlatformState::new`] cannot be
+//! enforced *by type*, since `serve::PlatformState::new` cannot be
 //! called without a [`ShapeReport`] and only [`crate::shape::verify_registry`]
 //! produces one — could be walked around completely by booting a verified
 //! registry and then swapping in an unverified one. The gate would still be
@@ -69,9 +69,9 @@
 
 use std::sync::{Arc, RwLock};
 
-use crate::versions::{self as artifacts, Versions};
 use ordo_api::{OpRegistry, OpSpec, RegistryHandle, SpecError};
 use ordo_conformance::Fixture;
+use ordo_evolution::versions::{self as artifacts, Versions};
 use ordo_exec::registry::RegistryRefusal;
 use ordo_exec::shape::Drift;
 use ordo_exec::{Pool, PoolConfig};
@@ -198,7 +198,7 @@ pub struct LoadGuards {
     /// `versions.max_concurrent_loads`: loads in one pass at once.
     pub max_loads: usize,
     /// `versions.at_capacity`: what a load past `max_loaded` does.
-    pub at_capacity: crate::versions::AtCapacity,
+    pub at_capacity: ordo_evolution::versions::AtCapacity,
     /// `versions.wake_wait`, in seconds: how long a request waits for a
     /// woken version to load.
     pub wake_wait: u64,
@@ -212,18 +212,18 @@ impl Default for LoadGuards {
         LoadGuards {
             min_residency: 0,
             idle_evict: None,
-            max_loaded: crate::versions::DEFAULT_MAX_LOADED,
-            memory_budget: crate::versions::DEFAULT_MEMORY_BUDGET,
-            max_loads: crate::versions::DEFAULT_MAX_CONCURRENT_LOADS,
-            at_capacity: crate::versions::AtCapacity::EvictIdle,
-            wake_wait: crate::versions::DEFAULT_WAKE_WAIT_SECS,
+            max_loaded: ordo_evolution::versions::DEFAULT_MAX_LOADED,
+            memory_budget: ordo_evolution::versions::DEFAULT_MEMORY_BUDGET,
+            max_loads: ordo_evolution::versions::DEFAULT_MAX_CONCURRENT_LOADS,
+            at_capacity: ordo_evolution::versions::AtCapacity::EvictIdle,
+            wake_wait: ordo_evolution::versions::DEFAULT_WAKE_WAIT_SECS,
         }
     }
 }
 
 impl LoadGuards {
-    /// As the stored settings say ([`crate::versions::VersionSettings`]).
-    pub fn of(s: &crate::versions::VersionSettings) -> LoadGuards {
+    /// As the stored settings say ([`ordo_evolution::versions::VersionSettings`]).
+    pub fn of(s: &ordo_evolution::versions::VersionSettings) -> LoadGuards {
         LoadGuards {
             min_residency: s.min_residency_secs(),
             idle_evict: s.idle_evict_secs(),
@@ -423,13 +423,12 @@ impl Verified {
                 drift: report.drift,
             });
         }
-        let specs = ordo_api::MapRegistry::new(crate::build_specs(&fixture)).map_err(|error| {
-            LoadRefusal::Specs {
-                version: version.clone(),
-                error,
-            }
+        let specs = ordo_api::MapRegistry::new(ordo_evolution::op_catalog::build_specs(&fixture))
+            .map_err(|error| LoadRefusal::Specs {
+            version: version.clone(),
+            error,
         })?;
-        let manifests = crate::manifests(&fixture);
+        let manifests = ordo_evolution::op_catalog::manifests(&fixture);
         let canary_op = manifests
             .first()
             .map(|(n, _)| n.clone())
@@ -650,9 +649,9 @@ impl From<RegistryRefusal> for LoadRefusal {
     }
 }
 
-impl From<crate::versions::VersionRefusal> for LoadRefusal {
-    fn from(e: crate::versions::VersionRefusal) -> LoadRefusal {
-        use crate::versions::VersionRefusal as V;
+impl From<ordo_evolution::versions::VersionRefusal> for LoadRefusal {
+    fn from(e: ordo_evolution::versions::VersionRefusal) -> LoadRefusal {
+        use ordo_evolution::versions::VersionRefusal as V;
         match e {
             V::Store(e) => LoadRefusal::Store(e),
             V::UnknownVersion(v) => LoadRefusal::Registry(RegistryRefusal::UnknownVersion(v)),
@@ -997,12 +996,12 @@ async fn gate_fixture(
 
     // Registration's own refusal, before a shadow build pays for finding
     // out: a registry the door would reject should not cost a schema.
-    ordo_api::MapRegistry::new(crate::build_specs(&fixture)).map_err(|error| {
-        LoadRefusal::Specs {
+    ordo_api::MapRegistry::new(ordo_evolution::op_catalog::build_specs(&fixture)).map_err(
+        |error| LoadRefusal::Specs {
             version: version.to_string(),
             error,
-        }
-    })?;
+        },
+    )?;
 
     let mut report = crate::shape::verify_registry(&fixture, cfg, ddl)
         .await
@@ -1149,7 +1148,7 @@ pub struct Deployment {
     others: RwLock<std::collections::HashMap<String, Arc<Loaded>>>,
     /// Every tenant's pin as this node last read it, and the `$pins` row
     /// read up to. Filled from the control database at boot and by the pin
-    /// stream ([`crate::pin_stream`]).
+    /// stream (`pin_stream`).
     pins: RwLock<PinMap>,
     /// The registry's active version, as the pin stream last read it, when
     /// this node has not swapped to it yet. A tenant pinned to it is served
@@ -1179,14 +1178,14 @@ pub struct Deployment {
     waking: RwLock<std::collections::BTreeSet<String>>,
     /// Tenants in a move with dual writes (increment 11a), and the overlay
     /// each of its two versions writes with. Filled by the pin stream with
-    /// the pins ([`crate::pin_stream`]), so a node that has a tenant's new
+    /// the pins (`pin_stream`), so a node that has a tenant's new
     /// pin has its overlays too.
     moves: RwLock<std::collections::HashMap<String, MoveOverlays>>,
-    /// The grants a move with dual writes killed (`crate::grant_kills`),
+    /// The grants a move with dual writes killed (`ordo_evolution::grant_kills`),
     /// read with the moves, so the door refuses them after a revert.
-    grant_kills: RwLock<crate::grant_kills::Kills>,
+    grant_kills: RwLock<ordo_evolution::grant_kills::Kills>,
     /// Ops the **platform** serves that no program compiled (8r) — see
-    /// [`crate::platform_ops`].
+    /// `platform_ops`.
     ///
     /// Outside the lock, deliberately. A platform op is not part of a
     /// program version: it does not arrive with a deploy, it does not leave
@@ -1205,7 +1204,7 @@ pub struct Deployment {
     peer_reads: std::sync::OnceLock<Arc<dyn ordo_exec::peer_reads::PeerFetch>>,
 }
 
-pub use crate::dual_writes::MoveOverlays;
+pub use ordo_evolution::dual_writes::MoveOverlays;
 
 /// **Every platform op this build has**, and its catalog manifests, handed
 /// to a deployment by the host that defines them (`platform_ops::catalogue`
@@ -1502,9 +1501,9 @@ impl Deployment {
         fixture: Arc<Fixture>,
         exec: ordo_exec::Executor,
     ) -> Arc<Deployment> {
-        let specs = ordo_api::MapRegistry::new(crate::build_specs(&fixture))
+        let specs = ordo_api::MapRegistry::new(ordo_evolution::op_catalog::build_specs(&fixture))
             .expect("a fixture's own specs validate");
-        let manifests = crate::manifests(&fixture);
+        let manifests = ordo_evolution::op_catalog::manifests(&fixture);
         let canary_op = manifests
             .first()
             .map(|(n, _)| n.clone())
@@ -2083,8 +2082,8 @@ impl Deployment {
         *self.moves.write().expect("move lock") = moves;
     }
 
-    /// Take every grant a move killed, whole (`crate::grant_kills`).
-    pub fn set_grant_kills(&self, kills: crate::grant_kills::Kills) {
+    /// Take every grant a move killed, whole (`ordo_evolution::grant_kills`).
+    pub fn set_grant_kills(&self, kills: ordo_evolution::grant_kills::Kills) {
         *self.grant_kills.write().expect("grant kill lock") = kills;
     }
 
@@ -2301,7 +2300,7 @@ pub async fn listen_for_changes(
 /// `registry::activate`'s notify. That one rides its own transaction
 /// because the notification must not outrun the activation row it
 /// announces. Here the founding member row was committed by
-/// [`crate::provision::provision_space`] before this is called, so there
+/// `provision::provision_space` before this is called, so there
 /// is nothing left to outrun, and wrapping a bare `pg_notify` in a
 /// transaction would only take a connection for longer.
 ///

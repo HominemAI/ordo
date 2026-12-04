@@ -173,7 +173,7 @@ async fn harness_with(db: &str, hosts: HostAllowlist, allow_plaintext: bool) -> 
     let _ = pool.rows("DELETE FROM \"$artifacts\"").await;
 
     let engine = Arc::new(ordo_host::deployment_engine(&f, &pg).expect("engine"));
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "attach-bucket-test",
         f.clone(),
         ordo_exec::Executor {

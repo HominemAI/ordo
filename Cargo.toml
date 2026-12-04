@@ -30,6 +30,7 @@ members = [
   "crates/ordo-metrics",
   "crates/ordo-peer",
   "crates/ordo-secstream",
+  "crates/ordo-deployment-core",
   "crates/ordo-gen",
   "crates/ordo-host",
   "crates/ordo-verify-proof",

@@ -230,7 +230,7 @@ async fn serve(
     let grants = Arc::new(PgGrantRegistry::new(dir_pool.clone()));
     grants.ensure_table().await.expect("platform table");
     let engine = Arc::new(ordo_host::engine_from_members(&f, &[]).expect("engine"));
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "promotion-test",
         f.clone(),
         ordo_exec::Executor {

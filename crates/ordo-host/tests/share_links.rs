@@ -100,7 +100,7 @@ async fn harness_src(db: &str, settings: LinkSettings, source: Option<&str>) -> 
     }
 
     let engine = Arc::new(ordo_host::deployment_engine(&f, &pg).expect("engine"));
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "share-links-test",
         f.clone(),
         ordo_exec::Executor {

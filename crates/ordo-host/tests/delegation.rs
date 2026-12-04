@@ -119,7 +119,7 @@ async fn harness_full(
     let engine =
         Arc::new(ordo_host::deployment_engine_delegating(&f, &pg, delegable).expect("engine"));
 
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "delegation-test",
         f.clone(),
         ordo_exec::Executor {

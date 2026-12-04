@@ -536,7 +536,7 @@ impl Holder {
             )
             .with_peer(peer_ops),
         );
-        let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+        let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
             "peer-holder",
             f.clone(),
             executor_for(&f, &pool),

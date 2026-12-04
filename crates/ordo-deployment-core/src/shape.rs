@@ -9,10 +9,10 @@
 //!
 //! This is the gate. It runs over the **whole registry** at load, and a
 //! single mismatch refuses the boot — not by convention but by type:
-//! [`crate::serve::PlatformState::new`] takes a [`ShapeReport`], the only
+//! `serve::PlatformState::new` takes a [`ShapeReport`], the only
 //! way to obtain one is [`verify_registry`], and it returns one only where
 //! verification passed. A deployment that skipped the gate has no
-//! [`crate::serve::platform_router`] to mount and therefore no surface.
+//! `serve::platform_router` to mount and therefore no surface.
 //!
 //! # What "the whole registry" honestly means
 //!
@@ -234,7 +234,7 @@ fn placeholder(ty: &ParamTy) -> Option<&'static str> {
 }
 
 /// The call source the gate poses — the same composition form the executor
-/// builds at request time ([`crate::FixtureExecutor`]), with placeholders
+/// builds at request time (`FixtureExecutor`), with placeholders
 /// where a caller's arguments would be.
 fn probe_call(spec: &OpSpec) -> Option<String> {
     if spec.params.is_empty() {
@@ -435,7 +435,7 @@ async fn verify_on(
         ..ShapeReport::default()
     };
     let mut mismatches: Vec<ShapeMismatch> = Vec::new();
-    let mut specs = crate::build_specs(f);
+    let mut specs = ordo_evolution::op_catalog::build_specs(f);
     specs.sort_by(|a, b| a.name.cmp(&b.name));
 
     for spec in &specs {

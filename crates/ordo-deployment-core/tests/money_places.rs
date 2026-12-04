@@ -11,8 +11,10 @@
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 use ordo_conformance::Pg;
+use ordo_evolution::schema_apply::{
+    self as sa, Applied, ApplyRefusal, Choices, Program, SchemaState,
+};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::schema_apply::{self as sa, Applied, ApplyRefusal, Choices, Program, SchemaState};
 use ordo_schema::diff::Change;
 
 fn src(total: &str) -> String {
@@ -228,14 +230,14 @@ async fn a_stated_rescale_keeps_29_99_as_29_99() {
 
     // And the load gate refuses the old version over the moved amounts.
     let held = ordo_exec::migrate::held_places(&pool).await.expect("held");
-    let drift = ordo_host::deploy::places_drift(&v1.schema, &held);
+    let drift = ordo_deployment_core::deploy::places_drift(&v1.schema, &held);
     assert_eq!(drift.len(), 1, "{drift:?}");
     assert!(
         drift[0].detail.contains("money(2)") && drift[0].detail.contains("money(4)"),
         "{}",
         drift[0]
     );
-    assert!(ordo_host::deploy::places_drift(&v2.schema, &held).is_empty());
+    assert!(ordo_deployment_core::deploy::places_drift(&v2.schema, &held).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

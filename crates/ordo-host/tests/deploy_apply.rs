@@ -202,7 +202,7 @@ async fn harness(db: &str) -> Harness {
     let engine = Arc::new(engine(&f));
     let engine_for_harness = engine.clone();
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "deploy-apply-test",
         f.clone(),
         ordo_exec::Executor {

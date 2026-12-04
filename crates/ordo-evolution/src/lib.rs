@@ -38,6 +38,7 @@ pub mod rollouts;
 pub mod schema_apply;
 pub mod step_door;
 pub mod tenant_builds;
+pub mod tenant_erased;
 pub mod tenants;
 pub mod version_removal;
 pub mod versions;

@@ -924,6 +924,10 @@ async fn a_database_with_no_program_boots_and_is_ready() {
         db: "postgres".into(),
         ..Pg::default()
     };
+    // A fresh database on every run: a second run met the tables the
+    // first one's node created (`$builds` refers to `$artifacts`), and the
+    // drop below failed.
+    let _ = admin.exec(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"));
     let _ = admin.exec(&format!("CREATE DATABASE {DB}"));
     let pool = Pool::connect(cfg(DB)).await.expect("pool");
     ordo_exec::keystore::ensure_tables(&pool)

@@ -24,7 +24,7 @@
 //! - The `imports` row keeps the RP ID in force. A later start under
 //!   another RP ID warns that imported passkeys will not sign in (6.2).
 
-use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError, PoolLimits, TextRow, TxConn};
+use ordo_pool::{sql_lit, Pool, PoolConfig, PoolError, PoolLimits, TextRow, TxConn};
 
 use crate::audit::{self, Entry};
 use crate::config::IMPORT_CONSOLE_URL_ENV;

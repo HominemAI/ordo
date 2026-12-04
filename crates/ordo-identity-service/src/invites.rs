@@ -8,9 +8,9 @@
 //! Unknown, expired, spent and revoked all answer the same
 //! ([`IdentityError::CodeRefused`]); the audit log has which.
 
-use ordo_exec::{sql_lit, Pool, TxConn};
 use ordo_identity::codes::{mint_code, normalise_code};
 use ordo_identity::deployment_token::ROLE_ADMIN;
+use ordo_pool::{sql_lit, Pool, TxConn};
 use serde_json::{json, Value};
 
 use crate::audit::{self, Entry};

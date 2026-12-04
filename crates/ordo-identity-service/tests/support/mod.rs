@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ordo_exec::PoolConfig;
 use ordo_identity::clock::Clock;
 use ordo_identity::deployment_token::Expect;
 use ordo_identity::jose::Jwks;
@@ -21,6 +20,7 @@ use ordo_identity_service::config::*;
 use ordo_identity_service::people::{self, Actor};
 use ordo_identity_service::sessions::{self, NewSession, Opened, SessionKind};
 use ordo_identity_service::{BootOptions, IdentityConfig, IdentityError, Service};
+use ordo_pool::PoolConfig;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -48,8 +48,8 @@ pub fn url_for(db: &str) -> String {
 pub async fn fresh_db(name: &str) -> String {
     let db = format!("ordo_identity_t_{}", name.replace('-', "_"));
     let c = cluster();
-    ordo_exec::drop_database(&c, &db).await.expect("drop");
-    ordo_exec::create_database(&c, &db).await.expect("create");
+    ordo_pool::drop_database(&c, &db).await.expect("drop");
+    ordo_pool::create_database(&c, &db).await.expect("create");
     url_for(&db)
 }
 

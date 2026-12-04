@@ -17,7 +17,7 @@
 //! An end found on use is written to the session and to the audit log
 //! before the refusal answers.
 
-use ordo_exec::{sql_lit, Pool, TxConn};
+use ordo_pool::{sql_lit, Pool, TxConn};
 
 use crate::audit::{self, Entry};
 use crate::error::{IdentityError, SessionEnd};

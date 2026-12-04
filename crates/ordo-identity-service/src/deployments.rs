@@ -42,10 +42,10 @@
 //! table of this service does. The registered handle is `handle` in
 //! `deployments` and `target` in `deployment_members` and `invites`.
 
-use ordo_exec::{sql_lit, Pool, TxConn};
 pub use ordo_identity::deployment_token::ROLE_ADMIN;
 use ordo_identity::origin::Origin;
 use ordo_identity::webauthn::{b64url_decode, b64url_encode};
+use ordo_pool::{sql_lit, Pool, TxConn};
 use serde_json::{json, Value};
 
 use crate::audit::{self, Entry};
@@ -423,7 +423,7 @@ pub fn redirect_allowed(listed: &[String], asked: &str) -> bool {
     listed.contains(&text)
 }
 
-fn row(r: &ordo_exec::TextRow) -> Registered {
+fn row(r: &ordo_pool::TextRow) -> Registered {
     let words = |i: usize| -> Vec<String> {
         text(r, i)
             .split(' ')

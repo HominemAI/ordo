@@ -9,9 +9,9 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use ordo_exec::dburl::{parse_database_url, same_database, DatabaseUrlError};
-use ordo_exec::PoolConfig;
 use ordo_identity::origin::Origin;
+use ordo_pool::dburl::{parse_database_url, same_database, DatabaseUrlError};
+use ordo_pool::PoolConfig;
 
 use crate::error::IdentityError;
 use crate::throttle::{Cidr, Proxy};

@@ -10,9 +10,9 @@
 //! `ordo login --touch`) the same redeem refreshes that session's touch and
 //! opens nothing new.
 
-use ordo_exec::{sql_lit, Pool};
 use ordo_identity::codes::mint_code;
 use ordo_identity::webauthn::{b64url_decode, b64url_encode};
+use ordo_pool::{sql_lit, Pool};
 use sha2::{Digest, Sha256};
 
 use crate::audit::{self, Entry};

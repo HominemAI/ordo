@@ -33,10 +33,10 @@ use std::sync::RwLock;
 
 use ed25519_dalek::SigningKey;
 use ordo_commandlog::Ed25519Signer;
-use ordo_exec::{sql_lit, Pool, TxConn};
 use ordo_identity::deployment_token::{key_id, public_jwk};
 use ordo_identity::sealing::SealingKey;
 use ordo_identity::webauthn::b64url_encode;
+use ordo_pool::{sql_lit, Pool, TxConn};
 use serde_json::{json, Value};
 
 use crate::audit::{self, Entry};

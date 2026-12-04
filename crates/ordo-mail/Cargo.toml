@@ -7,14 +7,14 @@ license.workspace = true
 # The mail channel: the SMTP and API mailers, the outbox, the composers and
 # the send pass. It was `ordo_host::mail` until 2026-12-02, the first unit
 # split out of `ordo-host` (`docs/plan-host-split.md`). It must never depend
-# on `ordo-host`; what it needs from the host comes through `ordo-exec`.
+# on `ordo-host`; what it needs from the host comes through `ordo-pool`.
 
 [package.metadata.ordo]
 layer = "service"
 
 [dependencies]
 ordo-egress = { path = "../ordo-egress" }
-ordo-exec = { path = "../ordo-exec" }
+ordo-pool = { path = "../ordo-pool" }
 ordo-fault = { path = "../ordo-fault" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }

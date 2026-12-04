@@ -20,8 +20,8 @@ path = "src/main.rs"
 axum = "0.8"
 # The database client and its one typed error (`PoolError`), opened with
 # `Pool::connect_own` so this database gets none of a deployment's tables.
-# Also the one reader of a database URL (`ordo_exec::dburl`).
-ordo-exec = { path = "../ordo-exec" }
+# Also the one reader of a database URL (`ordo_pool::dburl`).
+ordo-pool = { path = "../ordo-pool" }
 ordo-fault = { path = "../ordo-fault" }
 ordo-env = { path = "../ordo-env" }
 # The deployment token's claims, signer and verifier, the sealing key file,

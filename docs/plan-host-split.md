@@ -436,7 +436,13 @@ now is its own crate, layer `language`, below `ordo-exec`.
   resolve.
 - Lines: `ordo-exec/src` 40,977 before, 33,331 after (28 files).
   `ordo-pool/src`: 7,790 in 19 files.
-- Dropped `ordo-exec`: see the second commit's note below.
+- **Dropped `ordo-exec`** (second commit): `ordo-mail` and
+  `ordo-identity-service` name `ordo_pool::` and depend on it alone.
+  `ordo-identity-service` still reaches `ordo-exec` in tests, through
+  its dev-dependency `ordo-console`.
+- **Kept `ordo-exec`**: `ordo-console` names `registry::active_version`
+  and `route::SinglePool`, which are the executor's. `ordo-egress`
+  never depended on it (its manifest forbids it); only its docs name it.
 
 ## Where this stands, 2026-12-03 (read this first in a new session)
 

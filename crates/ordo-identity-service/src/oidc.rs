@@ -61,11 +61,11 @@
 use std::collections::HashMap;
 
 use ed25519_dalek::Signer as _;
-use ordo_exec::sql_lit;
 use ordo_identity::federation::{form_encode, percent, percent_decode};
 use ordo_identity::origin::plain_url_text;
 use ordo_identity::peer_token;
 use ordo_identity::webauthn::b64url_encode;
+use ordo_pool::sql_lit;
 use serde_json::{json, Value};
 
 use crate::audit::{self, Entry};
@@ -494,7 +494,7 @@ impl Service {
 /// Delete the codes no exchange can spend: used ones and expired ones.
 /// Run on the minute tick, so the table holds about a minute of sign-ins.
 pub async fn sweep_codes(
-    pool: &ordo_exec::Pool,
+    pool: &ordo_pool::Pool,
     handle: &str,
     now: u64,
 ) -> Result<u64, IdentityError> {

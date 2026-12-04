@@ -48,11 +48,20 @@ export function listed(json) {
   return out;
 }
 
+/**
+ * Seconds a test costs beyond its own measured time: nextest starts a
+ * process per test. Measured 2026-12-04 on the `rest` shards, planned at
+ * 785 s of test time each: the one with 1,424 tests ran 364 s, the one
+ * with 519 ran 224 s, on 4 threads. That is about 0.6 s per test that the
+ * timings do not show. Without it, a shard of many short tests runs long.
+ */
+export const PER_TEST_OVERHEAD = 0.5;
+
 /** Shard index (0-based) for each test, longest first onto the least loaded. */
 export function plan(tests, timings, n) {
   const known = tests.map((t) => timings[`${t.binary} ${t.test}`]).filter((x) => typeof x === 'number').sort((a, b) => a - b);
   const median = known.length ? known[Math.floor(known.length / 2)] : 1;
-  const time = (t) => timings[`${t.binary} ${t.test}`] ?? median;
+  const time = (t) => (timings[`${t.binary} ${t.test}`] ?? median) + PER_TEST_OVERHEAD;
   const order = [...tests].sort((a, b) => time(b) - time(a) || `${a.binary} ${a.test}`.localeCompare(`${b.binary} ${b.test}`));
   const load = Array(n).fill(0);
   const shards = Array.from({ length: n }, () => []);
@@ -78,7 +87,7 @@ export function planFiles(files, timings, n, pkg = 'ordo-host') {
   for (const [key, secs] of Object.entries(timings)) {
     if (typeof secs !== 'number') continue;
     const binary = key.slice(0, key.indexOf(' '));
-    if (binary.startsWith(`${pkg}::`)) total.set(binary.slice(pkg.length + 2), (total.get(binary.slice(pkg.length + 2)) ?? 0) + secs);
+    if (binary.startsWith(`${pkg}::`)) total.set(binary.slice(pkg.length + 2), (total.get(binary.slice(pkg.length + 2)) ?? 0) + secs + PER_TEST_OVERHEAD);
   }
   const known = files.map((f) => total.get(f)).filter((x) => typeof x === 'number').sort((a, b) => a - b);
   const median = known.length ? known[Math.floor(known.length / 2)] : 1;

@@ -563,7 +563,8 @@ console.log('ok   testFilter');
   const { shards, load } = plan(tests, { 'h::a x': 2, 'h::a y': 3, 'h::b long': 10 }, 2);
   // Longest first onto the least loaded; a test with no timing counts as the median (3).
   assert.deepEqual(shards.map((s) => s.map((x) => `${x.binary} ${x.test}`)), [['h::b long'], ['h::a y', 'h::c new', 'h::a x']]);
-  assert.deepEqual(load, [10, 8]);
+  // Each test also counts PER_TEST_OVERHEAD (0.5 s): a process per test.
+  assert.deepEqual(load, [10.5, 9.5]);
   // Every test on exactly one shard.
   assert.equal(shards.flat().length, tests.length);
   assert.equal(filterset(shards[0], tests), 'binary_id(h::b)');
@@ -579,7 +580,7 @@ console.log('ok   testFilter');
   // By file: a file's time is the sum of its tests; no timing counts as the median file.
   const byFile = planFiles(['a', 'b', 'c', 'd'], { 'ordo-host::a x': 2, 'ordo-host::a y': 3, 'ordo-host::b long': 10, 'ordo-exec::a z': 99 }, 2);
   assert.deepEqual(byFile.shards, [['b', 'd'], ['a', 'c']]);
-  assert.deepEqual(byFile.load, [20, 15]);
+  assert.deepEqual(byFile.load, [21, 16.5]);
   assert.equal(byFile.shards.flat().length, 4);
   // The plan is over the files the change's filter reaches.
   const all = ['a', 'b', 'notes_app'];

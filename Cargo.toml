@@ -25,6 +25,7 @@ members = [
   "crates/ordo-exec",
   "crates/ordo-mail",
   "crates/ordo-evolution",
+  "crates/ordo-metrics",
   "crates/ordo-gen",
   "crates/ordo-host",
   "crates/ordo-verify-proof",

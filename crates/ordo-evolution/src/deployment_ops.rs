@@ -9,14 +9,9 @@ use ordo_api::{ErrorCode, ExecError};
 use ordo_exec::clock::now_secs;
 use ordo_exec::Pool;
 
-/// The version hash platform ops carry.
-///
-/// Not a content hash of anything, because there is no artifact to hash: a
-/// platform op's behaviour is this binary's, not a deployed program's. The
-/// word is deliberately not a version *number* — a caller comparing two
-/// deployments' `callersOf` is comparing binaries, and a fake semver would
-/// invite them to think otherwise.
-pub const PLATFORM_VERSION: &str = "platform";
+/// The version hash platform ops carry; it lives in `ordo-api` beside
+/// `OpSpec` so a crate below evolution (`ordo-metrics`) can name it.
+pub use ordo_api::PLATFORM_VERSION;
 
 /// **This node, as it serves tenants**: the live state a move, a rollback
 /// or a prune touches so this node takes a change at once rather than on

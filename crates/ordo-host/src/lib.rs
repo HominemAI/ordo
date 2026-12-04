@@ -62,7 +62,6 @@ pub mod consent;
 pub mod console_keys;
 pub mod consumer_grants;
 pub mod credential_ops;
-pub mod decrypt_seen;
 pub mod delegable;
 pub mod delegation;
 pub mod deploy;
@@ -82,9 +81,6 @@ pub mod invite_ops;
 pub mod link_password;
 pub mod mail;
 pub mod member_ops;
-pub mod metrics;
-pub mod node_status;
-pub mod observed_cost;
 pub mod own_download;
 pub mod pause;
 pub mod peer_client;
@@ -162,6 +158,10 @@ pub use ordo_evolution::{
     schema_apply, step_door, tenant_builds, tenants, version_removal, versions, versions_diff,
     window_ops, windows,
 };
+
+// Observability is the crate `ordo-metrics` (plan-host-split.md,
+// "Observability"); the old paths stay so no caller changes.
+pub use ordo_metrics::{decrypt_seen, metrics, node_status, observed_cost};
 
 pub use ordo_evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,

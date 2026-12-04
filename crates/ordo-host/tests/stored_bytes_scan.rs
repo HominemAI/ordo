@@ -56,6 +56,7 @@ fn sources() -> Vec<(String, String)> {
     let mut stack: Vec<PathBuf> = vec![
         crates.join("ordo-host/src"),
         crates.join("ordo-evolution/src"),
+        crates.join("ordo-metrics/src"),
         crates.join("ordo-api/src"),
     ];
     while let Some(dir) = stack.pop() {

@@ -102,7 +102,7 @@ pub struct ObservedCost {
     pub errors: u64,
     /// Of those, the ones the server answered with a 5xx: the server
     /// failed, not the caller. A rollout's health reads these
-    /// (`crate::rollout_strategies`).
+    /// (`ordo_evolution::rollout_strategies`).
     pub faults: u64,
     /// Summed wall time, in microseconds.
     pub total_micros: u64,
@@ -347,7 +347,7 @@ fn escape(v: &str) -> String {
 pub fn specs() -> Vec<OpSpec> {
     vec![OpSpec {
         name: OBSERVED_COST.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: ordo_api::PLATFORM_VERSION.to_string(),
         kind: OpKind::Read,
         params: vec![
             ParamSpec {

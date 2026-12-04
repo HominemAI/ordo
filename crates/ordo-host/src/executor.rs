@@ -9,7 +9,6 @@ use ordo_api::{
     ParamTy, ReplayLease,
 };
 use ordo_conformance::Pg;
-use ordo_fault::Faulty;
 
 #[cfg(doc)]
 use crate::deploy;
@@ -276,12 +275,6 @@ pub fn classify(e: String) -> ExecError {
     match ordo_api::ErrorCode::from_class(class).filter(|c| c.executor_raisable()) {
         Some(code) => ExecError::new(code, rest.trim()),
         None => ExecError::internal(e),
-    }
-}
-
-impl Faulty for spaces::SpaceRefusal {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.class()
     }
 }
 

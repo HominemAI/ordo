@@ -128,7 +128,7 @@ async fn harness(db: &str, allow_temporary: bool) -> Harness {
     .with_revocations(revocations.clone());
     let access = Arc::new(SwappableAccess::new(door));
 
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "credential-reset-test",
         f.clone(),
         ordo_exec::Executor {

@@ -69,7 +69,7 @@
 //!
 //! # What "unprovisioned" is refused by
 //!
-//! Custody. [`crate::provision`] mints a space's keys before it writes a
+//! Custody. `provision` mints a space's keys before it writes a
 //! row, so a space with no SMK is a space nothing has ever provisioned, and
 //! resolving one is refused rather than served on a chain and a fixture
 //! minted out of a header. The door refuses first in every ordinary case
@@ -249,6 +249,12 @@ impl SpaceRefusal {
     }
 }
 
+impl ordo_fault::Faulty for SpaceRefusal {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        self.class()
+    }
+}
+
 /// What asking the continuity question about one space found (17aa).
 ///
 /// The same answer whether the question was asked at boot
@@ -391,7 +397,7 @@ pub struct Spaces {
     quarantined: Mutex<BTreeMap<String, String>>,
     /// **The spaces held closed because their database is behind** (25i):
     /// the subset of [`Self::quarantined`] the catch-up
-    /// ([`crate::tenant_forward`]) works from. Written where the schema
+    /// (`tenant_forward`) works from. Written where the schema
     /// comparison answers "behind" and cleared with the quarantine, so
     /// nothing else has to be walked to find them.
     behind: Mutex<BTreeSet<String>>,
@@ -405,7 +411,7 @@ pub struct Spaces {
     checks: AtomicUsize,
     /// **The tenants this deployment holds paused, and how** (27ar).
     ///
-    /// Read on every op call by the pause gate (`crate::pause::gate`), so it
+    /// Read on every op call by the pause gate (`pause::gate`), so it
     /// is memory and never a query. Loaded from the registry at boot,
     /// written here at once by a pause or resume on this replica, and
     /// reloaded from the registry when another replica announces one and on
@@ -882,12 +888,15 @@ impl Spaces {
         if let Some(ok) = self.ahead.lock().expect("ahead cache").get(&key) {
             return *ok;
         }
-        let Ok(plans) = crate::evolve::Plans::on(self.witness.pool()).all().await else {
+        let Ok(plans) = ordo_evolution::evolve::Plans::on(self.witness.pool())
+            .all()
+            .await
+        else {
             return false;
         };
         let ok = plans
             .iter()
-            .any(|p| p.from == serving && p.to == at && crate::evolve::reindex_only(p));
+            .any(|p| p.from == serving && p.to == at && ordo_evolution::evolve::reindex_only(p));
         self.ahead.lock().expect("ahead cache").insert(key, ok);
         ok
     }
@@ -1203,12 +1212,12 @@ impl Spaces {
     /// restore, or a catch-up, and forward again by a rollout. Whatever
     /// moved it, the node trades the kept index in here before it serves
     /// the tenant on the version that declares its normalization
-    /// ([`crate::schema_apply::restore_kept_indexes`]), so `==` finds every
+    /// ([`ordo_evolution::schema_apply::restore_kept_indexes`]), so `==` finds every
     /// row. Asked once per `(space, version, epoch)`: every pin move raises
     /// the epoch.
     ///
     /// The deployment's own database is traded by the activation
-    /// (`crate::apply_op`), which every space there follows. A tenant there
+    /// (`apply_op`), which every space there follows. A tenant there
     /// pinned to a version whose normalization only the kept index holds is
     /// refused, naming the fix: trading it would take the index from every
     /// other space there. A database
@@ -1234,14 +1243,14 @@ impl Spaces {
         let schema = &live.fixture.schema;
         // A read that failed is the database's fault, told as one: a full
         // pool answers busy, as every other read here does (25z).
-        let due = crate::schema_apply::kept_indexes_due(pool, schema)
+        let due = ordo_evolution::schema_apply::kept_indexes_due(pool, schema)
             .await
             .map_err(|e| SpaceRefusal::Unroutable {
                 space: space.to_string(),
                 reason: format!("its kept blind indexes could not be read: {e}"),
                 class: e.class(),
             })?;
-        if crate::dual_writes::same_database(pool, control) {
+        if ordo_evolution::dual_writes::same_database(pool, control) {
             if let Some(k) = due.first() {
                 return Err(unfit(kept_on_shared(
                     &k.entity,
@@ -1255,9 +1264,10 @@ impl Spaces {
                 .await
                 .map_err(unfit)?;
             let fence = epoch.map(|e| (space, e));
-            let traded = crate::schema_apply::restore_kept_indexes(pool, schema, None, fence)
-                .await
-                .map_err(unfit)?;
+            let traded =
+                ordo_evolution::schema_apply::restore_kept_indexes(pool, schema, None, fence)
+                    .await
+                    .map_err(unfit)?;
             if !traded.is_empty() {
                 println!(
                     "space {space}: the blind index kept for version {} traded in on its \
@@ -1286,7 +1296,7 @@ impl Spaces {
             Err(e) => return Err(format!("the tenant databases could not be read: {e}")),
         };
         let c = pool.config();
-        let v = crate::versions::Versions::on(control);
+        let v = ordo_evolution::versions::Versions::on(control);
         for (other, a) in all {
             if other.0 == space || a.host != c.host || a.port != c.port || a.db != c.db {
                 continue;
@@ -1341,24 +1351,26 @@ impl Spaces {
         self.forget_shape(space);
         // The tenant's move with dual writes rides its pin (increment 11a):
         // read first, so a write under the new pin carries its overlay.
-        match crate::versions::Versions::on(self.witness.pool())
+        match ordo_evolution::versions::Versions::on(self.witness.pool())
             .dual_move(space)
             .await
         {
-            Ok(m) => self
-                .deployment
-                .set_move(space, m.as_ref().and_then(crate::dual_writes::overlays_of)),
+            Ok(m) => self.deployment.set_move(
+                space,
+                m.as_ref()
+                    .and_then(ordo_evolution::dual_writes::overlays_of),
+            ),
             Err(e) => eprintln!("space {space}: its move could not be read again ({e})"),
         }
-        match crate::grant_kills::read_all(self.witness.pool()).await {
+        match ordo_evolution::grant_kills::read_all(self.witness.pool()).await {
             Ok(k) => self.deployment.set_grant_kills(k),
             Err(e) => eprintln!("space {space}: the grants moves killed were not read ({e})"),
         }
-        match crate::versions::Versions::on(self.witness.pool())
+        match ordo_evolution::versions::Versions::on(self.witness.pool())
             .pin_of(space)
             .await
         {
-            Ok(Some(crate::versions::Pin {
+            Ok(Some(ordo_evolution::versions::Pin {
                 version: Some(v),
                 epoch,
             })) => self.deployment.note_pin(space, &v, epoch, 0),
@@ -1412,7 +1424,7 @@ fn serving_log() -> WriteLog {
     )
 }
 
-impl crate::deployment_ops::ServingNode for Spaces {
+impl ordo_evolution::deployment_ops::ServingNode for Spaces {
     fn serves(&self, space: &str) -> bool {
         self.deployment().for_space(space).is_ok()
     }
@@ -1433,7 +1445,7 @@ impl crate::deployment_ops::ServingNode for Spaces {
 /// pinned, on `version`: only B10's kept index holds `version`'s
 /// normalization of `entity.field` there, and the activation trades it
 /// for every space at once.
-pub(crate) fn kept_on_shared(entity: &str, field: &str, version: &str, space: &str) -> String {
+pub fn kept_on_shared(entity: &str, field: &str, version: &str, space: &str) -> String {
     format!(
         "`{entity}.{field}` on the deployment's own database is indexed under the active \
          version's normalization; version `{version}` reads the index kept beside it, which \

@@ -117,7 +117,7 @@ async fn dev(stem: &str, routed: bool) -> Dev {
         f.keys = keys.clone();
         f
     });
-    let serving = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let serving = ordo_host::platform_ops::pinned_with_platform_ops(
         "0.1.0",
         f.clone(),
         ordo_exec::Executor {

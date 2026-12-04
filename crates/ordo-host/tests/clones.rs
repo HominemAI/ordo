@@ -318,7 +318,7 @@ async fn serve(
         .await
         .expect("registry")
         .expect("an active version");
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         serving,
         f.clone(),
         ordo_exec::Executor {
@@ -1694,7 +1694,7 @@ async fn a_tenant_with_its_own_database_is_cloned_onto_one_staging_makes() {
         f.keys = p.staging_keys.clone();
         f
     });
-    let serving = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let serving = ordo_host::platform_ops::pinned_with_platform_ops(
         "0.1.0",
         f.clone(),
         ordo_exec::Executor {

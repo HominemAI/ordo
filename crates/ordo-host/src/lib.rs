@@ -53,7 +53,6 @@ pub mod blob;
 pub mod bucket_ops;
 pub mod delegable;
 pub mod delegation;
-pub mod deploy;
 pub mod deployment_access;
 pub mod direct_uses;
 pub mod directory;
@@ -65,13 +64,11 @@ pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
 pub mod grants;
-pub mod invalidation;
 pub mod link_password;
 pub mod mail;
 mod member_access;
 pub mod own_download;
 pub mod pause;
-pub mod pause_state;
 pub mod peer_door;
 pub mod peer_ops;
 pub mod platform_ops;
@@ -91,13 +88,11 @@ pub mod secrets;
 pub mod security_key;
 pub mod serve;
 pub mod settings;
-pub mod shape;
 pub mod share_accept;
 pub mod share_links;
 pub mod share_ops;
 pub mod signin_ops;
 pub mod sinks;
-pub mod spaces;
 pub mod supervisor;
 pub mod tenant_erased;
 pub mod tenant_forward;
@@ -158,6 +153,11 @@ pub use ordo_peer::{consumer_grants, peer_client, peer_key, peer_reads, peer_set
 // "Security stream"); the old paths stay so no caller changes.
 // `tightened` stays here: it builds the boot's refusal.
 pub use ordo_secstream::{attest, attest_ops, attestdrain, boot_record, secdrain, security_record};
+
+// What a replica holds of its deployment is the crate
+// `ordo-deployment-core` (owner, 2026-12-04, board `deployment-core-crate`;
+// plan-host-split.md); the old paths stay so no caller changes.
+pub use ordo_deployment_core::{deploy, invalidation, pause_state, shape, spaces};
 
 // The durable replay cache is part of `ordo-exec`, with op writes (owner,
 // 2026-12-04); the old path stays so no caller changes.
@@ -239,7 +239,6 @@ pub use executor::{
 };
 pub use member_access::MemberAccess;
 pub use ordo_api::op_store_unavailable;
-pub(crate) use ordo_evolution::catalog::collect_entities;
 pub use ordo_evolution::catalog::{catalog, catalog_for, catalog_prose, interface_for};
 pub use ordo_fault::Faulty;
 

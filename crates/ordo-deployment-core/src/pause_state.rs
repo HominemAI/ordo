@@ -4,8 +4,8 @@
 //! ops still answer on a paused tenant, and the ops that pause and resume,
 //! are a layer above (`pause`).
 
-use crate::tenants::{self, PAUSED_BY_DEPLOYMENT, PAUSE_NOTES};
 use ordo_api::{ErrorCode, ExecError};
+use ordo_evolution::tenants::{self, PAUSED_BY_DEPLOYMENT, PAUSE_NOTES};
 
 /// One paused tenant, as every replica holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -86,7 +86,7 @@ async fn harness(db: &str, tweak: impl FnOnce(&mut AccessEngine)) -> Harness {
     tweak(&mut engine);
     let engine = Arc::new(engine);
 
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "callers-of-test",
         f.clone(),
         ordo_exec::Executor {
@@ -536,7 +536,7 @@ async fn a_program_may_not_register_a_platform_op_name() {
     let mut colliding = platform_ops::specs();
     colliding[0].name = "openTasks".to_string();
 
-    let refused = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let refused = ordo_host::platform_ops::pinned_with_platform_ops(
         "collide",
         f.clone(),
         ordo_exec::Executor {

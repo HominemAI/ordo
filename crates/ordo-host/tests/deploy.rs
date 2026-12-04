@@ -233,9 +233,11 @@ async fn platform_ops_survive_a_swap_and_a_colliding_version_is_refused() {
     };
 
     // The real platform list: a swap keeps it.
-    let node =
-        Deployment::boot_with_platform_ops(load(one.version.clone()).await, platform_ops::specs())
-            .expect("the wide program compiles no reserved name");
+    let node = platform_ops::boot_with_platform_ops(
+        load(one.version.clone()).await,
+        platform_ops::specs(),
+    )
+    .expect("the wide program compiles no reserved name");
     assert!(node.get(platform_ops::CALLERS_OF).is_some());
     assert!(matches!(
         node.swap(load(two.version.clone()).await),
@@ -250,7 +252,7 @@ async fn platform_ops_survive_a_swap_and_a_colliding_version_is_refused() {
     // A platform list that the second version collides with.
     let mut colliding = platform_ops::specs();
     colliding[0].name = "newestOrgs".to_string();
-    let node = Deployment::boot_with_platform_ops(load(one.version.clone()).await, colliding)
+    let node = platform_ops::boot_with_platform_ops(load(one.version.clone()).await, colliding)
         .expect("the first version does not compile `newestOrgs`");
     match node.swap(load(two.version.clone()).await) {
         deploy::Swapped::Refused(why) => assert!(why.contains("newestOrgs"), "{why}"),

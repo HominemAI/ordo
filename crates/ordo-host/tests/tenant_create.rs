@@ -177,7 +177,7 @@ async fn harness_full(
 
     let engine = Arc::new(engine(&f));
     let engine_for_harness = engine.clone();
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "tenant-create-test",
         f.clone(),
         ordo_exec::Executor {

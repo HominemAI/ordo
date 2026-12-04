@@ -127,7 +127,7 @@ async fn harness(db: &str) -> Harness {
 
     let engine = Arc::new(ordo_host::deployment_engine(&f, &pg).expect("engine"));
 
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "sharing-test",
         f.clone(),
         ordo_exec::Executor {

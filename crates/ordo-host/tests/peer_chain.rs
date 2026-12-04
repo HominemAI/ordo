@@ -526,7 +526,7 @@ impl Node {
             registry,
             now.clone(),
         ));
-        let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+        let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
             me,
             f.clone(),
             executor_for(&f, &pool),

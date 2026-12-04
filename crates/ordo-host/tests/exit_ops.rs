@@ -113,7 +113,7 @@ async fn harness_full(db: &str, blob_dir: Option<&std::path::Path>, identities: 
         .expect("activate");
 
     let engine = Arc::new(ordo_host::deployment_engine(&f, &pg).expect("engine"));
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "exit-ops-test",
         f.clone(),
         ordo_exec::Executor {
@@ -731,7 +731,7 @@ async fn an_unwired_exit_op_refuses_rather_than_answering_partially() {
     let f = Arc::new(Fixture::load().expect("fixture"));
     let engine = h.engine.clone();
     let grants = Arc::new(PgGrantRegistry::new(h.pool.clone()));
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "exit-ops-unwired",
         f.clone(),
         ordo_exec::Executor {

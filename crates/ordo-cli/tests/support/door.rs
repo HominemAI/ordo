@@ -95,7 +95,7 @@ pub async fn serve(target_db: &str) -> std::net::SocketAddr {
             .expect("engine"),
     );
 
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "wire-apply-test",
         f.clone(),
         ordo_exec::Executor {

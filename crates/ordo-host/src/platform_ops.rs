@@ -168,36 +168,36 @@ pub fn catalogue() -> PlatformCatalogue {
     }
 }
 
-/// The deployment's constructors that serve platform ops, each handing in
-/// this build's [`catalogue`].
-impl Deployment {
-    /// [`Deployment::boot_serving`] with this build's catalogue.
-    pub fn boot_with_platform_ops(
-        verified: Verified,
-        platform: Vec<ordo_api::OpSpec>,
-    ) -> Result<Arc<Deployment>, LoadRefusal> {
-        Deployment::boot_serving(verified, platform, catalogue())
-    }
+// The deployment's constructors that serve platform ops, each handing in
+// this build's [`catalogue`]. Free functions: `Deployment` is
+// `ordo-deployment-core`'s type, so the host cannot add methods to it.
 
-    /// [`Deployment::empty_serving`] with this build's catalogue.
-    pub fn empty_with_platform_ops(
-        space: ordo_crypto::SpaceId,
-        pool: ordo_exec::Pool,
-        keys: Arc<dyn ordo_crypto::KeyProvider>,
-        platform: Vec<ordo_api::OpSpec>,
-    ) -> Result<Arc<Deployment>, LoadRefusal> {
-        Deployment::empty_serving(space, pool, keys, platform, catalogue())
-    }
+/// [`Deployment::boot_serving`] with this build's catalogue.
+pub fn boot_with_platform_ops(
+    verified: Verified,
+    platform: Vec<ordo_api::OpSpec>,
+) -> Result<Arc<Deployment>, LoadRefusal> {
+    Deployment::boot_serving(verified, platform, catalogue())
+}
 
-    /// [`Deployment::pinned_serving`] with this build's catalogue.
-    pub fn pinned_with_platform_ops(
-        version: impl Into<String>,
-        fixture: Arc<ordo_conformance::Fixture>,
-        exec: ordo_exec::Executor,
-        platform: Vec<ordo_api::OpSpec>,
-    ) -> Result<Arc<Deployment>, LoadRefusal> {
-        Deployment::pinned_serving(version, fixture, exec, platform, catalogue())
-    }
+/// [`Deployment::empty_serving`] with this build's catalogue.
+pub fn empty_with_platform_ops(
+    space: ordo_crypto::SpaceId,
+    pool: ordo_exec::Pool,
+    keys: Arc<dyn ordo_crypto::KeyProvider>,
+    platform: Vec<ordo_api::OpSpec>,
+) -> Result<Arc<Deployment>, LoadRefusal> {
+    Deployment::empty_serving(space, pool, keys, platform, catalogue())
+}
+
+/// [`Deployment::pinned_serving`] with this build's catalogue.
+pub fn pinned_with_platform_ops(
+    version: impl Into<String>,
+    fixture: Arc<ordo_conformance::Fixture>,
+    exec: ordo_exec::Executor,
+    platform: Vec<ordo_api::OpSpec>,
+) -> Result<Arc<Deployment>, LoadRefusal> {
+    Deployment::pinned_serving(version, fixture, exec, platform, catalogue())
 }
 
 /// `std.space.callersOf($op: text)` — every principal currently able to call

@@ -1,0 +1,42 @@
+[package]
+name = "ordo-deployment-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# What a replica holds of its deployment: the loaded versions of the
+# deployment's program, which space is on which, and the routing of a call
+# to its space, database and version. It was `ordo_host::{deploy, shape,
+# spaces, invalidation, pause_state}` until 2026-12-04 (owner, board
+# `deployment-core-crate`; `docs/plan-host-split.md`, "The crate
+# `ordo-deployment-core`"). It does not run ops: the engine is `ordo-exec`
+# and the door's adapter (`executor`, `refine_call`) stays in the host. It
+# must never depend on `ordo-host` or `ordo-signin`.
+
+[package.metadata.ordo]
+layer = "service"
+
+[dependencies]
+futures = "0.3"
+# The load gate's probe nonce (`shape`).
+getrandom = "0.2"
+ordo-api = { path = "../ordo-api" }
+ordo-commandlog = { path = "../ordo-commandlog" }
+ordo-conformance = { path = "../ordo-conformance" }
+ordo-crypto = { path = "../ordo-crypto" }
+ordo-evolution = { path = "../ordo-evolution" }
+ordo-exec = { path = "../ordo-exec" }
+# `SpaceRefusal` is classed by `ordo_fault::Faulty`, beside the type.
+ordo-fault = { path = "../ordo-fault" }
+ordo-identity = { path = "../ordo-identity" }
+# The invalidation bus's counters (`metrics::Metrics`).
+ordo-metrics = { path = "../ordo-metrics" }
+ordo-plan = { path = "../ordo-plan" }
+ordo-schema = { path = "../ordo-schema" }
+ordo-sema = { path = "../ordo-sema" }
+ordo-syntax = { path = "../ordo-syntax" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

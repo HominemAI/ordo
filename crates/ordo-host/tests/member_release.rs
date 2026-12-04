@@ -101,7 +101,7 @@ async fn harness_named(db: &str, rule: &str, left_name: Option<&str>) -> Harness
     );
     let access = Arc::new(SwappableAccess::new(door));
 
-    let deployment = ordo_host::deploy::Deployment::pinned_with_platform_ops(
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "member-release-test",
         f.clone(),
         ordo_exec::Executor {

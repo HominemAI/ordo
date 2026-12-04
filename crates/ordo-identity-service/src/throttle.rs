@@ -23,7 +23,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
-use ordo_exec::{sql_lit, Pool};
+use ordo_pool::{sql_lit, Pool};
 
 use crate::config::Limits;
 use crate::error::IdentityError;

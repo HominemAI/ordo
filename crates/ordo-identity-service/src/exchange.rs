@@ -55,13 +55,13 @@
 
 use std::collections::HashMap;
 
-use ordo_exec::sql_lit;
 use ordo_identity::jose::{self, Alg, Jwk, Jwks};
 use ordo_identity::peer_token::{
     self, ASSERTION_TYPE, CHAIN_PARAM, KIND_CLIENT, KIND_PERSON, TOKEN_TYPE_ACCESS_TOKEN,
     TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_JWT, TYP_AS_ITSELF, TYP_ON_BEHALF, TYP_SESSION,
 };
 use ordo_identity::webauthn::{b64url_decode, b64url_encode};
+use ordo_pool::sql_lit;
 use serde_json::{json, Map, Value};
 
 use crate::audit::{self, Entry};
@@ -649,7 +649,7 @@ fn issued(token: String, expires_in: u64) -> Value {
 /// Delete spent assertions' `jti`s once the assertion could no longer be
 /// taken anyway. Run on the minute tick.
 pub async fn sweep_assertions(
-    pool: &ordo_exec::Pool,
+    pool: &ordo_pool::Pool,
     handle: &str,
     now: u64,
 ) -> Result<u64, IdentityError> {

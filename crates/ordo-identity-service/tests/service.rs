@@ -3,7 +3,7 @@
 //! ends, people, sign-out, origins, and the audit chain.
 //!
 //! Each test makes its own database `ordo_identity_t_<name>` on the
-//! cluster `ordo_exec::PoolConfig::from_env` names, and a manual clock.
+//! cluster `ordo_pool::PoolConfig::from_env` names, and a manual clock.
 
 mod support;
 

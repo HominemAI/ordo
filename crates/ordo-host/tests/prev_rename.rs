@@ -28,6 +28,7 @@
 
 use ordo_conformance::Pg;
 use ordo_exec::overlay::{self, MoveOverlay};
+use ordo_exec::PoolOverlay;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::evolve::{self, EvolveRefusal};
 use ordo_host::schema_apply::{self as sa, Choices, Program};

@@ -72,60 +72,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{sql_lit, Pool, PoolError, TxConn};
 
-/// The durable chain and its signed checkpoints.
-///
-/// Created once at startup by [`crate::Pool::ensure_platform_tables`] for
-/// the same reason the other platform tables are: `CREATE TABLE IF NOT
-/// EXISTS` takes a lock even as a no-op, and running it inside an open
-/// transaction blocks every other transaction that runs the same guard.
-///
-/// `body` is the **canonical encoding** — the exact bytes the chain hashed,
-/// not a re-serialization of them. Storing anything else would mean the
-/// thing verified and the thing stored were two different artifacts, and
-/// the difference would be invisible until it mattered.
-///
-/// # `$checkpoints` is keyed by position **and head**
-///
-/// Ruled 2026-09-20 (`checkpoint-key`). A restore rewinds the chain and it
-/// grows again through positions an earlier checkpoint already holds, so one
-/// position can carry both an orphaned checkpoint, signed over history the
-/// restore discarded, and a current one signed over the history the chain
-/// holds now. Under `PRIMARY KEY ("space", "upto")` the second of those is
-/// dropped by the insert's `ON CONFLICT`, and the space has no current
-/// anchor until it writes past the orphan.
-///
-/// The change is **additive and idempotent**: the primary key is dropped if
-/// it is there and a unique index over the three columns is created if it is
-/// not, so a database created before the rule and one created after it end
-/// in the same shape and neither loses a row. Deleting the orphan instead is
-/// what a dishonest operator would do, and `plan-production-ops.md` rules it
-/// out by name.
-pub const COMMANDLOG_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$commandlog\" ( \
-  \"space\" text NOT NULL, \
-  \"idx\" bigint NOT NULL, \
-  \"correlation\" text NOT NULL, \
-  \"actor\" text NOT NULL, \
-  \"prev\" bytea NOT NULL, \
-  \"hash\" bytea NOT NULL, \
-  \"body\" bytea NOT NULL, \
-  PRIMARY KEY (\"space\", \"idx\") \
-); \
-CREATE UNIQUE INDEX IF NOT EXISTS \"$commandlog_correlation\" \
-  ON \"$commandlog\" (\"space\", \"correlation\"); \
-CREATE INDEX IF NOT EXISTS \"$commandlog_elsewhere\" \
-  ON \"$commandlog\" (\"correlation\"); \
-CREATE TABLE IF NOT EXISTS \"$checkpoints\" ( \
-  \"space\" text NOT NULL, \
-  \"upto\" bigint NOT NULL, \
-  \"head\" bytea NOT NULL, \
-  \"at\" bigint NOT NULL, \
-  \"key_id\" text NOT NULL, \
-  \"signature\" bytea NOT NULL \
-); \
-ALTER TABLE \"$checkpoints\" DROP CONSTRAINT IF EXISTS \"$checkpoints_pkey\"; \
-CREATE UNIQUE INDEX IF NOT EXISTS \"$checkpoints_position_head\" \
-  ON \"$checkpoints\" (\"space\", \"upto\", \"head\")";
+pub use ordo_pool::platform_ddl::COMMANDLOG_DDL;
 
 /// The advisory-lock namespace for chain append. Advisory lock space is
 /// global to the database, so every user of it must agree on a namespace or
@@ -195,7 +142,24 @@ fn store_err(e: PoolError) -> AppendError {
     AppendError::Store(e.to_string())
 }
 
-impl TxConn {
+/// The command log's statements on a transaction: appending a group to its
+/// space's chain and recording a checkpoint.
+///
+/// A trait because `TxConn` is `ordo_pool`'s and the chain is this crate's
+/// (2026-12-04). Callers bring it into scope (`use ordo_exec::CommandLogTx`).
+// The futures are only awaited through the one impl below, on a concrete
+// `TxConn`, so their `Send` is known at every call site and the lint's
+// concern (a generic caller cannot name it) does not arise.
+#[allow(async_fn_in_trait)]
+pub trait CommandLogTx {
+    /// Append a group to its space's chain inside this transaction, under
+    /// the per-space append lock. The steps are on the impl for `TxConn`.
+    async fn append_group(&self, group: &CommandGroup) -> Result<ChainedGroup, AppendError>;
+    /// Record a signed checkpoint in this transaction.
+    async fn put_checkpoint(&self, cp: &Checkpoint) -> Result<(), PoolError>;
+}
+
+impl CommandLogTx for TxConn {
     /// Append a group to its space's chain **inside this transaction**,
     /// under the per-space append lock.
     ///
@@ -212,7 +176,7 @@ impl TxConn {
     /// 4. **Refuse a duplicate correlation**, scoped to this space.
     /// 5. **Hash and insert.** The insert is one of the caller's own
     ///    statements, so it commits with the effect or not at all.
-    pub async fn append_group(&self, group: &CommandGroup) -> Result<ChainedGroup, AppendError> {
+    async fn append_group(&self, group: &CommandGroup) -> Result<ChainedGroup, AppendError> {
         let space = group.validate()?.clone();
 
         // (2) The serialization point. Blocking and transaction-scoped —
@@ -236,7 +200,7 @@ impl TxConn {
         // never waited for a lock, it failed to talk to a database, and
         // charging that to the append lock would make an outage look like
         // contention.
-        if let Some(obs) = self.pool.observer() {
+        if let Some(obs) = self.pool().observer() {
             obs.lock_wait(&space.0, waited.elapsed().as_secs_f64());
         }
         // Steps (3)–(5) are the critical section this crate owns and this
@@ -246,85 +210,15 @@ impl TxConn {
         // and a series that recorded only the successes would report the
         // section as narrower than it is exactly when something is wrong.
         let under_lock = std::time::Instant::now();
-        let appended = self.append_under_lock(&space, group).await;
-        if let Some(obs) = self.pool.observer() {
+        let appended = append_under_lock(self, &space, group).await;
+        if let Some(obs) = self.pool().observer() {
             obs.append_work(&space.0, under_lock.elapsed().as_secs_f64());
         }
         appended
     }
 
-    /// Steps 3–5 of [`TxConn::append_group`], with the lock already held.
-    ///
-    /// Split out for the timing span above and for nothing else: the order
-    /// of operations and every reason for it are documented on the caller,
-    /// which is where a reader looks.
-    async fn append_under_lock(
-        &self,
-        space: &SpaceId,
-        group: &CommandGroup,
-    ) -> Result<ChainedGroup, AppendError> {
-        // (3) The head, read under the lock.
-        let head = self
-            .rows(&format!(
-                "SELECT \"idx\", \"hash\" FROM \"$commandlog\" WHERE \"space\" = {} \
-                 ORDER BY \"idx\" DESC LIMIT 1",
-                sql_lit(&space.0)
-            ))
-            .await
-            .map_err(store_err)?;
-        let (next_idx, prev) = match head.first() {
-            Some(row) => {
-                let idx: i64 = row
-                    .first()
-                    .and_then(|c| c.as_deref())
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| AppendError::Store("chain head has no index".into()))?;
-                let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
-                    .ok_or_else(|| AppendError::Store("chain head has no hash".into()))?;
-                (idx + 1, hash)
-            }
-            None => (0, ChainHash::GENESIS),
-        };
-
-        // (4) `(space, correlation)` uniqueness — per space, never global.
-        let dup = self
-            .rows(&format!(
-                "SELECT 1 FROM \"$commandlog\" WHERE \"space\" = {} AND \"correlation\" = {}",
-                sql_lit(&space.0),
-                sql_lit(&group.correlation.0)
-            ))
-            .await
-            .map_err(store_err)?;
-        if !dup.is_empty() {
-            return Err(AppendError::DuplicateCorrelation(group.correlation.clone()));
-        }
-
-        // (5) Hash and insert.
-        let hash = hash_group(prev, group);
-        let body = encode_group(group);
-        self.rows(&format!(
-            "INSERT INTO \"$commandlog\" \
-             (\"space\", \"idx\", \"correlation\", \"actor\", \"prev\", \"hash\", \"body\") \
-             VALUES ({}, {next_idx}, {}, {}, {}, {}, {})",
-            sql_lit(&space.0),
-            sql_lit(&group.correlation.0),
-            sql_lit(&group.actor.to_string()),
-            bytea_lit(&prev.0),
-            bytea_lit(&hash.0),
-            bytea_lit(&body),
-        ))
-        .await
-        .map_err(store_err)?;
-
-        Ok(ChainedGroup {
-            group: group.clone(),
-            prev,
-            hash,
-        })
-    }
-
     /// Record a signed checkpoint in this transaction.
-    pub async fn put_checkpoint(&self, cp: &Checkpoint) -> Result<(), PoolError> {
+    async fn put_checkpoint(&self, cp: &Checkpoint) -> Result<(), PoolError> {
         self.rows(&format!(
             "INSERT INTO \"$checkpoints\" \
              (\"space\", \"upto\", \"head\", \"at\", \"key_id\", \"signature\") \
@@ -340,6 +234,76 @@ impl TxConn {
         .await
         .map(|_| ())
     }
+}
+
+/// Steps 3–5 of [`CommandLogTx::append_group`], with the lock already held.
+///
+/// Split out for the timing span above and for nothing else: the order
+/// of operations and every reason for it are documented on the caller,
+/// which is where a reader looks.
+async fn append_under_lock(
+    tx: &TxConn,
+    space: &SpaceId,
+    group: &CommandGroup,
+) -> Result<ChainedGroup, AppendError> {
+    // (3) The head, read under the lock.
+    let head = tx
+        .rows(&format!(
+            "SELECT \"idx\", \"hash\" FROM \"$commandlog\" WHERE \"space\" = {} \
+             ORDER BY \"idx\" DESC LIMIT 1",
+            sql_lit(&space.0)
+        ))
+        .await
+        .map_err(store_err)?;
+    let (next_idx, prev) = match head.first() {
+        Some(row) => {
+            let idx: i64 = row
+                .first()
+                .and_then(|c| c.as_deref())
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| AppendError::Store("chain head has no index".into()))?;
+            let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
+                .ok_or_else(|| AppendError::Store("chain head has no hash".into()))?;
+            (idx + 1, hash)
+        }
+        None => (0, ChainHash::GENESIS),
+    };
+
+    // (4) `(space, correlation)` uniqueness — per space, never global.
+    let dup = tx
+        .rows(&format!(
+            "SELECT 1 FROM \"$commandlog\" WHERE \"space\" = {} AND \"correlation\" = {}",
+            sql_lit(&space.0),
+            sql_lit(&group.correlation.0)
+        ))
+        .await
+        .map_err(store_err)?;
+    if !dup.is_empty() {
+        return Err(AppendError::DuplicateCorrelation(group.correlation.clone()));
+    }
+
+    // (5) Hash and insert.
+    let hash = hash_group(prev, group);
+    let body = encode_group(group);
+    tx.rows(&format!(
+        "INSERT INTO \"$commandlog\" \
+         (\"space\", \"idx\", \"correlation\", \"actor\", \"prev\", \"hash\", \"body\") \
+         VALUES ({}, {next_idx}, {}, {}, {}, {}, {})",
+        sql_lit(&space.0),
+        sql_lit(&group.correlation.0),
+        sql_lit(&group.actor.to_string()),
+        bytea_lit(&prev.0),
+        bytea_lit(&hash.0),
+        bytea_lit(&body),
+    ))
+    .await
+    .map_err(store_err)?;
+
+    Ok(ChainedGroup {
+        group: group.clone(),
+        prev,
+        hash,
+    })
 }
 
 /// The durable [`Store`].

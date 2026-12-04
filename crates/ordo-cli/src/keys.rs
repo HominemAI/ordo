@@ -56,6 +56,7 @@
 //! it would make the platform a participant in a recovery story the ruling
 //! deliberately leaves to the person whose data it is.
 
+use ordo_exec::SecurityLogTx;
 use std::path::{Path, PathBuf};
 
 use ordo_crypto::master;

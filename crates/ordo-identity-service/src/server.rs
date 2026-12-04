@@ -252,7 +252,7 @@ impl Service {
         let tx = pool.begin().await?;
         tx.rows(&format!(
             "SELECT pg_advisory_xact_lock(hashtext({}))",
-            ordo_exec::sql_lit(&format!("ordo-identity-first-start:{handle}"))
+            ordo_pool::sql_lit(&format!("ordo-identity-first-start:{handle}"))
         ))
         .await?;
         let live_admin = !tx
@@ -290,7 +290,7 @@ impl Service {
                 .rows(&format!(
                     "SELECT 1 FROM invites WHERE {} AND issued_by = {} LIMIT 1",
                     dep(handle),
-                    ordo_exec::sql_lit(FIRST_BOOT)
+                    ordo_pool::sql_lit(FIRST_BOOT)
                 ))
                 .await?
                 .is_empty();

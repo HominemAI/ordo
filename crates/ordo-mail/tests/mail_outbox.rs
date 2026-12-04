@@ -8,11 +8,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ordo_exec::{Pool, PoolConfig};
 use ordo_mail::{
     self as mail, Composer, Composers, MailAddress, MailError, MailJob, MailQueue, Mailer, Message,
     PgMailQueue, QueuedMail, SendPolicy,
 };
+use ordo_pool::{Pool, PoolConfig};
 
 /// The outbox counts through this seam; these tests read the rows, not the
 /// counts, so the counts go nowhere.
@@ -24,7 +24,7 @@ impl Metrics {
     }
 }
 
-impl ordo_exec::metrics::Counters for Metrics {
+impl ordo_pool::metrics::Counters for Metrics {
     fn incr(&self, _name: &str, _labels: &[(&str, &str)]) {}
 }
 

@@ -55,8 +55,8 @@
 //!
 //! This was `ordo_host::mail` until 2026-12-02 (`docs/plan-host-split.md`).
 //! It depends on nothing in `ordo-host`. What it needed from the host now
-//! comes through `ordo-exec`: [`ordo_exec::metrics::Counters`] for the
-//! counts and [`ordo_exec::sync_pg::SyncPg`] for the synchronous outbox. The
+//! comes through `ordo-exec`: [`ordo_pool::metrics::Counters`] for the
+//! counts and [`ordo_pool::sync_pg::SyncPg`] for the synchronous outbox. The
 //! host keeps the two parts that name its own types: the `mail.send` worker
 //! (its supervisor's `Worker`) and `boot_composers` (its composers).
 
@@ -68,10 +68,10 @@ use ordo_egress::smtp::{self, SmtpLogin, SmtpTls};
 use ordo_egress::{
     Allowlist, DenyList, FetchMethod, FetchRequest, HttpsUrl, Refusal, TlsRoots, DEFAULT_TIMEOUT,
 };
-use ordo_exec::metrics::Counters;
-use ordo_exec::sync_pg::{scrub, Source, SyncPg};
-use ordo_exec::{sql_lit, Pool, PoolError, TextRow};
 use ordo_fault::FaultClass;
+use ordo_pool::metrics::Counters;
+use ordo_pool::sync_pg::{scrub, Source, SyncPg};
+use ordo_pool::{sql_lit, Pool, PoolError, TextRow};
 
 /// Stand-ins for a mail relay and a mail API, for tests here and in
 /// `ordo-host`. Never in a deployment's build.
@@ -478,7 +478,7 @@ impl std::fmt::Display for MailError {
                 "unavailable: {detail}; asked to wait {retry_after_secs}s"
             ),
             MailError::Busy { .. } => {
-                write!(f, "unavailable: {}", ordo_exec::SATURATED_MESSAGE)
+                write!(f, "unavailable: {}", ordo_pool::SATURATED_MESSAGE)
             }
             MailError::Refused { detail, .. } => write!(f, "refused: {detail}"),
             MailError::Misconfigured { detail, .. } => write!(f, "misconfigured: {detail}"),

@@ -88,8 +88,8 @@ async fn console_post(
 async fn console(name: &str) -> Made {
     let db = format!("ordo_identity_t_console_{}", name.replace('-', "_"));
     let c = cluster();
-    ordo_exec::drop_database(&c, &db).await.expect("drop");
-    ordo_exec::create_database(&c, &db).await.expect("create");
+    ordo_pool::drop_database(&c, &db).await.expect("drop");
+    ordo_pool::create_database(&c, &db).await.expect("create");
     let url = url_for(&db);
     let dir = temp(&format!("console-{name}"));
     std::fs::create_dir_all(dir.join("page")).unwrap();
@@ -182,8 +182,8 @@ async fn console(name: &str) -> Made {
 /// A fingerprint of the console's owner tables, to prove the import wrote
 /// nothing there.
 async fn fingerprint(url: &str) -> Vec<String> {
-    let cfg = ordo_exec::dburl::parse_database_url(url, 1).unwrap();
-    let pool = ordo_exec::Pool::connect_own(cfg, ordo_exec::PoolLimits::default())
+    let cfg = ordo_pool::dburl::parse_database_url(url, 1).unwrap();
+    let pool = ordo_pool::Pool::connect_own(cfg, ordo_pool::PoolLimits::default())
         .await
         .unwrap();
     let mut out = Vec::new();
@@ -206,8 +206,8 @@ async fn fingerprint(url: &str) -> Vec<String> {
 }
 
 async fn console_count(url: &str, sql: &str) -> u64 {
-    let cfg = ordo_exec::dburl::parse_database_url(url, 1).unwrap();
-    let pool = ordo_exec::Pool::connect_own(cfg, ordo_exec::PoolLimits::default())
+    let cfg = ordo_pool::dburl::parse_database_url(url, 1).unwrap();
+    let pool = ordo_pool::Pool::connect_own(cfg, ordo_pool::PoolLimits::default())
         .await
         .unwrap();
     pool.rows(sql).await.unwrap()[0][0]
@@ -231,8 +231,8 @@ async fn an_upgrade_moves_the_owners_in_and_their_passkeys_and_codes_still_work(
     // One of Adam's codes was used at the console; it must stay behind.
     let used_lookup: String = made.codes[9].replace('-', "")[..8].to_string();
     {
-        let cfg = ordo_exec::dburl::parse_database_url(&made.url, 1).unwrap();
-        let pool = ordo_exec::Pool::connect_own(cfg, ordo_exec::PoolLimits::default())
+        let cfg = ordo_pool::dburl::parse_database_url(&made.url, 1).unwrap();
+        let pool = ordo_pool::Pool::connect_own(cfg, ordo_pool::PoolLimits::default())
             .await
             .unwrap();
         pool.rows(&format!(
@@ -379,8 +379,8 @@ async fn a_start_under_another_rp_id_warns_and_the_old_passkeys_do_not_sign_in()
 async fn a_console_database_without_owner_tables_imports_nothing_and_the_first_invite_follows() {
     let db = "ordo_identity_t_console_empty";
     let c = cluster();
-    ordo_exec::drop_database(&c, db).await.unwrap();
-    ordo_exec::create_database(&c, db).await.unwrap();
+    ordo_pool::drop_database(&c, db).await.unwrap();
+    ordo_pool::create_database(&c, db).await.unwrap();
     let h = boot_with("import-empty", &[(IMPORT_CONSOLE_URL_ENV, &url_for(db))]).await;
     let first = h.svc.first_start().await.unwrap();
     assert_eq!(first.import.imported, Some(Default::default()));
@@ -411,7 +411,7 @@ async fn with_no_database_named_the_service_makes_its_own_beside_the_consoles() 
         BESIDE_CONSOLE_DB, DATABASE_BESIDE_CONSOLE_ENV, DATABASE_URL_ENV,
     };
     let made = console("beside").await;
-    ordo_exec::drop_database(&cluster(), BESIDE_CONSOLE_DB)
+    ordo_pool::drop_database(&cluster(), BESIDE_CONSOLE_DB)
         .await
         .unwrap();
     let mut h = boot_with("beside", &[(IMPORT_CONSOLE_URL_ENV, &made.url)]).await;
@@ -424,7 +424,7 @@ async fn with_no_database_named_the_service_makes_its_own_beside_the_consoles() 
     assert_eq!(e.setting_name(), Some(DATABASE_URL_ENV), "{e}");
     assert!(e.to_string().contains(DATABASE_BESIDE_CONSOLE_ENV), "{e}");
     assert!(
-        !ordo_exec::drop_database(&cluster(), BESIDE_CONSOLE_DB)
+        !ordo_pool::drop_database(&cluster(), BESIDE_CONSOLE_DB)
             .await
             .unwrap(),
         "no database was made without the opt-in"
@@ -447,7 +447,7 @@ async fn with_no_database_named_the_service_makes_its_own_beside_the_consoles() 
     let e = reboot(&h.vars, &h.clock).await.err().expect("refused");
     assert_eq!(e.setting_name(), Some(DATABASE_URL_ENV), "{e}");
     assert!(e.to_string().contains(DATABASE_BESIDE_CONSOLE_ENV), "{e}");
-    ordo_exec::drop_database(&cluster(), BESIDE_CONSOLE_DB)
+    ordo_pool::drop_database(&cluster(), BESIDE_CONSOLE_DB)
         .await
         .unwrap();
 }

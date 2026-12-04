@@ -22,6 +22,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+use ordo_exec::PoolOverlay;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

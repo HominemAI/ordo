@@ -47,6 +47,7 @@
 //! slow morning look like a regression. The test proves the drill *runs*; a
 //! deployment produces the number.
 
+use ordo_exec::CommandLogTx;
 use ordo_host::provision::HostAllowlist;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

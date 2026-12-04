@@ -99,6 +99,7 @@
 //! does not serve. The control plane staying up is what makes the repair
 //! possible, never permission to serve data whose history is in question.
 
+use ordo_exec::PoolOverlay;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

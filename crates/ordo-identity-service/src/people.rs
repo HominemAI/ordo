@@ -6,8 +6,8 @@
 //! [`end`], which ends every session, voids recovery codes and revokes the
 //! unspent invites the person issued. The last live admin cannot be ended.
 
-use ordo_exec::{sql_lit, Pool, TxConn};
 use ordo_identity::deployment_token::ROLE_ADMIN;
+use ordo_pool::{sql_lit, Pool, TxConn};
 
 use crate::audit::{self, Entry};
 use crate::error::IdentityError;

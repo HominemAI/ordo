@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 pub use ordo_fault::FaultClass;
 
-use crate::{route, WRITE_RETRIES_ENV};
+use crate::{dial_gate, WRITE_RETRIES_ENV};
 
 /// What [`PoolError::Saturated`] says, word for word.
 ///
@@ -231,8 +231,8 @@ pub enum PoolError {
     RetryExhausted { attempts: u32, last: Box<PoolError> },
     /// **The node's tenant dial gate did not free in time.** A walker
     /// (boot pass, catch-up sweep, deploy) waited
-    /// [`route::TENANT_DIAL_WAIT_MS_ENV`] for a permit of the gate set by
-    /// [`route::TENANT_DIAL_CONCURRENCY_ENV`] and gave up, so this tenant's
+    /// [`dial_gate::TENANT_DIAL_WAIT_MS_ENV`] for a permit of the gate set by
+    /// [`dial_gate::TENANT_DIAL_CONCURRENCY_ENV`] and gave up, so this tenant's
     /// step did not run. Nothing was changed. Retryable: the walker holds
     /// the tenant and the next pass tries it again. The value is the wait
     /// that ran out, in milliseconds.
@@ -320,7 +320,7 @@ impl PoolError {
     /// The retry budget ran out; `last` is the conflict the final try lost
     /// to. `None` only if no try ran, which a budget of at least one
     /// prevents.
-    pub(crate) fn exhausted(attempts: u32, last: Option<PoolError>) -> PoolError {
+    pub fn exhausted(attempts: u32, last: Option<PoolError>) -> PoolError {
         PoolError::RetryExhausted {
             attempts,
             last: Box::new(
@@ -488,8 +488,8 @@ impl fmt::Display for PoolError {
                 "dial_wait_exceeded: waited {ms} ms for a free slot to dial this tenant's \
                  database and none came, so nothing was done for it and it can be tried \
                  again. The wait is {}={ms}; the slots are {}",
-                route::TENANT_DIAL_WAIT_MS_ENV,
-                route::TENANT_DIAL_CONCURRENCY_ENV
+                dial_gate::TENANT_DIAL_WAIT_MS_ENV,
+                dial_gate::TENANT_DIAL_CONCURRENCY_ENV
             ),
             PoolError::PinMoved { space, held, fence } => write!(
                 f,

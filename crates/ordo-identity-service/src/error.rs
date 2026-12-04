@@ -14,10 +14,10 @@ use std::fmt;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use ordo_exec::PoolError;
 use ordo_fault::FaultClass;
 use ordo_identity::deployment_token::DeploymentTokenError;
 use ordo_identity::AuthError;
+use ordo_pool::PoolError;
 
 use crate::config::{CLIENT_ORIGINS_ENV, DEPLOYMENT_ENV, SESSION_IDLE_ENV, SESSION_MAX_ENV};
 

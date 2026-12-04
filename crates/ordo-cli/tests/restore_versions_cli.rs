@@ -15,6 +15,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+use ordo_exec::CommandLogTx;
 use std::process::Output;
 
 mod support;

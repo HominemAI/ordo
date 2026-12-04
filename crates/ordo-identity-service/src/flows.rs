@@ -439,7 +439,7 @@ impl Service {
     #[allow(clippy::too_many_arguments)]
     async fn new_account(
         &self,
-        tx: &ordo_exec::TxConn,
+        tx: &ordo_pool::TxConn,
         display_name: &str,
         by: Actor<'_>,
         member: Option<(&str, &str)>,

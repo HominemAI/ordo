@@ -130,7 +130,7 @@ impl Program {
     /// uses (`ordo_conformance::Fixture::from_source`), so what is planned
     /// against a database is what a node would load.
     pub fn compile(source: &str) -> Result<Program, String> {
-        let mut fixture = crate::Fixture::from_source(source, "")?;
+        let mut fixture = ordo_conformance::Fixture::from_source(source, "")?;
         let doc = ordo_plan::artifact::program_artifact(&fixture.schema, &fixture.registry)
             .map_err(|e| format!("artifact: {e}"))?;
         let ddl = ordo_schema::ddl_for(&fixture.schema).map_err(|e| format!("ddl: {e}"))?;
@@ -629,7 +629,7 @@ pub async fn record_orphans(
 }
 
 fn recompile(a: &crate::versions::Artifact) -> Option<Schema> {
-    crate::Fixture::from_source(&a.source, "")
+    ordo_conformance::Fixture::from_source(&a.source, "")
         .ok()
         .map(|f| f.schema)
 }
@@ -2442,7 +2442,7 @@ pub async fn holds(pool: &Pool, registry: &Pool, version: &str) -> Result<(), No
         .await
         .map_err(|e| NotHeld::Unread(e.to_string()))?
         .ok_or_else(|| NotHeld::Unknown(version.to_string()))?;
-    let schema = crate::Fixture::from_source(&stored.source, "")
+    let schema = ordo_conformance::Fixture::from_source(&stored.source, "")
         .map_err(|e| NotHeld::Uncompilable(e.to_string()))?
         .schema;
     match schema_state(pool, &schema).await.map_err(NotHeld::Unread)? {
@@ -3754,7 +3754,7 @@ pub async fn trade_kept(
 ) -> Result<Vec<String>, String> {
     let v = crate::versions::Versions::on(registry);
     let compile = |source: &str| {
-        crate::Fixture::from_source(source, "")
+        ordo_conformance::Fixture::from_source(source, "")
             .ok()
             .map(|f| f.schema)
     };

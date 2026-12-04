@@ -373,7 +373,7 @@
     ],
     "crates/ordo-host/src/evolution/evolve.rs": "all",
     "crates/ordo-host/src/exit_ops.rs": "all",
-    "crates/ordo-host/src/external_check.rs": "all",
+    "crates/ordo-host/src/evolution/external_check.rs": "all",
     "crates/ordo-host/src/federation.rs": "all",
     "crates/ordo-host/src/fleet.rs": [
       "apply_everywhere",
@@ -451,6 +451,7 @@
     "crates/ordo-host/src/observed_cost.rs": "all",
     "crates/ordo-host/src/oidc.rs": "all",
     "crates/ordo-host/src/backups.rs": "all",
+    "crates/ordo-host/src/evolution/op_catalog.rs": "all",
     "crates/ordo-host/src/evolution/orphan_ops.rs": "all",
     "crates/ordo-host/src/own_download.rs": [
       "marketing_site_app",

@@ -191,7 +191,7 @@ pub fn soak_secs(text: &str) -> Result<u64, EvolveRefusal> {
     if t == "0" {
         return Ok(0);
     }
-    crate::share_ops::duration_secs(t).ok_or_else(|| {
+    ordo_exec::clock::duration_secs(t).ok_or_else(|| {
         EvolveRefusal::Options(format!(
             "`--soak {t}` is not a length: write `7d`, `12h`, `30m`, or `0` to close the soak \
              at the switch"

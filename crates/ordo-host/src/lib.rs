@@ -234,9 +234,10 @@ pub use executor::{
     FixtureExecutor,
 };
 pub use member_access::MemberAccess;
+pub use ordo_api::op_store_unavailable;
 pub(crate) use ordo_evolution::catalog::collect_entities;
 pub use ordo_evolution::catalog::{catalog, catalog_for, catalog_prose, interface_for};
-pub use ordo_signin::store_failure::{op_store_unavailable, Faulty};
+pub use ordo_fault::Faulty;
 
 // Modules name the program type as `crate::Fixture`.
 use ordo_conformance::Fixture;

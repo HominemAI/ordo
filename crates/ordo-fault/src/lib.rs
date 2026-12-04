@@ -62,6 +62,30 @@ impl FaultClass {
     }
 }
 
+/// A failure that knows its [`FaultClass`], so an op that meets it answers
+/// by type: a busy one is `server_busy`, anything else the op's own class
+/// (`ordo_api::ExecError::of_fault`). A sentence knows no class, so it is
+/// broken. The door never reads the words to find a busy pool (fix order
+/// step 6, `docs/audit-service-interfaces.md`).
+///
+/// Each failure type implements it where the type is defined:
+/// `ordo_exec::PoolError` in `ordo-pool`, `ordo_exec::ExecFail` in
+/// `ordo-exec`, [`StoreFault`] and the sentences here.
+pub trait Faulty: std::fmt::Display {
+    fn fault_class(&self) -> FaultClass {
+        FaultClass::Broken
+    }
+}
+
+impl Faulty for StoreFault {
+    fn fault_class(&self) -> FaultClass {
+        self.class()
+    }
+}
+
+impl Faulty for String {}
+impl Faulty for &str {}
+
 impl std::fmt::Display for FaultClass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())

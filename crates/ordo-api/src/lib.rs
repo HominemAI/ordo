@@ -49,7 +49,9 @@ pub use blob::{
     BlobBody, BlobLimits, BlobMeta, BlobPort, BlobRead, BlobRequest, BlobState, BlobVerb,
 };
 pub use bus::MemoryBus;
-pub use error::{ApiError, EdgeCode, EdgeError, ErrorCode, SERVER_BUSY_MESSAGE};
+pub use error::{
+    op_store_unavailable, ApiError, EdgeCode, EdgeError, ErrorCode, SERVER_BUSY_MESSAGE,
+};
 pub use idempotency::{
     KeyBinding, MemoryReplayCache, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint,
     StoredResponse,

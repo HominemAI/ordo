@@ -50,7 +50,7 @@ use ordo_exec::cadence::LogPolicy;
 use ordo_exec::webhook::{self, AttestSink, DELIVER_SLOT};
 use ordo_exec::{Pool, PoolError};
 
-use crate::metrics::Metrics;
+use ordo_metrics::metrics::Metrics;
 
 /// `ordo_attest_deliveries_total{outcome}` — `sent`, `retrying`,
 /// `dead_lettered`.

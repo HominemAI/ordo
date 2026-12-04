@@ -45,7 +45,7 @@ const MODULES: &[&str] = &[
     "ordo-exec/src/sealed.rs",
     "ordo-exec/src/secevent.rs",
     "ordo-secevent/src/store.rs",
-    "ordo-host/src/secdrain.rs",
+    "ordo-secstream/src/secdrain.rs",
     "ordo-host/src/tenant_providers.rs",
 ];
 
@@ -94,7 +94,7 @@ fn the_typed_errors_keep_their_cause_and_can_grow() {
     assert!(stream.contains("#[non_exhaustive]\npub enum StreamError"));
     assert!(stream.contains("Store(StoreFault)"));
     assert!(stream.contains("fn source(&self)"));
-    let drain = read("ordo-host/src/secdrain.rs");
+    let drain = read("ordo-secstream/src/secdrain.rs");
     assert!(drain.contains("pub error: StoreFault"));
 }
 

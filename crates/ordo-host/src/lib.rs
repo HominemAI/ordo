@@ -49,12 +49,8 @@
 pub mod account_removal;
 pub mod admission_ops;
 pub mod apply_op;
-pub mod attest;
-pub mod attest_ops;
-pub mod attestdrain;
 pub mod auth;
 pub mod blob;
-pub mod boot_record;
 pub mod branch_ops;
 pub mod bucket_ops;
 pub mod clone_ops;
@@ -103,10 +99,8 @@ pub mod release_ops;
 pub mod replay;
 pub mod routines;
 pub mod runtime;
-pub mod secdrain;
 pub mod secrets;
 pub mod security_key;
-pub mod security_record;
 pub mod self_serve_ops;
 pub mod serve;
 pub mod settings;
@@ -162,6 +156,11 @@ pub use ordo_metrics::{decrypt_seen, metrics, node_status, observed_cost};
 // the old paths stay so no caller changes. The holder's door
 // (`peer_door`) and the peer ops (`peer_ops`) stay here.
 pub use ordo_peer::{consumer_grants, peer_client, peer_key, peer_reads, peer_settings, peer_uses};
+
+// The security stream is the crate `ordo-secstream` (plan-host-split.md,
+// "Security stream"); the old paths stay so no caller changes.
+// `tightened` stays here: it builds the boot's refusal.
+pub use ordo_secstream::{attest, attest_ops, attestdrain, boot_record, secdrain, security_record};
 
 pub use ordo_evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,

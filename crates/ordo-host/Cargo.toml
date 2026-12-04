@@ -43,6 +43,7 @@ ordo-peer = { path = "../ordo-peer" }
 ordo-plan = { path = "../ordo-plan" }
 ordo-schema = { path = "../ordo-schema" }
 ordo-secevent = { path = "../ordo-secevent" }
+ordo-secstream = { path = "../ordo-secstream" }
 ordo-sema = { path = "../ordo-sema" }
 ordo-signin = { path = "../ordo-signin" }
 ordo-syntax = { path = "../ordo-syntax" }

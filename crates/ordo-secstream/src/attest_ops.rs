@@ -1,7 +1,7 @@
 //! `std.space.attestTo` (layer 2's setup) and `std.space.chainProof`
 //! (layer 4) — the two platform ops attestation needs.
 //!
-//! Both follow 8r's recipe exactly: a spec in [`crate::platform_ops::specs`],
+//! Both follow 8r's recipe exactly: a spec in `ordo_host::platform_ops::specs`,
 //! a name constant here, a role in `owner_only`, a dispatch arm. Neither
 //! mints a refusal class it did not have to; the two it does mint are
 //! argued below.
@@ -110,7 +110,7 @@ pub const MAX_LINKS: u64 = 10_000;
 
 /// State the two ops need that the access engine does not have.
 ///
-/// `Option` on [`crate::platform_ops::PlatformOps`] for the reason its module
+/// `Option` on `ordo_host::platform_ops::PlatformOps` for the reason its module
 /// doc gives about the grant registry: a deployment either wires this **and**
 /// registers the specs, or wires neither.
 pub struct AttestOps {

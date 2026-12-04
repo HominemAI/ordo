@@ -85,7 +85,7 @@ All changes remain in PR #59.
   routine (`no key custody for space ...`) for minutes.
 - Cause, from the source: the door still authorizes the space until the access
   refresh (default 30 s), and `SpaceRefusal::NoCustody` maps to `internal`
-  (`crates/ordo-host/src/lib.rs`, `space_refusal`).
+  (`crates/ordo-host/src/executor.rs`, `space_refusal`).
 - Not fixed here. The e2e stack sets `ORDO_ACCESS_REFRESH_SECS=5`, which
   narrows the window but does not remove it.
 

@@ -764,6 +764,19 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
      "wired no state" accessors, about 40 dispatch arms, 54 direct
      environment reads), and breaking up `assemble_program` (2,141
      lines) and the other long functions.
+8. The host's `lib.rs` is split by concern, moves only (2026-12-04).
+   It keeps the crate docs, the module list, the re-exports and facades,
+   `DEFAULT_SPACE` and `deployment_space`: 284 lines, from 3,368.
+   - New files: `access` 1,386 lines (`IdentityAccess`), `engine` 760
+     (the engine builders, `Served`), `executor` 652 (`FixtureExecutor`,
+     `classify`, `exec_failure`, the source literals), `catalog` 291,
+     `member_access` 68.
+   - Every moved item is re-exported at its old root path. Item names
+     before and after are identical (36). Nothing changed visibility.
+   - Only `catalog` names nothing in the host but `manifests` (a
+     re-export of `ordo-evolution`). `executor` names `spaces` and
+     `refine_call`; `access` and `engine` name several host modules
+     (`deploy`, `peer_door`, `platform_ops`, `serve` and others).
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

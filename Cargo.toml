@@ -52,9 +52,7 @@ layers = ["foundation", "language", "service", "host", "tool"]
 [[workspace.metadata.ordo.units]]
 crate = "ordo-host"
 dir = "src/evolution"
-cycles = [
-  "apply_op", "backups", "functions", "sinks", "tenant_ops",
-]
+cycles = []
 
 [workspace.package]
 edition = "2021"

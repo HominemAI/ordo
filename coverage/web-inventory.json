@@ -203,12 +203,12 @@
     "crates/ordo-host/src/auth/spaces.rs",
     "crates/ordo-host/src/auth/store_failure.rs",
     "crates/ordo-host/src/auth/tenant.rs",
-    "crates/ordo-host/src/backups.rs",
     "crates/ordo-host/src/blob.rs",
     "crates/ordo-host/src/boot_record.rs",
     "crates/ordo-host/src/branch_ops.rs",
     "crates/ordo-host/src/bucket_ops.rs",
     "crates/ordo-host/src/ceremonies.rs",
+    "crates/ordo-host/src/clone_ops.rs",
     "crates/ordo-host/src/consent.rs",
     "crates/ordo-host/src/console_keys.rs",
     "crates/ordo-host/src/consumer_grants.rs",
@@ -227,6 +227,7 @@
     "crates/ordo-host/src/enrolment.rs",
     "crates/ordo-host/src/evolution/apply_refused.rs",
     "crates/ordo-host/src/evolution/backfill.rs",
+    "crates/ordo-host/src/evolution/backups.rs",
     "crates/ordo-host/src/evolution/branches.rs",
     "crates/ordo-host/src/evolution/change_lock.rs",
     "crates/ordo-host/src/evolution/clones.rs",
@@ -2395,13 +2396,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/backups.rs",
-      "expression": "std.deployment.backups",
-      "symbol": "BACKUPS",
-      "id": "crates/ordo-host/src/backups.rs:operation-candidate:std.deployment.backups"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/branch_ops.rs",
       "expression": "std.deployment.branches",
       "symbol": "BRANCHES",
@@ -2679,6 +2673,13 @@
       "expression": "std.deployment.setPromotionSetting",
       "symbol": "SET_PROMOTION_SETTING",
       "id": "crates/ordo-host/src/deploy_ops.rs:operation-candidate:std.deployment.setPromotionSetting"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution/backups.rs",
+      "expression": "std.deployment.backups",
+      "symbol": "BACKUPS",
+      "id": "crates/ordo-host/src/evolution/backups.rs:operation-candidate:std.deployment.backups"
     },
     {
       "kind": "operation-candidate",

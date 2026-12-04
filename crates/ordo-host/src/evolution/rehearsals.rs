@@ -55,8 +55,6 @@
 //!
 //! [`RehearsalRefusal`] is the one error; each variant says what to do.
 
-use std::sync::Arc;
-
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
 use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
@@ -725,7 +723,7 @@ pub async fn rehearse(
     if req.tenants.iter().all(|t| t.trim().is_empty()) {
         return Err(RehearsalRefusal::NoTenants);
     }
-    let clones = crate::clones::clones(pool)
+    let clones = crate::evolution::clones::clones(pool)
         .await
         .map_err(|e| RehearsalRefusal::Input(e.to_string()))?;
     let mut spaces = Vec::new();
@@ -1572,13 +1570,13 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
 
 /// Run one rehearsal op. Bound to the deployment's own space.
 pub async fn execute(
-    ops: &crate::clones::CloneOps,
+    apply: &crate::deployment_ops::DeploymentOps,
+    keys: &dyn KeyProvider,
     name: &str,
     space: &str,
     bound: &BoundParams,
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
-    let apply: &Arc<crate::deployment_ops::DeploymentOps> = &ops.apply;
     apply.home_only(space)?;
     let now = ordo_exec::clock::now_secs();
     let pool = &apply.pool;
@@ -1596,7 +1594,7 @@ pub async fn execute(
             let done = rehearse(
                 pool,
                 apply.pools.as_ref(),
-                ops.keys.as_ref(),
+                keys,
                 &apply.home,
                 &ctx,
                 RehearseRequest {

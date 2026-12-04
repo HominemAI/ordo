@@ -26,7 +26,7 @@
 //!   it on, a promotion past staging takes the version from the step before
 //!   staging. Stored in `$promotion_settings` with who, when and why.
 //!
-//! The promotion gate (4b) is `crate::evolution::promotion`. This is the registry it
+//! The promotion gate (4b) is `crate::promotion`. This is the registry it
 //! reads.
 
 use ordo_api::{ErrorCode, ExecError};

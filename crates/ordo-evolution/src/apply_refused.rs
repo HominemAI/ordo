@@ -69,7 +69,7 @@ pub enum ApplyRefused {
     /// command that lifts it.
     Revoked(String),
     /// A production deployment takes only a version that arrived through
-    /// the promotion gate (`crate::evolution::promotion`). The text names the command.
+    /// the promotion gate (`crate::promotion`). The text names the command.
     NotPromoted(String),
     /// A rollout is open, and one deployment-wide rollout runs at a time
     /// (ruled 2026-11-23, Q3). The text names `ordo rollout status` and

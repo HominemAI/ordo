@@ -1871,7 +1871,7 @@ pub enum VersionRefusal {
     /// move could land: the change is refused, naming the active version.
     MinimumAboveActive { minimum: String, active: String },
     /// A production deployment pins only a version that arrived through the
-    /// promotion gate (`crate::evolution::promotion`). The text says which, and the
+    /// promotion gate (`crate::promotion`). The text says which, and the
     /// command that promotes it.
     NotPromoted(String),
     /// **One deployment-wide rollout at a time** (ruled 2026-11-23, Q3):
@@ -2788,12 +2788,12 @@ impl<'a> Versions<'a> {
     /// Every tenant moves, a tenant `versions.new_tenant` started elsewhere
     /// included, because rollouts do not exist yet (increment 10).
     /// **A production deployment pins only what arrived through the
-    /// promotion gate** ([`crate::evolution::promotion::require_arrival`]).
+    /// promotion gate** ([`crate::promotion::require_arrival`]).
     pub async fn require_arrival(&self, version: &str) -> Result<(), VersionRefusal> {
-        crate::evolution::promotion::require_arrival(self.pool, version)
+        crate::promotion::require_arrival(self.pool, version)
             .await
             .map_err(|e| match e {
-                crate::evolution::promotion::PromotionRefusal::Store(p) => VersionRefusal::Store(p),
+                crate::promotion::PromotionRefusal::Store(p) => VersionRefusal::Store(p),
                 other => VersionRefusal::NotPromoted(other.to_string()),
             })
     }
@@ -2818,7 +2818,7 @@ impl<'a> Versions<'a> {
     /// when `plan.ready` names it. Every other one keeps its pin and gets
     /// an open move in `$moves`, in the phase `plan.held` gives or
     /// `expanding`. It keeps serving its version. The catch-up
-    /// ([`crate::tenant_forward`]) expands its database, gates it, and
+    /// (`crate::tenant_forward`) expands its database, gates it, and
     /// switches the pin with [`Versions::finish_moves`]. Before 2026-11-23
     /// every pin moved here and a tenant whose database was behind was
     /// held closed (25i).
@@ -5061,7 +5061,7 @@ impl<'a> Versions<'a> {
     /// **Change one version setting**, or clear it with `None`, with who
     /// and why. Checked first ([`Versions::check_setting`]), then written
     /// under the pin lock with the pin stream's nudge, so every node reads
-    /// it again at once ([`crate::pin_stream`]) and at the latest on its
+    /// it again at once (`crate::pin_stream`) and at the latest on its
     /// reconcile tick. A value the setting already holds writes nothing.
     pub async fn set_setting(
         &self,

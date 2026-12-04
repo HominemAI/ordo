@@ -256,7 +256,7 @@ pub enum CloneRefusal {
     Version {
         version: String,
         from: String,
-        refusal: Box<crate::evolution::promotion::PromotionRefusal>,
+        refusal: Box<crate::promotion::PromotionRefusal>,
     },
     /// A setting that does not exist, or a value it does not take.
     Setting(String),
@@ -363,7 +363,7 @@ impl CloneRefusal {
             CloneRefusal::Source { error, .. } => error.retryable(),
             CloneRefusal::Version { refusal, .. } => matches!(
                 refusal.as_ref(),
-                crate::evolution::promotion::PromotionRefusal::Store(_)
+                crate::promotion::PromotionRefusal::Store(_)
             ),
             CloneRefusal::Store(_) => true,
             _ => false,
@@ -1268,10 +1268,10 @@ pub async fn clone_out(
     let sealed = recipient_key.seal(&pack(&masked), &aad(&t.id, &source_id, &to.name));
     // The bundle's record (§2.9): the digest of the masked manifest.
     if let Some(manifest) = masked.get("manifest.json") {
-        crate::evolution::backups::record(
+        crate::backups::record(
             pool,
-            crate::evolution::backups::Taken {
-                kind: crate::evolution::backups::Kind::Clone,
+            crate::backups::Taken {
+                kind: crate::backups::Kind::Clone,
                 digest: &ordo_exec::export::bundle_digest(manifest),
                 space: &t.id,
                 version: &version,
@@ -1415,7 +1415,7 @@ pub async fn clones(pool: &Pool) -> Result<Vec<CloneRecord>, CloneRefusal> {
 /// Held in memory, because the door's check is synchronous. Loaded at boot
 /// and after every clone ([`CloneAccess::refresh`]).
 ///
-/// **Dev branch tenants are opened the same way** (`crate::evolution::branches`,
+/// **Dev branch tenants are opened the same way** (`crate::branches`,
 /// increment 5): a deployment admin of dev opens one as its founding owner,
 /// the person who first applied it. `clone.readers` does not reach them.
 #[derive(Debug, Default)]
@@ -1438,7 +1438,7 @@ impl CloneAccess {
             .map(|c| (c.space, c.opens_as))
             .collect();
         let readers = settings(pool).await?.readers;
-        let branches: BTreeMap<String, String> = crate::evolution::branches::list(pool)
+        let branches: BTreeMap<String, String> = crate::branches::list(pool)
             .await
             .map_err(|e| CloneRefusal::Data(format!("the branches could not be read: {e}")))?
             .into_iter()

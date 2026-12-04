@@ -20,7 +20,7 @@
 //!   off a revoked version are refused, naming `ordo tenant-builds leave`.
 //! - **Every pin passes the same checks as any pin**: a stored version, not
 //!   revoked, in `versions.served`, and past the first step of a chain one
-//!   that arrived through the gate ([`crate::evolution::promotion::require_arrival`]).
+//!   that arrived through the gate ([`crate::promotion::require_arrival`]).
 //! - **The database holds the version first.** A tenant with a database of
 //!   its own has it brought forward to the version and gated, as a rollout
 //!   moves one; a tenant on the deployment's own database is pinned only

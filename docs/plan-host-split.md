@@ -222,6 +222,33 @@ comments), and that module names evolution. 16 before stage 2, 13 after.
 - Edges with no cycle: `external_check`, `node_status`, `peer_client`,
   `share_ops`.
 
+### Stage 4, 2026-12-03: the crate `ordo-evolution`
+
+- **Moved** all 33 files of `crates/ordo-host/src/evolution/` to
+  `crates/ordo-evolution/src/`, layer `service`. `mod.rs` became
+  `lib.rs`. No behaviour change.
+- Dependencies: async-trait, base64, ed25519-dalek, futures, getrandom,
+  serde_json, sha2, tokio, and ordo-api, -blob, -commandlog,
+  -conformance, -crypto, -env, -exec, -fault, -identity, -mail, -plan,
+  -schema, -secevent, -sema, -syntax. No `ordo-host`
+  (`cargo tree -p ordo-evolution -e normal`).
+- The host re-exports every module at its old path from `ordo_evolution`.
+  The facades `branches`, `clones` and `promotion` name
+  `ordo_evolution::<m>`. No caller changed.
+- Made `pub` for the host, 4 items, each one the compiler named:
+  `op_catalog::{count_pair, param_ty_of}`, `revoked_moves::roles`,
+  `evolve::reindex_only`. No inherent impl or foreign trait had to move.
+- Tests: the lock-key test moved from `apply_op` to `change_lock`, which
+  it tests. Its `fnv1a` stays `pub(crate)`.
+- Followed the move: `.config/ci-test-map.json` (34 entries out; a change
+  to the crate now runs ordo-host whole, as for `ordo-mail`; only
+  `environments.rs` had been narrower), `coverage/web-inventory.json`,
+  `upload_seam`, `edge_scan` and `stored_bytes_scan` (both now read
+  `ordo-evolution/src` too), `g12_guard` (paths under `crates/`). The
+  unit entry in the root `Cargo.toml` is gone: the unit is done.
+- Host `src/` lines: 161,033 before, 113,801 after. `ordo-evolution/src`:
+  47,236.
+
 ### What evolution names in the host (step 1)
 
 Plain utilities, to move down:
@@ -397,9 +424,9 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
      `CloneOps`.
    - The work was planned in one session and done by 6 parallel agents
      in worktrees, each checked by clippy and `layers.mjs`, merged here.
-5. Then lift `src/evolution/` to the crate `ordo-evolution`, layer
-   `service`. Then auth (about 25k lines), then `runtime.rs` and
-   `platform_ops.rs`.
+5. `src/evolution/` is the crate `ordo-evolution`, layer `service`.
+   Built 2026-12-03 (Stage 4 above). Next: auth (about 25k lines), then
+   `runtime.rs` and `platform_ops.rs`.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

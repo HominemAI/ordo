@@ -5,8 +5,8 @@
 //! their status, and `ApiError` and `EdgeError` build the body. A handler
 //! names what happened and never a number.
 //!
-//! This scan reads the non-test source of `ordo-host` and `ordo-api` and
-//! fails on:
+//! This scan reads the non-test source of `ordo-host`, `ordo-evolution`
+//! and `ordo-api` and fails on:
 //!
 //! - a `StatusCode::` that is not a success or a redirect, outside the
 //!   edge, beyond the short counted list below;
@@ -48,7 +48,11 @@ const ALLOWED: &[(&str, &str, usize)] = &[
 fn sources() -> Vec<(String, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut out = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![crates.join("ordo-host/src"), crates.join("ordo-api/src")];
+    let mut stack: Vec<PathBuf> = vec![
+        crates.join("ordo-host/src"),
+        crates.join("ordo-evolution/src"),
+        crates.join("ordo-api/src"),
+    ];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).expect("dir") {
             let p = entry.expect("entry").path();

@@ -4,10 +4,11 @@
 //! tenant builds, clones, rehearsals and promotion along the chain of
 //! environments.
 //!
-//! Stages 1 to 3 of taking it out of the host (`docs/plan-host-split.md`,
-//! "Evolution"): the files moved here and nothing else changed. `lib.rs`
-//! re-exports each module at its old path, so `crate::backfill::...` and
-//! `ordo_host::versions::...` still name the same items.
+//! Its own crate since 2026-12-03, lifted out of `ordo-host`
+//! (`docs/plan-host-split.md`, "Evolution"), layer `service`. It never
+//! depends on the host; the running node reaches it through
+//! [`deployment_ops::ServingNode`]. The host re-exports each module at its
+//! old path, so `ordo_host::versions::...` still names the same items.
 
 pub mod apply_refused;
 pub mod backfill;

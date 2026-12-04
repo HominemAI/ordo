@@ -437,9 +437,9 @@ async fn name_version_with(
     }
     // **Numbers rise on main's line alone.** A version stored only for a dev
     // branch and never activated does not count, so a branch at 0.5.x never
-    // refuses main's 0.4.0 (`crate::evolution::branches`, owner 2026-11-24).
+    // refuses main's 0.4.0 (`crate::branches`, owner 2026-11-24).
     let mains = if rising {
-        crate::evolution::branches::main_declared_versions(pool)
+        crate::branches::main_declared_versions(pool)
             .await
             .map_err(|e| NameRefusal::Registry(e.to_string()))?
     } else {
@@ -9125,7 +9125,7 @@ impl Forwarded {
 ///
 /// One database gets `evolve.forward_timeout_secs` before the walk leaves
 /// it and moves on; what it did not finish is retried by the catch-up
-/// ([`crate::tenant_forward`]). A walk works on
+/// (`crate::tenant_forward`). A walk works on
 /// `evolve.forward_concurrency` databases at once, so a slow one holds one
 /// of these, not the walk ([`crate::evolve_settings`]).
 pub async fn forward_target(

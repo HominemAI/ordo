@@ -145,7 +145,7 @@
     "crates/ordo-host/src/directory.rs": "all",
     "crates/ordo-host/src/engine.rs": "all",
     "crates/ordo-host/src/executor.rs": "all",
-    "crates/ordo-host/src/exit_ops.rs": "all",
+    "crates/ordo-host/src/tenant_ops/exit_ops.rs": "all",
     "crates/ordo-host/src/fleet.rs": [
       "apply_everywhere",
       "deploy_apply",
@@ -205,7 +205,6 @@
     ],
     "crates/ordo-host/src/grants.rs": "all",
     "crates/ordo-host/src/signin_ops/identity_ops.rs": "all",
-    "crates/ordo-host/src/signin_ops/identity_removal.rs": "all",
     "crates/ordo-host/src/signin_ops/invite_ops.rs": "all",
     "crates/ordo-host/src/lib.rs": "all",
     "crates/ordo-host/src/link_password.rs": "all",
@@ -237,11 +236,11 @@
     "crates/ordo-host/src/presence.rs": "all",
     "crates/ordo-host/src/signin_ops/profile_ops.rs": "all",
     "crates/ordo-host/src/evolution_ops/promotion_ops.rs": "all",
-    "crates/ordo-host/src/provision.rs": "all",
+    "crates/ordo-host/src/tenant_ops/provision.rs": "all",
     "crates/ordo-host/src/proxy.rs": "all",
     "crates/ordo-host/src/public.rs": "all",
     "crates/ordo-host/src/quotas.rs": "all",
-    "crates/ordo-host/src/reap_op.rs": [
+    "crates/ordo-host/src/tenant_ops/reap_op.rs": [
       "deployment_tenants",
       "marketing_site_app",
       "notes_app",
@@ -254,9 +253,9 @@
     ],
     "crates/ordo-host/src/signin_ops/recovery_hold.rs": "all",
     "crates/ordo-host/src/refine_call.rs": "all",
-    "crates/ordo-host/src/registrations.rs": "all",
-    "crates/ordo-host/src/release_check.rs": "all",
-    "crates/ordo-host/src/release_ops.rs": "all",
+    "crates/ordo-host/src/registrations_ops.rs": "all",
+    "crates/ordo-host/src/tenant_ops/release_check.rs": "all",
+    "crates/ordo-host/src/tenant_ops/release_ops.rs": "all",
     "crates/ordo-host/src/routines.rs": "all",
     "crates/ordo-host/src/runtime.rs": "all",
     "crates/ordo-host/src/runtime/access.rs": "all",
@@ -278,11 +277,11 @@
     "crates/ordo-host/src/share_ops.rs": "all",
     "crates/ordo-host/src/sinks.rs": "all",
     "crates/ordo-host/src/supervisor.rs": "all",
-    "crates/ordo-host/src/tenant_erased.rs": [
+    "crates/ordo-host/src/tenant_erased_ops.rs": [
       "tenant_create",
       "tenant_delete_replicas"
     ],
-    "crates/ordo-host/src/tenant_forward.rs": [
+    "crates/ordo-host/src/tenant_ops/tenant_forward.rs": [
       "marketing_site_app",
       "notes_app",
       "runtime",
@@ -291,19 +290,9 @@
       "tenant_forward",
       "two_instances"
     ],
-    "crates/ordo-host/src/tenant_identities.rs": [
-      "exit_ops",
-      "marketing_site_app",
-      "notes_app",
-      "runtime",
-      "shopfront_app",
-      "teamspace_app",
-      "tenant_identities",
-      "two_instances"
-    ],
-    "crates/ordo-host/src/tenant_ops.rs": "all",
-    "crates/ordo-host/src/tenant_origins.rs": "all",
-    "crates/ordo-host/src/tenant_setup.rs": "all",
+    "crates/ordo-host/src/tenant_ops/create.rs": "all",
+    "crates/ordo-host/src/tenant_ops/mod.rs": "all",
+    "crates/ordo-host/src/tenant_ops/tenant_setup.rs": "all",
     "crates/ordo-host/src/tenant_touches.rs": "all",
     "crates/ordo-host/src/tightened.rs": [
       "runtime"

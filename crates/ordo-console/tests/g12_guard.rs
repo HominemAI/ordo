@@ -347,7 +347,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.create",
         Write {
             act: "tenant-created",
-            src: "ordo-host/src/tenant_ops.rs",
+            src: "ordo-host/src/tenant_ops/create.rs",
             test: "deployment_tenants.rs",
         },
     ),
@@ -355,7 +355,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.reap",
         Write {
             act: "space_reaped",
-            src: "ordo-host/src/reap_op.rs",
+            src: "ordo-host/src/tenant_ops/reap_op.rs",
             test: "deployment_tenants.rs",
         },
     ),
@@ -379,7 +379,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.export",
         Write {
             act: "space_exported",
-            src: "ordo-host/src/exit_ops.rs",
+            src: "ordo-host/src/tenant_ops/exit_ops.rs",
             test: "exit_ops.rs",
         },
     ),
@@ -387,7 +387,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.delete",
         Write {
             act: "space_erased",
-            src: "ordo-host/src/exit_ops.rs",
+            src: "ordo-host/src/tenant_ops/exit_ops.rs",
             test: "exit_ops.rs",
         },
     ),

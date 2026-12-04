@@ -16,6 +16,7 @@ layer = "service"
 # `HeaderMap` for the renewal cookie, and the store failure's HTTP answer.
 axum = "0.8"
 ed25519-dalek = "3"
+futures = "0.3"
 getrandom = "0.2"
 ordo-api = { path = "../ordo-api" }
 ordo-commandlog = { path = "../ordo-commandlog" }

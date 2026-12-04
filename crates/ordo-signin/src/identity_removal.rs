@@ -7,7 +7,7 @@
 //! (reasons `tenant-provider` and `never-signed-in`). A person deleting their
 //! own account is marked deleted and kept (owner ruling 2026-10-06); their
 //! data comes here only when the app developer's removal setting says so
-//! (`crate::account_removal`: reason `self` at once, `deleted-account-due`
+//! (`ordo_host::account_removal`: reason `self` at once, `deleted-account-due`
 //! from the worker). Every removal calls here, so none can come to disagree
 //! about what "removed" means.
 //!

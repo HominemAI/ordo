@@ -21,8 +21,8 @@
 //!
 //! The erasure is already done when this runs. A drop that fails (the
 //! cluster is down, a credential is missing) leaves the attachment in
-//! place, and [`DeletedFinisher`] finds it on its next tick and tries
-//! again, every [`DeletedFinisher::DEFAULT_SECS`] seconds unless
+//! place, and `DeletedFinisher` (in the host) finds it on its next tick and tries
+//! again, every `DeletedFinisher::DEFAULT_SECS` seconds unless
 //! `ORDO_ERASED_FINISH_SECS` says otherwise. The server log names the
 //! tenant and the cause.
 //!
@@ -35,13 +35,11 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use ordo_crypto::SpaceId;
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
 
-use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 use crate::tenants;
 
 /// How one deleted tenant's database ended up.
@@ -207,48 +205,6 @@ impl Finisher {
         }
         Ok(Finished::Dropped {
             database: a.db.clone(),
-        })
-    }
-}
-
-/// Retries what `std.space.delete` could not finish. One replica runs it.
-pub struct DeletedFinisher {
-    pub finisher: Arc<Finisher>,
-    /// `ORDO_ERASED_FINISH_SECS`, default 60.
-    pub every: Duration,
-}
-
-impl DeletedFinisher {
-    pub const DEFAULT_SECS: u64 = 60;
-
-    pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_ERASED_FINISH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| (1..=86_400).contains(s))
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
-    }
-}
-
-impl Worker for DeletedFinisher {
-    fn name(&self) -> &'static str {
-        "tenant.erased"
-    }
-    fn cadence(&self) -> Cadence {
-        Cadence::Tick(self.every)
-    }
-    fn requires_leadership(&self) -> bool {
-        true
-    }
-    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
-        Box::pin(async move {
-            let done = self.finisher.sweep(ctx.now()).await.map_err(WorkerError)?;
-            Ok(if done == 0 {
-                Progress::idle()
-            } else {
-                Progress::did(done)
-            })
         })
     }
 }

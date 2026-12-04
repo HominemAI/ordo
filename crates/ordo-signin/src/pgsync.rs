@@ -109,7 +109,7 @@ impl PgSync {
             .map_err(|_| closed())?;
         match ordo_exec::bridge::wait(&rx) {
             Ok(Ok(rows)) => Ok(rows),
-            Ok(Err(e)) => Err(crate::signin::store_failure::pool_fault(
+            Ok(Err(e)) => Err(crate::store_failure::pool_fault(
                 e,
                 &format!("the {} table could not be read", self.name),
             )),

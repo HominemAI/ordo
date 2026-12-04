@@ -30,7 +30,7 @@
 //! # Layers
 //!
 //! The password slowdown is layered like a link's password limits
-//! ([`crate::layered_limits`], [`crate::link_password`]):
+//! ([`crate::layered_limits`], `ordo_host::link_password`):
 //!
 //! | Layer | Sets | How |
 //! |---|---|---|
@@ -88,7 +88,7 @@ pub const SET_TENANT: &str = "std.space.setPasswordSlowdown";
 pub const OPS: [&str; 2] = [SET_APP, SET_TENANT];
 
 /// Where the app developer's values are kept in `$deploymentsetting`.
-pub(crate) const APP_KEY: &str = "password_slowdown";
+pub const APP_KEY: &str = "password_slowdown";
 
 /// What a count is of.
 pub const KIND_PASSWORD: &str = "password";
@@ -415,8 +415,8 @@ pub struct GuessLimits {
     stream: Option<Arc<ordo_secevent::Recorder>>,
 }
 
-fn unavailable(e: impl crate::signin::store_failure::IntoFault) -> ExecError {
-    crate::signin::store_failure::exec_unavailable(e)
+fn unavailable(e: impl crate::store_failure::IntoFault) -> ExecError {
+    crate::store_failure::exec_unavailable(e)
 }
 
 impl GuessLimits {
@@ -470,7 +470,7 @@ impl GuessLimits {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the app developer's password slowdown could not be read",
                         )
@@ -507,7 +507,7 @@ impl GuessLimits {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the tenant's password slowdown could not be read",
                         )
@@ -745,7 +745,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     let out = layered::answer_fields::<Field>();
     let spec = |name: &str, params: Vec<ParamSpec>| OpSpec {
         name: name.to_string(),
-        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
+        version_hash: ordo_evolution::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Write,
         params,
         output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),

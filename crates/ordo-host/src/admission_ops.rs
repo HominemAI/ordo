@@ -1,9 +1,9 @@
 //! The admission op surface: [`Admission`], which holds the live member
 //! ops and answers `std.space.admission` and `std.space.setAdmission` and
 //! a person's arrival. The policy it reads (ways, ceiling, the store) is
-//! sign-in's (`signin/admission.rs`); this part holds a host op surface and
-//! stays in the host (`docs/plan-host-split.md`, "Auth"). `crate::admission`
-//! names both, so no caller changes.
+//! sign-in's (`ordo-signin/src/admission.rs`); this part holds a host op
+//! surface and stays in the host (`docs/plan-host-split.md`, "Auth").
+//! `crate::admission` names both, so no caller changes.
 
 use std::sync::Arc;
 
@@ -14,8 +14,8 @@ use serde_json::json;
 use ordo_identity::second_step::TenantMode;
 
 use crate::member_ops::MemberOps;
-use crate::signin::admission::*;
 use crate::tickets::{Purpose, TicketError, Tickets, Want};
+use ordo_signin::admission::*;
 
 pub struct Admission {
     pub members: Arc<MemberOps>,

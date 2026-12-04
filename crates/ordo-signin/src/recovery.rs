@@ -52,7 +52,7 @@ use ordo_identity::{Contested, Directory, DirectoryError, RecoveryTicket, Timest
 use ordo_secevent::{EventKind, Observation, Recorder, Relationship, Subject};
 
 use crate::pgsync::{cell, PgSync, Source};
-use crate::signin::store_failure::IntoFault;
+use crate::store_failure::IntoFault;
 use crate::tickets::{Purpose, TicketSpec, Tickets, Want};
 use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError};
 use ordo_identity::StoreFault;
@@ -1304,7 +1304,6 @@ pub struct Opened {
 
 /// Why a case could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum OpenError {
     /// The person has a live case already.
     Live,
@@ -1325,12 +1324,11 @@ pub const OUTSIDE_PROVIDER_SENTENCE: &str = "this person signs in through an out
 /// Why a ticket could not be turned into a recovery. Always one refusal to
 /// the caller, and a word for the stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CompleteError {
     Refused(&'static str),
     /// A store did not answer: the word for the stream, and whether it was
-    /// busy (`crate::signin::store_failure::StoreFailure`).
-    Unavailable(&'static str, crate::signin::store_failure::StoreFailure),
+    /// busy (`crate::store_failure::StoreFailure`).
+    Unavailable(&'static str, crate::store_failure::StoreFailure),
 }
 
 /// What a completed recovery did.

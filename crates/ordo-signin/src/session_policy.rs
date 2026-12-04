@@ -54,7 +54,7 @@ pub const OPS: [&str; 3] = [SET_APP, SET_TENANT, READ_TENANT];
 /// The ops the app developer's access template may name: a tenant's setter
 /// and its read. Everything else about them is the platform's.
 /// A tenant's link password limits are governed the same way
-/// ([`crate::link_password`]).
+/// (`ordo_host::link_password`).
 /// So is a tenant's password slowdown ([`crate::guess_limits`]).
 pub const TEMPLATE_GOVERNED: [&str; 4] = [
     SET_TENANT,
@@ -117,7 +117,7 @@ pub const DEFAULT_MAX_LIMIT: u64 = 30 * 86_400;
 /// 400 days, the longest a browser keeps a cookie.
 pub const DEFAULT_REMEMBER_LIMIT: u64 = 400 * 86_400;
 
-pub(crate) const APP_KEY: &str = "session_policy";
+pub const APP_KEY: &str = "session_policy";
 
 /// One value per field; `None` is "not set at this layer".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -491,8 +491,8 @@ fn refused(why: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, why.into())
 }
 
-fn unavailable(e: impl crate::signin::store_failure::Faulty) -> ExecError {
-    crate::signin::store_failure::op_store_unavailable(e)
+fn unavailable(e: impl crate::store_failure::Faulty) -> ExecError {
+    crate::store_failure::op_store_unavailable(e)
 }
 
 /// A parameter: absent, `default` (clear this layer's value), or a value.
@@ -760,7 +760,7 @@ impl SessionPolicies {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the app developer's session policy could not be read",
                         )
@@ -798,7 +798,7 @@ impl SessionPolicies {
                 ))
                 .await
                 .map(|_| ())
-                .map_err(|e| crate::signin::store_failure::pool_fault(e, "the app developer's session policy could not be written")),
+                .map_err(|e| crate::store_failure::pool_fault(e, "the app developer's session policy could not be written")),
         }
     }
 
@@ -819,7 +819,7 @@ impl SessionPolicies {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the tenant's session policy could not be read",
                         )
@@ -861,7 +861,7 @@ impl SessionPolicies {
                 ))
                 .await
                 .map(|_| ())
-                .map_err(|e| crate::signin::store_failure::pool_fault(e, "the tenant's session policy could not be written")),
+                .map_err(|e| crate::store_failure::pool_fault(e, "the tenant's session policy could not be written")),
         }
     }
 

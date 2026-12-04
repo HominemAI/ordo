@@ -1590,6 +1590,7 @@ dependencies = [
  "ordo-schema",
  "ordo-secevent",
  "ordo-sema",
+ "ordo-signin",
  "ordo-syntax",
  "ordo-verify-proof",
  "regex",
@@ -1715,6 +1716,34 @@ dependencies = [
  "ordo-schema",
  "ordo-syntax",
  "serde_json",
+]
+
+[[package]]
+name = "ordo-signin"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "ed25519-dalek",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ordo-api",
+ "ordo-commandlog",
+ "ordo-crypto",
+ "ordo-egress",
+ "ordo-env",
+ "ordo-evolution",
+ "ordo-exec",
+ "ordo-fault",
+ "ordo-identity",
+ "ordo-mail",
+ "ordo-secevent",
+ "rustls",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

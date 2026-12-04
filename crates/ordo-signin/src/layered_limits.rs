@@ -1,7 +1,7 @@
 //! Numbers in three layers: the deployment's defaults and absolute limits,
 //! the app developer's values and optional ranges, and a tenant's own values
 //! inside them. Written for a share link's password limits
-//! ([`crate::link_password`]) and used again for the password slowdown
+//! (`ordo_host::link_password`) and used again for the password slowdown
 //! ([`crate::guess_limits`]), so both read, check and answer the same way.
 //!
 //! | Layer | Sets | How |

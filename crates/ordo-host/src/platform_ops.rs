@@ -2910,7 +2910,15 @@ impl PlatformOps {
                         "this deployment registered the rehearsal ops and wired no state for them",
                     )
                 })?;
-                crate::rehearsals::execute(clones, name, space, bound, caller).await
+                crate::rehearsals::execute(
+                    &clones.apply,
+                    clones.keys.as_ref(),
+                    name,
+                    space,
+                    bound,
+                    caller,
+                )
+                .await
             }
             name if crate::tenant_builds::OPS.contains(&name) => {
                 self.refresh_input_caps().await;

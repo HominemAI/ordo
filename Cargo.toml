@@ -53,7 +53,7 @@ layers = ["foundation", "language", "service", "host", "tool"]
 crate = "ordo-host"
 dir = "src/evolution"
 cycles = [
-  "apply_op", "backups", "functions", "sinks", "spaces", "tenant_ops",
+  "spaces",
 ]
 
 [workspace.package]

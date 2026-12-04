@@ -157,6 +157,7 @@
     "crates/ordo-exec/src/creds.rs",
     "crates/ordo-exec/src/erase.rs",
     "crates/ordo-exec/src/export.rs",
+    "crates/ordo-exec/src/faulty.rs",
     "crates/ordo-exec/src/import.rs",
     "crates/ordo-exec/src/lib.rs",
     "crates/ordo-exec/src/migrate.rs",

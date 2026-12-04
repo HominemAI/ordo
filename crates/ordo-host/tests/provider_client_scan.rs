@@ -66,7 +66,8 @@ fn provider_files() -> Vec<String> {
     for rel in [
         "ordo-signin/src/federation.rs",
         "ordo-signin/src/oidc.rs",
-        "ordo-host/src/tenant_providers.rs",
+        "ordo-signin/src/tenant_providers.rs",
+        "ordo-host/src/tenant_provider_ops.rs",
         "ordo-host/src/auth/oidc.rs",
         "ordo-host/src/auth/federated.rs",
         "ordo-host/src/auth/tenant.rs",

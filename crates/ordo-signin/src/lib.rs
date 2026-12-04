@@ -38,4 +38,5 @@ pub mod self_serve;
 pub mod session_policy;
 pub mod sessions;
 pub mod store_failure;
+pub mod tenant_providers;
 pub mod tickets;

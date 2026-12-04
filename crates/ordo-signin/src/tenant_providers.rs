@@ -1,5 +1,6 @@
 //! Tenant-owned sign-in providers (`plan-tenant-providers.md`,
-//! `plan-auth-federated.md` L1).
+//! `plan-auth-federated.md` L1): the settings, the stored rows and the
+//! building of a provider from them.
 //!
 //! # The ruling
 //!
@@ -10,38 +11,32 @@
 //!
 //! # What lives here
 //!
-//! - The four platform ops: [`ADD`], [`UPDATE`], [`RETIRE`], [`LIST`].
-//! - [`TenantConnections`]: the rows in each tenant's own database, the
-//!   sealed client secret, and the registry that changes while serving.
-//!   Each `begin` and callback reads the row, so a retired connection stops
-//!   new sign-ins on the next request, on every replica. A built provider is
-//!   cached by the row's revision and key.
-//! - The originating-admin rule ([`TenantConnections::guarded`]): a
-//!   tenant always keeps one active owner who signs in without its own
-//!   providers.
+//! - The setting and the stored [`Settings`].
+//! - [`TenantProviderStore`]: the rows in each tenant's own database and
+//!   the sealed client secret.
+//! - [`TenantProviderResolver`]: a row built into a provider, cached by the
+//!   row's revision and key; the tenant's lock and the originating-admin
+//!   check ([`TenantProviderResolver::keeps_on`]): a tenant always keeps one
+//!   active owner who signs in without its own providers.
 //!
-//! The routes are `crate::auth::tenant`'s.
+//! Which database a tenant's rows are in, the four ops and the arrival are
+//! the host's (`ordo_host::tenant_provider_ops`); the facade
+//! `ordo_host::tenant_providers` names both halves at one path.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ordo_api::{
-    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
-    ParamSpec, ParamTy, RefineTier, Syncability,
-};
+use ordo_api::{ErrorCode, ExecError};
 use ordo_crypto::{Anchor, KeyProvider, Purpose};
 use ordo_egress::HttpsUrl;
 use ordo_exec::{sql_lit, Pool, TxConn};
 use ordo_identity::federation::ClientSecret;
-use ordo_identity::oauth2::{valid_connection_name, AvatarRule, OAuth2Connection, OAuth2Provider};
+use ordo_identity::oauth2::{AvatarRule, OAuth2Connection, OAuth2Provider};
 use ordo_identity::oidc::{OidcConnection, OidcEndpoints, OidcProvider, TransportFactory};
 use ordo_identity::upstream::{tenant_key, tenant_key_prefix, PresenceMode, PresenceRule};
 use ordo_identity::{AuthenticatorId, CeremonyStore, DirectoryStore, PrincipalId, SpaceId};
-use serde_json::{json, Map, Value};
-
-use crate::member_ops::{MemberOps, ROLES};
-use crate::platform_ops::PLATFORM_VERSION;
+use serde_json::{json, Value};
 
 /// The deployment setting: `off` (the default) or `on`.
 pub const SETTING: &str = "ORDO_AUTH_TENANT_PROVIDERS";
@@ -81,12 +76,12 @@ pub fn off_message() -> String {
     )
 }
 
-fn refused(msg: impl Into<String>) -> ExecError {
+pub fn refused(msg: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, msg)
 }
 
-fn unavailable(e: impl crate::Faulty) -> ExecError {
-    crate::op_store_unavailable(e)
+fn unavailable(e: impl crate::store_failure::Faulty) -> ExecError {
+    crate::store_failure::op_store_unavailable(e)
 }
 
 /// A key custody failure as the answer to the caller, read from its class: a
@@ -134,7 +129,7 @@ impl Kind {
         }
     }
 
-    fn parse(w: &str) -> Option<Kind> {
+    pub fn parse(w: &str) -> Option<Kind> {
         match w {
             "oidc" => Some(Kind::Oidc),
             "oauth2" => Some(Kind::OAuth2),
@@ -171,7 +166,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         json!({
             "kind": self.kind.as_str(),
             "issuer": self.issuer,
@@ -213,7 +208,7 @@ impl Settings {
     }
 }
 
-fn list(text: &str) -> Vec<String> {
+pub fn list(text: &str) -> Vec<String> {
     text.split(',')
         .map(str::trim)
         .filter(|c| !c.is_empty())
@@ -223,13 +218,13 @@ fn list(text: &str) -> Vec<String> {
 
 /// One stored connection.
 #[derive(Clone)]
-struct Row {
-    name: String,
-    key: String,
-    settings: Settings,
-    secret: String,
-    state: String,
-    rev: i64,
+pub struct Row {
+    pub name: String,
+    pub key: String,
+    pub settings: Settings,
+    pub secret: String,
+    pub state: String,
+    pub rev: i64,
 }
 
 /// The secret is never printed (security audit 2026-11-05, L3).
@@ -274,7 +269,7 @@ pub struct Resolved {
 }
 
 /// What a change to a tenant's owners takes away, for
-/// [`TenantConnections::guarded`].
+/// [`TenantProviderResolver::keeps_on`].
 #[derive(Debug, Clone, Copy)]
 pub enum Without<'a> {
     /// Nothing: is there such an owner now?
@@ -302,96 +297,26 @@ const LOCK_PAUSE_MS: u64 = 25;
 /// A built provider, with the revision and key it was built from.
 type Cached = (i64, String, Live);
 
-/// The tenants' own connections.
-pub struct TenantConnections {
-    /// [`SETTING`].
-    pub enabled: bool,
-    /// Which database a tenant's rows are in, and its members.
-    pub members: Arc<MemberOps>,
-    /// Who holds which authenticators, for the originating-admin rule.
-    pub directory: Arc<dyn DirectoryStore>,
+// ── the store ────────────────────────────────────────────────────────────
+
+/// The tenants' connection rows, in each tenant's own database, and their
+/// sealed client secrets. Which pool a tenant's rows are in is the caller's.
+pub struct TenantProviderStore {
     /// The tenant's key custody: the secret is sealed under the tenant's key.
     pub keys: Arc<dyn KeyProvider>,
-    /// The ceremony table every redirect sign-in files in.
-    pub ceremonies: Arc<dyn CeremonyStore>,
-    /// The road to a tenant's provider: the egress kernel under
-    /// `DenyList::for_tenant_providers`.
-    pub transports: Arc<dyn TransportFactory>,
-    /// `ORDO_PUBLIC_URL`, for the callback address.
-    pub public_url: String,
-    /// `ORDO_AUTH_RETURN_URLS`.
-    pub returns: ordo_identity::origin::OriginList,
-    /// The deployment's own space, where these ops are refused.
-    pub home: String,
-    /// The admission the arrival runs through.
-    pub admission: Option<Arc<crate::admission::Admission>>,
-    /// The deployment's OIDC layer (`ORDO_AUTH_OIDC_*`): cache, clock skew,
-    /// algorithms and stale key grace. A tenant's connection carries no
-    /// value of its own for these, so it takes the deployment's.
-    pub oidc: crate::oidc::OidcDefaults,
-    /// `ORDO_AUTH_TENANT_LOCK_WAIT_MS`: how long a guarded change waits for
-    /// its tenant's lock.
-    pub lock_wait_ms: u64,
     ensured: Mutex<HashSet<String>>,
-    cache: Mutex<HashMap<(String, String), Cached>>,
 }
 
-impl TenantConnections {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        enabled: bool,
-        members: Arc<MemberOps>,
-        directory: Arc<dyn DirectoryStore>,
-        keys: Arc<dyn KeyProvider>,
-        ceremonies: Arc<dyn CeremonyStore>,
-        transports: Arc<dyn TransportFactory>,
-        public_url: &str,
-        returns: ordo_identity::origin::OriginList,
-        home: &str,
-    ) -> TenantConnections {
-        TenantConnections {
-            enabled,
-            members,
-            directory,
+impl TenantProviderStore {
+    fn new(keys: Arc<dyn KeyProvider>) -> TenantProviderStore {
+        TenantProviderStore {
             keys,
-            ceremonies,
-            transports,
-            public_url: public_url.trim_end_matches('/').to_string(),
-            returns,
-            home: home.to_string(),
-            admission: None,
-            oidc: crate::oidc::OidcDefaults::default(),
-            lock_wait_ms: DEFAULT_LOCK_WAIT_MS,
             ensured: Mutex::new(HashSet::new()),
-            cache: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Give a tenant's connections the deployment's OIDC layer.
-    pub fn with_oidc_defaults(mut self, oidc: crate::oidc::OidcDefaults) -> Self {
-        self.oidc = oidc;
-        self
-    }
-
-    /// Set [`TenantConnections::lock_wait_ms`].
-    pub fn with_lock_wait_ms(mut self, ms: u64) -> Self {
-        self.lock_wait_ms = ms;
-        self
-    }
-
-    pub fn with_admission(mut self, admission: Arc<crate::admission::Admission>) -> Self {
-        self.admission = Some(admission);
-        self
-    }
-
-    /// The address to register at the provider:
-    /// `<ORDO_PUBLIC_URL>/auth/callback/t/<tenant>/<name>`.
-    pub fn callback_url(&self, space: &str, name: &str) -> String {
-        format!("{}/auth/callback/t/{space}/{name}", self.public_url)
-    }
-
-    async fn pool(&self, space: &str) -> Result<Pool, ExecError> {
-        let pool = self.members.pool_of(space).await?;
+    /// Make the table in `space`'s database, once per process.
+    pub async fn ensure(&self, pool: &Pool, space: &str) -> Result<(), ExecError> {
         let fresh = !self
             .ensured
             .lock()
@@ -404,11 +329,15 @@ impl TenantConnections {
                 .expect("tenant connections")
                 .insert(space.to_string());
         }
-        Ok(pool)
+        Ok(())
     }
 
-    async fn rows(&self, space: &str, name: Option<&str>) -> Result<Vec<Row>, ExecError> {
-        let pool = self.pool(space).await?;
+    pub async fn rows(
+        &self,
+        pool: &Pool,
+        space: &str,
+        name: Option<&str>,
+    ) -> Result<Vec<Row>, ExecError> {
         let mut sql = format!(
             r#"SELECT "name", "key", "settings", "secret", "state", "rev" FROM "{TABLE}"
                WHERE "$space" = {}"#,
@@ -435,9 +364,127 @@ impl TenantConnections {
             .collect())
     }
 
+    /// Add connection `name`, or bring back a retired one under a new key.
+    /// The stored row, as read back.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert(
+        &self,
+        pool: &Pool,
+        space: &str,
+        name: &str,
+        kind: Kind,
+        settings: &Settings,
+        secret: &str,
+        caller: &str,
+        at: u64,
+    ) -> Result<Row, ExecError> {
+        let existing = self.rows(pool, space, Some(name)).await?;
+        if existing.iter().any(|r| r.state == "active") {
+            return Err(ExecError::new(
+                ErrorCode::Duplicate,
+                format!(
+                    "this tenant already has a connection `{name}`; change it with {UPDATE} or \
+                     retire it with {RETIRE}"
+                ),
+            ));
+        }
+        let rev = existing.first().map(|r| r.rev + 1).unwrap_or(1);
+        let mut random = [0u8; 5];
+        ordo_crypto::fill_random(&mut random);
+        let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let key = tenant_key(&SpaceId(space.into()), &random)
+            .ok_or_else(|| ExecError::internal("a tenant connection key could not be made"))?;
+        let sealed = self.seal(space, &key, secret)?;
+        pool.rows(&format!(
+            r#"INSERT INTO "{TABLE}" ("$space","name","key","kind","settings","secret","state","rev","updated_by","updated_at")
+               VALUES ({s},{n},{k},{kind},{set},{sec},'active',{rev},{by},{at})
+               ON CONFLICT ("$space","name") DO UPDATE SET
+                 "key" = EXCLUDED."key", "kind" = EXCLUDED."kind",
+                 "settings" = EXCLUDED."settings", "secret" = EXCLUDED."secret",
+                 "state" = 'active', "rev" = EXCLUDED."rev",
+                 "updated_by" = EXCLUDED."updated_by", "updated_at" = EXCLUDED."updated_at"
+               WHERE "{TABLE}"."state" <> 'active'"#,
+            s = sql_lit(space),
+            n = sql_lit(name),
+            k = sql_lit(&key),
+            kind = sql_lit(kind.as_str()),
+            set = sql_lit(&settings.to_json().to_string()),
+            sec = sql_lit(&sealed),
+            by = sql_lit(caller),
+        ))
+        .await
+        .map_err(unavailable)?;
+        self.rows(pool, space, Some(name))
+            .await?
+            .into_iter()
+            .find(|r| r.key == key)
+            .ok_or_else(|| {
+                ExecError::new(
+                    ErrorCode::Duplicate,
+                    format!("this tenant already has a connection `{name}`"),
+                )
+            })
+    }
+
+    /// Store new settings and secret for the active `row`, a revision up.
+    /// `false` when it is no longer active.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rewrite(
+        &self,
+        pool: &Pool,
+        space: &str,
+        row: &Row,
+        s: &Settings,
+        secret: &str,
+        caller: &str,
+        at: u64,
+    ) -> Result<bool, ExecError> {
+        let done = pool
+            .rows(&format!(
+                r#"UPDATE "{TABLE}" SET "settings" = {set}, "secret" = {sec},
+                     "rev" = "rev" + 1, "updated_by" = {by}, "updated_at" = {at}
+                   WHERE "$space" = {sp} AND "name" = {n} AND "key" = {k} AND "state" = 'active'
+                   RETURNING "rev""#,
+                set = sql_lit(&s.to_json().to_string()),
+                sec = sql_lit(secret),
+                by = sql_lit(caller),
+                at = at,
+                sp = sql_lit(space),
+                n = sql_lit(&row.name),
+                k = sql_lit(&row.key),
+            ))
+            .await
+            .map_err(unavailable)?;
+        Ok(!done.is_empty())
+    }
+
+    /// Mark `row` retired, a revision up.
+    pub async fn retire(
+        &self,
+        pool: &Pool,
+        space: &str,
+        row: &Row,
+        caller: &str,
+        at: u64,
+    ) -> Result<(), ExecError> {
+        pool.rows(&format!(
+            r#"UPDATE "{TABLE}" SET "state" = 'retired', "rev" = "rev" + 1,
+                 "updated_by" = {by}, "updated_at" = {at}
+               WHERE "$space" = {sp} AND "name" = {n} AND "key" = {k}"#,
+            by = sql_lit(caller),
+            at = at,
+            sp = sql_lit(space),
+            n = sql_lit(&row.name),
+            k = sql_lit(&row.key),
+        ))
+        .await
+        .map_err(unavailable)?;
+        Ok(())
+    }
+
     // ── sealing ──────────────────────────────────────────────────────────
 
-    fn seal(&self, space: &str, key: &str, plain: &str) -> Result<String, ExecError> {
+    pub fn seal(&self, space: &str, key: &str, plain: &str) -> Result<String, ExecError> {
         let sid = ordo_crypto::SpaceId(space.to_string());
         let lease = self
             .keys
@@ -471,6 +518,58 @@ impl TenantConnections {
             .open_at(&lease, TABLE, "client_secret", Anchor::Row(key), &bytes)
             .map_err(|e| custody_words(&e, "the client secret could not be opened"))?;
         String::from_utf8(plain).map_err(|_| "the client secret is not text".to_string())
+    }
+}
+
+// ── the resolver ─────────────────────────────────────────────────────────
+
+/// A tenant's rows built into providers, the tenant's lock, and the
+/// originating-admin check. Holds the [`TenantProviderStore`].
+pub struct TenantProviderResolver {
+    pub store: TenantProviderStore,
+    /// Who holds which authenticators, for the originating-admin rule.
+    pub directory: Arc<dyn DirectoryStore>,
+    /// The ceremony table every redirect sign-in files in.
+    pub ceremonies: Arc<dyn CeremonyStore>,
+    /// The road to a tenant's provider: the egress kernel under
+    /// `DenyList::for_tenant_providers`.
+    pub transports: Arc<dyn TransportFactory>,
+    /// `ORDO_PUBLIC_URL`, for the callback address.
+    public_url: String,
+    /// `ORDO_AUTH_RETURN_URLS`.
+    pub returns: ordo_identity::origin::OriginList,
+    /// The deployment's OIDC layer (`ORDO_AUTH_OIDC_*`): cache, clock skew,
+    /// algorithms and stale key grace. A tenant's connection carries no
+    /// value of its own for these, so it takes the deployment's.
+    pub oidc: crate::oidc::OidcDefaults,
+    cache: Mutex<HashMap<(String, String), Cached>>,
+}
+
+impl TenantProviderResolver {
+    pub fn new(
+        keys: Arc<dyn KeyProvider>,
+        directory: Arc<dyn DirectoryStore>,
+        ceremonies: Arc<dyn CeremonyStore>,
+        transports: Arc<dyn TransportFactory>,
+        public_url: &str,
+        returns: ordo_identity::origin::OriginList,
+    ) -> TenantProviderResolver {
+        TenantProviderResolver {
+            store: TenantProviderStore::new(keys),
+            directory,
+            ceremonies,
+            transports,
+            public_url: public_url.trim_end_matches('/').to_string(),
+            returns,
+            oidc: crate::oidc::OidcDefaults::default(),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The address to register at the provider:
+    /// `<ORDO_PUBLIC_URL>/auth/callback/t/<tenant>/<name>`.
+    pub fn callback_url(&self, space: &str, name: &str) -> String {
+        format!("{}/auth/callback/t/{space}/{name}", self.public_url)
     }
 
     // ── building a provider ──────────────────────────────────────────────
@@ -584,7 +683,7 @@ impl TenantConnections {
     }
 
     /// Check settings by building the connection they describe.
-    fn check(&self, space: &str, name: &str, s: &Settings) -> Result<(), String> {
+    pub fn check(&self, space: &str, name: &str, s: &Settings) -> Result<(), String> {
         let key = format!("{}0000000000", tenant_key_prefix(&SpaceId(space.into())));
         match s.kind {
             Kind::Oidc => self
@@ -597,7 +696,7 @@ impl TenantConnections {
     }
 
     fn build(&self, space: &str, row: &Row) -> Result<Live, String> {
-        let secret = self.open(space, &row.key, &row.secret)?;
+        let secret = self.store.open(space, &row.key, &row.secret)?;
         match row.settings.kind {
             Kind::Oidc => {
                 let conn =
@@ -624,29 +723,14 @@ impl TenantConnections {
         }
     }
 
-    /// The active connection `name` of tenant `space`, built. `Ok(None)` for
-    /// a tenant or a name that has none, and for a retired one. Read from the
-    /// tenant's database on every call; built again only when its revision
-    /// or key changed.
-    pub async fn resolve(
+    /// The active `row` of tenant `space`, built. Built again only when its
+    /// revision or key changed since the last build.
+    pub fn resolve_row(
         &self,
         space: &str,
         name: &str,
-    ) -> Result<Option<Resolved>, ordo_identity::StoreFault> {
-        if !self.enabled
-            || space == self.home
-            || !ordo_api::well_formed_space(space)
-            || !valid_connection_name(name)
-        {
-            return Ok(None);
-        }
-        let rows = self
-            .rows(space, Some(name))
-            .await
-            .map_err(crate::auth::store_failure::exec_fault)?;
-        let Some(row) = rows.into_iter().find(|r| r.state == "active") else {
-            return Ok(None);
-        };
+        row: Row,
+    ) -> Result<Resolved, ordo_identity::StoreFault> {
         let ck = (space.to_string(), name.to_string());
         let cached = self
             .cache
@@ -668,33 +752,21 @@ impl TenantConnections {
                 live
             }
         };
-        Ok(Some(Resolved {
+        Ok(Resolved {
             space: space.to_string(),
             name: row.name,
             key: row.key,
             role: row.settings.role,
             live,
-        }))
+        })
     }
 
-    /// The tenant's active connections, as a sign-in page shows them:
-    /// `(name, kind)` by name. **Empty for every tenant that has none**,
-    /// including one that does not exist, the home space, a badly formed
-    /// name and a database that cannot be read, so the answer does not
-    /// tell a name that exists from one that does not. Never a secret, a
-    /// client id or an issuer.
-    pub async fn public_list(&self, space: &str) -> Vec<(String, Kind)> {
-        if !self.enabled || space == self.home || !ordo_api::well_formed_space(space) {
-            return Vec::new();
-        }
-        match self.rows(space, None).await {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|r| r.state == "active")
-                .map(|r| (r.name, r.settings.kind))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+    /// Drop the built provider of connection `name`, once it is retired.
+    pub fn forget(&self, space: &str, name: &str) {
+        self.cache
+            .lock()
+            .expect("tenant connections")
+            .remove(&(space.to_string(), name.to_string()));
     }
 
     // ── the originating admin ────────────────────────────────────────────
@@ -712,8 +784,8 @@ impl TenantConnections {
     /// Would `space` still have an active owner who signs in without its own
     /// providers, after `without`? Always `true` for a tenant with no active
     /// connection, unless `force`. Read on `db`, the transaction holding the
-    /// tenant's lock ([`TenantConnections::guarded`]).
-    async fn keeps_on(
+    /// tenant's lock ([`TenantProviderResolver::lock_on`]).
+    pub async fn keeps_on(
         &self,
         db: &TxConn,
         space: &str,
@@ -768,7 +840,7 @@ impl TenantConnections {
                         gone_p.as_deref() == Some(principal.as_str()) && gone_a.as_ref() == Some(a);
                     let reset =
                         reset.as_deref() == Some(member.as_str()) && a.0.starts_with("password:");
-                    !unlinked && !reset && !TenantConnections::tenant_owned(a, &space2)
+                    !unlinked && !reset && !TenantProviderResolver::tenant_owned(a, &space2)
                 });
                 if qualifies {
                     return Ok(true);
@@ -781,20 +853,23 @@ impl TenantConnections {
         .map_err(unavailable)
     }
 
-    /// Take `space`'s lock: a transaction holding an advisory lock in the
-    /// tenant's own database, so every replica sees it. Asked for without
+    /// Take `space`'s lock on `pool`, its own database: a transaction
+    /// holding an advisory lock, so every replica sees it. Asked for without
     /// waiting inside Postgres, and asked again after a pause, so a change
     /// that waits holds no connection between asks.
     ///
-    /// The wait is [`TenantConnections::lock_wait_ms`] of wall-clock time,
-    /// measured from the call. The first ask always runs, so a wait of 0
-    /// asks once and does not wait. Every later ask, and every pause, is
-    /// cut at the deadline, so a slow database cannot stretch the wait: the
-    /// refusal comes within the setting plus about one round trip.
-    pub async fn lock(&self, space: &str) -> Result<TxConn, ExecError> {
-        let deadline = Instant::now() + Duration::from_millis(self.lock_wait_ms);
-        // The table first, on its own connection, before the lock is held.
-        let pool = self.pool(space).await?;
+    /// The wait ends at `deadline`, wall-clock time; `wait_ms` is the
+    /// setting it came from, named in the refusal. The first ask always
+    /// runs, so a wait of 0 asks once and does not wait. Every later ask,
+    /// and every pause, is cut at the deadline, so a slow database cannot
+    /// stretch the wait: the refusal comes within the setting plus about one
+    /// round trip.
+    pub async fn lock_on(
+        pool: &Pool,
+        space: &str,
+        deadline: Instant,
+        wait_ms: u64,
+    ) -> Result<TxConn, ExecError> {
         let key = sql_lit(&format!("ordo-tenant-admin:{space}"));
         let ask = format!("SELECT pg_try_advisory_xact_lock(hashtext({key}))");
         let mut first = true;
@@ -803,7 +878,7 @@ impl TenantConnections {
             if !first && left.is_zero() {
                 break;
             }
-            let once = Self::ask_once(&pool, &ask);
+            let once = Self::ask_once(pool, &ask);
             let got = if first {
                 once.await
             } else {
@@ -827,8 +902,7 @@ impl TenantConnections {
         }
         Err(unavailable(format!(
             "another change to this tenant's owners is in progress; ask again. The wait is \
-             {LOCK_WAIT_ENV}={}",
-            self.lock_wait_ms
+             {LOCK_WAIT_ENV}={wait_ms}"
         )))
     }
 
@@ -852,533 +926,12 @@ impl TenantConnections {
         }
     }
 
-    /// Let go of locks [`TenantConnections::lock`] took.
+    /// Let go of locks [`TenantProviderResolver::lock_on`] took.
     pub async fn release(held: Vec<TxConn>) {
         for tx in held {
             let _ = tx.commit().await;
         }
     }
-
-    /// Run `write` only if, after it, `space` keeps an owner who signs in
-    /// without its own providers (`plan-tenant-providers.md` §8). The check
-    /// and the write happen under the tenant's lock, so two changes at the
-    /// same moment are taken one after the other: the second is checked
-    /// against what the first did.
-    pub async fn guarded<T, F, Fut>(
-        &self,
-        space: &str,
-        without: Without<'_>,
-        force: bool,
-        write: F,
-    ) -> Result<T, ExecError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<T, ExecError>>,
-    {
-        let tx = self.lock(space).await?;
-        match self.keeps_on(&tx, space, without, force).await {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = tx.rollback().await;
-                return Err(no_originating_admin());
-            }
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
-        }
-        let out = write().await;
-        let _ = tx.commit().await;
-        out
-    }
-
-    /// Lock `space` and check it keeps its originating admin after
-    /// `without`. The lock is the caller's to [`TenantConnections::release`]
-    /// once its write is done. `Ok(None)` when it would not keep one.
-    pub async fn hold_if_kept(
-        &self,
-        space: &str,
-        without: Without<'_>,
-    ) -> Result<Option<TxConn>, ExecError> {
-        let tx = self.lock(space).await?;
-        match self.keeps_on(&tx, space, without, false).await {
-            Ok(true) => Ok(Some(tx)),
-            Ok(false) => {
-                let _ = tx.rollback().await;
-                Ok(None)
-            }
-            Err(e) => {
-                let _ = tx.rollback().await;
-                Err(e)
-            }
-        }
-    }
-
-    /// What a membership command takes away, when it can take away an
-    /// owner. `None` for one that cannot.
-    pub fn member_change<'a>(op: &str, bound: &'a BoundParams) -> Option<Without<'a>> {
-        use crate::member_ops::{REMOVE, SET_ROLE, SUSPEND};
-        let text = |n: &str| bound.0.get(n).and_then(Value::as_str).map(str::trim);
-        let member = text("member")?;
-        (op == REMOVE || op == SUSPEND || (op == SET_ROLE && text("role") != Some("owner")))
-            .then_some(Without::Member(member))
-    }
-
-    // ── the arrival ──────────────────────────────────────────────────────
-
-    /// A person signed in through `resolved`: admit them to its tenant at
-    /// its role, under the deployment's ceiling. The words `/auth/complete`
-    /// answers.
-    pub async fn arrive(&self, principal: &str, resolved: &Resolved) -> &'static str {
-        use crate::admission::Outcome;
-        let Some(admission) = &self.admission else {
-            return "refused";
-        };
-        match admission
-            .admit_by_connection(principal, &resolved.space, &resolved.role)
-            .await
-        {
-            Ok(Outcome::Admitted { .. }) => "admitted",
-            Ok(Outcome::AlreadyMember { .. }) => "already-member",
-            _ => "refused",
-        }
-    }
-
-    // ── the ops ──────────────────────────────────────────────────────────
-
-    /// Run one of the four ops.
-    pub async fn execute(
-        &self,
-        op: &str,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        if !self.enabled {
-            return Err(refused(off_message()));
-        }
-        if space == self.home {
-            return Err(refused(
-                "the deployment's own space signs in through the app developer's settings \
-                 (ORDO_AUTH_METHODS and ORDO_AUTH_<NAME>_*), not through a tenant's connection",
-            ));
-        }
-        match op {
-            ADD => self.add(space, bound, caller).await,
-            UPDATE => self.update(space, bound, caller).await,
-            RETIRE => self.retire(space, bound, caller).await,
-            LIST => self.list(space).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a tenant connection op"
-            ))),
-        }
-    }
-
-    fn answer_row(&self, space: &str, r: &Row) -> Value {
-        let mut v = r.settings.to_json();
-        v["name"] = json!(r.name);
-        v["key"] = json!(r.key);
-        v["state"] = json!(r.state);
-        v["secret"] = json!("set");
-        v["callback"] = json!(self.callback_url(space, &r.name));
-        v
-    }
-
-    fn one(&self, space: &str, r: &Row, outcome: &str) -> ExecResult {
-        let mut v = self.answer_row(space, r);
-        v["outcome"] = json!(outcome);
-        ExecResult {
-            position: None,
-            rows: vec![v],
-            next_cursor: None,
-        }
-    }
-
-    async fn add(
-        &self,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        let p = &bound.0;
-        let name = text(p, "name").ok_or_else(|| refused("`name` is required"))?;
-        if !valid_connection_name(&name) {
-            return Err(refused(
-                "`name` is 1 to 32 of a-z, 0-9 and -: what a page passes to /auth/begin",
-            ));
-        }
-        let kind = Kind::parse(&text(p, "kind").unwrap_or_default())
-            .ok_or_else(|| refused("`kind` is `oidc` or `oauth2`"))?;
-        let secret =
-            text(p, "clientSecret").ok_or_else(|| refused("`clientSecret` is required"))?;
-        let settings = Settings {
-            kind,
-            issuer: text(p, "issuer"),
-            authorize_url: text(p, "authorizeUrl"),
-            token_url: text(p, "tokenUrl"),
-            jwks_url: text(p, "jwksUrl"),
-            userinfo_url: text(p, "userinfoUrl"),
-            client_id: text(p, "clientId").ok_or_else(|| refused("`clientId` is required"))?,
-            scope: text(p, "scope").unwrap_or_else(|| match kind {
-                Kind::Oidc => "openid email profile".into(),
-                Kind::OAuth2 => String::new(),
-            }),
-            display_claims: text(p, "displayClaims")
-                .map(|t| list(&t))
-                .unwrap_or_else(|| vec!["name".into(), "preferred_username".into()]),
-            avatar_claim: text(p, "avatarClaim"),
-            use_email: p.get("useEmail").and_then(Value::as_bool).unwrap_or(true),
-            subject_claim: text(p, "subjectClaim").unwrap_or_else(|| "sub".into()),
-            email_claim: text(p, "emailClaim"),
-            email_verified_claim: text(p, "emailVerifiedClaim"),
-            role: role_of(p)?.unwrap_or_else(|| crate::admission::DEFAULT_ROLE.into()),
-        };
-        self.check(space, &name, &settings).map_err(refused)?;
-        // One owner stays able to sign in without the tenant's providers,
-        // checked under the tenant's lock with the insert.
-        self.guarded(space, Without::Nothing, true, || {
-            self.insert(space, &name, kind, &settings, &secret, caller)
-        })
-        .await
-    }
-
-    async fn insert(
-        &self,
-        space: &str,
-        name: &str,
-        kind: Kind,
-        settings: &Settings,
-        secret: &str,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        let existing = self.rows(space, Some(name)).await?;
-        if existing.iter().any(|r| r.state == "active") {
-            return Err(ExecError::new(
-                ErrorCode::Duplicate,
-                format!(
-                    "this tenant already has a connection `{name}`; change it with {UPDATE} or \
-                     retire it with {RETIRE}"
-                ),
-            ));
-        }
-        let rev = existing.first().map(|r| r.rev + 1).unwrap_or(1);
-        let mut random = [0u8; 5];
-        ordo_crypto::fill_random(&mut random);
-        let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let key = tenant_key(&SpaceId(space.into()), &random)
-            .ok_or_else(|| ExecError::internal("a tenant connection key could not be made"))?;
-        let sealed = self.seal(space, &key, secret)?;
-        let pool = self.pool(space).await?;
-        let at = self.members.at();
-        pool.rows(&format!(
-            r#"INSERT INTO "{TABLE}" ("$space","name","key","kind","settings","secret","state","rev","updated_by","updated_at")
-               VALUES ({s},{n},{k},{kind},{set},{sec},'active',{rev},{by},{at})
-               ON CONFLICT ("$space","name") DO UPDATE SET
-                 "key" = EXCLUDED."key", "kind" = EXCLUDED."kind",
-                 "settings" = EXCLUDED."settings", "secret" = EXCLUDED."secret",
-                 "state" = 'active', "rev" = EXCLUDED."rev",
-                 "updated_by" = EXCLUDED."updated_by", "updated_at" = EXCLUDED."updated_at"
-               WHERE "{TABLE}"."state" <> 'active'"#,
-            s = sql_lit(space),
-            n = sql_lit(name),
-            k = sql_lit(&key),
-            kind = sql_lit(kind.as_str()),
-            set = sql_lit(&settings.to_json().to_string()),
-            sec = sql_lit(&sealed),
-            by = sql_lit(caller),
-        ))
-        .await
-        .map_err(unavailable)?;
-        let row = self
-            .rows(space, Some(name))
-            .await?
-            .into_iter()
-            .find(|r| r.key == key)
-            .ok_or_else(|| {
-                ExecError::new(
-                    ErrorCode::Duplicate,
-                    format!("this tenant already has a connection `{name}`"),
-                )
-            })?;
-        self.members.note(
-            space,
-            caller,
-            "connection-added",
-            format!(
-                "name={name} key={key} kind={} role={}",
-                kind.as_str(),
-                row.settings.role,
-            ),
-        );
-        Ok(self.one(space, &row, "added"))
-    }
-
-    async fn active_row(&self, space: &str, bound: &BoundParams) -> Result<Row, ExecError> {
-        let name = text(&bound.0, "name").ok_or_else(|| refused("`name` is required"))?;
-        self.rows(space, Some(&name))
-            .await?
-            .into_iter()
-            .find(|r| r.state == "active")
-            .ok_or_else(|| {
-                ExecError::new(
-                    ErrorCode::NotFound,
-                    format!("this tenant has no active connection `{name}`"),
-                )
-            })
-    }
-
-    async fn update(
-        &self,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        let p = &bound.0;
-        let row = self.active_row(space, bound).await?;
-        for fixed in ["kind", "issuer"] {
-            if let Some(v) = text(p, fixed) {
-                let same = match fixed {
-                    "kind" => v == row.settings.kind.as_str(),
-                    _ => row.settings.issuer.as_deref() == Some(v.as_str()),
-                };
-                if !same {
-                    return Err(refused(format!(
-                        "`{fixed}` cannot change: a subject id is unique only within its issuer, \
-                         so people would sign in as somebody else. Add a new connection with \
-                         {ADD} and retire this one"
-                    )));
-                }
-            }
-        }
-        let mut s = row.settings.clone();
-        let set = |field: &mut Option<String>, k: &str| {
-            if let Some(v) = p.get(k).and_then(Value::as_str) {
-                let v = v.trim();
-                *field = (!v.is_empty()).then(|| v.to_string());
-            }
-        };
-        set(&mut s.authorize_url, "authorizeUrl");
-        set(&mut s.token_url, "tokenUrl");
-        set(&mut s.jwks_url, "jwksUrl");
-        set(&mut s.userinfo_url, "userinfoUrl");
-        set(&mut s.avatar_claim, "avatarClaim");
-        set(&mut s.email_claim, "emailClaim");
-        set(&mut s.email_verified_claim, "emailVerifiedClaim");
-        if let Some(v) = text(p, "clientId") {
-            s.client_id = v;
-        }
-        if let Some(v) = text(p, "scope") {
-            s.scope = v;
-        }
-        if let Some(v) = text(p, "displayClaims") {
-            s.display_claims = list(&v);
-        }
-        if let Some(v) = text(p, "subjectClaim") {
-            s.subject_claim = v;
-        }
-        if let Some(v) = p.get("useEmail").and_then(Value::as_bool) {
-            s.use_email = v;
-        }
-        if let Some(r) = role_of(p)? {
-            s.role = r;
-        }
-        self.check(space, &row.name, &s).map_err(refused)?;
-        let secret = match text(p, "clientSecret") {
-            Some(plain) => self.seal(space, &row.key, &plain)?,
-            None => row.secret.clone(),
-        };
-        let pool = self.pool(space).await?;
-        let done = pool
-            .rows(&format!(
-                r#"UPDATE "{TABLE}" SET "settings" = {set}, "secret" = {sec},
-                     "rev" = "rev" + 1, "updated_by" = {by}, "updated_at" = {at}
-                   WHERE "$space" = {sp} AND "name" = {n} AND "key" = {k} AND "state" = 'active'
-                   RETURNING "rev""#,
-                set = sql_lit(&s.to_json().to_string()),
-                sec = sql_lit(&secret),
-                by = sql_lit(caller),
-                at = self.members.at(),
-                sp = sql_lit(space),
-                n = sql_lit(&row.name),
-                k = sql_lit(&row.key),
-            ))
-            .await
-            .map_err(unavailable)?;
-        if done.is_empty() {
-            return Err(ExecError::new(
-                ErrorCode::NotFound,
-                format!("this tenant has no active connection `{}`", row.name),
-            ));
-        }
-        self.members.note(
-            space,
-            caller,
-            "connection-updated",
-            format!(
-                "name={} key={} secret_replaced={}",
-                row.name,
-                row.key,
-                text(p, "clientSecret").is_some()
-            ),
-        );
-        let fresh = Row {
-            settings: s,
-            rev: row.rev + 1,
-            ..row
-        };
-        Ok(self.one(space, &fresh, "updated"))
-    }
-
-    async fn retire(
-        &self,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        let row = self.active_row(space, bound).await?;
-        let pool = self.pool(space).await?;
-        pool.rows(&format!(
-            r#"UPDATE "{TABLE}" SET "state" = 'retired', "rev" = "rev" + 1,
-                 "updated_by" = {by}, "updated_at" = {at}
-               WHERE "$space" = {sp} AND "name" = {n} AND "key" = {k}"#,
-            by = sql_lit(caller),
-            at = self.members.at(),
-            sp = sql_lit(space),
-            n = sql_lit(&row.name),
-            k = sql_lit(&row.key),
-        ))
-        .await
-        .map_err(unavailable)?;
-        self.cache
-            .lock()
-            .expect("tenant connections")
-            .remove(&(space.to_string(), row.name.clone()));
-        self.members.note(
-            space,
-            caller,
-            "connection-retired",
-            format!("name={} key={}", row.name, row.key),
-        );
-        let gone = Row {
-            state: "retired".into(),
-            rev: row.rev + 1,
-            ..row
-        };
-        Ok(self.one(space, &gone, "retired"))
-    }
-
-    async fn list(&self, space: &str) -> Result<ExecResult, ExecError> {
-        let rows = self.rows(space, None).await?;
-        Ok(ExecResult {
-            position: None,
-            rows: rows.iter().map(|r| self.answer_row(space, r)).collect(),
-            next_cursor: None,
-        })
-    }
-}
-
-fn text(p: &Map<String, Value>, k: &str) -> Option<String> {
-    p.get(k)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn role_of(p: &Map<String, Value>) -> Result<Option<String>, ExecError> {
-    match text(p, "role") {
-        None => Ok(None),
-        Some(r) if ROLES.contains(&r.as_str()) => Ok(Some(r)),
-        Some(_) => Err(refused(
-            "`role` is the role a newcomer is admitted at: owner, manager, editor or viewer",
-        )),
-    }
-}
-
-/// The specs of this module's ops.
-pub fn specs() -> Vec<OpSpec> {
-    let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
-        name: name.to_string(),
-        ty,
-        required,
-        bounds: None,
-    };
-    let text = |name: &str, max: u32, required: bool| {
-        param(name, ParamTy::Text { max_len: Some(max) }, required)
-    };
-    let out: Vec<FieldSpec> = [
-        "name",
-        "key",
-        "kind",
-        "state",
-        "issuer",
-        "authorizeUrl",
-        "tokenUrl",
-        "jwksUrl",
-        "userinfoUrl",
-        "clientId",
-        "secret",
-        "scope",
-        "displayClaims",
-        "avatarClaim",
-        "useEmail",
-        "subjectClaim",
-        "emailClaim",
-        "emailVerifiedClaim",
-        "role",
-        "callback",
-        "outcome",
-    ]
-    .iter()
-    .map(|f| FieldSpec::new(*f))
-    .collect();
-    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>| OpSpec {
-        name: name.to_string(),
-        version_hash: PLATFORM_VERSION.to_string(),
-        sync: if kind == OpKind::Read {
-            Syncability::NotSyncable(NotSyncable::NoAnchor)
-        } else {
-            Syncability::NotSyncable(NotSyncable::NotARead)
-        },
-        kind,
-        params,
-        output_fields: out.clone(),
-        live_capable: false,
-        reads_external: false,
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    let settings = |name_required: bool, kind_required: bool, secret_required: bool| {
-        vec![
-            text("name", 32, name_required),
-            text("kind", 8, kind_required),
-            text("issuer", 2048, false),
-            text("authorizeUrl", 2048, false),
-            text("tokenUrl", 2048, false),
-            text("jwksUrl", 2048, false),
-            text("userinfoUrl", 2048, false),
-            text("clientId", 1024, kind_required),
-            text("clientSecret", 4096, secret_required),
-            text("scope", 1024, false),
-            text("displayClaims", 512, false),
-            text("avatarClaim", 128, false),
-            param("useEmail", ParamTy::Bool, false),
-            text("subjectClaim", 128, false),
-            text("emailClaim", 128, false),
-            text("emailVerifiedClaim", 128, false),
-            text("role", 32, false),
-        ]
-    };
-    vec![
-        spec(ADD, OpKind::Write, settings(true, true, true)),
-        spec(UPDATE, OpKind::Write, settings(true, false, false)),
-        spec(RETIRE, OpKind::Write, vec![text("name", 32, true)]),
-        spec(LIST, OpKind::Read, Vec::new()),
-    ]
 }
 
 #[cfg(test)]
@@ -1429,23 +982,23 @@ mod tests {
         let key = tenant_key(&acme, "abcdef0123").unwrap();
         let other = tenant_key(&SpaceId("spc_other".into()), "abcdef0123").unwrap();
         let id = |s: String| AuthenticatorId(s);
-        assert!(TenantConnections::tenant_owned(
+        assert!(TenantProviderResolver::tenant_owned(
             &id(format!("oidc:{key}:sub-1")),
             "spc_acme"
         ));
-        assert!(TenantConnections::tenant_owned(
+        assert!(TenantProviderResolver::tenant_owned(
             &id(format!("oauth2:{key}:sub-1")),
             "spc_acme"
         ));
-        assert!(!TenantConnections::tenant_owned(
+        assert!(!TenantProviderResolver::tenant_owned(
             &id(format!("oidc:{other}:sub-1")),
             "spc_acme"
         ));
-        assert!(!TenantConnections::tenant_owned(
+        assert!(!TenantProviderResolver::tenant_owned(
             &id("oidc:corp:sub-1".into()),
             "spc_acme"
         ));
-        assert!(!TenantConnections::tenant_owned(
+        assert!(!TenantProviderResolver::tenant_owned(
             &id("passkey:abc".into()),
             "spc_acme"
         ));

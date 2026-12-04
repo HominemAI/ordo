@@ -37,7 +37,7 @@ pub trait ServingNode: Send + Sync {
 /// every database it serves from, its own space, its security record,
 /// and what the runtime sets once built. It was `DeploymentOps` in `apply_op`.
 ///
-/// `Option` on [`crate::platform_ops::PlatformOps`], on the terms its
+/// `Option` on `crate::platform_ops::PlatformOps`, on the terms its
 /// module doc sets for every other wired surface: a deployment either hands
 /// this over **and** registers the spec, or hands over neither.
 pub struct DeploymentOps {

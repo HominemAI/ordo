@@ -45,7 +45,7 @@
 //!
 //! # What this module is not
 //!
-//! It is not provisioning. [`crate::provision::provision_space`] mints
+//! It is not provisioning. `crate::provision::provision_space` mints
 //! custody and writes the founding owner, and it takes a space id as a
 //! string exactly as before, because a space created by an operator naming
 //! it and a space created by the door minting one must not run down two

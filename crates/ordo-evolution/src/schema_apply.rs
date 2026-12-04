@@ -9125,7 +9125,7 @@ impl Forwarded {
 ///
 /// One database gets `evolve.forward_timeout_secs` before the walk leaves
 /// it and moves on; what it did not finish is retried by the catch-up
-/// ([`crate::tenant_forward`]). A walk works on
+/// (`crate::tenant_forward`). A walk works on
 /// `evolve.forward_concurrency` databases at once, so a slow one holds one
 /// of these, not the walk ([`crate::evolve_settings`]).
 pub async fn forward_target(

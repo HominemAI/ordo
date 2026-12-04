@@ -169,7 +169,7 @@ async fn schema_changes(
 }
 
 impl VersionDiff {
-    /// The op's result row. Hand-built, as [`crate::apply_op::Report`]'s
+    /// The op's result row. Hand-built, as `crate::apply_op::Report`'s
     /// is, because it is a wire format.
     pub fn to_json(&self) -> Value {
         let side =

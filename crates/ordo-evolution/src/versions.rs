@@ -2818,7 +2818,7 @@ impl<'a> Versions<'a> {
     /// when `plan.ready` names it. Every other one keeps its pin and gets
     /// an open move in `$moves`, in the phase `plan.held` gives or
     /// `expanding`. It keeps serving its version. The catch-up
-    /// ([`crate::tenant_forward`]) expands its database, gates it, and
+    /// (`crate::tenant_forward`) expands its database, gates it, and
     /// switches the pin with [`Versions::finish_moves`]. Before 2026-11-23
     /// every pin moved here and a tenant whose database was behind was
     /// held closed (25i).
@@ -5061,7 +5061,7 @@ impl<'a> Versions<'a> {
     /// **Change one version setting**, or clear it with `None`, with who
     /// and why. Checked first ([`Versions::check_setting`]), then written
     /// under the pin lock with the pin stream's nudge, so every node reads
-    /// it again at once ([`crate::pin_stream`]) and at the latest on its
+    /// it again at once (`crate::pin_stream`) and at the latest on its
     /// reconcile tick. A value the setting already holds writes nothing.
     pub async fn set_setting(
         &self,

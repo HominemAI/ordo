@@ -178,7 +178,7 @@ pub fn build_specs(f: &Fixture) -> Vec<OpSpec> {
             // can actually see other nodes' writes: that is the bus's
             // job. A deployment wiring `MemoryBus` makes every read here
             // live-capable *and* blind to its siblings — which is why
-            // [`crate::invalidation::PgInvalidationBus`] exists and why
+            // `crate::invalidation::PgInvalidationBus` exists and why
             // it, not this line, is the honest gate on `?live`.
             //
             // One exception, ruled 2026-11-15 (`external-entities`): a read

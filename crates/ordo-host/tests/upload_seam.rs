@@ -150,7 +150,7 @@ fn only_the_write_protocol_updates_entity_rows() {
              variable, never an entity table",
         ),
         (
-            "ordo-host/src/evolution/schema_apply.rs",
+            "ordo-evolution/src/schema_apply.rs",
             "a money or decimal places change the app developer stated with \
              `--places <entity>.<field>=rescale` (25aa): one statement multiplies or divides \
              every stored amount so each keeps its value in the new unit. Like the re-seal \
@@ -161,19 +161,19 @@ fn only_the_write_protocol_updates_entity_rows() {
              value keeps its meaning under a new name, so no group is appended",
         ),
         (
-            "ordo-host/src/evolution/evolve.rs",
+            "ordo-evolution/src/evolve.rs",
             "the reverse of a declared rename, rendered into a stored plan's receipt as a \
              record for the deployment owner. It is text in the receipt and is never sent \
              to a database",
         ),
         (
-            "ordo-host/src/evolution/evolve.rs",
+            "ordo-evolution/src/evolve.rs",
             "the render of a stored plan types each backfill mapping with `EXPLAIN UPDATE` \
              against an empty shadow namespace built from the earlier version's DDL and \
              dropped after. It is planned, never run, and no entity row exists there",
         ),
         (
-            "ordo-host/src/evolution/backfill.rs",
+            "ordo-evolution/src/backfill.rs",
             "the backfill worker (plan-versions.md increment 10b): it fills a column a \
              stored plan makes required, from a mapping over each row's own fields, in \
              chunks under the migration's own lock. Only rows whose new column is null are \

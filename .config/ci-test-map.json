@@ -6,7 +6,11 @@
     "First made 2026-11-02: a file maps to the tests that name its module or its public items, plus the tests that boot a whole app, plus the tests of the feature files that call it. Files on every request path, and files no test names, are \"all\".",
     "e2e_tier: the ordo-host test binaries that boot a whole example app and drive it as its people do, e2e in all but name (owner ask 2026-12-02). A pull request into bleeding runs none of them. A push to bleeding runs them when it reaches them; the release path (pull request to main, nightly, by hand, ci: full) always does. scripts/ci-affected.mjs leaves them out of test_filter on the `none` tier."
   ],
-  "e2e_tier": ["marketing_site_app", "notes_app", "teamspace_app"],
+  "e2e_tier": [
+    "marketing_site_app",
+    "notes_app",
+    "teamspace_app"
+  ],
   "files": {
     "crates/ordo-host/src/access_template.rs": "all",
     "crates/ordo-host/src/account_removal.rs": "all",
@@ -165,14 +169,11 @@
     "crates/ordo-host/src/auth/spaces.rs": "all",
     "crates/ordo-host/src/auth/store_failure.rs": "all",
     "crates/ordo-host/src/auth/tenant.rs": "all",
-    "crates/ordo-host/src/evolution/backfill.rs": "all",
     "crates/ordo-host/src/blob.rs": "all",
     "crates/ordo-host/src/boot_record.rs": "all",
-    "crates/ordo-host/src/evolution/branches.rs": "all",
     "crates/ordo-host/src/branch_ops.rs": "all",
     "crates/ordo-host/src/bucket_ops.rs": "all",
     "crates/ordo-host/src/ceremonies.rs": "all",
-    "crates/ordo-host/src/evolution/clones.rs": "all",
     "crates/ordo-host/src/clone_ops.rs": "all",
     "crates/ordo-host/src/consent.rs": "all",
     "crates/ordo-host/src/console_keys.rs": "all",
@@ -311,9 +312,6 @@
       "direct_uses"
     ],
     "crates/ordo-host/src/directory.rs": "all",
-    "crates/ordo-host/src/evolution/dual_writes.rs": "all",
-    "crates/ordo-host/src/evolution/every_tenant.rs": "all",
-    "crates/ordo-host/src/evolution/grant_kills.rs": "all",
     "crates/ordo-host/src/email_code.rs": [
       "attest",
       "attest_webhook",
@@ -369,13 +367,7 @@
       "usage"
     ],
     "crates/ordo-host/src/enrolment.rs": "all",
-    "crates/ordo-host/src/evolution/environments.rs": [
-      "environments",
-      "promotion"
-    ],
-    "crates/ordo-host/src/evolution/evolve.rs": "all",
     "crates/ordo-host/src/exit_ops.rs": "all",
-    "crates/ordo-host/src/evolution/external_check.rs": "all",
     "crates/ordo-host/src/federation.rs": "all",
     "crates/ordo-host/src/fleet.rs": [
       "apply_everywhere",
@@ -452,9 +444,6 @@
     "crates/ordo-host/src/node_status.rs": "all",
     "crates/ordo-host/src/observed_cost.rs": "all",
     "crates/ordo-host/src/oidc.rs": "all",
-    "crates/ordo-host/src/evolution/backups.rs": "all",
-    "crates/ordo-host/src/evolution/op_catalog.rs": "all",
-    "crates/ordo-host/src/evolution/orphan_ops.rs": "all",
     "crates/ordo-host/src/own_download.rs": [
       "marketing_site_app",
       "notes_app",
@@ -483,21 +472,13 @@
     "crates/ordo-host/src/pin_stream.rs": "all",
     "crates/ordo-host/src/platform_ops.rs": "all",
     "crates/ordo-host/src/presence.rs": "all",
-    "crates/ordo-host/src/evolution/prev_offer.rs": "all",
     "crates/ordo-host/src/principal_directory.rs": "all",
     "crates/ordo-host/src/profile_ops.rs": "all",
-    "crates/ordo-host/src/evolution/precheck.rs": "all",
-    "crates/ordo-host/src/evolution/promotion.rs": "all",
     "crates/ordo-host/src/promotion_ops.rs": "all",
-    "crates/ordo-host/src/evolution/rehearsals.rs": "all",
-    "crates/ordo-host/src/evolution/tenant_builds.rs": "all",
     "crates/ordo-host/src/provision.rs": "all",
     "crates/ordo-host/src/proxy.rs": "all",
     "crates/ordo-host/src/public.rs": "all",
     "crates/ordo-host/src/quotas.rs": "all",
-    "crates/ordo-host/src/evolution/revoked_moves.rs": "all",
-    "crates/ordo-host/src/evolution/rollouts.rs": "all",
-    "crates/ordo-host/src/evolution/rollout_strategies.rs": "all",
     "crates/ordo-host/src/reap_op.rs": [
       "deployment_tenants",
       "marketing_site_app",
@@ -529,7 +510,6 @@
     "crates/ordo-host/src/replay.rs": "all",
     "crates/ordo-host/src/routines.rs": "all",
     "crates/ordo-host/src/runtime.rs": "all",
-    "crates/ordo-host/src/evolution/schema_apply.rs": "all",
     "crates/ordo-host/src/secdrain.rs": "all",
     "crates/ordo-host/src/second_factor_store.rs": "all",
     "crates/ordo-host/src/second_factors.rs": "all",
@@ -556,7 +536,6 @@
     "crates/ordo-host/src/share_ops.rs": "all",
     "crates/ordo-host/src/sinks.rs": "all",
     "crates/ordo-host/src/spaces.rs": "all",
-    "crates/ordo-host/src/evolution/step_door.rs": "all",
     "crates/ordo-host/src/supervisor.rs": "all",
     "crates/ordo-host/src/tenant_erased.rs": [
       "tenant_create",
@@ -586,22 +565,10 @@
     "crates/ordo-host/src/tenant_providers.rs": "all",
     "crates/ordo-host/src/tenant_setup.rs": "all",
     "crates/ordo-host/src/tenant_touches.rs": "all",
-    "crates/ordo-host/src/evolution/tenants.rs": "all",
     "crates/ordo-host/src/tickets.rs": "all",
     "crates/ordo-host/src/tightened.rs": [
       "runtime"
     ],
-    "crates/ordo-host/src/evolution/version_removal.rs": "all",
-    "crates/ordo-host/src/evolution/versions.rs": "all",
-    "crates/ordo-host/src/evolution/versions_diff.rs": "all",
-    "crates/ordo-host/src/evolution/window_ops.rs": "all",
-    "crates/ordo-host/src/evolution/evolve_settings.rs": "all",
-    "crates/ordo-host/src/evolution/mod.rs": "all",
-    "crates/ordo-host/src/evolution/apply_refused.rs": "all",
-    "crates/ordo-host/src/evolution/change_lock.rs": "all",
-    "crates/ordo-host/src/evolution/deployment_ops.rs": "all",
-    "crates/ordo-host/src/evolution/input_caps.rs": "all",
-    "crates/ordo-host/src/evolution/windows.rs": "all",
     "crates/ordo-host/src/workers.rs": "all"
   }
 }

@@ -22,7 +22,7 @@ use ordo_api::OpKind;
 /// How a door op the console calls is held to the rule.
 enum Rule {
     Read,
-    /// The act word the record carries, the `ordo-host/src` file that
+    /// The act word the record carries, the source file (under `crates/`) that
     /// records it and the `ordo-host/tests` file that asserts it.
     Write {
         act: &'static str,
@@ -41,7 +41,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.addConsoleKey",
         Write {
             act: "added",
-            src: "console_keys.rs",
+            src: "ordo-host/src/console_keys.rs",
             test: "console_key.rs",
         },
     ),
@@ -49,7 +49,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.revokeConsoleKey",
         Write {
             act: "revoked",
-            src: "console_keys.rs",
+            src: "ordo-host/src/console_keys.rs",
             test: "console_key.rs",
         },
     ),
@@ -62,7 +62,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.apply",
         Write {
             act: "applied",
-            src: "apply_op.rs",
+            src: "ordo-host/src/apply_op.rs",
             test: "deploy_apply.rs",
         },
     ),
@@ -70,7 +70,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.activate",
         Write {
             act: "activated",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "deploy_apply.rs",
         },
     ),
@@ -80,7 +80,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.revoke",
         Write {
             act: "revoked",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "versions_revoke.rs",
         },
     ),
@@ -88,7 +88,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.unrevoke",
         Write {
             act: "unrevoked",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "versions_revoke.rs",
         },
     ),
@@ -101,7 +101,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.start",
         Write {
             act: "rollout-started",
-            src: "evolution/rollouts.rs",
+            src: "ordo-evolution/src/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -109,7 +109,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.resume",
         Write {
             act: "rollout-resumed",
-            src: "evolution/rollouts.rs",
+            src: "ordo-evolution/src/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -117,7 +117,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.skip",
         Write {
             act: "rollout-skipped",
-            src: "evolution/rollouts.rs",
+            src: "ordo-evolution/src/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -125,7 +125,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.retry",
         Write {
             act: "rollout-retried",
-            src: "evolution/rollouts.rs",
+            src: "ordo-evolution/src/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -133,7 +133,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.abort",
         Write {
             act: "rollout-aborted",
-            src: "evolution/rollouts.rs",
+            src: "ordo-evolution/src/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -141,7 +141,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.finish",
         Write {
             act: "rollout-finished",
-            src: "evolution/rollouts.rs",
+            src: "ordo-evolution/src/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -149,7 +149,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.rollout.hold",
         Write {
             act: "rollout-held",
-            src: "evolution/rollouts.rs",
+            src: "ordo-evolution/src/rollouts.rs",
             test: "rollouts.rs",
         },
     ),
@@ -159,7 +159,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.revertSoak",
         Write {
             act: "soak-reverted",
-            src: "evolution/evolve.rs",
+            src: "ordo-evolution/src/evolve.rs",
             test: "prev_rename.rs",
         },
     ),
@@ -167,7 +167,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.closeSoak",
         Write {
             act: "soak-closed",
-            src: "evolution/evolve.rs",
+            src: "ordo-evolution/src/evolve.rs",
             test: "prev_rename.rs",
         },
     ),
@@ -177,7 +177,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setTenantBuild",
         Write {
             act: "tenant-build-set",
-            src: "evolution/tenant_builds.rs",
+            src: "ordo-evolution/src/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -185,7 +185,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.joinTenantBuild",
         Write {
             act: "tenant-build-joined",
-            src: "evolution/tenant_builds.rs",
+            src: "ordo-evolution/src/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -193,7 +193,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.leaveTenantBuild",
         Write {
             act: "tenant-build-left",
-            src: "evolution/tenant_builds.rs",
+            src: "ordo-evolution/src/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -201,7 +201,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.removeTenantBuild",
         Write {
             act: "tenant-build-removed",
-            src: "evolution/tenant_builds.rs",
+            src: "ordo-evolution/src/tenant_builds.rs",
             test: "tenant_builds.rs",
         },
     ),
@@ -211,7 +211,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setVersionSetting",
         Write {
             act: "version-setting",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "versions_settings.rs",
         },
     ),
@@ -221,7 +221,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.registerEnvironment",
         Write {
             act: "environment-registered",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "environments.rs",
         },
     ),
@@ -230,7 +230,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setOwnEnvironment",
         Write {
             act: "environment-own",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -238,7 +238,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.removeEnvironment",
         Write {
             act: "environment-removed",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -246,7 +246,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.renameEnvironment",
         Write {
             act: "environment-renamed",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -254,7 +254,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.promote",
         Write {
             act: "promoted",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -262,7 +262,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setEnvironmentDoor",
         Write {
             act: "environment-door",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -270,7 +270,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setPromotionSetting",
         Write {
             act: "promotion-setting",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "promotion.rs",
         },
     ),
@@ -279,7 +279,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.pin",
         Write {
             act: "pinned",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "versions_pins.rs",
         },
     ),
@@ -287,7 +287,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.moveOffRevoked",
         Write {
             act: "moved-off-revoked",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "versions_moves.rs",
         },
     ),
@@ -295,7 +295,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setMoveTarget",
         Write {
             act: "move-target",
-            src: "deploy_ops.rs",
+            src: "ordo-host/src/deploy_ops.rs",
             test: "versions_moves.rs",
         },
     ),
@@ -305,7 +305,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.exposeTouch",
         Write {
             act: "tenant-touch-exposed",
-            src: "tenant_touches.rs",
+            src: "ordo-host/src/tenant_touches.rs",
             test: "tenant_touches.rs",
         },
     ),
@@ -313,7 +313,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setWindow",
         Write {
             act: "window-set",
-            src: "evolution/window_ops.rs",
+            src: "ordo-evolution/src/window_ops.rs",
             test: "windows.rs",
         },
     ),
@@ -321,7 +321,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.deleteWindow",
         Write {
             act: "window-deleted",
-            src: "evolution/window_ops.rs",
+            src: "ordo-evolution/src/window_ops.rs",
             test: "windows.rs",
         },
     ),
@@ -329,7 +329,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.skipWindow",
         Write {
             act: "window-skipped",
-            src: "evolution/window_ops.rs",
+            src: "ordo-evolution/src/window_ops.rs",
             test: "windows.rs",
         },
     ),
@@ -337,7 +337,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.deleteSkip",
         Write {
             act: "skip-deleted",
-            src: "evolution/window_ops.rs",
+            src: "ordo-evolution/src/window_ops.rs",
             test: "windows.rs",
         },
     ),
@@ -347,7 +347,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.create",
         Write {
             act: "tenant-created",
-            src: "tenant_ops.rs",
+            src: "ordo-host/src/tenant_ops.rs",
             test: "deployment_tenants.rs",
         },
     ),
@@ -355,7 +355,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.reap",
         Write {
             act: "space_reaped",
-            src: "reap_op.rs",
+            src: "ordo-host/src/reap_op.rs",
             test: "deployment_tenants.rs",
         },
     ),
@@ -363,7 +363,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.pauseTenant",
         Write {
             act: "tenant-paused",
-            src: "pause.rs",
+            src: "ordo-host/src/pause.rs",
             test: "deployment_tenants.rs",
         },
     ),
@@ -371,7 +371,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.resumeTenant",
         Write {
             act: "tenant-resumed",
-            src: "pause.rs",
+            src: "ordo-host/src/pause.rs",
             test: "deployment_tenants.rs",
         },
     ),
@@ -379,7 +379,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.export",
         Write {
             act: "space_exported",
-            src: "exit_ops.rs",
+            src: "ordo-host/src/exit_ops.rs",
             test: "exit_ops.rs",
         },
     ),
@@ -387,7 +387,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.delete",
         Write {
             act: "space_erased",
-            src: "exit_ops.rs",
+            src: "ordo-host/src/exit_ops.rs",
             test: "exit_ops.rs",
         },
     ),
@@ -395,7 +395,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.attachBucket",
         Write {
             act: "bucket_attached",
-            src: "bucket_ops.rs",
+            src: "ordo-host/src/bucket_ops.rs",
             test: "attach_bucket.rs",
         },
     ),
@@ -403,7 +403,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.detachBucket",
         Write {
             act: "bucket_detached",
-            src: "bucket_ops.rs",
+            src: "ordo-host/src/bucket_ops.rs",
             test: "attach_bucket.rs",
         },
     ),
@@ -416,7 +416,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.setQuota",
         Write {
             act: "quota-set",
-            src: "quotas.rs",
+            src: "ordo-host/src/quotas.rs",
             test: "deployment_quotas.rs",
         },
     ),
@@ -428,7 +428,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.revokeLink",
         Write {
             act: "link-revoked",
-            src: "share_links.rs",
+            src: "ordo-host/src/share_links.rs",
             test: "share_links.rs",
         },
     ),
@@ -436,7 +436,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.revokeShare",
         Write {
             act: "share-revoked",
-            src: "share_ops.rs",
+            src: "ordo-host/src/share_ops.rs",
             test: "sharing.rs",
         },
     ),
@@ -451,7 +451,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.invite",
         Write {
             act: "invitation-issued",
-            src: "invite_ops.rs",
+            src: "ordo-host/src/invite_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -459,7 +459,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.setRole",
         Write {
             act: "member-role-changed",
-            src: "member_ops.rs",
+            src: "ordo-host/src/member_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -467,7 +467,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.remove",
         Write {
             act: "member-removed",
-            src: "member_ops.rs",
+            src: "ordo-host/src/member_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -475,7 +475,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.addToGroup",
         Write {
             act: "group-member-added",
-            src: "profile_ops.rs",
+            src: "ordo-host/src/profile_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -487,7 +487,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.suspend",
         Write {
             act: "MembershipSuspended",
-            src: "member_ops.rs",
+            src: "ordo-host/src/member_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -495,7 +495,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.reinstate",
         Write {
             act: "MembershipReactivated",
-            src: "member_ops.rs",
+            src: "ordo-host/src/member_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -503,7 +503,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.createGroup",
         Write {
             act: "group-created",
-            src: "profile_ops.rs",
+            src: "ordo-host/src/profile_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -511,7 +511,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.deleteGroup",
         Write {
             act: "group-deleted",
-            src: "profile_ops.rs",
+            src: "ordo-host/src/profile_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -519,7 +519,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.removeFromGroup",
         Write {
             act: "group-member-removed",
-            src: "profile_ops.rs",
+            src: "ordo-host/src/profile_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -527,7 +527,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.setOpAccess",
         Write {
             act: "profile-op-set",
-            src: "profile_ops.rs",
+            src: "ordo-host/src/profile_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -535,7 +535,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.resetOpAccess",
         Write {
             act: "profile-op-reset",
-            src: "profile_ops.rs",
+            src: "ordo-host/src/profile_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -543,7 +543,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.setMemberAccess",
         Write {
             act: "profile-member-set",
-            src: "profile_ops.rs",
+            src: "ordo-host/src/profile_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -551,7 +551,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.revokeInvitation",
         Write {
             act: "invitation-revoked",
-            src: "invite_ops.rs",
+            src: "ordo-host/src/invite_ops.rs",
             test: "people_reads.rs",
         },
     ),
@@ -559,7 +559,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.setAdmission",
         Write {
             act: "admission-policy-set",
-            src: "admission.rs",
+            src: "ordo-host/src/admission.rs",
             test: "admission.rs",
         },
     ),
@@ -568,7 +568,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.recoverMember",
         Write {
             act: "opened",
-            src: "recovery.rs",
+            src: "ordo-host/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -576,7 +576,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.approveMemberRecovery",
         Write {
             act: "approved",
-            src: "recovery.rs",
+            src: "ordo-host/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -584,7 +584,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.setRecoveryPolicy",
         Write {
             act: "policy-set",
-            src: "identity_ops.rs",
+            src: "ordo-host/src/identity_ops.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -594,7 +594,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.succeedOwner",
         Write {
             act: "owner-succeeded",
-            src: "recovery.rs",
+            src: "ordo-host/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -602,7 +602,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.identity.resolveObjection",
         Write {
             act: "objection-resolved",
-            src: "recovery.rs",
+            src: "ordo-host/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -750,13 +750,13 @@ fn every_write_records_its_act_and_a_test_asserts_it() {
         let Write { act, src, test } = rule else {
             continue;
         };
-        let code = host(&format!("src/{src}"));
+        let code = host(&format!("../{src}"));
         // An act built from two words (`bucket_{verb}`) is found by both.
         let built = act.split_once('_').is_some_and(|(stem, word)| {
             code.contains(&format!("\"{stem}_")) && code.contains(&format!("\"{word}\""))
         });
         if !code.contains(act) && !built {
-            missing.push(format!("{op}: ordo-host/src/{src} records no `{act}`"));
+            missing.push(format!("{op}: {src} records no `{act}`"));
         }
         if !host(&format!("tests/{test}")).contains(act) {
             missing.push(format!(

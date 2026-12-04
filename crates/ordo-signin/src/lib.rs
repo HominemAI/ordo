@@ -14,6 +14,7 @@
 pub mod access_template;
 pub mod admission;
 pub mod ceremonies;
+pub mod console_keys;
 pub mod contact_email;
 pub mod credentials;
 pub mod email_code;
@@ -33,6 +34,7 @@ pub mod renewal;
 pub mod second_factor_store;
 pub mod second_factors;
 pub mod security_level;
+pub mod self_serve;
 pub mod session_policy;
 pub mod sessions;
 pub mod store_failure;

@@ -853,6 +853,22 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    - `catalog` moved down to `ordo-evolution` beside `op_catalog`. It named
      only `manifests`. `collect_entities` became `pub` there; the host
      re-exports it `pub(crate)` and the four public items at the root.
+10. `deploy_ops::execute` is broken up, moves only (2026-12-04). It was
+    1 function of 1,078 lines; it is 106 now, a table of ops.
+    - 29 private functions, each moved as it was: 23 arms (the 3 guarded
+      `setPromotionSetting` arms count 3), and the
+      6 setting groups of `setVersionSetting` (rollout, backfill, soak,
+      windows, input caps, evolve). Longest: `activate` 94 lines,
+      `set_version_setting` 80, `version_source` 50, `promote` 49,
+      `version_settings` 49.
+    - The early `return Ok(ExecResult { rows: vec![row] })` in the
+      setting groups became `Ok(row)`: `execute` wraps every row that way.
+    - 4 helpers for real duplication: `setting_answer` (5 setting
+      groups), `read_ordinal` (3), `own_of` (5), `chain_json` (6).
+    - Left: the 3 short arms (`versions`, `diff`, `revoked`) stay inline;
+      `soak.length`'s answer records a literal name, so it keeps its own
+      tail; the prune and preview setting arms differ in method, error
+      text and record kind; the `value`/`reason` reads are one line each.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

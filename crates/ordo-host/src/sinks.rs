@@ -118,7 +118,7 @@ impl SinkEntry {
 }
 
 /// `clone.sinks`, defined with the clone settings that hold it.
-pub use crate::evolution::clones::SinkScope;
+pub use ordo_evolution::clones::SinkScope;
 
 /// **Whether what `space` sends goes to the sink here**: a clone, always;
 /// any tenant when this deployment is staging and `clone.sinks` is `on`.

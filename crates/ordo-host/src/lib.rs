@@ -76,7 +76,6 @@ pub mod direct_uses;
 pub mod directory;
 pub mod email_code;
 pub mod enrolment;
-pub mod evolution;
 pub mod exit_ops;
 pub mod federation;
 pub mod fleet;
@@ -161,9 +160,9 @@ pub mod tickets;
 pub mod tightened;
 pub mod workers;
 
-// Evolution moved under `evolution/` (plan-host-split.md, "Evolution");
-// the old paths stay so no caller changes.
-pub use evolution::{
+// Evolution is the crate `ordo-evolution` (plan-host-split.md,
+// "Evolution"); the old paths stay so no caller changes.
+pub use ordo_evolution::{
     apply_refused, backfill, backups, change_lock, deployment_ops, dual_writes, environments,
     every_tenant, evolve, evolve_settings, external_check, grant_kills, input_caps, op_catalog,
     orphan_ops, precheck, prev_offer, rehearsals, revoked_moves, rollout_strategies, rollouts,
@@ -171,30 +170,30 @@ pub use evolution::{
     window_ops, windows,
 };
 
-pub use evolution::op_catalog::{
+pub use ordo_evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,
 };
-pub(crate) use evolution::op_catalog::{count_pair, param_ty_of};
+pub(crate) use ordo_evolution::op_catalog::{count_pair, param_ty_of};
 
 /// The branches: the record in evolution, the ops in the host
 /// (`branch_ops`). One path for both, so no caller changes.
 pub mod branches {
     pub use crate::branch_ops::*;
-    pub use crate::evolution::branches::*;
+    pub use ordo_evolution::branches::*;
 }
 
 /// The clones: what a clone is in evolution, the clone in and the ops in
 /// the host (`clone_ops`). One path for both, so no caller changes.
 pub mod clones {
     pub use crate::clone_ops::*;
-    pub use crate::evolution::clones::*;
+    pub use ordo_evolution::clones::*;
 }
 
 /// The promotion gate: the gate in evolution, the op in the host
 /// (`promotion_ops`). One path for both, so no caller changes.
 pub mod promotion {
-    pub use crate::evolution::promotion::*;
     pub use crate::promotion_ops::*;
+    pub use ordo_evolution::promotion::*;
 }
 
 use std::sync::Arc;

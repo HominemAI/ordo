@@ -207,7 +207,7 @@ impl StepDoor {
         max: usize,
     ) -> Result<Value, StepDoorError> {
         let body = serde_json::json!({ "$space": space, "tenant": tenant, "env": env });
-        let path = format!("/op/{}", crate::evolution::clones::CLONE_OUT);
+        let path = format!("/op/{}", crate::clones::CLONE_OUT);
         let read = self.send(
             "POST",
             &path,

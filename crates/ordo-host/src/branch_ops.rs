@@ -1,7 +1,7 @@
 //! **The branch ops** (`plan-versions.md` §3.3; `plan-environments.md`
 //! §2.2): `ordo apply --branch`, `ordo branches delete`, the list and the
 //! idle setting at the door. They call the apply, make and reap tenants;
-//! the record they keep is `crate::evolution::branches`, which says what a
+//! the record they keep is `ordo_evolution::branches`, which says what a
 //! branch is.
 
 use ordo_api::{
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::apply_op::{self, DeploymentOps};
 use crate::environments::Environments;
-use crate::evolution::branches::{
+use ordo_evolution::branches::{
     get, idle_setting, list, set_idle, tenant_name, Branch, BranchRefusal, IDLE_DEFAULT_SECS,
     IDLE_SETTING, MAX_BRANCH_CHARS,
 };

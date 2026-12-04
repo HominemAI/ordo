@@ -178,7 +178,7 @@ pub fn build_specs(f: &Fixture) -> Vec<OpSpec> {
             // can actually see other nodes' writes: that is the bus's
             // job. A deployment wiring `MemoryBus` makes every read here
             // live-capable *and* blind to its siblings — which is why
-            // [`crate::invalidation::PgInvalidationBus`] exists and why
+            // `crate::invalidation::PgInvalidationBus` exists and why
             // it, not this line, is the honest gate on `?live`.
             //
             // One exception, ruled 2026-11-15 (`external-entities`): a read
@@ -346,7 +346,7 @@ fn manifest_fields(f: &Fixture, q: &ordo_sema::ir::Query) -> Vec<FieldSpec> {
 /// `std.E.list` when `name` is `std.E.count` and the list exists: the op
 /// whose manifest a count's conditions validate against (`std-library.md`
 /// §2.1).
-pub(crate) fn count_pair(f: &Fixture, name: &str) -> Option<String> {
+pub fn count_pair(f: &Fixture, name: &str) -> Option<String> {
     let entity = name.strip_prefix("std.")?.strip_suffix(".count")?;
     let list = format!("std.{entity}.list");
     f.registry.get(&list).map(|_| list)
@@ -492,7 +492,7 @@ fn param_bounds(op: &ordo_syntax::OpDecl, p: &ordo_syntax::ParamDecl) -> Option<
 ///   refuses `$f: blob` with class `blob_parameter`, so reaching `None`
 ///   here would mean that refusal regressed — which the caller treats as
 ///   the invariant violation it is rather than defaulting to text.
-pub(crate) fn param_ty_of(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
+pub fn param_ty_of(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
     param_ty(p)
 }
 

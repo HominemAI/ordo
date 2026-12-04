@@ -3298,7 +3298,7 @@ pub(crate) fn sealing_step(p: &StoredPlan) -> bool {
 
 /// A stored step whose every backfill is B10, a blind index computed again
 /// under a new `normalize`.
-pub(crate) fn reindex_only(p: &StoredPlan) -> bool {
+pub fn reindex_only(p: &StoredPlan) -> bool {
     serde_json::from_str::<Value>(&p.receipt).is_ok_and(|r| {
         r["backfills"]
             .as_array()

@@ -723,7 +723,7 @@ pub async fn rehearse(
     if req.tenants.iter().all(|t| t.trim().is_empty()) {
         return Err(RehearsalRefusal::NoTenants);
     }
-    let clones = crate::evolution::clones::clones(pool)
+    let clones = crate::clones::clones(pool)
         .await
         .map_err(|e| RehearsalRefusal::Input(e.to_string()))?;
     let mut spaces = Vec::new();

@@ -7,8 +7,8 @@
 //! disposition, the sandbox policy and `nosniff` for every response that
 //! carries stored bytes.
 //!
-//! This scan reads the non-test source of `ordo-host` and `ordo-api` and
-//! fails on:
+//! This scan reads the non-test source of `ordo-host`, `ordo-evolution`
+//! and `ordo-api` and fails on:
 //!
 //! - bytes fetched from file storage (`in_store(`) anywhere but the one
 //!   `BlobPort` implementation;
@@ -53,7 +53,11 @@ const MENTIONS: &[(&str, &str)] = &[
 fn sources() -> Vec<(String, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut out = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![crates.join("ordo-host/src"), crates.join("ordo-api/src")];
+    let mut stack: Vec<PathBuf> = vec![
+        crates.join("ordo-host/src"),
+        crates.join("ordo-evolution/src"),
+        crates.join("ordo-api/src"),
+    ];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).expect("dir") {
             let p = entry.expect("entry").path();

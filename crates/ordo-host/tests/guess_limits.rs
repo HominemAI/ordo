@@ -421,7 +421,13 @@ async fn a_deployment_setter_with_no_home_refuses_every_space() {
         .await
         .expect_err("no home, no deployment setting");
     assert_eq!(err.code, ordo_api::ErrorCode::NotFound, "{err:?}");
-    let emails = ordo_host::contact_email::ContactEmails::in_memory(Default::default());
+    let emails = ordo_host::contact_email::ContactEmails::in_memory(Default::default())
+        .with_platform_ops(
+            ordo_host::platform_ops::specs()
+                .into_iter()
+                .map(|s| s.name)
+                .collect(),
+        );
     let err = emails
         .execute(
             ordo_host::contact_email::SET_POLICY,

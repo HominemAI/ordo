@@ -182,7 +182,7 @@ fn errors_answer_through_the_edges_responses() {
     let allowed = [
         // Busy is `ApiError::server_busy`, anything else an `EdgeError`;
         // this impl only picks which.
-        "ordo-host/src/auth/store_failure.rs",
+        "ordo-host/src/signin/store_failure.rs",
     ];
     let mut wrong = Vec::new();
     for (file, body) in sources() {

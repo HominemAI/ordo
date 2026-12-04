@@ -40,6 +40,9 @@ use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::{json, Value};
 
+/// A tenant's own password limits, inside the app developer's range.
+pub const SET_PASSWORD_LIMITS: &str = "std.space.setLinkPasswordLimits";
+
 /// `std.deployment.setSessionPolicy`: the app developer's layer.
 pub const SET_APP: &str = "std.deployment.setSessionPolicy";
 /// `std.space.setSessionPolicy`: a tenant's own values.
@@ -56,7 +59,7 @@ pub const OPS: [&str; 3] = [SET_APP, SET_TENANT, READ_TENANT];
 pub const TEMPLATE_GOVERNED: [&str; 4] = [
     SET_TENANT,
     READ_TENANT,
-    crate::share_links::SET_PASSWORD_LIMITS,
+    SET_PASSWORD_LIMITS,
     crate::guess_limits::SET_TENANT,
 ];
 
@@ -64,7 +67,7 @@ pub const TEMPLATE_GOVERNED: [&str; 4] = [
 /// and the owner still reaches the op so the refusal names the setting.
 pub const TENANT_SETTERS: [&str; 3] = [
     SET_TENANT,
-    crate::share_links::SET_PASSWORD_LIMITS,
+    SET_PASSWORD_LIMITS,
     crate::guess_limits::SET_TENANT,
 ];
 
@@ -488,8 +491,8 @@ fn refused(why: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, why.into())
 }
 
-fn unavailable(e: impl crate::Faulty) -> ExecError {
-    crate::op_store_unavailable(e)
+fn unavailable(e: impl crate::signin::store_failure::Faulty) -> ExecError {
+    crate::signin::store_failure::op_store_unavailable(e)
 }
 
 /// A parameter: absent, `default` (clear this layer's value), or a value.
@@ -720,7 +723,7 @@ impl SessionPolicies {
             deployment,
             backing: Backing::Pg(pool),
             home: None,
-            now: Arc::new(crate::runtime::now_secs),
+            now: Arc::new(ordo_exec::clock::now_secs),
             stream: None,
         }
     }
@@ -731,7 +734,7 @@ impl SessionPolicies {
             deployment,
             backing: Backing::Memory(Mutex::new(Memory::default())),
             home: None,
-            now: Arc::new(crate::runtime::now_secs),
+            now: Arc::new(ordo_exec::clock::now_secs),
             stream: None,
         }
     }
@@ -757,7 +760,7 @@ impl SessionPolicies {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the app developer's session policy could not be read",
                         )
@@ -795,7 +798,7 @@ impl SessionPolicies {
                 ))
                 .await
                 .map(|_| ())
-                .map_err(|e| crate::auth::store_failure::pool_fault(e, "the app developer's session policy could not be written")),
+                .map_err(|e| crate::signin::store_failure::pool_fault(e, "the app developer's session policy could not be written")),
         }
     }
 
@@ -816,7 +819,7 @@ impl SessionPolicies {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the tenant's session policy could not be read",
                         )
@@ -858,7 +861,7 @@ impl SessionPolicies {
                 ))
                 .await
                 .map(|_| ())
-                .map_err(|e| crate::auth::store_failure::pool_fault(e, "the tenant's session policy could not be written")),
+                .map_err(|e| crate::signin::store_failure::pool_fault(e, "the tenant's session policy could not be written")),
         }
     }
 

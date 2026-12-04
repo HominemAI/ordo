@@ -311,6 +311,73 @@ It does not hold as stated.
   so the traits are clean once `versions` is in the evolution crate.
   PinNotifier depends on DeployState and GrantSink.
 
+## Auth
+
+### Stage 1, 2026-12-03: moved inside the host
+
+23 modules (`auth.rs` with its `auth/` folder, and 22 single files),
+29,098 lines, moved to `crates/ordo-host/src/signin/`. `signin/mod.rs`
+(34 lines) declares each. `lib.rs` re-exports each at its old path, so
+no caller or test changed. Only paths in source-scan tests, the test map
+and the coverage inventory were updated.
+
+- Moved: `auth`, `recovery`, `session_policy`, `oidc`, `guess_limits`,
+  `identity_keys`, `contact_email`, `recovery_codes`, `recovery_settings`,
+  `credentials`, `sessions`, `passkeys`, `tickets`, `renewal`,
+  `admission`, `enrolment`, `email_code`, `second_factors`,
+  `second_factor_store`, `security_level`, `federation`, `ceremonies`,
+  `principal_directory`.
+- Cycles the script lists for `src/signin`: 20.
+  `access_template`, `consent`, `console_keys`, `credential_ops`, `mail`,
+  `member_ops`, `pause`, `pgsync`, `platform_ops`, `presence`,
+  `provision`, `registrations`, `release_ops`, `runtime`, `self_serve`,
+  `serve`, `share_accept`, `share_links`, `share_ops`,
+  `tenant_providers`.
+- Left in the host on purpose: the op surfaces `identity_ops`,
+  `credential_ops`, `member_ops`, `profile_ops`, `invite_ops`,
+  `people_ops`, `recovery_hold`, `identity_removal`, `console_keys`,
+  `consent`, `tenant_providers` and `self_serve`. They are operations,
+  a layer above.
+
+### Stage 2, 2026-12-03: the HTTP app moved back up
+
+The HTTP sign-in app is wiring: routes, and an app state holding handles
+to host op surfaces. It moved back to `src/auth.rs` (3,168 lines) and
+`src/auth/` (20 files, 7,868 lines). `lib.rs` declares `pub mod auth;`
+again.
+
+- `store_failure` stayed down, as `src/signin/store_failure.rs` (393
+  lines). The lower files use its fault mapping and `StoreFailure`.
+- One impl went up with the app: `IntoFault for mail::MailError`, now in
+  `auth.rs`, since `mail` is a host service.
+- `crate::auth::store_failure::*` and `crate::auth::StoreFailure` still
+  resolve, re-exported from `auth.rs`. Files in `src/signin/` name
+  `crate::signin::store_failure`.
+- Cycles for `src/signin`: 20 before, 8 after. Left: `access_template`,
+  `mail`, `member_ops`, `platform_ops`, `presence`, `provision`,
+  `runtime`, `share_links`.
+
+### Stage 3, 2026-12-04: the last 8 cycles
+
+Cycles for `src/signin`: 8 before, 0 after. The folder is 18,558 lines.
+
+- Plain names: `ordo_exec::clock::now_secs`, `ordo_mail` items,
+  `ordo_exec::erase::SYSTEM_SPACE`, `deployment_ops::PLATFORM_VERSION`.
+- Moved down into `signin/`: `access_template` (with its 5 reserved op
+  names; `serve.rs` re-exports them), `pgsync`, `layered_limits`,
+  `member_ops::ROLES` (to `admission`), `SET_PASSWORD_LIMITS` (to
+  `session_policy`), and `Faulty` with `op_store_unavailable` from
+  `lib.rs` (to `store_failure`). The `MailError` conversion is in
+  `store_failure` too: `MailError` is `ordo-mail`'s type.
+- Moved up to the host: the `Admission` type, which holds `MemberOps`,
+  as `admission_ops.rs`; `recovery::roles_from`, the door's reader of
+  roles, into `recovery_hold`. `crate::admission` and `crate::recovery`
+  are facades over both halves.
+- One constructor change: `ContactEmails` no longer reads the op
+  catalogue. The host gives it the platform op names with
+  `with_platform_ops`. The 1 runtime site and 5 test sites pass them.
+- No interface was added for sign-in.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
@@ -379,8 +446,14 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    - The work was planned in one session and done by 6 parallel agents
      in worktrees, each checked by clippy and `layers.mjs`, merged here.
 5. `src/evolution/` is the crate `ordo-evolution`, layer `service`.
-   Built 2026-12-03 (Stage 4 above). Next: auth (about 25k lines), then
-   `runtime.rs` and `platform_ops.rs`.
+   Built 2026-12-03 (Stage 4 above).
+6. Sign-in is gathered in `src/signin/` with 0 cycles (2026-12-04, see
+   "Auth"). Next: lift it to its own crate. The HTTP app and the op
+   surfaces stay in the host.
+7. `runtime.rs` (8,715 lines) and `platform_ops.rs` (3,493) are being
+   split into submodules inside the host, moves only. Helpers for their
+   repeated shapes (38 "wired no state" accessors, about 40 dispatch
+   arms, the env readers) come after the split, as a separate step.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

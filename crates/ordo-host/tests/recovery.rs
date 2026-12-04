@@ -139,9 +139,14 @@ fn harness_full(
             .with_failure_limit(failures_per_minute),
     );
     let read = clock.clone();
-    let emails = Arc::new(ordo_host::contact_email::ContactEmails::in_memory(
-        Default::default(),
-    ));
+    let emails = Arc::new(
+        ordo_host::contact_email::ContactEmails::in_memory(Default::default()).with_platform_ops(
+            ordo_host::platform_ops::specs()
+                .into_iter()
+                .map(|s| s.name)
+                .collect(),
+        ),
+    );
     let mut service = Recovery::new(
         Arc::new(MemoryRecoveryStore::new()),
         tickets.clone(),

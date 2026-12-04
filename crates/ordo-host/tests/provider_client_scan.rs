@@ -10,7 +10,7 @@
 //!
 //! - a request to a provider built or sent outside `federation.rs`;
 //! - an HTTP client or the egress `fetch` named in provider code other than
-//!   the host's one transport (`ordo-host/src/federation.rs`);
+//!   the host's one transport (`ordo-host/src/signin/federation.rs`);
 //! - a failure sorted by the word it carries (`kind == "rejected"`,
 //!   `reason() == "provider-busy"`, `to_string().contains(..)`).
 
@@ -64,8 +64,8 @@ fn provider_files() -> Vec<String> {
         }
     }
     for rel in [
-        "ordo-host/src/federation.rs",
-        "ordo-host/src/oidc.rs",
+        "ordo-host/src/signin/federation.rs",
+        "ordo-host/src/signin/oidc.rs",
         "ordo-host/src/tenant_providers.rs",
         "ordo-host/src/auth/oidc.rs",
         "ordo-host/src/auth/federated.rs",
@@ -78,7 +78,9 @@ fn provider_files() -> Vec<String> {
     assert!(
         out.iter().any(|f| f == "ordo-identity/src/oidc.rs")
             && out.iter().any(|f| f == "ordo-identity/src/oauth2.rs")
-            && out.iter().any(|f| f == "ordo-host/src/federation.rs"),
+            && out
+                .iter()
+                .any(|f| f == "ordo-host/src/signin/federation.rs"),
         "the scan is reading the wrong tree"
     );
     out
@@ -143,7 +145,7 @@ fn every_provider_call_goes_through_the_provider_client() {
         let body = read(&file);
         for line in code_lines(&body) {
             // The one transport implementation, over the egress kernel.
-            if file != "ordo-host/src/federation.rs" {
+            if file != "ordo-host/src/signin/federation.rs" {
                 for n in &net {
                     if line.contains(n.as_str()) {
                         wrong.push(format!("{file}: {}", line.trim()));

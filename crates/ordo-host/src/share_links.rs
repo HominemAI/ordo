@@ -157,8 +157,9 @@ pub const SET_LINK_LIFETIME: &str = "std.space.setShareLinkLifetime";
 pub const SET_LINK_PASSWORD: &str = "std.space.setLinkPassword";
 /// A link's maximum number of opens: a number, or `none`.
 pub const SET_LINK_MAX_OPENS: &str = "std.space.setLinkMaxOpens";
-/// A tenant's own password limits, inside the app developer's range.
-pub const SET_PASSWORD_LIMITS: &str = "std.space.setLinkPasswordLimits";
+/// A tenant's own password limits, defined with the template-governed
+/// setters in sign-in's session policy.
+pub use crate::session_policy::SET_PASSWORD_LIMITS;
 /// The app developer's password limits, in the deployment's own space.
 pub const SET_APP_PASSWORD_LIMITS: &str = "std.deployment.setLinkPasswordLimits";
 

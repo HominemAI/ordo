@@ -95,10 +95,16 @@ pub mod second_step;
 pub mod share;
 pub mod signup;
 pub mod spaces;
-pub mod store_failure;
 pub mod tenant;
 
-pub use store_failure::StoreFailure;
+/// The store failure type and its fault mapping live in sign-in
+/// (`signin/store_failure.rs`), below the app; this path stays so no caller
+/// changes.
+pub mod store_failure {
+    pub use crate::signin::store_failure::*;
+}
+
+pub use crate::signin::store_failure::StoreFailure;
 
 /// Extracted rather than taking the whole [`PlatformState`], so these two
 /// routes depend on the one thing they use. It also means a deployment can

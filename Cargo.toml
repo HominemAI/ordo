@@ -54,6 +54,11 @@ layers = ["foundation", "language", "service", "host", "tool"]
 # 2026-12-03. A new unit is listed as `[[workspace.metadata.ordo.units]]`
 # with `crate`, `dir` and `cycles`.
 
+[[workspace.metadata.ordo.units]]
+crate = "ordo-host"
+dir = "src/signin"
+cycles = []
+
 [workspace.package]
 edition = "2021"
 # A release sets this and `RELEASE_DATE` in crates/ordo-plan/src/edition.rs

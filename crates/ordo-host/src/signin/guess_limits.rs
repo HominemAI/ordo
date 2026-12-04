@@ -415,8 +415,8 @@ pub struct GuessLimits {
     stream: Option<Arc<ordo_secevent::Recorder>>,
 }
 
-fn unavailable(e: impl crate::auth::store_failure::IntoFault) -> ExecError {
-    crate::auth::store_failure::exec_unavailable(e)
+fn unavailable(e: impl crate::signin::store_failure::IntoFault) -> ExecError {
+    crate::signin::store_failure::exec_unavailable(e)
 }
 
 impl GuessLimits {
@@ -470,7 +470,7 @@ impl GuessLimits {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the app developer's password slowdown could not be read",
                         )
@@ -507,7 +507,7 @@ impl GuessLimits {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the tenant's password slowdown could not be read",
                         )
@@ -745,7 +745,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     let out = layered::answer_fields::<Field>();
     let spec = |name: &str, params: Vec<ParamSpec>| OpSpec {
         name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Write,
         params,
         output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),

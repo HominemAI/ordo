@@ -559,7 +559,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.setAdmission",
         Write {
             act: "admission-policy-set",
-            src: "ordo-host/src/admission.rs",
+            src: "ordo-host/src/admission_ops.rs",
             test: "admission.rs",
         },
     ),
@@ -568,7 +568,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.recoverMember",
         Write {
             act: "opened",
-            src: "ordo-host/src/recovery.rs",
+            src: "ordo-host/src/signin/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -576,7 +576,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.approveMemberRecovery",
         Write {
             act: "approved",
-            src: "ordo-host/src/recovery.rs",
+            src: "ordo-host/src/signin/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -594,7 +594,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.succeedOwner",
         Write {
             act: "owner-succeeded",
-            src: "ordo-host/src/recovery.rs",
+            src: "ordo-host/src/signin/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -602,7 +602,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.identity.resolveObjection",
         Write {
             act: "objection-resolved",
-            src: "ordo-host/src/recovery.rs",
+            src: "ordo-host/src/signin/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),

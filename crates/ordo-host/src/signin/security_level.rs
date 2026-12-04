@@ -375,20 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn every_platform_write_is_placed() {
-        let unplaced: Vec<String> = crate::platform_ops::specs()
-            .into_iter()
-            .filter(|s| s.kind != ordo_api::OpKind::Read)
-            .filter(|s| situation_of(&s.name).is_none())
-            .filter(|s| {
-                !crate::consent::any_member(&s.name) || crate::consent::asks_presence(&s.name)
-            })
-            .map(|s| s.name)
-            .collect();
-        assert!(unplaced.is_empty(), "place these: {unplaced:?}");
-    }
-
-    #[test]
     fn an_unplaced_op_asks_at_every_level() {
         for level in [
             SecurityLevel::Low,

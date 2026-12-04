@@ -81,7 +81,7 @@ impl PersonSetting for SecondStepLevel {
         match value.and_then(PersonMode::parse) {
             Some(mode) => self
                 .0
-                .set_person_mode(principal, mode, crate::runtime::now_secs()),
+                .set_person_mode(principal, mode, ordo_exec::clock::now_secs()),
             None => self.0.clear_person_mode(principal),
         }
     }

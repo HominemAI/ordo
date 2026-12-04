@@ -4657,6 +4657,12 @@ async fn assemble_program(
                 a.email_required.clone(),
                 pool.clone(),
             )
+            .with_platform_ops(
+                crate::platform_ops::specs()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect(),
+            )
             .with_home(cfg.space.0.clone())
             .with_change_touch(a.email_change_touch)
             .with_stream(recorder.clone());

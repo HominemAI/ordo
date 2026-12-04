@@ -171,14 +171,55 @@ pub fn default_roles(template: &AccessTemplate, name: &str, writes: bool) -> Vec
         .collect()
 }
 
+/// The reserved op name `/health/deep` is checked against. Not a registered
+/// op — a name in the same namespace, so the deployment's ordinary access
+/// model decides who may see the deployment's own internals rather than a
+/// second, parallel notion of "operator".
+pub const HEALTH_DEEP_OP: &str = "platform.health.deep";
+/// The reserved op name `/metrics` is checked against. Separate from
+/// [`HEALTH_DEEP_OP`] because they are different disclosures: deep health
+/// names dependencies, metrics name principals.
+pub const METRICS_OP: &str = "platform.metrics";
+/// The reserved op name `/security/alerts` is checked against.
+///
+/// A third name rather than a reuse of [`METRICS_OP`] because it is a third
+/// disclosure: the metrics endpoint hands over every series, and this one
+/// hands over the platform's *judgement* about which principals look like
+/// they are probing. Naming a suspect is a different act from publishing a
+/// counter, and a deployment that wants the second without the first must
+/// be able to say so.
+pub const ALERTS_OP: &str = "platform.security.alerts";
+/// The reserved op name `/security/events` is checked against — and it is
+/// checked **in the space being read**, not in the deployment's own.
+///
+/// This is the one route on this router that is not an operator surface, and
+/// the distinction is the whole of 7d(b). `security-logging-design.md` §6.1
+/// routes a space's own denials to that space's stream *precisely so its
+/// owner can see them*, and until this route existed no owner could read
+/// them at all: `/security/alerts` serves the deny-volume monitor's
+/// firings, which is the platform's judgement about who looks like they are
+/// probing, not the record.
+///
+/// A fourth name rather than a reuse of [`ALERTS_OP`] because the two are
+/// different disclosures to different people. Alerts are deployment-wide and
+/// name suspects across every tenant; this is one space's record, readable
+/// by that space. A deployment that installs one in a tenant profile has not
+/// installed the other.
+pub const SECEVENTS_OP: &str = "platform.security.events";
+/// The reserved op name `/usage` is checked against (17n M3). Beside
+/// [`METRICS_OP`] for the same reason: `/usage?space=<any tenant>` names a
+/// deployment-wide operator surface over every space this process serves,
+/// not a per-space question the caller's own token answers for itself.
+pub const USAGE_OP: &str = "platform.usage";
+
 /// The deployment's own surfaces and the blob gate: reserved names in the
 /// op namespace that are not in [`crate::platform_ops::specs`].
 pub fn reserved(op: &str) -> bool {
-    op == crate::serve::HEALTH_DEEP_OP
-        || op == crate::serve::METRICS_OP
-        || op == crate::serve::ALERTS_OP
-        || op == crate::serve::SECEVENTS_OP
-        || op == crate::serve::USAGE_OP
+    op == HEALTH_DEEP_OP
+        || op == METRICS_OP
+        || op == ALERTS_OP
+        || op == SECEVENTS_OP
+        || op == USAGE_OP
         || op == ordo_api::blob::BLOB_READ_OP
         || op.starts_with("std.space.")
         || op.starts_with("std.person.")

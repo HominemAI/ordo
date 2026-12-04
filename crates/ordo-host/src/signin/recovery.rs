@@ -51,8 +51,8 @@ use ordo_identity::session::SessionRevocations;
 use ordo_identity::{Contested, Directory, DirectoryError, RecoveryTicket, Timestamp};
 use ordo_secevent::{EventKind, Observation, Recorder, Relationship, Subject};
 
-use crate::auth::store_failure::IntoFault;
 use crate::pgsync::{cell, PgSync, Source};
+use crate::signin::store_failure::IntoFault;
 use crate::tickets::{Purpose, TicketSpec, Tickets, Want};
 use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError};
 use ordo_identity::StoreFault;
@@ -1329,8 +1329,8 @@ pub const OUTSIDE_PROVIDER_SENTENCE: &str = "this person signs in through an out
 pub enum CompleteError {
     Refused(&'static str),
     /// A store did not answer: the word for the stream, and whether it was
-    /// busy (`crate::auth::StoreFailure`).
-    Unavailable(&'static str, crate::auth::StoreFailure),
+    /// busy (`crate::signin::store_failure::StoreFailure`).
+    Unavailable(&'static str, crate::signin::store_failure::StoreFailure),
 }
 
 /// What a completed recovery did.
@@ -1385,20 +1385,6 @@ pub type TenantsOf = Box<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 /// each (`owner`, `manager`, ...), by principal id. Who is told of a case
 /// about a tenant's owner, and whose case a manager may object to.
 pub type RolesOf = Box<dyn Fn(&str) -> Vec<(String, String)> + Send + Sync>;
-
-/// [`RolesOf`] read from the door's engine: each tenant a person is an
-/// active member of, with the role held there.
-pub fn roles_from(door: Arc<crate::runtime::SwappableAccess>) -> RolesOf {
-    Box::new(move |person| {
-        door.current()
-            .engine
-            .spaces_of(&PrincipalId(person.to_string()))
-            .into_iter()
-            .filter(|(_, _, status)| *status == ordo_identity::MembershipStatus::Active)
-            .filter_map(|(space, role, _)| role.map(|r| (space.0, r.as_str().to_string())))
-            .collect()
-    })
-}
 
 /// What completing a succession did to the departed owners' grants to apps
 /// and their delegations in the tenant. The record names each one.
@@ -1498,7 +1484,7 @@ impl Recovery {
             tickets,
             policy,
             stream: None,
-            now: Box::new(crate::runtime::now_secs),
+            now: Box::new(ordo_exec::clock::now_secs),
             tenants_of: Box::new(|_| Vec::new()),
             roles_of: Box::new(|_| Vec::new()),
             settlements: Vec::new(),

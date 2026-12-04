@@ -128,7 +128,7 @@ impl PgSessionRevocations {
     /// revoked. Failing here makes it a refused boot, which an operator is
     /// standing in front of.
     pub async fn open(pool: Pool) -> Result<PgSessionRevocations, RevocationStoreError> {
-        PgSessionRevocations::open_with_clock(pool, Box::new(crate::runtime::now_secs)).await
+        PgSessionRevocations::open_with_clock(pool, Box::new(ordo_exec::clock::now_secs)).await
     }
 
     pub async fn open_with_clock(

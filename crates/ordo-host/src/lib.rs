@@ -46,9 +46,8 @@
 //! - [`metrics`] — the counter substrate the two mandatory security alerts
 //!   need, with its limits written down.
 
-pub mod access_template;
 pub mod account_removal;
-pub mod admission;
+pub mod admission_ops;
 pub mod apply_op;
 pub mod attest;
 pub mod attest_ops;
@@ -58,14 +57,11 @@ pub mod blob;
 pub mod boot_record;
 pub mod branch_ops;
 pub mod bucket_ops;
-pub mod ceremonies;
 pub mod clone_ops;
 pub mod consent;
 pub mod console_keys;
 pub mod consumer_grants;
-pub mod contact_email;
 pub mod credential_ops;
-pub mod credentials;
 pub mod decrypt_seen;
 pub mod delegable;
 pub mod delegation;
@@ -74,30 +70,22 @@ pub mod deploy_ops;
 pub mod deployment_access;
 pub mod direct_uses;
 pub mod directory;
-pub mod email_code;
-pub mod enrolment;
 pub mod exit_ops;
-pub mod federation;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
 pub mod grants;
-pub mod guess_limits;
-pub mod identity_keys;
 pub mod identity_ops;
 pub mod identity_removal;
 pub mod invalidation;
 pub mod invite_ops;
-pub mod layered_limits;
 pub mod link_password;
 pub mod mail;
 pub mod member_ops;
 pub mod metrics;
 pub mod node_status;
 pub mod observed_cost;
-pub mod oidc;
 pub mod own_download;
-pub mod passkeys;
 pub mod pause;
 pub mod peer_client;
 pub mod peer_door;
@@ -105,11 +93,9 @@ pub mod peer_key;
 pub mod peer_ops;
 pub mod peer_reads;
 pub mod people_ops;
-pub mod pgsync;
 pub mod pin_stream;
 pub mod platform_ops;
 pub mod presence;
-pub mod principal_directory;
 pub mod profile_ops;
 pub mod promotion_ops;
 pub mod provision;
@@ -117,34 +103,26 @@ pub mod proxy;
 pub mod public;
 pub mod quotas;
 pub mod reap_op;
-pub mod recovery;
-pub mod recovery_codes;
 pub mod recovery_hold;
-pub mod recovery_settings;
 mod refine_call;
 pub mod registrations;
 pub mod release_check;
 pub mod release_ops;
-pub mod renewal;
 pub mod replay;
 pub mod routines;
 pub mod runtime;
 pub mod secdrain;
-pub mod second_factor_store;
-pub mod second_factors;
 pub mod secrets;
 pub mod security_key;
-pub mod security_level;
 pub mod security_record;
 pub mod self_serve;
 pub mod serve;
-pub mod session_policy;
-pub mod sessions;
 pub mod settings;
 pub mod shape;
 pub mod share_accept;
 pub mod share_links;
 pub mod share_ops;
+pub mod signin;
 pub mod sinks;
 pub mod spaces;
 pub mod supervisor;
@@ -156,9 +134,24 @@ pub mod tenant_origins;
 pub mod tenant_providers;
 pub mod tenant_setup;
 pub mod tenant_touches;
-pub mod tickets;
 pub mod tightened;
 pub mod workers;
+
+/// Recovery: the lower half in sign-in, and the door's reader of roles,
+/// which is wiring.
+pub mod recovery {
+    pub use crate::recovery_hold::roles_from;
+    pub use crate::signin::recovery::*;
+}
+
+// Sign-in moved under `signin/` (plan-host-split.md, "Auth"); the old
+// paths stay so no caller changes.
+pub use signin::{
+    access_template, ceremonies, contact_email, credentials, email_code, enrolment, federation,
+    guess_limits, identity_keys, layered_limits, oidc, passkeys, pgsync, principal_directory,
+    recovery_codes, recovery_settings, renewal, second_factor_store, second_factors,
+    security_level, session_policy, sessions, store_failure, tickets,
+};
 
 // Evolution is the crate `ordo-evolution` (plan-host-split.md,
 // "Evolution"); the old paths stay so no caller changes.
@@ -174,6 +167,13 @@ pub use ordo_evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,
 };
 pub(crate) use ordo_evolution::op_catalog::{count_pair, param_ty_of};
+
+/// Admission: the policy in sign-in, the op surface in the host
+/// (`admission_ops`). One path for both, so no caller changes.
+pub mod admission {
+    pub use crate::admission_ops::*;
+    pub use crate::signin::admission::*;
+}
 
 /// The branches: the record in evolution, the ops in the host
 /// (`branch_ops`). One path for both, so no caller changes.
@@ -571,53 +571,12 @@ pub fn classify(e: String) -> ExecError {
     }
 }
 
-/// The executor's failure, in the executor's vocabulary. The database's own
-/// class is read from its type first (`ExecFail::is_busy`, owner ruling
-/// 2026-10-23: one typed error per service); what remains is the write
-/// protocol's `class: message` text, read by [`classify`].
-/// A failure that knows its [`ordo_fault::FaultClass`], so an op that meets
-/// it answers by type: a busy one is `server_busy`, anything else the op's
-/// own class ([`ExecError::of_fault`]). A sentence knows no class, so it is
-/// broken. The door never reads the words to find a busy pool (fix order
-/// step 6, `docs/audit-service-interfaces.md`).
-pub trait Faulty: std::fmt::Display {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        ordo_fault::FaultClass::Broken
-    }
-}
-
-impl Faulty for ordo_exec::PoolError {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.class()
-    }
-}
-
-impl Faulty for ordo_identity::StoreFault {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.class()
-    }
-}
+pub use signin::store_failure::{op_store_unavailable, Faulty};
 
 impl Faulty for spaces::SpaceRefusal {
     fn fault_class(&self) -> ordo_fault::FaultClass {
         self.class()
     }
-}
-
-impl Faulty for ordo_exec::ExecFail {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.pool_error()
-            .map_or(ordo_fault::FaultClass::Broken, ordo_exec::PoolError::class)
-    }
-}
-
-impl Faulty for String {}
-impl Faulty for &str {}
-
-/// A store that did not answer an op: `server_busy` when it was busy,
-/// `space_unavailable` with its sentence otherwise.
-pub(crate) fn op_store_unavailable(e: impl Faulty) -> ExecError {
-    ExecError::of_fault(e.fault_class(), ErrorCode::SpaceUnavailable, e.to_string())
 }
 
 /// Does another version declare this op as the door checked it? The plan
@@ -631,6 +590,10 @@ fn declares_alike(other: Option<&OpSpec>, checked: &OpSpec) -> bool {
     })
 }
 
+/// The executor's failure, in the executor's vocabulary. The database's own
+/// class is read from its type first (`ExecFail::is_busy`, owner ruling
+/// 2026-10-23: one typed error per service); what remains is the write
+/// protocol's `class: message` text, read by [`classify`].
 pub fn exec_failure(e: ordo_exec::ExecFail) -> ExecError {
     // A pin that moved twice in one request: nothing was written, and the
     // same request lands once this node has the newest pin.

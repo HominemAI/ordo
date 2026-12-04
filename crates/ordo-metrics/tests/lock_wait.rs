@@ -30,7 +30,7 @@ use ordo_commandlog::{
     Actor, Command, CommandGroup, CommandId, CommandKind, CorrelationId, SpaceId, Timestamp, Value,
 };
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::metrics::{Metrics, CHAIN_APPEND_LOCK_WAIT, CHAIN_APPEND_WORK};
+use ordo_metrics::metrics::{Metrics, CHAIN_APPEND_LOCK_WAIT, CHAIN_APPEND_WORK};
 
 /// How long the holder keeps the lock while the waiter blocks on it.
 ///

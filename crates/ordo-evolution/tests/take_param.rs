@@ -31,7 +31,7 @@
 
 use ordo_api::spec::ParamTy;
 use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
-use ordo_host::build_specs;
+use ordo_evolution::op_catalog::build_specs;
 use serde_json::json;
 
 /// Ops of this suite's own, over the shipped fixture's `products`.

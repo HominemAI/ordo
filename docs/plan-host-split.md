@@ -733,14 +733,24 @@ call to its space and version.
 - **Before the lift, so the crate does not depend on `ordo-signin`:**
   1. `deploy` is handed the platform op specs and manifests at the 2
      places it still calls `platform_ops` (it already takes them as a
-     parameter elsewhere).
+     parameter elsewhere). **Done 2026-12-04:** `boot_serving`,
+     `empty_serving` and `pinned_serving` take a `PlatformCatalogue`;
+     the host's `*_with_platform_ops` (in `platform_ops.rs`) hand in
+     `platform_ops::catalogue()`. They are inherent methods, so at the
+     lift they become host functions.
   2. `shape` is handed sign-in's table definitions, not
-     `principal_directory::directory_ddl()`.
+     `principal_directory::directory_ddl()`. **Open:** threading it
+     reaches about 49 call sites (42 in tests), and no value on the load
+     path can carry it.
   3. `Faulty` and `op_store_unavailable` move from `ordo-signin` to
-     `ordo-fault`.
+     `ordo-fault`. **Done 2026-12-04:** the trait is in `ordo-fault`,
+     each impl beside its type (`ordo-pool`, `ordo-exec/src/faulty.rs`),
+     the function in `ordo-api` beside `ExecError::of_fault`.
   4. The untyped `peer_client` slot leaves `DeploymentOps`; the host's
      op surfaces hold the client.
   5. `compile_stored` (14 lines) moves down from `release_check`.
+     **Done 2026-12-04:** it and `TEST_UNCOMPILABLE` are in `deploy.rs`;
+     `release_check` re-exports both.
 - Only 2 or 3 of the 64 test files naming `deploy` or `spaces` can move
   with it; the rest also need the access engine and the grants registry.
 

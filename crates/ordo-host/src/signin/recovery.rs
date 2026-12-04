@@ -1498,7 +1498,7 @@ impl Recovery {
             tickets,
             policy,
             stream: None,
-            now: Box::new(crate::runtime::now_secs),
+            now: Box::new(ordo_exec::clock::now_secs),
             tenants_of: Box::new(|_| Vec::new()),
             roles_of: Box::new(|_| Vec::new()),
             settlements: Vec::new(),

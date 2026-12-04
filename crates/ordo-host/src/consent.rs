@@ -1740,6 +1740,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_platform_write_is_placed() {
+        let unplaced: Vec<String> = crate::platform_ops::specs()
+            .into_iter()
+            .filter(|s| s.kind != ordo_api::OpKind::Read)
+            .filter(|s| crate::security_level::situation_of(&s.name).is_none())
+            .filter(|s| !any_member(&s.name) || asks_presence(&s.name))
+            .map(|s| s.name)
+            .collect();
+        assert!(unplaced.is_empty(), "place these: {unplaced:?}");
+    }
+
+    #[test]
     fn a_bad_number_names_its_range_and_default() {
         for (name, bad, range, default) in [
             (MAX_HOURS_ENV, "0", "1 to 720", "8"),

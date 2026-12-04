@@ -12,8 +12,9 @@
     "teamspace_app"
   ],
   "files": {
-    "crates/ordo-host/src/access_template.rs": "all",
+    "crates/ordo-host/src/signin/access_template.rs": "all",
     "crates/ordo-host/src/account_removal.rs": "all",
+    "crates/ordo-host/src/admission_ops.rs": "all",
     "crates/ordo-host/src/signin/admission.rs": "all",
     "crates/ordo-host/src/apply_op.rs": "all",
     "crates/ordo-host/src/attest.rs": [
@@ -434,7 +435,7 @@
     "crates/ordo-host/src/identity_removal.rs": "all",
     "crates/ordo-host/src/invalidation.rs": "all",
     "crates/ordo-host/src/invite_ops.rs": "all",
-    "crates/ordo-host/src/layered_limits.rs": "all",
+    "crates/ordo-host/src/signin/layered_limits.rs": "all",
     "crates/ordo-host/src/lib.rs": "all",
     "crates/ordo-host/src/link_password.rs": "all",
     "crates/ordo-host/src/mail.rs": "all",
@@ -468,7 +469,7 @@
       "peer_reads"
     ],
     "crates/ordo-host/src/people_ops.rs": "all",
-    "crates/ordo-host/src/pgsync.rs": "all",
+    "crates/ordo-host/src/signin/pgsync.rs": "all",
     "crates/ordo-host/src/pin_stream.rs": "all",
     "crates/ordo-host/src/platform_ops.rs": "all",
     "crates/ordo-host/src/presence.rs": "all",

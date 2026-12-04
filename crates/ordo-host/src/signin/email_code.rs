@@ -61,8 +61,8 @@ use ordo_identity::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, QueuedMail};
 use crate::passkeys::{Source, SyncPg};
+use ordo_mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, QueuedMail};
 
 /// The method's name in `ORDO_AUTH_METHODS`, and the ceremony rows'
 /// `connection`.

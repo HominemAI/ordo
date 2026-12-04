@@ -58,14 +58,8 @@ layers = ["foundation", "language", "service", "host", "tool"]
 crate = "ordo-host"
 dir = "src/signin"
 cycles = [
-  "access_template",
-  "mail",
-  "member_ops",
   "platform_ops",
-  "presence",
-  "provision",
   "runtime",
-  "share_links",
 ]
 
 [workspace.package]

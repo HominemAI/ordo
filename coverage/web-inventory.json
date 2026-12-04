@@ -207,8 +207,8 @@
     "crates/ordo-gen/src/sdk.rs",
     "crates/ordo-gen/src/spell.rs",
     "crates/ordo-gen/src/ts.rs",
-    "crates/ordo-host/src/access_template.rs",
     "crates/ordo-host/src/account_removal.rs",
+    "crates/ordo-host/src/admission_ops.rs",
     "crates/ordo-host/src/apply_op.rs",
     "crates/ordo-host/src/attest.rs",
     "crates/ordo-host/src/attest_ops.rs",
@@ -261,7 +261,6 @@
     "crates/ordo-host/src/identity_removal.rs",
     "crates/ordo-host/src/invalidation.rs",
     "crates/ordo-host/src/invite_ops.rs",
-    "crates/ordo-host/src/layered_limits.rs",
     "crates/ordo-host/src/lib.rs",
     "crates/ordo-host/src/link_password.rs",
     "crates/ordo-host/src/mail.rs",
@@ -278,7 +277,6 @@
     "crates/ordo-host/src/peer_ops.rs",
     "crates/ordo-host/src/peer_reads.rs",
     "crates/ordo-host/src/people_ops.rs",
-    "crates/ordo-host/src/pgsync.rs",
     "crates/ordo-host/src/pin_stream.rs",
     "crates/ordo-host/src/platform_ops.rs",
     "crates/ordo-host/src/presence.rs",
@@ -308,6 +306,7 @@
     "crates/ordo-host/src/share_accept.rs",
     "crates/ordo-host/src/share_links.rs",
     "crates/ordo-host/src/share_ops.rs",
+    "crates/ordo-host/src/signin/access_template.rs",
     "crates/ordo-host/src/signin/admission.rs",
     "crates/ordo-host/src/signin/ceremonies.rs",
     "crates/ordo-host/src/signin/contact_email.rs",
@@ -317,9 +316,11 @@
     "crates/ordo-host/src/signin/federation.rs",
     "crates/ordo-host/src/signin/guess_limits.rs",
     "crates/ordo-host/src/signin/identity_keys.rs",
+    "crates/ordo-host/src/signin/layered_limits.rs",
     "crates/ordo-host/src/signin/mod.rs",
     "crates/ordo-host/src/signin/oidc.rs",
     "crates/ordo-host/src/signin/passkeys.rs",
+    "crates/ordo-host/src/signin/pgsync.rs",
     "crates/ordo-host/src/signin/principal_directory.rs",
     "crates/ordo-host/src/signin/recovery.rs",
     "crates/ordo-host/src/signin/recovery_codes.rs",
@@ -3552,13 +3553,6 @@
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/share_links.rs",
-      "expression": "std.space.setLinkPasswordLimits",
-      "symbol": "SET_PASSWORD_LIMITS",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.space.setLinkPasswordLimits"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
       "expression": "std.deployment.setLinkPasswordLimits",
       "symbol": "SET_APP_PASSWORD_LIMITS",
       "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.deployment.setLinkPasswordLimits"
@@ -3618,6 +3612,13 @@
       "expression": "std.space.setPasswordSlowdown",
       "symbol": "SET_TENANT",
       "id": "crates/ordo-host/src/signin/guess_limits.rs:operation-candidate:std.space.setPasswordSlowdown"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/signin/session_policy.rs",
+      "expression": "std.space.setLinkPasswordLimits",
+      "symbol": "SET_PASSWORD_LIMITS",
+      "id": "crates/ordo-host/src/signin/session_policy.rs:operation-candidate:std.space.setLinkPasswordLimits"
     },
     {
       "kind": "operation-candidate",

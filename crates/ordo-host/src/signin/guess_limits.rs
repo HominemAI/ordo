@@ -745,7 +745,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     let out = layered::answer_fields::<Field>();
     let spec = |name: &str, params: Vec<ParamSpec>| OpSpec {
         name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Write,
         params,
         output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),

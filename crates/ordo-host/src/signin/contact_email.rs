@@ -81,8 +81,8 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::{json, Value};
 
 use crate::email_code::EmailCodeProvider;
-use crate::mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, QueuedMail};
 use ordo_identity::StoreFault;
+use ordo_mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, QueuedMail};
 
 /// The deployment's setting: `off` (the default), `all`, or a comma list of
 /// op names.
@@ -293,7 +293,7 @@ impl ContactEmails {
                 .map(|s| s.name)
                 .collect(),
             app_cache: Mutex::new(None),
-            now: Arc::new(crate::runtime::now_secs),
+            now: Arc::new(ordo_exec::clock::now_secs),
             stream: None,
         }
     }
@@ -897,7 +897,7 @@ impl ContactEmails {
                         "required: nobody could confirm an address, because this deployment \
                          sends no mail. The deployment owner sets {} (smtp, resend or sendgrid) \
                          first",
-                        crate::mail::KIND_ENV
+                        ordo_mail::KIND_ENV
                     ),
                 ));
             }

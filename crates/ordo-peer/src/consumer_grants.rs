@@ -31,7 +31,7 @@
 //!   `ORDO_CONSUMER_<NAME>_CLIENT` that ties the name to a consumer.
 //! - [`store`] the expanded lists with the version, in [`TABLE`].
 //!
-//! The door enforces the stored lists ([`crate::peer_door`], step G3). An
+//! The door enforces the stored lists (`peer_door` in the host, step G3). An
 //! unset setting is a warning here: the apply goes on, and the door refuses
 //! the calls that grant would cover, naming the setting.
 
@@ -295,13 +295,13 @@ pub fn provider_is_identity_service(
     name: &str,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(), String> {
-    let p = crate::federation::prefix(name);
+    let p = ordo_signin::federation::prefix(name);
     let get = |k: &str| {
         var(&format!("{p}{k}"))
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let origin_env = crate::identity_keys::ISSUER_ENV;
+    let origin_env = ordo_signin::identity_keys::ISSUER_ENV;
     let trim = |s: &str| s.trim().trim_end_matches('/').to_string();
     if let Some(preset) = get("PRESET") {
         return Err(format!(
@@ -330,7 +330,7 @@ pub fn provider_is_identity_service(
         return Err(format!(
             "`{name}` cannot be told to be Ordo's identity service: {origin_env} is unset. \
              Fix: set {origin_env} (and {}) to the identity service this deployment uses",
-            crate::identity_keys::URL_ENV
+            ordo_signin::identity_keys::URL_ENV
         ));
     };
     match get("ISSUER").map(|i| trim(&i)) {
@@ -360,7 +360,7 @@ pub struct GrantReport {
 }
 
 impl GrantReport {
-    /// The refusal lines, for [`crate::apply_op::ApplyRefused::Grant`].
+    /// The refusal lines, for the host's `apply_op::ApplyRefused::Grant`.
     pub fn refusal_lines(&self) -> Vec<String> {
         self.refusals.iter().map(|r| r.text.clone()).collect()
     }
@@ -461,9 +461,12 @@ pub fn check(
                     e.name
                 )),
             }
-        } else if let Some(issuer) = var(&format!("{}ISSUER", crate::federation::prefix(&e.name)))
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        } else if let Some(issuer) = var(&format!(
+            "{}ISSUER",
+            ordo_signin::federation::prefix(&e.name)
+        ))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
         {
             // Who it reaches: any deployment that service vouches for, and
             // only with a person (step G6).
@@ -523,7 +526,7 @@ pub async fn stored(pool: &Pool, version: &str) -> Result<Vec<Expanded>, PoolErr
 /// The expanded grants of the version serving now. None when nothing
 /// serves or it stored none.
 pub async fn serving(pool: &Pool) -> Result<Vec<Expanded>, String> {
-    let active = crate::versions::Versions::on(pool)
+    let active = ordo_evolution::versions::Versions::on(pool)
         .active_version()
         .await
         .ok()
@@ -594,10 +597,10 @@ pub async fn plan_with(
     // §4, step G4): each op a consumer recorded it calls that these grants
     // no longer open to it, named before the apply. Warned, not refused.
     if report.refusals.is_empty() {
-        let uses = crate::peer_ops::recorded(pool)
+        let uses = crate::peer_uses::recorded(pool)
             .await
             .map_err(|e| format!("the consumers' recorded uses could not be read: {e}"))?;
-        report.notes.extend(crate::peer_ops::breaks(
+        report.notes.extend(crate::peer_uses::breaks(
             &report.expanded,
             &serving,
             &ops,

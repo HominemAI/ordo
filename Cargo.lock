@@ -1588,6 +1588,7 @@ dependencies = [
  "ordo-identity-service",
  "ordo-mail",
  "ordo-metrics",
+ "ordo-peer",
  "ordo-plan",
  "ordo-schema",
  "ordo-secevent",
@@ -1595,7 +1596,6 @@ dependencies = [
  "ordo-signin",
  "ordo-syntax",
  "ordo-verify-proof",
- "regex",
  "rustls",
  "serde_json",
  "sha2 0.10.9",
@@ -1672,6 +1672,28 @@ dependencies = [
  "ordo-env",
  "ordo-exec",
  "ordo-secevent",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ordo-peer"
+version = "0.5.1"
+dependencies = [
+ "async-trait",
+ "ed25519-dalek",
+ "futures",
+ "ordo-api",
+ "ordo-blob",
+ "ordo-crypto",
+ "ordo-env",
+ "ordo-evolution",
+ "ordo-exec",
+ "ordo-identity",
+ "ordo-schema",
+ "ordo-signin",
+ "ordo-syntax",
+ "regex",
  "serde_json",
  "tokio",
 ]

@@ -227,7 +227,6 @@
     "crates/ordo-host/src/clone_ops.rs",
     "crates/ordo-host/src/consent.rs",
     "crates/ordo-host/src/console_keys.rs",
-    "crates/ordo-host/src/consumer_grants.rs",
     "crates/ordo-host/src/credential_ops.rs",
     "crates/ordo-host/src/delegable.rs",
     "crates/ordo-host/src/delegation.rs",
@@ -252,11 +251,8 @@
     "crates/ordo-host/src/member_ops.rs",
     "crates/ordo-host/src/own_download.rs",
     "crates/ordo-host/src/pause.rs",
-    "crates/ordo-host/src/peer_client.rs",
     "crates/ordo-host/src/peer_door.rs",
-    "crates/ordo-host/src/peer_key.rs",
     "crates/ordo-host/src/peer_ops.rs",
-    "crates/ordo-host/src/peer_reads.rs",
     "crates/ordo-host/src/people_ops.rs",
     "crates/ordo-host/src/pin_stream.rs",
     "crates/ordo-host/src/platform_ops.rs",
@@ -381,6 +377,13 @@
     "crates/ordo-metrics/src/metrics.rs",
     "crates/ordo-metrics/src/node_status.rs",
     "crates/ordo-metrics/src/observed_cost.rs",
+    "crates/ordo-peer/src/consumer_grants.rs",
+    "crates/ordo-peer/src/lib.rs",
+    "crates/ordo-peer/src/peer_client.rs",
+    "crates/ordo-peer/src/peer_key.rs",
+    "crates/ordo-peer/src/peer_reads.rs",
+    "crates/ordo-peer/src/peer_settings.rs",
+    "crates/ordo-peer/src/peer_uses.rs",
     "crates/ordo-plan/src/artifact.rs",
     "crates/ordo-plan/src/blind.rs",
     "crates/ordo-plan/src/cost.rs",
@@ -3218,41 +3221,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/peer_ops.rs",
-      "expression": "std.peer.grant",
-      "symbol": "GRANT",
-      "id": "crates/ordo-host/src/peer_ops.rs:operation-candidate:std.peer.grant"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/peer_ops.rs",
-      "expression": "std.peer.recordUse",
-      "symbol": "RECORD_USE",
-      "id": "crates/ordo-host/src/peer_ops.rs:operation-candidate:std.peer.recordUse"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/peer_ops.rs",
-      "expression": "std.peer.registerKey",
-      "symbol": "REGISTER_KEY",
-      "id": "crates/ordo-host/src/peer_ops.rs:operation-candidate:std.peer.registerKey"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/peer_ops.rs",
-      "expression": "std.peer.rotateKey",
-      "symbol": "ROTATE_KEY",
-      "id": "crates/ordo-host/src/peer_ops.rs:operation-candidate:std.peer.rotateKey"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/peer_ops.rs",
-      "expression": "std.peer.keyStatus",
-      "symbol": "KEY_STATUS",
-      "id": "crates/ordo-host/src/peer_ops.rs:operation-candidate:std.peer.keyStatus"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/people_ops.rs",
       "expression": "std.space.members",
       "symbol": "MEMBERS",
@@ -4051,6 +4019,41 @@
       "expression": "std.deployment.observedCost",
       "symbol": "OBSERVED_COST",
       "id": "crates/ordo-metrics/src/observed_cost.rs:operation-candidate:std.deployment.observedCost"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.grant",
+      "symbol": "GRANT",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.grant"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.recordUse",
+      "symbol": "RECORD_USE",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.registerKey",
+      "symbol": "REGISTER_KEY",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.registerKey"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.rotateKey",
+      "symbol": "ROTATE_KEY",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.rotateKey"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.keyStatus",
+      "symbol": "KEY_STATUS",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.keyStatus"
     },
     {
       "kind": "route-candidate",

@@ -464,8 +464,7 @@ pub(super) async fn platform_ops_for(
             .await
             .map_err(|e| BootRefusal::Database(e.to_string()))?;
         let self_serve = crate::self_serve::SelfServeStore::new(w.pool.clone());
-        for note in self_serve
-            .boot(&w.provisioning, now())
+        for note in crate::self_serve::boot(&self_serve, &w.provisioning, now())
             .await
             .map_err(|detail| BootRefusal::Invalid {
                 var: crate::self_serve::MODE_ENV,

@@ -226,7 +226,7 @@
     "crates/ordo-host/src/bucket_ops.rs",
     "crates/ordo-host/src/clone_ops.rs",
     "crates/ordo-host/src/consent.rs",
-    "crates/ordo-host/src/console_keys.rs",
+    "crates/ordo-host/src/console_key_ops.rs",
     "crates/ordo-host/src/consumer_grants.rs",
     "crates/ordo-host/src/credential_ops.rs",
     "crates/ordo-host/src/delegable.rs",
@@ -296,7 +296,7 @@
     "crates/ordo-host/src/secrets.rs",
     "crates/ordo-host/src/security_key.rs",
     "crates/ordo-host/src/security_record.rs",
-    "crates/ordo-host/src/self_serve.rs",
+    "crates/ordo-host/src/self_serve_ops.rs",
     "crates/ordo-host/src/serve.rs",
     "crates/ordo-host/src/settings.rs",
     "crates/ordo-host/src/shape.rs",
@@ -439,6 +439,7 @@
     "crates/ordo-signin/src/access_template.rs",
     "crates/ordo-signin/src/admission.rs",
     "crates/ordo-signin/src/ceremonies.rs",
+    "crates/ordo-signin/src/console_keys.rs",
     "crates/ordo-signin/src/contact_email.rs",
     "crates/ordo-signin/src/credentials.rs",
     "crates/ordo-signin/src/email_code.rs",
@@ -459,6 +460,7 @@
     "crates/ordo-signin/src/second_factor_store.rs",
     "crates/ordo-signin/src/second_factors.rs",
     "crates/ordo-signin/src/security_level.rs",
+    "crates/ordo-signin/src/self_serve.rs",
     "crates/ordo-signin/src/session_policy.rs",
     "crates/ordo-signin/src/sessions.rs",
     "crates/ordo-signin/src/store_failure.rs",
@@ -2805,27 +2807,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/console_keys.rs",
-      "expression": "std.deployment.addConsoleKey",
-      "symbol": "ADD",
-      "id": "crates/ordo-host/src/console_keys.rs:operation-candidate:std.deployment.addConsoleKey"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/console_keys.rs",
-      "expression": "std.deployment.consoleKeys",
-      "symbol": "LIST",
-      "id": "crates/ordo-host/src/console_keys.rs:operation-candidate:std.deployment.consoleKeys"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/console_keys.rs",
-      "expression": "std.deployment.revokeConsoleKey",
-      "symbol": "REVOKE",
-      "id": "crates/ordo-host/src/console_keys.rs:operation-candidate:std.deployment.revokeConsoleKey"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/credential_ops.rs",
       "expression": "std.space.createPerson",
       "symbol": "CREATE_PERSON",
@@ -3411,13 +3392,6 @@
       "expression": "std.deployment.securityEvents",
       "symbol": "EVENTS",
       "id": "crates/ordo-host/src/security_record.rs:operation-candidate:std.deployment.securityEvents"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/self_serve.rs",
-      "expression": "std.deployment.setSelfServe",
-      "symbol": "SET_SELF_SERVE",
-      "id": "crates/ordo-host/src/self_serve.rs:operation-candidate:std.deployment.setSelfServe"
     },
     {
       "kind": "route-candidate",
@@ -4116,6 +4090,27 @@
     },
     {
       "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/console_keys.rs",
+      "expression": "std.deployment.addConsoleKey",
+      "symbol": "ADD",
+      "id": "crates/ordo-signin/src/console_keys.rs:operation-candidate:std.deployment.addConsoleKey"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/console_keys.rs",
+      "expression": "std.deployment.consoleKeys",
+      "symbol": "LIST",
+      "id": "crates/ordo-signin/src/console_keys.rs:operation-candidate:std.deployment.consoleKeys"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/console_keys.rs",
+      "expression": "std.deployment.revokeConsoleKey",
+      "symbol": "REVOKE",
+      "id": "crates/ordo-signin/src/console_keys.rs:operation-candidate:std.deployment.revokeConsoleKey"
+    },
+    {
+      "kind": "operation-candidate",
       "file": "crates/ordo-signin/src/contact_email.rs",
       "expression": "std.deployment.setEmailPolicy",
       "symbol": "SET_POLICY",
@@ -4134,6 +4129,13 @@
       "expression": "std.space.setPasswordSlowdown",
       "symbol": "SET_TENANT",
       "id": "crates/ordo-signin/src/guess_limits.rs:operation-candidate:std.space.setPasswordSlowdown"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/self_serve.rs",
+      "expression": "std.deployment.setSelfServe",
+      "symbol": "SET_SELF_SERVE",
+      "id": "crates/ordo-signin/src/self_serve.rs:operation-candidate:std.deployment.setSelfServe"
     },
     {
       "kind": "operation-candidate",

@@ -416,6 +416,36 @@ Cycles for `src/signin`: 8 before, 0 after. The folder is 18,558 lines.
   `Cargo.toml` is gone: the unit is done.
 - Host `src/` lines: 113,890 before, 95,331 after. `ordo-signin/src`:
   18,549.
+
+### Stage 5, 2026-12-04: `console_keys` and `self_serve` lower halves
+
+- **`console_keys`** (1,136 lines) split. Down to
+  `ordo-signin/src/console_keys.rs` (803 lines): the op names, the key
+  store and its tables, sign-in by challenge and signature,
+  `is_console_session`, `Reach`, `TENANT_REACH_SECS`, `verify`, `record`
+  and all 3 unit tests. Up in `ordo-host/src/console_key_ops.rs` (348
+  lines): `NEVER_EXEMPT` (names `rehearsals`), `TENANT_OPS_OPEN` (op names
+  of 9 host modules), `console_may`, `specs` (names `platform_ops`) and
+  `ConsoleKeyOps`.
+- **`self_serve`** (773 lines) split. Down to
+  `ordo-signin/src/self_serve.rs` (350 lines): the op name, the setting's
+  words, `Setting`, `SelfServeStore`, the tables, the readback, the
+  census, `Counted`, `Given` and `STUCK_REASON`. Up in
+  `ordo-host/src/self_serve_ops.rs` (435 lines): `SelfServeConfig` (names
+  `tenant_setup`), the boot seeding, `SelfServeOps`, `Refusal`, `Signup`
+  and `OwnStatus` (name `tenants`, `tenant_ops`, `runtime`).
+- `Refusal` stayed up: it is `#[non_exhaustive]`, and across a crate
+  boundary that would force a catch-all arm on 3 callers.
+- `SelfServeStore::boot` became the host's free function
+  `self_serve::boot(&store, &env, at)`: it reads `SelfServeConfig`.
+  Callers: `runtime/door.rs` and `tests/provision_own.rs`.
+- Made `pub` for the host: `KeyRow::json`, `mint_id`,
+  `SelfServeStore::{pool, stored, put}`, `Limit::allows`, `Counted::kind`,
+  `MODE_KEY` and `PER_HOUR_KEY` (were `pub(crate)`).
+- Facades `console_keys` and `self_serve` in the host's `lib.rs` name
+  both halves at the old paths. `ordo-signin` gained `getrandom`.
+- Followed the move: `.config/ci-test-map.json`, `g12_guard`,
+  `coverage/web-inventory.json`.
 ## Observability
 
 ### 2026-12-04: the crate `ordo-metrics`

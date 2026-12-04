@@ -27,7 +27,7 @@ use ordo_exec::route::{AttachedPools, Installed, PoolResolver, SinglePool};
 use ordo_exec::spacedb::{DbAttachment, DbCustody};
 use ordo_exec::witness::Witness;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::{self, ApplyOps};
+use ordo_host::apply_op::{self, DeploymentOps};
 use ordo_host::deploy::{self, Deployment, Swapped};
 use ordo_host::schema_apply::{self as sa, Choices, Program};
 use ordo_host::spaces::Spaces;
@@ -94,7 +94,7 @@ struct World {
     tenant_pg: Pg,
     deployment: Arc<Deployment>,
     spaces: Arc<Spaces>,
-    ops: Arc<ApplyOps>,
+    ops: Arc<DeploymentOps>,
     keys: Arc<dyn KeyProvider>,
 }
 
@@ -213,9 +213,11 @@ impl World {
             pools.clone(),
             Witness::new(control.clone()),
         );
-        let ops = ApplyOps::recording(control.clone(), pools, "home", None);
+        let ops = DeploymentOps::recording(control.clone(), pools, "home", None);
         let _ = ops.backfill_keys.set(keys.clone());
-        let _ = ops.spaces.set(spaces.clone());
+        let _ = ops
+            .spaces
+            .set(spaces.clone() as Arc<dyn ordo_host::deployment_ops::ServingNode>);
         let w = World {
             control,
             control_db,

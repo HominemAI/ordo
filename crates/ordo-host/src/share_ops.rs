@@ -281,26 +281,7 @@ pub fn parse_rows(text: &str) -> Result<Vec<ShareRow>, ShareRefusal> {
     Ok(out)
 }
 
-/// Parse a duration like `30d` into seconds. Units: ms s m h d w mo y.
-pub fn duration_secs(s: &str) -> Option<u64> {
-    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 || digits > 12 {
-        return None;
-    }
-    let n: u64 = s[..digits].parse().ok()?;
-    let secs = match &s[digits..] {
-        "ms" => n / 1000,
-        "s" => n,
-        "m" => n.checked_mul(60)?,
-        "h" => n.checked_mul(3600)?,
-        "d" => n.checked_mul(86_400)?,
-        "w" => n.checked_mul(7 * 86_400)?,
-        "mo" => n.checked_mul(30 * 86_400)?,
-        "y" => n.checked_mul(365 * 86_400)?,
-        _ => return None,
-    };
-    Some(secs)
-}
+pub use ordo_exec::clock::duration_secs;
 
 /// When a share is made and how long it may last.
 #[derive(Debug, Clone, Copy)]

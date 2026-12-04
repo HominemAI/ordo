@@ -13,7 +13,7 @@ use ordo_api::{router, ApiState, BoundParams, MemoryBus, MemoryReplayCache, OpEx
 use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::ApplyOps;
+use ordo_host::apply_op::DeploymentOps;
 use ordo_host::auth::AuthState;
 use ordo_host::consumer_grants as cg;
 use ordo_host::grants::PgGrantRegistry;
@@ -646,7 +646,7 @@ async fn node(
 }
 
 struct Consumer {
-    apply: Arc<ApplyOps>,
+    apply: Arc<DeploymentOps>,
     peer: Arc<PeerOps>,
     client: Arc<PeerClient>,
     pool: Pool,
@@ -676,8 +676,8 @@ impl Consumer {
             Arc::new(move || clock.now())
         };
         let client = node(ids, holder, handle, &pool, &now).await;
-        let apply = ApplyOps::new(pool.clone(), Arc::new(SinglePool::new(pool.clone())), HOME);
-        let _ = apply.peer_client.set(client.clone());
+        let apply = DeploymentOps::new(pool.clone(), Arc::new(SinglePool::new(pool.clone())), HOME);
+        ordo_host::peer_client::give(&apply, client.clone());
         let peer = PeerOps::new(pool.clone(), HOME, now);
         let _ = peer.client.set(client.clone());
         Consumer {
@@ -690,8 +690,7 @@ impl Consumer {
 
     async fn apply(&self, source: &str) -> Result<Value, String> {
         let b = BoundParams(json!({ "program": source }).as_object().unwrap().clone());
-        self.apply
-            .apply(HOME, &b, "ann")
+        ordo_host::apply_op::apply(&self.apply, HOME, &b, "ann")
             .await
             .map(|r| r.rows[0].clone())
             .map_err(|e| e.message)

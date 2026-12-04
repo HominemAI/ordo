@@ -47,6 +47,9 @@ use serde_json::Value;
 /// loopback.
 pub const PLAIN_HTTP_ENV: &str = "ORDO_PROMOTION_PLAIN_HTTP";
 
+/// **A stored version as a promotion's source.**
+pub const VERSION_SOURCE: &str = "std.deployment.versionSource";
+
 /// The largest answer read from the step before.
 pub const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
@@ -187,11 +190,7 @@ impl StepDoor {
         bearer: &str,
         version: &str,
     ) -> Result<Value, StepDoorError> {
-        let path = format!(
-            "/op/{}?version={}",
-            crate::deploy_ops::VERSION_SOURCE,
-            query_escape(version)
-        );
+        let path = format!("/op/{}?version={}", VERSION_SOURCE, query_escape(version));
         let read = self.send("GET", &path, space, bearer, None, MAX_ANSWER_BYTES);
         self.first_row(read, READ_SECS).await
     }
@@ -208,7 +207,7 @@ impl StepDoor {
         max: usize,
     ) -> Result<Value, StepDoorError> {
         let body = serde_json::json!({ "$space": space, "tenant": tenant, "env": env });
-        let path = format!("/op/{}", crate::clones::CLONE_OUT);
+        let path = format!("/op/{}", crate::evolution::clones::CLONE_OUT);
         let read = self.send(
             "POST",
             &path,

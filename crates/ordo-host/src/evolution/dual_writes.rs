@@ -126,7 +126,6 @@ use ordo_exec::{sql_lit, Pool};
 use ordo_schema::ddl::q;
 use serde_json::{json, Value};
 
-use crate::deploy::MoveOverlays;
 use crate::evolve::{EvolveRefusal, StepContext, StoredPlan};
 use crate::schema_apply::{self as sa, BackfillStep, Program};
 use crate::versions::{Move, MovePhase, PinChange, Versions};
@@ -192,7 +191,7 @@ pub fn soak_secs(text: &str) -> Result<u64, EvolveRefusal> {
     if t == "0" {
         return Ok(0);
     }
-    crate::share_ops::duration_secs(t).ok_or_else(|| {
+    ordo_exec::clock::duration_secs(t).ok_or_else(|| {
         EvolveRefusal::Options(format!(
             "`--soak {t}` is not a length: write `7d`, `12h`, `30m`, or `0` to close the soak \
              at the switch"
@@ -722,6 +721,18 @@ fn overlay_of(v: &Value) -> Option<MoveOverlay> {
     })
 }
 
+/// A tenant's move with dual writes, as a node serves it (increment 11a,
+/// [`ordo_exec::overlay`]).
+#[derive(Debug, Clone)]
+pub struct MoveOverlays {
+    pub from: String,
+    pub to: String,
+    /// What a write on `from` also writes: the new shape.
+    pub forward: Arc<ordo_exec::overlay::MoveOverlay>,
+    /// What a write on `to` also writes: the old shape.
+    pub reverse: Arc<ordo_exec::overlay::MoveOverlay>,
+}
+
 /// A move's overlays as a node serves them, read from `$moves.overlay`.
 pub fn overlays_of(m: &Move) -> Option<MoveOverlays> {
     let v: Value = serde_json::from_str(&m.overlay).ok()?;
@@ -866,7 +877,7 @@ pub struct MoveContext<'a> {
     pub pools: &'a dyn ordo_exec::route::PoolResolver,
     /// This node's resolver, to take each change at once. `None` leaves it
     /// to the pin stream.
-    pub spaces: Option<&'a crate::spaces::Spaces>,
+    pub spaces: Option<&'a dyn crate::deployment_ops::ServingNode>,
 }
 
 impl MoveContext<'_> {
@@ -918,7 +929,7 @@ impl MoveContext<'_> {
         s.reload_pin(tenant).await;
         let deadline = std::time::Instant::now()
             + crate::evolve_settings::EvolveSettings::current().load_wait();
-        while s.deployment().for_space(tenant).is_err() && std::time::Instant::now() < deadline {
+        while !s.serves(tenant) && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -2534,7 +2545,7 @@ pub async fn close_due_with(cx: &MoveContext<'_>, ctx: Option<&StepContext>) -> 
     if due.is_empty() {
         return Vec::new();
     }
-    let lock = match crate::apply_op::ApplyLock::take(cx.control).await {
+    let lock = match crate::change_lock::ChangeLock::take(cx.control).await {
         Ok(Some(l)) => l,
         _ => return Vec::new(),
     };

@@ -20,7 +20,7 @@
 //!   off a revoked version are refused, naming `ordo tenant-builds leave`.
 //! - **Every pin passes the same checks as any pin**: a stored version, not
 //!   revoked, in `versions.served`, and past the first step of a chain one
-//!   that arrived through the gate ([`crate::promotion::require_arrival`]).
+//!   that arrived through the gate ([`crate::evolution::promotion::require_arrival`]).
 //! - **The database holds the version first.** A tenant with a database of
 //!   its own has it brought forward to the version and gated, as a rollout
 //!   moves one; a tenant on the deployment's own database is pinned only
@@ -46,7 +46,8 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_fault::FaultClass;
 use serde_json::json;
 
-use crate::apply_op::{ApplyLock, ApplyOps};
+use crate::change_lock::ChangeLock;
+use crate::deployment_ops::DeploymentOps;
 use crate::schema_apply::{self as sa, Program};
 use crate::versions::{PinCause, VersionRefusal, Versions};
 
@@ -246,11 +247,11 @@ pub struct Moved {
 /// **The one client for tenant builds** (AGENTS.md rule 9). Pins go
 /// through [`Versions::pin_as`] with [`PinCause::Build`].
 pub struct TenantBuilds<'a> {
-    ops: &'a ApplyOps,
+    ops: &'a DeploymentOps,
 }
 
 impl<'a> TenantBuilds<'a> {
-    pub fn on(ops: &'a ApplyOps) -> TenantBuilds<'a> {
+    pub fn on(ops: &'a DeploymentOps) -> TenantBuilds<'a> {
         TenantBuilds { ops }
     }
 
@@ -527,7 +528,7 @@ impl<'a> TenantBuilds<'a> {
 /// forward records. Shared by the tenant builds and the removal of a
 /// version (`crate::version_removal`).
 pub(crate) async fn ready_for(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     spaces: &[String],
     version: &str,
     actor: &str,
@@ -583,7 +584,7 @@ impl<'a> TenantBuilds<'a> {
         if theirs.is_empty() {
             return Ok(());
         }
-        let Some(_lock) = ApplyLock::take(self.pool()).await.ok().flatten() else {
+        let Some(_lock) = ChangeLock::take(self.pool()).await.ok().flatten() else {
             return Err(BuildRefusal::Busy);
         };
         for space in theirs {
@@ -618,7 +619,7 @@ impl<'a> TenantBuilds<'a> {
 pub fn specs() -> Vec<OpSpec> {
     let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
         name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind,
         params,
         output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
@@ -678,7 +679,7 @@ pub fn specs() -> Vec<OpSpec> {
 
 /// Run one of them. `caller` is the principal the door proved.
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     space: &str,
     bound: &BoundParams,

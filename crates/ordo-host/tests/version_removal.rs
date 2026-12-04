@@ -35,7 +35,7 @@ use ordo_crypto::SpaceId;
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver, SinglePool};
 use ordo_exec::spacedb::{DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::ApplyOps;
+use ordo_host::apply_op::DeploymentOps;
 use ordo_host::runtime::now_secs;
 use ordo_host::schema_apply::Program;
 use ordo_host::tenant_builds::TenantBuilds;
@@ -124,8 +124,8 @@ async fn on(pool: &Pool, id: &str) -> String {
         .expect("pinned")
 }
 
-fn shared(pool: &Pool) -> Arc<ApplyOps> {
-    ApplyOps::recording(
+fn shared(pool: &Pool) -> Arc<DeploymentOps> {
+    DeploymentOps::recording(
         pool.clone(),
         Arc::new(SinglePool::new(pool.clone())),
         "home",
@@ -436,7 +436,7 @@ async fn a_tenant_database_is_brought_to_the_named_version_through_the_door() {
     window(&control, Some("0")).await;
 
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let ops = ApplyOps::recording(control.clone(), pools, "home", Some(stream.clone()));
+    let ops = DeploymentOps::recording(control.clone(), pools, "home", Some(stream.clone()));
     let call = |space: &'static str, v: serde_json::Value| {
         let ops = ops.clone();
         async move {

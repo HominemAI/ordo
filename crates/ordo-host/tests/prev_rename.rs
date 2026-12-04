@@ -2322,7 +2322,7 @@ async fn a_unique_the_new_version_adds_is_checked_against_the_copy_and_lands_at_
     // console's Moves screen calls): back on 1.0.0, recorded as
     // `soak-reverted`. Then the move runs again.
     let stream = std::sync::Arc::new(ordo_secevent::Recorder::default());
-    let ops = ordo_host::apply_op::ApplyOps::recording(
+    let ops = ordo_host::apply_op::DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
         "home",

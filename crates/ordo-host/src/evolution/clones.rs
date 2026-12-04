@@ -4,8 +4,8 @@
 //! # The path
 //!
 //! 1. Staging asks production, as the person cloning, with their own token
-//!    for production ([`clone_in`], through [`crate::step_door`], the one
-//!    client to another deployment's door).
+//!    for production (`clone_ops::clone_in` in the host, through
+//!    [`crate::step_door`], the one client to another deployment's door).
 //! 2. **Production masks before anything leaves it** ([`clone_out`]): the
 //!    tenant is exported at its own version, then every field not named
 //!    safe in `clone.mask` is replaced ([`mask_bundle`]). Deny by default.
@@ -43,19 +43,23 @@
 //! The clone carries its version's source identity. Staging finds the
 //! version it holds with that identity and pins the clone to it. A version
 //! staging does not hold comes down with the clone through the promotion
-//! gate ([`crate::promotion::arrive_with_clone`]): read from production as
+//! gate (`promotion_ops::arrive_with_clone` in the host): read from production as
 //! the same person, checked, compiled and gated as a promotion is, stored
 //! and never activated, and recorded in `$promotions` as a clone.
+//!
+//! # Where the code is
+//!
+//! This file holds what a clone is: its settings, its keys, the masking,
+//! the clone out, the `$clones` registry and who opens a clone. The clone
+//! in, which makes a tenant and lands a version, and the door's ops are in
+//! the host, `crate::clone_ops`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
-use ordo_api::{
-    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
-    ParamSpec, ParamTy, RefineTier, Syncability,
-};
-use ordo_crypto::recipient::{RecipientError, RecipientPublic, RecipientSecret};
+use ordo_api::{ErrorCode, ExecError};
+use ordo_crypto::recipient::{RecipientPublic, RecipientSecret};
 use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
 use ordo_exec::route::PoolResolver;
 use ordo_exec::{sql_lit, Pool, PoolError};
@@ -64,7 +68,7 @@ use ordo_syntax::ScalarTy;
 use serde_json::{json, Value};
 
 use crate::environments::{EnvironmentRefusal, Environments};
-use crate::step_door::{StepDoor, StepDoorError};
+use crate::step_door::StepDoorError;
 
 /// Staging's public clone key: what production seals a clone to.
 pub const CLONE_KEY: &str = "std.deployment.cloneKey";
@@ -192,7 +196,7 @@ DO $mig$ BEGIN \
 END $mig$";
 
 /// `$clones`, made or brought up to date.
-async fn ensure_clones(pool: &Pool) -> Result<(), PoolError> {
+pub async fn ensure_clones(pool: &Pool) -> Result<(), PoolError> {
     pool.rows(CLONES_DDL).await?;
     pool.rows(FROM_NAME_MIGRATION).await?;
     Ok(())
@@ -252,7 +256,7 @@ pub enum CloneRefusal {
     Version {
         version: String,
         from: String,
-        refusal: Box<crate::promotion::PromotionRefusal>,
+        refusal: Box<crate::evolution::promotion::PromotionRefusal>,
     },
     /// A setting that does not exist, or a value it does not take.
     Setting(String),
@@ -359,7 +363,7 @@ impl CloneRefusal {
             CloneRefusal::Source { error, .. } => error.retryable(),
             CloneRefusal::Version { refusal, .. } => matches!(
                 refusal.as_ref(),
-                crate::promotion::PromotionRefusal::Store(_)
+                crate::evolution::promotion::PromotionRefusal::Store(_)
             ),
             CloneRefusal::Store(_) => true,
             _ => false,
@@ -392,7 +396,8 @@ impl CloneRefusal {
     }
 }
 
-fn reason_of(reason: &str) -> Result<String, CloneRefusal> {
+/// The reason a clone act gives, checked as a version act's is.
+pub fn reason_of(reason: &str) -> Result<String, CloneRefusal> {
     crate::versions::check_reason(reason).map_err(|e| CloneRefusal::Input(e.to_string()))
 }
 
@@ -457,6 +462,41 @@ impl Mask {
     }
 }
 
+/// `clone.sinks`: which tenants' mail, push and egress go to the sink
+/// (`crate::sinks`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SinkScope {
+    /// Every tenant of a staging deployment, and every clone. The default.
+    #[default]
+    Staging,
+    /// Only the tenants in `$clones`.
+    Clones,
+}
+
+impl SinkScope {
+    /// The stored value.
+    pub fn word(self) -> &'static str {
+        match self {
+            SinkScope::Staging => "on",
+            SinkScope::Clones => "clones",
+        }
+    }
+
+    /// `on` or `clones`. There is no `off`: a clone never reaches a real
+    /// person or service.
+    pub fn parse(value: &str) -> Result<SinkScope, String> {
+        match value.trim() {
+            "on" | "" => Ok(SinkScope::Staging),
+            "clones" => Ok(SinkScope::Clones),
+            other => Err(format!(
+                "`{other}` is not a value of clone.sinks: it takes `on` (every tenant of a \
+                 staging deployment, and every clone) or `clones` (only the clones). A clone's \
+                 sends always go to the sink"
+            )),
+        }
+    }
+}
+
 /// The clone settings this deployment holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneSettings {
@@ -465,7 +505,7 @@ pub struct CloneSettings {
     /// `clone.readers`, read on the deployment a clone lands in.
     pub readers: BTreeSet<String>,
     /// `clone.sinks`, read on the deployment a clone lands in.
-    pub sinks: crate::sinks::SinkScope,
+    pub sinks: SinkScope,
     /// `clone.max_size` in MiB, read on the deployment a clone lands in.
     pub max_size_mib: u64,
 }
@@ -528,7 +568,7 @@ pub async fn settings(pool: &Pool) -> Result<CloneSettings, CloneRefusal> {
         } else if name == READERS_SETTING {
             out.readers = parse_readers(&value)?;
         } else if name == SINKS_SETTING {
-            out.sinks = crate::sinks::SinkScope::parse(&value).map_err(CloneRefusal::Setting)?;
+            out.sinks = SinkScope::parse(&value).map_err(CloneRefusal::Setting)?;
         } else if name == MAX_SIZE_SETTING {
             out.max_size_mib = parse_max_size(&value)?;
         }
@@ -564,7 +604,7 @@ pub async fn set_setting(
     } else if name == MAX_SIZE_SETTING {
         format!("{}MiB", parse_max_size(value)?)
     } else if name == SINKS_SETTING {
-        crate::sinks::SinkScope::parse(value)
+        SinkScope::parse(value)
             .map_err(CloneRefusal::Setting)?
             .word()
             .to_string()
@@ -707,7 +747,7 @@ pub async fn recipient(pool: &Pool, env: &str) -> Result<Option<RecipientPublic>
 
 /// What the sealed bundle is bound to: its format, the tenant, the
 /// version's source identity and the environment it is for.
-fn aad(tenant: &str, source_id: &str, env: &str) -> Vec<u8> {
+pub fn aad(tenant: &str, source_id: &str, env: &str) -> Vec<u8> {
     format!("{FORMAT}\n{tenant}\n{source_id}\n{env}").into_bytes()
 }
 
@@ -1043,26 +1083,6 @@ fn pack(members: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     serde_json::to_vec(&json!({ "format": FORMAT, "members": m })).expect("JSON")
 }
 
-fn unpack(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, CloneRefusal> {
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let v: Value = serde_json::from_slice(bytes)
-        .map_err(|e| CloneRefusal::Bundle(format!("it is not a clone: {e}")))?;
-    if v["format"].as_str() != Some(FORMAT) {
-        return Err(CloneRefusal::Bundle(format!("it is not `{FORMAT}`")));
-    }
-    let mut out = BTreeMap::new();
-    for (k, val) in v["members"].as_object().into_iter().flatten() {
-        let text = val
-            .as_str()
-            .ok_or_else(|| CloneRefusal::Bundle(format!("`{k}` is not base64")))?;
-        let bytes = b64
-            .decode(text)
-            .map_err(|_| CloneRefusal::Bundle(format!("`{k}` is not base64")))?;
-        out.insert(k.clone(), bytes);
-    }
-    Ok(out)
-}
-
 // ── production: the clone out ────────────────────────────────────────────
 
 /// What production answers for a clone.
@@ -1132,7 +1152,10 @@ impl CloneOut {
 }
 
 /// The tenant `wanted` names, by id or by name, that serves.
-async fn find_tenant(pool: &Pool, wanted: &str) -> Result<crate::tenants::Tenant, CloneRefusal> {
+pub async fn find_tenant(
+    pool: &Pool,
+    wanted: &str,
+) -> Result<crate::tenants::Tenant, CloneRefusal> {
     let wanted = wanted.trim();
     let serving = |t: &crate::tenants::Tenant| {
         matches!(
@@ -1166,7 +1189,8 @@ async fn find_tenant(pool: &Pool, wanted: &str) -> Result<crate::tenants::Tenant
     }
 }
 
-fn version_refusal(e: crate::versions::VersionRefusal) -> CloneRefusal {
+/// A version registry refusal, as a clone's.
+pub fn version_refusal(e: crate::versions::VersionRefusal) -> CloneRefusal {
     CloneRefusal::Data(format!("the version registry: {e}"))
 }
 
@@ -1210,7 +1234,7 @@ pub async fn clone_out(
         .map_err(version_refusal)?
         .map(|(_, id)| id)
         .unwrap_or_default();
-    let fixture = crate::Fixture::from_source(&artifact.source, "").map_err(|e| {
+    let fixture = ordo_conformance::Fixture::from_source(&artifact.source, "").map_err(|e| {
         CloneRefusal::Data(format!("{version} does not compile under this binary: {e}"))
     })?;
     let sid = SpaceId(t.id.clone());
@@ -1244,10 +1268,10 @@ pub async fn clone_out(
     let sealed = recipient_key.seal(&pack(&masked), &aad(&t.id, &source_id, &to.name));
     // The bundle's record (§2.9): the digest of the masked manifest.
     if let Some(manifest) = masked.get("manifest.json") {
-        crate::backups::record(
+        crate::evolution::backups::record(
             pool,
-            crate::backups::Taken {
-                kind: crate::backups::Kind::Clone,
+            crate::evolution::backups::Taken {
+                kind: crate::evolution::backups::Kind::Clone,
                 digest: &ordo_exec::export::bundle_digest(manifest),
                 space: &t.id,
                 version: &version,
@@ -1300,26 +1324,6 @@ pub async fn clone_out(
     })
 }
 
-// ── staging: the clone in ────────────────────────────────────────────────
-
-/// What a clone into this deployment asks for.
-pub struct CloneInRequest<'a> {
-    /// The environment the tenant is cloned from. `production` by default.
-    pub from: &'a str,
-    /// The tenant there, by id or name.
-    pub tenant: &'a str,
-    /// The person's own token for that environment, from the same sign-in.
-    /// Sent there once, never stored.
-    pub token: &'a str,
-    /// The new tenant's name here. [`default_name`] when left out.
-    pub name: Option<&'a str>,
-    pub reason: &'a str,
-    /// This deployment's client for other deployments' doors, when it has
-    /// one: a version that comes down with the clone has its `peer` blocks
-    /// checked through it, as a promotion does.
-    pub peers: Option<&'a crate::peer_client::PeerClient>,
-}
-
 /// One clone this deployment holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneRecord {
@@ -1349,69 +1353,6 @@ impl CloneRecord {
     }
 }
 
-/// What a clone into this deployment did.
-#[derive(Debug, Clone)]
-pub struct Cloned {
-    pub record: CloneRecord,
-    pub report: MaskReport,
-    pub not_cloned: Vec<String>,
-    /// The version that came down with the clone, when staging did not
-    /// hold it. Stored, not activated, recorded in `$promotions` as a
-    /// clone.
-    pub arrived: Option<String>,
-    /// Where the clone's rows are in staging.
-    pub database: Storage,
-    /// Production keeps the tenant's files in a bucket of its own. Files are
-    /// never cloned; the clone's new files go to staging's file store.
-    pub own_bucket: bool,
-}
-
-/// Where a clone's rows are in staging.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Storage {
-    /// Production's tenant shares its deployment's database, and so does
-    /// the clone.
-    Shared,
-    /// A database of its own on staging's tenant cluster, by its label.
-    Own(String),
-    /// Production's tenant has a database of its own, and this server was
-    /// assembled with no tenant databases to give: the clone shares
-    /// staging's.
-    NotGiven,
-}
-
-impl Storage {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Storage::Shared => json!({ "database": "shared" }),
-            Storage::Own(label) => json!({ "database": "own", "label": label }),
-            Storage::NotGiven => json!({
-                "database": "shared",
-                "note": "production's tenant has a database of its own, and this server gives \
-                         no tenant a database of its own",
-            }),
-        }
-    }
-}
-
-/// The stored version here whose source identity is `source_id`.
-async fn version_here(pool: &Pool, source_id: &str) -> Result<Option<String>, CloneRefusal> {
-    let versions = crate::versions::Versions::on(pool);
-    versions.ensure().await.map_err(version_refusal)?;
-    for (name, _, _) in versions.stored().await.map_err(version_refusal)? {
-        let id = versions
-            .identity(&name)
-            .await
-            .map_err(version_refusal)?
-            .map(|(_, id)| id)
-            .unwrap_or_default();
-        if !source_id.is_empty() && id == source_id {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
-}
-
 /// **A clone's name when the caller gives none**: `clone-` and the last 8
 /// characters of its new id. Never production's tenant name: a self-serve
 /// tenant is named after its person, and that name is personal data.
@@ -1425,390 +1366,6 @@ pub fn default_name(id: &str) -> String {
         .rev()
         .collect();
     format!("clone-{tail}")
-}
-
-fn check_tenant_name(name: &str) -> Result<String, CloneRefusal> {
-    let name = name.trim();
-    let n = name.chars().count();
-    if n == 0 || n > 128 || name.chars().any(char::is_control) {
-        return Err(CloneRefusal::Input(format!(
-            "`{name}` is not a tenant name: 1 to 128 characters, none of them control \
-             characters. `--name <name>`"
-        )));
-    }
-    Ok(name.to_string())
-}
-
-/// **Clone a tenant from another deployment into a new tenant here.**
-///
-/// Reads the clone from `req.from`'s door as `actor`, with `req.token`.
-/// The other deployment masks and seals it; this one opens it, makes a new
-/// tenant pinned to the clone's version, writes its members with no sign-in
-/// link, and imports the rows under its own keys. Recorded in `$clones`.
-#[allow(clippy::too_many_arguments)]
-pub async fn clone_in(
-    pool: &Pool,
-    pools: &dyn PoolResolver,
-    keys: &Arc<dyn KeyProvider>,
-    home: &str,
-    tenants: Option<&crate::tenant_ops::TenantOps>,
-    req: CloneInRequest<'_>,
-    actor: &str,
-    at: u64,
-) -> Result<Cloned, CloneRefusal> {
-    let reason = reason_of(req.reason)?;
-    let envs = Environments::on(pool);
-    let own = envs.own().await?;
-    let from_env = if req.from.trim().is_empty() {
-        crate::environments::DEFAULT_OWN
-    } else {
-        req.from.trim()
-    };
-    let from = envs.require(from_env).await?;
-    if from.own {
-        return Err(CloneRefusal::OwnEnv { env: from.name });
-    }
-    let Some(door) = from.door.clone() else {
-        return Err(CloneRefusal::NoDoor { env: from.name });
-    };
-    let name = match req.name {
-        Some(n) if !n.trim().is_empty() => Some(check_tenant_name(n)?),
-        _ => None,
-    };
-    let source = |error| match error {
-        StepDoorError::TooLarge { max, .. } if max >= 1024 * 1024 => CloneRefusal::TooLarge {
-            env: from.name.clone(),
-            max_mib: (max / (1024 * 1024)) as u64,
-        },
-        error => CloneRefusal::Source {
-            env: from.name.clone(),
-            error,
-        },
-    };
-    let max_mib = settings(pool).await?.max_size_mib;
-    let client =
-        StepDoor::parse(&door.address, crate::step_door::plain_http_allowed()).map_err(source)?;
-    let row = client
-        .clone_out(
-            &door.space,
-            req.token,
-            req.tenant,
-            &own.name,
-            max_mib as usize * 1024 * 1024,
-        )
-        .await
-        .map_err(source)?;
-    let out = CloneOut::from_json(&row).map_err(|why| {
-        source(StepDoorError::Answer {
-            address: door.address.clone(),
-            why: format!("a clone that cannot be read: {why}"),
-        })
-    })?;
-    if out.env != from.name {
-        return Err(CloneRefusal::WrongSource {
-            given: out.env,
-            expected: from.name,
-        });
-    }
-    if out.read_by != actor {
-        return Err(CloneRefusal::NotSamePerson {
-            env: from.name,
-            there: out.read_by,
-            here: actor.to_string(),
-        });
-    }
-    // A version staging does not hold comes down with the clone, through
-    // the promotion gate, read from production as the same person, and is
-    // recorded as a clone (`promotion::arrive_with_clone`).
-    let mut arrived = None;
-    let local = match version_here(pool, &out.source_id).await? {
-        Some(local) => local,
-        None => {
-            let p = crate::promotion::arrive_with_clone(
-                pool,
-                pools,
-                &from,
-                &out.version,
-                &crate::promotion::SourceCredential::Person {
-                    token: req.token.to_string(),
-                },
-                &format!("with the clone of {}: {reason}", out.tenant),
-                req.peers,
-                actor,
-                at,
-            )
-            .await
-            .map_err(|e| CloneRefusal::Version {
-                version: out.version.clone(),
-                from: from.name.clone(),
-                refusal: Box::new(e),
-            })?;
-            let Some(local) = version_here(pool, &out.source_id).await? else {
-                return Err(CloneRefusal::Data(format!(
-                    "{} arrived from `{}` and is not stored here under source {}",
-                    out.version, from.name, out.source_id
-                )));
-            };
-            arrived = Some(p.report.version.clone());
-            local
-        }
-    };
-    let secret = own_key(pool, keys.as_ref(), home, at).await?;
-    let plain = secret
-        .open(&out.sealed, &aad(&out.tenant, &out.source_id, &own.name))
-        .map_err(|e: RecipientError| CloneRefusal::Bundle(e.to_string()))?;
-    let mut members = unpack(&plain)?;
-
-    let versions = crate::versions::Versions::on(pool);
-    let artifact = versions
-        .get(&local)
-        .await
-        .map_err(version_refusal)?
-        .ok_or_else(|| CloneRefusal::Data(format!("{local} is not stored")))?;
-    // The version's name here: the identity is the same, checked above.
-    let mut manifest: Value = members
-        .get("manifest.json")
-        .and_then(|b| serde_json::from_slice(b).ok())
-        .ok_or_else(|| CloneRefusal::Bundle("it has no manifest".to_string()))?;
-    manifest["artifact"]["version"] = json!(local);
-    members.insert(
-        "manifest.json".to_string(),
-        serde_json::to_vec_pretty(&manifest).expect("JSON"),
-    );
-
-    let id = crate::tenants::mint_space_id();
-    let tenant_name = name.unwrap_or_else(|| default_name(&id));
-    crate::tenants::ensure_table(pool).await?;
-    crate::tenants::reserve(pool, &id, &tenant_name, actor, at, None).await?;
-    // **Its own database, when production's tenant has one** (§3.4): made
-    // on staging's own tenant cluster with staging's credential, as a new
-    // tenant here gets one. Production's database is never named.
-    let database = match (out.own_database, tenants) {
-        (false, _) => Ok(Storage::Shared),
-        (true, Some(t)) if t.gives_databases() => t
-            .clone_database(&id)
-            .await
-            .map(Storage::Own)
-            .map_err(|why| {
-                CloneRefusal::Data(format!("the clone's own database could not be made: {why}"))
-            }),
-        (true, _) => Ok(Storage::NotGiven),
-    };
-    let landed = match database {
-        Ok(database) => land(
-            pool,
-            pools,
-            keys,
-            &id,
-            &local,
-            &artifact,
-            &members,
-            matches!(database, Storage::Own(_)),
-            actor,
-            at,
-        )
-        .await
-        .map(|r| (r, database)),
-        Err(e) => Err(e),
-    };
-    match landed {
-        Ok(((opens_as, rows), database)) => {
-            let record = CloneRecord {
-                space: id,
-                name: tenant_name,
-                from_env: from.name,
-                from_tenant: out.tenant,
-                version: local,
-                source_id: out.source_id,
-                opens_as,
-                rows,
-                actor: actor.to_string(),
-                reason,
-                at,
-            };
-            ensure_clones(pool).await?;
-            pool.rows(&format!(
-                "INSERT INTO \"$clones\" (\"space\", \"name\", \"from_env\", \"from_tenant\", \
-                 \"version\", \"source_id\", \"opens_as\", \"rows\", \"actor\", \
-                 \"reason\", \"at\") VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
-                sql_lit(&record.space),
-                sql_lit(&record.name),
-                sql_lit(&record.from_env),
-                sql_lit(&record.from_tenant),
-                sql_lit(&record.version),
-                sql_lit(&record.source_id),
-                sql_lit(&record.opens_as),
-                record.rows,
-                sql_lit(&record.actor),
-                sql_lit(&record.reason),
-                record.at
-            ))
-            .await?;
-            Ok(Cloned {
-                record,
-                report: out.report,
-                not_cloned: out.not_cloned,
-                arrived,
-                database,
-                own_bucket: out.own_bucket,
-            })
-        }
-        Err(e) => {
-            let _ = crate::tenants::fail(pool, &id, &format!("clone: {e}"), at).await;
-            Err(e)
-        }
-    }
-}
-
-/// The new tenant's custody, members, pin and rows. Answers the member a
-/// staging admin opens it as, and the rows imported.
-#[allow(clippy::too_many_arguments)]
-async fn land(
-    pool: &Pool,
-    pools: &dyn PoolResolver,
-    keys: &Arc<dyn KeyProvider>,
-    id: &str,
-    version: &str,
-    artifact: &crate::versions::Artifact,
-    members: &BTreeMap<String, Vec<u8>>,
-    custody_made: bool,
-    actor: &str,
-    at: u64,
-) -> Result<(String, u64), CloneRefusal> {
-    let sid = SpaceId(id.to_string());
-    // An own database's provisioning minted custody with it.
-    if !custody_made {
-        keys.create_space(&sid)
-            .map_err(|e| CloneRefusal::Custody(e.to_string()))?;
-    }
-    let space_pool = pools
-        .resolve(&sid)
-        .await
-        .map_err(|e| CloneRefusal::Data(format!("the new tenant's database: {e}")))?;
-
-    // **The clone's database holds its version's schema** before a row is
-    // written. A database of its own was made empty, or on whatever this
-    // deployment serves, so it is brought to the clone's version as a
-    // tenant's database is. The deployment's shared database is never
-    // changed here (the promotion gate is what applies a version to it),
-    // so one that lacks the version's tables is refused, naming the fix.
-    let mut program = crate::schema_apply::Program::compile(&artifact.source)
-        .map_err(|e| CloneRefusal::Data(format!("{version} does not compile here: {e}")))?;
-    program.version = version.to_string();
-    if custody_made {
-        crate::schema_apply::bring_forward_from(&space_pool, Some(pool), &program, actor, CLONE_IN)
-            .await
-            .map_err(|e| {
-                CloneRefusal::Data(format!(
-                    "the clone's own database could not be brought to {version}: {e}"
-                ))
-            })?;
-    } else {
-        match crate::schema_apply::schema_state(&space_pool, &program.schema)
-            .await
-            .map_err(CloneRefusal::Data)?
-        {
-            crate::schema_apply::SchemaState::Matches { .. } => {}
-            _ => {
-                return Err(CloneRefusal::Data(format!(
-                    "this deployment's database does not hold the tables of {version}, the \
-                     clone's version, and a clone never changes it. Apply {version} here \
-                     first: `ordo promote {version} --reason \"...\"`, or `ordo evolve --to \
-                     {version} --run`, then clone again"
-                )))
-            }
-        }
-    }
-
-    // The members: kept ids and roles, masked names, no sign-in link.
-    let body = members
-        .get("data/members.jsonl")
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    let mut people: Vec<(String, String)> = Vec::new();
-    let mut owner: Option<String> = None;
-    for line in body.lines().filter(|l| !l.trim().is_empty()) {
-        let m: Value = serde_json::from_str(line)
-            .map_err(|e| CloneRefusal::Bundle(format!("a member does not parse: {e}")))?;
-        let mid = m["id"].as_str().unwrap_or_default().to_string();
-        if !ordo_api::well_formed_space(&mid) {
-            return Err(CloneRefusal::Bundle(format!("`{mid}` is not a member id")));
-        }
-        let text = |k: &str, d: &str| m[k].as_str().unwrap_or(d).to_string();
-        let kind = text("kind", "principal");
-        let role = m["role"].as_str().map(sql_lit).unwrap_or("NULL".into());
-        let status = text("status", "active");
-        if owner.is_none()
-            && kind == "principal"
-            && status == "active"
-            && m["role"].as_str() == Some("owner")
-        {
-            owner = Some(mid.clone());
-        }
-        space_pool
-            .rows(&format!(
-                "INSERT INTO \"members\" (\"$space\", \"id\", \"rev\", \"principal\", \
-                 \"displayName\", \"kind\", \"memberCount\", \"role\", \"status\", \"joined\") \
-                 VALUES ({}, {}, 1, {}, {}, {}, {}, {role}, {}, {})",
-                sql_lit(id),
-                sql_lit(&mid),
-                sql_lit(&format!("{CLONE_PRINCIPAL_PREFIX}{mid}")),
-                sql_lit(&text("displayName", "Member")),
-                sql_lit(&kind),
-                m["memberCount"].as_i64().unwrap_or(1),
-                sql_lit(&status),
-                sql_lit(MASKED_DATE),
-            ))
-            .await?;
-        people.push((mid.clone(), mid));
-    }
-    let opens_as = owner.ok_or_else(|| {
-        CloneRefusal::Bundle("the tenant has no active owner to open it as".to_string())
-    })?;
-
-    crate::versions::Versions::on(pool)
-        .pin(id, version, actor, at)
-        .await
-        .map_err(|e| CloneRefusal::Data(format!("pinning the clone to {version}: {e}")))?;
-
-    let compiled = crate::Fixture::from_source(&artifact.source, "")
-        .map_err(|e| CloneRefusal::Data(format!("{version} does not compile here: {e}")))?;
-    let mut fixture = compiled.in_space(id);
-    fixture.keys = keys.clone();
-    let fixture = Arc::new(fixture);
-    let exec = ordo_exec::Executor {
-        pool: space_pool,
-        schema: fixture.schema.clone(),
-        registry: fixture.registry.clone(),
-        keys: keys.clone(),
-        space: sid,
-    };
-    let mut source = ordo_exec::import::MemorySource::new();
-    for (k, v) in members {
-        source.put(k, v.clone());
-    }
-    // The import's name, recorded in `$importmap`. Its batch leases are
-    // keyed by the space as well, so two clones never meet there.
-    let import_name = format!("clone_{id}");
-    let report = ordo_exec::import::import_space(
-        &exec,
-        &ordo_exec::import::ImportRequest {
-            name: &import_name,
-            fixture,
-            artifact,
-            // The founding owner the staging admin opens it as: access rows
-            // are restored as the space's owner (`run_restore_on`).
-            caller: &opens_as,
-            batch: ordo_exec::import::BATCH,
-            people: &people,
-            blobs: None,
-        },
-        &source,
-    )
-    .await
-    .map_err(|e| CloneRefusal::Data(format!("the import refused: {e}")))?;
-    crate::tenants::activate(pool, id, at).await?;
-    Ok((opens_as, report.rows() + people.len() as u64))
 }
 
 /// Every clone this deployment holds, newest first.
@@ -1858,7 +1415,7 @@ pub async fn clones(pool: &Pool) -> Result<Vec<CloneRecord>, CloneRefusal> {
 /// Held in memory, because the door's check is synchronous. Loaded at boot
 /// and after every clone ([`CloneAccess::refresh`]).
 ///
-/// **Dev branch tenants are opened the same way** (`crate::branches`,
+/// **Dev branch tenants are opened the same way** (`crate::evolution::branches`,
 /// increment 5): a deployment admin of dev opens one as its founding owner,
 /// the person who first applied it. `clone.readers` does not reach them.
 #[derive(Debug, Default)]
@@ -1881,7 +1438,7 @@ impl CloneAccess {
             .map(|c| (c.space, c.opens_as))
             .collect();
         let readers = settings(pool).await?.readers;
-        let branches: BTreeMap<String, String> = crate::branches::list(pool)
+        let branches: BTreeMap<String, String> = crate::evolution::branches::list(pool)
             .await
             .map_err(|e| CloneRefusal::Data(format!("the branches could not be read: {e}")))?
             .into_iter()
@@ -1939,337 +1496,6 @@ impl CloneAccess {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(person);
         allowed.then_some(member)
-    }
-}
-
-// ── the door ─────────────────────────────────────────────────────────────
-
-/// What the clone ops need: the deploy door's state, the deployment's
-/// keys, and who opens a clone.
-pub struct CloneOps {
-    pub apply: Arc<crate::apply_op::ApplyOps>,
-    pub keys: Arc<dyn KeyProvider>,
-    pub access: Arc<CloneAccess>,
-    /// What gives a clone a database of its own, when production's tenant
-    /// has one. `None`: the clone shares this deployment's database.
-    pub tenants: Option<Arc<crate::tenant_ops::TenantOps>>,
-}
-
-fn text<'a>(bound: &'a BoundParams, k: &str) -> Option<&'a str> {
-    bound.0.get(k).and_then(|v| v.as_str())
-}
-
-fn param(name: &str, max: u32, required: bool) -> ParamSpec {
-    ParamSpec {
-        name: name.to_string(),
-        ty: ParamTy::Text { max_len: Some(max) },
-        required,
-        bounds: None,
-    }
-}
-
-/// The clone ops' specs. Owner only, on the deployment's own space.
-pub fn specs() -> Vec<OpSpec> {
-    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
-        name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
-        kind,
-        params,
-        output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(if kind == OpKind::Read {
-            NotSyncable::NoAnchor
-        } else {
-            NotSyncable::NotARead
-        }),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    vec![
-        spec(CLONE_KEY, OpKind::Read, vec![], &["key", "env"]),
-        spec(
-            SET_CLONE_KEY,
-            OpKind::Write,
-            vec![
-                param("env", 128, true),
-                param("key", 64, true),
-                param("reason", 4096, true),
-            ],
-            &["env", "key"],
-        ),
-        spec(
-            CLONE_OUT,
-            OpKind::Write,
-            vec![param("tenant", 128, true), param("env", 128, true)],
-            &[
-                "env",
-                "tenant",
-                "version",
-                "sourceId",
-                "sealed",
-                "report",
-                "notCloned",
-                "readBy",
-                "ownDatabase",
-                "ownBucket",
-            ],
-        ),
-        spec(
-            CLONE_IN,
-            OpKind::Write,
-            vec![
-                param("tenant", 128, true),
-                param("from", 128, false),
-                // The caller's own token for the environment cloned from,
-                // from the same sign-in. Sent there once, never stored.
-                param("fromToken", 8 * 1024, true),
-                param("name", 128, false),
-                param("reason", 4096, true),
-            ],
-            &[
-                "clone",
-                "report",
-                "notCloned",
-                "arrived",
-                "storage",
-                "ownBucket",
-            ],
-        ),
-        spec(
-            CLONES,
-            OpKind::Read,
-            vec![],
-            &["clones", "mask", "readers", "sinks"],
-        ),
-        spec(
-            SINKS,
-            OpKind::Read,
-            vec![
-                param("tenant", 128, false),
-                ParamSpec {
-                    name: "limit".to_string(),
-                    ty: ParamTy::Int,
-                    required: false,
-                    bounds: None,
-                },
-            ],
-            &["entries"],
-        ),
-        spec(
-            SET_CLONE_SETTING,
-            OpKind::Write,
-            vec![
-                param("setting", 64, true),
-                param("value", 4096, true),
-                param("reason", 4096, true),
-            ],
-            &["setting", "mask", "readers", "sinks"],
-        ),
-    ]
-}
-
-impl CloneOps {
-    /// Run one clone op. Bound to the deployment's own space.
-    pub async fn execute(
-        &self,
-        name: &str,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        let ops = &self.apply;
-        ops.home_only(space)?;
-        let now = ordo_exec::clock::now_secs();
-        let row = match name {
-            CLONE_KEY => {
-                let key = own_key(&ops.pool, self.keys.as_ref(), &ops.home, now)
-                    .await
-                    .map_err(|e| e.to_exec_error("the clone key could not be read"))?;
-                let env = Environments::on(&ops.pool)
-                    .own()
-                    .await
-                    .map_err(|e| e.to_exec_error("the environment could not be read"))?;
-                json!({ "key": key.public().hex(), "env": env.name })
-            }
-            SET_CLONE_KEY => {
-                let env = text(bound, "env").unwrap_or_default();
-                let reason = text(bound, "reason").unwrap_or_default();
-                let key = set_recipient(
-                    &ops.pool,
-                    env,
-                    text(bound, "key").unwrap_or_default(),
-                    caller,
-                    reason,
-                    now,
-                )
-                .await
-                .map_err(|e| e.to_exec_error("the clone key was not recorded"))?;
-                ops.record(
-                    caller,
-                    SET_CLONE_KEY,
-                    "clone-key",
-                    format!(
-                        "environment={} key={} by={caller} reason={}",
-                        env.trim(),
-                        key.hex(),
-                        reason.trim()
-                    ),
-                );
-                json!({ "env": env.trim(), "key": key.hex() })
-            }
-            CLONE_OUT => {
-                let tenant = text(bound, "tenant").unwrap_or_default();
-                let env = text(bound, "env").unwrap_or_default();
-                let out = clone_out(
-                    &ops.pool,
-                    ops.pools.as_ref(),
-                    self.keys.as_ref(),
-                    tenant,
-                    env,
-                    caller,
-                )
-                .await
-                .map_err(|e| e.to_exec_error("the tenant was not cloned"))?;
-                ops.record(
-                    caller,
-                    CLONE_OUT,
-                    "cloned-out",
-                    format!(
-                        "tenant={} version={} to={} rows={} masked={} mask={} by={caller}",
-                        out.tenant,
-                        out.version,
-                        env.trim(),
-                        out.report.total_rows(),
-                        out.report.masked.len(),
-                        if out.report.mask_off { "off" } else { "deny" },
-                    ),
-                );
-                out.to_json()
-            }
-            CLONE_IN => {
-                let reason = text(bound, "reason").unwrap_or_default();
-                let done = clone_in(
-                    &ops.pool,
-                    ops.pools.as_ref(),
-                    &self.keys,
-                    &ops.home,
-                    self.tenants.as_deref(),
-                    CloneInRequest {
-                        from: text(bound, "from").unwrap_or_default(),
-                        tenant: text(bound, "tenant").unwrap_or_default(),
-                        token: text(bound, "fromToken").unwrap_or_default(),
-                        name: text(bound, "name"),
-                        reason,
-                        peers: ops.peer_client.get().map(|c| c.as_ref()),
-                    },
-                    caller,
-                    now,
-                )
-                .await
-                .map_err(|e| e.to_exec_error("the tenant was not cloned"))?;
-                // The door opens the clone to admins from now on.
-                let _ = self.access.refresh(&ops.pool).await;
-                let r = &done.record;
-                ops.record(
-                    caller,
-                    CLONE_IN,
-                    "cloned-in",
-                    format!(
-                        "space={} from={} tenant={} version={} arrived={} rows={} by={caller} \
-                         reason={}",
-                        r.space,
-                        r.from_env,
-                        r.from_tenant,
-                        r.version,
-                        done.arrived.is_some(),
-                        r.rows,
-                        reason.trim()
-                    ),
-                );
-                json!({
-                    "clone": r.to_json(), "report": done.report.to_json(),
-                    "notCloned": done.not_cloned, "arrived": done.arrived,
-                    "storage": done.database.to_json(), "ownBucket": done.own_bucket,
-                })
-            }
-            CLONES => {
-                let list = clones(&ops.pool)
-                    .await
-                    .map_err(|e| e.to_exec_error("the clones could not be read"))?;
-                let s = settings(&ops.pool)
-                    .await
-                    .map_err(|e| e.to_exec_error("the clone settings could not be read"))?;
-                json!({
-                    "clones": list.iter().map(CloneRecord::to_json).collect::<Vec<_>>(),
-                    "mask": s.mask.value(),
-                    "readers": s.readers.iter().collect::<Vec<_>>(),
-                    "sinks": s.sinks.word(),
-                    "maxSize": format!("{}MiB", s.max_size_mib),
-                })
-            }
-            SINKS => {
-                let limit = bound
-                    .0
-                    .get("limit")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(100)
-                    .clamp(1, i64::from(crate::sinks::READ_MAX)) as u32;
-                // A tenant by id, or by name.
-                let space = match text(bound, "tenant").map(str::trim) {
-                    None | Some("") => None,
-                    Some(t) => Some(match find_tenant(&ops.pool, t).await {
-                        Ok(found) => found.id,
-                        Err(CloneRefusal::NoTenant { .. }) => t.to_string(),
-                        Err(e) => return Err(e.to_exec_error("the sinks could not be read")),
-                    }),
-                };
-                let list = crate::sinks::entries(&ops.pool, space.as_deref(), limit)
-                    .await
-                    .map_err(|e| {
-                        CloneRefusal::Store(e).to_exec_error("the sinks could not be read")
-                    })?;
-                json!({
-                    "entries": list.iter().map(crate::sinks::SinkEntry::to_json).collect::<Vec<_>>(),
-                })
-            }
-            SET_CLONE_SETTING => {
-                let setting = text(bound, "setting").unwrap_or_default();
-                let value = text(bound, "value").unwrap_or_default();
-                let reason = text(bound, "reason").unwrap_or_default();
-                let s = set_setting(&ops.pool, setting, value, caller, reason, now)
-                    .await
-                    .map_err(|e| e.to_exec_error("the clone setting was not set"))?;
-                let _ = self.access.refresh(&ops.pool).await;
-                ops.record(
-                    caller,
-                    SET_CLONE_SETTING,
-                    "clone-setting",
-                    format!(
-                        "setting={} value={} by={caller} reason={}",
-                        setting.trim(),
-                        value.trim(),
-                        reason.trim()
-                    ),
-                );
-                json!({
-                    "setting": setting.trim(), "mask": s.mask.value(),
-                    "readers": s.readers.iter().collect::<Vec<_>>(),
-                    "sinks": s.sinks.word(),
-                    "maxSize": format!("{}MiB", s.max_size_mib),
-                })
-            }
-            other => return Err(ExecError::internal(format!("`{other}` is not a clone op"))),
-        };
-        Ok(ExecResult {
-            position: None,
-            rows: vec![row],
-            next_cursor: None,
-        })
     }
 }
 

@@ -83,7 +83,7 @@ use ordo_api::{
 };
 use serde_json::json;
 
-use crate::apply_op::{self, Activation, ApplyOps};
+use crate::apply_op::{self, Activation, DeploymentOps};
 
 /// G1.
 pub const VERSIONS: &str = "std.deployment.versions";
@@ -135,8 +135,7 @@ pub const SET_OWN_ENVIRONMENT: &str = "std.deployment.setOwnEnvironment";
 pub const REMOVE_ENVIRONMENT: &str = "std.deployment.removeEnvironment";
 /// Rename an environment in the chain.
 pub const RENAME_ENVIRONMENT: &str = "std.deployment.renameEnvironment";
-/// **A stored version as a promotion's source.**
-pub const VERSION_SOURCE: &str = "std.deployment.versionSource";
+pub use crate::step_door::VERSION_SOURCE;
 /// **Promote a version into this deployment**, through the gate.
 pub const PROMOTE: &str = "std.deployment.promote";
 /// Where an environment's deployment answers.
@@ -262,7 +261,7 @@ pub const MAX_LIMIT: i64 = 200;
 pub fn specs() -> Vec<OpSpec> {
     let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
         name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind,
         params,
         output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
@@ -757,7 +756,7 @@ fn settings_json(s: &crate::versions::VersionSettings) -> serde_json::Value {
 /// in, for every space at once. Refused by name; the node refuses to serve
 /// such a pin too (`crate::spaces::Spaces::resolve`), however it was made.
 async fn refuse_pin_apart_from_kept(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     tenant: &str,
     version: &str,
 ) -> Result<(), ExecError> {
@@ -863,7 +862,7 @@ fn flag_param(name: &str) -> ParamSpec {
 /// (`ordo-cli` `schema_apply` overflowed on CI). A future made in this plain
 /// function lives in its short frame, popped before the step is polled.
 pub fn execute_boxed<'a>(
-    ops: &'a ApplyOps,
+    ops: &'a DeploymentOps,
     name: &'a str,
     space: &'a str,
     bound: &'a BoundParams,
@@ -892,7 +891,7 @@ pub fn execute_boxed<'a>(
 }
 
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     space: &str,
     bound: &BoundParams,
@@ -1019,8 +1018,10 @@ pub async fn execute(
                 .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
             // The holders this program calls, checked as the apply checks
             // them, recording nothing (step G4).
-            preview.notes.extend(ops.peer_key_note(source).await);
-            match ops.check_peers(source, false).await {
+            preview
+                .notes
+                .extend(apply_op::peer_key_note(ops, source).await);
+            match apply_op::check_peers(ops, source, false).await {
                 Ok(notes) => preview.notes.extend(notes),
                 Err(refusal) => {
                     if !matches!(preview.would, apply_op::Would::Refuse(_)) {
@@ -1806,7 +1807,7 @@ pub async fn execute(
                     credential: &credential,
                     reason: &reason,
                     activate,
-                    peers: ops.peer_client.get().map(|c| c.as_ref()),
+                    peers: crate::peer_client::of(ops),
                 },
                 caller,
                 ordo_exec::clock::now_secs(),
@@ -1971,7 +1972,7 @@ pub async fn execute(
 /// What `revoke` and `unrevoke` answer: the version, its order number,
 /// its mark now (`null` when lifted) and where the deployment moved.
 async fn revoked_row(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     version: &str,
     moved: Option<&str>,
 ) -> Result<serde_json::Value, ExecError> {

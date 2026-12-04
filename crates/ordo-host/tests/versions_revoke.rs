@@ -272,7 +272,7 @@ fn acts(stream: &ordo_secevent::Recorder) -> Vec<String> {
 async fn the_door_revokes_as_the_client_does() {
     let pool = deployment("ordo_revoke_door").await;
     let stream = std::sync::Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",

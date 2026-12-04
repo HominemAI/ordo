@@ -9,19 +9,23 @@
 //! re-exports each module at its old path, so `crate::backfill::...` and
 //! `ordo_host::versions::...` still name the same items.
 
+pub mod apply_refused;
 pub mod backfill;
+pub mod backups;
 pub mod branches;
+pub mod change_lock;
 pub mod clones;
-pub mod deploy_ops;
+pub mod deployment_ops;
 pub mod dual_writes;
 pub mod environments;
 pub mod every_tenant;
 pub mod evolve;
 pub mod evolve_settings;
+pub mod external_check;
 pub mod grant_kills;
 pub mod input_caps;
+pub mod op_catalog;
 pub mod orphan_ops;
-pub mod pin_stream;
 pub mod precheck;
 pub mod prev_offer;
 pub mod promotion;

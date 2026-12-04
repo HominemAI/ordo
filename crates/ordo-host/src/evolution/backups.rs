@@ -209,7 +209,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     use ordo_api::{FieldSpec, NotSyncable, OpCost, OpKind, OpSpec, RefineTier, Syncability};
     vec![OpSpec {
         name: BACKUPS.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Read,
         params: vec![],
         output_fields: vec![FieldSpec::new("backups")],

@@ -117,39 +117,8 @@ impl SinkEntry {
     }
 }
 
-/// `clone.sinks`: which tenants' mail, push and egress go to the sink.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SinkScope {
-    /// Every tenant of a staging deployment, and every clone. The default.
-    #[default]
-    Staging,
-    /// Only the tenants in `$clones`.
-    Clones,
-}
-
-impl SinkScope {
-    /// The stored value.
-    pub fn word(self) -> &'static str {
-        match self {
-            SinkScope::Staging => "on",
-            SinkScope::Clones => "clones",
-        }
-    }
-
-    /// `on` or `clones`. There is no `off`: a clone never reaches a real
-    /// person or service.
-    pub fn parse(value: &str) -> Result<SinkScope, String> {
-        match value.trim() {
-            "on" | "" => Ok(SinkScope::Staging),
-            "clones" => Ok(SinkScope::Clones),
-            other => Err(format!(
-                "`{other}` is not a value of clone.sinks: it takes `on` (every tenant of a \
-                 staging deployment, and every clone) or `clones` (only the clones). A clone's \
-                 sends always go to the sink"
-            )),
-        }
-    }
-}
+/// `clone.sinks`, defined with the clone settings that hold it.
+pub use crate::evolution::clones::SinkScope;
 
 /// **Whether what `space` sends goes to the sink here**: a clone, always;
 /// any tenant when this deployment is staging and `clone.sinks` is `on`.

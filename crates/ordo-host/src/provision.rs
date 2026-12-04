@@ -692,7 +692,7 @@ pub struct Target<'a> {
 /// "phase 0 writes nothing" without that sentence would be false.
 pub struct Preflight {
     /// Held, not used. Dropping it ends the transaction, which releases.
-    _lock: crate::apply_op::ApplyLock,
+    _lock: crate::apply_op::ChangeLock,
     sid: SpaceId,
     want: DbAttachment,
     db: String,
@@ -1072,9 +1072,9 @@ pub async fn preflight(
     // receives whichever schema this read finds and is then never revisited
     // by a walk already past it.
     //
-    // **`ApplyLock`, not a lock of this increment's own.** R-S5 asks for
+    // **`ChangeLock`, not a lock of this increment's own.** R-S5 asks for
     // *one* advisory lock taken by both sides, and the apply side already
-    // had one: `apply_op::ApplyLock`, held across the fleet walk and the
+    // had one: `apply_op::ChangeLock`, held across the fleet walk and the
     // activation. Its key is derived from `$migrations`, which is exactly
     // the record whose ordering a half-interleaved attach would ruin, and
     // its shape is better than a session lock — transaction scope on a
@@ -1094,13 +1094,13 @@ pub async fn preflight(
     // **pooled** connection, and the rest of this function reads the
     // control database on another. So an attach occupies **two** control
     // connections for its whole duration, and N attaches waiting on one
-    // apply occupy 2N. That is the same shape `ApplyOps` has had since it
+    // apply occupy 2N. That is the same shape `DeploymentOps` has had since it
     // was written, and `ORDO_PG_SPACE_RESERVE` is what keeps a pool from
     // being consumed entirely by one space, but a control pool sized 2 can
     // serve exactly one attach at a time. Since 11-15 the window it is held
     // across also contains `tenants::reserve`, which is one more statement
     // on the *other* connection and does not change that count.
-    let routing = match crate::apply_op::ApplyLock::take(control).await {
+    let routing = match crate::apply_op::ChangeLock::take(control).await {
         Ok(Some(lock)) => lock,
         // Waited `LOCK_WAIT_MS` and an apply still has it. **A refusal only
         // after waiting**, which is what the plan asks for: *"the loser

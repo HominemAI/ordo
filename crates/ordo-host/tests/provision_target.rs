@@ -37,7 +37,7 @@ async fn control(db: &str) -> (Pool, Arc<Fixture>, Arc<Deployment>) {
 
 /// The same, with room for a test that holds a connection of its own.
 ///
-/// Since R-S5 an attach takes `ApplyLock`, which holds a **pooled**
+/// Since R-S5 an attach takes `ChangeLock`, which holds a **pooled**
 /// connection for the whole of `prepare_target` while the rest of that
 /// function reads the control database on another. So an attach needs two
 /// control connections at once, and a test that also wants to read while an
@@ -1319,11 +1319,11 @@ async fn a_completed_interrupted_provision_records_that_it_was_completed() {
 
 // ── 18d R-S5: attach and apply are serialised against each other ────────
 
-/// The lock both sides contend on, which is `apply_op::ApplyLock` rather
+/// The lock both sides contend on, which is `apply_op::ChangeLock` rather
 /// than one of this increment's own: R-S5 asks for **one** advisory lock
 /// taken by both, and the apply path already had it.
-async fn lock_held(pool: &Pool) -> ordo_host::apply_op::ApplyLock {
-    ordo_host::apply_op::ApplyLock::take(pool)
+async fn lock_held(pool: &Pool) -> ordo_host::apply_op::ChangeLock {
+    ordo_host::apply_op::ChangeLock::take(pool)
         .await
         .expect("no error taking the apply lock")
         .expect("the lock is free to start with")
@@ -1417,7 +1417,7 @@ async fn the_routing_lock_is_scoped_to_one_control_database() {
     let (b, _fb, _sb) = control("ordo_provision_rs5_b").await;
     let held_a = lock_held(&a).await;
     // Bounded, so a failure here is a quick failure rather than a hang.
-    let held_b = ordo_host::apply_op::ApplyLock::take(&b)
+    let held_b = ordo_host::apply_op::ChangeLock::take(&b)
         .await
         .expect("no error")
         .expect("a second deployment's routing lock is not the first one's");

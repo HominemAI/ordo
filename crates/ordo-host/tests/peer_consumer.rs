@@ -437,16 +437,19 @@ async fn the_key_is_registered_once_and_the_plan_says_so_across_restarts() {
 
     // A file with no `peer` block says nothing of the key.
     assert_eq!(
-        viewer
-            .apply
-            .peer_key_note("domain viewer @ 1.0.0\n\nentity bookmark {\n  title: text\n}\n")
-            .await,
+        ordo_host::apply_op::peer_key_note(
+            &viewer.apply,
+            "domain viewer @ 1.0.0\n\nentity bookmark {\n  title: text\n}\n"
+        )
+        .await,
         None
     );
 
     // Before: not registered, in the plan and in the status op. What
     // `ordo apply` then does is register it with the token it holds.
-    let note = viewer.apply.peer_key_note(&source).await.expect("a note");
+    let note = ordo_host::apply_op::peer_key_note(&viewer.apply, &source)
+        .await
+        .expect("a note");
     assert!(note.contains("consumer key v1"), "{note}");
     assert!(note.contains("is not registered"), "{note}");
     assert!(note.contains("ordo apply"), "{note}");
@@ -456,7 +459,9 @@ async fn the_key_is_registered_once_and_the_plan_says_so_across_restarts() {
     register(&ids, &viewer).await;
 
     // After: registered, the plan says so, and the apply goes through.
-    let note = viewer.apply.peer_key_note(&source).await.expect("a note");
+    let note = ordo_host::apply_op::peer_key_note(&viewer.apply, &source)
+        .await
+        .expect("a note");
     assert!(
         note.contains("is registered at the identity service"),
         "{note}"

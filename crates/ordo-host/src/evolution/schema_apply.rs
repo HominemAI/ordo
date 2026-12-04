@@ -130,7 +130,7 @@ impl Program {
     /// uses (`ordo_conformance::Fixture::from_source`), so what is planned
     /// against a database is what a node would load.
     pub fn compile(source: &str) -> Result<Program, String> {
-        let mut fixture = crate::Fixture::from_source(source, "")?;
+        let mut fixture = ordo_conformance::Fixture::from_source(source, "")?;
         let doc = ordo_plan::artifact::program_artifact(&fixture.schema, &fixture.registry)
             .map_err(|e| format!("artifact: {e}"))?;
         let ddl = ordo_schema::ddl_for(&fixture.schema).map_err(|e| format!("ddl: {e}"))?;
@@ -437,9 +437,9 @@ async fn name_version_with(
     }
     // **Numbers rise on main's line alone.** A version stored only for a dev
     // branch and never activated does not count, so a branch at 0.5.x never
-    // refuses main's 0.4.0 (`crate::branches`, owner 2026-11-24).
+    // refuses main's 0.4.0 (`crate::evolution::branches`, owner 2026-11-24).
     let mains = if rising {
-        crate::branches::main_declared_versions(pool)
+        crate::evolution::branches::main_declared_versions(pool)
             .await
             .map_err(|e| NameRefusal::Registry(e.to_string()))?
     } else {
@@ -629,7 +629,7 @@ pub async fn record_orphans(
 }
 
 fn recompile(a: &crate::versions::Artifact) -> Option<Schema> {
-    crate::Fixture::from_source(&a.source, "")
+    ordo_conformance::Fixture::from_source(&a.source, "")
         .ok()
         .map(|f| f.schema)
 }
@@ -2442,7 +2442,7 @@ pub async fn holds(pool: &Pool, registry: &Pool, version: &str) -> Result<(), No
         .await
         .map_err(|e| NotHeld::Unread(e.to_string()))?
         .ok_or_else(|| NotHeld::Unknown(version.to_string()))?;
-    let schema = crate::Fixture::from_source(&stored.source, "")
+    let schema = ordo_conformance::Fixture::from_source(&stored.source, "")
         .map_err(|e| NotHeld::Uncompilable(e.to_string()))?
         .schema;
     match schema_state(pool, &schema).await.map_err(NotHeld::Unread)? {
@@ -3754,7 +3754,7 @@ pub async fn trade_kept(
 ) -> Result<Vec<String>, String> {
     let v = crate::versions::Versions::on(registry);
     let compile = |source: &str| {
-        crate::Fixture::from_source(source, "")
+        ordo_conformance::Fixture::from_source(source, "")
             .ok()
             .map(|f| f.schema)
     };
@@ -9206,10 +9206,10 @@ pub async fn apply_everywhere_except_default(
     op: &str,
     // **Proof the caller holds the apply lock** (18d R-S5), not a thing
     // this function uses. A parameter rather than something taken here,
-    // for a reason the type then enforces: `ApplyLock` is
+    // for a reason the type then enforces: `ChangeLock` is
     // `pg_advisory_xact_lock` on a dedicated connection, so taking it
     // inside a caller that already holds it would block on itself.
-    _lock: &crate::apply_op::ApplyLock,
+    _lock: &crate::change_lock::ChangeLock,
 ) -> Result<Forwarded, String> {
     use futures::StreamExt;
     let targets = resolver
@@ -9235,13 +9235,13 @@ pub async fn apply_everywhere(
     op: &str,
     // **Proof the caller holds the apply lock** (18d R-S5), not a thing
     // this function uses. A parameter rather than something taken here,
-    // for a reason the type then enforces: `ApplyLock` is
+    // for a reason the type then enforces: `ChangeLock` is
     // `pg_advisory_xact_lock` on a dedicated connection, so taking it
     // inside a caller that already holds it would block on itself. And
-    // `ApplyOps::sequence` must hold it wider than this walk — across the
+    // `DeploymentOps::sequence` must hold it wider than this walk — across the
     // activation too — so it could not live in here even if it were
     // re-entrant. As an argument, no caller can forget it.
-    _lock: &crate::apply_op::ApplyLock,
+    _lock: &crate::change_lock::ChangeLock,
 ) -> Result<Everywhere, String> {
     let targets = resolver
         .targets()

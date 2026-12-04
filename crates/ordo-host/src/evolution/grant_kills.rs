@@ -103,11 +103,11 @@ pub async fn record_at_switch(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("version `{to}` is not stored"))?;
-    let fixture = crate::Fixture::from_source(&artifact.source, "")
+    let fixture = ordo_conformance::Fixture::from_source(&artifact.source, "")
         .map_err(|e| format!("version `{to}` does not compile here: {e}"))?;
     let mut current = BTreeMap::new();
-    for s in crate::build_specs(&fixture) {
-        if let Some(mut pin) = crate::op_pin(&fixture, &s.name) {
+    for s in crate::op_catalog::build_specs(&fixture) {
+        if let Some(mut pin) = crate::op_catalog::op_pin(&fixture, &s.name) {
             pin.version = Some(to.to_string());
             current.insert(s.name, pin);
         }

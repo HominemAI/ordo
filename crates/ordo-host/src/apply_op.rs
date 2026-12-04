@@ -24,7 +24,7 @@
 //!   reads and serialises to the rows the op returns, so the direct path
 //!   and the wire print the same thing because they print the same value.
 //! - **Serialization.** Two applies at once must queue, not interleave.
-//!   See [`ApplyLock`].
+//!   See [`ChangeLock`].
 //!
 //! # Who may call it
 //!
@@ -40,8 +40,8 @@
 //!    that a capability token can never satisfy step-up, so no delegated
 //!    agent and no third-party client can apply a schema however its
 //!    allowlist reads.
-//! 3. [`ApplyOps::apply`] refuses unless the bound space is the
-//!    deployment's **own** — [`ApplyOps::home`], the space the binary was
+//! 3. [`DeploymentOps::apply`] refuses unless the bound space is the
+//!    deployment's **own** — [`DeploymentOps::home`], the space the binary was
 //!    configured with (`ORDO_SPACE`), which is the platform's home rather
 //!    than a tenant a customer was given. That is the half neither of the
 //!    others can express: the access profile is deployment-wide policy
@@ -88,9 +88,7 @@
 //! records who someone said they were and one that records who the door
 //! decided they were.
 
-use std::sync::Arc;
-
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{BoundParams, ExecError, ExecResult};
 use ordo_exec::Pool;
 use ordo_schema::diff::Change;
 use serde_json::{json, Value};
@@ -219,115 +217,7 @@ pub(crate) fn bind_code(
 
 // ── the lock ────────────────────────────────────────────────────────────
 
-/// The advisory-lock key two applies contend on.
-///
-/// **Derived from the `$migrations` table's name, not chosen**, so the lock
-/// is named by the thing it guards: `$migrations` is the record every apply
-/// writes and the table whose ordering a half-interleaved pair of applies
-/// would make meaningless. FNV-1a over the name, at compile time, so the
-/// construction is readable and the value is the same in every process
-/// without a round trip to ask Postgres for an OID — which would not exist
-/// on a first apply anyway, because the table is created by the apply.
-pub const APPLY_LOCK: i64 = fnv1a(b"$migrations");
-
-const fn fnv1a(bytes: &[u8]) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    // Into the signed range `pg_advisory_lock(bigint)` takes. The top bit
-    // is dropped rather than wrapped, because a key that reads as negative
-    // in `pg_locks` is a key an operator cannot search for.
-    (hash & 0x7fff_ffff_ffff_ffff) as i64
-}
-
-/// How long a second apply waits for the first before it refuses.
-///
-/// A bound rather than an unbounded wait, and rather than an immediate
-/// refusal. Unbounded would hold a connection and a request open behind an
-/// apply that is itself stuck; immediate would turn two deploys that
-/// arrived a second apart into a failed pipeline for no reason. Thirty
-/// seconds is longer than every class-A apply the triage will send (they
-/// are one transaction plus concurrent index builds) and shorter than any
-/// HTTP client's patience.
-pub const LOCK_WAIT_MS: u64 = 30_000;
-
-/// The held lock. Dropping it ends the transaction and releases.
-///
-/// An advisory lock at **transaction** scope on a dedicated connection,
-/// rather than a session lock or a row in a table. The reasons, in order:
-///
-/// - *Transaction scope, not session*: the connection is a pooled one, and
-///   a session lock left behind by a task that was cancelled mid-apply
-///   would be a lock nothing releases until the process restarts. A
-///   transaction's locks go when the transaction does, and the transaction
-///   goes when this guard drops — including on a panic, and including when
-///   the socket closes under it.
-/// - *An advisory lock, not a row*: a `$migrations` row marking "in
-///   progress" is durable, which sounds like a virtue and is the defect. A
-///   crashed apply would leave one, and every later apply would refuse
-///   until a human cleared it by hand. The failure mode of the advisory
-///   lock is that a crashed apply releases; the failure mode of the row is
-///   that a crashed apply wedges the deployment.
-/// - *The lock takes nothing else*: this transaction reads no table and
-///   writes none, so it cannot deadlock against the DDL the apply is about
-///   to run on other connections, and it holds no snapshot open.
-pub struct ApplyLock {
-    tx: Option<ordo_exec::TxConn>,
-}
-
-impl ApplyLock {
-    /// Take the lock, waiting up to [`LOCK_WAIT_MS`].
-    ///
-    /// `Ok(None)` is *somebody else is applying*, which is a refusal the
-    /// caller names rather than an error.
-    pub async fn take(pool: &Pool) -> Result<Option<ApplyLock>, String> {
-        let tx = pool
-            .begin()
-            .await
-            .map_err(|e| format!("taking the apply lock: {e}"))?;
-        // `SET LOCAL`, so both die with this transaction and neither leaks
-        // onto the next borrower of this pooled connection.
-        //
-        // The statement bound is lifted here and only here (20a). Every
-        // pooled connection carries `statement_timeout` from its dial, and
-        // waiting for this lock is a statement that is *supposed* to take
-        // as long as `lock_timeout` allows. Two bounds of the same size
-        // racing on one statement is a coin flip, and the wrong side of it
-        // reports `statement_timeout` for a lock somebody else is holding,
-        // which is a driver failure where the caller should have read
-        // `apply_in_progress`. The wait stays bounded by `lock_timeout`,
-        // which is the bound that knows what it is waiting for.
-        tx.rows(&format!(
-            "SET LOCAL lock_timeout = '{LOCK_WAIT_MS}ms'; SET LOCAL statement_timeout = 0"
-        ))
-        .await
-        .map_err(|e| format!("taking the apply lock: {e}"))?;
-        match tx
-            .rows(&format!("SELECT pg_advisory_xact_lock({APPLY_LOCK})"))
-            .await
-        {
-            Ok(_) => Ok(Some(ApplyLock { tx: Some(tx) })),
-            // A `lock_timeout` expiry is the one error that means "held",
-            // and it is told apart by its type (`PoolError::LockTimeout`,
-            // SQLSTATE `55P03` `lock_not_available`), never its text.
-            // Anything else is a real failure and stays one.
-            Err(e) if e.is_lock_timeout() => Ok(None),
-            Err(e) => Err(format!("taking the apply lock: {e}")),
-        }
-    }
-
-    /// Release now rather than at drop, reporting a failure to end the
-    /// transaction. Callers that do not care may simply drop the guard.
-    pub async fn release(mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.rollback().await;
-        }
-    }
-}
+pub use crate::change_lock::{ChangeLock, APPLY_LOCK, LOCK_WAIT_MS};
 
 // ── the outcome ─────────────────────────────────────────────────────────
 
@@ -447,250 +337,7 @@ pub struct TenantsReport {
     pub held: Vec<(String, String)>,
 }
 
-/// Why an apply did not happen.
-///
-/// Each variant carries the **class** the direct path prints, so the two
-/// paths name a refusal identically; [`ApplyRefused::class`] is that name
-/// and [`ApplyRefused::code`] is the wire code it travels as.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApplyRefused {
-    /// The registry names a serving version and none of its tables exist.
-    Ghost { serving: String },
-    /// Ops in this program do not compile, so no node could load the
-    /// artifact.
-    Broken { ops: Vec<String> },
-    /// The program text does not compile at all: a parse error, a
-    /// semantic one, a DDL that cannot be rendered.
-    ///
-    /// Distinct from `Internal`, and the distinction is who can fix it.
-    /// This is the caller's text; `Internal` is the deployment's own
-    /// failure. Over the wire that is the difference between a 409 the
-    /// operator acts on and a 500 that pages somebody.
-    DoesNotCompile(String),
-    /// The load gate would refuse this artifact over this database.
-    /// Stored, not activated.
-    NotActivated {
-        version: String,
-        changes: Vec<(String, String)>,
-    },
-    /// Another apply holds the deployment.
-    InProgress,
-    /// An activation named a version the registry does not hold
-    /// (`std.deployment.activate`, `ordo rollback`).
-    UnknownVersion(String),
-    /// A function's code is missing from the apply, does not match the
-    /// hash the caller read, or is over the size limit. The caller's to fix.
-    Code(String),
-    /// A step before the decision failed: a count, a DDL rendering, the
-    /// registry.
-    Internal(String),
-    /// The declared `@` version is already applied with different content.
-    /// The developer raises the number; `next` is the one to use (owner,
-    /// 2026-11-03, ask 13). `ordo apply --bump` writes it into the file.
-    VersionTaken {
-        version: String,
-        next: Option<String>,
-    },
-    /// The declared `@` version is lower than one already applied (owner,
-    /// 2026-11-03, ask 9). `next` is the number to use.
-    VersionBehind {
-        version: String,
-        highest: String,
-        next: Option<String>,
-    },
-    /// The label or git commit sent with the apply is not one: a label is
-    /// one line of at most 80 characters. The caller's to fix; nothing was
-    /// applied.
-    Provenance(String),
-    /// The version is revoked (D8, `plan-versions.md` §1.11), so it is not
-    /// activated or rolled back to. The text names the revoke and the
-    /// command that lifts it.
-    Revoked(String),
-    /// A production deployment takes only a version that arrived through
-    /// the promotion gate (`crate::promotion`). The text names the command.
-    NotPromoted(String),
-    /// A rollout is open, and one deployment-wide rollout runs at a time
-    /// (ruled 2026-11-23, Q3). The text names `ordo rollout status` and
-    /// `ordo rollout abort`.
-    RolloutOpen(String),
-    /// An external entity's table is gone, changed or unreadable in this
-    /// database (slice C, `external-entities`). One line per entity, each
-    /// leading with its class (`external_missing`, `external_changed`,
-    /// `external_no_grant`) and ending with the fix. Nothing was applied.
-    External(Vec<String>),
-    /// A `grant` block cannot be expanded as written
-    /// (`plan-federation-grants.md` §3): a pattern that matches nothing, a
-    /// pattern that is not a regex, or a `grant provider` that is not
-    /// Ordo's identity service. One line each,
-    /// leading with its class and ending with the fix. Nothing was applied.
-    Grant(Vec<String>),
-    /// A `peer` block the holder does not back (`plan-federation-grants.md`
-    /// §4, step G4): an op its grant does not open to this deployment, or a
-    /// holder that could not be asked or could not record the use. One line
-    /// each, leading with its class and ending with the fix. Nothing was
-    /// applied.
-    Peer(Vec<String>),
-    /// Staging comes before this deployment, and the version renames a
-    /// field or an entity: a change only a stored plan staging rehearsed
-    /// makes here (`crate::rehearsals`, §3.2). The text names the commands.
-    NotRehearsed(String),
-}
-
-impl ApplyRefused {
-    /// The greppable class, identical on both paths.
-    pub fn class(&self) -> &'static str {
-        match self {
-            ApplyRefused::Ghost { .. } => "serving_schema_drifted",
-            ApplyRefused::Broken { .. } => "ops_do_not_compile",
-            ApplyRefused::DoesNotCompile(_) => "program_does_not_compile",
-            ApplyRefused::NotActivated { .. } => "not_activated",
-            ApplyRefused::InProgress => "apply_in_progress",
-            ApplyRefused::UnknownVersion(_) => "unknown_version",
-            ApplyRefused::Code(_) => "function_code_refused",
-            ApplyRefused::Internal(_) => "internal",
-            ApplyRefused::VersionTaken { .. } => "version_taken",
-            ApplyRefused::VersionBehind { .. } => "version_behind",
-            ApplyRefused::Provenance(_) => "provenance_refused",
-            ApplyRefused::Revoked(_) => "version_revoked",
-            ApplyRefused::NotPromoted(_) => "not_promoted",
-            ApplyRefused::RolloutOpen(_) => "rollout_open",
-            ApplyRefused::External(_) => "external_refused",
-            ApplyRefused::Grant(_) => "grant_refused",
-            ApplyRefused::Peer(_) => "peer_refused",
-            ApplyRefused::NotRehearsed(_) => "plan_not_rehearsed",
-        }
-    }
-
-    /// The wire code this refusal travels as.
-    pub fn code(&self) -> ErrorCode {
-        match self {
-            // The class the registry-over-no-tables case already had a
-            // name for on the wire. Same fact, reached from the deploy
-            // path rather than from the export.
-            ApplyRefused::Ghost { .. } => ErrorCode::SchemaDrift,
-            ApplyRefused::Broken { .. }
-            | ApplyRefused::DoesNotCompile(_)
-            | ApplyRefused::Code(_)
-            | ApplyRefused::VersionTaken { .. }
-            | ApplyRefused::VersionBehind { .. }
-            | ApplyRefused::Revoked(_)
-            | ApplyRefused::NotPromoted(_)
-            | ApplyRefused::RolloutOpen(_)
-            | ApplyRefused::External(_)
-            | ApplyRefused::Grant(_)
-            | ApplyRefused::Peer(_)
-            | ApplyRefused::NotRehearsed(_) => ErrorCode::ApplyRefused,
-            ApplyRefused::NotActivated { .. } => ErrorCode::NotActivated,
-            ApplyRefused::InProgress => ErrorCode::ApplyInProgress,
-            // A version that is not there is the same fact a missing row
-            // is anywhere else, and the executor may say it.
-            ApplyRefused::UnknownVersion(_) => ErrorCode::NotFound,
-            ApplyRefused::Internal(_) => ErrorCode::Internal,
-            ApplyRefused::Provenance(_) => ErrorCode::InvalidParam,
-        }
-    }
-}
-
-impl std::fmt::Display for ApplyRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ApplyRefused::Ghost { serving } => write!(
-                f,
-                "serving_schema_drifted — the registry says {serving} is serving, and none \
-                 of its tables exist. This is not an empty target: restore the database, or \
-                 clear `$artifacts` and `$activations` if the registry is what is wrong."
-            ),
-            ApplyRefused::Broken { ops } => write!(
-                f,
-                "{} op(s) in this program do not compile, so no node could load the \
-                 artifact:\n{}",
-                ops.len(),
-                ops.join("\n")
-            ),
-            ApplyRefused::NotActivated { version, changes } => {
-                write!(
-                    f,
-                    "not activated: no node could load {version} over this database. \
-                     {} change(s) the load gate would refuse on:",
-                    changes.len()
-                )?;
-                for (code, text) in changes {
-                    write!(f, "\n  {code:<3} {text}")?;
-                }
-                Ok(())
-            }
-            ApplyRefused::DoesNotCompile(e) => {
-                write!(f, "program_does_not_compile — {e}")
-            }
-            ApplyRefused::InProgress => write!(
-                f,
-                "apply_in_progress — another apply holds this deployment. Applies serialize \
-                 on `$migrations`, so two of them queue rather than interleave; this one \
-                 waited {}ms and gave the connection back. Retry.",
-                LOCK_WAIT_MS
-            ),
-            ApplyRefused::UnknownVersion(v) => write!(
-                f,
-                "unknown_version: no program is stored under version `{v}`. The stored \
-                 versions are listed by `std.deployment.versions` (`ordo deploys`); apply \
-                 the program to store it first."
-            ),
-            ApplyRefused::Code(e) => write!(f, "function_code_refused: {e}"),
-            ApplyRefused::Provenance(e) => write!(f, "provenance_refused: {e}"),
-            // Its text leads with the class already.
-            ApplyRefused::Revoked(e)
-            | ApplyRefused::NotPromoted(e)
-            | ApplyRefused::RolloutOpen(e) => write!(f, "{e}"),
-            ApplyRefused::NotRehearsed(e) => write!(f, "plan_not_rehearsed: {e}"),
-            ApplyRefused::External(lines) => write!(
-                f,
-                "external_refused: {} external entit{} cannot be read, so nothing was \
-                 applied:\n{}",
-                lines.len(),
-                if lines.len() == 1 { "y" } else { "ies" },
-                lines.join("\n")
-            ),
-            ApplyRefused::Grant(lines) => write!(
-                f,
-                "grant_refused: {} problem{} in the program's `grant` blocks, so nothing was \
-                 applied:\n{}",
-                lines.len(),
-                if lines.len() == 1 { "" } else { "s" },
-                lines.join("\n")
-            ),
-            ApplyRefused::Peer(lines) => write!(
-                f,
-                "peer_refused: {} problem{} with the program's `peer` blocks, so nothing was \
-                 applied:\n{}",
-                lines.len(),
-                if lines.len() == 1 { "" } else { "s" },
-                lines.join("\n")
-            ),
-            ApplyRefused::Internal(e) => write!(f, "{e}"),
-            ApplyRefused::VersionTaken { version, next } => write!(
-                f,
-                "{}",
-                sa::NameRefusal::Taken {
-                    version: version.clone(),
-                    next: next.clone(),
-                }
-            ),
-            ApplyRefused::VersionBehind {
-                version,
-                highest,
-                next,
-            } => write!(
-                f,
-                "{}",
-                sa::NameRefusal::Behind {
-                    version: version.clone(),
-                    highest: highest.clone(),
-                    next: next.clone(),
-                }
-            ),
-        }
-    }
-}
+pub use crate::apply_refused::ApplyRefused;
 
 fn refused(e: sa::NameRefusal) -> ApplyRefused {
     match e {
@@ -842,7 +489,7 @@ pub async fn run_program_with(
     // *decision*: two applies that both read an empty target and then both
     // create it are two correct executions of a sequence that raced at its
     // first read.
-    let lock = match ApplyLock::take(pool).await {
+    let lock = match ChangeLock::take(pool).await {
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(ApplyRefused::InProgress),
         Err(e) => return Err(ApplyRefused::Internal(e)),
@@ -861,7 +508,7 @@ async fn sequence(
     // caller one line before this, and passed rather than re-taken: it is
     // `pg_advisory_xact_lock` on a dedicated connection, so a second take
     // here would block on the first forever.
-    lock: &ApplyLock,
+    lock: &ChangeLock,
     pool: &Pool,
     pools: &dyn ordo_exec::route::PoolResolver,
     program: &Program,
@@ -1487,11 +1134,11 @@ pub struct Reverted {
 pub async fn activate_reverting(
     pool: &Pool,
     pools: Option<&dyn ordo_exec::route::PoolResolver>,
-    spaces: Option<&crate::spaces::Spaces>,
+    spaces: Option<&dyn crate::deployment_ops::ServingNode>,
     version: &str,
     actor: &str,
 ) -> Result<(Activation, Reverted), ApplyRefused> {
-    let lock = match ApplyLock::take(pool).await {
+    let lock = match ChangeLock::take(pool).await {
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(ApplyRefused::InProgress),
         Err(e) => return Err(ApplyRefused::Internal(e)),
@@ -1634,7 +1281,7 @@ pub async fn revoke(
     move_to: Option<&str>,
     actor: &str,
 ) -> Result<versions::Revoked, RevokeRefused> {
-    let lock = match ApplyLock::take(pool).await {
+    let lock = match ChangeLock::take(pool).await {
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(RevokeRefused::Apply(ApplyRefused::InProgress)),
         Err(e) => return Err(RevokeRefused::Apply(ApplyRefused::Internal(e))),
@@ -2142,262 +1789,124 @@ impl Report {
 
 // ── the handler ─────────────────────────────────────────────────────────
 
-/// Everything the apply op needs that the access engine does not have.
-///
-/// `Option` on [`crate::platform_ops::PlatformOps`], on the terms its
-/// module doc sets for every other wired surface: a deployment either hands
-/// this over **and** registers the spec, or hands over neither.
-pub struct ApplyOps {
-    /// The control database: where `$artifacts`, `$activations` and
-    /// `$migrations` are. The registry is about the deployment rather than
-    /// about any one space, so it does not move when a space does — and a
-    /// schema is the deployment's for the same reason.
-    pub pool: Pool,
-    /// **Every database this deployment serves from** (18d T7 R-S3).
-    ///
-    /// The apply walks this rather than applying to [`Self::pool`] alone,
-    /// because `$artifacts` and `$activations` are deployment-wide: a
-    /// program activated while one target is behind is a program whose
-    /// tables that tenant's database does not have, and every request in
-    /// that tenant then fails per statement, late, and differently each
-    /// time. The walk is `schema_apply::apply_everywhere`; this is the
-    /// same resolver `Spaces` holds, handed in rather than built here for
-    /// T2's reason.
-    pub pools: Arc<dyn ordo_exec::route::PoolResolver>,
-    /// The deployment's own space: `RuntimeConfig::space`, the one the
-    /// binary was configured with. Check 3 of the gate compares the bound
-    /// space against this; see the module doc for why it is a name and not
-    /// `is_system_space`.
-    pub home: String,
-    /// The deployment's security record. Each change through the door
-    /// (an apply, an activation) is written to it as a `deploy` event
-    /// (`plan-console.md` G12). `None` records nothing there; the registry
-    /// rows still name the caller.
-    pub stream: Option<Arc<ordo_secevent::Recorder>>,
-    /// Runs backfill functions (10b, B6): this node's backend functions,
-    /// set by the runtime once they are built. Unset, a step that fills a
-    /// field with a function is refused naming why.
-    pub backfill_functions: std::sync::OnceLock<Arc<dyn crate::backfill::BackfillFunctions>>,
-    /// This node's resolver, set by the runtime: a move with dual writes
-    /// (increment 11a) has this node take each pin and overlay change at
-    /// once, rather than on the pin stream's next read. Unset, the stream
-    /// takes them.
-    pub spaces: std::sync::OnceLock<Arc<crate::spaces::Spaces>>,
-    /// Key custody for a step that seals a field (increment 13), set by the
-    /// runtime. Unset, such a step is refused naming why.
-    pub backfill_keys: std::sync::OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,
-    /// The client to other deployments' doors (step G4), set by the
-    /// runtime: a program's `peer` blocks are checked against each holder
-    /// with it. Unset, a program with a `peer` block is refused naming the
-    /// settings.
-    pub peer_client: std::sync::OnceLock<Arc<crate::peer_client::PeerClient>>,
+pub use crate::deployment_ops::DeploymentOps;
+
+/// What the plan says of the consumer key when the program calls
+/// another deployment: whether the identity service has it. Shown
+/// whether or not the holders then answer (G9).
+pub async fn peer_key_note(ops: &DeploymentOps, source: &str) -> Option<String> {
+    let program = Program::compile(source).ok()?;
+    if program.schema.peer_uses.is_empty() && program.schema.peers.is_empty() {
+        return None;
+    }
+    let client = crate::peer_client::of(ops)?;
+    Some(match client.key_state().await {
+        Ok(state) => state.line(),
+        Err(e) => {
+            format!("peer key    whether the consumer key is registered could not be read: {e}")
+        }
+    })
 }
 
-impl ApplyOps {
-    pub fn new(
-        pool: Pool,
-        pools: Arc<dyn ordo_exec::route::PoolResolver>,
-        home: &str,
-    ) -> Arc<ApplyOps> {
-        Self::recording(pool, pools, home, None)
-    }
+/// Check the `peer` blocks of `source` against each holder
+/// (`crate::peer_ops::check_uses`), recording the use with each when
+/// `record` is set. A program that does not compile, or has no block,
+/// passes here: the apply refuses the first itops.
+pub async fn check_peers(
+    ops: &DeploymentOps,
+    source: &str,
+    record: bool,
+) -> Result<Vec<String>, ApplyRefused> {
+    let Ok(program) = Program::compile(source) else {
+        return Ok(Vec::new());
+    };
+    check_peer_blocks(crate::peer_client::of(ops), &program, record).await
+}
 
-    /// [`ApplyOps::new`], writing each change to `stream`.
-    pub fn recording(
-        pool: Pool,
-        pools: Arc<dyn ordo_exec::route::PoolResolver>,
-        home: &str,
-        stream: Option<Arc<ordo_secevent::Recorder>>,
-    ) -> Arc<ApplyOps> {
-        Arc::new(ApplyOps {
-            pool,
-            pools,
-            home: home.to_string(),
-            stream,
-            backfill_functions: std::sync::OnceLock::new(),
-            spaces: std::sync::OnceLock::new(),
-            backfill_keys: std::sync::OnceLock::new(),
-            peer_client: std::sync::OnceLock::new(),
-        })
-    }
+/// `std.deployment.apply`.
+///
+/// `caller` is the principal the door proved, and it is what reaches
+/// `$migrations` as the actor. See the module doc: there is no `--as`
+/// here and there will not be one.
+pub async fn apply(
+    ops: &DeploymentOps,
+    space: &str,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<ExecResult, ExecError> {
+    // Check 3 of the gate. See the module doc for why the profile and
+    // the step-up requirement cannot express this one: they are
+    // deployment-wide policy installed in every space, so a tenant
+    // space's owner passes both and is still a space member.
+    ops.home_only(space)?;
 
-    /// What the plan says of the consumer key when the program calls
-    /// another deployment: whether the identity service has it. Shown
-    /// whether or not the holders then answer (G9).
-    pub async fn peer_key_note(&self, source: &str) -> Option<String> {
-        let program = Program::compile(source).ok()?;
-        if program.schema.peer_uses.is_empty() && program.schema.peers.is_empty() {
-            return None;
+    let source = bound
+        .0
+        .get("program")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ExecError::internal("`$program` did not reach the platform op"))?;
+    // Absent is **true**, which is the direct path's default: `ordo
+    // apply` activates unless `--no-activate` is given, and a door that
+    // defaulted the other way would make a deploy over the wire a
+    // different act from a deploy on the box.
+    let activate = bound
+        .0
+        .get("activate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let code = parse_code(bound.0.get("code").and_then(|v| v.as_str()))
+        .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
+    // What the CLI says about the source: asserted, as `--as` is on
+    // the direct path, and checked for shape by `run_with`.
+    let text = |k: &str| bound.0.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let provenance = versions::Provenance {
+        label: text("label"),
+        git_commit: text("gitCommit"),
+    };
+
+    // The holders this program calls are checked in the store sequence
+    // itself (`run_program_with`), with this deployment's client.
+    match run_with(
+        &ops.pool,
+        ops.pools.as_ref(),
+        source,
+        &code,
+        caller,
+        APPLY_OP_LABEL,
+        activate,
+        &provenance,
+        crate::peer_client::of(ops),
+    )
+    .await
+    {
+        Ok(report) => {
+            let activation = match &report.activation {
+                Activation::Switched { from, .. } => format!(
+                    "activation=switched was={}",
+                    from.as_deref().unwrap_or("none")
+                ),
+                Activation::AlreadyActive { .. } => "activation=already-active".to_string(),
+                Activation::Staged => "activation=staged".to_string(),
+                Activation::RolloutStarted {
+                    id, strategy, from, ..
+                } => format!(
+                    "activation=rollout rollout={id} strategy={strategy} was={}",
+                    from.as_deref().unwrap_or("none")
+                ),
+            };
+            ops.record(
+                caller,
+                APPLY,
+                "applied",
+                format!("version={} {activation} by={caller}", report.version),
+            );
+            Ok(ExecResult {
+                position: None,
+                rows: vec![report.to_json()],
+                next_cursor: None,
+            })
         }
-        let client = self.peer_client.get()?;
-        Some(match client.key_state().await {
-            Ok(state) => state.line(),
-            Err(e) => {
-                format!("peer key    whether the consumer key is registered could not be read: {e}")
-            }
-        })
-    }
-
-    /// Check the `peer` blocks of `source` against each holder
-    /// (`crate::peer_ops::check_uses`), recording the use with each when
-    /// `record` is set. A program that does not compile, or has no block,
-    /// passes here: the apply refuses the first itself.
-    pub async fn check_peers(
-        &self,
-        source: &str,
-        record: bool,
-    ) -> Result<Vec<String>, ApplyRefused> {
-        let Ok(program) = Program::compile(source) else {
-            return Ok(Vec::new());
-        };
-        check_peer_blocks(self.peer_client.get().map(|c| c.as_ref()), &program, record).await
-    }
-
-    /// What a stored step runs its backfills with (10b): the backfill
-    /// settings as stored in `$version_settings` (Q15; unset ones are the
-    /// plan's defaults), and this node's backend functions when the runtime
-    /// gave them ([`ApplyOps::backfill_functions`]).
-    pub async fn step_context(&self) -> Result<crate::evolve::StepContext, ExecError> {
-        let settings = crate::backfill::stored_settings(&self.pool)
-            .await
-            .map_err(|e| {
-                e.to_exec_error("the step was not run: the backfill settings could not be read")
-            })?;
-        Ok(crate::evolve::StepContext {
-            settings,
-            functions: self.backfill_functions.get().cloned(),
-            keys: self.backfill_keys.get().cloned(),
-            fence: None,
-            fences: Vec::new(),
-        })
-    }
-
-    /// Check 3 of the gate (see the module doc), for every deploy op.
-    ///
-    /// **`not_found`, and not `access_denied`**, for two reasons that
-    /// agree. The mechanical one: `access_denied` is the *door's* word and
-    /// an executor that said it would reach the caller as `internal`. The
-    /// honest one: these ops do not exist in that space. No membership
-    /// change in a tenant space will ever make the call succeed, which is
-    /// what separates "there is nothing here" from "not for you".
-    pub fn home_only(&self, space: &str) -> Result<(), ExecError> {
-        if space != self.home {
-            return Err(ExecError::new(
-                ErrorCode::NotFound,
-                "the deployment's program is the deployment's rather than a space's: this op \
-                 answers only when it is bound to the deployment's own space, and owning a \
-                 space you were given is not owning the deployment that serves it",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Write one deploy act to the security record, when there is one.
-    pub fn record(&self, by: &str, op: &str, act: &str, detail: String) {
-        let Some(stream) = &self.stream else {
-            return;
-        };
-        stream.observe(
-            ordo_secevent::Observation {
-                space: None,
-                subject: ordo_secevent::Subject::member(by),
-                op: op.to_string(),
-                kind: ordo_secevent::EventKind::Deploy {
-                    act: act.to_string(),
-                    detail,
-                },
-                at: ordo_commandlog::Timestamp(now_secs()),
-                correlation: ordo_secevent::correlation::mint(),
-            },
-            ordo_secevent::Relationship::None,
-        );
-    }
-
-    /// `std.deployment.apply`.
-    ///
-    /// `caller` is the principal the door proved, and it is what reaches
-    /// `$migrations` as the actor. See the module doc: there is no `--as`
-    /// here and there will not be one.
-    pub async fn apply(
-        &self,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        // Check 3 of the gate. See the module doc for why the profile and
-        // the step-up requirement cannot express this one: they are
-        // deployment-wide policy installed in every space, so a tenant
-        // space's owner passes both and is still a space member.
-        self.home_only(space)?;
-
-        let source = bound
-            .0
-            .get("program")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ExecError::internal("`$program` did not reach the platform op"))?;
-        // Absent is **true**, which is the direct path's default: `ordo
-        // apply` activates unless `--no-activate` is given, and a door that
-        // defaulted the other way would make a deploy over the wire a
-        // different act from a deploy on the box.
-        let activate = bound
-            .0
-            .get("activate")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let code = parse_code(bound.0.get("code").and_then(|v| v.as_str()))
-            .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
-        // What the CLI says about the source: asserted, as `--as` is on
-        // the direct path, and checked for shape by `run_with`.
-        let text = |k: &str| bound.0.get(k).and_then(|v| v.as_str()).map(str::to_string);
-        let provenance = versions::Provenance {
-            label: text("label"),
-            git_commit: text("gitCommit"),
-        };
-
-        // The holders this program calls are checked in the store sequence
-        // itself (`run_program_with`), with this deployment's client.
-        match run_with(
-            &self.pool,
-            self.pools.as_ref(),
-            source,
-            &code,
-            caller,
-            APPLY_OP_LABEL,
-            activate,
-            &provenance,
-            self.peer_client.get().map(|c| c.as_ref()),
-        )
-        .await
-        {
-            Ok(report) => {
-                let activation = match &report.activation {
-                    Activation::Switched { from, .. } => format!(
-                        "activation=switched was={}",
-                        from.as_deref().unwrap_or("none")
-                    ),
-                    Activation::AlreadyActive { .. } => "activation=already-active".to_string(),
-                    Activation::Staged => "activation=staged".to_string(),
-                    Activation::RolloutStarted {
-                        id, strategy, from, ..
-                    } => format!(
-                        "activation=rollout rollout={id} strategy={strategy} was={}",
-                        from.as_deref().unwrap_or("none")
-                    ),
-                };
-                self.record(
-                    caller,
-                    APPLY,
-                    "applied",
-                    format!("version={} {activation} by={caller}", report.version),
-                );
-                Ok(ExecResult {
-                    position: None,
-                    rows: vec![report.to_json()],
-                    next_cursor: None,
-                })
-            }
-            Err(refusal) => Err(ExecError::new(refusal.code(), refusal.to_string())),
-        }
+        Err(refusal) => Err(ExecError::new(refusal.code(), refusal.to_string())),
     }
 }
 
@@ -2442,6 +1951,8 @@ pub async fn check_peer_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::change_lock::fnv1a;
+    use ordo_api::ErrorCode;
 
     const WITH_FN: &str = "domain fx @ 0.1.0\n\nentity a {\n  n: int\n}\n\n\
                            op listA unbounded =\n  a[n]\n\n\
@@ -2588,49 +2099,5 @@ mod tests {
         // The words alone are not the class.
         assert!(!PoolError::db("canceling statement due to lock timeout").is_lock_timeout());
         assert!(!PoolError::db("connection refused").is_lock_timeout());
-    }
-
-    #[test]
-    fn every_refusal_names_a_class_and_a_code() {
-        let all = [
-            ApplyRefused::Ghost {
-                serving: "v".into(),
-            },
-            ApplyRefused::Broken { ops: vec![] },
-            ApplyRefused::DoesNotCompile("parse_error".into()),
-            ApplyRefused::NotActivated {
-                version: "v".into(),
-                changes: vec![],
-            },
-            ApplyRefused::InProgress,
-            ApplyRefused::Internal("x".into()),
-            ApplyRefused::VersionTaken {
-                version: "0.2.0".into(),
-                next: None,
-            },
-            ApplyRefused::VersionBehind {
-                version: "0.1.0".into(),
-                highest: "0.2.0".into(),
-                next: Some("0.2.1".into()),
-            },
-            ApplyRefused::Provenance("label".into()),
-            ApplyRefused::Grant(vec!["grant_matches_nothing in `grant v`".into()]),
-            ApplyRefused::Peer(vec!["peer_op_not_granted in `peer notes`".into()]),
-        ];
-        for r in &all {
-            assert!(!r.class().is_empty());
-            assert!(!r.to_string().is_empty());
-        }
-        // The two the direct path prints by name must survive the wire as
-        // themselves rather than collapsing into `internal`.
-        assert_eq!(ApplyRefused::InProgress.code(), ErrorCode::ApplyInProgress);
-        assert_eq!(
-            ApplyRefused::NotActivated {
-                version: "v".into(),
-                changes: vec![]
-            }
-            .code(),
-            ErrorCode::NotActivated
-        );
     }
 }

@@ -109,7 +109,7 @@ struct Door {
     auth: Arc<AuthState>,
     ops: ConsoleKeyOps,
     /// The deploy ops (step 4), over a database of the test's own.
-    deploys: Arc<ordo_host::apply_op::ApplyOps>,
+    deploys: Arc<ordo_host::apply_op::DeploymentOps>,
     /// One node, which serves whatever is active when asked.
     node: Arc<ordo_host::node_status::NodeStatus>,
     revocations: Arc<MemorySessionRevocations>,
@@ -218,7 +218,7 @@ async fn op(
     };
     let bound = BoundParams(params);
     let done = if name == APPLY {
-        d.deploys.apply(&space, &bound, &principal).await
+        ordo_host::apply_op::apply(&d.deploys, &space, &bound, &principal).await
     } else if ordo_host::deploy_ops::OPS.contains(&name.as_str()) {
         ordo_host::deploy_ops::execute(&d.deploys, &name, &space, &bound, &principal).await
     } else if WINDOW_OPS.contains(&name.as_str()) {
@@ -335,7 +335,7 @@ async fn serve_door(site: &Site, name: &str) -> (Arc<Door>, String) {
         )
         .await
         .expect("rollout.strategy all");
-    let deploys = ordo_host::apply_op::ApplyOps::new(
+    let deploys = ordo_host::apply_op::DeploymentOps::new(
         app.clone(),
         Arc::new(ordo_exec::route::SinglePool::new(app.clone())),
         HOME,

@@ -485,7 +485,7 @@ async fn boot_logs_a_stored_problem_without_refusing() {
 async fn the_door_reads_and_changes_the_settings() {
     let pool = three("ordo_vset_door").await;
     let stream = std::sync::Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",

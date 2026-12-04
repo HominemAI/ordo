@@ -467,27 +467,6 @@ fn datetime(s: &str) -> Option<Expr> {
     })
 }
 
-/// The language's spelling of a field's type, as the door sees it.
-pub(crate) fn field_ty(ty: ordo_syntax::ScalarTy) -> FieldTy {
-    use ordo_syntax::ScalarTy;
-    match ty {
-        ScalarTy::Text => FieldTy::Text,
-        ScalarTy::Int => FieldTy::Int,
-        ScalarTy::Money(places) => FieldTy::Money { places },
-        ScalarTy::Decimal(places) => FieldTy::Decimal { places },
-        ScalarTy::Bool => FieldTy::Bool,
-        ScalarTy::Date => FieldTy::Date,
-        ScalarTy::Datetime => FieldTy::Datetime,
-        ScalarTy::Duration(unit) => FieldTy::Duration {
-            unit: unit.as_str().to_string(),
-        },
-        ScalarTy::Id => FieldTy::Id,
-        ScalarTy::Blob => FieldTy::Blob,
-        ScalarTy::Uri => FieldTy::Uri,
-        ScalarTy::Json => FieldTy::Json,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

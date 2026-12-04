@@ -55,8 +55,6 @@
 //!
 //! [`RehearsalRefusal`] is the one error; each variant says what to do.
 
-use std::sync::Arc;
-
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
 use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
@@ -725,7 +723,7 @@ pub async fn rehearse(
     if req.tenants.iter().all(|t| t.trim().is_empty()) {
         return Err(RehearsalRefusal::NoTenants);
     }
-    let clones = crate::clones::clones(pool)
+    let clones = crate::evolution::clones::clones(pool)
         .await
         .map_err(|e| RehearsalRefusal::Input(e.to_string()))?;
     let mut spaces = Vec::new();
@@ -752,7 +750,7 @@ pub async fn rehearse(
             spaces.push(c.space.clone());
         }
     }
-    let lock = match crate::apply_op::ApplyLock::take(pool).await {
+    let lock = match crate::change_lock::ChangeLock::take(pool).await {
         Ok(Some(l)) => l,
         Ok(None) => return Err(EvolveRefusal::Busy.into()),
         Err(e) => return Err(EvolveRefusal::Store(e.to_string()).into()),
@@ -794,7 +792,7 @@ pub async fn rehearse(
         return Err(crate::versions::VersionRefusal::UnknownVersion(plan.from.clone()).into());
     };
     let receipt: Value = serde_json::from_str(&plan.receipt).unwrap_or(Value::Null);
-    let release = crate::release_check::release();
+    let release = ordo_plan::artifact::ORDO_RELEASE;
     let body = json!({
         "format": FORMAT,
         "env": own.name,
@@ -1133,7 +1131,7 @@ pub async fn accept(
     // Release and age.
     let s = settings(pool).await?;
     let mut warnings = Vec::new();
-    let here = crate::release_check::release();
+    let here = ordo_plan::artifact::ORDO_RELEASE;
     let signed_release = text("release");
     if signed_release != here {
         if !s.release_warn {
@@ -1478,7 +1476,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     };
     let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
         name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind,
         params,
         output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
@@ -1572,13 +1570,13 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
 
 /// Run one rehearsal op. Bound to the deployment's own space.
 pub async fn execute(
-    ops: &crate::clones::CloneOps,
+    apply: &crate::deployment_ops::DeploymentOps,
+    keys: &dyn KeyProvider,
     name: &str,
     space: &str,
     bound: &BoundParams,
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
-    let apply: &Arc<crate::apply_op::ApplyOps> = &ops.apply;
     apply.home_only(space)?;
     let now = ordo_exec::clock::now_secs();
     let pool = &apply.pool;
@@ -1596,7 +1594,7 @@ pub async fn execute(
             let done = rehearse(
                 pool,
                 apply.pools.as_ref(),
-                ops.keys.as_ref(),
+                keys,
                 &apply.home,
                 &ctx,
                 RehearseRequest {

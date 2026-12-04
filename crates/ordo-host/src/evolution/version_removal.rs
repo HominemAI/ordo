@@ -39,7 +39,7 @@ use ordo_api::{ErrorCode, ExecError};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_fault::FaultClass;
 
-use crate::apply_op::ApplyOps;
+use crate::deployment_ops::DeploymentOps;
 use crate::tenant_builds::{BuildRefusal, TenantBuilds};
 use crate::versions::{PinCause, RestoreHold, VersionRefusal, VersionSetting, Versions};
 
@@ -250,7 +250,7 @@ pub struct Removed {
 /// **Remove `name`**, moving its tenants to `move_to` first. See the
 /// module doc for the order and the refusals.
 pub async fn remove(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     name: &str,
     move_to: Option<&str>,
     reason: &str,
@@ -391,7 +391,7 @@ fn cannot_move(named: &str, to: &str, tenants: &[String], e: BuildRefusal) -> Re
 }
 
 /// Every tenant pinned to `version`, by id.
-async fn pinned_to(ops: &ApplyOps, version: &str) -> Result<Vec<String>, RemoveRefusal> {
+async fn pinned_to(ops: &DeploymentOps, version: &str) -> Result<Vec<String>, RemoveRefusal> {
     Ok(ops
         .pool
         .rows(&format!(
@@ -497,7 +497,7 @@ async fn named_by_settings(pool: &Pool, version: &str, named: &str) -> Result<()
 
 /// Refused while a rollout, a move or the deployment's own space is on
 /// its way to or from it.
-async fn in_motion(ops: &ApplyOps, version: &str, named: &str) -> Result<(), RemoveRefusal> {
+async fn in_motion(ops: &DeploymentOps, version: &str, named: &str) -> Result<(), RemoveRefusal> {
     let refuse = |what: String, fix: &str| RemoveRefusal::InMotion {
         named: named.to_string(),
         what,

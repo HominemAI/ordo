@@ -404,7 +404,7 @@ async fn a_target_is_set_replaced_and_cleared() {
 async fn the_door_moves_a_tenant_on_demand() {
     let pool = deployment("ordo_vmove_door", None).await;
     let stream = std::sync::Arc::new(ordo_secevent::Recorder::default());
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",
@@ -488,7 +488,7 @@ async fn the_tenants_own_move_is_off_by_default_and_moves_itself() {
         "no tenant role holds it unless the app developer names one"
     );
     let pool = deployment("ordo_vmove_self", None).await;
-    let ops = apply_op::ApplyOps::recording(
+    let ops = apply_op::DeploymentOps::recording(
         pool.clone(),
         std::sync::Arc::new(SinglePool::new(pool.clone())),
         "home",

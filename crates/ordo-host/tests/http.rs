@@ -449,7 +449,7 @@ fn every_raised_class_prefix_is_a_wire_class() {
     // `lock_timeout` can raise it, and the two that do never let it reach
     // a caller raw. The schema apply retries it and reports its own
     // `ExecFailure::LockTimeout`; the apply op's lock turns it into
-    // `apply_in_progress` (`apply_op::ApplyLock::take`). Seen at the wire it
+    // `apply_in_progress` (`apply_op::ChangeLock::take`). Seen at the wire it
     // would be a server fault.
     const INTERNAL: &[&str] = &[
         "lock_timeout",

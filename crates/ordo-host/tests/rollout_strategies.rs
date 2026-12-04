@@ -25,7 +25,7 @@ use std::sync::Arc;
 use ordo_conformance::Pg;
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::apply_op::{self, ApplyOps};
+use ordo_host::apply_op::{self, DeploymentOps};
 use ordo_host::rollout_strategies as strategies;
 use ordo_host::rollouts::{
     self, Gate, RolloutRefusal, RolloutState, Rollouts, StartOptions, Strategy, TenantState,
@@ -99,10 +99,10 @@ async fn deployment(stem: &str, tenants: &[&str]) -> Pool {
     pool
 }
 
-fn ops_for(pool: &Pool) -> (Arc<ApplyOps>, Arc<ordo_secevent::Recorder>) {
+fn ops_for(pool: &Pool) -> (Arc<DeploymentOps>, Arc<ordo_secevent::Recorder>) {
     let stream = Arc::new(ordo_secevent::Recorder::default());
     (
-        ApplyOps::recording(
+        DeploymentOps::recording(
             pool.clone(),
             Arc::new(SinglePool::new(pool.clone())),
             "home",
@@ -864,7 +864,7 @@ async fn a_tenant_with_its_own_database_is_counted_there() {
 
     // Through the door, which reaches its database: the query selects it.
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let ops = ApplyOps::recording(control.clone(), pools.clone(), "home", Some(stream));
+    let ops = DeploymentOps::recording(control.clone(), pools.clone(), "home", Some(stream));
     let b = ordo_api::BoundParams(
         serde_json::json!({"version": "0.2.0", "strategy": "query",
                            "query": "members > 1", "canaryWait": "0s"})

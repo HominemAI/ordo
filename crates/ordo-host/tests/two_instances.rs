@@ -1481,7 +1481,7 @@ async fn leader_only_workers_run_on_one_instance() {
     let pool = ordo_exec::Pool::connect(authz_support::cfg(&pair.a.db))
         .await
         .expect("a pool for the lock");
-    let lock = ordo_host::apply_op::ApplyLock::take(&pool)
+    let lock = ordo_host::apply_op::ChangeLock::take(&pool)
         .await
         .expect("the lock is taken")
         .expect("the lock is free");

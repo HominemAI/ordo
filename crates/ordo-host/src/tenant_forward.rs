@@ -68,7 +68,7 @@ use std::time::Duration;
 
 use ordo_exec::spacedb::TargetVersion;
 
-use crate::apply_op::ApplyLock;
+use crate::apply_op::ChangeLock;
 use crate::schema_apply::{self as sa, Forward, Program};
 use crate::spaces::Spaces;
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
@@ -151,7 +151,7 @@ pub struct CatchUp {
     /// backfill functions and key custody (increment 11b). Unset, a step
     /// runs with the stored settings and refuses a function or a seal,
     /// naming why.
-    apply: std::sync::OnceLock<Arc<crate::apply_op::ApplyOps>>,
+    apply: std::sync::OnceLock<Arc<crate::apply_op::DeploymentOps>>,
 }
 
 impl CatchUp {
@@ -171,7 +171,7 @@ impl CatchUp {
 
     /// Run stored steps with the deploy ops' backfill functions and key
     /// custody (increment 11b).
-    pub fn steps_with(&self, apply: Arc<crate::apply_op::ApplyOps>) {
+    pub fn steps_with(&self, apply: Arc<crate::apply_op::DeploymentOps>) {
         let _ = self.apply.set(apply);
     }
 
@@ -326,7 +326,7 @@ impl CatchUp {
         if let Some(why) = self.spaces.refused_at(space, &program.version) {
             return Caught::Refused(why);
         }
-        let lock = match ApplyLock::take(&self.control).await {
+        let lock = match ChangeLock::take(&self.control).await {
             Ok(Some(l)) => l,
             Ok(None) => return Caught::Busy,
             Err(e) => return Caught::Waiting(e),
@@ -702,7 +702,7 @@ impl CatchUp {
             if behind.is_empty() {
                 continue;
             }
-            let lock = match ApplyLock::take(&self.control).await {
+            let lock = match ChangeLock::take(&self.control).await {
                 Ok(Some(l)) => l,
                 Ok(None) => {
                     out.transient = true;

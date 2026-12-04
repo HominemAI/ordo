@@ -106,7 +106,7 @@ async fn door(db: &str) -> (ApiState, String) {
     let spaces = ordo_host::spaces::Spaces::new(deployment.clone());
     let ops = Arc::new(
         PlatformOps::new(engine, grants, Arc::new(|| NOW)).with_apply(
-            apply_op::ApplyOps::recording(
+            apply_op::DeploymentOps::recording(
                 pool.clone(),
                 Arc::new(SinglePool::new(pool.clone())),
                 HOME,

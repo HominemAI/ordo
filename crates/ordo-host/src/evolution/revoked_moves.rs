@@ -37,7 +37,7 @@ use ordo_exec::Pool;
 use ordo_identity::principal::Role;
 use serde_json::json;
 
-use crate::apply_op::ApplyOps;
+use crate::deployment_ops::DeploymentOps;
 use crate::versions::{MovedOff, PinCause, VersionRefusal, Versions};
 use crate::windows::Windows;
 
@@ -80,11 +80,34 @@ pub struct MovePolicy {
     roles: Vec<Role>,
 }
 
+/// A comma list of roles, as an env var `var` holds it.
+pub(crate) fn roles(list: &str, var: &str) -> Result<Vec<Role>, String> {
+    let mut out = Vec::new();
+    for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        let role = match word {
+            "owner" => Role::Owner,
+            "manager" => Role::Manager,
+            "editor" => Role::Editor,
+            "viewer" => Role::Viewer,
+            other => {
+                return Err(format!(
+                    "{var}: `{other}` is not a role. The roles are owner, manager, editor \
+                     and viewer"
+                ))
+            }
+        };
+        if !out.contains(&role) {
+            out.push(role);
+        }
+    }
+    Ok(out)
+}
+
 impl MovePolicy {
     /// From a comma list of roles, as [`ROLES_ENV`] holds it.
     pub fn parse(list: Option<&str>) -> Result<MovePolicy, String> {
         Ok(MovePolicy {
-            roles: crate::pause::roles(list.unwrap_or(""), ROLES_ENV)?,
+            roles: roles(list.unwrap_or(""), ROLES_ENV)?,
         })
     }
 
@@ -338,7 +361,7 @@ pub fn specs() -> Vec<OpSpec> {
 fn version_spec() -> OpSpec {
     OpSpec {
         name: VERSION_SELF.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Read,
         params: vec![],
         output_fields: ["tenant", "version", "ordinal", "label", "revoked"]
@@ -360,7 +383,7 @@ fn version_spec() -> OpSpec {
 /// Answer [`VERSION_SELF`] for the tenant `space` the call is bound to: its
 /// version as pinned, the order number, the label, and whether it is
 /// revoked. Nothing about other versions or tenants.
-pub async fn version(ops: &ApplyOps, space: &str) -> Result<ExecResult, ExecError> {
+pub async fn version(ops: &DeploymentOps, space: &str) -> Result<ExecResult, ExecError> {
     let v = Versions::on(&ops.pool);
     let read = |e: VersionRefusal| e.to_exec_error("the tenant's version could not be read");
     let pinned = v.pin_of(space).await.map_err(read)?.and_then(|p| p.version);
@@ -392,7 +415,7 @@ pub async fn version(ops: &ApplyOps, space: &str) -> Result<ExecResult, ExecErro
 fn move_spec() -> OpSpec {
     OpSpec {
         name: MOVE_SELF.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind: OpKind::Write,
         params: vec![],
         output_fields: ["tenant", "from", "to", "epoch", "ordinal", "chosenBy"]
@@ -414,7 +437,7 @@ fn move_spec() -> OpSpec {
 /// Run [`MOVE_SELF`] for the tenant `space` the call is bound to. The door
 /// has granted it only to the roles [`ROLES_ENV`] names.
 pub async fn execute(
-    ops: &ApplyOps,
+    ops: &DeploymentOps,
     space: &str,
     _bound: &BoundParams,
     caller: &str,

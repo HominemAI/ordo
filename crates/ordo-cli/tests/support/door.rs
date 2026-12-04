@@ -109,7 +109,7 @@ pub async fn serve(target_db: &str) -> std::net::SocketAddr {
     )
     .expect("platform specs");
 
-    let apply = apply_op::ApplyOps::new(
+    let apply = apply_op::DeploymentOps::new(
         target.clone(),
         std::sync::Arc::new(ordo_exec::route::SinglePool::new(target.clone())),
         HOME,

@@ -180,7 +180,9 @@ struct Found {
     error: Option<String>,
 }
 
-async fn every_database(ops: &crate::apply_op::ApplyOps) -> Result<Vec<Found>, PruneRefusal> {
+async fn every_database(
+    ops: &crate::deployment_ops::DeploymentOps,
+) -> Result<Vec<Found>, PruneRefusal> {
     let targets = ops
         .pools
         .targets()
@@ -342,7 +344,7 @@ async fn rows_holding(pool: &Pool, o: &Orphan) -> Result<i64, PoolError> {
 }
 
 /// `std.deployment.orphans`.
-pub async fn list(ops: &crate::apply_op::ApplyOps) -> Result<Value, PruneRefusal> {
+pub async fn list(ops: &crate::deployment_ops::DeploymentOps) -> Result<Value, PruneRefusal> {
     let all = every_database(ops).await?;
     Ok(json!({
         "databases": all.iter().map(|d| json!({
@@ -355,7 +357,7 @@ pub async fn list(ops: &crate::apply_op::ApplyOps) -> Result<Value, PruneRefusal
 
 /// `std.deployment.prune`.
 pub async fn prune(
-    ops: &crate::apply_op::ApplyOps,
+    ops: &crate::deployment_ops::DeploymentOps,
     name: &str,
     confirm: Option<&str>,
     confirm_deployment: Option<&str>,
@@ -471,7 +473,7 @@ pub async fn prune(
         });
     }
 
-    let lock = match crate::apply_op::ApplyLock::take(pool).await {
+    let lock = match crate::change_lock::ChangeLock::take(pool).await {
         Ok(Some(l)) => l,
         Ok(None) => return Err(PruneRefusal::Busy),
         Err(e) => return Err(PruneRefusal::Store(e.to_string())),
@@ -521,7 +523,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     };
     let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
         name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
         kind,
         params,
         output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
@@ -567,7 +569,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
 /// Run one of the two. The caller is the deployment owner on the home
 /// space (`deploy_ops::execute` checked).
 pub async fn execute(
-    ops: &crate::apply_op::ApplyOps,
+    ops: &crate::deployment_ops::DeploymentOps,
     name: &str,
     bound: &ordo_api::BoundParams,
     caller: &str,

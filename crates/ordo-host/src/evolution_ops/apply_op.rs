@@ -1794,12 +1794,15 @@ pub use crate::deployment_ops::DeploymentOps;
 /// What the plan says of the consumer key when the program calls
 /// another deployment: whether the identity service has it. Shown
 /// whether or not the holders then answer (G9).
-pub async fn peer_key_note(ops: &DeploymentOps, source: &str) -> Option<String> {
+pub async fn peer_key_note(
+    peers: Option<&crate::peer_client::PeerClient>,
+    source: &str,
+) -> Option<String> {
     let program = Program::compile(source).ok()?;
     if program.schema.peer_uses.is_empty() && program.schema.peers.is_empty() {
         return None;
     }
-    let client = crate::peer_client::of(ops)?;
+    let client = peers?;
     Some(match client.key_state().await {
         Ok(state) => state.line(),
         Err(e) => {
@@ -1813,14 +1816,14 @@ pub async fn peer_key_note(ops: &DeploymentOps, source: &str) -> Option<String> 
 /// `record` is set. A program that does not compile, or has no block,
 /// passes here: the apply refuses the first itops.
 pub async fn check_peers(
-    ops: &DeploymentOps,
+    peers: Option<&crate::peer_client::PeerClient>,
     source: &str,
     record: bool,
 ) -> Result<Vec<String>, ApplyRefused> {
     let Ok(program) = Program::compile(source) else {
         return Ok(Vec::new());
     };
-    check_peer_blocks(crate::peer_client::of(ops), &program, record).await
+    check_peer_blocks(peers, &program, record).await
 }
 
 /// `std.deployment.apply`.
@@ -1830,6 +1833,7 @@ pub async fn check_peers(
 /// here and there will not be one.
 pub async fn apply(
     ops: &DeploymentOps,
+    peers: Option<&crate::peer_client::PeerClient>,
     space: &str,
     bound: &BoundParams,
     caller: &str,
@@ -1875,7 +1879,7 @@ pub async fn apply(
         APPLY_OP_LABEL,
         activate,
         &provenance,
-        crate::peer_client::of(ops),
+        peers,
     )
     .await
     {

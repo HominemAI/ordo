@@ -179,6 +179,7 @@ async fn the_door_labels_and_compares_as_the_client_does() {
 
     let r = deploy_ops::execute(
         &ops,
+        None,
         deploy_ops::LABEL,
         "home",
         &bound(serde_json::json!({"version": "#2", "label": "rc"})),
@@ -193,6 +194,7 @@ async fn the_door_labels_and_compares_as_the_client_does() {
 
     let long = deploy_ops::execute(
         &ops,
+        None,
         deploy_ops::LABEL,
         "home",
         &bound(serde_json::json!({"version": "#2", "label": "z".repeat(81)})),
@@ -206,6 +208,7 @@ async fn the_door_labels_and_compares_as_the_client_does() {
     // Bound to a tenant's space, it is not there.
     let elsewhere = deploy_ops::execute(
         &ops,
+        None,
         deploy_ops::LABEL,
         "spc_tenant",
         &bound(serde_json::json!({"version": "#2"})),
@@ -217,6 +220,7 @@ async fn the_door_labels_and_compares_as_the_client_does() {
 
     let d = deploy_ops::execute(
         &ops,
+        None,
         deploy_ops::DIFF,
         "home",
         &bound(serde_json::json!({"a": "#1", "b": "0.2.0", "source": false})),

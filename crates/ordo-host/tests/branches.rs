@@ -168,6 +168,7 @@ async fn dev(stem: &str, routed: bool) -> Dev {
 async fn apply(d: &Dev, branch: &str, source: &str) -> Result<branches::Applied, BranchRefusal> {
     branches::apply(
         &d.apply,
+        None,
         &d.tenants,
         branch,
         source,

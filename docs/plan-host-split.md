@@ -741,7 +741,9 @@ call to its space and version.
   3. `Faulty` and `op_store_unavailable` move from `ordo-signin` to
      `ordo-fault`.
   4. The untyped `peer_client` slot leaves `DeploymentOps`; the host's
-     op surfaces hold the client.
+     op surfaces hold the client. Done 2026-12-04: `PlatformOps::peers`
+     reads the client the peer ops already hold and hands it to the
+     deploy, apply, branch and clone ops as a `peers` parameter.
   5. `compile_stored` (14 lines) moves down from `release_check`.
 - Only 2 or 3 of the 64 test files naming `deploy` or `spaces` can move
   with it; the rest also need the access engine and the grants registry.
@@ -807,8 +809,9 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
      the facade.
    - One interface, for live state: `deployment_ops::ServingNode` (4
      methods), implemented by `spaces::Spaces`.
-   - One opaque slot: `DeploymentOps.peer_client` carries the host's
-     peer client without naming its type (`peer_client::{give, of}`).
+   - One opaque slot, `DeploymentOps.peer_client`, carried the host's
+     peer client without naming its type. Gone 2026-12-04: the host hands
+     the client to the ops that need it (`PlatformOps::peers`).
    - `rehearsals::execute` takes the context and the keys, no longer
      `CloneOps`.
    - The work was planned in one session and done by 6 parallel agents

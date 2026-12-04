@@ -282,7 +282,7 @@ async fn the_door_revokes_as_the_client_does() {
     let run = |name: &'static str, space: &'static str, v: serde_json::Value| {
         let ops = &ops;
         let b = bound(v);
-        async move { deploy_ops::execute(ops, name, space, &b, "owner").await }
+        async move { deploy_ops::execute(ops, None, name, space, &b, "owner").await }
     };
 
     let e = run(

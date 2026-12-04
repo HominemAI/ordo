@@ -267,7 +267,7 @@ async fn run(
     v: serde_json::Value,
 ) -> Result<serde_json::Value, ordo_api::ExecError> {
     let b = BoundParams(v.as_object().unwrap().clone());
-    deploy_ops::execute(ops, name, "home", &b, OWNER)
+    deploy_ops::execute(ops, None, name, "home", &b, OWNER)
         .await
         .map(|r| r.rows[0].clone())
 }

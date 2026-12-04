@@ -566,7 +566,7 @@ async fn the_door_sets_the_strategy_settings_and_starts_a_query() {
     let run = |name: &'static str, v: serde_json::Value| {
         let ops = &ops;
         let b = ordo_api::BoundParams(v.as_object().unwrap().clone());
-        async move { ordo_host::deploy_ops::execute(ops, name, "home", &b, "sys:updater").await }
+        async move { ordo_host::deploy_ops::execute(ops, None, name, "home", &b, "sys:updater").await }
     };
     let set = run(
         ordo_host::deploy_ops::SET_VERSION_SETTING,
@@ -874,6 +874,7 @@ async fn a_tenant_with_its_own_database_is_counted_there() {
     );
     let started = ordo_host::deploy_ops::execute(
         &ops,
+        None,
         ordo_host::deploy_ops::ROLLOUT_START,
         "home",
         &b,

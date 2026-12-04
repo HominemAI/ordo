@@ -280,7 +280,7 @@ impl World {
 
     async fn door(&self, op: &str, params: Value) -> Value {
         let b = ordo_api::BoundParams(params.as_object().unwrap().clone());
-        let done = ordo_host::deploy_ops::execute(&self.ops, op, "home", &b, OWNER)
+        let done = ordo_host::deploy_ops::execute(&self.ops, None, op, "home", &b, OWNER)
             .await
             .unwrap_or_else(|e| panic!("{op}: {e:?}"));
         done.rows.first().cloned().unwrap_or(Value::Null)
@@ -664,10 +664,16 @@ async fn a_second_b10_while_an_index_is_kept_is_refused_naming_prune() {
             .unwrap()
             .clone(),
     );
-    let err =
-        ordo_host::deploy_ops::execute(&w.ops, ordo_host::deploy_ops::REPLAY, "home", &b, OWNER)
-            .await
-            .expect_err("a second reindex over a kept index is refused");
+    let err = ordo_host::deploy_ops::execute(
+        &w.ops,
+        None,
+        ordo_host::deploy_ops::REPLAY,
+        "home",
+        &b,
+        OWNER,
+    )
+    .await
+    .expect_err("a second reindex over a kept index is refused");
     let text = format!("{err:?}");
     assert!(
         text.contains("reindex_kept_index") && text.contains("ordo evolve --prune"),
@@ -728,9 +734,10 @@ async fn a_tenant_on_the_deployments_database_pinned_apart_across_b10_is_refused
             .unwrap()
             .clone(),
     );
-    let err = ordo_host::deploy_ops::execute(&w.ops, ordo_host::deploy_ops::PIN, "home", &b, OWNER)
-        .await
-        .expect_err("the pin apart is refused");
+    let err =
+        ordo_host::deploy_ops::execute(&w.ops, None, ordo_host::deploy_ops::PIN, "home", &b, OWNER)
+            .await
+            .expect_err("the pin apart is refused");
     let text = format!("{err:?}");
     assert!(
         text.contains("ordo versions pin zed <active>") && text.contains("ordo rollback 1.0.0"),

@@ -441,14 +441,7 @@ async fn assemble_program(
         for_signin,
         apply_for_backfills,
     } = split_platform_ops(&platform_ops, &keys);
-    wire_peer_ops(
-        &platform_ops,
-        &peer_door,
-        &boot,
-        &space,
-        &apply_for_backfills,
-    )
-    .await;
+    wire_peer_ops(&platform_ops, &peer_door, &boot, &space).await;
     wire_tenant_providers(
         &auth,
         cfg.auth.as_ref(),
@@ -2474,14 +2467,14 @@ async fn wire_peer_ops(
     peer_door: &Option<Arc<crate::peer_door::PeerDoor>>,
     boot: &Boot<'_>,
     space: &SpaceId,
-    apply_for_backfills: &Option<Arc<crate::apply_op::DeploymentOps>>,
 ) {
     let Boot {
         keys, deployment, ..
     } = *boot;
     // Step G4 of `plan-federation-grants.md`: the holder's ops get the door
-    // for other deployments; the apply and the key registration get the
-    // client, signing with a key derived from this deployment's custody.
+    // for other deployments; the key registration gets the client, signing
+    // with a key derived from this deployment's custody. The deploy ops
+    // are handed it from the platform ops (`PlatformOps::peers`).
     if let Some(peer_ops) = &platform_ops.peer {
         if let Some(door) = &peer_door {
             let _ = peer_ops.door.set(door.clone());
@@ -2514,9 +2507,6 @@ async fn wire_peer_ops(
                     )
                     .with_directory(peer_ops.pool.clone()),
                 ));
-                if let Some(apply) = &apply_for_backfills {
-                    crate::peer_client::give(apply, client);
-                }
             }
             Err(e) => eprintln!(
                 "  the consumer key could not be derived ({e}); this deployment cannot call \

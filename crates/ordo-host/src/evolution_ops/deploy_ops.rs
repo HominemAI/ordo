@@ -863,6 +863,7 @@ fn flag_param(name: &str) -> ParamSpec {
 /// function lives in its short frame, popped before the step is polled.
 pub fn execute_boxed<'a>(
     ops: &'a DeploymentOps,
+    peers: Option<&'a crate::peer_client::PeerClient>,
     name: &'a str,
     space: &'a str,
     bound: &'a BoundParams,
@@ -872,7 +873,7 @@ pub fn execute_boxed<'a>(
         name,
         EVOLVE | PLANS | FAILURES | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK
     ) {
-        return Box::pin(execute(ops, name, space, bound, caller));
+        return Box::pin(execute(ops, peers, name, space, bound, caller));
     }
     if let Err(e) = ops.home_only(space) {
         return Box::pin(async move { Err(e) });
@@ -892,6 +893,7 @@ pub fn execute_boxed<'a>(
 
 pub async fn execute(
     ops: &DeploymentOps,
+    peers: Option<&crate::peer_client::PeerClient>,
     name: &str,
     space: &str,
     bound: &BoundParams,
@@ -918,7 +920,7 @@ pub async fn execute(
                 .to_json()
         }
         ACTIVATE => activate(ops, bound, caller).await?,
-        PLAN => plan(ops, bound).await?,
+        PLAN => plan(ops, peers, bound).await?,
         LABEL => label(ops, bound, caller).await?,
         DIFF => {
             let on = |k: &str| bound.0.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
@@ -971,7 +973,7 @@ pub async fn execute(
         REMOVE_ENVIRONMENT => remove_environment(ops, bound, caller).await?,
         RENAME_ENVIRONMENT => rename_environment(ops, bound, caller).await?,
         VERSION_SOURCE => version_source(ops, bound, caller).await?,
-        PROMOTE => promote(ops, bound, caller).await?,
+        PROMOTE => promote(ops, peers, bound, caller).await?,
         SET_ENVIRONMENT_DOOR => set_environment_door(ops, bound, caller).await?,
         SET_PROMOTION_SETTING
             if crate::environments::is_prune_setting(
@@ -1092,7 +1094,11 @@ async fn activate(
     })
 }
 
-async fn plan(ops: &DeploymentOps, bound: &BoundParams) -> Result<serde_json::Value, ExecError> {
+async fn plan(
+    ops: &DeploymentOps,
+    peers: Option<&crate::peer_client::PeerClient>,
+    bound: &BoundParams,
+) -> Result<serde_json::Value, ExecError> {
     let source = bound
         .0
         .get("program")
@@ -1105,8 +1111,8 @@ async fn plan(ops: &DeploymentOps, bound: &BoundParams) -> Result<serde_json::Va
     // them, recording nothing (step G4).
     preview
         .notes
-        .extend(apply_op::peer_key_note(ops, source).await);
-    match apply_op::check_peers(ops, source, false).await {
+        .extend(apply_op::peer_key_note(peers, source).await);
+    match apply_op::check_peers(peers, source, false).await {
         Ok(notes) => preview.notes.extend(notes),
         Err(refusal) => {
             if !matches!(preview.would, apply_op::Would::Refuse(_)) {
@@ -1882,6 +1888,7 @@ async fn version_source(
 
 async fn promote(
     ops: &DeploymentOps,
+    peers: Option<&crate::peer_client::PeerClient>,
     bound: &BoundParams,
     caller: &str,
 ) -> Result<serde_json::Value, ExecError> {
@@ -1904,7 +1911,7 @@ async fn promote(
             credential: &credential,
             reason: &reason,
             activate,
-            peers: crate::peer_client::of(ops),
+            peers,
         },
         caller,
         ordo_exec::clock::now_secs(),

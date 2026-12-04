@@ -80,7 +80,7 @@ async fn door(
     if tenant_builds::OPS.contains(&name) {
         return tenant_builds::execute(ops, name, "home", &b, "sys:updater").await;
     }
-    deploy_ops::execute(ops, name, "home", &b, "sys:updater").await
+    deploy_ops::execute(ops, None, name, "home", &b, "sys:updater").await
 }
 
 /// Set a cap through the door, with a short reason.

@@ -677,7 +677,6 @@ impl Consumer {
         };
         let client = node(ids, holder, handle, &pool, &now).await;
         let apply = DeploymentOps::new(pool.clone(), Arc::new(SinglePool::new(pool.clone())), HOME);
-        ordo_host::peer_client::give(&apply, client.clone());
         let peer = PeerOps::new(pool.clone(), HOME, now);
         let _ = peer.client.set(client.clone());
         Consumer {
@@ -690,7 +689,7 @@ impl Consumer {
 
     async fn apply(&self, source: &str) -> Result<Value, String> {
         let b = BoundParams(json!({ "program": source }).as_object().unwrap().clone());
-        ordo_host::apply_op::apply(&self.apply, HOME, &b, "ann")
+        ordo_host::apply_op::apply(&self.apply, Some(&self.client), HOME, &b, "ann")
             .await
             .map(|r| r.rows[0].clone())
             .map_err(|e| e.message)

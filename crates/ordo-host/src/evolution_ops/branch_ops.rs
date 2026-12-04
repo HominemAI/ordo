@@ -142,6 +142,7 @@ impl Applied {
 #[allow(clippy::too_many_arguments)]
 pub async fn apply(
     ops: &DeploymentOps,
+    peers: Option<&crate::peer_client::PeerClient>,
     tenants: &crate::tenant_ops::TenantOps,
     branch: &str,
     source: &str,
@@ -161,7 +162,7 @@ pub async fn apply(
         BRANCH_OP_LABEL,
         false,
         provenance,
-        crate::peer_client::of(ops),
+        peers,
     )
     .await
     .map_err(BranchRefusal::Apply)?;
@@ -345,6 +346,7 @@ pub fn names_branch(bound: &BoundParams) -> bool {
 /// space, on the apply's terms.
 pub async fn apply_op(
     ops: &DeploymentOps,
+    peers: Option<&crate::peer_client::PeerClient>,
     tenants: &crate::tenant_ops::TenantOps,
     space: &str,
     bound: &BoundParams,
@@ -370,6 +372,7 @@ pub async fn apply_op(
     let branch = text(BRANCH_PARAM).unwrap_or_default();
     let done = apply(
         ops,
+        peers,
         tenants,
         &branch,
         &source,

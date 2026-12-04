@@ -494,7 +494,7 @@ async fn the_door_reads_and_changes_the_settings() {
     let run = |name: &'static str, space: &'static str, v: serde_json::Value| {
         let ops = &ops;
         let b = BoundParams(v.as_object().unwrap().clone());
-        async move { deploy_ops::execute(ops, name, space, &b, "sys:updater").await }
+        async move { deploy_ops::execute(ops, None, name, space, &b, "sys:updater").await }
     };
 
     let r = run(

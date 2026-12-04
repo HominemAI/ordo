@@ -450,6 +450,72 @@ Cycles for `src/signin`: 8 before, 0 after. The folder is 18,558 lines.
 - Host `src/` lines: 114,101 before, 110,975 after. `ordo-metrics/src`:
   3,144.
 
+## The pool
+
+### 2026-12-04: the crate `ordo-pool`
+
+`ordo-exec` was 40,977 lines in 41 files. The database pool inside it
+now is its own crate, layer `language`, below `ordo-exec`.
+
+- **Moved whole** (`git mv`, 15 files): `pool_error`, `clock`, `dburl`,
+  `bridge`, `sync_pg`, `metrics`, `holders`, `incident`, `jobs`,
+  `fleet`, `nodes`, `usage`, `nfc`, `keystore`, `shape`.
+- **Cut out of `lib.rs`** (about 2,100 lines): `Pool`, `PoolConfig`,
+  `PoolLimits`, `PoolClock`, `TxConn`, `TextRow`, `Permit`, `OpClass`,
+  `Isolation`, the schema settings, `probe`, `create_database`,
+  `drop_database`, the retry backoff and its tests, and `sql_lit`, into
+  `ordo-pool/src/lib.rs`. The replay journal (`REPLAY_DDL`,
+  `LeaseState`, `claim_lease`, `complete_lease`) into `replay.rs`.
+- **Text moved down** for `Pool::ensure_platform_tables`, into
+  `platform_ddl.rs`: the DDL of `$commandlog`, `$secevents`,
+  `$triggerbatches`, `$importmap`, `$renames`, `$fills`, `$held` and
+  `$seals`. Each old module re-exports its statement.
+- **The dial gate** (`TENANT_DIAL_*`, `tenant_dial_wait`,
+  `tenant_dial_concurrency`, `wait_for_dial_gate`) moved from `route` to
+  `dial_gate.rs`; `route` re-exports it.
+- **Stayed in `ordo-exec`**, as traits, because the code is the
+  executor's or the log's, and an inherent `impl` cannot stay behind:
+  - `CommandLogTx` (`append_group`, `put_checkpoint`) in `commandlog`.
+  - `SecurityLogTx` (`append_security_entry`,
+    `put_security_checkpoint`) in `secevent`.
+  - `PoolOverlay` (`with_overlay`, `overlay`) in `overlay`. The pool
+    holds the overlay as `Arc<dyn Any + Send + Sync>`, because
+    `MoveOverlay` is worked out from the schema. The trait is the only
+    way in and out.
+  - Callers import the trait: 33 files in `ordo-exec`, `ordo-host`,
+    `ordo-cli` and `ordo-evolution`.
+- **Made `pub`** for `ordo-exec`: `Pool::observer`, `Pool::lost_race`,
+  `PoolError::exhausted`, `runs_alone`, `wait_for_dial_gate`, and the
+  new `TxConn::pool` accessor (the field stays private).
+- Dependencies: getrandom, serde_json, tokio, tokio-postgres, and
+  ordo-commandlog, -crypto, -env, -fault, -plan, -schema, -syntax.
+  `ordo-plan` is there for 2 constants (`REGEX_MAX_LEN_GUC` and its
+  default); `ordo-schema` for `ddl::q` and `shape`'s `Schema`. Those 2
+  set the layer to `language`. No `ordo-exec` or `ordo-host`
+  (`cargo tree -p ordo-pool -e normal`).
+- `ordo-exec` re-exports the crate whole (`pub use ordo_pool::*`), so
+  every `ordo_exec::` path still resolves.
+- Followed the move: `db_error_text_scan` and `custody_error_text_scan`
+  read `ordo-pool/src`; `http.rs`'s prefix scan reads the pool's
+  `lib.rs` too; the verifier's `offline` test forbids `ordo-pool`;
+  `coverage/web-inventory.json`. `.config/ci-test-map.json` maps only
+  host files, and `ci-affected` finds `ordo-pool`'s dependents from the
+  manifests: a change to it runs what a change to `ordo-exec` ran, plus
+  `ordo-pool`.
+- Integration tests of the pool (`tests/pool.rs`, `pool_idle`,
+  `dial_wait`, `jobs`, `keystore`, `nfc`, `shape`, `platform_tables`)
+  stay in `ordo-exec` for now. They name `ordo_exec::` paths that still
+  resolve.
+- Lines: `ordo-exec/src` 40,977 before, 33,331 after (28 files).
+  `ordo-pool/src`: 7,790 in 19 files.
+- **Dropped `ordo-exec`** (second commit): `ordo-mail` and
+  `ordo-identity-service` name `ordo_pool::` and depend on it alone.
+  `ordo-identity-service` still reaches `ordo-exec` in tests, through
+  its dev-dependency `ordo-console`.
+- **Kept `ordo-exec`**: `ordo-console` names `registry::active_version`
+  and `route::SinglePool`, which are the executor's. `ordo-egress`
+  never depended on it (its manifest forbids it); only its docs name it.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140

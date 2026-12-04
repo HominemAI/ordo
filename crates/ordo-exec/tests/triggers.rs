@@ -10,6 +10,7 @@
 //! deleting another's committed work — the failure `jobs.rs`'s own suite
 //! found the first time it was written.
 
+use ordo_exec::CommandLogTx;
 use std::time::Duration;
 
 use ordo_commandlog::{

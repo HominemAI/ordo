@@ -419,6 +419,11 @@ fn every_raised_class_prefix_is_a_wire_class() {
             "ordo-exec/src/lib.rs",
             include_str!("../../ordo-exec/src/lib.rs"),
         ),
+        // The pool, lifted out of `ordo-exec/src/lib.rs` on 2026-12-04.
+        (
+            "ordo-pool/src/lib.rs",
+            include_str!("../../ordo-pool/src/lib.rs"),
+        ),
     ];
     // Deliberately internal (500), and right to be: a *registered* op that
     // fails to parse, bind, or plan at request time is a server bug, and a

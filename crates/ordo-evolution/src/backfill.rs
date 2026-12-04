@@ -84,6 +84,7 @@
 //! records the count and hash it reads, rather than comparing them with the
 //! chunks', which live writes change by design.
 
+use ordo_exec::CommandLogTx;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

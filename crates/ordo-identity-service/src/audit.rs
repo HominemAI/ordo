@@ -19,7 +19,7 @@ use ordo_commandlog::{
     ChainHash, Checkpoint, CheckpointVerifier, Signer as _, SpaceId, TamperAt, TamperKind,
     Timestamp,
 };
-use ordo_exec::{sql_lit, Pool, TxConn};
+use ordo_pool::{sql_lit, Pool, TxConn};
 use sha2::{Digest, Sha256};
 
 use crate::error::IdentityError;

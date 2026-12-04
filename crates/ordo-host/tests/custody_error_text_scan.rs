@@ -41,7 +41,7 @@ fn needles() -> Vec<String> {
 const MODULES: &[&str] = &[
     "ordo-crypto/src/custody.rs",
     "ordo-crypto/src/master.rs",
-    "ordo-exec/src/keystore.rs",
+    "ordo-pool/src/keystore.rs",
     "ordo-exec/src/sealed.rs",
     "ordo-exec/src/secevent.rs",
     "ordo-secevent/src/store.rs",

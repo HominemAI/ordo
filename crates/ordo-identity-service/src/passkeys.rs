@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use ordo_exec::{sql_lit, Pool, PoolError, TxConn};
 use ordo_identity::ceremony::MemoryCeremonyStore;
 use ordo_identity::origin::Origin;
 use ordo_identity::passkey::{
@@ -25,6 +24,7 @@ use ordo_identity::passkey::{
 };
 use ordo_identity::webauthn::{b64url_decode, b64url_encode, CoseKey};
 use ordo_identity::{StoreFault, Timestamp};
+use ordo_pool::{sql_lit, Pool, PoolError, TxConn};
 use tokio::runtime::Handle;
 
 use crate::config::{ORIGIN_ENV, RP_ID_ENV};
@@ -50,7 +50,7 @@ fn unavailable(e: PoolError) -> PasskeyStoreError {
 }
 
 impl PgPasskeys {
-    fn run(&self, sql: String) -> Result<Vec<ordo_exec::TextRow>, PasskeyStoreError> {
+    fn run(&self, sql: String) -> Result<Vec<ordo_pool::TextRow>, PasskeyStoreError> {
         let pool = self.pool.clone();
         self.rt
             .block_on(async move { pool.rows(&sql).await })

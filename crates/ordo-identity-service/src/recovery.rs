@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use ordo_exec::{sql_lit, Pool, TxConn};
 use ordo_identity::codes::{mint_recovery_set, split_recovery, RecoveryRow};
 use ordo_identity::provider::PasswordHasher;
+use ordo_pool::{sql_lit, Pool, TxConn};
 
 use crate::audit::{self, Entry};
 use crate::error::IdentityError;

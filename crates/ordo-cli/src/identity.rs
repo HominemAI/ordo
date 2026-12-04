@@ -29,6 +29,7 @@
 //! recovery made through the door (`std.identity.recover`) mirrors into each
 //! tenant.
 
+use ordo_exec::SecurityLogTx;
 use std::sync::Arc;
 
 use ordo_exec::{Pool, PoolConfig};

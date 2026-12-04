@@ -66,59 +66,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{sql_lit, Pool, PoolError, TxConn};
 
-/// The stream's tables. Created at startup by
-/// [`crate::Pool::ensure_platform_tables`], for the reason every other
-/// platform table is: `CREATE TABLE IF NOT EXISTS` takes a lock even as a
-/// no-op.
-///
-/// `scope` is the storage key — a space id, or the reserved
-/// `ordo_secevent::DEPLOYMENT_KEY`, which is not a valid space id and so
-/// cannot collide with one.
-///
-/// `subject`, `op`, `kind` and `about` are denormalized out of the body so
-/// an operator can filter without decoding every row. They are a **copy**,
-/// not the record: verification reads `body` and nothing else, so a
-/// doctored `subject` (or `about`) column changes what a query returns and
-/// does not change what `verify` recomputes, and the mismatch is then
-/// visible by decoding, which is strictly better than having no queryable
-/// columns at all.
-///
-/// `about` arrived after the table shipped (`plan-opslog.md` D1b). There is
-/// no migration machinery for platform tables (`Pool::ensure_platform_tables`
-/// runs `CREATE TABLE IF NOT EXISTS` on every boot and stops there), so the
-/// column needs its own statement, `ALTER TABLE ... ADD COLUMN IF NOT
-/// EXISTS`, idempotent the same way the table's own creation is. It is
-/// nullable and defaults to nothing: a row written before this column
-/// existed has no target to backfill, and null says exactly that rather
-/// than a sentinel pretending to a value nobody recorded.
-pub const SECEVENT_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$secevents\" ( \
-  \"scope\" text NOT NULL, \
-  \"idx\" bigint NOT NULL, \
-  \"subject\" text NOT NULL, \
-  \"subject_kind\" text NOT NULL, \
-  \"op\" text NOT NULL, \
-  \"kind\" text NOT NULL, \
-  \"first_at\" bigint NOT NULL, \
-  \"last_at\" bigint NOT NULL, \
-  \"count\" bigint NOT NULL, \
-  \"prev\" bytea NOT NULL, \
-  \"hash\" bytea NOT NULL, \
-  \"body\" bytea NOT NULL, \
-  PRIMARY KEY (\"scope\", \"idx\") \
-); \
-ALTER TABLE \"$secevents\" ADD COLUMN IF NOT EXISTS \"about\" text; \
-CREATE INDEX IF NOT EXISTS \"$secevents_subject\" \
-  ON \"$secevents\" (\"scope\", \"subject\", \"last_at\"); \
-CREATE TABLE IF NOT EXISTS \"$seccheckpoints\" ( \
-  \"scope\" text NOT NULL, \
-  \"upto\" bigint NOT NULL, \
-  \"head\" bytea NOT NULL, \
-  \"at\" bigint NOT NULL, \
-  \"key_id\" text NOT NULL, \
-  \"signature\" bytea NOT NULL, \
-  PRIMARY KEY (\"scope\", \"upto\") \
-)";
+pub use ordo_pool::platform_ddl::SECEVENT_DDL;
 
 /// The advisory-lock namespace for security-stream appends. ASCII `ORDS`.
 ///
@@ -168,7 +116,26 @@ fn store_err(e: PoolError) -> StreamError {
     StreamError::Store(StoreFault::caused_by(e.class(), e.to_string(), e))
 }
 
-impl TxConn {
+/// The security stream's statements on a transaction: appending an entry
+/// under the stream's lock and recording a checkpoint.
+///
+/// A trait because `TxConn` is `ordo_pool`'s and the stream is this
+/// crate's (2026-12-04). Callers bring it into scope
+/// (`use ordo_exec::SecurityLogTx`).
+// The futures are only awaited through the one impl below, on a concrete
+// `TxConn`, so their `Send` is known at every call site and the lint's
+// concern (a generic caller cannot name it) does not arise.
+#[allow(async_fn_in_trait)]
+pub trait SecurityLogTx {
+    /// Append one security entry inside this transaction, under the
+    /// stream's own lock. The reasons are on the impl for `TxConn`.
+    async fn append_security_entry(&self, entry: &StreamEntry)
+        -> Result<ChainedEntry, StreamError>;
+    /// Record a signed stream checkpoint in this transaction.
+    async fn put_security_checkpoint(&self, cp: &StreamCheckpoint) -> Result<(), PoolError>;
+}
+
+impl SecurityLogTx for TxConn {
     /// Append one security entry inside this transaction, under the
     /// stream's own lock.
     ///
@@ -177,7 +144,7 @@ impl TxConn {
     /// batch a window's worth of entries into one transaction — the entries
     /// of one closed window belong together, and appending them one
     /// transaction apiece would pay the lock round trip per entry.
-    pub async fn append_security_entry(
+    async fn append_security_entry(
         &self,
         entry: &StreamEntry,
     ) -> Result<ChainedEntry, StreamError> {
@@ -249,7 +216,7 @@ impl TxConn {
     }
 
     /// Record a signed stream checkpoint in this transaction.
-    pub async fn put_security_checkpoint(&self, cp: &StreamCheckpoint) -> Result<(), PoolError> {
+    async fn put_security_checkpoint(&self, cp: &StreamCheckpoint) -> Result<(), PoolError> {
         self.rows(&format!(
             "INSERT INTO \"$seccheckpoints\" \
              (\"scope\", \"upto\", \"head\", \"at\", \"key_id\", \"signature\") \

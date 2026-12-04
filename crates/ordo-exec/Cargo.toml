@@ -23,6 +23,9 @@ ordo-crypto = { path = "../ordo-crypto" }
 # identity stores' `StoreFault` without a dependency between the two.
 ordo-fault = { path = "../ordo-fault" }
 ordo-env = { path = "../ordo-env" }
+# The connection pool and its stores, lifted out on 2026-12-04 and
+# re-exported here at their old paths.
+ordo-pool = { path = "../ordo-pool" }
 ordo-plan = { path = "../ordo-plan" }
 ordo-schema = { path = "../ordo-schema" }
 ordo-secevent = { path = "../ordo-secevent" }

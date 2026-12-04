@@ -21,6 +21,7 @@ use ordo_commandlog::{
 };
 use ordo_conformance::Pg;
 use ordo_exec::undo::{self, MoneyRounding, RevertPolicy};
+use ordo_exec::CommandLogTx;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::schema_apply::{self as sa, Applied, Choices, Program};
 

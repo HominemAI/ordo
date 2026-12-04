@@ -80,33 +80,7 @@ pub const FORMAT: &str = crate::export::FORMAT;
 /// chain entries for a million rows to a thousand.
 pub const BATCH: usize = 1000;
 
-/// The old-id to new-id mapping `migration.md` §3 requires.
-///
-/// *"A persisted old-id → new-id mapping table is written during import:
-/// queryable during the transition (redirects, foreign systems still
-/// holding old keys, the dual-write bridge), deletable after."*
-///
-/// It is a platform table with a `$space` column, so `erase_space`'s sweep
-/// finds it from `information_schema` without being told, and the drift
-/// gate ignores it because an extra live table is not drift
-/// (`crate::shape`).
-///
-/// The second unique index is not decoration. A minted row belongs to
-/// exactly one source row, and a mapping that let two source ids claim one
-/// minted id would make the ref rewrite ambiguous in the direction nobody
-/// checks: every reference to either source id would resolve, to the same
-/// row, silently.
-pub const IMPORTMAP_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$importmap\" ( \
-  \"$space\"    text NOT NULL, \
-  \"import\"    text NOT NULL, \
-  \"entity\"    text NOT NULL, \
-  \"source_id\" text NOT NULL, \
-  \"row_id\"    text NOT NULL, \
-  PRIMARY KEY (\"$space\", \"import\", \"entity\", \"source_id\") \
-); \
-CREATE UNIQUE INDEX IF NOT EXISTS \"$importmap_minted\" \
-  ON \"$importmap\" (\"$space\", \"import\", \"entity\", \"row_id\"); ";
+pub use ordo_pool::platform_ddl::IMPORTMAP_DDL;
 
 // ── the source ───────────────────────────────────────────────────────────
 

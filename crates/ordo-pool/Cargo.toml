@@ -1,0 +1,41 @@
+[package]
+name = "ordo-pool"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The database client (AGENTS.md rule 9): the connection pool, the
+# transaction seam, its one typed error (`PoolError`), and the plain stores
+# over it that know nothing of a plan (jobs, nodes, fleet, usage, keystore,
+# shape). Lifted out of `ordo-exec` on 2026-12-04 so a crate that only
+# needs a connection does not rebuild when the executor changes
+# (`docs/plan-host-split.md` "The pool"). `ordo-exec` re-exports all of it
+# at the old paths.
+
+[package.metadata.ordo]
+layer = "language"
+
+[dependencies]
+# The retry backoff's jitter (`backoff`).
+getrandom = "0.2"
+ordo-commandlog = { path = "../ordo-commandlog" }
+ordo-crypto = { path = "../ordo-crypto" }
+ordo-env = { path = "../ordo-env" }
+# `FaultClass`, the class `PoolError::class` answers, shared with the
+# identity stores' `StoreFault` without a dependency between the two.
+ordo-fault = { path = "../ordo-fault" }
+# `REGEX_MAX_LEN_GUC` and its default: the setting the pool sets on each
+# connection is the one the compiled plans read.
+ordo-plan = { path = "../ordo-plan" }
+# `ddl::q` (the identifier quoter) and `Schema`, which `shape` reads.
+ordo-schema = { path = "../ordo-schema" }
+ordo-syntax = { path = "../ordo-syntax" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-postgres = "0.7"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

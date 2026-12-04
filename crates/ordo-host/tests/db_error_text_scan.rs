@@ -107,7 +107,7 @@ fn sources() -> Vec<(String, String)> {
     out.sort();
     assert!(
         out.len() > 200
-            && out.iter().any(|(p, _)| p == "ordo-exec/src/pool_error.rs")
+            && out.iter().any(|(p, _)| p == "ordo-pool/src/pool_error.rs")
             && out.iter().any(|(p, _)| p == "ordo-api/src/error.rs"),
         "the scan is reading the wrong tree"
     );

@@ -1,7 +1,7 @@
 //! The identity service's own database (`plan-identity-service.md` 2.2):
 //! its tables and its migrations.
 //!
-//! Reached through the one database client (`ordo_exec::Pool`), opened with
+//! Reached through the one database client (`ordo_pool::Pool`), opened with
 //! `Pool::connect_own` so it gets none of a deployment's tables. Every
 //! failure is the client's typed `PoolError`, carried up inside
 //! [`IdentityError::Store`].
@@ -12,7 +12,7 @@
 //! limits every instance shares ([`crate::throttle`]). Once shipped, a
 //! migration is never edited.
 
-use ordo_exec::{sql_lit, Pool, PoolLimits, TextRow};
+use ordo_pool::{sql_lit, Pool, PoolLimits, TextRow};
 
 use crate::config::{IdentityConfig, DATABASE_URL_ENV};
 use crate::error::IdentityError;
@@ -337,7 +337,7 @@ impl Store {
         if let Some(console) = &cfg.create_beside {
             // The console's role makes the service's database on the
             // console's server, once; a second start finds it there.
-            let made = ordo_exec::create_database(console, &db.db)
+            let made = ordo_pool::create_database(console, &db.db)
                 .await
                 .map_err(|e| {
                     IdentityError::setting_caused(

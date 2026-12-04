@@ -9,6 +9,7 @@
 //! These run against the shared cluster the way `cadence_prune.rs` does,
 //! each test in a database of its own.
 
+use ordo_exec::CommandLogTx;
 use std::time::Duration;
 
 use ordo_commandlog::{

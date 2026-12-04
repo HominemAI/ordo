@@ -15,6 +15,7 @@
 //! a cargo test cannot run `pg_basebackup` and a WAL replay against the
 //! shared cluster the suites use.
 
+use ordo_exec::CommandLogTx;
 use ordo_host::provision::HostAllowlist;
 use std::sync::Arc;
 use std::time::Duration;

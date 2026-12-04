@@ -31,9 +31,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
-use ordo_exec::{sql_lit, Pool, TxConn};
 use ordo_identity::deployment_token;
 use ordo_identity::webauthn::{b64url_decode, b64url_encode};
+use ordo_pool::{sql_lit, Pool, TxConn};
 use serde_json::{json, Value};
 
 use crate::audit::{self, Entry};

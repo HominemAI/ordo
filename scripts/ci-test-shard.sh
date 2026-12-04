@@ -87,6 +87,10 @@ PERF='(binary_id(ordo-exec::route_many_tenants) & test(=walking_many_tenants_at_
   | (binary_id(ordo-host::store_pool_stress) & test(=the_store_pool_stays_free_under_the_e2e_shape))
   | binary_id(ordo-host::versions_memory)'
 
+# ordo-host test files with no test outside PERF: the `host` shards do not
+# build them. Keep in step with PERF above.
+PERF_ONLY_HOST="store_pool_stress versions_memory"
+
 # Unit tests that need Postgres. They run in `rest`, beside the test files
 # that need it too, and never in `unit`.
 DB_UNIT='binary_id(ordo-cli) & (
@@ -230,10 +234,17 @@ case "$mode" in
     # `unit` and are not built here.
     build=(-p ordo-host)
     mine=""
-    files=$(cd "$(dirname "$0")/../crates/ordo-host/tests" && ls ./*.rs | sed -e 's|^\./||' -e 's|\.rs$||')
+    # Every test target of the crate: tests/<name>.rs and tests/<name>/main.rs.
+    # (No `[[test]]` entry names another path; one would have to be added here.)
+    files=$(cd "$(dirname "$0")/../crates/ordo-host/tests" && {
+      for f in ./*.rs; do [ -e "$f" ] && basename "$f" .rs; done
+      for f in ./*/main.rs; do [ -e "$f" ] && basename "$(dirname "$f")"; done
+    })
     for b in $NO_DATABASE; do
       [ "${b%%::*}" = ordo-host ] && files=$(printf '%s\n' "$files" | grep -vx "${b#*::}")
     done
+    # Files whose every test is in PERF run in `perf` alone.
+    for f in $PERF_ONLY_HOST; do files=$(printf '%s\n' "$files" | grep -vx "$f"); done
     # shellcheck disable=SC2086
     if mine=$(node "$(dirname "$0")/ci-shard-plan.mjs" files "$k" "$n" $files) && [ -n "$mine" ]; then
       for f in $mine; do build+=(--test "$f"); done
@@ -258,7 +269,9 @@ case "$mode" in
     ;;
   perf)
     # Never narrowed: CI runs this job only when it runs everything.
-    build=(-p ordo-exec -p ordo-host)
+    # Only the 4 files PERF names are built, not every test program.
+    build=(-p ordo-exec -p ordo-host --test route_many_tenants --test notes_app
+      --test store_pool_stress --test versions_memory)
     if [ "${2:-}" = "--list" ]; then
       nextest list "${build[@]}" -- --run-ignored all -E "$PERF"
       exit 0

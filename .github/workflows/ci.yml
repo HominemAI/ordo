@@ -182,6 +182,54 @@ jobs:
         if: env.REACHED == 'true'
         run: bash scripts/ci-test-shard.sh unit
 
+
+  # Clippy, in a job of its own (2026-12-04). It ran inside `test (rest)`,
+  # 69 s of what was then the longest job once the host shards built less;
+  # a lint type-checks and a test build compiles, so the two share nothing
+  # and gain nothing from one job. It reaches what `rest` reaches. Its
+  # build is in target/lint, with a cache of its own.
+  lint:
+    name: lint
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
+    timeout-minutes: ${{ vars.ORDO_RUNNERS == 'k8s' && 20 || 40 }}
+    needs: changes
+    env:
+      REACHED: ${{ needs.changes.outputs.rest }}
+    steps:
+      - name: The jobs this one needs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+        run: |
+          if [ "$CHANGES" != success ]; then
+            echo "changes (ci) did not succeed ($CHANGES)."
+            exit 1
+          fi
+      - name: Not reached by this change
+        if: env.REACHED != 'true'
+        run: echo "Not reached by this change (scripts/ci-affected.mjs). Nothing ran." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.REACHED == 'true'
+      - name: Free disk space below the threshold (hosted runners)
+        if: ${{ env.REACHED == 'true' && vars.ORDO_RUNNERS != 'k8s' }}
+        uses: ./.github/actions/free-disk
+        with:
+          min-free-gb: ${{ env.ORDO_MIN_FREE_GB }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: env.REACHED == 'true'
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.REACHED == 'true'
+        with:
+          shared-key: rust-lint
+          workspaces: '. -> target/lint'
+      - name: Clippy
+        if: env.REACHED == 'true'
+        env:
+          CARGO_TARGET_DIR: target/lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   test:
     # **A self-hosted runner in the SMG cluster**, not a GitHub-hosted one.
     #
@@ -221,7 +269,7 @@ jobs:
     # `rest` and `rest 2` are every crate's test files but ordo-host's, and
     # the unit tests that need Postgres (DB_UNIT in scripts/ci-test-shard.sh),
     # split by measured time. `rest` also runs the once-only gates: format,
-    # clippy, the doc tests and the inventories; `rest 2` the S3 contract. The `host` shards each take a quarter of ordo-host's
+    # the doc tests and the inventories (clippy is the job `lint`); `rest 2` the S3 contract. The `host` shards each take a quarter of ordo-host's
     # test FILES by measured time and build only those files (2026-12-04:
     # split by test, each shard built all of them, 3m19s of its 9m38s),
     # then the files' `connections_*` and timing tests alone, one at a time. fail-fast is off so every shard reports. The load and
@@ -322,12 +370,6 @@ jobs:
         if: env.REACHED == 'true'
         with:
           shared-key: rust-gates
-      # Clippy builds in target/lint, with a cache of its own.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: ${{ env.REACHED == 'true' && matrix.shard == 'rest' }}
-        with:
-          shared-key: rust-lint
-          workspaces: '. -> target/lint'
 
       - name: Install psql client
         if: env.REACHED == 'true'
@@ -385,12 +427,6 @@ jobs:
       - name: Format
         if: ${{ env.REACHED == 'true' && (matrix.shard == 'rest') }}
         run: cargo fmt --all -- --check
-
-      - name: Clippy
-        if: ${{ env.REACHED == 'true' && (matrix.shard == 'rest') }}
-        env:
-          CARGO_TARGET_DIR: target/lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Install cargo-nextest
         if: env.REACHED == 'true'

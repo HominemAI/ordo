@@ -237,14 +237,14 @@ case "$mode" in
     # Every test target of the crate: tests/<name>.rs and tests/<name>/main.rs.
     # (No `[[test]]` entry names another path; one would have to be added here.)
     files=$(cd "$(dirname "$0")/../crates/ordo-host/tests" && {
-      for f in ./*.rs; do [ -e "$f" ] && basename "$f" .rs; done
-      for f in ./*/main.rs; do [ -e "$f" ] && basename "$(dirname "$f")"; done
+      for f in ./*.rs; do if [ -e "$f" ]; then basename "$f" .rs; fi; done
+      for f in ./*/main.rs; do if [ -e "$f" ]; then basename "$(dirname "$f")"; fi; done
     })
     for b in $NO_DATABASE; do
-      [ "${b%%::*}" = ordo-host ] && files=$(printf '%s\n' "$files" | grep -vx "${b#*::}")
+      if [ "${b%%::*}" = ordo-host ]; then files=$(printf '%s\n' "$files" | grep -vx "${b#*::}" || true); fi
     done
     # Files whose every test is in PERF run in `perf` alone.
-    for f in $PERF_ONLY_HOST; do files=$(printf '%s\n' "$files" | grep -vx "$f"); done
+    for f in $PERF_ONLY_HOST; do files=$(printf '%s\n' "$files" | grep -vx "$f" || true); done
     # shellcheck disable=SC2086
     if mine=$(node "$(dirname "$0")/ci-shard-plan.mjs" files "$k" "$n" $files) && [ -n "$mine" ]; then
       for f in $mine; do build+=(--test "$f"); done

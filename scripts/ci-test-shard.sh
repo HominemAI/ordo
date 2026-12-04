@@ -246,7 +246,13 @@ case "$mode" in
     # Files whose every test is in PERF run in `perf` alone.
     for f in $PERF_ONLY_HOST; do files=$(printf '%s\n' "$files" | grep -vx "$f" || true); done
     # shellcheck disable=SC2086
-    if mine=$(node "$(dirname "$0")/ci-shard-plan.mjs" files "$k" "$n" $files) && [ -n "$mine" ]; then
+    if mine=$(node "$(dirname "$0")/ci-shard-plan.mjs" files "$k" "$n" $files); then
+      # The plan is over the files this change reaches (ORDO_CI_FILTER);
+      # a shard with none of them has nothing to build or run.
+      if [ -z "$mine" ]; then
+        echo "No test file this change reaches falls on shard $k of $n."
+        exit 0
+      fi
       for f in $mine; do build+=(--test "$f"); done
       main_run=(-E "$main")
       alone_run=(-E "$alone")

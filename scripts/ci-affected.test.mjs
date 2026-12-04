@@ -25,7 +25,7 @@ import {
   withoutE2eTier,
 } from './ci-affected.mjs';
 import { GROUPS } from '../examples/notes/e2e/groups.mjs';
-import { filterset, listed, parseLog, plan, planFiles } from './ci-shard-plan.mjs';
+import { filterset, listed, parseLog, plan, planFiles, reachedFiles } from './ci-shard-plan.mjs';
 
 const packages = [
   { name: 'ordo-syntax', dir: 'crates/ordo-syntax', deps: [] },
@@ -581,6 +581,18 @@ console.log('ok   testFilter');
   assert.deepEqual(byFile.shards, [['b', 'd'], ['a', 'c']]);
   assert.deepEqual(byFile.load, [20, 15]);
   assert.equal(byFile.shards.flat().length, 4);
+  // The plan is over the files the change's filter reaches.
+  const all = ['a', 'b', 'notes_app'];
+  assert.deepEqual(reachedFiles(all, ''), all);
+  assert.deepEqual(reachedFiles(all, 'none()'), []);
+  assert.deepEqual(reachedFiles(all, 'not (binary_id(ordo-host::notes_app) | binary_id(ordo-host::x))'), ['a', 'b']);
+  assert.deepEqual(reachedFiles(all, 'binary_id(ordo-host::b) | binary_id(ordo-exec::a) | package(ordo-cli)'), ['b']);
+  assert.deepEqual(reachedFiles(all, '(package(ordo-host) & (kind(lib) | kind(bin))) | binary_id(ordo-host::a)'), ['a']);
+  assert.deepEqual(reachedFiles(all, '(package(ordo-host) & kind(test)) | binary_id(ordo-exec::q)'), all);
+  assert.deepEqual(reachedFiles(all, '(package(ordo-host)) & not (binary_id(ordo-host::notes_app))'), ['a', 'b']);
+  assert.deepEqual(reachedFiles(all, '(binary_id(ordo-host::a) | binary_id(ordo-host::notes_app)) & not (binary_id(ordo-host::notes_app))'), ['a']);
+  // A shape it does not know reaches every file: a build, never a dropped test.
+  assert.deepEqual(reachedFiles(all, 'test(/^x/) & package(ordo-host)'), all);
   console.log('ok   host shard plan');
 }
 

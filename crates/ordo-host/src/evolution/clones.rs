@@ -1234,7 +1234,7 @@ pub async fn clone_out(
         .map_err(version_refusal)?
         .map(|(_, id)| id)
         .unwrap_or_default();
-    let fixture = crate::Fixture::from_source(&artifact.source, "").map_err(|e| {
+    let fixture = ordo_conformance::Fixture::from_source(&artifact.source, "").map_err(|e| {
         CloneRefusal::Data(format!("{version} does not compile under this binary: {e}"))
     })?;
     let sid = SpaceId(t.id.clone());

@@ -1659,7 +1659,10 @@ mod signup {
             per_hour: Some(Limit::PerHour(10)),
             ..Default::default()
         };
-        assert!(s.store.boot(&env, 1).await.expect("boot").is_empty());
+        assert!(ordo_host::self_serve::boot(&s.store, &env, 1)
+            .await
+            .expect("boot")
+            .is_empty());
         let now = s.store.get().await.expect("get");
         assert_eq!(now.mode, SelfServe::OnSignup);
         assert_eq!(now.per_hour, Limit::PerHour(10));
@@ -1684,7 +1687,9 @@ mod signup {
 
         // The next boot, with the environment still saying `on-signup`,
         // finds the stored setting, names the disagreement and does not win.
-        let notes = s.store.boot(&env, 9).await.expect("next boot");
+        let notes = ordo_host::self_serve::boot(&s.store, &env, 9)
+            .await
+            .expect("next boot");
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains(ordo_host::self_serve::MODE_ENV),

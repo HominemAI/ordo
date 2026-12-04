@@ -1781,6 +1781,7 @@ version = "0.5.1"
 dependencies = [
  "axum",
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "http-body-util",
  "hyper",
  "hyper-util",

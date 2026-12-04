@@ -41,7 +41,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.addConsoleKey",
         Write {
             act: "added",
-            src: "ordo-host/src/console_keys.rs",
+            src: "ordo-host/src/console_key_ops.rs",
             test: "console_key.rs",
         },
     ),
@@ -49,7 +49,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.deployment.revokeConsoleKey",
         Write {
             act: "revoked",
-            src: "ordo-host/src/console_keys.rs",
+            src: "ordo-host/src/console_key_ops.rs",
             test: "console_key.rs",
         },
     ),

@@ -59,7 +59,7 @@ pub mod branch_ops;
 pub mod bucket_ops;
 pub mod clone_ops;
 pub mod consent;
-pub mod console_keys;
+pub mod console_key_ops;
 pub mod credential_ops;
 pub mod delegable;
 pub mod delegation;
@@ -107,7 +107,7 @@ pub mod secdrain;
 pub mod secrets;
 pub mod security_key;
 pub mod security_record;
-pub mod self_serve;
+pub mod self_serve_ops;
 pub mod serve;
 pub mod settings;
 pub mod shape;
@@ -173,6 +173,22 @@ pub(crate) use ordo_evolution::op_catalog::{count_pair, param_ty_of};
 pub mod admission {
     pub use crate::admission_ops::*;
     pub use ordo_signin::admission::*;
+}
+
+/// Console keys: the store and sign-in in sign-in, the ops and where a
+/// console session may go in the host (`console_key_ops`). One path for
+/// both, so no caller changes.
+pub mod console_keys {
+    pub use crate::console_key_ops::*;
+    pub use ordo_signin::console_keys::*;
+}
+
+/// Self-serve provisioning: the setting and its store in sign-in, the op,
+/// the boot seeding and the sign-up hook in the host (`self_serve_ops`).
+/// One path for both, so no caller changes.
+pub mod self_serve {
+    pub use crate::self_serve_ops::*;
+    pub use ordo_signin::self_serve::*;
 }
 
 /// The branches: the record in evolution, the ops in the host

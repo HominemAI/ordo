@@ -172,7 +172,6 @@
     "crates/ordo-host/src/bucket_ops.rs": "all",
     "crates/ordo-host/src/clone_ops.rs": "all",
     "crates/ordo-host/src/consent.rs": "all",
-    "crates/ordo-host/src/console_keys.rs": "all",
     "crates/ordo-host/src/credential_ops.rs": "all",
     "crates/ordo-host/src/delegable.rs": "all",
     "crates/ordo-host/src/delegation.rs": "all",
@@ -333,7 +332,6 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/self_serve.rs": "all",
     "crates/ordo-host/src/serve.rs": "all",
     "crates/ordo-host/src/settings.rs": "all",
     "crates/ordo-host/src/shape.rs": "all",
@@ -374,6 +372,8 @@
     "crates/ordo-host/src/tightened.rs": [
       "runtime"
     ],
-    "crates/ordo-host/src/workers.rs": "all"
+    "crates/ordo-host/src/workers.rs": "all",
+    "crates/ordo-host/src/console_key_ops.rs": "all",
+    "crates/ordo-host/src/self_serve_ops.rs": "all"
   }
 }

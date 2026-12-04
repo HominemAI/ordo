@@ -1,0 +1,45 @@
+[package]
+name = "ordo-peer"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Federation: calls between Ordo deployments, the consumer's client, its
+# key, the grants a holder gives and the uses a consumer records. It was
+# `ordo_host::{peer_client, peer_key, peer_reads, consumer_grants}` and the
+# lower half of `peer_ops` until 2026-12-04, the fourth unit split out of
+# `ordo-host` (`docs/plan-host-split.md`, "Federation"). It must never
+# depend on `ordo-host`; the holder's door (`peer_door`) and the peer ops
+# stay there.
+
+[package.metadata.ordo]
+layer = "service"
+
+[dependencies]
+# `PeerFetch` for the peer reads (`peer_reads.rs`).
+async-trait = "0.1.92"
+ed25519-dalek = "3"
+# The one request body the client sends (`peer_client.rs`).
+futures = "0.3"
+# `grant` block patterns (`plan-federation-grants.md` 3): linear time, so a
+# pattern in a definition file cannot stall an apply.
+regex = "1"
+ordo-api = { path = "../ordo-api" }
+ordo-blob = { path = "../ordo-blob" }
+ordo-crypto = { path = "../ordo-crypto" }
+ordo-env = { path = "../ordo-env" }
+# The serving version (`versions`) and the deployment ops' client slot
+# (`deployment_ops`).
+ordo-evolution = { path = "../ordo-evolution" }
+ordo-exec = { path = "../ordo-exec" }
+ordo-identity = { path = "../ordo-identity" }
+ordo-schema = { path = "../ordo-schema" }
+# The identity service's keys and settings (`identity_keys`), and a sign-in
+# connection's setting prefix (`federation`).
+ordo-signin = { path = "../ordo-signin" }
+ordo-syntax = { path = "../ordo-syntax" }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+
+[lints]
+workspace = true

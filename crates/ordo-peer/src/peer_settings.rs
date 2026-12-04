@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ordo_identity::peer_token;
 
 use crate::consumer_grants;
-use crate::identity_keys::{DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV};
+use ordo_signin::identity_keys::{DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV};
 
 /// The most tokens the door remembers at once:
 /// `ORDO_PEER_DOOR_MAX_TOKENS`. A token lives `ORDO_IDENTITY_PEER_TOKEN_SECS`
@@ -83,11 +83,14 @@ impl PeerSettings {
                 ))
             }
         };
-        let issuer = var(&format!("{}ISSUER", crate::federation::prefix(&connection)))
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+        let issuer = var(&format!(
+            "{}ISSUER",
+            ordo_signin::federation::prefix(&connection)
+        ))
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
         let handle = var(DEPLOYMENT_ENV)
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())

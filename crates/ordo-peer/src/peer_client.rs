@@ -29,7 +29,7 @@
 //! # Where it reaches
 //!
 //! The identity service at `ORDO_IDENTITY_URL`, under the rules
-//! [`crate::identity_keys`] keeps. A holder at `ORDO_PEER_<NAME>_URL`,
+//! [`ordo_signin::identity_keys`] keeps. A holder at `ORDO_PEER_<NAME>_URL`,
 //! where `<NAME>` is the `peer` block's nickname upper-cased; its handle at
 //! the identity service is `ORDO_PEER_<NAME>_DEPLOYMENT` (default the
 //! nickname) and the space a call is bound to is `ORDO_PEER_<NAME>_SPACE`.
@@ -59,7 +59,7 @@ use ordo_identity::peer_token::{
 };
 use serde_json::{json, Value};
 
-use crate::identity_keys::{
+use ordo_signin::identity_keys::{
     ServiceUrl, DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV as IDS_PLAIN_ENV,
     URL_ENV as IDS_URL_ENV,
 };
@@ -1336,12 +1336,15 @@ async fn send(
 /// Hand `ops` this deployment's client. The context carries it without
 /// naming its type, because the context lives a layer below. A second
 /// call changes nothing.
-pub fn give(ops: &crate::deployment_ops::DeploymentOps, client: std::sync::Arc<PeerClient>) {
+pub fn give(
+    ops: &ordo_evolution::deployment_ops::DeploymentOps,
+    client: std::sync::Arc<PeerClient>,
+) {
     let _ = ops.peer_client.set(client);
 }
 
 /// The client `ops` was given ([`give`]), or `None`.
-pub fn of(ops: &crate::deployment_ops::DeploymentOps) -> Option<&PeerClient> {
+pub fn of(ops: &ordo_evolution::deployment_ops::DeploymentOps) -> Option<&PeerClient> {
     ops.peer_client.get()?.downcast_ref::<PeerClient>()
 }
 

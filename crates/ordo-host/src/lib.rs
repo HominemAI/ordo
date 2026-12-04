@@ -60,7 +60,6 @@ pub mod bucket_ops;
 pub mod clone_ops;
 pub mod consent;
 pub mod console_keys;
-pub mod consumer_grants;
 pub mod credential_ops;
 pub mod decrypt_seen;
 pub mod delegable;
@@ -87,13 +86,8 @@ pub mod node_status;
 pub mod observed_cost;
 pub mod own_download;
 pub mod pause;
-pub mod peer_client;
 pub mod peer_door;
-pub mod peer_key;
 pub mod peer_ops;
-pub mod peer_reads;
-pub mod peer_settings;
-pub mod peer_uses;
 pub mod people_ops;
 pub mod pin_stream;
 pub mod platform_ops;
@@ -163,6 +157,11 @@ pub use ordo_evolution::{
     schema_apply, step_door, tenant_builds, tenants, version_removal, versions, versions_diff,
     window_ops, windows,
 };
+
+// Federation is the crate `ordo-peer` (plan-host-split.md, "Federation");
+// the old paths stay so no caller changes. The holder's door
+// (`peer_door`) and the peer ops (`peer_ops`) stay here.
+pub use ordo_peer::{consumer_grants, peer_client, peer_key, peer_reads, peer_settings, peer_uses};
 
 pub use ordo_evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,

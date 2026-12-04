@@ -174,13 +174,6 @@
     "crates/ordo-host/src/clone_ops.rs": "all",
     "crates/ordo-host/src/consent.rs": "all",
     "crates/ordo-host/src/console_keys.rs": "all",
-    "crates/ordo-host/src/consumer_grants.rs": [
-      "consumer_grants",
-      "deploy_apply",
-      "peer_consumer",
-      "peer_direct",
-      "peer_door"
-    ],
     "crates/ordo-host/src/credential_ops.rs": "all",
     "crates/ordo-host/src/delegable.rs": "all",
     "crates/ordo-host/src/delegation.rs": "all",
@@ -283,18 +276,8 @@
       "two_instances"
     ],
     "crates/ordo-host/src/pause.rs": "all",
-    "crates/ordo-host/src/peer_client.rs": [
-      "peer_consumer",
-      "peer_direct",
-      "peer_reads"
-    ],
     "crates/ordo-host/src/peer_door.rs": "all",
-    "crates/ordo-host/src/peer_key.rs": "all",
     "crates/ordo-host/src/peer_ops.rs": "all",
-    "crates/ordo-host/src/peer_reads.rs": [
-      "peer_consumer",
-      "peer_reads"
-    ],
     "crates/ordo-host/src/people_ops.rs": "all",
     "crates/ordo-host/src/pin_stream.rs": "all",
     "crates/ordo-host/src/platform_ops.rs": "all",

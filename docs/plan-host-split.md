@@ -516,6 +516,50 @@ now is its own crate, layer `language`, below `ordo-exec`.
   and `route::SinglePool`, which are the executor's. `ordo-egress`
   never depended on it (its manifest forbids it); only its docs name it.
 
+## Federation
+
+### 2026-12-04: the crate `ordo-peer`
+
+Calls between deployments, layer `service`. The 5 evolution op files
+(`apply_op`, `branch_ops`, `clone_ops`, `promotion_ops`, `deploy_ops`)
+and `runtime/` name `peer_client`; that edge now points down.
+
+- **Moved** to `crates/ordo-peer/src/`: `peer_client`, `peer_key`,
+  `peer_reads`, `consumer_grants`, and 2 files cut out first:
+  - `peer_settings`: `PeerSettings` and its 5 settings, out of
+    `peer_door`. The client and the peer reads read them.
+  - `peer_uses`: the lower half of `peer_ops`. The op names, the
+    recorded uses (`record`, `recorded`, `breaks`) and the consumer's
+    `check_uses`.
+- **Stayed up**, as operations and wiring:
+  - `peer_door`: the holder's HTTP door. It holds `auth::AuthState` and
+    admits through `self_serve`. It re-exports `peer_settings`.
+  - `peer_ops`: the op specs, the `PeerOps` state (holds the door) and
+    its `execute`. It re-exports `peer_uses`, so every `peer_ops::` path
+    still resolves.
+- Edges cut: `peer_door` from `peer_client`, `peer_reads` and
+  `consumer_grants` (`PeerSettings` moved down; 1 doc link became a code
+  span); `peer_ops` from `peer_client` and `consumer_grants` (they name
+  `peer_uses`); `apply_op` in `consumer_grants` was a doc link, now a
+  code span. `platform_ops` was named only by the specs, which stayed up.
+  No interface was added.
+- Dependencies: async-trait, ed25519-dalek, futures, regex, serde_json,
+  tokio, and ordo-api, -blob, -crypto, -env, -evolution (`versions`,
+  `deployment_ops`' client slot for `give`/`of`), -exec, -identity,
+  -schema, -signin (`identity_keys`, `federation::prefix`), -syntax. No
+  `ordo-host` (`cargo tree -p ordo-peer -e normal`). The host no longer
+  needs `regex`.
+- The host re-exports the 6 modules at their old paths from `ordo_peer`.
+  No caller or test changed its imports.
+- Made `pub`: nothing; every item the host names was already `pub`. No
+  inherent impl or foreign trait had to move, and no `#[non_exhaustive]`
+  came off.
+- Followed the move: `.config/ci-test-map.json` (4 entries out),
+  `coverage/web-inventory.json`, `edge_scan` and `stored_bytes_scan`
+  (both now read `ordo-peer/src` too).
+- Host `src/` lines: 95,542 before, 92,453 after. `ordo-peer/src`:
+  3,146.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140

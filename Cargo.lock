@@ -1586,6 +1586,7 @@ dependencies = [
  "ordo-identity",
  "ordo-identity-service",
  "ordo-mail",
+ "ordo-metrics",
  "ordo-plan",
  "ordo-schema",
  "ordo-secevent",
@@ -1657,6 +1658,21 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "ordo-metrics"
+version = "0.5.1"
+dependencies = [
+ "futures",
+ "ordo-api",
+ "ordo-commandlog",
+ "ordo-crypto",
+ "ordo-env",
+ "ordo-exec",
+ "ordo-secevent",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

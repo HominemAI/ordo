@@ -1,0 +1,31 @@
+[package]
+name = "ordo-metrics"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Observability: the counter substrate, the metered executor, the observed
+# op cost table, this node's row in `$nodes` and the decrypt ledger. It was
+# `ordo_host::{metrics, observed_cost, node_status, decrypt_seen}` until
+# 2026-12-04 (`docs/plan-host-split.md`, "Observability"). It must never
+# depend on `ordo-host`.
+
+[package.metadata.ordo]
+layer = "service"
+
+[dependencies]
+futures = "0.3"
+ordo-api = { path = "../ordo-api" }
+ordo-commandlog = { path = "../ordo-commandlog" }
+ordo-crypto = { path = "../ordo-crypto" }
+ordo-env = { path = "../ordo-env" }
+ordo-exec = { path = "../ordo-exec" }
+ordo-secevent = { path = "../ordo-secevent" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+
+[lints]
+workspace = true

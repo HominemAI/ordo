@@ -384,9 +384,9 @@ pub const SET_QUOTA: &str = "std.deployment.setQuota";
 /// space (`plan-console.md` 4.9 and 7, G9).
 pub const OPS: [&str; 2] = [QUOTAS, SET_QUOTA];
 
-/// The setting that turns quota enforcement on, named by every answer
-/// given while it is off.
-pub const LEDGER_ENV: &str = "ORDO_USAGE_LEDGER";
+/// The setting that turns quota enforcement on; it lives with the usage
+/// ledger in `ordo-metrics`.
+pub use crate::metrics::LEDGER_ENV;
 
 fn param(name: &str, ty: ordo_api::ParamTy, required: bool) -> ordo_api::ParamSpec {
     ordo_api::ParamSpec {

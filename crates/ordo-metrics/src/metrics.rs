@@ -128,6 +128,11 @@ use std::sync::{Arc, Mutex};
 use ordo_commandlog::Timestamp;
 use ordo_secevent::{DenyVolumeMonitor, DenyVolumeRule, Firing};
 
+/// The setting that turns the usage ledger on, and with it quota
+/// enforcement; named by every quota answer given while it is off. The
+/// host's `quotas` re-exports it.
+pub const LEDGER_ENV: &str = "ORDO_USAGE_LEDGER";
+
 /// `ordo_denials_total{space,principal,principal_kind,op}` — the substrate
 /// for the mandatory denial-volume alert (7b).
 pub const DENIALS: &str = "ordo_denials_total";
@@ -239,7 +244,7 @@ pub const POOL_WAIT: &str = "ordo_pool_wait_seconds";
 pub const OP_DURATION: &str = "ordo_op_duration_seconds";
 
 /// `ordo_quota_over_limit_total{space,quantity}` (17n M2) — every
-/// [`crate::quotas::PgQuotas::check`] that answered `Warn` or `Exceeded`.
+/// `ordo_host::quotas::PgQuotas::check` that answered `Warn` or `Exceeded`.
 /// Labelled unconditionally, `POOL_CAPPED`'s reason: a space only reaches
 /// its own quota by using its own traffic, so this is the same "who did it"
 /// shape and not the cardinality bill the per-space opt-in exists to
@@ -416,8 +421,7 @@ impl Default for Metrics {
             // `ordo_env::switch`, the one reading of an on/off setting:
             // `on` turns it on as `1` does, and the boot has already
             // refused a value that is neither.
-            usage: ordo_env::switch_on(crate::quotas::LEDGER_ENV, false)
-                .then(|| Mutex::new(BTreeMap::new())),
+            usage: ordo_env::switch_on(LEDGER_ENV, false).then(|| Mutex::new(BTreeMap::new())),
             observed: crate::observed_cost::ObservedCosts::new(
                 crate::observed_cost::ObservedCostConfig::from_env(),
             ),
@@ -1120,7 +1124,7 @@ impl ordo_exec::metrics::AppendObserver for Metrics {
 /// A decorator for [`MeteredKeys`]'s reason and one more. The reason it
 /// shares: a deployment that wants no metering simply does not wrap. The
 /// reason it does not: `ordo-api`'s router is deliberately built on five
-/// traits and **no sibling-crate dependency** (see [`crate::serve`]), so
+/// traits and **no sibling-crate dependency** (see `ordo_host::serve`), so
 /// adding a metrics handle to `ApiState` would be a sixth boundary member
 /// invented to move a stopwatch. Wrapping the one trait that already
 /// crosses the boundary costs nothing and moves nothing.

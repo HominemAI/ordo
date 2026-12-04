@@ -416,6 +416,39 @@ Cycles for `src/signin`: 8 before, 0 after. The folder is 18,558 lines.
   `Cargo.toml` is gone: the unit is done.
 - Host `src/` lines: 113,890 before, 95,331 after. `ordo-signin/src`:
   18,549.
+## Observability
+
+### 2026-12-04: the crate `ordo-metrics`
+
+- **The unit**: `metrics` (2,066 lines), `observed_cost` (657),
+  `node_status` (148) and `decrypt_seen` (255). Together they named 2
+  host items. `decrypt_seen` names nothing in the host and is named only
+  by `metrics` and `runtime/serving`, so it went down too.
+- **Stayed up**: `fleet` (449 lines). It is an op surface over
+  `spaces`, `tenants` and `versions`, and nothing in the unit names it.
+- **Moved** the 4 files to `crates/ordo-metrics/src/`, layer `service`.
+  No behaviour change. `MeteredExecutor` and the `observedCost` op went
+  down whole: neither names `platform_ops` or `runtime`.
+- **Edges cut**, both plain constants moved down:
+  - `quotas::LEDGER_ENV` now lives in `metrics`, beside the usage
+    ledger it switches on. `quotas` re-exports it.
+  - `PLATFORM_VERSION` now lives in `ordo-api`, beside `OpSpec`. Both
+    `deployment_ops` and `platform_ops` re-export it.
+- Dependencies: futures, serde_json, tokio, and ordo-api, -commandlog,
+  -crypto, -env, -exec, -secevent. No `ordo-host`, `ordo-evolution` or
+  `ordo-signin` (`cargo tree -p ordo-metrics -e normal`).
+- The host re-exports the 4 modules at their old paths from
+  `ordo_metrics`. No caller or test changed its imports. No facade was
+  needed: nothing of a moved module stayed up.
+- Made `pub`: none. Every item the host names was `pub` already. No
+  inherent impl or foreign trait had to move.
+- Tests: the 21 unit tests moved with their code.
+- Followed the move: `.config/ci-test-map.json` (4 entries out; a change
+  to the crate runs ordo-host whole, as for `ordo-evolution`),
+  `coverage/web-inventory.json`, `edge_scan` and `stored_bytes_scan`
+  (both now read `ordo-metrics/src` too).
+- Host `src/` lines: 114,101 before, 110,975 after. `ordo-metrics/src`:
+  3,144.
 
 ## Where this stands, 2026-12-03 (read this first in a new session)
 

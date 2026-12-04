@@ -52,6 +52,7 @@ fn sources() -> Vec<(String, String)> {
         crates.join("ordo-host/src"),
         crates.join("ordo-evolution/src"),
         crates.join("ordo-signin/src"),
+        crates.join("ordo-metrics/src"),
         crates.join("ordo-api/src"),
     ];
     while let Some(dir) = stack.pop() {

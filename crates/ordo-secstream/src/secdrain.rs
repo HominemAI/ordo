@@ -17,7 +17,7 @@
 //!
 //! [`SecurityDrain`] is the missing half. Its shape is deliberately the one
 //! this deployment already uses for background work over Postgres — see
-//! [`crate::invalidation::PgInvalidationBus`]: a constructor that starts a
+//! `ordo_host::invalidation::PgInvalidationBus`: a constructor that starts a
 //! task, a handle whose lifetime is the task's lifetime, and no broker.
 //!
 //! # Off the request path, and why that is not negotiable
@@ -92,7 +92,7 @@ use ordo_exec::{Pool, PoolError};
 use ordo_fault::{FaultClass, StoreFault};
 use ordo_secevent::{Recorder, Retention, Scope, StreamEntry};
 
-use crate::metrics::Metrics;
+use ordo_metrics::metrics::Metrics;
 
 /// `ordo_secevent_appended_total{}` — entries committed to durable storage.
 pub const APPENDED: &str = "ordo_secevent_appended_total";

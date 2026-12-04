@@ -208,6 +208,14 @@ impl IntoFault for ordo_exec::PoolError {
     }
 }
 
+/// The mail outbox's failure, by its own class.
+impl IntoFault for ordo_mail::MailError {
+    fn fault(self) -> ordo_identity::StoreFault {
+        let text = self.to_string();
+        ordo_identity::StoreFault::of_class(self.class(), text)
+    }
+}
+
 impl IntoFault for ordo_identity::AuthError {
     fn fault(self) -> ordo_identity::StoreFault {
         auth_fault(self)
@@ -322,6 +330,49 @@ impl<E: IntoFault> From<E> for StoreFailure {
 /// `space_unavailable` with the store's sentence (`ExecError::from`).
 pub fn exec_unavailable(e: impl IntoFault) -> ordo_api::ExecError {
     ordo_api::ExecError::from(e.fault())
+}
+
+/// A failure that knows its [`ordo_fault::FaultClass`], so an op that meets
+/// it answers by type: a busy one is `server_busy`, anything else the op's
+/// own class ([`ExecError::of_fault`]). A sentence knows no class, so it is
+/// broken. The door never reads the words to find a busy pool (fix order
+/// step 6, `docs/audit-service-interfaces.md`).
+pub trait Faulty: std::fmt::Display {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        ordo_fault::FaultClass::Broken
+    }
+}
+
+impl Faulty for ordo_exec::PoolError {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        self.class()
+    }
+}
+
+impl Faulty for ordo_identity::StoreFault {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        self.class()
+    }
+}
+
+impl Faulty for ordo_exec::ExecFail {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        self.pool_error()
+            .map_or(ordo_fault::FaultClass::Broken, ordo_exec::PoolError::class)
+    }
+}
+
+impl Faulty for String {}
+impl Faulty for &str {}
+
+/// A store that did not answer an op: `server_busy` when it was busy,
+/// `space_unavailable` with its sentence otherwise.
+pub fn op_store_unavailable(e: impl Faulty) -> ordo_api::ExecError {
+    ordo_api::ExecError::of_fault(
+        e.fault_class(),
+        ordo_api::ErrorCode::SpaceUnavailable,
+        e.to_string(),
+    )
 }
 
 #[cfg(test)]

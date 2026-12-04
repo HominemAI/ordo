@@ -137,12 +137,19 @@ pub mod tenant_touches;
 pub mod tightened;
 pub mod workers;
 
+/// Recovery: the lower half in sign-in, and the door's reader of roles,
+/// which is wiring.
+pub mod recovery {
+    pub use crate::recovery_hold::roles_from;
+    pub use crate::signin::recovery::*;
+}
+
 // Sign-in moved under `signin/` (plan-host-split.md, "Auth"); the old
 // paths stay so no caller changes.
 pub use signin::{
     access_template, ceremonies, contact_email, credentials, email_code, enrolment, federation,
     guess_limits, identity_keys, layered_limits, oidc, passkeys, pgsync, principal_directory,
-    recovery, recovery_codes, recovery_settings, renewal, second_factor_store, second_factors,
+    recovery_codes, recovery_settings, renewal, second_factor_store, second_factors,
     security_level, session_policy, sessions, store_failure, tickets,
 };
 
@@ -564,53 +571,12 @@ pub fn classify(e: String) -> ExecError {
     }
 }
 
-/// The executor's failure, in the executor's vocabulary. The database's own
-/// class is read from its type first (`ExecFail::is_busy`, owner ruling
-/// 2026-10-23: one typed error per service); what remains is the write
-/// protocol's `class: message` text, read by [`classify`].
-/// A failure that knows its [`ordo_fault::FaultClass`], so an op that meets
-/// it answers by type: a busy one is `server_busy`, anything else the op's
-/// own class ([`ExecError::of_fault`]). A sentence knows no class, so it is
-/// broken. The door never reads the words to find a busy pool (fix order
-/// step 6, `docs/audit-service-interfaces.md`).
-pub trait Faulty: std::fmt::Display {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        ordo_fault::FaultClass::Broken
-    }
-}
-
-impl Faulty for ordo_exec::PoolError {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.class()
-    }
-}
-
-impl Faulty for ordo_identity::StoreFault {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.class()
-    }
-}
+pub use signin::store_failure::{op_store_unavailable, Faulty};
 
 impl Faulty for spaces::SpaceRefusal {
     fn fault_class(&self) -> ordo_fault::FaultClass {
         self.class()
     }
-}
-
-impl Faulty for ordo_exec::ExecFail {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.pool_error()
-            .map_or(ordo_fault::FaultClass::Broken, ordo_exec::PoolError::class)
-    }
-}
-
-impl Faulty for String {}
-impl Faulty for &str {}
-
-/// A store that did not answer an op: `server_busy` when it was busy,
-/// `space_unavailable` with its sentence otherwise.
-pub(crate) fn op_store_unavailable(e: impl Faulty) -> ExecError {
-    ExecError::of_fault(e.fault_class(), ErrorCode::SpaceUnavailable, e.to_string())
 }
 
 /// Does another version declare this op as the door checked it? The plan
@@ -624,6 +590,10 @@ fn declares_alike(other: Option<&OpSpec>, checked: &OpSpec) -> bool {
     })
 }
 
+/// The executor's failure, in the executor's vocabulary. The database's own
+/// class is read from its type first (`ExecFail::is_busy`, owner ruling
+/// 2026-10-23: one typed error per service); what remains is the write
+/// protocol's `class: message` text, read by [`classify`].
 pub fn exec_failure(e: ordo_exec::ExecFail) -> ExecError {
     // A pin that moved twice in one request: nothing was written, and the
     // same request lands once this node has the newest pin.

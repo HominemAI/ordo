@@ -102,14 +102,6 @@ pub mod tenant;
 /// changes.
 pub mod store_failure {
     pub use crate::signin::store_failure::*;
-
-    /// The mail outbox is a host service, so its conversion lives here.
-    impl IntoFault for crate::mail::MailError {
-        fn fault(self) -> ordo_identity::StoreFault {
-            let text = self.to_string();
-            ordo_identity::StoreFault::of_class(self.class(), text)
-        }
-    }
 }
 
 pub use crate::signin::store_failure::StoreFailure;

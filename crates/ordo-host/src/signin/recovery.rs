@@ -1386,20 +1386,6 @@ pub type TenantsOf = Box<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 /// about a tenant's owner, and whose case a manager may object to.
 pub type RolesOf = Box<dyn Fn(&str) -> Vec<(String, String)> + Send + Sync>;
 
-/// [`RolesOf`] read from the door's engine: each tenant a person is an
-/// active member of, with the role held there.
-pub fn roles_from(door: Arc<crate::runtime::SwappableAccess>) -> RolesOf {
-    Box::new(move |person| {
-        door.current()
-            .engine
-            .spaces_of(&PrincipalId(person.to_string()))
-            .into_iter()
-            .filter(|(_, _, status)| *status == ordo_identity::MembershipStatus::Active)
-            .filter_map(|(space, role, _)| role.map(|r| (space.0, r.as_str().to_string())))
-            .collect()
-    })
-}
-
 /// What completing a succession did to the departed owners' grants to apps
 /// and their delegations in the tenant. The record names each one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

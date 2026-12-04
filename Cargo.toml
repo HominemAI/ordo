@@ -57,10 +57,7 @@ layers = ["foundation", "language", "service", "host", "tool"]
 [[workspace.metadata.ordo.units]]
 crate = "ordo-host"
 dir = "src/signin"
-cycles = [
-  "platform_ops",
-  "runtime",
-]
+cycles = []
 
 [workspace.package]
 edition = "2021"

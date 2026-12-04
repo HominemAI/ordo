@@ -288,10 +288,7 @@ impl ContactEmails {
             codes: None,
             queue: None,
             home: None,
-            platform: crate::platform_ops::specs()
-                .into_iter()
-                .map(|s| s.name)
-                .collect(),
+            platform: BTreeSet::new(),
             app_cache: Mutex::new(None),
             now: Arc::new(ordo_exec::clock::now_secs),
             stream: None,
@@ -320,6 +317,14 @@ impl ContactEmails {
     }
 
     /// The deployment's `ORDO_EMAIL_CHANGE_TOUCH`.
+    /// The names of this build's platform ops, which a requirement of
+    /// `all` never covers. The host gives them: the op catalogue is a
+    /// layer above. Without them, `all` covers every op.
+    pub fn with_platform_ops(mut self, names: BTreeSet<String>) -> ContactEmails {
+        self.platform = names;
+        self
+    }
+
     pub fn with_change_touch(mut self, on: bool) -> ContactEmails {
         self.deployment_touch = on;
         self

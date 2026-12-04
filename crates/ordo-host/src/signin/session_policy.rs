@@ -491,8 +491,8 @@ fn refused(why: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, why.into())
 }
 
-fn unavailable(e: impl crate::Faulty) -> ExecError {
-    crate::op_store_unavailable(e)
+fn unavailable(e: impl crate::signin::store_failure::Faulty) -> ExecError {
+    crate::signin::store_failure::op_store_unavailable(e)
 }
 
 /// A parameter: absent, `default` (clear this layer's value), or a value.

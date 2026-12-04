@@ -169,7 +169,9 @@ developer's list for the deployment's own egress.
 - **The routes:** `POST /auth/begin` and `POST /auth/complete` take `tenant`.
   `GET /auth/callback/t/{tenant}/{name}` is the provider's redirect address.
 - **Files:**
-  - `crates/ordo-host/src/tenant_providers.rs`: the ops, the registry, sealed secrets.
+  - `crates/ordo-signin/src/tenant_providers.rs`: the settings, the rows, sealed secrets,
+    the built providers and the originating-admin check.
+  - `crates/ordo-host/src/tenant_provider_ops.rs`: the ops, the tenant's database, the arrival.
   - `crates/ordo-host/src/auth/tenant.rs`: begin, callback and complete for a tenant.
   - ordo-identity `upstream.rs`: the tenant keys.
   - ordo-egress `DenyList::for_tenant_providers`: the address rules of §9.

@@ -450,10 +450,20 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
 6. Sign-in is gathered in `src/signin/` with 0 cycles (2026-12-04, see
    "Auth"). Next: lift it to its own crate. The HTTP app and the op
    surfaces stay in the host.
-7. `runtime.rs` (8,715 lines) and `platform_ops.rs` (3,493) are being
-   split into submodules inside the host, moves only. Helpers for their
-   repeated shapes (38 "wired no state" accessors, about 40 dispatch
-   arms, the env readers) come after the split, as a separate step.
+7. `runtime.rs` and `platform_ops.rs` are split into submodules inside
+   the host, moves only (2026-12-04). Every old path still resolves
+   through `pub use` in the parent.
+   - `runtime/`: `assemble` 2,652 lines, `config` 1,939, `door` 755,
+     `access` 716, `supervisor` 652, `credentials` 538, `custody` 508,
+     `deploy_listener` 464, `serving` 433, `blob` 145. Parent 77.
+   - `platform_ops/`: `specs` 1,663, `dispatch` 645, `handles` 616,
+     `gates` 191, `manifest` 145, `executor` 96. Parent 184.
+   - Item names before and after are identical (76 and 24). Nothing
+     became `pub`; shared privates are `pub(super)`.
+   - Not done, a separate step: helpers for the repeated shapes (38
+     "wired no state" accessors, about 40 dispatch arms, 54 direct
+     environment reads), and breaking up `assemble_program` (2,141
+     lines) and the other long functions.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

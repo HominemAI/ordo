@@ -1,0 +1,652 @@
+//! The supervisor: build the worker set this deployment can run, and start it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::assemble::Runtime;
+use super::config::BootRefusal;
+use super::now_secs;
+
+/// Build the worker set this deployment can actually run, and start it.
+///
+/// **Enabling conditions are the census.** Every worker whose condition
+/// does not hold gets a `DISABLED` line naming the variable or the missing
+/// piece — obligation 8 — because a feature that is off and unmentioned is
+/// a feature an operator believes is on.
+pub(super) async fn start_supervisor(
+    rt: &Runtime,
+) -> Result<Arc<crate::supervisor::Supervisor>, BootRefusal> {
+    use crate::supervisor::{Plan, Worker};
+    use crate::workers::*;
+
+    // Before anything registers a cursor: `register_listener` writes a
+    // `$logconsumers` row, and `ensure_platform_tables` deliberately does
+    // not create that table.
+    crate::supervisor::bootstrap(&rt.pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
+    let mut disabled: Vec<(String, String)> = Vec::new();
+
+    let listeners = Arc::new(rt.triggers.listeners.clone());
+    let clock = Arc::new(rt.triggers.clock.clone());
+
+    // 11-15: time out a provision that stopped part way, so a stuck tenant
+    // becomes visible in `tenants::troubled` rather than sitting in
+    // `provisioning` until somebody goes looking. It only marks; releasing
+    // the resources is `std.space.reap`, which a person calls.
+    //
+    // Unconditional, and **outside** the listener branch below, which is
+    // where it used to be: every deployment creates tenants, no deployment
+    // declares a listener until 12a lands, so registering it beside the
+    // trigger workers meant it never ran anywhere and the census did not
+    // name it as not running either. Tenant reconciliation has nothing to
+    // do with trigger listeners.
+    workers.push(Arc::new(crate::workers::ProvisioningReconciler::from_env()));
+
+    // Owner, 2026-11-30: a deleted tenant's own database is dropped once
+    // its erasure is done. `std.space.delete` tries at once; this finds
+    // the ones whose drop failed and tries again, by name in the log.
+    workers.push(Arc::new(crate::tenant_erased::DeletedFinisher {
+        finisher: Arc::new(crate::tenant_erased::Finisher::new(
+            rt.pool.clone(),
+            rt.credentials.clone(),
+            ordo_exec::PoolConfig::from_env(),
+            crate::tenant_erased::Finisher::grace_from_env(),
+        )),
+        every: crate::tenant_erased::DeletedFinisher::period_from_env(),
+    }));
+
+    // Owner, 2026-10-21: every running server sweeps for stalled setups of
+    // a person's own tenant and keeps trying them, under a lease so two
+    // servers never run one. It also reports a stuck one.
+    if let Some(signup) = rt.platform.auth.as_ref().and_then(|a| a.signup()) {
+        workers.push(Arc::new(crate::tenant_setup::TenantSetupSweep {
+            ops: signup.tenants.clone(),
+        }));
+    }
+
+    // 25i: a tenant's database follows the program. Every replica runs it,
+    // because every replica holds its own register of closed tenants and
+    // lifts its own; the DDL itself is one replica's, under the apply lock.
+    workers.push(Arc::new(crate::tenant_forward::TenantCatchUp {
+        catchup: rt.catchup.clone(),
+        every: crate::tenant_forward::TenantCatchUp::period_from_env(),
+    }));
+
+    // S6-004: who may reach what is re-read on a timer, so a member who is
+    // removed or suspended stops being served within one period and no
+    // deployment is restarted over it. Unconditional for the reconciler's
+    // reason: every deployment has members.
+    workers.push(Arc::new(crate::workers::AccessRefresh {
+        access: rt.access.clone(),
+        token_secret: rt.token_secret,
+        delegations: rt.delegations.clone(),
+        credentials: rt.credentials.clone(),
+        bus: Some(rt.pg_bus.clone()),
+        every: crate::workers::AccessRefresh::period_from_env(),
+    }));
+
+    // A second replica learns of a logout, and of every session ended, by
+    // re-reading the deny list. The list answers from memory, so without
+    // this it changes only on restart. Present when authentication is: that
+    // is when there is a list to read.
+    if let Some(store) = rt
+        .platform
+        .auth
+        .as_ref()
+        .and_then(|a| a.session_store.clone())
+    {
+        workers.push(Arc::new(crate::workers::SessionsRefresh {
+            store,
+            renewals: rt
+                .platform
+                .auth
+                .as_ref()
+                .and_then(|a| a.remember.as_ref())
+                .map(|r| r.store.clone()),
+            policies: rt.platform.auth.as_ref().and_then(|a| a.policy.clone()),
+            every: crate::workers::SessionsRefresh::period_from_env(),
+        }));
+    } else {
+        disabled.push((
+            "sessions.refresh".into(),
+            "no authentication method is configured, so there is no deny list to re-read".into(),
+        ));
+    }
+
+    // A second replica learns of a level a tenant's owner set by re-reading
+    // it. The door answers from memory, so without this it changes only on
+    // restart.
+    // 27ar: every replica reloads its pause register on the access refresh
+    // period, the ceiling for a missed announcement.
+    workers.push(Arc::new(crate::workers::PauseRefresh {
+        spaces: rt.spaces.clone(),
+        every: crate::workers::AccessRefresh::period_from_env(),
+    }));
+
+    workers.push(Arc::new(crate::workers::SecondStepLevelsRefresh {
+        levels: rt.second_levels.clone(),
+        every: crate::workers::AccessRefresh::period_from_env(),
+    }));
+
+    // A tenant's own CORS origins, set on another replica, reach this one
+    // on the same period.
+    if rt.tenant_origins.max() > 0 {
+        workers.push(Arc::new(crate::workers::TenantOriginsRefresh {
+            origins: rt.tenant_origins.clone(),
+            every: crate::workers::AccessRefresh::period_from_env(),
+        }));
+    }
+
+    // The mail outbox, drained. Present when the app developer configured a
+    // channel (`plan-auth-federated.md` §7.6); off by default.
+    match &rt.mail {
+        Some(channel) => workers.push(Arc::new(crate::mail::MailSend {
+            mailer: channel.mailer.clone(),
+            composers: Arc::new(crate::mail::boot_composers(
+                rt.platform.auth.as_ref().and_then(|a| {
+                    a.email
+                        .clone()
+                        .or_else(|| a.contact().and_then(|c| c.codes().cloned()))
+                }),
+            )),
+            policy: channel.policy.clone(),
+        })),
+        None => disabled.push((
+            crate::mail::WORKER_NAME.into(),
+            "ORDO_MAIL_KIND is not set, so the deployment sends no mail".into(),
+        )),
+    }
+
+    // The open-ceremony table, swept of what expired. Present when
+    // authentication is: that is when the table has a writer.
+    match rt.platform.auth.as_ref().and_then(|a| a.ceremonies.clone()) {
+        Some(store) => workers.push(Arc::new(crate::workers::CeremonySweep {
+            store,
+            email: rt
+                .platform
+                .auth
+                .as_ref()
+                .and_then(|a| {
+                    a.email
+                        .clone()
+                        .or_else(|| a.contact().and_then(|c| c.codes().cloned()))
+                })
+                .map(|e| e.store()),
+            every: Duration::from_secs(crate::workers::CeremonySweep::DEFAULT_SECS),
+        })),
+        None => disabled.push((
+            "auth.ceremony.sweep".into(),
+            "no authentication method is configured, so no ceremony is ever open".into(),
+        )),
+    }
+
+    // The end of a recovery's contest window: the passkeys it retired are
+    // removed, their public keys with them. Present when recovery is.
+    match rt
+        .platform
+        .auth
+        .as_ref()
+        .filter(|a| a.recovery().is_some() && a.passkey.is_some())
+    {
+        Some(auth) => workers.push(Arc::new(crate::workers::RecoverySweep {
+            auth: auth.clone(),
+            every: Duration::from_secs(crate::workers::RecoverySweep::DEFAULT_SECS),
+        })),
+        None => disabled.push((
+            "auth.recovery.sweep".into(),
+            "no passkey authentication is configured, so no recovery retires a passkey".into(),
+        )),
+    }
+
+    // 2026-10-06: a deleted account's data, removed when the app developer
+    // said so. The worker follows the setting in force (ask 12): under
+    // `<n>d` it removes accounts past `deleted_at + n days`; under `now` its
+    // boot pass removes everyone still waiting (the request removes at
+    // once); under `never` nothing is ever due, so it is not started.
+    match crate::account_removal::Removal::from_env() {
+        Ok(
+            removal @ (crate::account_removal::Removal::AfterDays(_)
+            | crate::account_removal::Removal::Now),
+        ) => {
+            workers.push(Arc::new(crate::account_removal::AccountRemovalSweep {
+                stream: rt.access.recorder.clone(),
+                every: Duration::from_secs(
+                    crate::account_removal::AccountRemovalSweep::DEFAULT_SECS,
+                ),
+                removal,
+            }));
+        }
+        Ok(_) => disabled.push((
+            crate::account_removal::AccountRemovalSweep::NAME.into(),
+            "ORDO_ACCOUNT_REMOVAL is `never`, so no deleted account is removed".into(),
+        )),
+        Err(detail) => {
+            return Err(BootRefusal::Invalid {
+                var: crate::account_removal::REMOVAL_ENV,
+                detail,
+            })
+        }
+    }
+
+    // E4: the sweep of registrations no tenant admitted. On by default, at
+    // 90 days (owner, 2026-09-29); the variable overrides the lifetime and
+    // the census names the value in use.
+    match crate::registrations::ttl_from_env() {
+        // The sweep reads `$principal`, which boot creates only when an
+        // authentication method is configured. Without one there is no
+        // directory to sweep, the same condition `auth.recovery.sweep` and
+        // `auth.ceremony.sweep` wait on.
+        Ok(_) if rt.platform.auth.is_none() => disabled.push((
+            crate::registrations::RegistrationSweep::NAME.into(),
+            "no authentication method is configured, so there is no identity directory to sweep"
+                .into(),
+        )),
+        Ok(ttl_secs) => {
+            println!(
+                "  registrations {}",
+                crate::registrations::describe_ttl(ttl_secs)
+            );
+            // A guest's own lifetime, when the deployment set one. Read
+            // again here; `auth_from_env` already refused a bad value.
+            let guest_ttl_secs =
+                crate::auth::guest::GuestConfig::from_vars(&|k: &str| std::env::var(k).ok())
+                    .ok()
+                    .and_then(|g| g.ttl_secs);
+            if let Some(g) = guest_ttl_secs {
+                println!("  registrations: a guest that claimed nothing is kept {g}s");
+            }
+            let every = crate::registrations::RegistrationSweep::period_for(
+                guest_ttl_secs.map_or(ttl_secs, |g| g.min(ttl_secs)),
+            );
+            workers.push(Arc::new(crate::registrations::RegistrationSweep {
+                pools: rt.spaces.pools().clone(),
+                stream: rt.access.recorder.clone(),
+                ttl_secs,
+                guest_ttl_secs,
+                every,
+            }));
+        }
+        Err(detail) => {
+            return Err(BootRefusal::Invalid {
+                var: "ORDO_AUTH_REGISTRATION_TTL_SECS",
+                detail,
+            })
+        }
+    }
+
+    // Backend functions: runs and their logs are kept
+    // `ORDO_FN_RUN_RETENTION_DAYS` days, 14 by default (plan §10). Always
+    // started: a version switch may add a function with no restart, and a
+    // pass over a deployment with no `$fnruns` does nothing.
+    match crate::fn_runs::retention_from_env() {
+        Ok(keep_days) => workers.push(Arc::new(crate::fn_runs::FnRunSweep {
+            keep_days,
+            every: Duration::from_secs(crate::fn_runs::FnRunSweep::DEFAULT_SECS),
+        })),
+        Err(detail) => {
+            return Err(BootRefusal::Invalid {
+                var: crate::fn_runs::RETENTION_ENV,
+                detail,
+            })
+        }
+    }
+
+    // A deployment whose routines follow the program runs every trigger
+    // worker, idle while the active version declares none, so a version
+    // switch that adds a routine starts it with no restart.
+    let follows = rt.routines.follows_program();
+    if listeners.is_empty() && !follows {
+        for w in ["triggers.drain", "triggers.batch"] {
+            disabled.push((
+                w.into(),
+                "the program declares no routine woken by a change".into(),
+            ));
+        }
+    } else {
+        // The cursor first: `register_listener` pins the pruning floor, and
+        // a listener that drained before it registered would be a listener
+        // whose at-least-once guarantee starts at whatever the floor
+        // happened to be.
+        let now = now_secs();
+        match &rt.triggers.tenants {
+            // The program's routines: every tenant known now gets a cursor
+            // at the head of its chain, before the door opens.
+            Some(tenants) => {
+                for space in tenants.list(&rt.pool).await {
+                    let pool = match tenants.spaces.pool_of(&space).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("triggers: tenant {space} not reached at boot: {e}");
+                            continue;
+                        }
+                    };
+                    tenants
+                        .register(&pool, &space, &listeners, true, now)
+                        .await
+                        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+                }
+            }
+            None => {
+                for l in listeners.iter() {
+                    ordo_exec::triggers::register_listener(
+                        &rt.pool,
+                        &ordo_commandlog::SpaceId(rt.space.0.clone()),
+                        l,
+                        0,
+                        now,
+                    )
+                    .await
+                    .map_err(|e| BootRefusal::Database(e.to_string()))?;
+                }
+            }
+        }
+        workers.push(Arc::new(TriggersDrain {
+            live: rt.routines.clone(),
+            store: ordo_exec::commandlog::PgStore::new(
+                rt.pool.clone(),
+                tokio::runtime::Handle::current(),
+            ),
+        }));
+        workers.push(Arc::new(TriggersBatch {
+            live: rt.routines.clone(),
+        }));
+    }
+
+    match &rt.triggers.handler {
+        Some(_) => {
+            crate::routines::ensure_tables(&rt.pool)
+                .await
+                .map_err(|e| BootRefusal::Database(e.to_string()))?;
+            workers.push(Arc::new(TriggersRunner {
+                live: rt.routines.clone(),
+            }))
+        }
+        None if follows => workers.push(Arc::new(TriggersRunner {
+            live: rt.routines.clone(),
+        })),
+        None => disabled.push((
+            "triggers.runner".into(),
+            "the program declares no routine (checklist 12a)".into(),
+        )),
+    }
+
+    if clock.is_empty() && !follows {
+        disabled.push((
+            "triggers.clock".into(),
+            "the program declares no clock routine".into(),
+        ));
+    } else {
+        if !clock.is_empty() {
+            ordo_exec::triggers::register_clock(&rt.pool, &clock, now_secs())
+                .await
+                .map_err(|e| BootRefusal::Database(e.to_string()))?;
+        }
+        workers.push(Arc::new(TriggersClock {
+            live: rt.routines.clone(),
+        }));
+    }
+
+    match &rt.checkpoint_signer {
+        Some(signer) => {
+            workers.push(Arc::new(CommandlogCheckpoint {
+                signer: signer.clone(),
+                policy: rt.checkpoint_policy,
+                witness: rt.witness.clone(),
+            }));
+            workers.push(Arc::new(CommandlogAttest {
+                signer: signer.clone(),
+                policy: rt.checkpoint_policy,
+            }));
+            // The delivery loop for what those two publish. Not started as
+            // its own `AttestDelivery` task: two loops over one outbox
+            // would claim against each other.
+            match crate::attestdrain::DeliveryConfig::from_env(ordo_commandlog::SpaceId(
+                rt.space.0.clone(),
+            )) {
+                Ok(cfg) => {
+                    ordo_exec::webhook::ensure_tables(&rt.pool)
+                        .await
+                        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+                    workers.push(Arc::new(AttestDeliver {
+                        cfg,
+                        health: Arc::new(crate::attestdrain::DeliveryHealth::default()),
+                    }));
+                }
+                // A malformed `ORDO_EGRESS_DENY_CIDRS` is an error, not a
+                // warning: a silently-dropped pod CIDR lets a sink reach
+                // the cluster's own service network.
+                Err(e) => {
+                    return Err(BootRefusal::Invalid {
+                        var: "ORDO_EGRESS_DENY_CIDRS",
+                        detail: e,
+                    })
+                }
+            }
+        }
+        None => {
+            for w in [
+                "commandlog.checkpoint",
+                "commandlog.attest",
+                "attest.deliver",
+            ] {
+                disabled.push((w.into(), "ORDO_CHECKPOINT_KEY is not set".into()));
+            }
+        }
+    }
+
+    // The security stream's **checkpoint** cadence, on its own schedule row.
+    // This is what makes `ordo verify`'s fourth check — nothing was removed
+    // from the end of the stream — reachable in a running deployment rather
+    // than only by an operator building a marker by hand. Registered
+    // independently of retention below, which is the whole point of the
+    // separation: see `workers::SecEventCheckpoint`.
+    match (rt.security_checkpoint, rt.secdrain.checkpointer()) {
+        (true, Some(checkpointer)) => workers.push(Arc::new(SecEventCheckpoint {
+            checkpointer,
+            tick: Duration::from_secs(60),
+        })),
+        (true, None) => disabled.push((
+            "secevent.checkpoint".into(),
+            rt.secdrain
+                .health()
+                .checkpoint_note()
+                .unwrap_or_else(|| "the security drain holds no checkpoint signer".into()),
+        )),
+        (false, _) => disabled.push((
+            "secevent.checkpoint".into(),
+            "there is no security checkpoint key (ORDO_SECURITY_CHECKPOINT_KEY, see the boot \
+             log), so nothing signs the head of any \
+             security stream and entries removed from the END of one are undetectable"
+                .into(),
+        )),
+    }
+
+    // Security-stream retention, on its own schedule row and only with the
+    // key a lawful cut point is signed with. The drain was started with
+    // `supervised_retention`, so this worker is the only thing that runs the
+    // pass; a key that is set and does not parse leaves the drain with no
+    // retainer, and the drain's own note says why.
+    match (rt.security_checkpoint, rt.secdrain.retainer()) {
+        (true, Some(retainer)) => workers.push(Arc::new(SecEventRetain {
+            retainer,
+            tick: Duration::from_secs(60),
+        })),
+        (true, None) => disabled.push((
+            "secevent.retain".into(),
+            rt.secdrain
+                .health()
+                .retention_note()
+                .unwrap_or_else(|| "the security drain holds no retention signer".into()),
+        )),
+        (false, _) => disabled.push((
+            "secevent.retain".into(),
+            "there is no security checkpoint key: ORDO_SECURITY_CHECKPOINT_KEY does not parse, \
+             or the one made at first boot could not be opened (see the boot log)"
+                .into(),
+        )),
+    }
+
+    // `secevent.drain` is in the census and is not a supervised worker.
+    //
+    // §3.4 asks for it to be wrapped in the `Worker` shape, and it is
+    // reported here instead, because adopting it would change three things
+    // the drain guarantees and the plan says R3 must not change:
+    //
+    // - **It starts before the door and outlives the supervisor.** The
+    //   drain starts in `assemble`, so a denial recorded by the first
+    //   request is already headed for the database, and it flushes at §1.5
+    //   step 4, after the workers have stopped. A supervised worker starts
+    //   in `serve` and stops at step 3.
+    // - **Its final flush is fallible and reported.** `shutdown()` returns
+    //   what it wrote or the fault; `on_shutdown` runs inside the
+    //   supervisor's grace and its error is a log line.
+    // - **It must never be quarantined.** A supervised worker stops after
+    //   ten consecutive failures. The drain failing ten times is a database
+    //   outage, and stopping it then would turn a bounded, declared loss
+    //   (the outbox bound, `EventsDropped`) into an unbounded silent one.
+    //   The drain already has its own answer to a failing store:
+    //   `failing_since` and `degraded` on `/health/deep`.
+    //
+    // So it appears as an `External`: in the census with `supervised:
+    // false`, beside its own counters.
+    let drain_health = rt.secdrain.health();
+    let external = vec![crate::supervisor::External {
+        name: "secevent.drain",
+        health: Arc::new(move || {
+            serde_json::json!({
+                "appended": drain_health.appended(),
+                "failures": drain_health.failures(),
+                "pruned": drain_health.pruned(),
+            })
+        }),
+    }];
+
+    // Pruning is the one worker whose failure mode is destructive rather
+    // than delayed, so it is one deliberate variable and it needs the
+    // verifying key: a prune verifies the cut point and the prefix it is
+    // about to destroy.
+    let prune_on = ordo_env::switch_on("ORDO_WORKER_PRUNE", false);
+    match (prune_on, prune_verifier()) {
+        (true, Some(verifier)) => workers.push(Arc::new(CommandlogPrune {
+            verifier,
+            policy: rt.checkpoint_policy,
+            period: Duration::from_secs(3600),
+        })),
+        (true, None) => disabled.push((
+            "commandlog.prune".into(),
+            "ORDO_WORKER_PRUNE is set but ORDO_CHECKPOINT_KEY_ID / \
+             ORDO_CHECKPOINT_PUBKEY are not — a prune verifies what it destroys"
+                .into(),
+        )),
+        (false, _) => disabled.push((
+            "commandlog.prune".into(),
+            "ORDO_WORKER_PRUNE is not set (pruning stays an operator act)".into(),
+        )),
+    }
+
+    // K1: the re-seal worker, always registered. It idles on one indexed
+    // read per tick until `ordo keys rotate` or `ordo keys reseal` enqueues
+    // a pass, and it records completion in the space's own security
+    // stream, which is the recorder the door already drains into.
+    workers.push(Arc::new(KeysReseal::from_env(
+        Some(rt.access.recorder.clone()),
+        rt.stores.clone(),
+    )));
+
+    // 18p U8: the storage sweep, on the one deployment-wide cadence the
+    // owner ruled (D-S3, `ORDO_BLOB_GC_SECS`). It walks every database
+    // `rt.spaces` can reach and resolves each space's store through the
+    // same resolver the door writes through. Present when a store is: with
+    // no `ORDO_BLOB_STORE` there is nothing to collect from, and the census
+    // names the variable rather than leaving the worker out.
+    match &rt.stores {
+        Some(stores) => workers.push(Arc::new(BlobGc {
+            spaces: rt.spaces.clone(),
+            stores: stores.clone(),
+            policy: rt.checkpoint_policy,
+            period: BlobGc::period_from_env(),
+            stream: Some(rt.access.recorder.clone()),
+        })),
+        None => disabled.push((
+            "blob.gc".into(),
+            "ORDO_BLOB_STORE is not set, so there is no store to collect from".into(),
+        )),
+    }
+
+    // 17n M1b: `usage.flush` runs on every replica, gated on the ledger
+    // itself rather than on a variable of its own — a deployment that
+    // never turned on `ORDO_USAGE_LEDGER` has nothing to flush, and a
+    // second variable to keep in step with the first would just be a way
+    // for the two to disagree.
+    // 17n M1c: `usage.rollup` runs on the leader only, over every database
+    // `rt.spaces` can reach. Same gate as `usage.flush` above, for the same
+    // reason — there is nothing for either to do with the ledger off.
+    if rt.metrics.usage_enabled() {
+        workers.push(Arc::new(UsageFlush {
+            metrics: rt.metrics.clone(),
+            replica: rt.replica.clone(),
+            period: rt.usage_flush,
+            quotas: rt.quotas.clone(),
+        }));
+        workers.push(Arc::new(UsageRollup {
+            spaces: rt.spaces.clone(),
+            period: rt.usage_rollup,
+        }));
+    } else {
+        disabled.push(("usage.flush".into(), "ORDO_USAGE_LEDGER is off".into()));
+        disabled.push(("usage.rollup".into(), "ORDO_USAGE_LEDGER is off".into()));
+    }
+
+    // `ORDO_WORKERS` is the role switch `implementation.md`'s "one binary,
+    // role by config" names: a worker pod runs the same image with a subset
+    // and no traffic routed to it.
+    let allow = std::env::var("ORDO_WORKERS").ok().map(|s| {
+        s.split(',')
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+    });
+
+    // §3.4's per-worker tick overrides. Read here beside `ORDO_WORKERS` and
+    // `ORDO_WORKER_PRUNE`, and refused rather than defaulted when
+    // unreadable: a variable an operator set and the process ignored is
+    // worse than one it never read.
+    let ticks =
+        crate::supervisor::tick_overrides(workers.iter().map(|w| w.name())).map_err(|detail| {
+            BootRefusal::Invalid {
+                var: "ORDO_WORKER_<NAME>_TICK_MS",
+                detail,
+            }
+        })?;
+
+    crate::supervisor::Supervisor::start(
+        rt.pool.clone(),
+        rt.keys.clone(),
+        rt.deployment.clone(),
+        rt.metrics.clone(),
+        rt.space.clone(),
+        rt.pg.clone(),
+        Plan {
+            workers,
+            allow,
+            disabled,
+            external,
+            listeners: listeners.iter().map(|l| l.key()).collect(),
+            timing: crate::supervisor::Timing::default(),
+            ticks,
+        },
+    )
+    .await
+    .map(Arc::new)
+    .map_err(BootRefusal::Database)
+}
+
+/// The verifying key the prune worker checks its cut point with.
+fn prune_verifier() -> Option<ordo_commandlog::CheckpointVerifier> {
+    let id = std::env::var("ORDO_CHECKPOINT_KEY_ID").ok()?;
+    let hex = std::env::var("ORDO_CHECKPOINT_PUBKEY").ok()?;
+    ordo_commandlog::CheckpointVerifier::from_public_hex(id, &hex).ok()
+}

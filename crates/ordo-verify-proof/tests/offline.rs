@@ -45,6 +45,7 @@ fn the_verifier_cannot_reach_a_deployment() {
     for forbidden in [
         // A driver, a pool, a connection string.
         "ordo-exec",
+        "ordo-pool",
         "tokio-postgres",
         "postgres",
         "sqlx",

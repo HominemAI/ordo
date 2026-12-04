@@ -24,6 +24,7 @@
 //! back before the floor passes), which is precisely the input the sweep
 //! sees.
 
+use ordo_exec::CommandLogTx;
 use std::sync::Arc;
 use std::time::Duration;
 

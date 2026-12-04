@@ -4,6 +4,7 @@
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 mod support;
+use ordo_exec::SecurityLogTx;
 use ordo_identity::{AuthenticatorId, DirectoryStore, PrincipalId, PrincipalKind, Timestamp};
 use support::operator;
 

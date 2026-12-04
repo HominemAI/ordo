@@ -11,6 +11,7 @@
 
 use ordo_crypto::{KeyProvider as _, SpaceId};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
+use ordo_exec::CommandLogTx;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};

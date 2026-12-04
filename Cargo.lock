@@ -1519,6 +1519,7 @@ dependencies = [
  "ordo-env",
  "ordo-fault",
  "ordo-plan",
+ "ordo-pool",
  "ordo-schema",
  "ordo-secevent",
  "ordo-sema",
@@ -1686,6 +1687,23 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "ordo-pool"
+version = "0.5.1"
+dependencies = [
+ "getrandom 0.2.17",
+ "ordo-commandlog",
+ "ordo-crypto",
+ "ordo-env",
+ "ordo-fault",
+ "ordo-plan",
+ "ordo-schema",
+ "ordo-syntax",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

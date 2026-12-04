@@ -154,7 +154,7 @@ use ordo_sema::guard_filter_query;
 
 use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, APPEND_LOCK_NS};
 use crate::sealed::{self, Reader, Resolved};
-use crate::{sql_lit, OpClass, Pool, PoolError, TxConn};
+use crate::{sql_lit, CommandLogTx, OpClass, Pool, PoolError, SecurityLogTx, TxConn};
 
 // ── key custody, when the caller has any ─────────────────────────────────
 

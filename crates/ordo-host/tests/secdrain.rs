@@ -16,6 +16,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+use ordo_exec::SecurityLogTx;
 use std::sync::Arc;
 use std::time::Duration;
 

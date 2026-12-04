@@ -8,6 +8,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+use ordo_exec::CommandLogTx;
 use std::time::Duration;
 
 use ordo_commandlog::{

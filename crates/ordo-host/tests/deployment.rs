@@ -4,6 +4,7 @@
 //! actually mounted, a counter substrate the mandatory alerts can read, and
 //! an invalidation path that crosses nodes so `?live=1` can mean something.
 
+use ordo_exec::CommandLogTx;
 use std::sync::Arc;
 
 use ordo_conformance::{Fixture, Pg};

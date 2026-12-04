@@ -30,36 +30,11 @@
 //! (`ordo_host::dual_writes`): SQL over the row's own columns, never SQL
 //! from a person. One overlay per (version, step) is shared by every tenant
 //! in that move ([`MoveOverlay`] behind an `Arc`); a handle carries it
-//! ([`crate::Pool::with_overlay`]).
+//! ([`PoolOverlay::with_overlay`]).
 
 use crate::{sql_lit, PoolError, TxConn};
 
-/// **`$renames`**: the field renames a database is in the middle of
-/// (increment 11a). A rename's step writes its row in the transaction that
-/// adds the new column, after `LOCK TABLE "$renames" IN EXCLUSIVE MODE`.
-/// Every write locks and reads the table first ([`renames_in`]), and keeps
-/// both columns current
-/// ([`MoveOverlay::for_renames`]).
-///
-/// Why a write can never miss a rename: the write's `ROW SHARE` lock is
-/// taken before its snapshot, and the rename's `EXCLUSIVE` lock conflicts
-/// with it.
-/// A write that read the table before the rename holds its lock to its
-/// commit, so the rename's new column is added after that row exists, and
-/// the rename's copy reaches it. A write after the rename reads its row.
-/// No node needs to have read anything: the database says.
-///
-/// A row leaves when the rename is reversed, or when its old column is
-/// orphaned at a soak's close.
-pub const RENAMES_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$renames\" ( \
-  \"entity\" text NOT NULL, \
-  \"from\" text NOT NULL, \
-  \"field\" text NOT NULL, \
-  \"column\" text NOT NULL, \
-  \"version\" text NOT NULL, \
-  PRIMARY KEY (\"entity\", \"from\") \
-)";
+pub use ordo_pool::platform_ddl::RENAMES_DDL;
 
 /// One row of `$renames`: `entity.from` renamed to `entity.field`, whose
 /// column is `column`. `from` is also the old column.
@@ -945,34 +920,7 @@ pub async fn take_turn(tx: &TxConn) -> Result<(), PoolError> {
     Ok(())
 }
 
-/// **`$fills`**: the fills a shared database is in the middle of
-/// (increment 11b part 4). A move on the deployment's own database that
-/// fills a field (B2, a new required field; B5, an optional field made
-/// required) records each fill here, under `"$renames"` in `EXCLUSIVE`
-/// mode, before its copy starts. Every write already holds `"$renames"` in
-/// `ROW SHARE` mode from its first statement, reads this table under the
-/// same fence ([`fills_in`]), and, while its version does not require the
-/// field, sets the column by the fill's mapping on every row it wrote
-/// ([`MoveOverlay::for_database`]). So every space there, whatever version
-/// it serves, keeps the new column current, as `$renames` keeps a rename's.
-///
-/// - `sql`: what the column is set to, over the row's own columns (a B5
-///   fill keeps what the row holds: `coalesce`).
-/// - `from`, `to`: the step's versions, named when a write breaks `to`'s
-///   `required`.
-///
-/// The row leaves when the step's soaks there close together, after its
-/// `NOT NULL` lands.
-pub const FILLS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$fills\" ( \
-  \"entity\" text NOT NULL, \
-  \"field\" text NOT NULL, \
-  \"column\" text NOT NULL, \
-  \"sql\" text NOT NULL, \
-  \"from\" text NOT NULL, \
-  \"to\" text NOT NULL, \
-  PRIMARY KEY (\"entity\", \"field\") \
-)";
+pub use ordo_pool::platform_ddl::FILLS_DDL;
 
 /// The columns a split or a merge (increment 15b) adds to `$fills`, on a
 /// table made before them: `required`, whether a write must leave the
@@ -1029,28 +977,7 @@ pub async fn fills_in(tx: &TxConn) -> Result<Vec<Fill>, PoolError> {
         .collect())
 }
 
-/// **`$held`**: the checks a new version adds that a shared database holds
-/// to its close (increment 11b, `plan-backfill-dual-writes.md` §4). A move
-/// on a database several spaces share records each one here, under
-/// `"$renames"` in `EXCLUSIVE` mode, before its expand, as a fill records
-/// itself ([`FILLS_DDL`]). Every write there reads it under the same fence
-/// ([`held_in`]), so a space still on the version before is held to the
-/// check on each row it writes, and refused by name, rather than leaving a
-/// row the close would refuse. The row leaves when the check lands.
-///
-/// `holds` is SQL over the row's own columns in `"<entity>"`; `rule` and
-/// `field` are the words a refusal uses.
-pub const HELD_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$held\" ( \
-  \"entity\" text NOT NULL, \
-  \"name\" text NOT NULL, \
-  \"holds\" text NOT NULL, \
-  \"field\" text NOT NULL, \
-  \"rule\" text NOT NULL, \
-  \"from\" text NOT NULL, \
-  \"to\" text NOT NULL, \
-  PRIMARY KEY (\"entity\", \"name\") \
-)";
+pub use ordo_pool::platform_ddl::HELD_DDL;
 
 /// One row of `$held`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1090,52 +1017,7 @@ pub async fn held_in(tx: &TxConn) -> Result<Vec<HeldCheck>, PoolError> {
         .collect())
 }
 
-/// **`$seals`**: the sealed backfills a database is in the middle of
-/// (increment 13): a field being sealed (B7), or a sealed field gaining its
-/// blind index (B8). Recorded the way a rename is ([`RENAMES_DDL`]): the
-/// step's expand takes `"$renames"` in `EXCLUSIVE` mode, adds the column
-/// the worker fills, and writes the row here, in one transaction. Every
-/// write already holds `"$renames"` in `ROW SHARE` mode from its first
-/// statement, so it reads this table under the same fence
-/// ([`seals_in`]) and fills the column for every row it wrote
-/// ([`apply_seals`]), in its own transaction, with its own key custody.
-///
-/// - `kind` `seal`: `target` (a `bytea` beside the plaintext) holds the
-///   row's `source` (the plaintext column) sealed at its row. Written by a
-///   version that declares the field plaintext.
-/// - `kind` `index`: `target` (`<field>$bidx`) holds the blind index of the
-///   value sealed in `source`. Written by a version that declares the field
-///   sealed and not indexed.
-/// - `kind` `reindex` (B10): `target` (`<field>$bidx$next`) holds the blind
-///   index of the value sealed in `source` under the coming normalization.
-///   Written by every version that declares the field sealed: the one
-///   before computes its own index under the normalization it declares.
-///
-/// `normalize` is the normalization an `index` or `reindex` target is
-/// computed under (`lower`, or empty for none). Null on a row recorded
-/// before the column existed: the writer's own declaration is used then.
-/// [`SEALS_NORMALIZE_DDL`] adds it to a table made before it.
-///
-/// - `kind` `kept` (B10 after its end): `target` (`<field>$bidx$prev`)
-///   holds the index under the normalization the row records, the one the
-///   step replaced; `live` the one the field's own index is under. Written
-///   by every sealed writer until the column is pruned; a rollback trades
-///   it back in.
-///
-/// The row leaves in the transaction that lands the step's end (the
-/// plaintext dropped, or the index made `NOT NULL`), under the same
-/// exclusive lock.
-pub const SEALS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$seals\" ( \
-  \"entity\" text NOT NULL, \
-  \"field\" text NOT NULL, \
-  \"kind\" text NOT NULL, \
-  \"source\" text NOT NULL, \
-  \"target\" text NOT NULL, \
-  \"version\" text NOT NULL, \
-  \"normalize\" text NULL, \
-  PRIMARY KEY (\"entity\", \"field\", \"kind\") \
-)";
+pub use ordo_pool::platform_ddl::SEALS_DDL;
 
 /// The `normalize` column of [`SEALS_DDL`], on a table made before it.
 pub const SEALS_NORMALIZE_DDL: &str =
@@ -2202,6 +2084,32 @@ async fn guarded_rows(
 
 fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// A pool handle's move overlay, typed.
+///
+/// The handle is `ordo_pool`'s and carries the overlay untyped, because a
+/// [`MoveOverlay`] is worked out from the schema, a layer the pool does not
+/// reach (2026-12-04). This is the only way in and out, so the value in the
+/// slot is always a `MoveOverlay`. Callers bring it into scope
+/// (`use ordo_exec::PoolOverlay`).
+pub trait PoolOverlay {
+    /// The same handle, with its writes running `overlay` (increment 11a):
+    /// the extra columns and guards of a tenant moving between versions.
+    fn with_overlay(&self, overlay: Option<std::sync::Arc<MoveOverlay>>) -> crate::Pool;
+    /// The move overlay this handle's writes run, if any.
+    fn overlay(&self) -> Option<&MoveOverlay>;
+}
+
+impl PoolOverlay for crate::Pool {
+    fn with_overlay(&self, overlay: Option<std::sync::Arc<MoveOverlay>>) -> crate::Pool {
+        self.with_overlay_any(overlay.map(|o| o as std::sync::Arc<dyn std::any::Any + Send + Sync>))
+    }
+
+    fn overlay(&self) -> Option<&MoveOverlay> {
+        self.overlay_any()
+            .and_then(|o| o.downcast_ref::<MoveOverlay>())
+    }
 }
 
 #[cfg(test)]

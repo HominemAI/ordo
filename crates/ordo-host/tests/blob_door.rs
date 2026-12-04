@@ -52,6 +52,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+use ordo_exec::CommandLogTx;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

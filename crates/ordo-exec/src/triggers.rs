@@ -55,51 +55,9 @@ use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Sched
 
 use ordo_conformance::write::WriteDb;
 
-use crate::{prune, sql_lit, Pool, PoolError, TxConn};
+use crate::{prune, sql_lit, Pool, PoolError, SecurityLogTx, TxConn};
 
-/// The batch, run and dead-letter tables.
-///
-/// Applied at startup alongside the rest, and for the reason `jobs.rs` gives
-/// at length: `CREATE TABLE IF NOT EXISTS` takes a lock even when it does
-/// nothing, so DDL inside an open transaction blocks every other transaction
-/// running the same guard.
-///
-/// `$triggerruns` is the idempotence record, and its primary key is the
-/// whole of §7's rule: "a run is keyed by **batch id × routine version** — a
-/// debounced batch is one identity; redelivery is a no-op". `ON CONFLICT DO
-/// NOTHING` on that key is what makes redelivery a no-op, and it is the
-/// database enforcing it rather than a read-then-write a race could straddle.
-pub const TRIGGERS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$triggerbatches\" ( \
-  \"space\" text NOT NULL, \
-  \"listener\" text NOT NULL, \
-  \"batch\" text NOT NULL, \
-  \"first_at\" bigint NOT NULL, \
-  \"last_at\" bigint NOT NULL, \
-  \"ids\" text NOT NULL, \
-  \"events\" text NOT NULL, \
-  PRIMARY KEY (\"space\", \"listener\") \
-); \
-CREATE TABLE IF NOT EXISTS \"$triggerruns\" ( \
-  \"space\" text NOT NULL, \
-  \"run_key\" text NOT NULL, \
-  \"listener\" text NOT NULL, \
-  \"payload\" text NOT NULL, \
-  \"attempts\" int NOT NULL DEFAULT 0, \
-  \"next_attempt\" bigint NOT NULL DEFAULT 0, \
-  \"claimed\" boolean NOT NULL DEFAULT false, \
-  PRIMARY KEY (\"space\", \"run_key\") \
-); \
-CREATE TABLE IF NOT EXISTS \"$deadletters\" ( \
-  \"space\" text NOT NULL, \
-  \"run_key\" text NOT NULL, \
-  \"listener\" text NOT NULL, \
-  \"payload\" text NOT NULL, \
-  \"attempts\" int NOT NULL, \
-  \"at\" bigint NOT NULL, \
-  \"reason\" text NOT NULL, \
-  PRIMARY KEY (\"space\", \"run_key\") \
-)";
+pub use ordo_pool::platform_ddl::TRIGGERS_DDL;
 
 // ── event derivation ─────────────────────────────────────────────────────
 

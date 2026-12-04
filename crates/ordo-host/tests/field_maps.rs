@@ -27,6 +27,7 @@
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 use ordo_conformance::Pg;
+use ordo_exec::PoolOverlay;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::dual_writes::{self, MoveContext};
 use ordo_host::evolve::{self, EvolveRefusal};

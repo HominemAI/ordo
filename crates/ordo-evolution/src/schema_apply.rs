@@ -79,6 +79,7 @@
 //! rows is refused with its statement carried, until §3.7's index built
 //! `CONCURRENTLY` and attached with `USING INDEX` is built.
 
+use ordo_exec::SecurityLogTx;
 use std::collections::{BTreeMap, BTreeSet};
 
 use std::time::Duration;

@@ -17,6 +17,7 @@
 //! - **revert** round-trips a write — the row back to its prior value, and
 //!   the revert itself in the chain as new history rather than as a hole.
 
+use ordo_exec::{CommandLogTx, SecurityLogTx};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

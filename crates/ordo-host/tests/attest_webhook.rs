@@ -17,6 +17,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+use ordo_exec::CommandLogTx;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;

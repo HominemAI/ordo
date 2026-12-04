@@ -2,7 +2,7 @@
 //! a masked, sealed tenant from another deployment, makes a tenant here and
 //! lands its version through the promotion gate, and the door's clone ops.
 //! What a clone is (its settings, keys, masking, the clone out and the
-//! `$clones` registry) is `crate::evolution::clones`.
+//! `$clones` registry) is `ordo_evolution::clones`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use ordo_exec::{sql_lit, Pool};
 use serde_json::{json, Value};
 
 use crate::environments::Environments;
-use crate::evolution::clones::{
+use ordo_evolution::clones::{
     aad, clone_out, clones, default_name, ensure_clones, find_tenant, own_key, reason_of,
     set_recipient, set_setting, settings, version_refusal, CloneAccess, CloneOut, CloneRecord,
     CloneRefusal, MaskReport, CLONES, CLONE_IN, CLONE_KEY, CLONE_OUT, CLONE_PRINCIPAL_PREFIX,

@@ -2,7 +2,7 @@
 //! step before and land it here, and a version that comes down with a
 //! staging clone (`plan-versions.md` §3.4). Both read the version from
 //! another deployment's door, check it, compile it and run the apply. The
-//! gate's refusals and its record are `crate::evolution::promotion`.
+//! gate's refusals and its record are `ordo_evolution::promotion`.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +12,7 @@ use ordo_exec::Pool;
 use crate::apply_op::{self, CodeFiles};
 use crate::apply_refused::ApplyRefused;
 use crate::environments::{self as envs_mod, Environment, EnvironmentRefusal, Environments};
-use crate::evolution::promotion::{
+use ordo_evolution::promotion::{
     record, Promotion, PromotionRefusal, SourceCredential, Via, CLONE_OP_LABEL, DDL, OP_LABEL,
 };
 use crate::schema_apply::Program;

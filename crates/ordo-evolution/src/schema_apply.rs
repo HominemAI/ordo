@@ -437,9 +437,9 @@ async fn name_version_with(
     }
     // **Numbers rise on main's line alone.** A version stored only for a dev
     // branch and never activated does not count, so a branch at 0.5.x never
-    // refuses main's 0.4.0 (`crate::evolution::branches`, owner 2026-11-24).
+    // refuses main's 0.4.0 (`crate::branches`, owner 2026-11-24).
     let mains = if rising {
-        crate::evolution::branches::main_declared_versions(pool)
+        crate::branches::main_declared_versions(pool)
             .await
             .map_err(|e| NameRefusal::Registry(e.to_string()))?
     } else {

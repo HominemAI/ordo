@@ -1,0 +1,46 @@
+[package]
+name = "ordo-evolution"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Evolution: how a deployment moves from one program version to the next.
+# It was `ordo_host::evolution` until 2026-12-03, the second unit split out
+# of `ordo-host` (`docs/plan-host-split.md`, "Evolution"). It must never
+# depend on `ordo-host`; what it needs of the running node comes through
+# `deployment_ops::ServingNode`, which the host implements.
+
+[package.metadata.ordo]
+layer = "service"
+
+[dependencies]
+async-trait = "0.1.92"
+# A staging clone travels as base64 inside the door's JSON (`clones.rs`).
+base64 = "0.22"
+ed25519-dalek = "3"
+futures = "0.3"
+getrandom = "0.2"
+ordo-api = { path = "../ordo-api" }
+ordo-blob = { path = "../ordo-blob" }
+ordo-commandlog = { path = "../ordo-commandlog" }
+ordo-conformance = { path = "../ordo-conformance" }
+ordo-crypto = { path = "../ordo-crypto" }
+ordo-env = { path = "../ordo-env" }
+ordo-exec = { path = "../ordo-exec" }
+ordo-fault = { path = "../ordo-fault" }
+ordo-identity = { path = "../ordo-identity" }
+ordo-mail = { path = "../ordo-mail" }
+ordo-plan = { path = "../ordo-plan" }
+ordo-schema = { path = "../ordo-schema" }
+ordo-secevent = { path = "../ordo-secevent" }
+ordo-sema = { path = "../ordo-sema" }
+ordo-syntax = { path = "../ordo-syntax" }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+
+[lints]
+workspace = true

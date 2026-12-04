@@ -542,7 +542,7 @@ pub async fn fail(pool: &Pool, id: &str, note: &str, at: u64) -> Result<(), Pool
 }
 
 /// **A built tenant given up by an explicit command** (a dev branch's
-/// delete, `crate::evolution::branches`): `active` or `paused` to `failed`, with why,
+/// delete, `crate::branches`): `active` or `paused` to `failed`, with why,
 /// so `std.space.reap` releases what it holds. Answers whether a row moved.
 /// Never called for a tenant a person was given: deleting one of those is
 /// `std.space.delete`, the owner's erasure.

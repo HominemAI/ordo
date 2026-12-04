@@ -1017,6 +1017,24 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
     reserve race in `provision_own` and `start_own` (2), the
     enrolment-record shape (3).
 
+13. Tenant lifecycle is tidied, moves only (2026-12-04). The 8 op
+    files are the folder `tenant_ops/` (`create`, `provision`,
+    `exit_ops`, `release_ops`, `release_check`, `reap_op`,
+    `tenant_forward`, `tenant_setup`); old paths resolve through
+    `lib.rs`. The 4 store-like files went down, no new interface:
+    - `tenant_origins`, `tenant_identities`, `identity_removal`: whole,
+      to `ordo-signin` (they need `enrolment`; evolution sits below
+      sign-in).
+    - `registrations`: the sweep and table checks to `ordo-signin`; the
+      worker stays as `registrations_ops.rs` (83 lines).
+    - `tenant_erased`: `Finisher` to `ordo-evolution` beside `tenants`;
+      the worker stays as `tenant_erased_ops.rs` (51 lines).
+    Host `src` is 78,771 lines. Cost: `tenant_identities` had its own
+    short list of host tests; as a sign-in file its change now runs all
+    of them. Left duplicated: `table_exists` is open-coded in
+    `ordo-exec/src/bucket.rs` and `ordo-host/tests/apply_everywhere.rs`.
+    A crate `ordo-tenants` is not made; that is the owner's call.
+
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured
 again on the release PR. `ordo-exec` depends on 11 workspace crates, the

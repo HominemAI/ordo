@@ -44,13 +44,26 @@
 
 use std::path::Path;
 
+/// The runtime's source: `src/runtime.rs` and every file under
+/// `src/runtime/`, in name order, joined.
 fn runtime_source() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime.rs");
-    let body = std::fs::read_to_string(&path).expect("the runtime's source");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = vec![src.join("runtime.rs")];
+    let mut parts: Vec<_> = std::fs::read_dir(src.join("runtime"))
+        .expect("the runtime's submodules")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    parts.sort();
+    paths.extend(parts);
+    let mut body = String::new();
+    for path in &paths {
+        body.push_str(&std::fs::read_to_string(path).expect("the runtime's source"));
+        body.push('\n');
+    }
     assert!(
         body.len() > 50_000,
-        "the scan is reading the wrong file: {} is {} bytes",
-        path.display(),
+        "the scan is reading the wrong files: {paths:?} are {} bytes",
         body.len()
     );
     body

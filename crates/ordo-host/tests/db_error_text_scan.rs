@@ -77,8 +77,8 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     // `with_password_hint` adds a remedy to a boot or log line and decides
     // nothing. One of the cases it hints on, the driver's "password
     // missing", has no SQLSTATE to read.
-    ("ordo-host/src/runtime.rs", "28P01", 1),
-    ("ordo-host/src/runtime.rs", "28000", 1),
+    ("ordo-host/src/runtime/custody.rs", "28P01", 1),
+    ("ordo-host/src/runtime/custody.rs", "28000", 1),
 ];
 
 fn sources() -> Vec<(String, String)> {

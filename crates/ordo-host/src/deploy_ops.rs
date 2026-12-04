@@ -1807,7 +1807,7 @@ pub async fn execute(
                     credential: &credential,
                     reason: &reason,
                     activate,
-                    peers: ops.peer_client.get().map(|c| c.as_ref()),
+                    peers: crate::peer_client::of(ops),
                 },
                 caller,
                 ordo_exec::clock::now_secs(),

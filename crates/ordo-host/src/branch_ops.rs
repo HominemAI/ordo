@@ -161,7 +161,7 @@ pub async fn apply(
         BRANCH_OP_LABEL,
         false,
         provenance,
-        ops.peer_client.get().map(|c| c.as_ref()),
+        crate::peer_client::of(ops),
     )
     .await
     .map_err(BranchRefusal::Apply)?;

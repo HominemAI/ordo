@@ -83,7 +83,11 @@ pub struct DeploymentOps {
     /// runtime: a program's `peer` blocks are checked against each holder
     /// with it. Unset, a program with a `peer` block is refused naming the
     /// settings.
-    pub peer_client: std::sync::OnceLock<Arc<crate::peer_client::PeerClient>>,
+    ///
+    /// Carried, never read here: the client is the host's, a layer above.
+    /// The host puts it in and takes it out by its type
+    /// (`ordo_host::peer_client::{give, of}`).
+    pub peer_client: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl DeploymentOps {

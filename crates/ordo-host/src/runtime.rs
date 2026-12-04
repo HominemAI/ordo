@@ -5316,7 +5316,7 @@ async fn assemble_program(
                     .with_directory(peer_ops.pool.clone()),
                 ));
                 if let Some(apply) = &apply_for_backfills {
-                    let _ = apply.peer_client.set(client);
+                    crate::peer_client::give(apply, client);
                 }
             }
             Err(e) => eprintln!(

@@ -737,7 +737,7 @@ impl CloneOps {
                         token: text(bound, "fromToken").unwrap_or_default(),
                         name: text(bound, "name"),
                         reason,
-                        peers: ops.peer_client.get().map(|c| c.as_ref()),
+                        peers: crate::peer_client::of(ops),
                     },
                     caller,
                     now,

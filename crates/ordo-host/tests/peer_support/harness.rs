@@ -677,7 +677,7 @@ impl Consumer {
         };
         let client = node(ids, holder, handle, &pool, &now).await;
         let apply = DeploymentOps::new(pool.clone(), Arc::new(SinglePool::new(pool.clone())), HOME);
-        let _ = apply.peer_client.set(client.clone());
+        ordo_host::peer_client::give(&apply, client.clone());
         let peer = PeerOps::new(pool.clone(), HOME, now);
         let _ = peer.client.set(client.clone());
         Consumer {

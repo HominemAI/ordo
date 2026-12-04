@@ -1799,7 +1799,7 @@ pub async fn peer_key_note(ops: &DeploymentOps, source: &str) -> Option<String> 
     if program.schema.peer_uses.is_empty() && program.schema.peers.is_empty() {
         return None;
     }
-    let client = ops.peer_client.get()?;
+    let client = crate::peer_client::of(ops)?;
     Some(match client.key_state().await {
         Ok(state) => state.line(),
         Err(e) => {
@@ -1820,7 +1820,7 @@ pub async fn check_peers(
     let Ok(program) = Program::compile(source) else {
         return Ok(Vec::new());
     };
-    check_peer_blocks(ops.peer_client.get().map(|c| c.as_ref()), &program, record).await
+    check_peer_blocks(crate::peer_client::of(ops), &program, record).await
 }
 
 /// `std.deployment.apply`.
@@ -1875,7 +1875,7 @@ pub async fn apply(
         APPLY_OP_LABEL,
         activate,
         &provenance,
-        ops.peer_client.get().map(|c| c.as_ref()),
+        crate::peer_client::of(ops),
     )
     .await
     {

@@ -1333,6 +1333,18 @@ async fn send(
     }
 }
 
+/// Hand `ops` this deployment's client. The context carries it without
+/// naming its type, because the context lives a layer below. A second
+/// call changes nothing.
+pub fn give(ops: &crate::deployment_ops::DeploymentOps, client: std::sync::Arc<PeerClient>) {
+    let _ = ops.peer_client.set(client);
+}
+
+/// The client `ops` was given ([`give`]), or `None`.
+pub fn of(ops: &crate::deployment_ops::DeploymentOps) -> Option<&PeerClient> {
+    ops.peer_client.get()?.downcast_ref::<PeerClient>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -244,7 +244,6 @@
     "crates/ordo-host/src/console_keys.rs",
     "crates/ordo-host/src/consumer_grants.rs",
     "crates/ordo-host/src/credential_ops.rs",
-    "crates/ordo-host/src/decrypt_seen.rs",
     "crates/ordo-host/src/delegable.rs",
     "crates/ordo-host/src/delegation.rs",
     "crates/ordo-host/src/deploy.rs",
@@ -266,9 +265,6 @@
     "crates/ordo-host/src/mail.rs",
     "crates/ordo-host/src/main.rs",
     "crates/ordo-host/src/member_ops.rs",
-    "crates/ordo-host/src/metrics.rs",
-    "crates/ordo-host/src/node_status.rs",
-    "crates/ordo-host/src/observed_cost.rs",
     "crates/ordo-host/src/own_download.rs",
     "crates/ordo-host/src/pause.rs",
     "crates/ordo-host/src/peer_client.rs",
@@ -395,6 +391,11 @@
     "crates/ordo-identity/src/webauthn.rs",
     "crates/ordo-mail/src/lib.rs",
     "crates/ordo-mail/src/testing.rs",
+    "crates/ordo-metrics/src/decrypt_seen.rs",
+    "crates/ordo-metrics/src/lib.rs",
+    "crates/ordo-metrics/src/metrics.rs",
+    "crates/ordo-metrics/src/node_status.rs",
+    "crates/ordo-metrics/src/observed_cost.rs",
     "crates/ordo-plan/src/artifact.rs",
     "crates/ordo-plan/src/blind.rs",
     "crates/ordo-plan/src/cost.rs",
@@ -3178,13 +3179,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/observed_cost.rs",
-      "expression": "std.deployment.observedCost",
-      "symbol": "OBSERVED_COST",
-      "id": "crates/ordo-host/src/observed_cost.rs:operation-candidate:std.deployment.observedCost"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/own_download.rs",
       "expression": "std.space.download",
       "symbol": "RECORD_OP",
@@ -4046,6 +4040,13 @@
       "path": "&format!(\"{base}/\")",
       "handler": "axum::routing::get(crate::page::home)",
       "id": "crates/ordo-identity-service/src/server.rs:route-candidate:&format!(\"{base}/\"), axum::routing::get(crate::page::home)"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-metrics/src/observed_cost.rs",
+      "expression": "std.deployment.observedCost",
+      "symbol": "OBSERVED_COST",
+      "id": "crates/ordo-metrics/src/observed_cost.rs:operation-candidate:std.deployment.observedCost"
     },
     {
       "kind": "route-candidate",

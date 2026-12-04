@@ -408,7 +408,7 @@ async fn verify_on(
         ddl
     } else {
         let mut all = vec![ddl.to_string()];
-        all.extend(crate::principal_directory::directory_ddl().map(str::to_string));
+        all.extend(ordo_exec::platform_ddl::directory_ddl().map(str::to_string));
         // And the map of shared providers it joins (`ordo_exec::peer::link`).
         all.push(ordo_exec::peer::LINK_DDL.to_string());
         with_directory = all.join(";\n");

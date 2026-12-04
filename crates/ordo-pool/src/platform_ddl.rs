@@ -4,7 +4,9 @@
 //! Each module that reads and writes one of these tables in `ordo-exec`
 //! re-exports its statement at the old path (`ordo_exec::commandlog::
 //! COMMANDLOG_DDL` and the rest). Only the text moved; the code over the
-//! tables stayed with its module.
+//! tables stayed with its module. The sign-in directory's tables are here
+//! too, for the shape gate's shadow; `ordo_signin::principal_directory`
+//! re-exports them.
 
 // From `ordo_exec::commandlog`.
 /// The durable chain and its signed checkpoints.
@@ -320,3 +322,78 @@ CREATE TABLE IF NOT EXISTS \"$seals\" ( \
   \"normalize\" text NULL, \
   PRIMARY KEY (\"entity\", \"field\", \"kind\") \
 )";
+
+// ── the sign-in directory ─────────────────────────────────────────────
+//
+// Read and written by `ordo_signin::principal_directory`, which re-exports
+// each name at its old path.
+
+/// Each minted principal, once.
+pub const PRINCIPAL_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$principal" (
+  "id"         text   NOT NULL,
+  "kind"       text   NOT NULL,
+  "display"    text   NOT NULL,
+  "created_at" bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY ("id")
+)"#;
+
+/// Which authenticator names which principal.
+///
+/// `authenticator` is the primary key, which is what makes "an
+/// authenticator names at most one principal" a constraint rather than a
+/// check the caller remembers to run first. There is no foreign key to
+/// `$principal`: both tables live in the same control database, but the
+/// platform's other durable tables (`$credential`, `$sessionrevocation`)
+/// take the same posture of plain columns with the check done in the
+/// store, and a cross-table constraint here would buy nothing a
+/// `principal()` read before every write does not already buy.
+pub const AUTHENTICATOR_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$authenticator" (
+  "authenticator" text   NOT NULL,
+  "principal"     text   NOT NULL,
+  "linked_at"     bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY ("authenticator")
+)"#;
+
+/// The columns recovery adds to `$authenticator`
+/// (`plan-passkey-recovery.md` §7, §4.2). Each has a default that reads as an
+/// ordinary link, so a row written before they existed is one. Added with
+/// `ADD COLUMN IF NOT EXISTS` after the table, so a database that already
+/// holds the table gains them at the next boot.
+pub const AUTHENTICATOR_RECOVERY_DDL: [&str; 4] = [
+    r#"ALTER TABLE "$authenticator" ADD COLUMN IF NOT EXISTS "presence_not_before" bigint NOT NULL DEFAULT 0"#,
+    r#"ALTER TABLE "$authenticator" ADD COLUMN IF NOT EXISTS "recovered_case" text NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE "$authenticator" ADD COLUMN IF NOT EXISTS "retired_case" text NOT NULL DEFAULT ''"#,
+    r#"ALTER TABLE "$authenticator" ADD COLUMN IF NOT EXISTS "retired_until" bigint NOT NULL DEFAULT 0"#,
+];
+
+/// When the person deleted the account (owner ruling 2026-10-06: an account
+/// is marked deleted and kept). Zero is a live account. Added after the
+/// table, so a database that already holds it gains the column at boot.
+pub const PRINCIPAL_DELETED_DDL: &str =
+    r#"ALTER TABLE "$principal" ADD COLUMN IF NOT EXISTS "deleted_at" bigint NOT NULL DEFAULT 0"#;
+
+/// The sweep an unlink or a last-authenticator count runs by principal.
+pub const AUTHENTICATOR_INDEX_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS "$authenticator$principal"
+    ON "$authenticator" ("principal")"#;
+
+/// The first completed sign-in of each principal, written by
+/// `DirectoryStore::note_sign_in` (`ordo-signin`) on the one path every
+/// sign-in takes (`ordo_identity::sign_in`). Tenant deletion reads it to
+/// tell a person who used their identity from one nobody ever held
+/// (`plan-enrolment.md` E7).
+pub const SIGNEDIN_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$signedin" (
+  "principal" text   NOT NULL,
+  "first_at"  bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY ("principal")
+)"#;
+
+/// Every statement that makes the directory's tables, in order. The shape
+/// gate's shadow takes them too when a program reads a peer
+/// (the host's `shape`), since `$caller` there joins `$authenticator`.
+pub fn directory_ddl() -> impl Iterator<Item = &'static str> {
+    [PRINCIPAL_DDL, PRINCIPAL_DELETED_DDL, AUTHENTICATOR_DDL]
+        .into_iter()
+        .chain(AUTHENTICATOR_RECOVERY_DDL)
+        .chain([AUTHENTICATOR_INDEX_DDL, SIGNEDIN_DDL])
+}

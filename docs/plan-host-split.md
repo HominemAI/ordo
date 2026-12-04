@@ -739,9 +739,12 @@ call to its space and version.
      `platform_ops::catalogue()`. They are inherent methods, so at the
      lift they become host functions.
   2. `shape` is handed sign-in's table definitions, not
-     `principal_directory::directory_ddl()`. **Open:** threading it
-     reaches about 49 call sites (42 in tests), and no value on the load
-     path can carry it.
+     `principal_directory::directory_ddl()`. **Done 2026-12-04, moved
+     down, not handed in:** the 6 directory definitions and
+     `directory_ddl()` are in `ordo-pool/src/platform_ddl.rs` beside the
+     other platform tables; `principal_directory` re-exports them.
+     Handing them in reached about 49 call sites, and they are plain
+     table text like the 8 already there.
   3. `Faulty` and `op_store_unavailable` move from `ordo-signin` to
      `ordo-fault`. **Done 2026-12-04:** the trait is in `ordo-fault`,
      each impl beside its type (`ordo-pool`, `ordo-exec/src/faulty.rs`),

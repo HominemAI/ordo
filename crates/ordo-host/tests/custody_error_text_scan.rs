@@ -47,7 +47,7 @@ const MODULES: &[&str] = &[
     "ordo-secevent/src/store.rs",
     "ordo-secstream/src/secdrain.rs",
     "ordo-signin/src/tenant_providers.rs",
-    "ordo-host/src/tenant_provider_ops.rs",
+    "ordo-host/src/signin_ops/tenant_provider_ops.rs",
 ];
 
 fn read(rel: &str) -> String {

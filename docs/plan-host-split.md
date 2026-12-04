@@ -813,6 +813,19 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
      re-export of `ordo-evolution`). `executor` names `spaces` and
      `refine_call`; `access` and `engine` name several host modules
      (`deploy`, `peer_door`, `platform_ops`, `serve` and others).
+9. The host's operation surfaces are grouped in folders, moves only
+   (2026-12-04). Each module is re-exported at its old root path.
+   - `evolution_ops/` (over `ordo-evolution`): `apply_op`, `deploy_ops`,
+     `branch_ops`, `promotion_ops`, `clone_ops`, `pin_stream`.
+   - `signin_ops/` (over `ordo-signin`): `identity_ops`, `credential_ops`,
+     `member_ops`, `profile_ops`, `invite_ops`, `people_ops`,
+     `admission_ops`, `recovery_hold`, `identity_removal`,
+     `console_key_ops`, `self_serve_ops`, `tenant_provider_ops`, `consent`.
+   - Not grouped: the tenant lifecycle files, which are tangled with
+     `tenant_ops.rs`; `auth.rs` and `auth/`.
+   - `catalog` moved down to `ordo-evolution` beside `op_catalog`. It named
+     only `manifests`. `collect_entities` became `pub` there; the host
+     re-exports it `pub(crate)` and the four public items at the root.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

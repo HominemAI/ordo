@@ -48,55 +48,38 @@
 
 mod access;
 pub mod account_removal;
-pub mod admission_ops;
-pub mod apply_op;
 pub mod auth;
 pub mod blob;
-pub mod branch_ops;
 pub mod bucket_ops;
-mod catalog;
-pub mod clone_ops;
-pub mod consent;
-pub mod console_key_ops;
-pub mod credential_ops;
 pub mod delegable;
 pub mod delegation;
 pub mod deploy;
-pub mod deploy_ops;
 pub mod deployment_access;
 pub mod direct_uses;
 pub mod directory;
 mod engine;
+pub mod evolution_ops;
 mod executor;
 pub mod exit_ops;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
 pub mod grants;
-pub mod identity_ops;
-pub mod identity_removal;
 pub mod invalidation;
-pub mod invite_ops;
 pub mod link_password;
 pub mod mail;
 mod member_access;
-pub mod member_ops;
 pub mod own_download;
 pub mod pause;
 pub mod peer_door;
 pub mod peer_ops;
-pub mod people_ops;
-pub mod pin_stream;
 pub mod platform_ops;
 pub mod presence;
-pub mod profile_ops;
-pub mod promotion_ops;
 pub mod provision;
 pub mod proxy;
 pub mod public;
 pub mod quotas;
 pub mod reap_op;
-pub mod recovery_hold;
 mod refine_call;
 pub mod registrations;
 pub mod release_check;
@@ -106,13 +89,13 @@ pub mod routines;
 pub mod runtime;
 pub mod secrets;
 pub mod security_key;
-pub mod self_serve_ops;
 pub mod serve;
 pub mod settings;
 pub mod shape;
 pub mod share_accept;
 pub mod share_links;
 pub mod share_ops;
+pub mod signin_ops;
 pub mod sinks;
 pub mod spaces;
 pub mod supervisor;
@@ -121,11 +104,20 @@ pub mod tenant_forward;
 pub mod tenant_identities;
 pub mod tenant_ops;
 pub mod tenant_origins;
-pub mod tenant_provider_ops;
 pub mod tenant_setup;
 pub mod tenant_touches;
 pub mod tightened;
 pub mod workers;
+
+// The operation surfaces over `ordo-evolution` and `ordo-signin` live in the
+// folders `evolution_ops` and `signin_ops`; the old paths stay so no caller
+// changes.
+pub use evolution_ops::{apply_op, branch_ops, clone_ops, deploy_ops, pin_stream, promotion_ops};
+pub use signin_ops::{
+    admission_ops, consent, console_key_ops, credential_ops, identity_ops, identity_removal,
+    invite_ops, member_ops, people_ops, profile_ops, recovery_hold, self_serve_ops,
+    tenant_provider_ops,
+};
 
 /// Recovery: the lower half in sign-in, and the door's reader of roles,
 /// which is wiring.
@@ -231,8 +223,6 @@ pub use access::{
     custody_gone, custody_probe, CustodyProbe, IdentityAccess, DELEGATION_GATE_OP, LIVE_GATE_OP,
     SHARE_GATE_OP,
 };
-pub(crate) use catalog::collect_entities;
-pub use catalog::{catalog, catalog_for, catalog_prose, interface_for};
 pub use engine::{
     deployment_engine, deployment_engine_delegating, deployment_engine_pooled,
     engine_from_directory, engine_from_directory_served, engine_from_members,
@@ -244,6 +234,8 @@ pub use executor::{
     FixtureExecutor,
 };
 pub use member_access::MemberAccess;
+pub(crate) use ordo_evolution::catalog::collect_entities;
+pub use ordo_evolution::catalog::{catalog, catalog_for, catalog_prose, interface_for};
 pub use ordo_signin::store_failure::{op_store_unavailable, Faulty};
 
 // Modules name the program type as `crate::Fixture`.

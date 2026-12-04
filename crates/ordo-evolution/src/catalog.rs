@@ -5,7 +5,7 @@ use ordo_api::{AccessChecker, AccessDecision};
 use ordo_conformance::Fixture;
 use ordo_syntax::{OpBody, WriteStmt};
 
-use crate::manifests;
+use crate::op_catalog::manifests;
 
 // ── Stage 8: ops truth — the manifest a catalog and a consent page render ─
 
@@ -21,12 +21,7 @@ use crate::manifests;
 ///
 /// What stays here is what this crate actually owns: **who may see which
 /// op** ([`catalog_for`]).
-pub(crate) fn collect_entities(
-    f: &Fixture,
-    name: &str,
-    out: &mut Vec<String>,
-    seen: &mut Vec<String>,
-) {
+pub fn collect_entities(f: &Fixture, name: &str, out: &mut Vec<String>, seen: &mut Vec<String>) {
     if seen.contains(&name.to_string()) {
         return;
     }

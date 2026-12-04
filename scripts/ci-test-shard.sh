@@ -222,26 +222,38 @@ case "$mode" in
     alone='(binary_id(ordo-host::notes_app) & test(/^connections_/)) | group(timing-alone)'
     main=$(narrow "package(ordo-host) & kind(test) & not ($alone) & not ($no_db) & not ($PERF)")
     alone=$(narrow "($alone) & not ($PERF)")
-    # The main pass is split by measured time (.config/ci-host-timings.json,
-    # scripts/ci-shard-plan.mjs), not every Nth test. When the plan cannot
-    # be made it falls back to `--partition slice`.
+    # The host's tests are split by test FILE, by measured time
+    # (.config/ci-host-timings.json, scripts/ci-shard-plan.mjs files), and
+    # a shard builds only its own files. Split by test, every shard built
+    # all 200 test programs to run a quarter of the tests: 3m19s of each
+    # shard's 9m38s (2026-12-04). The files that need no database run in
+    # `unit` and are not built here.
+    build=(-p ordo-host)
     mine=""
-    if listed=$(nextest list -p ordo-host -- -E "$main" --message-format json) \
-      && mine=$(printf '%s' "$listed" | node "$(dirname "$0")/ci-shard-plan.mjs" plan "$k" "$n"); then
-      main_run=(-E "($main) & ($mine)")
+    files=$(cd "$(dirname "$0")/../crates/ordo-host/tests" && ls ./*.rs | sed -e 's|^\./||' -e 's|\.rs$||')
+    for b in $NO_DATABASE; do
+      [ "${b%%::*}" = ordo-host ] && files=$(printf '%s\n' "$files" | grep -vx "${b#*::}")
+    done
+    # shellcheck disable=SC2086
+    if mine=$(node "$(dirname "$0")/ci-shard-plan.mjs" files "$k" "$n" $files) && [ -n "$mine" ]; then
+      for f in $mine; do build+=(--test "$f"); done
+      main_run=(-E "$main")
+      alone_run=(-E "$alone")
     else
-      echo "No time-balanced plan; taking every ${n}th test instead." >&2
+      # No plan: build every file and take every Nth test, as before.
+      echo "No plan by file; building every test file and taking every ${n}th test." >&2
       main_run=(-E "$main" "${part[@]}")
+      alone_run=(-E "$alone" "${part[@]}")
     fi
     if [ "${4:-}" = "--list" ]; then
-      nextest list -p ordo-host -- "${main_run[@]}"
-      nextest list -p ordo-host -- -E "$alone" "${part[@]}"
+      nextest list "${build[@]}" -- "${main_run[@]}"
+      nextest list "${build[@]}" -- "${alone_run[@]}"
       exit 0
     fi
     status=0
-    nextest run -p ordo-host -- --no-fail-fast --no-tests warn "${main_run[@]}" || status=$?
-    nextest run -p ordo-host -- --no-fail-fast --no-tests warn --test-threads 1 \
-      -E "$alone" "${part[@]}" || status=$?
+    nextest run "${build[@]}" -- --no-fail-fast --no-tests warn "${main_run[@]}" || status=$?
+    nextest run "${build[@]}" -- --no-fail-fast --no-tests warn --test-threads 1 \
+      "${alone_run[@]}" || status=$?
     exit "$status"
     ;;
   perf)

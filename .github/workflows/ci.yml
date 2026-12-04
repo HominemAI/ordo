@@ -221,9 +221,10 @@ jobs:
     # `rest` and `rest 2` are every crate's test files but ordo-host's, and
     # the unit tests that need Postgres (DB_UNIT in scripts/ci-test-shard.sh),
     # split by measured time. `rest` also runs the once-only gates: format,
-    # clippy, the doc tests and the inventories; `rest 2` the S3 contract. The `host` shards each take every 4th of ordo-host's
-    # integration tests, then notes_app's `connections_*` tests alone, one
-    # at a time. fail-fast is off so every shard reports. The load and
+    # clippy, the doc tests and the inventories; `rest 2` the S3 contract. The `host` shards each take a quarter of ordo-host's
+    # test FILES by measured time and build only those files (2026-12-04:
+    # split by test, each shard built all of them, 3m19s of its 9m38s),
+    # then the files' `connections_*` and timing tests alone, one at a time. fail-fast is off so every shard reports. The load and
     # stress tests (PERF in scripts/ci-test-shard.sh) run in `test (perf)`
     # and never here.
     #

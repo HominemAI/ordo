@@ -800,6 +800,33 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
      "wired no state" accessors, about 40 dispatch arms, 54 direct
      environment reads), and breaking up `assemble_program` (2,141
      lines) and the other long functions.
+   - **Done for `platform_ops`, 2026-12-04, no behaviour change.**
+     `handles.rs` 616 to 621 lines plus a 94-line test; `dispatch.rs`
+     645 to 558.
+     - `handles::wired(slot, registered, for_what)` builds all 26
+       "wired no state" refusals (10 accessors, 16 inline in dispatch).
+     - `handles::configured(slot, why)` serves the 9 sign-in refusals
+       (`TenantRefused`, whole message passed).
+     - All 35 messages were checked byte for byte against the old
+       literals; a unit test pins 4 of them.
+     - `dispatch::person` resolves the caller's principal at 5 sites;
+       `dispatch::closed_to_tenant` is the one template check for the 3
+       tenant setters.
+     - Arms: none collapsed. Each surface already has one arm that calls
+       its own `execute`; the per-name arms (exit, attest, buckets,
+       apply) call different methods. Admission's guard is an or-pattern.
+   - Left, with the reason:
+     - The 37 `with_*` builders: typed, greppable API used by
+       `runtime/door.rs` and tests; a macro would hide them.
+     - The bucket refusal carries two runs of 18 spaces (a lost line
+       continuation). Fixing it changes the text; a separate change.
+     - The sign-in messages are passed whole: 2 wordings ("has no
+       authentication configured ... so X", "X need(s) sign-in"), and
+       `need`/`needs` varies, so a template would not shorten them.
+     - `release_ops` and `member_ops` both wrap their call in
+       `tenant_connections.guarded`, but build `Without` differently.
+     - The 54 direct environment reads and `assemble_program` are
+       untouched.
 8. The host's `lib.rs` is split by concern, moves only (2026-12-04).
    It keeps the crate docs, the module list, the re-exports and facades,
    `DEFAULT_SPACE` and `deployment_space`: 284 lines, from 3,368.
@@ -813,6 +840,19 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
      re-export of `ordo-evolution`). `executor` names `spaces` and
      `refine_call`; `access` and `engine` name several host modules
      (`deploy`, `peer_door`, `platform_ops`, `serve` and others).
+9. The host's operation surfaces are grouped in folders, moves only
+   (2026-12-04). Each module is re-exported at its old root path.
+   - `evolution_ops/` (over `ordo-evolution`): `apply_op`, `deploy_ops`,
+     `branch_ops`, `promotion_ops`, `clone_ops`, `pin_stream`.
+   - `signin_ops/` (over `ordo-signin`): `identity_ops`, `credential_ops`,
+     `member_ops`, `profile_ops`, `invite_ops`, `people_ops`,
+     `admission_ops`, `recovery_hold`, `identity_removal`,
+     `console_key_ops`, `self_serve_ops`, `tenant_provider_ops`, `consent`.
+   - Not grouped: the tenant lifecycle files, which are tangled with
+     `tenant_ops.rs`; `auth.rs` and `auth/`.
+   - `catalog` moved down to `ordo-evolution` beside `op_catalog`. It named
+     only `manifests`. `collect_entities` became `pub` there; the host
+     re-exports it `pub(crate)` and the four public items at the root.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

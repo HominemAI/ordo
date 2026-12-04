@@ -2,8 +2,10 @@
 
 use ordo_api::{BoundParams, ExecError, ExecResult, OpSpec};
 use ordo_identity::principal::{PrincipalId, SpaceId, Timestamp};
+use ordo_identity::AccessEngine;
 use serde_json::json;
 
+use super::handles::{configured, wired};
 use super::PlatformOps;
 use super::{CALLERS_OF, MY_TENANTS};
 
@@ -108,13 +110,9 @@ impl PlatformOps {
                 crate::apply_op::apply(self.apply_ops()?, space, bound, caller).await
             }
             name if crate::peer_ops::OPS.contains(&name) => {
-                let peer = self.peer.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the ops between deployments and wired no \
-                         state for them",
-                    )
-                })?;
-                peer.execute(name, space, bound, caller).await
+                wired(&self.peer, "the ops between deployments", "for them")?
+                    .execute(name, space, bound, caller)
+                    .await
             }
             name if crate::branches::OPS.contains(&name) => {
                 let out = crate::branches::execute(
@@ -135,20 +133,13 @@ impl PlatformOps {
             }
             name if crate::clones::OPS.contains(&name) => {
                 self.refresh_input_caps().await;
-                let clones = self.clones.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the clone ops and wired no state for them",
-                    )
-                })?;
-                clones.execute(name, space, bound, caller).await
+                wired(&self.clones, "the clone ops", "for them")?
+                    .execute(name, space, bound, caller)
+                    .await
             }
             name if crate::rehearsals::OPS.contains(&name) => {
                 self.refresh_input_caps().await;
-                let clones = self.clones.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the rehearsal ops and wired no state for them",
-                    )
-                })?;
+                let clones = wired(&self.clones, "the rehearsal ops", "for them")?;
                 crate::rehearsals::execute(
                     &clones.apply,
                     clones.keys.as_ref(),
@@ -186,12 +177,9 @@ impl PlatformOps {
                 crate::people_ops::execute(self, name, space, bound, caller).await
             }
             name if crate::profile_ops::OPS.contains(&name) => {
-                let ops = self.profiles.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the profile ops and wired no state for them",
-                    )
-                })?;
-                ops.execute(name, space, bound, caller).await
+                wired(&self.profiles, "the profile ops", "for them")?
+                    .execute(name, space, bound, caller)
+                    .await
             }
             name if crate::release_ops::OPS.contains(&name) => {
                 // A tenant keeps an owner who signs in without its own
@@ -251,12 +239,9 @@ impl PlatformOps {
                 }
             }
             name if crate::consent::OPS.contains(&name) => {
-                let ops = self.consent.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the delegation ops and wired no state for them",
-                    )
-                })?;
-                ops.execute(name, space, bound, caller).await
+                wired(&self.consent, "the delegation ops", "for them")?
+                    .execute(name, space, bound, caller)
+                    .await
             }
             name if crate::share_ops::OPS.contains(&name) => {
                 let engine = self.engine();
@@ -267,200 +252,108 @@ impl PlatformOps {
             name if crate::share_links::OPS.contains(&name) => {
                 let engine = self.engine();
                 if name == crate::share_links::SET_PASSWORD_LIMITS {
-                    // The app developer may have closed this to tenants.
-                    let ispace = ordo_identity::principal::SpaceId(space.to_string());
-                    let who = engine
-                        .principal_of_member(&ispace, caller)
-                        .cloned()
-                        .unwrap_or_else(|| ordo_identity::PrincipalId(caller.to_string()));
-                    let role = engine.standing(&ispace, &who).and_then(|(r, _)| r);
-                    if let Some(why) = crate::session_policy::closed_by_template_for(
-                        name,
-                        &crate::access_template::current(),
-                        role,
-                    ) {
-                        return Err(ExecError::new(ordo_api::ErrorCode::TenantRefused, why));
-                    }
+                    closed_to_tenant(&engine, name, space, caller)?;
                 }
                 self.link_ops()?
                     .execute(&engine, name, space, bound, caller)
                     .await
             }
             name if crate::auth::guest::OPS.contains(&name) => {
-                let ops = self.guest.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered std.deployment.setGuest and wired no state \
-                         for it",
-                    )
-                })?;
-                ops.execute(space, bound, caller).await
+                wired(&self.guest, "std.deployment.setGuest", "for it")?
+                    .execute(space, bound, caller)
+                    .await
             }
             name if crate::contact_email::OPS.contains(&name) => {
-                let ops = self.contact.as_deref().ok_or_else(|| {
-                    ExecError::new(
-                        ordo_api::ErrorCode::TenantRefused,
-                        "an email requirement needs sign-in: this deployment has no \
-                         ORDO_AUTH_METHODS",
-                    )
-                })?;
-                ops.execute(name, space, bound, caller).await
+                configured(
+                    &self.contact,
+                    "an email requirement needs sign-in: this deployment has no \
+                     ORDO_AUTH_METHODS",
+                )?
+                .execute(name, space, bound, caller)
+                .await
             }
             name if crate::tenant_touches::OPS.contains(&name) => {
-                let ops = self.touches.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the touch ops and wired no state for them",
-                    )
-                })?;
-                ops.execute(name, space, bound, caller, self.members.as_deref())
+                wired(&self.touches, "the touch ops", "for them")?
+                    .execute(name, space, bound, caller, self.members.as_deref())
                     .await
             }
             name if crate::session_policy::OPS.contains(&name) => {
-                let ops = self.session_policy.as_deref().ok_or_else(|| {
-                    ExecError::new(
-                        ordo_api::ErrorCode::TenantRefused,
-                        "session settings need sign-in: this deployment has no ORDO_AUTH_METHODS",
-                    )
-                })?;
+                let ops = configured(
+                    &self.session_policy,
+                    "session settings need sign-in: this deployment has no ORDO_AUTH_METHODS",
+                )?;
                 if name == crate::session_policy::SET_TENANT {
-                    // The app developer may have closed this to tenants.
-                    let engine = self.engine();
-                    let ispace = ordo_identity::principal::SpaceId(space.to_string());
-                    let who = engine
-                        .principal_of_member(&ispace, caller)
-                        .cloned()
-                        .unwrap_or_else(|| ordo_identity::PrincipalId(caller.to_string()));
-                    let role = engine.standing(&ispace, &who).and_then(|(r, _)| r);
-                    if let Some(why) = crate::session_policy::closed_by_template(
-                        &crate::access_template::current(),
-                        role,
-                    ) {
-                        return Err(ExecError::new(ordo_api::ErrorCode::TenantRefused, why));
-                    }
+                    closed_to_tenant(&self.engine(), name, space, caller)?;
                 }
                 ops.execute(name, space, bound, caller).await
             }
             name if crate::guess_limits::OPS.contains(&name) => {
-                let ops = self.guess_limits.as_deref().ok_or_else(|| {
-                    ExecError::new(
-                        ordo_api::ErrorCode::TenantRefused,
-                        "the password slowdown needs sign-in: this deployment has no \
-                         ORDO_AUTH_METHODS",
-                    )
-                })?;
+                let ops = configured(
+                    &self.guess_limits,
+                    "the password slowdown needs sign-in: this deployment has no \
+                     ORDO_AUTH_METHODS",
+                )?;
                 if name == crate::guess_limits::SET_TENANT {
-                    // The app developer may have closed this to tenants.
-                    let engine = self.engine();
-                    let ispace = ordo_identity::principal::SpaceId(space.to_string());
-                    let who = engine
-                        .principal_of_member(&ispace, caller)
-                        .cloned()
-                        .unwrap_or_else(|| ordo_identity::PrincipalId(caller.to_string()));
-                    let role = engine.standing(&ispace, &who).and_then(|(r, _)| r);
-                    if let Some(why) = crate::session_policy::closed_by_template_for(
-                        name,
-                        &crate::access_template::current(),
-                        role,
-                    ) {
-                        return Err(ExecError::new(ordo_api::ErrorCode::TenantRefused, why));
-                    }
+                    closed_to_tenant(&self.engine(), name, space, caller)?;
                 }
                 ops.execute(name, space, bound, caller).await
             }
             name if crate::observed_cost::OPS.contains(&name) => {
-                let ops = self.observed_cost.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered std.deployment.observedCost and wired no \
-                         state for it",
-                    )
-                })?;
-                ops.execute(space, bound)
+                wired(&self.observed_cost, "std.deployment.observedCost", "for it")?
+                    .execute(space, bound)
             }
             name if crate::settings::OPS.contains(&name) => {
-                let ops = self.settings.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered std.deployment.settings and wired no state \
-                         for it",
-                    )
-                })?;
-                ops.execute(space, bound).await
+                wired(&self.settings, "std.deployment.settings", "for it")?
+                    .execute(space, bound)
+                    .await
             }
             name if crate::security_record::OPS.contains(&name) => {
-                let ops = self.security_record.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered std.deployment.securityEvents and wired no \
-                         state for it",
-                    )
-                })?;
-                ops.execute(space, bound).await
+                wired(
+                    &self.security_record,
+                    "std.deployment.securityEvents",
+                    "for it",
+                )?
+                .execute(space, bound)
+                .await
             }
             name if crate::fleet::OPS.contains(&name) => {
-                let ops = self.tenant_list.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered std.deployment.tenants and wired no state \
-                         for it",
-                    )
-                })?;
+                let ops = wired(&self.tenant_list, "std.deployment.tenants", "for it")?;
                 let engine = self.engine();
                 ops.execute(&engine, space, bound, caller).await
             }
             name if crate::quotas::OPS.contains(&name) => {
-                let ops = self.quotas.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the quota ops and wired no state for them",
-                    )
-                })?;
-                ops.execute(name, space, bound, caller).await
+                wired(&self.quotas, "the quota ops", "for them")?
+                    .execute(name, space, bound, caller)
+                    .await
             }
             name if crate::console_keys::OPS.contains(&name) => {
-                let ops = self.console_keys.as_deref().ok_or_else(|| {
-                    ExecError::new(
-                        ordo_api::ErrorCode::TenantRefused,
-                        "console keys need sign-in: this deployment has no ORDO_AUTH_METHODS",
-                    )
-                })?;
+                let ops = configured(
+                    &self.console_keys,
+                    "console keys need sign-in: this deployment has no ORDO_AUTH_METHODS",
+                )?;
                 // The door hands `$caller` as the member id in this space.
                 // A key's owner is the principal: the console session it
                 // mints names the principal, and every op and step-up
                 // matches on that.
-                let engine = self.engine();
-                let principal = engine
-                    .principal_of_member(&SpaceId(space.to_string()), caller)
-                    .map(|p| p.0.clone())
-                    .unwrap_or_else(|| caller.to_string());
+                let principal = person(&self.engine(), space, caller).0;
                 ops.execute(name, space, bound, &principal).await
             }
             name if crate::secrets::OPS.contains(&name) => {
-                let ops = self.secrets.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the secret ops and wired no state for them",
-                    )
-                })?;
+                let ops = wired(&self.secrets, "the secret ops", "for them")?;
                 // `$caller` is the member id in this space; the record
                 // names the principal, as console keys do.
-                let engine = self.engine();
-                let principal = engine
-                    .principal_of_member(&SpaceId(space.to_string()), caller)
-                    .map(|p| p.0.clone())
-                    .unwrap_or_else(|| caller.to_string());
+                let principal = person(&self.engine(), space, caller).0;
                 ops.execute(name, space, bound, &principal).await
             }
             name if crate::fn_runs::OPS.contains(&name) => {
-                let ops = self.fn_runs.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the function-run ops and wired no state for \
-                         them",
-                    )
-                })?;
-                ops.execute(name, space, bound).await
+                wired(&self.fn_runs, "the function-run ops", "for them")?
+                    .execute(name, space, bound)
+                    .await
             }
             name if crate::self_serve::OPS.contains(&name) => {
-                let ops = self.self_serve.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered std.deployment.setSelfServe and wired no state \
-                         for it",
-                    )
-                })?;
-                ops.execute(space, bound, caller).await
+                wired(&self.self_serve, "std.deployment.setSelfServe", "for it")?
+                    .execute(space, bound, caller)
+                    .await
             }
             name if crate::invite_ops::OPS.contains(&name) => {
                 let engine = self.engine();
@@ -477,19 +370,13 @@ impl PlatformOps {
                     .execute(name, space, bound, caller)
                     .await
             }
-            name if name == crate::admission::SET_ADMISSION
-                || name == crate::admission::ADMISSION =>
-            {
+            name @ (crate::admission::SET_ADMISSION | crate::admission::ADMISSION) => {
                 self.admission_ops()?
                     .execute(name, space, bound, caller)
                     .await
             }
             name if crate::tenant_origins::OPS.contains(&name) => {
-                let origins = self.origins.as_deref().ok_or_else(|| {
-                    ExecError::internal(
-                        "this deployment registered the origins ops and wired no state for them",
-                    )
-                })?;
+                let origins = wired(&self.origins, "the origins ops", "for them")?;
                 let at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -508,11 +395,7 @@ impl PlatformOps {
     /// as fresh here as it is at the door.
     async fn my_tenants(&self, space: &str, caller: &str) -> Result<ExecResult, ExecError> {
         let engine = self.engine();
-        let asked_in = SpaceId(space.to_string());
-        let person = engine
-            .principal_of_member(&asked_in, caller)
-            .cloned()
-            .unwrap_or_else(|| PrincipalId(caller.to_string()));
+        let person = person(&engine, space, caller);
         let mut rows = Vec::new();
         for (member_of, role, status) in engine.spaces_of(&person) {
             // A tenant's name is the creator's label and lives in the
@@ -573,10 +456,7 @@ impl PlatformOps {
         // One snapshot for the resolution, the gate and the answer, so a
         // swap landing between them cannot have them read different engines.
         let engine = self.engine();
-        let asker = engine
-            .principal_of_member(&space, caller)
-            .cloned()
-            .unwrap_or_else(|| PrincipalId(caller.to_string()));
+        let asker = person(&engine, &space.0, caller);
 
         // The enumeration rule. An op outside the asker's own scoped catalog
         // and an op nobody registered are ONE answer, so the parameter
@@ -641,5 +521,38 @@ impl PlatformOps {
             rows,
             next_cursor: None,
         })
+    }
+}
+
+/// The person behind `caller`, the member id the door proved in `space`. A
+/// caller with no membership there (a capability token) is the person as it
+/// arrived.
+fn person(engine: &AccessEngine, space: &str, caller: &str) -> PrincipalId {
+    engine
+        .principal_of_member(&SpaceId(space.to_string()), caller)
+        .cloned()
+        .unwrap_or_else(|| PrincipalId(caller.to_string()))
+}
+
+/// Refuse a tenant setter the app developer has closed to the caller's role
+/// (`session_policy::closed_by_template_for`). One check for every setter a
+/// tenant may be refused, read from the engine the op answers from.
+fn closed_to_tenant(
+    engine: &AccessEngine,
+    name: &str,
+    space: &str,
+    caller: &str,
+) -> Result<(), ExecError> {
+    let who = person(engine, space, caller);
+    let role = engine
+        .standing(&SpaceId(space.to_string()), &who)
+        .and_then(|(r, _)| r);
+    match crate::session_policy::closed_by_template_for(
+        name,
+        &crate::access_template::current(),
+        role,
+    ) {
+        Some(why) => Err(ExecError::new(ordo_api::ErrorCode::TenantRefused, why)),
+        None => Ok(()),
     }
 }

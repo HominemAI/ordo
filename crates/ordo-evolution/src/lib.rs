@@ -14,6 +14,7 @@ pub mod apply_refused;
 pub mod backfill;
 pub mod backups;
 pub mod branches;
+pub mod catalog;
 pub mod change_lock;
 pub mod clones;
 pub mod deployment_ops;

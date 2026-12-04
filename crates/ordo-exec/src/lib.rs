@@ -23,6 +23,7 @@ pub mod peer_reads;
 pub mod pick;
 pub mod prune;
 pub mod registry;
+pub mod replay_cache;
 pub mod reseal;
 pub mod route;
 pub mod sealed;

@@ -18,8 +18,8 @@ use ordo_api::idempotency::{
 };
 use ordo_conformance::Pg;
 use ordo_crypto::custody::{KeyProvider, TestProvider};
+use ordo_exec::replay_cache::PgReplayCache;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::replay::PgReplayCache;
 use serde_json::json;
 
 async fn pool(db: &str) -> Pool {

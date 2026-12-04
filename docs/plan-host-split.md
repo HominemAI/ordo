@@ -727,9 +727,11 @@ call to its space and version.
 - **Out:** running ops (`ordo-exec` is the engine; the door's adapter
   `executor.rs` and `refine_call.rs` stay in the host), changing the
   program (`ordo-evolution`), the workers, the function engine.
-- **`replay.rs` moves to `ordo-exec`**, with op writes. `ordo-exec`
-  takes `ordo-api` as a dependency for the interface; every crate that
-  uses `ordo-exec` already uses `ordo-api`.
+- **`replay.rs` moved to `ordo-exec`** (built 2026-12-04, as
+  `replay_cache.rs`), with op writes. `ordo-exec` takes `ordo-api` as a
+  dependency for the interface; every crate that uses `ordo-exec`
+  already uses `ordo-api`. `ordo_host::replay` re-exports it. The two
+  replay suites moved to `crates/ordo-exec/tests/`.
 - **Before the lift, so the crate does not depend on `ordo-signin`:**
   1. `deploy` is handed the platform op specs and manifests at the 2
      places it still calls `platform_ops` (it already takes them as a

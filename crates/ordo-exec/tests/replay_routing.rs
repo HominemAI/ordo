@@ -16,10 +16,10 @@ use ordo_api::idempotency::{
 use ordo_conformance::Pg;
 use ordo_crypto::custody::TestProvider;
 use ordo_crypto::SpaceId;
+use ordo_exec::replay_cache::PgReplayCache;
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::replay::PgReplayCache;
 use serde_json::json;
 
 const ALPHA: &str = "spc_alpha";

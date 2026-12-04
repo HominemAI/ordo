@@ -1938,7 +1938,7 @@ which is the structural proof that no key material reaches the compiler.
       recorded), and shows two conflicting units of work both completing
       through the loop with one re-executed.
 - [~] **8q · Durable idempotency and layer-1 pinning — BOTH BUILT.**
-      `PgReplayCache` (`ordo-host/src/replay.rs`) replaces the in-memory
+      `PgReplayCache` (`ordo-exec/src/replay_cache.rs`) replaces the in-memory
       cache's silent failure mode: two replicas held two maps, so a retry
       landing on the other one missed, executed, and "exactly once" degraded
       to "at least once" with nothing to observe — and a restart did the same,

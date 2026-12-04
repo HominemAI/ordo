@@ -1,11 +1,15 @@
 //! Boot reconcile, the census, key custody, and the refusals a failed
 //! database connection gives.
 
-use super::{buckets_wired, required, BlobRouting, BootRefusal, CustodyChoice, RuntimeConfig};
-use crate::metrics::Metrics;
+use std::sync::Arc;
+
 use ordo_crypto::{KeyProvider, SpaceId};
 use ordo_exec::{Pool, PoolConfig};
-use std::sync::Arc;
+
+use crate::metrics::Metrics;
+
+use super::config::{required, BlobRouting, BootRefusal, CustodyChoice, RuntimeConfig};
+use super::credentials::buckets_wired;
 
 /// **What a deployment repaired by hand finds when it comes back up**
 /// (17aa, and the owner's *"there must be some reconciliation process on

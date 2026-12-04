@@ -542,7 +542,7 @@ fn the_blob_door_is_wired_once_and_holds_no_chain_of_its_own() {
     }
     assert_eq!(
         sites,
-        vec![("crates/ordo-host/src/runtime.rs".to_string(), 1)],
+        vec![("crates/ordo-host/src/runtime/assemble.rs".to_string(), 1)],
         "the blob door is built somewhere other than the runtime that owns the deployment's \
          one `Spaces`. Found: {sites:?}"
     );

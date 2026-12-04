@@ -1,8 +1,9 @@
 //! The blob store binding: `ORDO_BLOB_STORE`, whether a program needs one,
 //! and the shared signer.
 
-use super::{BlobBinding, BootRefusal};
 use std::sync::Arc;
+
+use super::config::{BlobBinding, BootRefusal};
 
 // ── the blob store ───────────────────────────────────────────────────────
 

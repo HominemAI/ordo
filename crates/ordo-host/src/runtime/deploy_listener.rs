@@ -1,9 +1,14 @@
 //! The deploy listener: hear deploy notifications and swap what they name.
 
-use super::blob::blob_needed;
-use super::{now_secs, refresh_access, refresh_access_for, report_deployment_owners, Runtime};
-use crate::deploy::{self, Swapped};
 use std::sync::Arc;
+
+use crate::deploy::{self, Swapped};
+
+use super::access::{refresh_access, refresh_access_for};
+use super::assemble::Runtime;
+use super::blob::blob_needed;
+use super::credentials::report_deployment_owners;
+use super::now_secs;
 
 /// Listen for deploy notifications and swap what they name.
 ///

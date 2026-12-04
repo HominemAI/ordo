@@ -1,8 +1,11 @@
 //! The supervisor: build the worker set this deployment can run, and start it.
 
-use super::{now_secs, BootRefusal, Runtime};
 use std::sync::Arc;
 use std::time::Duration;
+
+use super::assemble::Runtime;
+use super::config::BootRefusal;
+use super::now_secs;
 
 /// Build the worker set this deployment can actually run, and start it.
 ///

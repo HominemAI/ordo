@@ -37,7 +37,7 @@
 //! the level does not reach them.
 //!
 //! **A tenant may choose its own touches** where the app developer exposes
-//! them (owner, 2026-11-05, [`crate::tenant_touches`]): only the situations
+//! them (owner, 2026-11-05, `ordo_host::tenant_touches`): only the situations
 //! [`Situation::tenant_choosable`] names. The door reads the per-action
 //! settings first, then the tenant's choice, then the level.
 
@@ -330,7 +330,7 @@ pub fn describe(level: SecurityLevel) -> String {
 static INSTALLED: OnceLock<SecurityLevel> = OnceLock::new();
 
 /// Install the deployment's level. Once, at boot, before any engine is
-/// built, for [`crate::presence::install`]'s reason.
+/// built, for `ordo_host::presence::install`'s reason.
 pub fn install(level: SecurityLevel) {
     let _ = INSTALLED.set(level);
 }

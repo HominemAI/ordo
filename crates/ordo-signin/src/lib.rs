@@ -3,12 +3,13 @@
 //! (OIDC and federation), admission and enrolment, and the directory of
 //! principals.
 //!
-//! Stage 1 of taking sign-in out of the host (`docs/plan-host-split.md`,
-//! "Auth"): the files moved here and nothing else changed. `lib.rs`
-//! re-exports each module at its old path, so `ordo_host::tickets::...`
-//! still names the same items. The op surfaces (`identity_ops`,
-//! `credential_ops` and the like) and the HTTP sign-in app (`auth`, stage 2)
-//! stay in the host; `store_failure` is the part of the app kept here.
+//! Its own crate since 2026-12-04, lifted out of `ordo-host`
+//! (`docs/plan-host-split.md`, "Auth"), layer `service`. It never depends
+//! on the host. The host re-exports each module at its old path, so
+//! `ordo_host::tickets::...` still names the same items. The op surfaces
+//! (`identity_ops`, `credential_ops` and the like) and the HTTP sign-in app
+//! (`auth`) stay in the host; `store_failure` is the part of the app kept
+//! here.
 
 pub mod access_template;
 pub mod admission;

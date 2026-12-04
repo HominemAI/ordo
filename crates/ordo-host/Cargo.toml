@@ -45,6 +45,7 @@ ordo-plan = { path = "../ordo-plan" }
 ordo-schema = { path = "../ordo-schema" }
 ordo-secevent = { path = "../ordo-secevent" }
 ordo-sema = { path = "../ordo-sema" }
+ordo-signin = { path = "../ordo-signin" }
 ordo-syntax = { path = "../ordo-syntax" }
 serde_json = "1"
 sha2 = "0.10"

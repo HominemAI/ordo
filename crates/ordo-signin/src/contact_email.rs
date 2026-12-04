@@ -126,7 +126,7 @@ pub const SOURCE_CODE: &str = "code";
 /// Where the address of an emailed-code sign-in came from.
 pub const SOURCE_SIGN_IN: &str = "sign-in";
 
-pub(crate) const APP_KEY: &str = "email_policy";
+pub const APP_KEY: &str = "email_policy";
 /// How long a node keeps the app developer's layer before reading it again.
 const APP_CACHE_SECS: u64 = 5;
 
@@ -400,7 +400,7 @@ impl ContactEmails {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the account's email address could not be read",
                         )
@@ -446,7 +446,7 @@ impl ContactEmails {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the account's email address could not be read",
                         )
@@ -490,7 +490,7 @@ impl ContactEmails {
                 .await
                 .map(|_| ())
                 .map_err(|e| {
-                    crate::signin::store_failure::pool_fault(
+                    crate::store_failure::pool_fault(
                         e,
                         "the account's email address could not be written",
                     )
@@ -569,7 +569,7 @@ impl ContactEmails {
                 ))
                 .await
                 .map_err(|e| {
-                    crate::signin::store_failure::pool_fault(
+                    crate::store_failure::pool_fault(
                         e,
                         "the account's email address could not be written",
                     )
@@ -602,7 +602,7 @@ impl ContactEmails {
                     .await
                     .map(|_| ())
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the account's email address could not be removed",
                         )
@@ -629,7 +629,7 @@ impl ContactEmails {
                 ))
                 .await
                 .map_err(|e| {
-                    crate::signin::store_failure::pool_fault(
+                    crate::store_failure::pool_fault(
                         e,
                         "the account's email address could not be removed",
                     )
@@ -699,7 +699,7 @@ impl ContactEmails {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::signin::store_failure::pool_fault(
+                        crate::store_failure::pool_fault(
                             e,
                             "the app developer's email policy could not be read",
                         )
@@ -757,7 +757,7 @@ impl ContactEmails {
                     ),
                 };
                 pool.rows(&sql).await.map_err(|e| {
-                    crate::signin::store_failure::pool_fault(
+                    crate::store_failure::pool_fault(
                         e,
                         "the app developer's email policy could not be written",
                     )

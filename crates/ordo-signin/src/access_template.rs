@@ -25,7 +25,7 @@
 //! # What it may not name
 //!
 //! Platform ops (`std.space.*` and the rest of
-//! [`crate::platform_ops::specs`]) and the deployment's own surfaces. Who
+//! `ordo_host::platform_ops::specs`) and the deployment's own surfaces. Who
 //! may call those is fixed by the platform, and a template that named one
 //! could not be honoured, so naming one refuses the boot. Three are the
 //! exception, a tenant's session settings and link password limits
@@ -213,7 +213,7 @@ pub const SECEVENTS_OP: &str = "platform.security.events";
 pub const USAGE_OP: &str = "platform.usage";
 
 /// The deployment's own surfaces and the blob gate: reserved names in the
-/// op namespace that are not in [`crate::platform_ops::specs`].
+/// op namespace that are not in `ordo_host::platform_ops::specs`.
 pub fn reserved(op: &str) -> bool {
     op == HEALTH_DEEP_OP
         || op == METRICS_OP
@@ -230,7 +230,7 @@ static INSTALLED: OnceLock<AccessTemplate> = OnceLock::new();
 
 /// Install the deployment's template. Called once at boot, before any
 /// engine is built; a second call is ignored, for
-/// [`crate::presence::install`]'s reason.
+/// `ordo_host::presence::install`'s reason.
 pub fn install(template: AccessTemplate) {
     let _ = INSTALLED.set(template);
 }

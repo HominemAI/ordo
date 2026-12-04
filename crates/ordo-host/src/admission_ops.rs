@@ -14,7 +14,7 @@ use serde_json::json;
 use ordo_identity::second_step::TenantMode;
 
 use crate::member_ops::MemberOps;
-use crate::signin::admission::*;
+use ordo_signin::admission::*;
 use crate::tickets::{Purpose, TicketError, Tickets, Want};
 
 pub struct Admission {

@@ -1,0 +1,48 @@
+[package]
+name = "ordo-signin"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Sign-in: who a person is and how they prove it. It was
+# `ordo_host::signin` until 2026-12-04, the third unit split out of
+# `ordo-host` (`docs/plan-host-split.md`, "Auth"). It must never depend on
+# `ordo-host`; the HTTP sign-in app and the op surfaces stay there.
+
+[package.metadata.ordo]
+layer = "service"
+
+[dependencies]
+# `HeaderMap` for the renewal cookie, and the store failure's HTTP answer.
+axum = "0.8"
+ed25519-dalek = "3"
+ordo-api = { path = "../ordo-api" }
+ordo-commandlog = { path = "../ordo-commandlog" }
+ordo-crypto = { path = "../ordo-crypto" }
+ordo-egress = { path = "../ordo-egress" }
+ordo-env = { path = "../ordo-env" }
+ordo-evolution = { path = "../ordo-evolution" }
+ordo-exec = { path = "../ordo-exec" }
+ordo-fault = { path = "../ordo-fault" }
+ordo-identity = { path = "../ordo-identity" }
+ordo-mail = { path = "../ordo-mail" }
+ordo-secevent = { path = "../ordo-secevent" }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+# The one client to the identity service's keys (`identity_keys.rs`):
+# HTTP/1.1 over a plain socket to loopback, or TLS (rustls, the web PKI
+# roots) to anywhere else.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+ordo-identity = { path = "../ordo-identity", features = ["test-support"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util"] }
+
+[lints]
+workspace = true

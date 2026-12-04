@@ -54,7 +54,7 @@ pub const REMOVE: &str = "std.space.remove";
 pub const OPS: [&str; 5] = [ADMIT, SET_ROLE, SUSPEND, REINSTATE, REMOVE];
 
 /// The roles a member can hold, defined with admission in sign-in.
-pub use crate::signin::admission::ROLES;
+pub use ordo_signin::admission::ROLES;
 
 /// Rebuilds the door on this replica. The runtime hands in one that runs
 /// `refresh_access`; a test hands in one over its own engine.

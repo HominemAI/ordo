@@ -122,7 +122,6 @@ pub mod shape;
 pub mod share_accept;
 pub mod share_links;
 pub mod share_ops;
-pub mod signin;
 pub mod sinks;
 pub mod spaces;
 pub mod supervisor;
@@ -141,12 +140,12 @@ pub mod workers;
 /// which is wiring.
 pub mod recovery {
     pub use crate::recovery_hold::roles_from;
-    pub use crate::signin::recovery::*;
+    pub use ordo_signin::recovery::*;
 }
 
-// Sign-in moved under `signin/` (plan-host-split.md, "Auth"); the old
-// paths stay so no caller changes.
-pub use signin::{
+// Sign-in is the crate `ordo-signin` (plan-host-split.md, "Auth"); the
+// old paths stay so no caller changes.
+pub use ordo_signin::{
     access_template, ceremonies, contact_email, credentials, email_code, enrolment, federation,
     guess_limits, identity_keys, layered_limits, oidc, passkeys, pgsync, principal_directory,
     recovery_codes, recovery_settings, renewal, second_factor_store, second_factors,
@@ -172,7 +171,7 @@ pub(crate) use ordo_evolution::op_catalog::{count_pair, param_ty_of};
 /// (`admission_ops`). One path for both, so no caller changes.
 pub mod admission {
     pub use crate::admission_ops::*;
-    pub use crate::signin::admission::*;
+    pub use ordo_signin::admission::*;
 }
 
 /// The branches: the record in evolution, the ops in the host
@@ -571,7 +570,7 @@ pub fn classify(e: String) -> ExecError {
     }
 }
 
-pub use signin::store_failure::{op_store_unavailable, Faulty};
+pub use ordo_signin::store_failure::{op_store_unavailable, Faulty};
 
 impl Faulty for spaces::SpaceRefusal {
     fn fault_class(&self) -> ordo_fault::FaultClass {

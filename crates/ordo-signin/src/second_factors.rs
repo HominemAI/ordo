@@ -80,7 +80,7 @@ pub fn remove_all_for(
                 if let Some(raw) = credential_of(&f) {
                     passkey
                         .remove_credential(&raw)
-                        .map_err(crate::signin::store_failure::auth_fault)?;
+                        .map_err(crate::store_failure::auth_fault)?;
                 }
             }
         }
@@ -146,7 +146,7 @@ impl crate::recovery::Settlement for RemoveSecondFactors {
                 if let (Some(passkey), Some(raw)) = (&self.passkey, credential_of(&f)) {
                     passkey
                         .remove_credential(&raw)
-                        .map_err(crate::signin::store_failure::auth_fault)?;
+                        .map_err(crate::store_failure::auth_fault)?;
                 }
             }
             if self.store.remove(&f.id, principal)?.is_some() {
@@ -315,7 +315,7 @@ impl SecondStepLevels {
             )
             .await
             .map_err(|e| {
-                crate::signin::store_failure::pool_fault(
+                crate::store_failure::pool_fault(
                     e,
                     "the tenants' second-step levels could not be read",
                 )
@@ -695,15 +695,14 @@ pub struct BegunTotp {
 
 /// Why a confirmation did not enrol.
 #[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ConfirmError {
     /// Nothing to confirm: unknown, expired, another person's, or spent.
     Refused(&'static str),
     /// A wrong code. The enrolment stays open until its attempts run out.
     Wrong,
     /// A store did not answer: the word for the stream, and whether it was
-    /// busy (`crate::signin::store_failure::StoreFailure`).
-    Unavailable(&'static str, crate::signin::store_failure::StoreFailure),
+    /// busy (`crate::store_failure::StoreFailure`).
+    Unavailable(&'static str, crate::store_failure::StoreFailure),
 }
 
 /// A confirmed enrolment.
@@ -1020,11 +1019,10 @@ pub struct EnrolledKey {
 
 /// Why a key did not enrol.
 #[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum KeyEnrolError {
     Refused(&'static str),
     /// As [`ConfirmError::Unavailable`].
-    Unavailable(&'static str, crate::signin::store_failure::StoreFailure),
+    Unavailable(&'static str, crate::store_failure::StoreFailure),
 }
 
 fn credential_of(factor: &Factor) -> Option<Vec<u8>> {
@@ -1077,7 +1075,7 @@ impl SecurityKeyMethod {
                 &PrincipalId(principal.to_string()),
                 &exclude,
             )
-            .map_err(crate::signin::store_failure::auth_fault)
+            .map_err(crate::store_failure::auth_fault)
     }
 
     /// Finish registering a key for `principal`: verify the registration,
@@ -1186,7 +1184,7 @@ impl SecondStepMethod for SecurityKeyMethod {
         let options = self
             .passkey
             .begin_second_step(Timestamp(now), &PrincipalId(principal.to_string()), &allow)
-            .map_err(crate::signin::store_failure::auth_fault)?;
+            .map_err(crate::store_failure::auth_fault)?;
         Ok(Some(json!({
             "challenge": options.challenge,
             "method": "passkey",

@@ -917,149 +917,9 @@ pub async fn execute(
                 .map_err(|e| e.to_exec_error("the deployment's program history could not be read"))?
                 .to_json()
         }
-        ACTIVATE => {
-            let version = bound
-                .0
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or_default();
-            // A version is its name or its order number, `#4`, as for
-            // `ordo versions` and `ordo rollback`. A name goes as it is.
-            let version = if version.starts_with('#') {
-                match crate::versions::Versions::on(&ops.pool)
-                    .resolve(version)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return Err(e.to_exec_error("the version could not be activated")),
-                }
-            } else {
-                version.to_string()
-            };
-            let version = version.as_str();
-            // A rollback also puts back each tenant soaking on a move from
-            // the version, every write kept (increment 11b).
-            let activated = apply_op::activate_reverting(
-                &ops.pool,
-                Some(ops.pools.as_ref()),
-                ops.spaces.get().map(|s| s.as_ref()),
-                version,
-                caller,
-            )
-            .await;
-            let (
-                activation,
-                apply_op::Reverted {
-                    soaks: reverted,
-                    pins: moved_back,
-                },
-            ) = match activated {
-                Ok(done) => done,
-                Err(refusal) => return Err(ExecError::new(refusal.code(), refusal.to_string())),
-            };
-            if !moved_back.is_empty() {
-                ops.record(
-                    caller,
-                    ACTIVATE,
-                    "rollout-pins-reverted",
-                    format!(
-                        "version={version} tenants={} by={caller}",
-                        moved_back.join("+")
-                    ),
-                );
-            }
-            if !reverted.is_empty() {
-                ops.record(
-                    caller,
-                    ACTIVATE,
-                    "soaks-reverted",
-                    format!(
-                        "version={version} tenants={} by={caller}",
-                        reverted.join("+")
-                    ),
-                );
-            }
-            match activation {
-                Activation::Switched { from, to } => {
-                    ops.record(
-                        caller,
-                        ACTIVATE,
-                        "activated",
-                        format!(
-                            "version={to} was={} by={caller}",
-                            from.as_deref().unwrap_or("none")
-                        ),
-                    );
-                    json!({
-                        "state": "switched", "version": to, "from": from, "reverted": reverted,
-                        "movedBack": moved_back,
-                    })
-                }
-                Activation::AlreadyActive { version } => {
-                    json!({
-                        "state": "alreadyActive", "version": version, "from": version,
-                        "reverted": reverted, "movedBack": moved_back,
-                    })
-                }
-                Activation::Staged | Activation::RolloutStarted { .. } => {
-                    return Err(ExecError::internal("an activation answered staged"))
-                }
-            }
-        }
-        PLAN => {
-            let source = bound
-                .0
-                .get("program")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ExecError::internal("`$program` did not reach the platform op"))?;
-            let mut preview = apply_op::preview(&ops.pool, source)
-                .await
-                .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
-            // The holders this program calls, checked as the apply checks
-            // them, recording nothing (step G4).
-            preview
-                .notes
-                .extend(apply_op::peer_key_note(ops, source).await);
-            match apply_op::check_peers(ops, source, false).await {
-                Ok(notes) => preview.notes.extend(notes),
-                Err(refusal) => {
-                    if !matches!(preview.would, apply_op::Would::Refuse(_)) {
-                        preview.would = apply_op::Would::Refuse(refusal);
-                    }
-                }
-            }
-            preview.to_json()
-        }
-        LABEL => {
-            let version = text(bound, "version").unwrap_or_default();
-            let label = text(bound, "label");
-            let v = crate::versions::Versions::on(&ops.pool);
-            let version = v
-                .set_label(version, label)
-                .await
-                .map_err(|e| e.to_exec_error("the version's label was not changed"))?;
-            ops.record(
-                caller,
-                LABEL,
-                if label.is_some() {
-                    "labelled"
-                } else {
-                    "unlabelled"
-                },
-                format!("version={version} by={caller}"),
-            );
-            let ordinal = v
-                .ordinal_of(&version)
-                .await
-                .map_err(|e| e.to_exec_error("the version's order number could not be read"))?;
-            let label = v
-                .provenance(&version)
-                .await
-                .map_err(|e| e.to_exec_error("the version's label could not be read"))?
-                .label;
-            json!({ "version": version, "ordinal": ordinal, "label": label })
-        }
+        ACTIVATE => activate(ops, bound, caller).await?,
+        PLAN => plan(ops, bound).await?,
+        LABEL => label(ops, bound, caller).await?,
         DIFF => {
             let on = |k: &str| bound.0.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
             crate::versions_diff::diff(
@@ -1073,48 +933,8 @@ pub async fn execute(
             .map_err(|e| e.to_exec_error("the two versions could not be compared"))?
             .to_json()
         }
-        REVOKE => {
-            let version = text(bound, "version").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let move_to = text(bound, "moveTo").filter(|m| !m.is_empty());
-            let r = apply_op::revoke(&ops.pool, version, reason, move_to, caller)
-                .await
-                .map_err(|e| e.to_exec_error("the version was not revoked"))?;
-            if let Some((from, to)) = &r.moved {
-                ops.record(
-                    caller,
-                    REVOKE,
-                    "activated",
-                    format!("version={to} was={from} by={caller}"),
-                );
-            }
-            ops.record(
-                caller,
-                REVOKE,
-                "revoked",
-                format!("version={} by={caller}", r.version),
-            );
-            revoked_row(ops, &r.version, r.moved.as_ref().map(|(_, to)| to.as_str())).await?
-        }
-        UNREVOKE => {
-            let version = text(bound, "version").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let version = crate::versions::Versions::on(&ops.pool)
-                .unrevoke(version, reason, caller, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| e.to_exec_error("the revoke mark was not lifted"))?;
-            ops.record(
-                caller,
-                UNREVOKE,
-                "unrevoked",
-                format!("version={version} by={caller}"),
-            );
-            let mut row = revoked_row(ops, &version, None).await?;
-            if let Some(o) = row.as_object_mut() {
-                o.remove("moved");
-            }
-            row
-        }
+        REVOKE => revoke(ops, bound, caller).await?,
+        UNREVOKE => unrevoke(ops, bound, caller).await?,
         EVOLVE | PLANS | FAILURES | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK => {
             // Boxed: a step's future is deep, and a door task's stack is
             // not (a move overflowed it on CI's runners).
@@ -1125,102 +945,9 @@ pub async fn execute(
         }
         ORPHANS | PRUNE => crate::orphan_ops::execute(ops, name, bound, caller).await?,
         BACKUPS => crate::backups::execute(&ops.pool).await?,
-        REMOVE_VERSION => {
-            let version = text(bound, "version").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let move_to = text(bound, "moveTo").filter(|m| !m.is_empty());
-            let r = crate::version_removal::remove(
-                ops,
-                version,
-                move_to,
-                reason,
-                caller,
-                ordo_exec::clock::now_secs(),
-            )
-            .await
-            .map_err(|e| e.to_exec_error())?;
-            // One act on the stream, `--move-to` with it (Q9).
-            ops.record(
-                caller,
-                REMOVE_VERSION,
-                "version-removed",
-                format!(
-                    "version={} moved_to={} tenants={} by={caller} reason={reason}",
-                    r.version,
-                    r.moved_to.as_deref().unwrap_or("none"),
-                    r.moved.len()
-                ),
-            );
-            json!({
-                "version": r.version,
-                "ordinal": r.ordinal,
-                "movedTo": r.moved_to,
-                "moved": r.moved,
-            })
-        }
-        PIN => {
-            let tenant = text(bound, "tenant").unwrap_or_default();
-            let version = text(bound, "version").unwrap_or_default();
-            let v = crate::versions::Versions::on(&ops.pool);
-            refuse_pin_apart_from_kept(ops, tenant, version).await?;
-            let moved = v
-                .pin(tenant, version, caller, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
-            ops.record(
-                caller,
-                PIN,
-                "pinned",
-                format!(
-                    "tenant={tenant} version={} was={} by={caller}",
-                    moved.to,
-                    moved.from.as_deref().unwrap_or("none")
-                ),
-            );
-            let ordinal = v
-                .ordinal_of(&moved.to)
-                .await
-                .map_err(|e| e.to_exec_error("the version's order number could not be read"))?;
-            json!({
-                "tenant": moved.space,
-                "from": moved.from,
-                "to": moved.to,
-                "epoch": moved.epoch,
-                "ordinal": ordinal,
-            })
-        }
-        TENANT_VERSION => {
-            let tenant = text(bound, "tenant").unwrap_or_default();
-            let v = crate::versions::Versions::on(&ops.pool);
-            let read = |e: crate::versions::VersionRefusal| {
-                e.to_exec_error("the tenant's pin could not be read")
-            };
-            let Some(pin) = v.pin_of(tenant).await.map_err(read)? else {
-                return Err(crate::versions::VersionRefusal::NoTenant {
-                    space: tenant.to_string(),
-                }
-                .to_exec_error("the tenant's pin could not be read"));
-            };
-            let (ordinal, label) = match &pin.version {
-                Some(version) => (
-                    v.ordinal_of(version).await.map_err(read)?,
-                    v.provenance(version).await.map_err(read)?.label,
-                ),
-                None => (None, None),
-            };
-            let history = v.pin_history(tenant).await.map_err(read)?;
-            json!({
-                "tenant": tenant,
-                "version": pin.version,
-                "ordinal": ordinal,
-                "label": label,
-                "epoch": pin.epoch,
-                "history": history.iter().map(|c| json!({
-                    "from": c.from, "to": c.to, "epoch": c.epoch,
-                    "actor": c.actor, "cause": c.cause, "at": c.at,
-                })).collect::<Vec<_>>(),
-            })
-        }
+        REMOVE_VERSION => remove_version(ops, bound, caller).await?,
+        PIN => pin(ops, bound, caller).await?,
+        TENANT_VERSION => tenant_version(ops, bound).await?,
         REVOKED => {
             let mut list = crate::versions::Versions::on(&ops.pool)
                 .pinned_to_revoked()
@@ -1234,732 +961,33 @@ pub async fn execute(
             .await;
             json!({ "versions": list.iter().map(revoked_json).collect::<Vec<_>>() })
         }
-        MOVE_OFF_REVOKED => {
-            let tenant = text(bound, "tenant").unwrap_or_default();
-            let moved = crate::versions::Versions::on(&ops.pool)
-                .move_off_revoked(
-                    tenant,
-                    caller,
-                    crate::versions::PinCause::Demand,
-                    ordo_exec::clock::now_secs(),
-                )
-                .await
-                .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
-            ops.record(
-                caller,
-                MOVE_OFF_REVOKED,
-                "moved-off-revoked",
-                format!(
-                    "tenant={tenant} version={} was={} by={caller}",
-                    moved.change.to,
-                    moved.change.from.as_deref().unwrap_or("none")
-                ),
-            );
-            crate::revoked_moves::moved_json(&ops.pool, &moved).await?
-        }
-        SET_MOVE_TARGET => {
-            let tenant = text(bound, "tenant").unwrap_or_default();
-            let version = text(bound, "version").filter(|v| !v.is_empty());
-            let v = crate::versions::Versions::on(&ops.pool);
-            let set = v
-                .set_move_target(tenant, version, caller, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| e.to_exec_error("the tenant's move target was not set"))?;
-            ops.record(
-                caller,
-                SET_MOVE_TARGET,
-                "move-target",
-                format!(
-                    "tenant={tenant} target={} by={caller}",
-                    set.as_deref().unwrap_or("cleared")
-                ),
-            );
-            let ordinal = match &set {
-                Some(t) => v
-                    .ordinal_of(t)
-                    .await
-                    .map_err(|e| e.to_exec_error("the version's order number could not be read"))?,
-                None => None,
-            };
-            json!({ "tenant": tenant, "target": set, "ordinal": ordinal })
-        }
-        VERSION_SETTINGS => {
-            let limit = bound
-                .0
-                .get("limit")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(DEFAULT_LIMIT)
-                .clamp(1, crate::versions::MAX_SETTING_HISTORY as i64);
-            let v = crate::versions::Versions::on(&ops.pool);
-            let read = |e: crate::versions::VersionRefusal| {
-                e.to_exec_error("the version settings could not be read")
-            };
-            let settings = v.settings().await.map_err(read)?;
-            let history = v
-                .setting_history(usize::try_from(limit).unwrap_or(20))
-                .await
-                .map_err(read)?;
-            let mut row = settings_json(&settings);
-            row["rollout"] = crate::rollouts::Rollouts::on(&ops.pool)
-                .settings()
-                .await
-                .map_err(|e| e.to_exec_error("the rollout settings could not be read"))?
-                .to_json();
-            row["backfill"] = crate::backfill::stored_settings(&ops.pool)
-                .await
-                .map_err(|e| e.to_exec_error("the backfill settings could not be read"))?
-                .to_json();
-            row["windows"] = crate::windows::Windows::on(&ops.pool)
-                .limits()
-                .await
-                .map_err(|e| e.to_exec_error("the window settings could not be read"))?
-                .to_json();
-            row["limits"] = crate::input_caps::InputCaps::current().to_json();
-            row["evolve"] = crate::evolve_settings::EvolveSettings::current().to_json();
-            row["soakSecs"] = json!(crate::dual_writes::stored_soak_secs(&ops.pool)
-                .await
-                .map_err(|e| e.to_exec_error("soak.length could not be read"))?);
-            row["waiting"] = waiting_json(&ops.pool).await;
-            row["history"] = json!(history
-                .iter()
-                .map(|c| json!({
-                    "setting": c.setting, "value": c.value, "actor": c.actor,
-                    "reason": c.reason, "at": c.at,
-                }))
-                .collect::<Vec<_>>());
-            row
-        }
-        SET_VERSION_SETTING => {
-            let named = text(bound, "setting").unwrap_or_default();
-            // The rollout settings are stored beside the version settings
-            // and set through the same op (ruled 2026-11-23, Q15).
-            if let Some(setting) = crate::rollouts::setting_name(named)
-                .filter(|_| named.trim().starts_with("rollout."))
-            {
-                let value = text(bound, "value").filter(|v| !v.is_empty());
-                let reason = text(bound, "reason").unwrap_or_default();
-                let (changed, now) = crate::rollouts::Rollouts::on(&ops.pool)
-                    .set_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
-                    .await
-                    .map_err(|e| e.to_exec_error("the rollout setting was not changed"))?;
-                let value = now.to_json()[crate::rollouts::json_key(setting)].clone();
-                if changed {
-                    ops.record(
-                        caller,
-                        SET_VERSION_SETTING,
-                        "version-setting",
-                        format!("setting={setting} value={value} by={caller}"),
-                    );
-                }
-                let v = crate::versions::Versions::on(&ops.pool);
-                let mut row = settings_json(
-                    &v.settings()
-                        .await
-                        .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
-                );
-                row["rollout"] = now.to_json();
-                row["setting"] = json!(setting);
-                row["value"] = value;
-                row["changed"] = json!(changed);
-                row["waiting"] = waiting_json(&ops.pool).await;
-                return Ok(ExecResult {
-                    position: None,
-                    rows: vec![row],
-                    next_cursor: None,
-                });
-            }
-            // So are the backfill settings (Q15): what a stored step's
-            // backfill runs with.
-            if named.trim().starts_with("backfill.") {
-                let value = text(bound, "value").filter(|v| !v.is_empty());
-                let reason = text(bound, "reason").unwrap_or_default();
-                let (changed, now) = crate::backfill::set_setting(
-                    &ops.pool,
-                    named,
-                    value,
-                    caller,
-                    reason,
-                    ordo_exec::clock::now_secs(),
-                )
-                .await
-                .map_err(|e| e.to_exec_error("the backfill setting was not changed"))?;
-                let setting = crate::backfill::setting_name(named).unwrap_or_default();
-                let value = now.to_json()[match setting {
-                    crate::backfill::CHUNK_ROWS_SETTING => "chunkRows",
-                    crate::backfill::CHUNK_TIMEOUT_SETTING => "chunkTimeout",
-                    crate::backfill::MAX_ATTEMPTS_SETTING => "maxAttempts",
-                    crate::backfill::CONCURRENCY_SETTING => "concurrency",
-                    crate::backfill::PER_DATABASE_SETTING => "perDatabase",
-                    crate::backfill::MAX_FAILED_ROWS_SETTING => "maxFailedRows",
-                    crate::backfill::FUNCTION_RETRIES_SETTING => "functionRetries",
-                    crate::backfill::FUNCTION_BACKOFF_SETTING => "functionBackoff",
-                    crate::backfill::SWITCH_HOLD_MAX_SETTING => "switchHoldMax",
-                    _ => "budget",
-                }]
-                .clone();
-                if changed {
-                    ops.record(
-                        caller,
-                        SET_VERSION_SETTING,
-                        "version-setting",
-                        format!("setting={setting} value={value} by={caller}"),
-                    );
-                }
-                let v = crate::versions::Versions::on(&ops.pool);
-                let mut row = settings_json(
-                    &v.settings()
-                        .await
-                        .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
-                );
-                row["backfill"] = now.to_json();
-                row["setting"] = json!(setting);
-                row["value"] = value;
-                row["changed"] = json!(changed);
-                row["waiting"] = waiting_json(&ops.pool).await;
-                return Ok(ExecResult {
-                    position: None,
-                    rows: vec![row],
-                    next_cursor: None,
-                });
-            }
-            // And `soak.length` (§7; owner, 2026-11-25).
-            if named.trim() == crate::dual_writes::SOAK_SETTING {
-                let value = text(bound, "value").filter(|v| !v.is_empty());
-                let reason = text(bound, "reason").unwrap_or_default();
-                let (changed, secs) = crate::dual_writes::set_soak(
-                    &ops.pool,
-                    value,
-                    caller,
-                    reason,
-                    ordo_exec::clock::now_secs(),
-                )
-                .await
-                .map_err(|e| e.to_exec_error("soak.length was not changed"))?;
-                if changed {
-                    ops.record(
-                        caller,
-                        SET_VERSION_SETTING,
-                        "version-setting",
-                        format!("setting=soak.length value={secs} by={caller}"),
-                    );
-                }
-                let v = crate::versions::Versions::on(&ops.pool);
-                let mut row = settings_json(
-                    &v.settings()
-                        .await
-                        .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
-                );
-                row["soakSecs"] = json!(secs);
-                row["setting"] = json!(crate::dual_writes::SOAK_SETTING);
-                row["value"] = json!(secs);
-                row["changed"] = json!(changed);
-                row["waiting"] = waiting_json(&ops.pool).await;
-                return Ok(ExecResult {
-                    position: None,
-                    rows: vec![row],
-                    next_cursor: None,
-                });
-            }
-            // So are the maintenance window caps (owner, 2026-11-25: no
-            // number is hard coded).
-            if named.trim().starts_with("windows.") {
-                let value = text(bound, "value").filter(|v| !v.is_empty());
-                let reason = text(bound, "reason").unwrap_or_default();
-                let (changed, now) = crate::windows::Windows::on(&ops.pool)
-                    .set_setting(named, value, caller, reason, ordo_exec::clock::now_secs())
-                    .await
-                    .map_err(|e| e.to_exec_error("the window setting was not changed"))?;
-                let setting = crate::windows::setting_name(named).unwrap_or_default();
-                let value = now.to_json()[crate::windows::WindowLimits::json_key(setting)].clone();
-                if changed {
-                    ops.record(
-                        caller,
-                        SET_VERSION_SETTING,
-                        "version-setting",
-                        format!("setting={setting} value={value} by={caller}"),
-                    );
-                }
-                let v = crate::versions::Versions::on(&ops.pool);
-                let mut row = settings_json(
-                    &v.settings()
-                        .await
-                        .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
-                );
-                row["windows"] = now.to_json();
-                row["setting"] = json!(setting);
-                row["value"] = value;
-                row["changed"] = json!(changed);
-                row["waiting"] = waiting_json(&ops.pool).await;
-                return Ok(ExecResult {
-                    position: None,
-                    rows: vec![row],
-                    next_cursor: None,
-                });
-            }
-            // And the input caps (owner, 2026-11-25).
-            if named.trim().starts_with("limits.") {
-                let value = text(bound, "value").filter(|v| !v.is_empty());
-                let reason = text(bound, "reason").unwrap_or_default();
-                let (changed, now) = crate::input_caps::set_setting(
-                    &ops.pool,
-                    named,
-                    value,
-                    caller,
-                    reason,
-                    ordo_exec::clock::now_secs(),
-                )
-                .await
-                .map_err(|e| e.to_exec_error("the input cap was not changed"))?;
-                let setting = crate::input_caps::setting_name(named).unwrap_or_default();
-                let value = now.to_json()[crate::input_caps::InputCaps::json_key(setting)].clone();
-                if changed {
-                    ops.record(
-                        caller,
-                        SET_VERSION_SETTING,
-                        "version-setting",
-                        format!("setting={setting} value={value} by={caller}"),
-                    );
-                }
-                let v = crate::versions::Versions::on(&ops.pool);
-                let mut row = settings_json(
-                    &v.settings()
-                        .await
-                        .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
-                );
-                row["limits"] = now.to_json();
-                row["setting"] = json!(setting);
-                row["value"] = value;
-                row["changed"] = json!(changed);
-                row["waiting"] = waiting_json(&ops.pool).await;
-                return Ok(ExecResult {
-                    position: None,
-                    rows: vec![row],
-                    next_cursor: None,
-                });
-            }
-            // And the evolution machinery's numbers (owner, 2026-11-25).
-            if named.trim().starts_with("evolve.") {
-                let value = text(bound, "value").filter(|v| !v.is_empty());
-                let reason = text(bound, "reason").unwrap_or_default();
-                let (changed, now) = crate::evolve_settings::set_setting(
-                    &ops.pool,
-                    named,
-                    value,
-                    caller,
-                    reason,
-                    ordo_exec::clock::now_secs(),
-                )
-                .await
-                .map_err(|e| e.to_exec_error("the evolution setting was not changed"))?;
-                let setting = crate::evolve_settings::setting_name(named).unwrap_or_default();
-                let value = now.to_json()
-                    [crate::evolve_settings::EvolveSettings::json_key(setting)]
-                .clone();
-                if changed {
-                    ops.record(
-                        caller,
-                        SET_VERSION_SETTING,
-                        "version-setting",
-                        format!("setting={setting} value={value} by={caller}"),
-                    );
-                }
-                let v = crate::versions::Versions::on(&ops.pool);
-                let mut row = settings_json(
-                    &v.settings()
-                        .await
-                        .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
-                );
-                row["evolve"] = now.to_json();
-                row["setting"] = json!(setting);
-                row["value"] = value;
-                row["changed"] = json!(changed);
-                row["waiting"] = waiting_json(&ops.pool).await;
-                return Ok(ExecResult {
-                    position: None,
-                    rows: vec![row],
-                    next_cursor: None,
-                });
-            }
-            let Some(setting) = crate::versions::VersionSetting::parse(named) else {
-                return Err(ExecError::new(
-                    ordo_api::ErrorCode::InvalidParam,
-                    format!(
-                        "the version setting was not changed: `{named}` is not one. There are \
-                         {}, soak.length, the rollout settings {}, the backfill settings {}, \
-                         the window settings {}, the input caps {} and the evolution settings {}",
-                        crate::versions::VersionSetting::ALL
-                            .map(|s| s.name())
-                            .join(", "),
-                        crate::rollouts::SETTINGS.join(", "),
-                        crate::backfill::SETTINGS.join(", "),
-                        crate::windows::SETTINGS.map(|(n, ..)| n).join(", "),
-                        crate::input_caps::SETTINGS.map(|(n, ..)| n).join(", "),
-                        crate::evolve_settings::SETTINGS.map(|(n, ..)| n).join(", ")
-                    ),
-                ));
-            };
-            let value = text(bound, "value").filter(|v| !v.is_empty());
-            let reason = text(bound, "reason").unwrap_or_default();
-            let set = crate::versions::Versions::on(&ops.pool)
-                .set_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| e.to_exec_error("the version setting was not changed"))?;
-            let changed = matches!(set, crate::versions::SettingSet::Changed(_));
-            let now = set.settings().value(setting);
-            if changed {
-                ops.record(
-                    caller,
-                    SET_VERSION_SETTING,
-                    "version-setting",
-                    format!(
-                        "setting={} value={} by={caller}",
-                        setting.name(),
-                        now.as_deref().unwrap_or("unset")
-                    ),
-                );
-            }
-            let mut row = settings_json(set.settings());
-            row["setting"] = json!(setting.name());
-            row["value"] = json!(now);
-            row["changed"] = json!(changed);
-            row["waiting"] = waiting_json(&ops.pool).await;
-            row
-        }
-        ENVIRONMENTS => {
-            let read = |e: crate::environments::EnvironmentRefusal| {
-                e.to_exec_error("the environments could not be read")
-            };
-            let envs = crate::environments::Environments::on(&ops.pool);
-            let chain = envs.chain().await.map_err(read)?;
-            let named = match text(bound, "name").filter(|n| !n.is_empty()) {
-                Some(n) => Some(envs.require(n).await.map_err(read)?),
-                None => None,
-            };
-            let settings = envs.promotion_settings().await.map_err(read)?;
-            json!({
-                "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
-                "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
-                "environment": named.as_ref().map(environment_json),
-                "skipStaging": settings.skip_staging,
-            })
-        }
-        REGISTER_ENVIRONMENT => {
-            let name = text(bound, "name").unwrap_or_default();
-            let position = bound
-                .0
-                .get("position")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            let reason = text(bound, "reason").unwrap_or_default();
-            let refused = |e: crate::environments::EnvironmentRefusal| {
-                e.to_exec_error("the environment was not registered")
-            };
-            let door = door_of(bound).map_err(refused)?;
-            let chain = crate::environments::Environments::on(&ops.pool)
-                .register_with_door(
-                    name,
-                    position,
-                    door,
-                    caller,
-                    reason,
-                    ordo_exec::clock::now_secs(),
-                )
-                .await
-                .map_err(refused)?;
-            ops.record(
-                caller,
-                REGISTER_ENVIRONMENT,
-                "environment-registered",
-                format!("environment={name} by={caller}"),
-            );
-            json!({
-                "registered": name,
-                "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
-                "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
-            })
-        }
-        SET_OWN_ENVIRONMENT => {
-            let name = text(bound, "name").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let (chain, changed) = crate::environments::Environments::on(&ops.pool)
-                .set_own(name, reason)
-                .await
-                .map_err(|e| e.to_exec_error("this deployment's environment was not changed"))?;
-            if changed {
-                ops.record(
-                    caller,
-                    SET_OWN_ENVIRONMENT,
-                    "environment-own",
-                    format!("environment={name} by={caller} reason={}", reason.trim()),
-                );
-            }
-            json!({
-                "own": name, "changed": changed,
-                "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
-            })
-        }
-        REMOVE_ENVIRONMENT => {
-            let name = text(bound, "name").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let chain = crate::environments::Environments::on(&ops.pool)
-                .remove(name, reason)
-                .await
-                .map_err(|e| e.to_exec_error("the environment was not removed"))?;
-            ops.record(
-                caller,
-                REMOVE_ENVIRONMENT,
-                "environment-removed",
-                format!("environment={name} by={caller} reason={}", reason.trim()),
-            );
-            json!({
-                "removed": name,
-                "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
-                "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
-            })
-        }
-        RENAME_ENVIRONMENT => {
-            let name = text(bound, "name").unwrap_or_default();
-            let to = text(bound, "to").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let chain = crate::environments::Environments::on(&ops.pool)
-                .rename(name, to, reason)
-                .await
-                .map_err(|e| e.to_exec_error("the environment was not renamed"))?;
-            ops.record(
-                caller,
-                RENAME_ENVIRONMENT,
-                "environment-renamed",
-                format!(
-                    "environment={name} to={to} by={caller} reason={}",
-                    reason.trim()
-                ),
-            );
-            json!({
-                "renamed": name, "to": to,
-                "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
-                "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
-            })
-        }
-        VERSION_SOURCE => {
-            let asked = text(bound, "version").unwrap_or_default();
-            let read = |e: crate::versions::VersionRefusal| {
-                e.to_exec_error("the version's source could not be read")
-            };
-            let v = crate::versions::Versions::on(&ops.pool);
-            let version = v.resolve(asked).await.map_err(read)?;
-            let stored =
-                v.get(&version).await.map_err(read)?.ok_or_else(|| {
-                    ExecError::new(ordo_api::ErrorCode::NotFound, "no such version")
-                })?;
-            let doc: serde_json::Value = serde_json::from_str(&stored.artifact)
-                .map_err(|e| ExecError::internal(format!("the stored artifact: {e}")))?;
-            let hashes = ordo_plan::artifact::code_hashes(&doc);
-            let mut files = apply_op::CodeFiles::new();
-            for (path, hash) in &hashes {
-                let bytes = crate::functions::load_code(&ops.pool, hash)
-                    .await
-                    .map_err(|e| ExecError::internal(format!("function code: {e}")))?
-                    .ok_or_else(|| {
-                        ExecError::internal(format!("the code for `{path}` is not stored"))
-                    })?;
-                files.insert(
-                    path.clone(),
-                    apply_op::CodeFile {
-                        hash: hash.clone(),
-                        text: String::from_utf8_lossy(&bytes).into_owned(),
-                    },
-                );
-            }
-            let (_, source_id) = v
-                .identity(&version)
-                .await
-                .map_err(read)?
-                .unwrap_or_default();
-            let activated = v.activated_at(&version).await.map_err(read)?.is_some();
-            let env = crate::environments::Environments::on(&ops.pool)
-                .own()
-                .await
-                .map_err(|e| e.to_exec_error("the environment could not be read"))?;
-            json!({
-                "env": env.name, "version": version, "source": stored.source,
-                "sourceId": source_id, "codeHashes": hashes,
-                "code": apply_op::code_text(&files), "activated": activated,
-                "readBy": caller,
-            })
-        }
-        PROMOTE => {
-            let get = |k: &str| text(bound, k).unwrap_or_default().to_string();
-            let activate = bound
-                .0
-                .get("activate")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let reason = get("reason");
-            let version = get("version");
-            let credential = crate::promotion::SourceCredential::Person {
-                token: get("fromToken"),
-            };
-            let done = crate::promotion::promote(
-                &ops.pool,
-                ops.pools.as_ref(),
-                crate::promotion::PromoteRequest {
-                    version: &version,
-                    credential: &credential,
-                    reason: &reason,
-                    activate,
-                    peers: crate::peer_client::of(ops),
-                },
-                caller,
-                ordo_exec::clock::now_secs(),
-            )
-            .await
-            .map_err(|e| e.to_exec_error("the version was not promoted"))?;
-            ops.record(
-                caller,
-                PROMOTE,
-                "promoted",
-                format!(
-                    "version={} from={} to={} source={} by={caller} reason={}",
-                    done.report.version,
-                    done.from,
-                    done.to,
-                    done.source_id,
-                    reason.trim()
-                ),
-            );
-            json!({
-                "promoted": done.report.version, "from": done.from, "to": done.to,
-                "sourceId": done.source_id, "report": done.report.to_json(),
-            })
-        }
-        SET_ENVIRONMENT_DOOR => {
-            let name = text(bound, "name").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let refused = |e: crate::environments::EnvironmentRefusal| {
-                e.to_exec_error("the environment's door was not recorded")
-            };
-            let door = door_of(bound).map_err(refused)?;
-            let chain = crate::environments::Environments::on(&ops.pool)
-                .set_door(name, door.clone(), reason)
-                .await
-                .map_err(refused)?;
-            ops.record(
-                caller,
-                SET_ENVIRONMENT_DOOR,
-                "environment-door",
-                format!(
-                    "environment={name} address={} by={caller} reason={}",
-                    door.as_ref().map_or("cleared", |d| d.address.as_str()),
-                    reason.trim()
-                ),
-            );
-            let row = chain.iter().find(|e| e.name == name.trim());
-            json!({
-                "name": name.trim(),
-                "door": row.map(environment_json).map(|e| e["door"].clone()),
-                "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
-                "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
-            })
-        }
+        MOVE_OFF_REVOKED => move_off_revoked(ops, bound, caller).await?,
+        SET_MOVE_TARGET => set_move_target(ops, bound, caller).await?,
+        VERSION_SETTINGS => version_settings(ops, bound).await?,
+        SET_VERSION_SETTING => set_version_setting(ops, bound, caller).await?,
+        ENVIRONMENTS => environments(ops, bound).await?,
+        REGISTER_ENVIRONMENT => register_environment(ops, bound, caller).await?,
+        SET_OWN_ENVIRONMENT => set_own_environment(ops, bound, caller).await?,
+        REMOVE_ENVIRONMENT => remove_environment(ops, bound, caller).await?,
+        RENAME_ENVIRONMENT => rename_environment(ops, bound, caller).await?,
+        VERSION_SOURCE => version_source(ops, bound, caller).await?,
+        PROMOTE => promote(ops, bound, caller).await?,
+        SET_ENVIRONMENT_DOOR => set_environment_door(ops, bound, caller).await?,
         SET_PROMOTION_SETTING
             if crate::environments::is_prune_setting(
                 text(bound, "setting").unwrap_or_default(),
             ) =>
         {
-            let value = text(bound, "value").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let envs = crate::environments::Environments::on(&ops.pool);
-            let (on, changed) = envs
-                .set_prune_enabled(value, caller, reason, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| e.to_exec_error("the prune setting was not changed"))?;
-            let shown = if on { "on" } else { "off" };
-            if changed {
-                ops.record(
-                    caller,
-                    SET_PROMOTION_SETTING,
-                    "prune-setting",
-                    format!(
-                        "setting={} value={shown} by={caller} reason={}",
-                        crate::environments::PRUNE_ENABLED,
-                        reason.trim()
-                    ),
-                );
-            }
-            let skip = envs
-                .promotion_settings()
-                .await
-                .map_err(|e| e.to_exec_error("the settings could not be read"))?;
-            json!({
-                "setting": crate::environments::PRUNE_ENABLED, "value": shown,
-                "changed": changed, "skipStaging": skip.skip_staging,
-            })
+            set_prune_setting(ops, bound, caller).await?
         }
         SET_PROMOTION_SETTING
             if crate::environments::is_preview_setting(
                 text(bound, "setting").unwrap_or_default(),
             ) =>
         {
-            let value = text(bound, "value").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let envs = crate::environments::Environments::on(&ops.pool);
-            let (on, changed) = envs
-                .set_preview_values(value, caller, reason, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| e.to_exec_error("the preview setting was not changed"))?;
-            let shown = if on { "on" } else { "off" };
-            if changed {
-                ops.record(
-                    caller,
-                    SET_PROMOTION_SETTING,
-                    "preview-setting",
-                    format!(
-                        "setting={} value={shown} by={caller} reason={}",
-                        crate::environments::PREVIEW_VALUES,
-                        reason.trim()
-                    ),
-                );
-            }
-            let skip = envs
-                .promotion_settings()
-                .await
-                .map_err(|e| e.to_exec_error("the settings could not be read"))?;
-            json!({
-                "setting": crate::environments::PREVIEW_VALUES, "value": shown,
-                "changed": changed, "skipStaging": skip.skip_staging,
-            })
+            set_preview_setting(ops, bound, caller).await?
         }
-        SET_PROMOTION_SETTING => {
-            let setting = text(bound, "setting").unwrap_or_default();
-            let value = text(bound, "value").unwrap_or_default();
-            let reason = text(bound, "reason").unwrap_or_default();
-            let (settings, changed) = crate::environments::Environments::on(&ops.pool)
-                .set_promotion_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| e.to_exec_error("the promotion setting was not changed"))?;
-            let (name, shown) = match crate::environments::rehearsal_setting(setting) {
-                Some(name) => (name, value.trim()),
-                None => (
-                    crate::environments::SKIP_STAGING,
-                    if settings.skip_staging { "on" } else { "off" },
-                ),
-            };
-            if changed {
-                ops.record(
-                    caller,
-                    SET_PROMOTION_SETTING,
-                    "promotion-setting",
-                    format!(
-                        "setting={name} value={shown} by={caller} reason={}",
-                        reason.trim()
-                    ),
-                );
-            }
-            json!({
-                "setting": name, "value": shown,
-                "changed": changed, "skipStaging": settings.skip_staging,
-            })
-        }
+        SET_PROMOTION_SETTING => set_promotion_setting(ops, bound, caller).await?,
         other => return Err(ExecError::internal(format!("`{other}` is not a deploy op"))),
     };
     Ok(ExecResult {
@@ -1967,6 +995,1138 @@ pub async fn execute(
         rows: vec![row],
         next_cursor: None,
     })
+}
+
+async fn activate(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let version = bound
+        .0
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    // A version is its name or its order number, `#4`, as for
+    // `ordo versions` and `ordo rollback`. A name goes as it is.
+    let version = if version.starts_with('#') {
+        match crate::versions::Versions::on(&ops.pool)
+            .resolve(version)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Err(e.to_exec_error("the version could not be activated")),
+        }
+    } else {
+        version.to_string()
+    };
+    let version = version.as_str();
+    // A rollback also puts back each tenant soaking on a move from
+    // the version, every write kept (increment 11b).
+    let activated = apply_op::activate_reverting(
+        &ops.pool,
+        Some(ops.pools.as_ref()),
+        ops.spaces.get().map(|s| s.as_ref()),
+        version,
+        caller,
+    )
+    .await;
+    let (
+        activation,
+        apply_op::Reverted {
+            soaks: reverted,
+            pins: moved_back,
+        },
+    ) = match activated {
+        Ok(done) => done,
+        Err(refusal) => return Err(ExecError::new(refusal.code(), refusal.to_string())),
+    };
+    if !moved_back.is_empty() {
+        ops.record(
+            caller,
+            ACTIVATE,
+            "rollout-pins-reverted",
+            format!(
+                "version={version} tenants={} by={caller}",
+                moved_back.join("+")
+            ),
+        );
+    }
+    if !reverted.is_empty() {
+        ops.record(
+            caller,
+            ACTIVATE,
+            "soaks-reverted",
+            format!(
+                "version={version} tenants={} by={caller}",
+                reverted.join("+")
+            ),
+        );
+    }
+    Ok(match activation {
+        Activation::Switched { from, to } => {
+            ops.record(
+                caller,
+                ACTIVATE,
+                "activated",
+                format!(
+                    "version={to} was={} by={caller}",
+                    from.as_deref().unwrap_or("none")
+                ),
+            );
+            json!({
+                "state": "switched", "version": to, "from": from, "reverted": reverted,
+                "movedBack": moved_back,
+            })
+        }
+        Activation::AlreadyActive { version } => {
+            json!({
+                "state": "alreadyActive", "version": version, "from": version,
+                "reverted": reverted, "movedBack": moved_back,
+            })
+        }
+        Activation::Staged | Activation::RolloutStarted { .. } => {
+            return Err(ExecError::internal("an activation answered staged"))
+        }
+    })
+}
+
+async fn plan(ops: &DeploymentOps, bound: &BoundParams) -> Result<serde_json::Value, ExecError> {
+    let source = bound
+        .0
+        .get("program")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ExecError::internal("`$program` did not reach the platform op"))?;
+    let mut preview = apply_op::preview(&ops.pool, source)
+        .await
+        .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
+    // The holders this program calls, checked as the apply checks
+    // them, recording nothing (step G4).
+    preview
+        .notes
+        .extend(apply_op::peer_key_note(ops, source).await);
+    match apply_op::check_peers(ops, source, false).await {
+        Ok(notes) => preview.notes.extend(notes),
+        Err(refusal) => {
+            if !matches!(preview.would, apply_op::Would::Refuse(_)) {
+                preview.would = apply_op::Would::Refuse(refusal);
+            }
+        }
+    }
+    Ok(preview.to_json())
+}
+
+async fn label(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let version = text(bound, "version").unwrap_or_default();
+    let label = text(bound, "label");
+    let v = crate::versions::Versions::on(&ops.pool);
+    let version = v
+        .set_label(version, label)
+        .await
+        .map_err(|e| e.to_exec_error("the version's label was not changed"))?;
+    ops.record(
+        caller,
+        LABEL,
+        if label.is_some() {
+            "labelled"
+        } else {
+            "unlabelled"
+        },
+        format!("version={version} by={caller}"),
+    );
+    let ordinal = v
+        .ordinal_of(&version)
+        .await
+        .map_err(|e| e.to_exec_error("the version's order number could not be read"))?;
+    let label = v
+        .provenance(&version)
+        .await
+        .map_err(|e| e.to_exec_error("the version's label could not be read"))?
+        .label;
+    Ok(json!({ "version": version, "ordinal": ordinal, "label": label }))
+}
+
+async fn revoke(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let version = text(bound, "version").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let move_to = text(bound, "moveTo").filter(|m| !m.is_empty());
+    let r = apply_op::revoke(&ops.pool, version, reason, move_to, caller)
+        .await
+        .map_err(|e| e.to_exec_error("the version was not revoked"))?;
+    if let Some((from, to)) = &r.moved {
+        ops.record(
+            caller,
+            REVOKE,
+            "activated",
+            format!("version={to} was={from} by={caller}"),
+        );
+    }
+    ops.record(
+        caller,
+        REVOKE,
+        "revoked",
+        format!("version={} by={caller}", r.version),
+    );
+    revoked_row(ops, &r.version, r.moved.as_ref().map(|(_, to)| to.as_str())).await
+}
+
+async fn unrevoke(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let version = text(bound, "version").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let version = crate::versions::Versions::on(&ops.pool)
+        .unrevoke(version, reason, caller, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the revoke mark was not lifted"))?;
+    ops.record(
+        caller,
+        UNREVOKE,
+        "unrevoked",
+        format!("version={version} by={caller}"),
+    );
+    let mut row = revoked_row(ops, &version, None).await?;
+    if let Some(o) = row.as_object_mut() {
+        o.remove("moved");
+    }
+    Ok(row)
+}
+
+async fn remove_version(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let version = text(bound, "version").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let move_to = text(bound, "moveTo").filter(|m| !m.is_empty());
+    let r = crate::version_removal::remove(
+        ops,
+        version,
+        move_to,
+        reason,
+        caller,
+        ordo_exec::clock::now_secs(),
+    )
+    .await
+    .map_err(|e| e.to_exec_error())?;
+    // One act on the stream, `--move-to` with it (Q9).
+    ops.record(
+        caller,
+        REMOVE_VERSION,
+        "version-removed",
+        format!(
+            "version={} moved_to={} tenants={} by={caller} reason={reason}",
+            r.version,
+            r.moved_to.as_deref().unwrap_or("none"),
+            r.moved.len()
+        ),
+    );
+    Ok(json!({
+        "version": r.version,
+        "ordinal": r.ordinal,
+        "movedTo": r.moved_to,
+        "moved": r.moved,
+    }))
+}
+
+async fn pin(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let tenant = text(bound, "tenant").unwrap_or_default();
+    let version = text(bound, "version").unwrap_or_default();
+    let v = crate::versions::Versions::on(&ops.pool);
+    refuse_pin_apart_from_kept(ops, tenant, version).await?;
+    let moved = v
+        .pin(tenant, version, caller, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
+    ops.record(
+        caller,
+        PIN,
+        "pinned",
+        format!(
+            "tenant={tenant} version={} was={} by={caller}",
+            moved.to,
+            moved.from.as_deref().unwrap_or("none")
+        ),
+    );
+    let ordinal = v
+        .ordinal_of(&moved.to)
+        .await
+        .map_err(|e| e.to_exec_error("the version's order number could not be read"))?;
+    Ok(json!({
+        "tenant": moved.space,
+        "from": moved.from,
+        "to": moved.to,
+        "epoch": moved.epoch,
+        "ordinal": ordinal,
+    }))
+}
+
+async fn tenant_version(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+) -> Result<serde_json::Value, ExecError> {
+    let tenant = text(bound, "tenant").unwrap_or_default();
+    let v = crate::versions::Versions::on(&ops.pool);
+    let read =
+        |e: crate::versions::VersionRefusal| e.to_exec_error("the tenant's pin could not be read");
+    let Some(pin) = v.pin_of(tenant).await.map_err(read)? else {
+        return Err(crate::versions::VersionRefusal::NoTenant {
+            space: tenant.to_string(),
+        }
+        .to_exec_error("the tenant's pin could not be read"));
+    };
+    let (ordinal, label) = match &pin.version {
+        Some(version) => (
+            v.ordinal_of(version).await.map_err(read)?,
+            v.provenance(version).await.map_err(read)?.label,
+        ),
+        None => (None, None),
+    };
+    let history = v.pin_history(tenant).await.map_err(read)?;
+    Ok(json!({
+        "tenant": tenant,
+        "version": pin.version,
+        "ordinal": ordinal,
+        "label": label,
+        "epoch": pin.epoch,
+        "history": history.iter().map(|c| json!({
+            "from": c.from, "to": c.to, "epoch": c.epoch,
+            "actor": c.actor, "cause": c.cause, "at": c.at,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn move_off_revoked(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let tenant = text(bound, "tenant").unwrap_or_default();
+    let moved = crate::versions::Versions::on(&ops.pool)
+        .move_off_revoked(
+            tenant,
+            caller,
+            crate::versions::PinCause::Demand,
+            ordo_exec::clock::now_secs(),
+        )
+        .await
+        .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
+    ops.record(
+        caller,
+        MOVE_OFF_REVOKED,
+        "moved-off-revoked",
+        format!(
+            "tenant={tenant} version={} was={} by={caller}",
+            moved.change.to,
+            moved.change.from.as_deref().unwrap_or("none")
+        ),
+    );
+    crate::revoked_moves::moved_json(&ops.pool, &moved).await
+}
+
+async fn set_move_target(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let tenant = text(bound, "tenant").unwrap_or_default();
+    let version = text(bound, "version").filter(|v| !v.is_empty());
+    let v = crate::versions::Versions::on(&ops.pool);
+    let set = v
+        .set_move_target(tenant, version, caller, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the tenant's move target was not set"))?;
+    ops.record(
+        caller,
+        SET_MOVE_TARGET,
+        "move-target",
+        format!(
+            "tenant={tenant} target={} by={caller}",
+            set.as_deref().unwrap_or("cleared")
+        ),
+    );
+    let ordinal = match &set {
+        Some(t) => v
+            .ordinal_of(t)
+            .await
+            .map_err(|e| e.to_exec_error("the version's order number could not be read"))?,
+        None => None,
+    };
+    Ok(json!({ "tenant": tenant, "target": set, "ordinal": ordinal }))
+}
+
+async fn version_settings(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+) -> Result<serde_json::Value, ExecError> {
+    let limit = bound
+        .0
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, crate::versions::MAX_SETTING_HISTORY as i64);
+    let v = crate::versions::Versions::on(&ops.pool);
+    let read = |e: crate::versions::VersionRefusal| {
+        e.to_exec_error("the version settings could not be read")
+    };
+    let settings = v.settings().await.map_err(read)?;
+    let history = v
+        .setting_history(usize::try_from(limit).unwrap_or(20))
+        .await
+        .map_err(read)?;
+    let mut row = settings_json(&settings);
+    row["rollout"] = crate::rollouts::Rollouts::on(&ops.pool)
+        .settings()
+        .await
+        .map_err(|e| e.to_exec_error("the rollout settings could not be read"))?
+        .to_json();
+    row["backfill"] = crate::backfill::stored_settings(&ops.pool)
+        .await
+        .map_err(|e| e.to_exec_error("the backfill settings could not be read"))?
+        .to_json();
+    row["windows"] = crate::windows::Windows::on(&ops.pool)
+        .limits()
+        .await
+        .map_err(|e| e.to_exec_error("the window settings could not be read"))?
+        .to_json();
+    row["limits"] = crate::input_caps::InputCaps::current().to_json();
+    row["evolve"] = crate::evolve_settings::EvolveSettings::current().to_json();
+    row["soakSecs"] = json!(crate::dual_writes::stored_soak_secs(&ops.pool)
+        .await
+        .map_err(|e| e.to_exec_error("soak.length could not be read"))?);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    row["history"] = json!(history
+        .iter()
+        .map(|c| json!({
+            "setting": c.setting, "value": c.value, "actor": c.actor,
+            "reason": c.reason, "at": c.at,
+        }))
+        .collect::<Vec<_>>());
+    Ok(row)
+}
+
+async fn set_version_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let named = text(bound, "setting").unwrap_or_default();
+    // The rollout settings are stored beside the version settings
+    // and set through the same op (ruled 2026-11-23, Q15).
+    if let Some(setting) =
+        crate::rollouts::setting_name(named).filter(|_| named.trim().starts_with("rollout."))
+    {
+        return set_rollout_setting(ops, bound, caller, setting).await;
+    }
+    // So are the backfill settings (Q15): what a stored step's
+    // backfill runs with.
+    if named.trim().starts_with("backfill.") {
+        return set_backfill_setting(ops, bound, caller, named).await;
+    }
+    // And `soak.length` (§7; owner, 2026-11-25).
+    if named.trim() == crate::dual_writes::SOAK_SETTING {
+        return set_soak_length(ops, bound, caller).await;
+    }
+    // So are the maintenance window caps (owner, 2026-11-25: no
+    // number is hard coded).
+    if named.trim().starts_with("windows.") {
+        return set_window_setting(ops, bound, caller, named).await;
+    }
+    // And the input caps (owner, 2026-11-25).
+    if named.trim().starts_with("limits.") {
+        return set_input_cap(ops, bound, caller, named).await;
+    }
+    // And the evolution machinery's numbers (owner, 2026-11-25).
+    if named.trim().starts_with("evolve.") {
+        return set_evolve_setting(ops, bound, caller, named).await;
+    }
+    let Some(setting) = crate::versions::VersionSetting::parse(named) else {
+        return Err(ExecError::new(
+            ordo_api::ErrorCode::InvalidParam,
+            format!(
+                "the version setting was not changed: `{named}` is not one. There are \
+                 {}, soak.length, the rollout settings {}, the backfill settings {}, \
+                 the window settings {}, the input caps {} and the evolution settings {}",
+                crate::versions::VersionSetting::ALL
+                    .map(|s| s.name())
+                    .join(", "),
+                crate::rollouts::SETTINGS.join(", "),
+                crate::backfill::SETTINGS.join(", "),
+                crate::windows::SETTINGS.map(|(n, ..)| n).join(", "),
+                crate::input_caps::SETTINGS.map(|(n, ..)| n).join(", "),
+                crate::evolve_settings::SETTINGS.map(|(n, ..)| n).join(", ")
+            ),
+        ));
+    };
+    let value = text(bound, "value").filter(|v| !v.is_empty());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let set = crate::versions::Versions::on(&ops.pool)
+        .set_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the version setting was not changed"))?;
+    let changed = matches!(set, crate::versions::SettingSet::Changed(_));
+    let now = set.settings().value(setting);
+    if changed {
+        ops.record(
+            caller,
+            SET_VERSION_SETTING,
+            "version-setting",
+            format!(
+                "setting={} value={} by={caller}",
+                setting.name(),
+                now.as_deref().unwrap_or("unset")
+            ),
+        );
+    }
+    let mut row = settings_json(set.settings());
+    row["setting"] = json!(setting.name());
+    row["value"] = json!(now);
+    row["changed"] = json!(changed);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    Ok(row)
+}
+
+async fn set_rollout_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+    setting: &'static str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").filter(|v| !v.is_empty());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (changed, now) = crate::rollouts::Rollouts::on(&ops.pool)
+        .set_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the rollout setting was not changed"))?;
+    let value = now.to_json()[crate::rollouts::json_key(setting)].clone();
+    if changed {
+        ops.record(
+            caller,
+            SET_VERSION_SETTING,
+            "version-setting",
+            format!("setting={setting} value={value} by={caller}"),
+        );
+    }
+    let v = crate::versions::Versions::on(&ops.pool);
+    let mut row = settings_json(
+        &v.settings()
+            .await
+            .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
+    );
+    row["rollout"] = now.to_json();
+    row["setting"] = json!(setting);
+    row["value"] = value;
+    row["changed"] = json!(changed);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    Ok(row)
+}
+
+async fn set_backfill_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+    named: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").filter(|v| !v.is_empty());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (changed, now) = crate::backfill::set_setting(
+        &ops.pool,
+        named,
+        value,
+        caller,
+        reason,
+        ordo_exec::clock::now_secs(),
+    )
+    .await
+    .map_err(|e| e.to_exec_error("the backfill setting was not changed"))?;
+    let setting = crate::backfill::setting_name(named).unwrap_or_default();
+    let value = now.to_json()[match setting {
+        crate::backfill::CHUNK_ROWS_SETTING => "chunkRows",
+        crate::backfill::CHUNK_TIMEOUT_SETTING => "chunkTimeout",
+        crate::backfill::MAX_ATTEMPTS_SETTING => "maxAttempts",
+        crate::backfill::CONCURRENCY_SETTING => "concurrency",
+        crate::backfill::PER_DATABASE_SETTING => "perDatabase",
+        crate::backfill::MAX_FAILED_ROWS_SETTING => "maxFailedRows",
+        crate::backfill::FUNCTION_RETRIES_SETTING => "functionRetries",
+        crate::backfill::FUNCTION_BACKOFF_SETTING => "functionBackoff",
+        crate::backfill::SWITCH_HOLD_MAX_SETTING => "switchHoldMax",
+        _ => "budget",
+    }]
+    .clone();
+    if changed {
+        ops.record(
+            caller,
+            SET_VERSION_SETTING,
+            "version-setting",
+            format!("setting={setting} value={value} by={caller}"),
+        );
+    }
+    let v = crate::versions::Versions::on(&ops.pool);
+    let mut row = settings_json(
+        &v.settings()
+            .await
+            .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
+    );
+    row["backfill"] = now.to_json();
+    row["setting"] = json!(setting);
+    row["value"] = value;
+    row["changed"] = json!(changed);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    Ok(row)
+}
+
+async fn set_soak_length(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").filter(|v| !v.is_empty());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (changed, secs) = crate::dual_writes::set_soak(
+        &ops.pool,
+        value,
+        caller,
+        reason,
+        ordo_exec::clock::now_secs(),
+    )
+    .await
+    .map_err(|e| e.to_exec_error("soak.length was not changed"))?;
+    if changed {
+        ops.record(
+            caller,
+            SET_VERSION_SETTING,
+            "version-setting",
+            format!("setting=soak.length value={secs} by={caller}"),
+        );
+    }
+    let v = crate::versions::Versions::on(&ops.pool);
+    let mut row = settings_json(
+        &v.settings()
+            .await
+            .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
+    );
+    row["soakSecs"] = json!(secs);
+    row["setting"] = json!(crate::dual_writes::SOAK_SETTING);
+    row["value"] = json!(secs);
+    row["changed"] = json!(changed);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    Ok(row)
+}
+
+async fn set_window_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+    named: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").filter(|v| !v.is_empty());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (changed, now) = crate::windows::Windows::on(&ops.pool)
+        .set_setting(named, value, caller, reason, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the window setting was not changed"))?;
+    let setting = crate::windows::setting_name(named).unwrap_or_default();
+    let value = now.to_json()[crate::windows::WindowLimits::json_key(setting)].clone();
+    if changed {
+        ops.record(
+            caller,
+            SET_VERSION_SETTING,
+            "version-setting",
+            format!("setting={setting} value={value} by={caller}"),
+        );
+    }
+    let v = crate::versions::Versions::on(&ops.pool);
+    let mut row = settings_json(
+        &v.settings()
+            .await
+            .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
+    );
+    row["windows"] = now.to_json();
+    row["setting"] = json!(setting);
+    row["value"] = value;
+    row["changed"] = json!(changed);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    Ok(row)
+}
+
+async fn set_input_cap(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+    named: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").filter(|v| !v.is_empty());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (changed, now) = crate::input_caps::set_setting(
+        &ops.pool,
+        named,
+        value,
+        caller,
+        reason,
+        ordo_exec::clock::now_secs(),
+    )
+    .await
+    .map_err(|e| e.to_exec_error("the input cap was not changed"))?;
+    let setting = crate::input_caps::setting_name(named).unwrap_or_default();
+    let value = now.to_json()[crate::input_caps::InputCaps::json_key(setting)].clone();
+    if changed {
+        ops.record(
+            caller,
+            SET_VERSION_SETTING,
+            "version-setting",
+            format!("setting={setting} value={value} by={caller}"),
+        );
+    }
+    let v = crate::versions::Versions::on(&ops.pool);
+    let mut row = settings_json(
+        &v.settings()
+            .await
+            .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
+    );
+    row["limits"] = now.to_json();
+    row["setting"] = json!(setting);
+    row["value"] = value;
+    row["changed"] = json!(changed);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    Ok(row)
+}
+
+async fn set_evolve_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+    named: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").filter(|v| !v.is_empty());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (changed, now) = crate::evolve_settings::set_setting(
+        &ops.pool,
+        named,
+        value,
+        caller,
+        reason,
+        ordo_exec::clock::now_secs(),
+    )
+    .await
+    .map_err(|e| e.to_exec_error("the evolution setting was not changed"))?;
+    let setting = crate::evolve_settings::setting_name(named).unwrap_or_default();
+    let value = now.to_json()[crate::evolve_settings::EvolveSettings::json_key(setting)].clone();
+    if changed {
+        ops.record(
+            caller,
+            SET_VERSION_SETTING,
+            "version-setting",
+            format!("setting={setting} value={value} by={caller}"),
+        );
+    }
+    let v = crate::versions::Versions::on(&ops.pool);
+    let mut row = settings_json(
+        &v.settings()
+            .await
+            .map_err(|e| e.to_exec_error("the version settings could not be read"))?,
+    );
+    row["evolve"] = now.to_json();
+    row["setting"] = json!(setting);
+    row["value"] = value;
+    row["changed"] = json!(changed);
+    row["waiting"] = waiting_json(&ops.pool).await;
+    Ok(row)
+}
+
+async fn environments(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+) -> Result<serde_json::Value, ExecError> {
+    let read = |e: crate::environments::EnvironmentRefusal| {
+        e.to_exec_error("the environments could not be read")
+    };
+    let envs = crate::environments::Environments::on(&ops.pool);
+    let chain = envs.chain().await.map_err(read)?;
+    let named = match text(bound, "name").filter(|n| !n.is_empty()) {
+        Some(n) => Some(envs.require(n).await.map_err(read)?),
+        None => None,
+    };
+    let settings = envs.promotion_settings().await.map_err(read)?;
+    Ok(json!({
+        "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
+        "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
+        "environment": named.as_ref().map(environment_json),
+        "skipStaging": settings.skip_staging,
+    }))
+}
+
+async fn register_environment(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let name = text(bound, "name").unwrap_or_default();
+    let position = bound
+        .0
+        .get("position")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    let reason = text(bound, "reason").unwrap_or_default();
+    let refused = |e: crate::environments::EnvironmentRefusal| {
+        e.to_exec_error("the environment was not registered")
+    };
+    let door = door_of(bound).map_err(refused)?;
+    let chain = crate::environments::Environments::on(&ops.pool)
+        .register_with_door(
+            name,
+            position,
+            door,
+            caller,
+            reason,
+            ordo_exec::clock::now_secs(),
+        )
+        .await
+        .map_err(refused)?;
+    ops.record(
+        caller,
+        REGISTER_ENVIRONMENT,
+        "environment-registered",
+        format!("environment={name} by={caller}"),
+    );
+    Ok(json!({
+        "registered": name,
+        "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
+        "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn set_own_environment(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let name = text(bound, "name").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (chain, changed) = crate::environments::Environments::on(&ops.pool)
+        .set_own(name, reason)
+        .await
+        .map_err(|e| e.to_exec_error("this deployment's environment was not changed"))?;
+    if changed {
+        ops.record(
+            caller,
+            SET_OWN_ENVIRONMENT,
+            "environment-own",
+            format!("environment={name} by={caller} reason={}", reason.trim()),
+        );
+    }
+    Ok(json!({
+        "own": name, "changed": changed,
+        "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn remove_environment(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let name = text(bound, "name").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let chain = crate::environments::Environments::on(&ops.pool)
+        .remove(name, reason)
+        .await
+        .map_err(|e| e.to_exec_error("the environment was not removed"))?;
+    ops.record(
+        caller,
+        REMOVE_ENVIRONMENT,
+        "environment-removed",
+        format!("environment={name} by={caller} reason={}", reason.trim()),
+    );
+    Ok(json!({
+        "removed": name,
+        "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
+        "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn rename_environment(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let name = text(bound, "name").unwrap_or_default();
+    let to = text(bound, "to").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let chain = crate::environments::Environments::on(&ops.pool)
+        .rename(name, to, reason)
+        .await
+        .map_err(|e| e.to_exec_error("the environment was not renamed"))?;
+    ops.record(
+        caller,
+        RENAME_ENVIRONMENT,
+        "environment-renamed",
+        format!(
+            "environment={name} to={to} by={caller} reason={}",
+            reason.trim()
+        ),
+    );
+    Ok(json!({
+        "renamed": name, "to": to,
+        "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
+        "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn version_source(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let asked = text(bound, "version").unwrap_or_default();
+    let read = |e: crate::versions::VersionRefusal| {
+        e.to_exec_error("the version's source could not be read")
+    };
+    let v = crate::versions::Versions::on(&ops.pool);
+    let version = v.resolve(asked).await.map_err(read)?;
+    let stored = v
+        .get(&version)
+        .await
+        .map_err(read)?
+        .ok_or_else(|| ExecError::new(ordo_api::ErrorCode::NotFound, "no such version"))?;
+    let doc: serde_json::Value = serde_json::from_str(&stored.artifact)
+        .map_err(|e| ExecError::internal(format!("the stored artifact: {e}")))?;
+    let hashes = ordo_plan::artifact::code_hashes(&doc);
+    let mut files = apply_op::CodeFiles::new();
+    for (path, hash) in &hashes {
+        let bytes = crate::functions::load_code(&ops.pool, hash)
+            .await
+            .map_err(|e| ExecError::internal(format!("function code: {e}")))?
+            .ok_or_else(|| ExecError::internal(format!("the code for `{path}` is not stored")))?;
+        files.insert(
+            path.clone(),
+            apply_op::CodeFile {
+                hash: hash.clone(),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+            },
+        );
+    }
+    let (_, source_id) = v
+        .identity(&version)
+        .await
+        .map_err(read)?
+        .unwrap_or_default();
+    let activated = v.activated_at(&version).await.map_err(read)?.is_some();
+    let env = crate::environments::Environments::on(&ops.pool)
+        .own()
+        .await
+        .map_err(|e| e.to_exec_error("the environment could not be read"))?;
+    Ok(json!({
+        "env": env.name, "version": version, "source": stored.source,
+        "sourceId": source_id, "codeHashes": hashes,
+        "code": apply_op::code_text(&files), "activated": activated,
+        "readBy": caller,
+    }))
+}
+
+async fn promote(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let get = |k: &str| text(bound, k).unwrap_or_default().to_string();
+    let activate = bound
+        .0
+        .get("activate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let reason = get("reason");
+    let version = get("version");
+    let credential = crate::promotion::SourceCredential::Person {
+        token: get("fromToken"),
+    };
+    let done = crate::promotion::promote(
+        &ops.pool,
+        ops.pools.as_ref(),
+        crate::promotion::PromoteRequest {
+            version: &version,
+            credential: &credential,
+            reason: &reason,
+            activate,
+            peers: crate::peer_client::of(ops),
+        },
+        caller,
+        ordo_exec::clock::now_secs(),
+    )
+    .await
+    .map_err(|e| e.to_exec_error("the version was not promoted"))?;
+    ops.record(
+        caller,
+        PROMOTE,
+        "promoted",
+        format!(
+            "version={} from={} to={} source={} by={caller} reason={}",
+            done.report.version,
+            done.from,
+            done.to,
+            done.source_id,
+            reason.trim()
+        ),
+    );
+    Ok(json!({
+        "promoted": done.report.version, "from": done.from, "to": done.to,
+        "sourceId": done.source_id, "report": done.report.to_json(),
+    }))
+}
+
+async fn set_environment_door(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let name = text(bound, "name").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let refused = |e: crate::environments::EnvironmentRefusal| {
+        e.to_exec_error("the environment's door was not recorded")
+    };
+    let door = door_of(bound).map_err(refused)?;
+    let chain = crate::environments::Environments::on(&ops.pool)
+        .set_door(name, door.clone(), reason)
+        .await
+        .map_err(refused)?;
+    ops.record(
+        caller,
+        SET_ENVIRONMENT_DOOR,
+        "environment-door",
+        format!(
+            "environment={name} address={} by={caller} reason={}",
+            door.as_ref().map_or("cleared", |d| d.address.as_str()),
+            reason.trim()
+        ),
+    );
+    let row = chain.iter().find(|e| e.name == name.trim());
+    Ok(json!({
+        "name": name.trim(),
+        "door": row.map(environment_json).map(|e| e["door"].clone()),
+        "own": chain.iter().find(|e| e.own).map(|e| e.name.clone()),
+        "chain": chain.iter().map(environment_json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn set_prune_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let envs = crate::environments::Environments::on(&ops.pool);
+    let (on, changed) = envs
+        .set_prune_enabled(value, caller, reason, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the prune setting was not changed"))?;
+    let shown = if on { "on" } else { "off" };
+    if changed {
+        ops.record(
+            caller,
+            SET_PROMOTION_SETTING,
+            "prune-setting",
+            format!(
+                "setting={} value={shown} by={caller} reason={}",
+                crate::environments::PRUNE_ENABLED,
+                reason.trim()
+            ),
+        );
+    }
+    let skip = envs
+        .promotion_settings()
+        .await
+        .map_err(|e| e.to_exec_error("the settings could not be read"))?;
+    Ok(json!({
+        "setting": crate::environments::PRUNE_ENABLED, "value": shown,
+        "changed": changed, "skipStaging": skip.skip_staging,
+    }))
+}
+
+async fn set_preview_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let value = text(bound, "value").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let envs = crate::environments::Environments::on(&ops.pool);
+    let (on, changed) = envs
+        .set_preview_values(value, caller, reason, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the preview setting was not changed"))?;
+    let shown = if on { "on" } else { "off" };
+    if changed {
+        ops.record(
+            caller,
+            SET_PROMOTION_SETTING,
+            "preview-setting",
+            format!(
+                "setting={} value={shown} by={caller} reason={}",
+                crate::environments::PREVIEW_VALUES,
+                reason.trim()
+            ),
+        );
+    }
+    let skip = envs
+        .promotion_settings()
+        .await
+        .map_err(|e| e.to_exec_error("the settings could not be read"))?;
+    Ok(json!({
+        "setting": crate::environments::PREVIEW_VALUES, "value": shown,
+        "changed": changed, "skipStaging": skip.skip_staging,
+    }))
+}
+
+async fn set_promotion_setting(
+    ops: &DeploymentOps,
+    bound: &BoundParams,
+    caller: &str,
+) -> Result<serde_json::Value, ExecError> {
+    let setting = text(bound, "setting").unwrap_or_default();
+    let value = text(bound, "value").unwrap_or_default();
+    let reason = text(bound, "reason").unwrap_or_default();
+    let (settings, changed) = crate::environments::Environments::on(&ops.pool)
+        .set_promotion_setting(setting, value, caller, reason, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| e.to_exec_error("the promotion setting was not changed"))?;
+    let (name, shown) = match crate::environments::rehearsal_setting(setting) {
+        Some(name) => (name, value.trim()),
+        None => (
+            crate::environments::SKIP_STAGING,
+            if settings.skip_staging { "on" } else { "off" },
+        ),
+    };
+    if changed {
+        ops.record(
+            caller,
+            SET_PROMOTION_SETTING,
+            "promotion-setting",
+            format!(
+                "setting={name} value={shown} by={caller} reason={}",
+                reason.trim()
+            ),
+        );
+    }
+    Ok(json!({
+        "setting": name, "value": shown,
+        "changed": changed, "skipStaging": settings.skip_staging,
+    }))
 }
 
 /// What `revoke` and `unrevoke` answer: the version, its order number,

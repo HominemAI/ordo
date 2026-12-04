@@ -19,9 +19,6 @@
 
 use std::sync::Arc;
 
-use ordo_host::credentials::PgCredentialStore;
-use ordo_host::principal_directory::PgDirectoryStore;
-use ordo_host::sessions::PgSessionRevocations;
 use ordo_identity::directory::{Directory, DirectoryStore, Provisioning};
 use ordo_identity::principal::{AuthMethodKind, PrincipalKind};
 use ordo_identity::provider::{
@@ -31,6 +28,9 @@ use ordo_identity::provider::{
 use ordo_identity::{
     CredentialStore, LocalPasswordProvider, SessionClaim, SessionId, SessionRevocations, Timestamp,
 };
+use ordo_signin::credentials::PgCredentialStore;
+use ordo_signin::principal_directory::PgDirectoryStore;
+use ordo_signin::sessions::PgSessionRevocations;
 
 const NOW: u64 = 1_000_000;
 
@@ -54,19 +54,19 @@ async fn prepared(db: &str) -> ordo_exec::Pool {
     let pool = ordo_exec::Pool::connect(pool_config(db))
         .await
         .expect("pool");
-    ordo_host::credentials::ensure_table(&pool)
+    ordo_signin::credentials::ensure_table(&pool)
         .await
         .expect("credential table");
-    ordo_host::sessions::ensure_table(&pool)
+    ordo_signin::sessions::ensure_table(&pool)
         .await
         .expect("session revocation table");
-    ordo_host::principal_directory::ensure_table(&pool)
+    ordo_signin::principal_directory::ensure_table(&pool)
         .await
         .expect("directory tables");
-    ordo_host::passkeys::ensure_table(&pool)
+    ordo_signin::passkeys::ensure_table(&pool)
         .await
         .expect("passkey table");
-    ordo_host::ceremonies::ensure_table(&pool)
+    ordo_signin::ceremonies::ensure_table(&pool)
         .await
         .expect("ceremony table");
     let _ = pool.rows("DELETE FROM \"$passkey\"").await;
@@ -455,12 +455,12 @@ async fn a_principal_id_cannot_be_minted_that_collides_with_an_existing_one() {
 
 // ══════════════════════ passkeys and ceremonies survive ══════════════════
 
-use ordo_host::ceremonies::PgCeremonyStore;
-use ordo_host::passkeys::PgPasskeyStore;
 use ordo_identity::ceremony::{CeremonyRow, CeremonyStore};
 use ordo_identity::passkey::{PasskeyStore, PasskeyStoreError};
 use ordo_identity::software_authenticator::TestAuthenticator;
 use ordo_identity::{AuthError, PasskeyProvider, RelyingParty, WebAuthnError};
+use ordo_signin::ceremonies::PgCeremonyStore;
+use ordo_signin::passkeys::PgPasskeyStore;
 
 fn relying_party() -> RelyingParty {
     RelyingParty::new("example.com", &["https://app.example.com"]).expect("a relying party")
@@ -754,10 +754,10 @@ async fn an_epoch_survives_a_restart() {
 /// atomic.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_case_survives_a_restart_and_a_person_has_one_live_case() {
-    use ordo_host::recovery::{Case, InsertError, Path, PgRecoveryStore, RecoveryStore, State};
+    use ordo_signin::recovery::{Case, InsertError, Path, PgRecoveryStore, RecoveryStore, State};
     let db = "ordo_authdur_recovery";
     let pool = prepared(db).await;
-    ordo_host::recovery::ensure_table(&pool)
+    ordo_signin::recovery::ensure_table(&pool)
         .await
         .expect("recovery table");
     let _ = pool.rows("DELETE FROM \"$recovery\"").await;
@@ -832,12 +832,12 @@ async fn a_case_survives_a_restart_and_a_person_has_one_live_case() {
 /// owner's resolution is written on every open objection at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_objection_and_its_resolution_survive_a_restart() {
-    use ordo_host::recovery::{
+    use ordo_signin::recovery::{
         Case, Objection, Path, PgRecoveryStore, RecoveryStore, Resolution, State,
     };
     let db = "ordo_authdur_objection";
     let pool = prepared(db).await;
-    ordo_host::recovery::ensure_table(&pool)
+    ordo_signin::recovery::ensure_table(&pool)
         .await
         .expect("recovery table");
     let _ = pool.rows("DELETE FROM \"$recovery\"").await;
@@ -975,10 +975,10 @@ async fn a_retired_link_and_a_quarantine_survive_a_restart() {
 /// a code is spent once even when two replicas race for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_is_spent_once_across_two_stores_and_a_set_survives_a_restart() {
-    use ordo_host::recovery_codes::{CodeStore, PgCodeStore};
+    use ordo_signin::recovery_codes::{CodeStore, PgCodeStore};
     let db = "ordo_authdur_codes";
     let pool = prepared(db).await;
-    ordo_host::recovery_codes::ensure_table(&pool)
+    ordo_signin::recovery_codes::ensure_table(&pool)
         .await
         .expect("code table");
     let _ = pool.rows("DELETE FROM \"$recoverycode\"").await;
@@ -1038,10 +1038,10 @@ async fn a_code_is_spent_once_across_two_stores_and_a_set_survives_a_restart() {
 /// ends every family they hold. Only hashes are stored.
 #[tokio::test(flavor = "multi_thread")]
 async fn renewals_rotate_detect_reuse_and_end_in_postgres() {
-    use ordo_host::renewal::{hash_of, Family, PgRenewals, RenewalStore, Turn};
+    use ordo_signin::renewal::{hash_of, Family, PgRenewals, RenewalStore, Turn};
     let db = "ordo_authdur_renewal";
     let pool = prepared(db).await;
-    ordo_host::renewal::ensure_table(&pool)
+    ordo_signin::renewal::ensure_table(&pool)
         .await
         .expect("renewal table");
     let _ = pool.rows("DELETE FROM \"$renewal\"").await;
@@ -1103,12 +1103,12 @@ async fn renewals_rotate_detect_reuse_and_end_in_postgres() {
 /// session is for.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_policy_layers_are_kept_in_postgres() {
-    use ordo_host::session_policy::{
+    use ordo_signin::session_policy::{
         Deployment, SessionPolicies, Source, READ_TENANT, SET_APP, SET_TENANT,
     };
     let db = "ordo_authdur_sessionpolicy";
     let pool = prepared(db).await;
-    ordo_host::session_policy::ensure_table(&pool)
+    ordo_signin::session_policy::ensure_table(&pool)
         .await
         .expect("policy tables");
     let _ = pool
@@ -1117,7 +1117,11 @@ async fn session_policy_layers_are_kept_in_postgres() {
     let _ = pool.rows("DELETE FROM \"$sessionpolicy\"").await;
     let _ = pool.rows("DELETE FROM \"$sessionspace\"").await;
     let p = SessionPolicies::on_pool(
-        Deployment::with_defaults(3_600, 43_200, ordo_host::renewal::RememberConfig::default()),
+        Deployment::with_defaults(
+            3_600,
+            43_200,
+            ordo_signin::renewal::RememberConfig::default(),
+        ),
         pool.clone(),
     )
     .with_home("system");

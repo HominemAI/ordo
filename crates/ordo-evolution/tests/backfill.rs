@@ -31,13 +31,13 @@ use std::time::Duration;
 
 use ordo_commandlog::{BackfillAudit, CommandGroup};
 use ordo_conformance::Pg;
-use ordo_exec::{Pool, PoolConfig};
-use ordo_host::backfill::{
+use ordo_evolution::backfill::{
     Backfill, BackfillFunctions, BackfillRefusal, BackfillSettings, FunctionChunk, FunctionFailure,
 };
-use ordo_host::evolve::{self, EvolveRefusal, StepContext, StepRun};
-use ordo_host::schema_apply::{self as sa, Choices, Program};
-use ordo_host::versions::Versions;
+use ordo_evolution::evolve::{self, EvolveRefusal, StepContext, StepRun};
+use ordo_evolution::schema_apply::{self as sa, Choices, Program};
+use ordo_evolution::versions::Versions;
+use ordo_exec::{Pool, PoolConfig};
 use serde_json::{json, Value};
 
 const OWNER: &str = "deployment-owner:ada";
@@ -802,7 +802,7 @@ async fn a_second_worker_is_busy_and_a_done_backfill_does_nothing() {
     let held = holder.begin().await.unwrap();
     held.rows(&format!(
         "SELECT pg_advisory_xact_lock({}, hashtext('note/heading'))",
-        ordo_host::backfill::BACKFILL_LOCK_NS
+        ordo_evolution::backfill::BACKFILL_LOCK_NS
     ))
     .await
     .unwrap();
@@ -833,12 +833,12 @@ async fn a_function_move_on_the_deployments_own_database_is_refused() {
 
     // The deployment's own database.
     let shared = ordo_exec::route::SinglePool::new(registry.clone());
-    let cx = ordo_host::dual_writes::MoveContext {
+    let cx = ordo_evolution::dual_writes::MoveContext {
         control: &registry,
         pools: &shared,
         spaces: None,
     };
-    let err = ordo_host::dual_writes::run(&cx, "acme", &plan, &ctx, 0, OWNER)
+    let err = ordo_evolution::dual_writes::run(&cx, "acme", &plan, &ctx, 0, OWNER)
         .await
         .expect_err("a function fill on a shared database");
     let text = err.to_string();
@@ -1055,7 +1055,7 @@ async fn a_failing_row_is_listed_the_fill_goes_on_and_a_run_again_retries_only_i
         1
     );
     // The list through the door's reader.
-    let read = ordo_host::backfill::failures(&tenant, Some("beta"), 100)
+    let read = ordo_evolution::backfill::failures(&tenant, Some("beta"), 100)
         .await
         .expect("reads");
     assert_eq!(read.len(), 1);
@@ -1132,7 +1132,7 @@ async fn a_fill_stops_at_max_failed_rows() {
     assert_eq!(nullable(&tpg), "YES");
     // The default is 20, and the setting refuses 0 by name.
     assert_eq!(BackfillSettings::default().max_failed_rows, 20);
-    let refused = ordo_host::backfill::check_setting("backfill.max_failed_rows", Some("0"))
+    let refused = ordo_evolution::backfill::check_setting("backfill.max_failed_rows", Some("0"))
         .expect_err("0 rows");
     assert!(
         refused.to_string().contains("ordo versions set"),
@@ -1143,7 +1143,7 @@ async fn a_fill_stops_at_max_failed_rows() {
         ("backfill.function_backoff", "0"),
         ("backfill.function_backoff", "2s"),
     ] {
-        ordo_host::backfill::check_setting(s, Some(v)).expect("takes it");
+        ordo_evolution::backfill::check_setting(s, Some(v)).expect("takes it");
     }
 }
 

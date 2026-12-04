@@ -7,7 +7,7 @@
 
 use ordo_conformance::Pg;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::decrypt_seen::{DecryptLedger, Seen, TABLE};
+use ordo_metrics::decrypt_seen::{DecryptLedger, Seen, TABLE};
 
 const DB: &str = "ordo_rt_decrypt_seen";
 

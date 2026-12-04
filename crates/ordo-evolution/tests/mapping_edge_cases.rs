@@ -20,11 +20,11 @@
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 use ordo_conformance::Pg;
+use ordo_evolution::dual_writes::{self, MoveContext};
+use ordo_evolution::evolve::{self, EvolveRefusal};
+use ordo_evolution::schema_apply::{Choices, Program};
+use ordo_evolution::versions::{MovePhase, Versions};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::dual_writes::{self, MoveContext};
-use ordo_host::evolve::{self, EvolveRefusal};
-use ordo_host::schema_apply::{Choices, Program};
-use ordo_host::versions::{MovePhase, Versions};
 
 const OWNER: &str = "deployment-owner:ada";
 
@@ -91,15 +91,15 @@ fn options(correspond: &str, one_way: bool) -> Choices {
 /// `acme`'s own database on `first`, holding `rows`.
 async fn tenant(stem: &str, first: &str, later: &[&str], rows: &str) -> (Pool, Pg, Pool) {
     let (_reg_pg, registry) = empty(&format!("{stem}_reg")).await;
-    ordo_host::tenants::ensure_table(&registry)
+    ordo_evolution::tenants::ensure_table(&registry)
         .await
         .expect("$spaces");
     assert!(
-        ordo_host::tenants::reserve(&registry, "acme", "acme", "dev:ada", 10, None)
+        ordo_evolution::tenants::reserve(&registry, "acme", "acme", "dev:ada", 10, None)
             .await
             .expect("reserved")
     );
-    ordo_host::tenants::activate(&registry, "acme", 11)
+    ordo_evolution::tenants::activate(&registry, "acme", 11)
         .await
         .expect("active");
     let (tpg, own) = empty(&format!("{stem}_tenant")).await;
@@ -107,9 +107,12 @@ async fn tenant(stem: &str, first: &str, later: &[&str], rows: &str) -> (Pool, P
     for v in later {
         store(&registry, v).await;
     }
-    let (_, created) = ordo_host::schema_apply::apply(&own, &program, "test", "test").await;
+    let (_, created) = ordo_evolution::schema_apply::apply(&own, &program, "test", "test").await;
     assert!(
-        matches!(created, Ok(ordo_host::schema_apply::Applied::Created(_))),
+        matches!(
+            created,
+            Ok(ordo_evolution::schema_apply::Applied::Created(_))
+        ),
         "{created:?}"
     );
     tpg.exec(rows).expect("rows");
@@ -196,7 +199,7 @@ impl Node {
 
 fn step_context() -> evolve::StepContext {
     evolve::StepContext {
-        settings: ordo_host::backfill::BackfillSettings {
+        settings: ordo_evolution::backfill::BackfillSettings {
             chunk_rows: 2,
             ..Default::default()
         },
@@ -292,7 +295,7 @@ async fn a_merge_through_a_link_that_is_not_unique_takes_the_row_its_rule_names(
     assert_eq!(receipt["entityMoves"][0]["merge"], true, "{receipt}");
 
     let shared = ordo_exec::route::SinglePool::new(own.clone());
-    let checks = ordo_host::precheck::precheck(&registry, &shared, &plan)
+    let checks = ordo_evolution::precheck::precheck(&registry, &shared, &plan)
         .await
         .expect("checked");
     assert!(checks.issues.is_empty(), "{:?}", checks.issues);
@@ -671,7 +674,7 @@ async fn a_split_whose_whole_is_renamed_moves_and_reverts() {
     assert!(codes.contains(&"B4") && codes.contains(&"B13"), "{receipt}");
 
     let shared = ordo_exec::route::SinglePool::new(own.clone());
-    let checks = ordo_host::precheck::precheck(&registry, &shared, &plan)
+    let checks = ordo_evolution::precheck::precheck(&registry, &shared, &plan)
         .await
         .expect("checked");
     assert!(checks.issues.is_empty(), "{:?}", checks.issues);
@@ -999,7 +1002,7 @@ async fn a_part_with_acl_of_its_own_starts_with_the_grants_of_its_whole() {
     // Each grant the copy made, and each the dual write mirrored while
     // the version before wrote, is on the log, as a grant is: a create of
     // its access row, with its image, the actor naming the step.
-    let actor = ordo_host::backfill::grant_copy_actor(&plan.digest);
+    let actor = ordo_evolution::backfill::grant_copy_actor(&plan.digest);
     let logged = |kind: ordo_commandlog::CommandKind| -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for g in &groups_by(&tpg, &actor) {

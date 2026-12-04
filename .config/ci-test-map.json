@@ -96,7 +96,6 @@
       "sharing",
       "shopfront_app",
       "teamspace_app",
-      "tickets",
       "two_instances"
     ],
     "crates/ordo-host/src/auth/delegate.rs": [
@@ -235,7 +234,6 @@
       "upgrade_continuity"
     ],
     "crates/ordo-host/src/functions.rs": [
-      "auth_durability",
       "auth_email",
       "authz_matrix",
       "blob_door",

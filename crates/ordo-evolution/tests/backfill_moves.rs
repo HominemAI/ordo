@@ -27,12 +27,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ordo_conformance::Pg;
+use ordo_evolution::backfill::{
+    BackfillFunctions, BackfillSettings, FunctionChunk, FunctionFailure,
+};
+use ordo_evolution::dual_writes::{self, MoveContext};
+use ordo_evolution::evolve::{self, StepContext};
+use ordo_evolution::schema_apply::{self as sa, Choices, Program};
+use ordo_evolution::versions::{MovePhase, Versions};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::backfill::{BackfillFunctions, BackfillSettings, FunctionChunk, FunctionFailure};
-use ordo_host::dual_writes::{self, MoveContext};
-use ordo_host::evolve::{self, StepContext};
-use ordo_host::schema_apply::{self as sa, Choices, Program};
-use ordo_host::versions::{MovePhase, Versions};
 use serde_json::{json, Value};
 
 const OWNER: &str = "deployment-owner:ada";
@@ -152,15 +154,15 @@ fn options(fill: &str, reverse: &str, one_way: bool) -> Choices {
 /// acme's own database on `x`, pinned to 1.0.0.
 async fn deployment(stem: &str, x: &str, y: &str) -> (Pg, Pool, Pg, Pool) {
     let (reg_pg, registry) = empty(&format!("{stem}_reg")).await;
-    ordo_host::tenants::ensure_table(&registry)
+    ordo_evolution::tenants::ensure_table(&registry)
         .await
         .expect("$spaces");
     assert!(
-        ordo_host::tenants::reserve(&registry, "acme", "acme", "dev:ada", 10, None)
+        ordo_evolution::tenants::reserve(&registry, "acme", "acme", "dev:ada", 10, None)
             .await
             .expect("reserved")
     );
-    ordo_host::tenants::activate(&registry, "acme", 11)
+    ordo_evolution::tenants::activate(&registry, "acme", 11)
         .await
         .expect("active");
     let (tpg, tenant) = empty(&format!("{stem}_tenant")).await;
@@ -940,12 +942,12 @@ async fn a_hold_past_its_bound_releases_the_writes_and_keeps_the_tenant() {
         Duration::from_secs(10)
     );
     assert_eq!(
-        ordo_host::backfill::check_setting("backfill.switch_hold_max", Some("30s"))
+        ordo_evolution::backfill::check_setting("backfill.switch_hold_max", Some("30s"))
             .expect("takes it"),
         Some("30".into())
     );
     // At or above the database statement timeout: refused, naming both.
-    use ordo_host::backfill::check_hold_under_timeout;
+    use ordo_evolution::backfill::check_hold_under_timeout;
     check_hold_under_timeout(Duration::from_secs(10), Some(Duration::from_secs(30)))
         .expect("under it");
     check_hold_under_timeout(Duration::from_secs(600), None).expect("no timeout");
@@ -967,7 +969,7 @@ async fn a_hold_past_its_bound_releases_the_writes_and_keeps_the_tenant() {
     )
     .await
     .expect("a pool");
-    let said = ordo_host::backfill::set_setting(
+    let said = ordo_evolution::backfill::set_setting(
         &tight,
         "backfill.switch_hold_max",
         Some("5s"),
@@ -979,7 +981,7 @@ async fn a_hold_past_its_bound_releases_the_writes_and_keeps_the_tenant() {
     .expect_err("at the timeout")
     .to_string();
     assert!(said.contains("ORDO_PG_STATEMENT_TIMEOUT_MS"), "{said}");
-    ordo_host::backfill::set_setting(
+    ordo_evolution::backfill::set_setting(
         &tight,
         "backfill.switch_hold_max",
         Some("4s"),
@@ -990,8 +992,9 @@ async fn a_hold_past_its_bound_releases_the_writes_and_keeps_the_tenant() {
     .await
     .expect("under the timeout");
     for bad in ["0", "11m", "soon"] {
-        let refused = ordo_host::backfill::check_setting("backfill.switch_hold_max", Some(bad))
-            .expect_err(bad);
+        let refused =
+            ordo_evolution::backfill::check_setting("backfill.switch_hold_max", Some(bad))
+                .expect_err(bad);
         let said = refused.to_string();
         assert!(said.contains("backfill.switch_hold_max"), "{said}");
         assert!(said.contains("ordo versions set"), "{said}");
@@ -1148,10 +1151,15 @@ async fn a_split_part_and_its_reverse_by_function_move_and_revert() {
     );
     assert_eq!(pinned(&registry, "acme").await, "1.1.0");
     // A rollback does not run them: refused, naming the revert.
-    let err =
-        ordo_host::every_tenant::revert_soaks_from(&registry, Some(&own), None, "1.0.0", OWNER)
-            .await
-            .expect_err("a rollback across a reverse function");
+    let err = ordo_evolution::every_tenant::revert_soaks_from(
+        &registry,
+        Some(&own),
+        None,
+        "1.0.0",
+        OWNER,
+    )
+    .await
+    .expect_err("a rollback across a reverse function");
     assert_eq!(err.class(), "reverse_function_revert", "{err}");
     assert!(err.to_string().contains("--revert"), "{err}");
 

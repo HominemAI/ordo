@@ -516,6 +516,57 @@ now is its own crate, layer `language`, below `ordo-exec`.
   and `route::SinglePool`, which are the executor's. `ordo-egress`
   never depended on it (its manifest forbids it); only its docs name it.
 
+## Tests moved out of the host, 2026-12-04
+
+A test file moves when it names no host module and declares no helper
+module that needs the host. Each went to the highest lower crate it names,
+with `ordo_host::` rewritten to that crate. All of them use Postgres, so
+all of them run in the `rest` shards of CI.
+
+| Home | Files | Tests |
+|---|---|---|
+| `ordo-evolution` | `apply_lock_timeout`, `apply_not_valid`, `backfill`, `backfill_moves`, `json_schema_change`, `mapping_edge_cases`, `revert_past_rescale`, `take_param`, `text_param_bound` | 59 |
+| `ordo-signin` | `tickets`, `auth_durability` | 37 |
+| `ordo-metrics` | `decrypt_seen`, `lock_wait` | 6 |
+
+- 13 of 198 files moved. 185 stayed.
+- Dev-dependency added: `ordo-conformance` in `ordo-metrics` and
+  `ordo-signin` (`ordo-evolution` has it already).
+- `take_param`'s `seeded-once` group in `.config/nextest.toml` now names
+  `ordo-evolution::take_param`.
+- The timings of the moved tests are renamed to their new binary in
+  `.config/ci-host-timings.json`, so the `rest` shards stay balanced.
+- A change to a moved test now runs that binary alone. A change to a
+  home crate's source reaches its own tests.
+- No moved test shares a database name with a test that stayed.
+
+What holds the other 185 back (files naming the module or helper; one file
+names several):
+
+| Host item | Files |
+|---|---|
+| `deploy` | 64 |
+| `IdentityAccess` (crate root) | 55 |
+| `spaces` | 47 |
+| `apply_op` | 45 |
+| `runtime` | 43 |
+| `platform_ops` | 40 |
+| `FixtureExecutor` (crate root) | 39 |
+| `auth` | 36 |
+| `grants` | 32 |
+| `DEFAULT_SPACE` (crate root) | 30 |
+
+- 14 stayed with no host module named: 10 source scans (including
+  `one_resolver` and `upload_seam`), 2 app tests that run the host binary
+  (`marketing_site_app`, `shopfront_app`), `email_outbox` (needs a booted
+  host) and `fleet_view`. `fleet_view` names only `ordo-exec` and could
+  move there.
+- 12 files declare `refine_support` and 12 `oauth2_support`; both read
+  the host.
+- 43 files name exactly 1 host item. `apply_op` alone holds 10 of them
+  back, `refine_support` 6, `secdrain` 4. Lifting `apply_op` frees the
+  most.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140

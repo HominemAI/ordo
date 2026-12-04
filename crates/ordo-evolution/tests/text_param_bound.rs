@@ -12,7 +12,7 @@
 
 use ordo_api::ParamTy;
 use ordo_conformance::{Fixture, FIXTURE, SEED};
-use ordo_host::build_specs;
+use ordo_evolution::op_catalog::build_specs;
 
 #[test]
 fn a_text_bound_is_the_doors_max_len() {

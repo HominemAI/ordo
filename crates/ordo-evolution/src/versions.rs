@@ -2394,6 +2394,20 @@ impl<'a> Versions<'a> {
         Ok(())
     }
 
+    /// [`Versions::refuse_below_minimum`] on the policy read inside `tx`,
+    /// after its pin lock: every route to "active" and every rollout pin
+    /// calls this, so none decides on a minimum a change just replaced.
+    async fn refuse_below_minimum_in(
+        &self,
+        tx: &ordo_exec::TxConn,
+        version: &str,
+    ) -> Result<(), VersionRefusal> {
+        let policy = self.policy_in(tx).await?;
+        self.with_policy(&policy)
+            .refuse_below_minimum(version)
+            .await
+    }
+
     /// The stored versions below `versions.minimum`. Empty with none.
     pub async fn below_minimum(&self) -> Result<Vec<String>, VersionRefusal> {
         let p = self.policy_now().await?;
@@ -2866,12 +2880,7 @@ impl<'a> Versions<'a> {
         }
         // Every tenant would land below `versions.minimum`. Read under the
         // lock a setting change takes (audit L4).
-        let policy = self.policy_in(&tx).await?;
-        if let Err(e) = self
-            .with_policy(&policy)
-            .refuse_below_minimum(version)
-            .await
-        {
+        if let Err(e) = self.refuse_below_minimum_in(&tx, version).await {
             tx.rollback().await?;
             return Err(e);
         }
@@ -2952,7 +2961,8 @@ impl<'a> Versions<'a> {
     /// The own space's pin follows, as on every activation.
     ///
     /// Called by the rollout that is open, so it is not refused for it.
-    /// Refused: a version not stored, or revoked.
+    /// Refused: a version not stored, revoked, or below
+    /// `versions.minimum`.
     pub async fn activate_alone(
         &self,
         version: &str,
@@ -2973,6 +2983,13 @@ impl<'a> Versions<'a> {
         if let Some(mark) = mark_in(&tx, version).await? {
             tx.rollback().await?;
             return Err(self.revoked(mark, None).await);
+        }
+        // `versions.minimum` may have been raised since the rollout
+        // started. Read under the lock a setting change takes, as the
+        // other 2 routes to "active" do.
+        if let Err(e) = self.refuse_below_minimum_in(&tx, version).await {
+            tx.rollback().await?;
+            return Err(e);
         }
         registry::record_activation(&tx, version, actor, at).await?;
         tx.rows(&format!(
@@ -3158,12 +3175,7 @@ impl<'a> Versions<'a> {
             tx.rollback().await?;
             return Err(self.revoked(mark, None).await);
         }
-        let policy = self.policy_in(&tx).await?;
-        if let Err(e) = self
-            .with_policy(&policy)
-            .refuse_below_minimum(version)
-            .await
-        {
+        if let Err(e) = self.refuse_below_minimum_in(&tx, version).await {
             tx.rollback().await?;
             return Err(e);
         }

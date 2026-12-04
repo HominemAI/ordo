@@ -1554,6 +1554,69 @@ async fn a_rollouts_end_waits_while_the_own_database_is_behind() {
     assert!(done.reason.contains("does not hold"), "{done:?}");
 }
 
+/// **A rollout's end reads `versions.minimum` again.** A rollout back to
+/// 0.1.0 starts with no minimum. The minimum is then raised to 0.2.0, the
+/// active version, with every tenant skipped. The end is refused naming
+/// the setting, "active" stays on 0.2.0, and the rollout stays open.
+/// Lowering the minimum lets it finish.
+///
+/// Found 2026-12-03 comparing the 3 routes to "active": the other 2 read
+/// the minimum under the pin lock, this one read it at the start only. A
+/// regression looks like "active" on 0.1.0 with `versions.minimum` 0.2.0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollouts_end_is_refused_below_a_minimum_raised_meanwhile() {
+    let pool = three("ordo_ro_end_minimum").await;
+    apply_op::activate(&pool, "0.2.0", OWNER)
+        .await
+        .expect("0.2.0 is active");
+    let r = Rollouts::on(&pool);
+    let v = Versions::on(&pool);
+    assert_eq!(v.active_version().await.unwrap().as_deref(), Some("0.2.0"));
+    let all = StartOptions {
+        strategy: Some(Strategy::All),
+        ..Default::default()
+    };
+    let started = r.start("0.1.0", &all, OWNER, NOW).await.expect("starts");
+    for t in ["spc_a", "spc_b", "spc_c"] {
+        r.skip(t, OWNER, Some("not this one"), NOW + 1)
+            .await
+            .expect("skipped");
+    }
+    v.set_setting(
+        ordo_host::versions::VersionSetting::Minimum,
+        Some("0.2.0"),
+        OWNER,
+        "x",
+        NOW + 2,
+    )
+    .await
+    .expect("the minimum is the active version");
+
+    let (ops, _stream) = shared_ops(&pool);
+    let e = rollouts::tick(&ops, "n", NOW + 3)
+        .await
+        .expect_err("the end is refused");
+    let text = e.to_string();
+    assert!(text.contains("below_minimum"), "{text}");
+    assert!(text.contains("ordo versions set minimum"), "{text}");
+    assert_eq!(v.active_version().await.unwrap().as_deref(), Some("0.2.0"));
+    let open = r.open().await.unwrap().expect("still open");
+    assert_eq!(open.id, started.id);
+
+    v.set_setting(
+        ordo_host::versions::VersionSetting::Minimum,
+        Some("0.1.0"),
+        OWNER,
+        "x",
+        NOW + 4,
+    )
+    .await
+    .expect("lowered");
+    let t = rollouts::tick(&ops, "n", NOW + 5).await.expect("tick");
+    assert!(t.finished, "{t:?}");
+    assert_eq!(v.active_version().await.unwrap().as_deref(), Some("0.1.0"));
+}
+
 /// **`soak.length` is a setting** (owner, 2026-11-25: no number is hard
 /// coded). A rollout's move with dual writes soaks for the stored length,
 /// here 1 hour, not the 7-day default. A bad value is refused naming the

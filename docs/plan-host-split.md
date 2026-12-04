@@ -357,6 +357,27 @@ again.
   `mail`, `member_ops`, `platform_ops`, `presence`, `provision`,
   `runtime`, `share_links`.
 
+### Stage 3, 2026-12-04: the last 8 cycles
+
+Cycles for `src/signin`: 8 before, 0 after. The folder is 18,558 lines.
+
+- Plain names: `ordo_exec::clock::now_secs`, `ordo_mail` items,
+  `ordo_exec::erase::SYSTEM_SPACE`, `deployment_ops::PLATFORM_VERSION`.
+- Moved down into `signin/`: `access_template` (with its 5 reserved op
+  names; `serve.rs` re-exports them), `pgsync`, `layered_limits`,
+  `member_ops::ROLES` (to `admission`), `SET_PASSWORD_LIMITS` (to
+  `session_policy`), and `Faulty` with `op_store_unavailable` from
+  `lib.rs` (to `store_failure`). The `MailError` conversion is in
+  `store_failure` too: `MailError` is `ordo-mail`'s type.
+- Moved up to the host: the `Admission` type, which holds `MemberOps`,
+  as `admission_ops.rs`; `recovery::roles_from`, the door's reader of
+  roles, into `recovery_hold`. `crate::admission` and `crate::recovery`
+  are facades over both halves.
+- One constructor change: `ContactEmails` no longer reads the op
+  catalogue. The host gives it the platform op names with
+  `with_platform_ops`. The 1 runtime site and 5 test sites pass them.
+- No interface was added for sign-in.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
@@ -425,8 +446,14 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    - The work was planned in one session and done by 6 parallel agents
      in worktrees, each checked by clippy and `layers.mjs`, merged here.
 5. `src/evolution/` is the crate `ordo-evolution`, layer `service`.
-   Built 2026-12-03 (Stage 4 above). Next: auth (about 25k lines), then
-   `runtime.rs` and `platform_ops.rs`.
+   Built 2026-12-03 (Stage 4 above).
+6. Sign-in is gathered in `src/signin/` with 0 cycles (2026-12-04, see
+   "Auth"). Next: lift it to its own crate. The HTTP app and the op
+   surfaces stay in the host.
+7. `runtime.rs` (8,715 lines) and `platform_ops.rs` (3,493) are being
+   split into submodules inside the host, moves only. Helpers for their
+   repeated shapes (38 "wired no state" accessors, about 40 dispatch
+   arms, the env readers) come after the split, as a separate step.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

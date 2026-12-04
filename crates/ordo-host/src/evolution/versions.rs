@@ -297,7 +297,7 @@ pub fn guard_secs(setting: VersionSetting, value: &str) -> Option<Option<u64>> {
     if v == "0" {
         return Some(Some(0));
     }
-    crate::share_ops::duration_secs(v).map(Some)
+    ordo_exec::clock::duration_secs(v).map(Some)
 }
 
 impl VersionSetting {

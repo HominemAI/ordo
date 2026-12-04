@@ -9,6 +9,7 @@
 //! `ordo_host::tickets::...` still name the same items. The op surfaces
 //! (`identity_ops`, `credential_ops` and the like) stay in the host.
 
+pub mod access_template;
 pub mod admission;
 pub mod auth;
 pub mod ceremonies;
@@ -19,8 +20,10 @@ pub mod enrolment;
 pub mod federation;
 pub mod guess_limits;
 pub mod identity_keys;
+pub mod layered_limits;
 pub mod oidc;
 pub mod passkeys;
+pub mod pgsync;
 pub mod principal_directory;
 pub mod recovery;
 pub mod recovery_codes;

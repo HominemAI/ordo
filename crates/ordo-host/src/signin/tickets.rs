@@ -361,7 +361,7 @@ impl Tickets {
     pub fn new(store: Arc<dyn TicketStore>) -> Tickets {
         Tickets {
             store,
-            now: Box::new(crate::runtime::now_secs),
+            now: Box::new(ordo_exec::clock::now_secs),
             stream: None,
         }
     }

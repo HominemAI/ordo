@@ -53,9 +53,8 @@ pub const REMOVE: &str = "std.space.remove";
 /// list.
 pub const OPS: [&str; 5] = [ADMIT, SET_ROLE, SUSPEND, REINSTATE, REMOVE];
 
-/// The roles a member can hold. A guest is a row with no role and is not
-/// something this admits.
-pub const ROLES: [&str; 4] = ["owner", "manager", "editor", "viewer"];
+/// The roles a member can hold, defined with admission in sign-in.
+pub use crate::signin::admission::ROLES;
 
 /// Rebuilds the door on this replica. The runtime hands in one that runs
 /// `refresh_access`; a test hands in one over its own engine.

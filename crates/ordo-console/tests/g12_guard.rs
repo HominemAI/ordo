@@ -559,7 +559,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.setAdmission",
         Write {
             act: "admission-policy-set",
-            src: "signin/admission.rs",
+            src: "admission_ops.rs",
             test: "admission.rs",
         },
     ),

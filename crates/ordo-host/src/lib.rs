@@ -46,8 +46,8 @@
 //! - [`metrics`] — the counter substrate the two mandatory security alerts
 //!   need, with its limits written down.
 
-pub mod access_template;
 pub mod account_removal;
+pub mod admission_ops;
 pub mod apply_op;
 pub mod attest;
 pub mod attest_ops;
@@ -79,7 +79,6 @@ pub mod identity_ops;
 pub mod identity_removal;
 pub mod invalidation;
 pub mod invite_ops;
-pub mod layered_limits;
 pub mod link_password;
 pub mod mail;
 pub mod member_ops;
@@ -94,7 +93,6 @@ pub mod peer_key;
 pub mod peer_ops;
 pub mod peer_reads;
 pub mod people_ops;
-pub mod pgsync;
 pub mod pin_stream;
 pub mod platform_ops;
 pub mod presence;
@@ -142,10 +140,10 @@ pub mod workers;
 // Sign-in moved under `signin/` (plan-host-split.md, "Auth"); the old
 // paths stay so no caller changes.
 pub use signin::{
-    admission, auth, ceremonies, contact_email, credentials, email_code, enrolment, federation,
-    guess_limits, identity_keys, oidc, passkeys, principal_directory, recovery, recovery_codes,
-    recovery_settings, renewal, second_factor_store, second_factors, security_level,
-    session_policy, sessions, tickets,
+    access_template, auth, ceremonies, contact_email, credentials, email_code, enrolment,
+    federation, guess_limits, identity_keys, layered_limits, oidc, passkeys, pgsync,
+    principal_directory, recovery, recovery_codes, recovery_settings, renewal, second_factor_store,
+    second_factors, security_level, session_policy, sessions, tickets,
 };
 
 // Evolution moved under `evolution/` (plan-host-split.md, "Evolution");
@@ -162,6 +160,13 @@ pub use evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,
 };
 pub(crate) use evolution::op_catalog::{count_pair, param_ty_of};
+
+/// Admission: the policy in sign-in, the op surface in the host
+/// (`admission_ops`). One path for both, so no caller changes.
+pub mod admission {
+    pub use crate::admission_ops::*;
+    pub use crate::signin::admission::*;
+}
 
 /// The branches: the record in evolution, the ops in the host
 /// (`branch_ops`). One path for both, so no caller changes.

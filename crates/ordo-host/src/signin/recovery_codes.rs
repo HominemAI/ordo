@@ -424,7 +424,7 @@ impl RecoveryCodes {
     pub fn new(store: Arc<dyn CodeStore>) -> RecoveryCodes {
         RecoveryCodes {
             store,
-            now: Box::new(crate::runtime::now_secs),
+            now: Box::new(ordo_exec::clock::now_secs),
             failures_per_minute: DEFAULT_FAILURES_PER_MINUTE,
             set_size: SET_SIZE,
             throttle: Mutex::new(Throttle {

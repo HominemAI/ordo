@@ -120,7 +120,7 @@ impl PgCredentialStore {
     ///
     /// Refuses when `$credential` does not exist. See the module doc.
     pub fn open(cfg: PoolConfig) -> Result<PgCredentialStore, CredentialStoreError> {
-        PgCredentialStore::open_with_clock(cfg, Box::new(crate::runtime::now_secs))
+        PgCredentialStore::open_with_clock(cfg, Box::new(ordo_exec::clock::now_secs))
     }
 
     /// The same, **on a connection somebody else owns**.
@@ -147,7 +147,7 @@ impl PgCredentialStore {
     /// (`ORDO_PG_STORE_POOL_SIZE`, board task `store-pool-held-blocks-signin`),
     /// so that takes every connection stuck at once.
     pub fn open_on(pool: Pool) -> Result<PgCredentialStore, CredentialStoreError> {
-        PgCredentialStore::start(Source::Shared(pool), Box::new(crate::runtime::now_secs))
+        PgCredentialStore::start(Source::Shared(pool), Box::new(ordo_exec::clock::now_secs))
     }
 
     /// The one thread, runtime and job loop both constructors use.

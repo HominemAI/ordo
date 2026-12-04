@@ -117,7 +117,7 @@ impl crate::recovery::Settlement for RemoveSecondFactors {
                                 "principal={principal} count={gone} by=recovery case={case}"
                             ),
                         },
-                        at: ordo_commandlog::Timestamp(crate::runtime::now_secs()),
+                        at: ordo_commandlog::Timestamp(ordo_exec::clock::now_secs()),
                         correlation: ordo_secevent::correlation::mint(),
                     },
                     ordo_secevent::Relationship::None,
@@ -637,7 +637,7 @@ impl Sealer {
     }
 
     fn space() -> SpaceId {
-        SpaceId(crate::provision::SYSTEM_SPACE.to_string())
+        SpaceId(ordo_exec::erase::SYSTEM_SPACE.to_string())
     }
 
     /// The sealed secret as hex, bound to the factor `id`.

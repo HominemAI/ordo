@@ -1000,6 +1000,72 @@ pub async fn preflight(
     target: &Target<'_>,
     now: u64,
 ) -> Result<Preflight, ProvisionRefusal> {
+    let db = refuse_before_lock(control, keys, space, target)?;
+
+    // Held by binding: dropping it ends the transaction, which releases, so
+    // `let _ =` would release on the same line and leave a lock in the code
+    // that locks nothing.
+    let routing = take_routing_lock(control, space).await?;
+
+    let sid = SpaceId(space.to_string());
+    let want = DbAttachment {
+        attached_by: SYSTEM_ACTOR.to_string(),
+        attached_at: now as i64,
+        ..target.attachment.clone()
+    };
+
+    // The one read of the serving artifact, taken before anything is
+    // written. Every step below (the occupancy check, the DDL, and the
+    // version recorded beside it) is then about one version rather than
+    // about whatever was serving at each separate moment.
+    //
+    // **The tenant's own version** (`plan-versions.md` §1.3, increment 3
+    // session 2): the one it is pinned to (a provision resumed), or else
+    // the one `versions.new_tenant` starts it on. A beta version that adds
+    // a table gets that table, and the tenant opens on it.
+    let artifact = serving_artifact(control, serving, space).await?;
+    let schema = &artifact.fixture.schema;
+
+    let occupancy = refuse_occupied(control, space, &sid, &want, schema).await?;
+
+    let cfg = target_config(&want, target.credentials, target.template)
+        .map_err(ProvisionRefusal::Target)?;
+
+    // **The cluster answers** (`bootstrap.md` §2 item 26: preflight
+    // *"connects and runs a probe transaction; it does not merely parse"*).
+    //
+    // Last of the phase-0 checks because it is the only one that leaves the
+    // process: a mistyped host is refused by the allowlist above without a
+    // dial, and there is no point paying a connection timeout to discover
+    // something already known. Before this existed, a wrong password or an
+    // unreachable port was discovered by `create_database` — after the
+    // registry row, after the custody key, and therefore as a `failed`
+    // tenant rather than as an answer.
+    let standing = ordo_exec::probe(&cfg, &db)
+        .await
+        .map_err(ProvisionRefusal::Target)?;
+
+    Ok(Preflight {
+        _lock: routing,
+        sid,
+        want,
+        db,
+        cfg,
+        artifact,
+        standing,
+        occupancy,
+    })
+}
+
+/// Phase 0's checks that take no lock and read no tenant data: the space
+/// id, the database name, the host, the control database and custody.
+/// Answers the database name.
+fn refuse_before_lock(
+    control: &Pool,
+    keys: &dyn KeyProvider,
+    space: &str,
+    target: &Target<'_>,
+) -> Result<String, ProvisionRefusal> {
     if !ordo_api::well_formed_space(space) {
         return Err(ProvisionRefusal::Malformed(format!(
             "`{space}` is not a space id this door can bind, so nothing that \
@@ -1066,7 +1132,14 @@ pub async fn preflight(
     if let Err(e) = ordo_crypto::probe(keys, &SpaceId(SYSTEM_SPACE.to_string())) {
         return Err(ProvisionRefusal::Custody(e));
     }
+    Ok(db)
+}
 
+/// Take the apply lock phase 0 holds to its end (R-S5).
+async fn take_routing_lock(
+    control: &Pool,
+    space: &str,
+) -> Result<crate::apply_op::ChangeLock, ProvisionRefusal> {
     // **The apply lock, before the first read and held to the end**
     // (R-S5). A tenant attached while an apply is walking `targets()`
     // receives whichever schema this read finds and is then never revisited
@@ -1086,9 +1159,6 @@ pub async fn preflight(
     // seconds for a deploy before being told it is a mistyped host would be
     // a worse door.
     //
-    // Held by binding: dropping it ends the transaction, which releases, so
-    // `let _ =` would release on the same line and leave a lock in the code
-    // that locks nothing.
     //
     // **The cost, stated because it is not obvious:** the lock rides a
     // **pooled** connection, and the rest of this function reads the
@@ -1114,37 +1184,40 @@ pub async fn preflight(
         }
         Err(e) => return Err(ProvisionRefusal::Target(PoolError::db(e))),
     };
+    Ok(routing)
+}
 
-    let sid = SpaceId(space.to_string());
-    let want = DbAttachment {
-        attached_by: SYSTEM_ACTOR.to_string(),
-        attached_at: now as i64,
-        ..target.attachment.clone()
-    };
-
-    // The one read of the serving artifact, taken before anything is
-    // written. Every step below (the occupancy check, the DDL, and the
-    // version recorded beside it) is then about one version rather than
-    // about whatever was serving at each separate moment.
-    //
-    // **The tenant's own version** (`plan-versions.md` §1.3, increment 3
-    // session 2): the one it is pinned to (a provision resumed), or else
-    // the one `versions.new_tenant` starts it on. A beta version that adds
-    // a table gets that table, and the tenant opens on it.
+/// The version this tenant's database is made at: its pin, else the one
+/// new tenants start on.
+async fn serving_artifact(
+    control: &Pool,
+    serving: &crate::deploy::Deployment,
+    space: &str,
+) -> Result<std::sync::Arc<crate::deploy::Loaded>, ProvisionRefusal> {
     let pinned = match crate::versions::Versions::on(control).pin_of(space).await {
         Ok(p) => p.and_then(|p| p.version),
         Err(e) if e.is_missing_table() => None,
         Err(e) => return Err(ProvisionRefusal::Target(PoolError::db(e.to_string()))),
     };
-    let artifact = serving
+    serving
         .provision_version(pinned.as_deref())
         .map_err(|version| ProvisionRefusal::VersionLoading {
             space: space.to_string(),
             version,
-        })?;
-    let schema = &artifact.fixture.schema;
+        })
+}
 
-    let held = ordo_exec::erase::rows_held(control, &sid, schema)
+/// Refuse a space that already holds rows, is attached elsewhere, or whose
+/// database another tenant sits on. Answers how many spaces sit on the
+/// target.
+async fn refuse_occupied(
+    control: &Pool,
+    space: &str,
+    sid: &SpaceId,
+    want: &DbAttachment,
+    schema: &ordo_schema::Schema,
+) -> Result<usize, ProvisionRefusal> {
+    let held = ordo_exec::erase::rows_held(control, sid, schema)
         .await
         .map_err(ProvisionRefusal::Target)?;
     if held > 0 {
@@ -1156,7 +1229,7 @@ pub async fn preflight(
     spacedb::ensure_table(control)
         .await
         .map_err(ProvisionRefusal::Target)?;
-    if let Some(standing) = spacedb::lookup(control, &sid)
+    if let Some(standing) = spacedb::lookup(control, sid)
         .await
         .map_err(ProvisionRefusal::Target)?
     {
@@ -1180,40 +1253,13 @@ pub async fn preflight(
     let sitting = spacedb::occupants(control, &want.host, want.port, &want.db)
         .await
         .map_err(ProvisionRefusal::Target)?;
-    if let Some((other, _)) = sitting.iter().find(|(o, _)| o != &sid) {
+    if let Some((other, _)) = sitting.iter().find(|(o, _)| o != sid) {
         return Err(ProvisionRefusal::DatabaseOccupied {
             space: space.to_string(),
             holder: other.0.clone(),
         });
     }
-
-    let cfg = target_config(&want, target.credentials, target.template)
-        .map_err(ProvisionRefusal::Target)?;
-
-    // **The cluster answers** (`bootstrap.md` §2 item 26: preflight
-    // *"connects and runs a probe transaction; it does not merely parse"*).
-    //
-    // Last of the phase-0 checks because it is the only one that leaves the
-    // process: a mistyped host is refused by the allowlist above without a
-    // dial, and there is no point paying a connection timeout to discover
-    // something already known. Before this existed, a wrong password or an
-    // unreachable port was discovered by `create_database` — after the
-    // registry row, after the custody key, and therefore as a `failed`
-    // tenant rather than as an answer.
-    let standing = ordo_exec::probe(&cfg, &db)
-        .await
-        .map_err(ProvisionRefusal::Target)?;
-
-    Ok(Preflight {
-        _lock: routing,
-        sid,
-        want,
-        db,
-        cfg,
-        artifact,
-        standing,
-        occupancy: sitting.len(),
-    })
+    Ok(sitting.len())
 }
 
 /// **Phases 2 and 3.** Mint custody, make the database, apply the schema,
@@ -1242,37 +1288,10 @@ pub async fn commit_target(
         artifact,
         ..
     } = pre;
-    let schema = &artifact.fixture.schema;
 
     keys.create_space(&sid).map_err(ProvisionRefusal::Custody)?;
 
-    // Whether this call made the database or found one already standing.
-    // That is the difference between a fresh attach and the completion of a
-    // provision that was interrupted between `create_database` and the
-    // attachment row, and T8 requires the record to say which.
-    //
-    // Asked again rather than read off `Preflight::standing`, because the
-    // catalogue answer phase 0 took is a **plan**, and what the record must
-    // carry is what this statement did.
-    let created = ordo_exec::create_database(&cfg, &db)
-        .await
-        .map_err(ProvisionRefusal::Target)?;
-    let pool = Pool::connect(cfg).await.map_err(ProvisionRefusal::Target)?;
-    spacedb::apply_schema_at_version(
-        &pool,
-        &artifact.fixture.ddl,
-        &artifact.version,
-        SYSTEM_ACTOR,
-        &created_changes(schema),
-        // Milliseconds, because `$migrations`.`at` is milliseconds
-        // wherever `schema_apply` writes it, and R-S2 puts one `$migrations`
-        // in every database. A column holding two units would be read wrong
-        // by whichever operator met the other one first. `now` is seconds
-        // here, the unit the attachment row and the security event take.
-        now.saturating_mul(1_000),
-    )
-    .await
-    .map_err(ProvisionRefusal::Target)?;
+    let MadeDatabase { created, pool } = make_database(cfg, &db, &artifact, now).await?;
 
     // **The fleet view learns about the new database** (R-S2), from the
     // database's own `$migrations` rather than from `artifact.version`. A
@@ -1296,16 +1315,7 @@ pub async fn commit_target(
         .map_err(ProvisionRefusal::Attach)?;
 
     if let Some(version) = &observed {
-        // The same label the resolver will give this database, from the
-        // same function, so the attach and the next apply walk write one
-        // row rather than two spellings of one target.
-        let label = ordo_exec::route::target_label(&want.host, want.port, &want.db);
-        if let Err(e) = ordo_exec::fleet::ensure_table(control).await {
-            eprintln!("provision: the fleet view's table could not be ensured: {e}");
-        } else if let Err(e) = ordo_exec::fleet::confirm(control, &label, version, now as i64).await
-        {
-            eprintln!("provision: the fleet view did not record `{label}`: {e}");
-        }
+        confirm_fleet(control, &want, version, now).await;
     }
 
     // Occupancy read **after** the attach, so the number recorded is the one
@@ -1320,48 +1330,7 @@ pub async fn commit_target(
     Ok(match outcome {
         DbAttachOutcome::Attached => {
             if let Some(stream) = stream {
-                stream.observe(
-                    ordo_secevent::Observation {
-                        space: Some(ordo_commandlog::SpaceId(space.to_string())),
-                        subject: ordo_secevent::Subject::platform("provisioning"),
-                        op: "provision".to_string(),
-                        kind: ordo_secevent::EventKind::CustodyAction {
-                            // **The detail goes in the action string, not in
-                            // a field.** `CustodyAction` carries one string
-                            // and is hash-chained under a tag
-                            // (`ordo_secevent::chain`), so widening the
-                            // variant would change the encoding of every
-                            // event already written. What T8 asks the record
-                            // to carry therefore goes here, in a form that
-                            // splits: the target's identity is
-                            // `DbAttachment::identity`'s six fields
-                            // unchanged, and `credential` in it is a
-                            // **label** rather than a secret, which is the
-                            // property that module doc states and this
-                            // relies on. The space's minted id is not
-                            // repeated because the observation already
-                            // carries it.
-                            action: format!(
-                                "space_attached_database {} occupancy={occupancy} outcome={}",
-                                want.identity(),
-                                if created {
-                                    "attached"
-                                } else {
-                                    // The database was already there, so
-                                    // this call finished a provision that
-                                    // stopped after the database was made
-                                    // and before the row was written.
-                                    "completed-interrupted"
-                                },
-                            ),
-                        },
-                        at: ordo_commandlog::Timestamp(now),
-                        correlation: ordo_secevent::correlation::adopt(&format!("prov_{space}")),
-                    },
-                    // No relationship: the space has no members yet, so the
-                    // record is the deployment's, about this space.
-                    ordo_secevent::Relationship::None,
-                );
+                record_attached(stream, space, &want, occupancy, created, now);
             }
             Prepared::Attached {
                 space: space.to_string(),
@@ -1373,6 +1342,119 @@ pub async fn commit_target(
             db,
         },
     })
+}
+
+/// What [`make_database`] made: whether this call created the database,
+/// and a pool on it.
+struct MadeDatabase {
+    created: bool,
+    pool: Pool,
+}
+
+/// Create the tenant's database, or find it standing, and apply the
+/// schema to it at the artifact's version.
+async fn make_database(
+    cfg: ordo_exec::PoolConfig,
+    db: &str,
+    artifact: &crate::deploy::Loaded,
+    now: u64,
+) -> Result<MadeDatabase, ProvisionRefusal> {
+    let schema = &artifact.fixture.schema;
+    // Whether this call made the database or found one already standing.
+    // That is the difference between a fresh attach and the completion of a
+    // provision that was interrupted between `create_database` and the
+    // attachment row, and T8 requires the record to say which.
+    //
+    // Asked again rather than read off `Preflight::standing`, because the
+    // catalogue answer phase 0 took is a **plan**, and what the record must
+    // carry is what this statement did.
+    let created = ordo_exec::create_database(&cfg, db)
+        .await
+        .map_err(ProvisionRefusal::Target)?;
+    let pool = Pool::connect(cfg).await.map_err(ProvisionRefusal::Target)?;
+    spacedb::apply_schema_at_version(
+        &pool,
+        &artifact.fixture.ddl,
+        &artifact.version,
+        SYSTEM_ACTOR,
+        &created_changes(schema),
+        // Milliseconds, because `$migrations`.`at` is milliseconds
+        // wherever `schema_apply` writes it, and R-S2 puts one `$migrations`
+        // in every database. A column holding two units would be read wrong
+        // by whichever operator met the other one first. `now` is seconds
+        // here, the unit the attachment row and the security event take.
+        now.saturating_mul(1_000),
+    )
+    .await
+    .map_err(ProvisionRefusal::Target)?;
+    Ok(MadeDatabase { created, pool })
+}
+
+/// Record the new database in the fleet view. Best effort: a failure is
+/// logged and the attach goes on.
+async fn confirm_fleet(control: &Pool, want: &DbAttachment, version: &str, now: u64) {
+    // The same label the resolver will give this database, from the
+    // same function, so the attach and the next apply walk write one
+    // row rather than two spellings of one target.
+    let label = ordo_exec::route::target_label(&want.host, want.port, &want.db);
+    if let Err(e) = ordo_exec::fleet::ensure_table(control).await {
+        eprintln!("provision: the fleet view's table could not be ensured: {e}");
+    } else if let Err(e) = ordo_exec::fleet::confirm(control, &label, version, now as i64).await {
+        eprintln!("provision: the fleet view did not record `{label}`: {e}");
+    }
+}
+
+/// The security event for a database attached to a new space.
+fn record_attached(
+    stream: &ordo_secevent::Recorder,
+    space: &str,
+    want: &DbAttachment,
+    occupancy: usize,
+    created: bool,
+    now: u64,
+) {
+    stream.observe(
+        ordo_secevent::Observation {
+            space: Some(ordo_commandlog::SpaceId(space.to_string())),
+            subject: ordo_secevent::Subject::platform("provisioning"),
+            op: "provision".to_string(),
+            kind: ordo_secevent::EventKind::CustodyAction {
+                // **The detail goes in the action string, not in
+                // a field.** `CustodyAction` carries one string
+                // and is hash-chained under a tag
+                // (`ordo_secevent::chain`), so widening the
+                // variant would change the encoding of every
+                // event already written. What T8 asks the record
+                // to carry therefore goes here, in a form that
+                // splits: the target's identity is
+                // `DbAttachment::identity`'s six fields
+                // unchanged, and `credential` in it is a
+                // **label** rather than a secret, which is the
+                // property that module doc states and this
+                // relies on. The space's minted id is not
+                // repeated because the observation already
+                // carries it.
+                action: format!(
+                    "space_attached_database {} occupancy={occupancy} outcome={}",
+                    want.identity(),
+                    if created {
+                        "attached"
+                    } else {
+                        // The database was already there, so
+                        // this call finished a provision that
+                        // stopped after the database was made
+                        // and before the row was written.
+                        "completed-interrupted"
+                    },
+                ),
+            },
+            at: ordo_commandlog::Timestamp(now),
+            correlation: ordo_secevent::correlation::adopt(&format!("prov_{space}")),
+        },
+        // No relationship: the space has no members yet, so the
+        // record is the deployment's, about this space.
+        ordo_secevent::Relationship::None,
+    );
 }
 
 /// The `changes` line the `$migrations` row carries for a fresh target.

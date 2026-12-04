@@ -243,6 +243,18 @@ pub struct Routing {
     pub stream: Option<Arc<ordo_secevent::Recorder>>,
 }
 
+impl Routing {
+    /// The provision target for `attachment`, dialled with this routing.
+    fn target<'a>(&'a self, attachment: &'a DbAttachment) -> crate::provision::Target<'a> {
+        crate::provision::Target {
+            attachment,
+            credentials: self.credentials.as_ref(),
+            template: &self.template,
+            hosts: &self.hosts,
+        }
+    }
+}
+
 impl TenantOps {
     pub fn new(pool: Pool, keys: Arc<dyn KeyProvider>, home: &str) -> Arc<TenantOps> {
         Arc::new(TenantOps {
@@ -294,7 +306,7 @@ impl TenantOps {
         // pin's own transaction (stored since 2026-11-05).
         let versions = crate::versions::Versions::on(&self.pool);
         if let Err(e) = versions
-            .pin_new_tenant(id, by, crate::runtime::now_secs())
+            .pin_new_tenant(id, by, ordo_exec::clock::now_secs())
             .await
         {
             eprintln!("tenant {id}: its version pin was not written ({e}); boot will pin it");
@@ -345,6 +357,33 @@ impl TenantOps {
         self.routing.is_some()
     }
 
+    /// The routing of a call that `target_for` has already let through.
+    fn routed(&self) -> &Routing {
+        self.routing
+            .as_ref()
+            .expect("target_for refuses without it")
+    }
+
+    /// Phase 0 for `id` against `target`, on the version this deployment
+    /// serves. See [`crate::provision::preflight`].
+    async fn preflight(
+        &self,
+        routing: &Routing,
+        id: &str,
+        target: &crate::provision::Target<'_>,
+        now: u64,
+    ) -> Result<crate::provision::Preflight, ProvisionRefusal> {
+        crate::provision::preflight(
+            &self.pool,
+            self.keys.as_ref(),
+            &routing.serving,
+            id,
+            target,
+            now,
+        )
+        .await
+    }
+
     /// **A staging clone's own database**(`plan-versions.md` §3.4): made on
     /// this deployment's default tenant cluster (level 3), with this
     /// deployment's own credential, exactly as `std.space.create` makes one
@@ -361,23 +400,12 @@ impl TenantOps {
             .routing
             .as_ref()
             .ok_or("this server has no tenant databases to give")?;
-        let target = crate::provision::Target {
-            attachment: &attachment,
-            credentials: routing.credentials.as_ref(),
-            template: &routing.template,
-            hosts: &routing.hosts,
-        };
-        let now = crate::runtime::now_secs();
-        let pre = crate::provision::preflight(
-            &self.pool,
-            self.keys.as_ref(),
-            &routing.serving,
-            id,
-            &target,
-            now,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let target = routing.target(&attachment);
+        let now = ordo_exec::clock::now_secs();
+        let pre = self
+            .preflight(routing, id, &target, now)
+            .await
+            .map_err(|e| e.to_string())?;
         let label = pre.label();
         tenants::at_phase(&self.pool, id, tenants::Phase::Targeted, &label, now)
             .await
@@ -420,133 +448,19 @@ impl TenantOps {
                  was created",
             )
         })?;
-        let text = |n: &str| {
-            bound
-                .0
-                .get(n)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        };
 
         // Level 4, or level 3. `$dbHost` is what decides, because a cluster
         // this deployment was not configured with is one the call has to
         // describe in full.
-        let (host, port, user, credential, custody) = match text("dbHost") {
-            None => {
-                // Nothing may be half-stated into the default: a caller who
-                // named a user and forgot the host asked for another
-                // cluster and would otherwise silently get this one.
-                let stray: Vec<&str> = ["dbUser", "dbCredential"]
-                    .into_iter()
-                    .filter(|n| text(n).is_some())
-                    .chain(
-                        ["dbPort", "dbOwnPerimeter"]
-                            .into_iter()
-                            .filter(|n| bound.0.get(*n).is_some_and(|v| !v.is_null())),
-                    )
-                    .collect();
-                if !stray.is_empty() {
-                    return Err(ExecError::new(
-                        ErrorCode::TenantRefused,
-                        format!(
-                            "`{}` was given without `$dbHost`. A cluster is a whole \
-                             address, and completing a half-stated one from this \
-                             deployment's own connection would put the tenant somewhere \
-                             the caller did not ask for. Nothing was created",
-                            stray.join("`, `")
-                        ),
-                    ));
-                }
-                let c = &routing.default_cluster;
-                (
-                    c.host.clone(),
-                    c.port,
-                    c.user.clone(),
-                    c.credential.clone(),
-                    // The deployment's own cluster is the platform's to
-                    // run. A tenant's own perimeter is a claim about who
-                    // runs the server, and nobody made it here.
-                    DbCustody::PlatformManaged,
-                )
-            }
-            Some(host) => {
-                let need = |n: &str| {
-                    text(n).ok_or_else(|| {
-                        ExecError::new(
-                            ErrorCode::TenantRefused,
-                            format!(
-                                "`${n}` is required with `$dbHost`: a cluster this \
-                                 deployment was not configured with has to be described in \
-                                 full, and a half-stated address would be completed from \
-                                 this deployment's own connection"
-                            ),
-                        )
-                    })
-                };
-                let user = need("dbUser")?.to_string();
-                let credential = need("dbCredential")?.to_string();
-                // **Answerable before anything is built.** A label this
-                // node cannot answer would otherwise surface at the dial as
-                // `space_unavailable`, whose message names no topology and
-                // so cannot say what to fix. The label is the caller's own
-                // word, so naming it back discloses nothing, and the
-                // setting that installs it is what the deployment owner
-                // needs to read.
-                if let Err(why) = routing.credentials.password(&credential) {
-                    return Err(ExecError::new(
-                        ErrorCode::TenantRefused,
-                        format!(
-                            "`$dbCredential` names `{credential}`, which this deployment \
-                             cannot answer ({why}). A cluster other than the deployment's \
-                             own is dialled with a credential installed through \
-                             ORDO_TENANT_CREDENTIALS. Nothing was created"
-                        ),
-                    ));
-                }
-                // **A bool, and required with `$dbHost`.** `bucket_ops`'
-                // `platformSealed` makes this choice for the reason
-                // repeated here: custody as text would put an enum check in
-                // the executor, and an executor may not say
-                // `invalid_param`, so a typo would reach the caller as a
-                // 500. Required rather than defaulted because the two
-                // positions answer differently to "what does deleting this
-                // space do", and choosing for the owner is choosing a
-                // disclosure on their behalf.
-                let own_perimeter = bound
-                    .0
-                    .get("dbOwnPerimeter")
-                    .and_then(|v| v.as_bool())
-                    .ok_or_else(|| {
-                        ExecError::new(
-                            ErrorCode::TenantRefused,
-                            "`$dbOwnPerimeter` is required with `$dbHost`: it is the \
-                             difference between a cluster the platform runs and one under \
-                             the tenant's own perimeter, and those disclose different \
-                             things about what deleting the space does",
-                        )
-                    })?;
-                let port = match bound.0.get("dbPort").and_then(|v| v.as_i64()) {
-                    Some(p) if (1..=65_535).contains(&p) => p as u16,
-                    Some(p) => {
-                        return Err(ExecError::new(
-                            ErrorCode::TenantRefused,
-                            format!("`{p}` is not a port"),
-                        ))
-                    }
-                    None => routing.default_cluster.port,
-                };
-                (
-                    host.to_string(),
-                    port,
-                    user,
-                    credential,
-                    if own_perimeter {
-                        DbCustody::OwnPerimeter
-                    } else {
-                        DbCustody::PlatformManaged
-                    },
-                )
-            }
+        let ChosenCluster {
+            host,
+            port,
+            user,
+            credential,
+            custody,
+        } = match bound_text(bound, "dbHost") {
+            None => default_cluster(routing, bound)?,
+            Some(host) => named_cluster(routing, bound, host)?,
         };
 
         Ok(DbAttachment {
@@ -590,59 +504,95 @@ impl TenantOps {
             ));
         }
 
-        let name = bound
-            .0
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ExecError::internal("`$name` did not reach the platform op"))?
-            .trim();
-        if name.is_empty() {
-            return Err(ExecError::new(
-                ErrorCode::TenantRefused,
-                "`name` is the human reference for a tenant whose id is unreadable by design, \
-                 so it may not be blank",
-            ));
-        }
-        let owner = bound
-            .0
-            .get("owner")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ExecError::internal("`$owner` did not reach the platform op"))?
-            .trim();
-        if owner.is_empty() {
-            return Err(ExecError::new(
-                ErrorCode::TenantRefused,
-                "`owner` names the principal who will hold this tenant, and a space with no \
-                 owner is the one state nothing can repair from inside",
-            ));
-        }
+        let CreateInput { name, owner } = create_input(bound)?;
 
         let id = tenants::mint_space_id();
-        // **The member id is the principal, and it is not minted here.**
+        let founding = founding_owner(owner);
+        let attachment = self.create_target(&id, bound, &founding)?;
+
+        let routing = self.routed();
+        let now = ordo_exec::clock::now_secs();
+        let target = routing.target(&attachment);
+
+        // **Phase 0, and it is the whole reason the two halves of
+        // provisioning are separately callable** (`bootstrap.md` §1.2:
+        // *"Preflight is the whole product … every decidable failure … is
+        // rejected in phase 0, before the registry row exists"*).
         //
-        // Until enrolment E1 this was forced: `crate::engine_from_members`
-        // keyed memberships by `members.id` and never read the `principal`
-        // column, so a minted id would have left the owner named here with
-        // no membership. E1 keys the door by the `principal` column, so the
-        // row is reached through `principal` whatever `id` holds. The id is
-        // still the principal's own string, which keeps the retry property
-        // `provision_space` wants from a caller-supplied member id (a retry
-        // addresses the same row rather than adding a second owner beside
-        // the first). Giving the founding row a minted `mem_...` id is a
-        // later, separate change.
-        let founding = FoundingOwner {
-            member_id: owner,
-            principal: owner,
-            // `bootstrap.md` §2 item 7 says a display name is derived by
-            // the identity service and never caller-supplied, *"a
-            // caller-supplied name is a caller writing a platform field"*.
-            // There is no directory lookup to derive it from yet, so the
-            // principal stands in: it is true, it is the deployment's own
-            // value rather than the caller's, and it is replaced by the
-            // lookup when identity gains one.
-            display_name: owner,
+        // Until 11-15 every one of these refusals — a host this deployment
+        // may not dial, the control database, a database another tenant
+        // already sits on, a cluster that does not answer — was discovered
+        // **after** `reserve`, so an operator who mistyped a host was told
+        // so *and* left a `failed` tenant behind. That row then sat in
+        // `tenants::troubled`, which §4.1 makes the deployment's one
+        // detection query for provisions that need a human. A typo is not a
+        // stuck provision, and a detection query that reports typos is one
+        // an operator learns to scroll past.
+        //
+        // The lock this returns is held across the registry write below, so
+        // R-S5's window does not reopen in the gap. See
+        // `provision::Preflight`.
+        let pre = match self.preflight(routing, &id, &target, now).await {
+            Ok(pre) => pre,
+            Err(refusal) => return Err(refusal_to_error(refusal)),
         };
 
+        // **`dryRun` (`bootstrap.md` §2 item 45).** Phase 0 ran and nothing
+        // else will: *"It writes nothing and reserves nothing, so two dry
+        // runs of the same slug both succeed."* Dropping `pre` here is the
+        // whole of abandoning the plan — it releases the routing lock and
+        // there is nothing else to undo, which is the property the split
+        // was built to have.
+        //
+        // The plan is what a caller cannot work out from their own
+        // parameters: which cluster the deployment resolved them to, the
+        // minted database name, the schema version it would receive, and
+        // whether that database is already standing. The **space id is not
+        // in it**, because no id was reserved and returning one would read
+        // as a handle to something.
+        if bound.0.get("dryRun").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(dry_run_answer(&pre, name, owner));
+        }
+
+        let c = Creation {
+            routing,
+            id: &id,
+            name,
+            owner,
+            caller,
+        };
+        self.reserve_created(&c, &pre, now).await?;
+        // Phases 2 and 3, against the plan phase 0 made. `pre` moves in,
+        // so there is no path from here that could run the checks a second
+        // time and provision against a different answer.
+        self.build_created(&c, &founding, &target, pre, now).await?;
+
+        // **Activation is the last write**, and the only one that makes
+        // the space callable. A failure here leaves a fully built tenant
+        // in `provisioning`, which the reconciler will time out and an
+        // operator can then reap or complete — a state that is visible and
+        // recoverable, unlike the resource nobody named.
+        self.activate_created(&c).await?;
+
+        // The door this replica is holding was built before this tenant
+        // existed, and so was every other replica's. Rebuilt here before
+        // the answer, so a caller's next call to this replica is served
+        // (25e), and announced, so every other replica follows within its
+        // rebuild time. A caller on another replica can still be refused
+        // for that moment, as `member_ops` says of its own commands.
+        let announced = self.serve_new(&id).await;
+
+        Ok(created_answer(&c, &announced))
+    }
+
+    /// Where a `std.space.create` tenant's database goes, decided before
+    /// anything is written.
+    fn create_target(
+        &self,
+        id: &str,
+        bound: &BoundParams,
+        founding: &FoundingOwner<'_>,
+    ) -> Result<DbAttachment, ExecError> {
         // **Every tenant gets a database** (ruled 2026-09-25). There is
         // no branch here any more: the create that put a tenant in the
         // control database alongside every other tenant is gone, and with
@@ -674,7 +624,7 @@ impl TenantOps {
         // no registry row behind. The row is evidence that something was
         // built; a call refused before anything was built has nothing to
         // be evidence of.
-        let attachment = self.target_for(&id, bound)?;
+        let attachment = self.target_for(id, bound)?;
         if !ordo_api::well_formed_space(founding.member_id) {
             return Err(ExecError::new(
                 ErrorCode::TenantRefused,
@@ -682,88 +632,20 @@ impl TenantOps {
                  door can address: letters, digits, `_` and `-`. Nothing was created",
             ));
         }
+        Ok(attachment)
+    }
 
-        let routing = self
-            .routing
-            .as_ref()
-            .expect("target_for refuses without it");
-        let now = crate::runtime::now_secs();
-        let target = crate::provision::Target {
-            attachment: &attachment,
-            credentials: routing.credentials.as_ref(),
-            template: &routing.template,
-            hosts: &routing.hosts,
-        };
-
-        // **Phase 0, and it is the whole reason the two halves of
-        // provisioning are separately callable** (`bootstrap.md` §1.2:
-        // *"Preflight is the whole product … every decidable failure … is
-        // rejected in phase 0, before the registry row exists"*).
-        //
-        // Until 11-15 every one of these refusals — a host this deployment
-        // may not dial, the control database, a database another tenant
-        // already sits on, a cluster that does not answer — was discovered
-        // **after** `reserve`, so an operator who mistyped a host was told
-        // so *and* left a `failed` tenant behind. That row then sat in
-        // `tenants::troubled`, which §4.1 makes the deployment's one
-        // detection query for provisions that need a human. A typo is not a
-        // stuck provision, and a detection query that reports typos is one
-        // an operator learns to scroll past.
-        //
-        // The lock this returns is held across the registry write below, so
-        // R-S5's window does not reopen in the gap. See
-        // `provision::Preflight`.
-        let pre = match crate::provision::preflight(
-            &self.pool,
-            self.keys.as_ref(),
-            &routing.serving,
-            &id,
-            &target,
-            now,
-        )
-        .await
-        {
-            Ok(pre) => pre,
-            Err(refusal) => return Err(refusal_to_error(refusal)),
-        };
-
-        // **`dryRun` (`bootstrap.md` §2 item 45).** Phase 0 ran and nothing
-        // else will: *"It writes nothing and reserves nothing, so two dry
-        // runs of the same slug both succeed."* Dropping `pre` here is the
-        // whole of abandoning the plan — it releases the routing lock and
-        // there is nothing else to undo, which is the property the split
-        // was built to have.
-        //
-        // The plan is what a caller cannot work out from their own
-        // parameters: which cluster the deployment resolved them to, the
-        // minted database name, the schema version it would receive, and
-        // whether that database is already standing. The **space id is not
-        // in it**, because no id was reserved and returning one would read
-        // as a handle to something.
-        if bound.0.get("dryRun").and_then(|v| v.as_bool()) == Some(true) {
-            let plan = json!({
-                "target": pre.label(),
-                "database": pre.database(),
-                "version": pre.version(),
-                "databaseStanding": pre.standing(),
-                "occupancy": pre.occupancy(),
-            });
-            return Ok(ExecResult {
-                position: None,
-                rows: vec![json!({
-                    // Null rather than a minted id: nothing was reserved.
-                    "space": serde_json::Value::Null,
-                    "name": name,
-                    "owner": owner,
-                    // Null rather than `false`: `false` would say a tenant
-                    // exists and cannot be reached, and no tenant exists.
-                    "reachable": serde_json::Value::Null,
-                    "plan": plan,
-                })],
-                next_cursor: None,
-            });
-        }
-
+    /// Write the registry row, pin the tenant and name its target, before
+    /// any resource is made.
+    async fn reserve_created(
+        &self,
+        c: &Creation<'_>,
+        pre: &crate::provision::Preflight,
+        now: u64,
+    ) -> Result<(), ExecError> {
+        let Creation {
+            id, name, caller, ..
+        } = *c;
         // **Now the registry row, before any resource** (`bootstrap.md`
         // §4.4: *"Nothing external is provisioned before the registry row
         // exists, and nothing external is used before its handle is
@@ -780,32 +662,12 @@ impl TenantOps {
         // that makes a leaked database findable: if the process dies
         // inside `create_database`, the row already names where to look.
         let label = pre.label();
-        // G12: the deployment owner's act leaves a record, whatever it came
-        // to, once the registry row names the tenant. In the deployment's
-        // own stream and mirrored to the tenant's, as a pause is.
-        let record = |result: &str| {
-            if let Some(stream) = routing.stream.as_deref() {
-                crate::enrolment::record(
-                    stream,
-                    &crate::enrolment::Act {
-                        act: "tenant-created",
-                        detail: format!("tenant={id} owner={owner} result={result}"),
-                        by: Some(caller),
-                        tenant: Some(&id),
-                        deployment: true,
-                        at: crate::runtime::now_secs(),
-                    },
-                );
-            }
-        };
-        let reserved = tenants::reserve(&self.pool, &id, name, caller, now, None).await;
+        let reserved = tenants::reserve(&self.pool, id, name, caller, now, None).await;
         if let Ok(true) = reserved {
-            self.pin_new(&id, caller).await;
+            self.pin_new(id, caller).await;
         }
         let targeted = match reserved {
-            Ok(_) => {
-                tenants::at_phase(&self.pool, &id, tenants::Phase::Targeted, &label, now).await
-            }
+            Ok(_) => tenants::at_phase(&self.pool, id, tenants::Phase::Targeted, &label, now).await,
             Err(e) => Err(e),
         };
         if let Err(e) = targeted {
@@ -816,18 +678,29 @@ impl TenantOps {
                  the server log has the cause",
             ));
         }
-        // Phases 2 and 3, against the plan phase 0 made. `pre` moves in,
-        // so there is no path from here that could run the checks a second
-        // time and provision against a different answer.
+        Ok(())
+    }
+
+    /// Phases 2 and 3 of a `std.space.create`: custody, the database, its
+    /// schema and the founding member. A refusal marks the row `failed`.
+    async fn build_created(
+        &self,
+        c: &Creation<'_>,
+        founding: &FoundingOwner<'_>,
+        target: &crate::provision::Target<'_>,
+        pre: crate::provision::Preflight,
+        now: u64,
+    ) -> Result<(), ExecError> {
+        let Creation { routing, id, .. } = *c;
         let provisioned = crate::provision::provision_prepared(
             &self.pool,
             self.keys.as_ref(),
-            &id,
-            &founding,
-            &target,
+            id,
+            founding,
+            target,
             pre,
             routing.stream.as_deref(),
-            crate::runtime::now_secs(),
+            ordo_exec::clock::now_secs(),
         )
         .await;
 
@@ -850,8 +723,8 @@ impl TenantOps {
                 // exists to stop, arriving through the tidy-up path.
                 // `std.space.reap` releases the resources and lands it in
                 // `reaped`.
-                let _ = tenants::fail(&self.pool, &id, &refusal.to_string(), now).await;
-                record("failed");
+                let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+                c.record("failed");
                 // **And the answer says a row was left**, which every
                 // message from `refusal_to_error` used to deny in the same
                 // breath as being wrong about it. Since phase 0 became a
@@ -872,23 +745,23 @@ impl TenantOps {
                 ));
             }
         }
+        Ok(())
+    }
 
-        // **Activation is the last write**, and the only one that makes
-        // the space callable. A failure here leaves a fully built tenant
-        // in `provisioning`, which the reconciler will time out and an
-        // operator can then reap or complete — a state that is visible and
-        // recoverable, unlike the resource nobody named.
-        match tenants::activate(&self.pool, &id, crate::runtime::now_secs()).await {
-            Ok(true) => record("created"),
+    /// Activate a built `std.space.create` tenant: the last write.
+    async fn activate_created(&self, c: &Creation<'_>) -> Result<(), ExecError> {
+        let Creation { id, owner, .. } = *c;
+        match tenants::activate(&self.pool, id, ordo_exec::clock::now_secs()).await {
+            Ok(true) => c.record("created"),
             Ok(false) => {
-                record("not-activated");
+                c.record("not-activated");
                 return Err(ExecError::internal(format!(
                     "tenant `{id}` was built and could not be activated because its registry \
                      row is no longer `provisioning`; it is owned by `{owner}`"
                 )));
             }
             Err(e) => {
-                record("not-activated");
+                c.record("not-activated");
                 eprintln!("tenant {id}: not activated: {e}");
                 return Err(ExecError::new(
                     ErrorCode::SpaceUnavailable,
@@ -900,34 +773,7 @@ impl TenantOps {
                 ));
             }
         }
-
-        // The door this replica is holding was built before this tenant
-        // existed, and so was every other replica's. Rebuilt here before
-        // the answer, so a caller's next call to this replica is served
-        // (25e), and announced, so every other replica follows within its
-        // rebuild time. A caller on another replica can still be refused
-        // for that moment, as `member_ops` says of its own commands.
-        let announced = self.serve_new(&id).await;
-
-        Ok(ExecResult {
-            position: None,
-            rows: vec![json!({
-                "space": id,
-                "name": name,
-                "owner": owner,
-                // Honest about the one thing a caller cannot otherwise
-                // tell: whether the tenant is reachable *now* or at the
-                // next restart.
-                "reachable": match &announced {
-                    Ok(()) => json!(true),
-                    Err(e) => json!({"at": "next restart", "why": e}),
-                },
-                // A plan is what a call *would* do. This one did it, so
-                // there is nothing to describe in the conditional.
-                "plan": serde_json::Value::Null,
-            })],
-            next_cursor: None,
-        })
+        Ok(())
     }
 
     /// Built-in provisioning: give `principal` a tenant of their own
@@ -972,27 +818,13 @@ impl TenantOps {
 
         // The default cluster, always: no parameter reaches `target_for`.
         let attachment = self.target_for(&id, &BoundParams(serde_json::Map::new()))?;
-        let routing = self
-            .routing
-            .as_ref()
-            .expect("target_for refuses without it");
-        let now = crate::runtime::now_secs();
-        let target = crate::provision::Target {
-            attachment: &attachment,
-            credentials: routing.credentials.as_ref(),
-            template: &routing.template,
-            hosts: &routing.hosts,
-        };
-        let pre = crate::provision::preflight(
-            &self.pool,
-            self.keys.as_ref(),
-            &routing.serving,
-            &id,
-            &target,
-            now,
-        )
-        .await
-        .map_err(refusal_to_error)?;
+        let routing = self.routed();
+        let now = ordo_exec::clock::now_secs();
+        let target = routing.target(&attachment);
+        let pre = self
+            .preflight(routing, &id, &target, now)
+            .await
+            .map_err(refusal_to_error)?;
 
         // Preflight may have waited on another replica's provision, so the
         // latch is looked at again before the row is written. The index is
@@ -1024,8 +856,14 @@ impl TenantOps {
                 )),
             };
         }
-        self.build_own(&id, principal, &name, &target, pre, started, queued, false)
-            .await
+        let run = OwnRun {
+            id: &id,
+            principal,
+            name: &name,
+            started,
+            queued,
+        };
+        self.build_own(&run, &target, pre, false).await
     }
 
     /// Built-in provisioning **without waiting for it** (owner, 2026-10-21:
@@ -1060,7 +898,7 @@ impl TenantOps {
         // Refused here, before any row is written, when this deployment
         // cannot give a tenant a database.
         self.target_for(&id, &BoundParams(serde_json::Map::new()))?;
-        let now = crate::runtime::now_secs();
+        let now = ordo_exec::clock::now_secs();
         let reserved = tenants::reserve(&self.pool, &id, &name, principal, now, Some(principal))
             .await
             .map_err(registry_unavailable)?;
@@ -1112,7 +950,7 @@ impl TenantOps {
             return false;
         };
         let lease = self.setup().lease_secs;
-        let now = crate::runtime::now_secs();
+        let now = ordo_exec::clock::now_secs();
         match tenants::claim_setup(&self.pool, &id, &self.holder, now, lease).await {
             Ok(true) => {}
             Ok(false) => return false,
@@ -1144,7 +982,7 @@ impl TenantOps {
                     &self.pool,
                     id,
                     &self.holder,
-                    crate::runtime::now_secs(),
+                    ordo_exec::clock::now_secs(),
                     settings.lease_secs,
                 )
                 .await;
@@ -1165,7 +1003,7 @@ impl TenantOps {
                     .map_or(0, |t| t.attempts)
                     + 1;
                 let wait = settings.backoff(failed);
-                let at = crate::runtime::now_secs().saturating_add(wait);
+                let at = ordo_exec::clock::now_secs().saturating_add(wait);
                 let _ = tenants::retry_later(&self.pool, id, &e.message, at).await;
                 eprintln!(
                     "tenant {id}: setting up failed (try {failed}); trying again in {wait} s: {}",
@@ -1308,53 +1146,44 @@ impl TenantOps {
             }
         }
         let attachment = self.target_for(id, &BoundParams(serde_json::Map::new()))?;
-        let routing = self
-            .routing
-            .as_ref()
-            .expect("target_for refuses without it");
-        let target = crate::provision::Target {
-            attachment: &attachment,
-            credentials: routing.credentials.as_ref(),
-            template: &routing.template,
-            hosts: &routing.hosts,
-        };
-        let pre = match crate::provision::preflight(
-            &self.pool,
-            self.keys.as_ref(),
-            &routing.serving,
-            id,
-            &target,
-            crate::runtime::now_secs(),
-        )
-        .await
+        let routing = self.routed();
+        let target = routing.target(&attachment);
+        let pre = match self
+            .preflight(routing, id, &target, ordo_exec::clock::now_secs())
+            .await
         {
             Ok(pre) => pre,
             Err(refusal) => return Err(refusal_to_error(refusal)),
         };
-        self.build_own(id, principal, name, &target, pre, started, queued, true)
-            .await
+        let run = OwnRun {
+            id,
+            principal,
+            name,
+            started,
+            queued,
+        };
+        self.build_own(&run, &target, pre, true).await
     }
 
     /// The part of an own tenant's provision after its row is reserved and
     /// its preflight passed. Shared by the waiting path and the job.
-    #[allow(clippy::too_many_arguments)]
     async fn build_own(
         &self,
-        id: &str,
-        principal: &str,
-        name: &str,
+        run: &OwnRun<'_>,
         target: &crate::provision::Target<'_>,
         pre: crate::provision::Preflight,
-        started: std::time::Instant,
-        queued: std::time::Duration,
         keep_trying: bool,
     ) -> Result<OwnTenant, ExecError> {
+        let OwnRun {
+            id,
+            principal,
+            name,
+            started,
+            queued,
+        } = *run;
         let preflighted = started.elapsed();
-        let routing = self
-            .routing
-            .as_ref()
-            .expect("target_for refuses without it");
-        let now = crate::runtime::now_secs();
+        let routing = self.routed();
+        let now = ordo_exec::clock::now_secs();
         let founding = FoundingOwner {
             member_id: principal,
             principal,
@@ -1373,76 +1202,16 @@ impl TenantOps {
             target,
             pre,
             routing.stream.as_deref(),
-            crate::runtime::now_secs(),
+            ordo_exec::clock::now_secs(),
         )
         .await;
         let built = started.elapsed();
-        let record = |result: &str| {
-            if let Some(stream) = routing.stream.as_deref() {
-                crate::enrolment::record(
-                    stream,
-                    &crate::enrolment::Act {
-                        act: "own-tenant",
-                        detail: format!("principal={principal} space={id} result={result}"),
-                        by: Some(principal),
-                        tenant: Some(id),
-                        deployment: true,
-                        at: crate::runtime::now_secs(),
-                    },
-                );
-            }
-        };
-        match provisioned {
-            // `AlreadyExists` is a run that found the founding member a
-            // stopped run had written: the provision is being finished.
-            Ok(Provisioned::Created { .. }) | Ok(Provisioned::AlreadyExists { .. }) => {}
-            Err(refusal) if keep_trying => {
-                // The setup sweep tries again; the row stays `provisioning`.
-                record("retrying");
-                return Err(refusal_to_error(refusal));
-            }
-            Err(refusal) => {
-                let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
-                record("failed");
-                let e = refusal_to_error(refusal);
-                return Err(ExecError::new(
-                    e.code,
-                    format!(
-                        "{}. Tenant `{id}` was reserved before this failed and is recorded as \
-                         `failed`; releasing what it built is `std.space.reap`",
-                        e.message
-                    ),
-                ));
-            }
+        self.settle_own_build(run, routing, provisioned, keep_trying, now)
+            .await?;
+        if let Some(t) = self.activate_own(run, routing).await? {
+            return Ok(t);
         }
-        match tenants::activate(&self.pool, id, crate::runtime::now_secs()).await {
-            Ok(true) => {}
-            Ok(false) => {
-                // Another run for this id activated it first.
-                if let Ok(Some(t)) = tenants::lookup(&self.pool, id).await {
-                    if t.state == tenants::State::Active {
-                        return Ok(OwnTenant::Existing { space: t.id });
-                    }
-                }
-                record("failed");
-                return Err(ExecError::internal(format!(
-                    "tenant `{id}` was built and could not be activated because its registry \
-                     row is no longer `provisioning`"
-                )));
-            }
-            Err(e) => {
-                record("failed");
-                eprintln!("tenant {id}: not activated: {e}");
-                return Err(ExecError::new(
-                    ErrorCode::SpaceUnavailable,
-                    format!(
-                        "tenant `{id}` was built and not activated; it does not serve until \
-                         the control database is writable. The server log has the cause"
-                    ),
-                ));
-            }
-        }
-        record("created");
+        run.record(routing, "created");
         let activated = started.elapsed();
         // The person's first call follows at once: see `serve_new`.
         let announced = self.serve_new(id).await;
@@ -1461,6 +1230,407 @@ impl TenantOps {
             space: id.to_string(),
             reachable: announced.is_ok(),
         })
+    }
+
+    /// What an own tenant's build came to. A refusal either leaves the row
+    /// `provisioning` for the setup sweep or marks it `failed`.
+    async fn settle_own_build(
+        &self,
+        run: &OwnRun<'_>,
+        routing: &Routing,
+        provisioned: Result<Provisioned, ProvisionRefusal>,
+        keep_trying: bool,
+        now: u64,
+    ) -> Result<(), ExecError> {
+        let OwnRun { id, .. } = *run;
+        match provisioned {
+            // `AlreadyExists` is a run that found the founding member a
+            // stopped run had written: the provision is being finished.
+            Ok(Provisioned::Created { .. }) | Ok(Provisioned::AlreadyExists { .. }) => {}
+            Err(refusal) if keep_trying => {
+                // The setup sweep tries again; the row stays `provisioning`.
+                run.record(routing, "retrying");
+                return Err(refusal_to_error(refusal));
+            }
+            Err(refusal) => {
+                let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+                run.record(routing, "failed");
+                let e = refusal_to_error(refusal);
+                return Err(ExecError::new(
+                    e.code,
+                    format!(
+                        "{}. Tenant `{id}` was reserved before this failed and is recorded as \
+                         `failed`; releasing what it built is `std.space.reap`",
+                        e.message
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Activate a built own tenant. `Some` is the answer when another run
+    /// for this id activated it first.
+    async fn activate_own(
+        &self,
+        run: &OwnRun<'_>,
+        routing: &Routing,
+    ) -> Result<Option<OwnTenant>, ExecError> {
+        let OwnRun { id, .. } = *run;
+        match tenants::activate(&self.pool, id, ordo_exec::clock::now_secs()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // Another run for this id activated it first.
+                if let Ok(Some(t)) = tenants::lookup(&self.pool, id).await {
+                    if t.state == tenants::State::Active {
+                        return Ok(Some(OwnTenant::Existing { space: t.id }));
+                    }
+                }
+                run.record(routing, "failed");
+                return Err(ExecError::internal(format!(
+                    "tenant `{id}` was built and could not be activated because its registry \
+                     row is no longer `provisioning`"
+                )));
+            }
+            Err(e) => {
+                run.record(routing, "failed");
+                eprintln!("tenant {id}: not activated: {e}");
+                return Err(ExecError::new(
+                    ErrorCode::SpaceUnavailable,
+                    format!(
+                        "tenant `{id}` was built and not activated; it does not serve until \
+                         the control database is writable. The server log has the cause"
+                    ),
+                ));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A non-empty text parameter, if the call gave one.
+fn bound_text<'a>(bound: &'a BoundParams, n: &str) -> Option<&'a str> {
+    bound
+        .0
+        .get(n)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// The cluster [`TenantOps::target_for`] chose, and who runs it.
+struct ChosenCluster {
+    host: String,
+    port: u16,
+    user: String,
+    credential: String,
+    custody: DbCustody,
+}
+
+/// Level 3: the deployment's default tenant cluster, when the call gave no
+/// `$dbHost`.
+fn default_cluster(routing: &Routing, bound: &BoundParams) -> Result<ChosenCluster, ExecError> {
+    // Nothing may be half-stated into the default: a caller who
+    // named a user and forgot the host asked for another
+    // cluster and would otherwise silently get this one.
+    let stray: Vec<&str> = ["dbUser", "dbCredential"]
+        .into_iter()
+        .filter(|n| bound_text(bound, n).is_some())
+        .chain(
+            ["dbPort", "dbOwnPerimeter"]
+                .into_iter()
+                .filter(|n| bound.0.get(*n).is_some_and(|v| !v.is_null())),
+        )
+        .collect();
+    if !stray.is_empty() {
+        return Err(ExecError::new(
+            ErrorCode::TenantRefused,
+            format!(
+                "`{}` was given without `$dbHost`. A cluster is a whole \
+                 address, and completing a half-stated one from this \
+                 deployment's own connection would put the tenant somewhere \
+                 the caller did not ask for. Nothing was created",
+                stray.join("`, `")
+            ),
+        ));
+    }
+    let c = &routing.default_cluster;
+    Ok(ChosenCluster {
+        host: c.host.clone(),
+        port: c.port,
+        user: c.user.clone(),
+        credential: c.credential.clone(),
+        // The deployment's own cluster is the platform's to
+        // run. A tenant's own perimeter is a claim about who
+        // runs the server, and nobody made it here.
+        custody: DbCustody::PlatformManaged,
+    })
+}
+
+/// Level 4: a cluster the call describes in full, starting from `$dbHost`.
+fn named_cluster(
+    routing: &Routing,
+    bound: &BoundParams,
+    host: &str,
+) -> Result<ChosenCluster, ExecError> {
+    let need = |n: &str| {
+        bound_text(bound, n).ok_or_else(|| {
+            ExecError::new(
+                ErrorCode::TenantRefused,
+                format!(
+                    "`${n}` is required with `$dbHost`: a cluster this \
+                     deployment was not configured with has to be described in \
+                     full, and a half-stated address would be completed from \
+                     this deployment's own connection"
+                ),
+            )
+        })
+    };
+    let user = need("dbUser")?.to_string();
+    let credential = need("dbCredential")?.to_string();
+    // **Answerable before anything is built.** A label this
+    // node cannot answer would otherwise surface at the dial as
+    // `space_unavailable`, whose message names no topology and
+    // so cannot say what to fix. The label is the caller's own
+    // word, so naming it back discloses nothing, and the
+    // setting that installs it is what the deployment owner
+    // needs to read.
+    if let Err(why) = routing.credentials.password(&credential) {
+        return Err(ExecError::new(
+            ErrorCode::TenantRefused,
+            format!(
+                "`$dbCredential` names `{credential}`, which this deployment \
+                 cannot answer ({why}). A cluster other than the deployment's \
+                 own is dialled with a credential installed through \
+                 ORDO_TENANT_CREDENTIALS. Nothing was created"
+            ),
+        ));
+    }
+    // **A bool, and required with `$dbHost`.** `bucket_ops`'
+    // `platformSealed` makes this choice for the reason
+    // repeated here: custody as text would put an enum check in
+    // the executor, and an executor may not say
+    // `invalid_param`, so a typo would reach the caller as a
+    // 500. Required rather than defaulted because the two
+    // positions answer differently to "what does deleting this
+    // space do", and choosing for the owner is choosing a
+    // disclosure on their behalf.
+    let own_perimeter = bound
+        .0
+        .get("dbOwnPerimeter")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| {
+            ExecError::new(
+                ErrorCode::TenantRefused,
+                "`$dbOwnPerimeter` is required with `$dbHost`: it is the \
+                 difference between a cluster the platform runs and one under \
+                 the tenant's own perimeter, and those disclose different \
+                 things about what deleting the space does",
+            )
+        })?;
+    let port = match bound.0.get("dbPort").and_then(|v| v.as_i64()) {
+        Some(p) if (1..=65_535).contains(&p) => p as u16,
+        Some(p) => {
+            return Err(ExecError::new(
+                ErrorCode::TenantRefused,
+                format!("`{p}` is not a port"),
+            ))
+        }
+        None => routing.default_cluster.port,
+    };
+    Ok(ChosenCluster {
+        host: host.to_string(),
+        port,
+        user,
+        credential,
+        custody: if own_perimeter {
+            DbCustody::OwnPerimeter
+        } else {
+            DbCustody::PlatformManaged
+        },
+    })
+}
+
+/// The `name` and `owner` a `std.space.create` call gave, trimmed.
+struct CreateInput<'a> {
+    name: &'a str,
+    owner: &'a str,
+}
+
+/// Read and check `$name` and `$owner`.
+fn create_input(bound: &BoundParams) -> Result<CreateInput<'_>, ExecError> {
+    let name = bound
+        .0
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ExecError::internal("`$name` did not reach the platform op"))?
+        .trim();
+    if name.is_empty() {
+        return Err(ExecError::new(
+            ErrorCode::TenantRefused,
+            "`name` is the human reference for a tenant whose id is unreadable by design, \
+             so it may not be blank",
+        ));
+    }
+    let owner = bound
+        .0
+        .get("owner")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ExecError::internal("`$owner` did not reach the platform op"))?
+        .trim();
+    if owner.is_empty() {
+        return Err(ExecError::new(
+            ErrorCode::TenantRefused,
+            "`owner` names the principal who will hold this tenant, and a space with no \
+             owner is the one state nothing can repair from inside",
+        ));
+    }
+    Ok(CreateInput { name, owner })
+}
+
+/// The founding owner of a tenant `std.space.create` makes: the `owner`
+/// the call named.
+fn founding_owner(owner: &str) -> FoundingOwner<'_> {
+    // **The member id is the principal, and it is not minted here.**
+    //
+    // Until enrolment E1 this was forced: `crate::engine_from_members`
+    // keyed memberships by `members.id` and never read the `principal`
+    // column, so a minted id would have left the owner named here with
+    // no membership. E1 keys the door by the `principal` column, so the
+    // row is reached through `principal` whatever `id` holds. The id is
+    // still the principal's own string, which keeps the retry property
+    // `provision_space` wants from a caller-supplied member id (a retry
+    // addresses the same row rather than adding a second owner beside
+    // the first). Giving the founding row a minted `mem_...` id is a
+    // later, separate change.
+    FoundingOwner {
+        member_id: owner,
+        principal: owner,
+        // `bootstrap.md` §2 item 7 says a display name is derived by
+        // the identity service and never caller-supplied, *"a
+        // caller-supplied name is a caller writing a platform field"*.
+        // There is no directory lookup to derive it from yet, so the
+        // principal stands in: it is true, it is the deployment's own
+        // value rather than the caller's, and it is replaced by the
+        // lookup when identity gains one.
+        display_name: owner,
+    }
+}
+
+/// The answer to a `dryRun`: the plan phase 0 made, and no space.
+fn dry_run_answer(pre: &crate::provision::Preflight, name: &str, owner: &str) -> ExecResult {
+    let plan = json!({
+        "target": pre.label(),
+        "database": pre.database(),
+        "version": pre.version(),
+        "databaseStanding": pre.standing(),
+        "occupancy": pre.occupancy(),
+    });
+    ExecResult {
+        position: None,
+        rows: vec![json!({
+            // Null rather than a minted id: nothing was reserved.
+            "space": serde_json::Value::Null,
+            "name": name,
+            "owner": owner,
+            // Null rather than `false`: `false` would say a tenant
+            // exists and cannot be reached, and no tenant exists.
+            "reachable": serde_json::Value::Null,
+            "plan": plan,
+        })],
+        next_cursor: None,
+    }
+}
+
+/// The tenant one `std.space.create` call is making, as its steps read it.
+struct Creation<'a> {
+    routing: &'a Routing,
+    id: &'a str,
+    name: &'a str,
+    owner: &'a str,
+    caller: &'a str,
+}
+
+impl Creation<'_> {
+    // G12: the deployment owner's act leaves a record, whatever it came
+    // to, once the registry row names the tenant. In the deployment's
+    // own stream and mirrored to the tenant's, as a pause is.
+    fn record(&self, result: &str) {
+        let Creation {
+            routing,
+            id,
+            owner,
+            caller,
+            ..
+        } = *self;
+        if let Some(stream) = routing.stream.as_deref() {
+            crate::enrolment::record(
+                stream,
+                &crate::enrolment::Act {
+                    act: "tenant-created",
+                    detail: format!("tenant={id} owner={owner} result={result}"),
+                    by: Some(caller),
+                    tenant: Some(id),
+                    deployment: true,
+                    at: ordo_exec::clock::now_secs(),
+                },
+            );
+        }
+    }
+}
+
+/// The answer to a `std.space.create` that made its tenant.
+fn created_answer(c: &Creation<'_>, announced: &Result<(), String>) -> ExecResult {
+    let Creation {
+        id, name, owner, ..
+    } = *c;
+    ExecResult {
+        position: None,
+        rows: vec![json!({
+            "space": id,
+            "name": name,
+            "owner": owner,
+            // Honest about the one thing a caller cannot otherwise
+            // tell: whether the tenant is reachable *now* or at the
+            // next restart.
+            "reachable": match announced {
+                Ok(()) => json!(true),
+                Err(e) => json!({"at": "next restart", "why": e}),
+            },
+            // A plan is what a call *would* do. This one did it, so
+            // there is nothing to describe in the conditional.
+            "plan": serde_json::Value::Null,
+        })],
+        next_cursor: None,
+    }
+}
+
+/// One run of an own tenant's provision, as [`TenantOps::build_own`]'s
+/// steps read it.
+struct OwnRun<'a> {
+    id: &'a str,
+    principal: &'a str,
+    name: &'a str,
+    started: std::time::Instant,
+    queued: std::time::Duration,
+}
+
+impl OwnRun<'_> {
+    /// Record what the run came to as `Enrolment { act: "own-tenant" }`.
+    fn record(&self, routing: &Routing, result: &str) {
+        let OwnRun { id, principal, .. } = *self;
+        if let Some(stream) = routing.stream.as_deref() {
+            crate::enrolment::record(
+                stream,
+                &crate::enrolment::Act {
+                    act: "own-tenant",
+                    detail: format!("principal={principal} space={id} result={result}"),
+                    by: Some(principal),
+                    tenant: Some(id),
+                    deployment: true,
+                    at: ordo_exec::clock::now_secs(),
+                },
+            );
+        }
     }
 }
 

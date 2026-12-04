@@ -195,9 +195,6 @@
     "crates/ordo-host/src/account_removal.rs",
     "crates/ordo-host/src/admission_ops.rs",
     "crates/ordo-host/src/apply_op.rs",
-    "crates/ordo-host/src/attest.rs",
-    "crates/ordo-host/src/attest_ops.rs",
-    "crates/ordo-host/src/attestdrain.rs",
     "crates/ordo-host/src/auth.rs",
     "crates/ordo-host/src/auth/account.rs",
     "crates/ordo-host/src/auth/authenticators.rs",
@@ -221,7 +218,6 @@
     "crates/ordo-host/src/auth/spaces.rs",
     "crates/ordo-host/src/auth/tenant.rs",
     "crates/ordo-host/src/blob.rs",
-    "crates/ordo-host/src/boot_record.rs",
     "crates/ordo-host/src/branch_ops.rs",
     "crates/ordo-host/src/bucket_ops.rs",
     "crates/ordo-host/src/clone_ops.rs",
@@ -288,10 +284,8 @@
     "crates/ordo-host/src/runtime/door.rs",
     "crates/ordo-host/src/runtime/serving.rs",
     "crates/ordo-host/src/runtime/supervisor.rs",
-    "crates/ordo-host/src/secdrain.rs",
     "crates/ordo-host/src/secrets.rs",
     "crates/ordo-host/src/security_key.rs",
-    "crates/ordo-host/src/security_record.rs",
     "crates/ordo-host/src/self_serve_ops.rs",
     "crates/ordo-host/src/serve.rs",
     "crates/ordo-host/src/settings.rs",
@@ -436,6 +430,13 @@
     "crates/ordo-secevent/src/recorder.rs",
     "crates/ordo-secevent/src/store.rs",
     "crates/ordo-secevent/src/tests.rs",
+    "crates/ordo-secstream/src/attest.rs",
+    "crates/ordo-secstream/src/attest_ops.rs",
+    "crates/ordo-secstream/src/attestdrain.rs",
+    "crates/ordo-secstream/src/boot_record.rs",
+    "crates/ordo-secstream/src/lib.rs",
+    "crates/ordo-secstream/src/secdrain.rs",
+    "crates/ordo-secstream/src/security_record.rs",
     "crates/ordo-sema/src/ir.rs",
     "crates/ordo-sema/src/lib.rs",
     "crates/ordo-sema/src/prune.rs",
@@ -2249,34 +2250,6 @@
       "id": "crates/ordo-host/src/apply_op.rs:operation-candidate:std.deployment.apply#2"
     },
     {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/attest_ops.rs",
-      "expression": "std.space.attestTo",
-      "symbol": "ATTEST_TO",
-      "id": "crates/ordo-host/src/attest_ops.rs:operation-candidate:std.space.attestTo"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/attest_ops.rs",
-      "expression": "std.space.chainProof",
-      "symbol": "CHAIN_PROOF",
-      "id": "crates/ordo-host/src/attest_ops.rs:operation-candidate:std.space.chainProof"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/attest_ops.rs",
-      "expression": "std.space.attestation",
-      "symbol": "ATTESTATION",
-      "id": "crates/ordo-host/src/attest_ops.rs:operation-candidate:std.space.attestation"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/attest_ops.rs",
-      "expression": "std.space.attestationDeadLetters",
-      "symbol": "ATTESTATION_DEAD_LETTERS",
-      "id": "crates/ordo-host/src/attest_ops.rs:operation-candidate:std.space.attestationDeadLetters"
-    },
-    {
       "kind": "route-candidate",
       "file": "crates/ordo-host/src/auth.rs",
       "expression": "\"/auth/methods\", axum::routing::get(methods::list)",
@@ -3355,13 +3328,6 @@
       "id": "crates/ordo-host/src/secrets.rs:operation-candidate:std.deployment.removeSecret"
     },
     {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/security_record.rs",
-      "expression": "std.deployment.securityEvents",
-      "symbol": "EVENTS",
-      "id": "crates/ordo-host/src/security_record.rs:operation-candidate:std.deployment.securityEvents"
-    },
-    {
       "kind": "route-candidate",
       "file": "crates/ordo-host/src/serve.rs",
       "expression": "\"/health/live\", get(health_live)",
@@ -4076,6 +4042,41 @@
       "path": "\"/api/manifest\"",
       "handler": "post(|State(a): State<Arc<App>>, Json(r): Json<ManifestReq>| async move {\n                Json(manifest(&a, &r))\n            })",
       "id": "crates/ordo-playground/src/server.rs:route-candidate:\"/api/manifest\", post(|State(a): State<Arc<App>>, Json(r): Json<ManifestReq>| async move { Json(manifest(&a, &r)) }),"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-secstream/src/attest_ops.rs",
+      "expression": "std.space.attestTo",
+      "symbol": "ATTEST_TO",
+      "id": "crates/ordo-secstream/src/attest_ops.rs:operation-candidate:std.space.attestTo"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-secstream/src/attest_ops.rs",
+      "expression": "std.space.chainProof",
+      "symbol": "CHAIN_PROOF",
+      "id": "crates/ordo-secstream/src/attest_ops.rs:operation-candidate:std.space.chainProof"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-secstream/src/attest_ops.rs",
+      "expression": "std.space.attestation",
+      "symbol": "ATTESTATION",
+      "id": "crates/ordo-secstream/src/attest_ops.rs:operation-candidate:std.space.attestation"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-secstream/src/attest_ops.rs",
+      "expression": "std.space.attestationDeadLetters",
+      "symbol": "ATTESTATION_DEAD_LETTERS",
+      "id": "crates/ordo-secstream/src/attest_ops.rs:operation-candidate:std.space.attestationDeadLetters"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-secstream/src/security_record.rs",
+      "expression": "std.deployment.securityEvents",
+      "symbol": "EVENTS",
+      "id": "crates/ordo-secstream/src/security_record.rs:operation-candidate:std.deployment.securityEvents"
     },
     {
       "kind": "operation-candidate",

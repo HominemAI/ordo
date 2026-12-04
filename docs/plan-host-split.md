@@ -641,6 +641,43 @@ names several):
   back, `refine_support` 6, `secdrain` 4. Lifting `apply_op` frees the
   most.
 
+## Security stream
+
+### 2026-12-04: the crate `ordo-secstream`
+
+The security stream over Postgres, layer `service`. A new crate, not a
+join: `ordo-secevent` stays driver-free on purpose (a third party's
+verifier must not pull a database driver), and `ordo-metrics` would gain
+`ordo-egress` and 3,500 lines that are not observability.
+
+- **Moved whole** to `crates/ordo-secstream/src/`: `secdrain` (1,286
+  lines), `attest` (290), `attest_ops` (746), `attestdrain` (516),
+  `boot_record` (260) and `security_record` (375). None names `runtime`,
+  `platform_ops` state or `serve`. `attest_ops` holds no specs (they are
+  in `platform_ops::specs`) and its state is a pool, a resolver and the
+  recorder. `security_record`'s spec and `execute` read only the control
+  pool. Both went down whole, as `observedCost` did.
+- **Stayed up**: `tightened` (157 lines). It builds
+  `runtime::BootRefusal`, which holds `ProvisionRefusal` and
+  `LoadRefusal`. Nothing in the unit names it.
+- **Edges cut**: `metrics::Metrics` (2 files) now names `ordo_metrics`;
+  `platform_ops::PLATFORM_VERSION` was already `ordo_api::PLATFORM_VERSION`.
+  3 doc links to host items became code spans. No interface was added.
+- Dependencies: async-trait, serde_json, sha2, tokio, and ordo-api,
+  -commandlog, -crypto, -egress, -env, -exec, -fault, -metrics,
+  -secevent. No `ordo-host` (`cargo tree -p ordo-secstream -e normal`).
+- The host re-exports the 6 modules at their old paths from
+  `ordo_secstream`. No caller or test changed its imports.
+- Made `pub`: nothing. No inherent impl or foreign trait had to move, and
+  no `#[non_exhaustive]` came off.
+- Tests: the 6 unit tests (`boot_record` 4, `security_record` 2) moved.
+- Followed the move: `.config/ci-test-map.json` (6 entries out),
+  `coverage/web-inventory.json`, `edge_scan` and `stored_bytes_scan` (both
+  now read `ordo-secstream/src` too), `custody_error_text_scan` (reads
+  `secdrain` at its new path), `security/attack-catalog/COVERAGE.md`.
+- Host `src/` lines: 89,328 before, 85,856 after. `ordo-secstream/src`:
+  3,489.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140

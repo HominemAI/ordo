@@ -96,7 +96,7 @@ pub fn specs() -> Vec<OpSpec> {
     let text = || ParamTy::Text { max_len: Some(128) };
     vec![OpSpec {
         name: EVENTS.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+        version_hash: ordo_api::PLATFORM_VERSION.to_string(),
         kind: OpKind::Read,
         params: vec![
             param("kind", text()),

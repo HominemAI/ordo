@@ -51,7 +51,7 @@ belong to the guessing-limits rows.
 | `DEPLOY-021` | boot refusal | held | needs-code | existing: `ordo-env` `the_value_form_and_neither` |
 | `DEPLOY-022` | boot refusal | held | needs-code | existing: `crates/ordo-host/tests/db_error_text_scan.rs` |
 | `DEPLOY-023` | boot refusal | held | needs-code | existing: `ordo-env` `every_sealed_secret_hides_its_value_and_so_do_codes_and_credentials` |
-| `DEPLOY-024` | boot record | held | needs-code | existing: `crates/ordo-host/src/boot_record.rs` `a_secret_value_never_moves_the_fingerprint`, `a_claim_code_or_a_credential_never_moves_the_fingerprint` |
+| `DEPLOY-024` | boot record | held | needs-code | existing: `crates/ordo-secstream/src/boot_record.rs` `a_secret_value_never_moves_the_fingerprint`, `a_claim_code_or_a_credential_never_moves_the_fingerprint` |
 | `DEPLOY-025` | error bodies with DB down | held | http | skipped (needs Postgres stopped). Existing: `crates/ordo-host/tests/db_error_text_scan.rs`, `health.rs` `a_deployment_whose_database_is_unreachable_is_not_ready` |
 | `DEPLOY-026` | bootstrap codes | broke | needs-code | not covered: finding F13 (codes printed to logs); on the board as a Reported fix |
 | `DEPLOY-027` | ordo_env::SECRET_SETTINGS | held | needs-code | existing: `ordo-env` `every_sealed_secret_hides_its_value_and_so_do_codes_and_credentials` |

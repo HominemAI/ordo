@@ -1592,6 +1592,7 @@ dependencies = [
  "ordo-plan",
  "ordo-schema",
  "ordo-secevent",
+ "ordo-secstream",
  "ordo-sema",
  "ordo-signin",
  "ordo-syntax",
@@ -1764,6 +1765,25 @@ dependencies = [
  "ordo-fault",
  "ordo-identity",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "ordo-secstream"
+version = "0.5.1"
+dependencies = [
+ "async-trait",
+ "ordo-api",
+ "ordo-commandlog",
+ "ordo-crypto",
+ "ordo-egress",
+ "ordo-env",
+ "ordo-exec",
+ "ordo-fault",
+ "ordo-metrics",
+ "ordo-secevent",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

@@ -846,7 +846,7 @@ async fn a_key_enrolled_through_the_door_signs_in_as_the_principal_not_the_membe
 /// Every `"/auth/..."` path mounted in the auth sources, read from the code
 /// as `served_routes.rs` does, so a route added later is scanned too.
 fn mounted_auth_paths() -> Vec<String> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/signin");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![std::fs::read_to_string(dir.join("auth.rs")).unwrap()];
     for e in std::fs::read_dir(dir.join("auth")).unwrap() {
         let p = e.unwrap().path();

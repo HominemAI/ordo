@@ -297,13 +297,6 @@ impl IntoFault for ordo_identity::delegation::DelegationError {
     }
 }
 
-impl IntoFault for crate::mail::MailError {
-    fn fault(self) -> ordo_identity::StoreFault {
-        let text = self.to_string();
-        ordo_identity::StoreFault::of_class(self.class(), text)
-    }
-}
-
 impl IntoFault for crate::tickets::TicketError {
     fn fault(self) -> ordo_identity::StoreFault {
         let text = self.to_string();

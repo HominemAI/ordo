@@ -65,12 +65,12 @@
     ],
     "crates/ordo-host/src/attest_ops.rs": "all",
     "crates/ordo-host/src/attestdrain.rs": "all",
-    "crates/ordo-host/src/signin/auth.rs": "all",
-    "crates/ordo-host/src/signin/auth/account.rs": "all",
-    "crates/ordo-host/src/signin/auth/authenticators.rs": "all",
-    "crates/ordo-host/src/signin/auth/claim.rs": "all",
-    "crates/ordo-host/src/signin/auth/console.rs": "all",
-    "crates/ordo-host/src/signin/auth/contact.rs": [
+    "crates/ordo-host/src/auth.rs": "all",
+    "crates/ordo-host/src/auth/account.rs": "all",
+    "crates/ordo-host/src/auth/authenticators.rs": "all",
+    "crates/ordo-host/src/auth/claim.rs": "all",
+    "crates/ordo-host/src/auth/console.rs": "all",
+    "crates/ordo-host/src/auth/contact.rs": [
       "authz_matrix",
       "contact_email",
       "marketing_site_app",
@@ -82,7 +82,7 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/signin/auth/decline.rs": [
+    "crates/ordo-host/src/auth/decline.rs": [
       "authz_matrix",
       "delegation_consent",
       "deployment",
@@ -96,7 +96,7 @@
       "tickets",
       "two_instances"
     ],
-    "crates/ordo-host/src/signin/auth/delegate.rs": [
+    "crates/ordo-host/src/auth/delegate.rs": [
       "attach_bucket",
       "callers_of",
       "exit_ops",
@@ -107,7 +107,7 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/signin/auth/factors.rs": [
+    "crates/ordo-host/src/auth/factors.rs": [
       "apply_everywhere",
       "auth_busy",
       "authz_matrix",
@@ -125,13 +125,13 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/signin/auth/federated.rs": "all",
-    "crates/ordo-host/src/signin/auth/guest.rs": "all",
-    "crates/ordo-host/src/signin/auth/handoff.rs": "all",
-    "crates/ordo-host/src/signin/auth/human.rs": "all",
-    "crates/ordo-host/src/signin/auth/link.rs": "all",
-    "crates/ordo-host/src/signin/auth/methods.rs": "all",
-    "crates/ordo-host/src/signin/auth/oidc.rs": [
+    "crates/ordo-host/src/auth/federated.rs": "all",
+    "crates/ordo-host/src/auth/guest.rs": "all",
+    "crates/ordo-host/src/auth/handoff.rs": "all",
+    "crates/ordo-host/src/auth/human.rs": "all",
+    "crates/ordo-host/src/auth/link.rs": "all",
+    "crates/ordo-host/src/auth/methods.rs": "all",
+    "crates/ordo-host/src/auth/oidc.rs": [
       "auth_oidc",
       "auth_tenant_providers",
       "marketing_site_app",
@@ -141,7 +141,7 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/signin/auth/recover.rs": [
+    "crates/ordo-host/src/auth/recover.rs": [
       "apply_everywhere",
       "auth_busy",
       "authz_matrix",
@@ -159,12 +159,12 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/signin/auth/second_step.rs": "all",
-    "crates/ordo-host/src/signin/auth/share.rs": "all",
-    "crates/ordo-host/src/signin/auth/signup.rs": "all",
-    "crates/ordo-host/src/signin/auth/spaces.rs": "all",
-    "crates/ordo-host/src/signin/auth/store_failure.rs": "all",
-    "crates/ordo-host/src/signin/auth/tenant.rs": "all",
+    "crates/ordo-host/src/auth/second_step.rs": "all",
+    "crates/ordo-host/src/auth/share.rs": "all",
+    "crates/ordo-host/src/auth/signup.rs": "all",
+    "crates/ordo-host/src/auth/spaces.rs": "all",
+    "crates/ordo-host/src/signin/store_failure.rs": "all",
+    "crates/ordo-host/src/auth/tenant.rs": "all",
     "crates/ordo-host/src/evolution/backfill.rs": "all",
     "crates/ordo-host/src/blob.rs": "all",
     "crates/ordo-host/src/boot_record.rs": "all",

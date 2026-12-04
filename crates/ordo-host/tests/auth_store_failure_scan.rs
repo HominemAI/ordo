@@ -4,7 +4,8 @@
 //! holds the auth sources to it, so a new route cannot answer a store
 //! failure spot by spot.
 //!
-//! What it refuses, in `src/signin/auth.rs` and `src/signin/auth/*.rs`:
+//! What it refuses, in `src/auth.rs`, `src/auth/*.rs` and the type's own
+//! file, `src/signin/store_failure.rs` (sign-in keeps it, below the app):
 //!
 //! - a `503` built by hand anywhere (the edge chooses every status,
 //!   `tests/edge_scan.rs`);
@@ -19,17 +20,16 @@
 use std::path::{Path, PathBuf};
 
 fn sources() -> Vec<(PathBuf, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("signin");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![root.join("auth.rs")];
     let mut dir: Vec<PathBuf> = std::fs::read_dir(root.join("auth"))
-        .expect("src/signin/auth")
+        .expect("src/auth")
         .map(|e| e.expect("entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
     dir.sort();
     files.extend(dir);
+    files.push(root.join("signin").join("store_failure.rs"));
     let read: Vec<(PathBuf, String)> = files
         .into_iter()
         .map(|p| {

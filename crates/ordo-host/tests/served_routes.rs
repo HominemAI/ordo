@@ -27,10 +27,8 @@ fn code(src: &str) -> String {
 /// Every `"/auth/..."` or `"/.well-known/webauthn"` literal in the auth
 /// sources that sits in a `.route(` call.
 fn mounted_paths() -> Vec<String> {
-    let mut files = vec![source("src/signin/auth.rs")];
-    for e in
-        std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/signin/auth")).unwrap()
-    {
+    let mut files = vec![source("src/auth.rs")];
+    for e in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/auth")).unwrap() {
         let p = e.unwrap().path();
         if p.extension().is_some_and(|x| x == "rs") {
             files.push(std::fs::read_to_string(p).unwrap());
@@ -70,7 +68,7 @@ fn the_served_router_takes_its_auth_routes_from_the_shared_list() {
             "serve.rs mounts {path} by hand; put it in auth::auth_routes so both routers have it"
         );
     }
-    let auth = code(&source("src/signin/auth.rs"));
+    let auth = code(&source("src/auth.rs"));
     assert!(
         auth.contains("auth_routes(auth.clone()).with_state(auth)"),
         "auth::router must be auth_routes() and nothing else"

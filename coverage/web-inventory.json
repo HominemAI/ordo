@@ -179,6 +179,28 @@
     "crates/ordo-host/src/attest.rs",
     "crates/ordo-host/src/attest_ops.rs",
     "crates/ordo-host/src/attestdrain.rs",
+    "crates/ordo-host/src/auth.rs",
+    "crates/ordo-host/src/auth/account.rs",
+    "crates/ordo-host/src/auth/authenticators.rs",
+    "crates/ordo-host/src/auth/claim.rs",
+    "crates/ordo-host/src/auth/console.rs",
+    "crates/ordo-host/src/auth/contact.rs",
+    "crates/ordo-host/src/auth/decline.rs",
+    "crates/ordo-host/src/auth/delegate.rs",
+    "crates/ordo-host/src/auth/factors.rs",
+    "crates/ordo-host/src/auth/federated.rs",
+    "crates/ordo-host/src/auth/guest.rs",
+    "crates/ordo-host/src/auth/handoff.rs",
+    "crates/ordo-host/src/auth/human.rs",
+    "crates/ordo-host/src/auth/link.rs",
+    "crates/ordo-host/src/auth/methods.rs",
+    "crates/ordo-host/src/auth/oidc.rs",
+    "crates/ordo-host/src/auth/recover.rs",
+    "crates/ordo-host/src/auth/second_step.rs",
+    "crates/ordo-host/src/auth/share.rs",
+    "crates/ordo-host/src/auth/signup.rs",
+    "crates/ordo-host/src/auth/spaces.rs",
+    "crates/ordo-host/src/auth/tenant.rs",
     "crates/ordo-host/src/blob.rs",
     "crates/ordo-host/src/boot_record.rs",
     "crates/ordo-host/src/branch_ops.rs",
@@ -287,29 +309,6 @@
     "crates/ordo-host/src/share_links.rs",
     "crates/ordo-host/src/share_ops.rs",
     "crates/ordo-host/src/signin/admission.rs",
-    "crates/ordo-host/src/signin/auth.rs",
-    "crates/ordo-host/src/signin/auth/account.rs",
-    "crates/ordo-host/src/signin/auth/authenticators.rs",
-    "crates/ordo-host/src/signin/auth/claim.rs",
-    "crates/ordo-host/src/signin/auth/console.rs",
-    "crates/ordo-host/src/signin/auth/contact.rs",
-    "crates/ordo-host/src/signin/auth/decline.rs",
-    "crates/ordo-host/src/signin/auth/delegate.rs",
-    "crates/ordo-host/src/signin/auth/factors.rs",
-    "crates/ordo-host/src/signin/auth/federated.rs",
-    "crates/ordo-host/src/signin/auth/guest.rs",
-    "crates/ordo-host/src/signin/auth/handoff.rs",
-    "crates/ordo-host/src/signin/auth/human.rs",
-    "crates/ordo-host/src/signin/auth/link.rs",
-    "crates/ordo-host/src/signin/auth/methods.rs",
-    "crates/ordo-host/src/signin/auth/oidc.rs",
-    "crates/ordo-host/src/signin/auth/recover.rs",
-    "crates/ordo-host/src/signin/auth/second_step.rs",
-    "crates/ordo-host/src/signin/auth/share.rs",
-    "crates/ordo-host/src/signin/auth/signup.rs",
-    "crates/ordo-host/src/signin/auth/spaces.rs",
-    "crates/ordo-host/src/signin/auth/store_failure.rs",
-    "crates/ordo-host/src/signin/auth/tenant.rs",
     "crates/ordo-host/src/signin/ceremonies.rs",
     "crates/ordo-host/src/signin/contact_email.rs",
     "crates/ordo-host/src/signin/credentials.rs",
@@ -331,6 +330,7 @@
     "crates/ordo-host/src/signin/security_level.rs",
     "crates/ordo-host/src/signin/session_policy.rs",
     "crates/ordo-host/src/signin/sessions.rs",
+    "crates/ordo-host/src/signin/store_failure.rs",
     "crates/ordo-host/src/signin/tickets.rs",
     "crates/ordo-host/src/sinks.rs",
     "crates/ordo-host/src/spaces.rs",
@@ -1928,6 +1928,461 @@
       "id": "crates/ordo-host/src/attest_ops.rs:operation-candidate:std.space.attestationDeadLetters"
     },
     {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/methods\", axum::routing::get(methods::list)",
+      "path": "\"/auth/methods\"",
+      "handler": "axum::routing::get(methods::list)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/methods\", axum::routing::get(methods::list)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/begin\", axum::routing::post(begin)",
+      "path": "\"/auth/begin\"",
+      "handler": "axum::routing::post(begin)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/begin\", axum::routing::post(begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/complete\", axum::routing::post(complete)",
+      "path": "\"/auth/complete\"",
+      "handler": "axum::routing::post(complete)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/complete\", axum::routing::post(complete)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/logout\", axum::routing::post(logout)",
+      "path": "\"/auth/logout\"",
+      "handler": "axum::routing::post(logout)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/logout\", axum::routing::post(logout)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/logout-all\", axum::routing::post(logout_all)",
+      "path": "\"/auth/logout-all\"",
+      "handler": "axum::routing::post(logout_all)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/logout-all\", axum::routing::post(logout_all)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/refresh\", axum::routing::post(refresh)",
+      "path": "\"/auth/refresh\"",
+      "handler": "axum::routing::post(refresh)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/refresh\", axum::routing::post(refresh)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/register\", axum::routing::post(register)",
+      "path": "\"/auth/register\"",
+      "handler": "axum::routing::post(register)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/register\", axum::routing::post(register)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/password/redeem\", axum::routing::post(password_redeem),",
+      "path": "\"/auth/password/redeem\"",
+      "handler": "axum::routing::post(password_redeem)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/password/redeem\", axum::routing::post(password_redeem),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/password/change\", axum::routing::post(password_change),",
+      "path": "\"/auth/password/change\"",
+      "handler": "axum::routing::post(password_change)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/password/change\", axum::routing::post(password_change),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/delegation/request\", axum::routing::post(delegate::request),",
+      "path": "\"/auth/delegation/request\"",
+      "handler": "axum::routing::post(delegate::request)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/delegation/request\", axum::routing::post(delegate::request),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/delegation/redeem\", axum::routing::post(delegate::redeem),",
+      "path": "\"/auth/delegation/redeem\"",
+      "handler": "axum::routing::post(delegate::redeem)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/delegation/redeem\", axum::routing::post(delegate::redeem),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/step-up/begin\", axum::routing::post(step_up_begin)",
+      "path": "\"/auth/step-up/begin\"",
+      "handler": "axum::routing::post(step_up_begin)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/step-up/begin\", axum::routing::post(step_up_begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/step-up\", axum::routing::post(step_up)",
+      "path": "\"/auth/step-up\"",
+      "handler": "axum::routing::post(step_up)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/step-up\", axum::routing::post(step_up)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/recovery-codes\", axum::routing::post(recover::issue_codes),",
+      "path": "\"/auth/recovery-codes\"",
+      "handler": "axum::routing::post(recover::issue_codes)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/recovery-codes\", axum::routing::post(recover::issue_codes),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/recover/code\", axum::routing::post(recover::redeem_code),",
+      "path": "\"/auth/recover/code\"",
+      "handler": "axum::routing::post(recover::redeem_code)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/recover/code\", axum::routing::post(recover::redeem_code),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/recover/begin\", axum::routing::post(recover::begin)",
+      "path": "\"/auth/recover/begin\"",
+      "handler": "axum::routing::post(recover::begin)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/recover/begin\", axum::routing::post(recover::begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/recover/complete\", axum::routing::post(recover::complete),",
+      "path": "\"/auth/recover/complete\"",
+      "handler": "axum::routing::post(recover::complete)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/recover/complete\", axum::routing::post(recover::complete),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/recover/contest\", axum::routing::post(recover::contest),",
+      "path": "\"/auth/recover/contest\"",
+      "handler": "axum::routing::post(recover::contest)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/recover/contest\", axum::routing::post(recover::contest),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/recover/ack\", axum::routing::post(recover::acknowledge),",
+      "path": "\"/auth/recover/ack\"",
+      "handler": "axum::routing::post(recover::acknowledge)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/recover/ack\", axum::routing::post(recover::acknowledge),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/authenticators\", axum::routing::get(authenticators::list),",
+      "path": "\"/auth/authenticators\"",
+      "handler": "axum::routing::get(authenticators::list)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/authenticators\", axum::routing::get(authenticators::list),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/authenticators/link/begin\", axum::routing::post(authenticators::link_begin),",
+      "path": "\"/auth/authenticators/link/begin\"",
+      "handler": "axum::routing::post(authenticators::link_begin)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/authenticators/link/begin\", axum::routing::post(authenticators::link_begin),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/authenticators/link\", axum::routing::post(authenticators::link),",
+      "path": "\"/auth/authenticators/link\"",
+      "handler": "axum::routing::post(authenticators::link)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/authenticators/link\", axum::routing::post(authenticators::link),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/authenticators/unlink\", axum::routing::post(authenticators::unlink),",
+      "path": "\"/auth/authenticators/unlink\"",
+      "handler": "axum::routing::post(authenticators::unlink)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/authenticators/unlink\", axum::routing::post(authenticators::unlink),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/.well-known/webauthn\", axum::routing::get(well_known_webauthn),",
+      "path": "\"/.well-known/webauthn\"",
+      "handler": "axum::routing::get(well_known_webauthn)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/.well-known/webauthn\", axum::routing::get(well_known_webauthn),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/spaces\", axum::routing::get(spaces::list)",
+      "path": "\"/auth/spaces\"",
+      "handler": "axum::routing::get(spaces::list)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/spaces\", axum::routing::get(spaces::list)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/provisioning\", axum::routing::get(signup::provisioning).post(signup::retry_provisioning),",
+      "path": "\"/auth/provisioning\"",
+      "handler": "axum::routing::get(signup::provisioning).post(signup::retry_provisioning)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/provisioning\", axum::routing::get(signup::provisioning).post(signup::retry_provisioning),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/account/delete\", axum::routing::post(account::delete)",
+      "path": "\"/auth/account/delete\"",
+      "handler": "axum::routing::post(account::delete)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/account/delete\", axum::routing::post(account::delete)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/share/peek\", axum::routing::post(share::peek)",
+      "path": "\"/auth/share/peek\"",
+      "handler": "axum::routing::post(share::peek)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/share/peek\", axum::routing::post(share::peek)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/share/accept\", axum::routing::post(share::accept)",
+      "path": "\"/auth/share/accept\"",
+      "handler": "axum::routing::post(share::accept)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/share/accept\", axum::routing::post(share::accept)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/window\", axum::routing::post(share::window)",
+      "path": "\"/auth/window\"",
+      "handler": "axum::routing::post(share::window)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/window\", axum::routing::post(share::window)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/share/leave\", axum::routing::post(share::leave)",
+      "path": "\"/auth/share/leave\"",
+      "handler": "axum::routing::post(share::leave)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/share/leave\", axum::routing::post(share::leave)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/share/decline\", axum::routing::post(decline::share_decline),",
+      "path": "\"/auth/share/decline\"",
+      "handler": "axum::routing::post(decline::share_decline)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/share/decline\", axum::routing::post(decline::share_decline),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/invitation/peek\", axum::routing::post(decline::invitation_peek),",
+      "path": "\"/auth/invitation/peek\"",
+      "handler": "axum::routing::post(decline::invitation_peek)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/invitation/peek\", axum::routing::post(decline::invitation_peek),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/invitation/decline\", axum::routing::post(decline::invitation_decline),",
+      "path": "\"/auth/invitation/decline\"",
+      "handler": "axum::routing::post(decline::invitation_decline)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/invitation/decline\", axum::routing::post(decline::invitation_decline),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/link\", axum::routing::post(link::open)",
+      "path": "\"/auth/link\"",
+      "handler": "axum::routing::post(link::open)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/link\", axum::routing::post(link::open)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/callback/{connection}\", axum::routing::get(federated::callback),",
+      "path": "\"/auth/callback/{connection}\"",
+      "handler": "axum::routing::get(federated::callback)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/callback/{connection}\", axum::routing::get(federated::callback),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/callback/t/{tenant}/{connection}\", axum::routing::get(tenant::callback),",
+      "path": "\"/auth/callback/t/{tenant}/{connection}\"",
+      "handler": "axum::routing::get(tenant::callback)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/callback/t/{tenant}/{connection}\", axum::routing::get(tenant::callback),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth.rs",
+      "expression": "\"/auth/identities\", axum::routing::get(federated::identities),",
+      "path": "\"/auth/identities\"",
+      "handler": "axum::routing::get(federated::identities)",
+      "id": "crates/ordo-host/src/auth.rs:route-candidate:\"/auth/identities\", axum::routing::get(federated::identities),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/claim.rs",
+      "expression": "\"/auth/claim/begin\", axum::routing::post(begin)",
+      "path": "\"/auth/claim/begin\"",
+      "handler": "axum::routing::post(begin)",
+      "id": "crates/ordo-host/src/auth/claim.rs:route-candidate:\"/auth/claim/begin\", axum::routing::post(begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/claim.rs",
+      "expression": "\"/auth/claim/complete\", axum::routing::post(complete)",
+      "path": "\"/auth/claim/complete\"",
+      "handler": "axum::routing::post(complete)",
+      "id": "crates/ordo-host/src/auth/claim.rs:route-candidate:\"/auth/claim/complete\", axum::routing::post(complete)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/claim.rs",
+      "expression": "\"/auth/claim/passkey\", axum::routing::post(passkey_begin)",
+      "path": "\"/auth/claim/passkey\"",
+      "handler": "axum::routing::post(passkey_begin)",
+      "id": "crates/ordo-host/src/auth/claim.rs:route-candidate:\"/auth/claim/passkey\", axum::routing::post(passkey_begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/contact.rs",
+      "expression": "\"/auth/email\", axum::routing::get(read)",
+      "path": "\"/auth/email\"",
+      "handler": "axum::routing::get(read)",
+      "id": "crates/ordo-host/src/auth/contact.rs:route-candidate:\"/auth/email\", axum::routing::get(read)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/contact.rs",
+      "expression": "\"/auth/email/begin\", axum::routing::post(begin)",
+      "path": "\"/auth/email/begin\"",
+      "handler": "axum::routing::post(begin)",
+      "id": "crates/ordo-host/src/auth/contact.rs:route-candidate:\"/auth/email/begin\", axum::routing::post(begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/contact.rs",
+      "expression": "\"/auth/email/complete\", axum::routing::post(complete)",
+      "path": "\"/auth/email/complete\"",
+      "handler": "axum::routing::post(complete)",
+      "id": "crates/ordo-host/src/auth/contact.rs:route-candidate:\"/auth/email/complete\", axum::routing::post(complete)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/contact.rs",
+      "expression": "\"/auth/email/remove\", axum::routing::post(remove)",
+      "path": "\"/auth/email/remove\"",
+      "handler": "axum::routing::post(remove)",
+      "id": "crates/ordo-host/src/auth/contact.rs:route-candidate:\"/auth/email/remove\", axum::routing::post(remove)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/factors.rs",
+      "expression": "\"/auth/factors/totp/begin\", axum::routing::post(totp_begin)",
+      "path": "\"/auth/factors/totp/begin\"",
+      "handler": "axum::routing::post(totp_begin)",
+      "id": "crates/ordo-host/src/auth/factors.rs:route-candidate:\"/auth/factors/totp/begin\", axum::routing::post(totp_begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/factors.rs",
+      "expression": "\"/auth/factors/totp/confirm\", axum::routing::post(totp_confirm),",
+      "path": "\"/auth/factors/totp/confirm\"",
+      "handler": "axum::routing::post(totp_confirm)",
+      "id": "crates/ordo-host/src/auth/factors.rs:route-candidate:\"/auth/factors/totp/confirm\", axum::routing::post(totp_confirm),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/factors.rs",
+      "expression": "\"/auth/factors\", axum::routing::get(list)",
+      "path": "\"/auth/factors\"",
+      "handler": "axum::routing::get(list)",
+      "id": "crates/ordo-host/src/auth/factors.rs:route-candidate:\"/auth/factors\", axum::routing::get(list)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/factors.rs",
+      "expression": "\"/auth/factors/policy\", axum::routing::post(policy)",
+      "path": "\"/auth/factors/policy\"",
+      "handler": "axum::routing::post(policy)",
+      "id": "crates/ordo-host/src/auth/factors.rs:route-candidate:\"/auth/factors/policy\", axum::routing::post(policy)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/factors.rs",
+      "expression": "\"/auth/factors/{id}/remove\", axum::routing::post(remove)",
+      "path": "\"/auth/factors/{id}/remove\"",
+      "handler": "axum::routing::post(remove)",
+      "id": "crates/ordo-host/src/auth/factors.rs:route-candidate:\"/auth/factors/{id}/remove\", axum::routing::post(remove)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/factors.rs",
+      "expression": "\"/auth/factors/key/begin\", axum::routing::post(key_begin)",
+      "path": "\"/auth/factors/key/begin\"",
+      "handler": "axum::routing::post(key_begin)",
+      "id": "crates/ordo-host/src/auth/factors.rs:route-candidate:\"/auth/factors/key/begin\", axum::routing::post(key_begin)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/factors.rs",
+      "expression": "\"/auth/factors/key/complete\", axum::routing::post(key_complete),",
+      "path": "\"/auth/factors/key/complete\"",
+      "handler": "axum::routing::post(key_complete)",
+      "id": "crates/ordo-host/src/auth/factors.rs:route-candidate:\"/auth/factors/key/complete\", axum::routing::post(key_complete),"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/auth/guest.rs",
+      "expression": "std.deployment.setGuest",
+      "symbol": "SET_GUEST",
+      "id": "crates/ordo-host/src/auth/guest.rs:operation-candidate:std.deployment.setGuest"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/handoff.rs",
+      "expression": "\"/auth/handoff\", axum::routing::post(issue)",
+      "path": "\"/auth/handoff\"",
+      "handler": "axum::routing::post(issue)",
+      "id": "crates/ordo-host/src/auth/handoff.rs:route-candidate:\"/auth/handoff\", axum::routing::post(issue)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/handoff.rs",
+      "expression": "\"/auth/handoff/redeem\", axum::routing::post(redeem)",
+      "path": "\"/auth/handoff/redeem\"",
+      "handler": "axum::routing::post(redeem)",
+      "id": "crates/ordo-host/src/auth/handoff.rs:route-candidate:\"/auth/handoff/redeem\", axum::routing::post(redeem)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/second_step.rs",
+      "expression": "\"/auth/second-step\", axum::routing::post(second_step)",
+      "path": "\"/auth/second-step\"",
+      "handler": "axum::routing::post(second_step)",
+      "id": "crates/ordo-host/src/auth/second_step.rs:route-candidate:\"/auth/second-step\", axum::routing::post(second_step)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-host/src/auth/second_step.rs",
+      "expression": "\"/auth/second-step/begin\", axum::routing::post(second_step_begin),",
+      "path": "\"/auth/second-step/begin\"",
+      "handler": "axum::routing::post(second_step_begin)",
+      "id": "crates/ordo-host/src/auth/second_step.rs:route-candidate:\"/auth/second-step/begin\", axum::routing::post(second_step_begin),"
+    },
+    {
       "kind": "operation-candidate",
       "file": "crates/ordo-host/src/branch_ops.rs",
       "expression": "std.deployment.branches",
@@ -3142,461 +3597,6 @@
       "expression": "std.space.admission",
       "symbol": "ADMISSION",
       "id": "crates/ordo-host/src/signin/admission.rs:operation-candidate:std.space.admission"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/methods\", axum::routing::get(methods::list)",
-      "path": "\"/auth/methods\"",
-      "handler": "axum::routing::get(methods::list)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/methods\", axum::routing::get(methods::list)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/begin\", axum::routing::post(begin)",
-      "path": "\"/auth/begin\"",
-      "handler": "axum::routing::post(begin)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/begin\", axum::routing::post(begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/complete\", axum::routing::post(complete)",
-      "path": "\"/auth/complete\"",
-      "handler": "axum::routing::post(complete)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/complete\", axum::routing::post(complete)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/logout\", axum::routing::post(logout)",
-      "path": "\"/auth/logout\"",
-      "handler": "axum::routing::post(logout)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/logout\", axum::routing::post(logout)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/logout-all\", axum::routing::post(logout_all)",
-      "path": "\"/auth/logout-all\"",
-      "handler": "axum::routing::post(logout_all)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/logout-all\", axum::routing::post(logout_all)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/refresh\", axum::routing::post(refresh)",
-      "path": "\"/auth/refresh\"",
-      "handler": "axum::routing::post(refresh)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/refresh\", axum::routing::post(refresh)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/register\", axum::routing::post(register)",
-      "path": "\"/auth/register\"",
-      "handler": "axum::routing::post(register)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/register\", axum::routing::post(register)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/password/redeem\", axum::routing::post(password_redeem),",
-      "path": "\"/auth/password/redeem\"",
-      "handler": "axum::routing::post(password_redeem)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/password/redeem\", axum::routing::post(password_redeem),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/password/change\", axum::routing::post(password_change),",
-      "path": "\"/auth/password/change\"",
-      "handler": "axum::routing::post(password_change)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/password/change\", axum::routing::post(password_change),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/delegation/request\", axum::routing::post(delegate::request),",
-      "path": "\"/auth/delegation/request\"",
-      "handler": "axum::routing::post(delegate::request)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/delegation/request\", axum::routing::post(delegate::request),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/delegation/redeem\", axum::routing::post(delegate::redeem),",
-      "path": "\"/auth/delegation/redeem\"",
-      "handler": "axum::routing::post(delegate::redeem)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/delegation/redeem\", axum::routing::post(delegate::redeem),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/step-up/begin\", axum::routing::post(step_up_begin)",
-      "path": "\"/auth/step-up/begin\"",
-      "handler": "axum::routing::post(step_up_begin)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/step-up/begin\", axum::routing::post(step_up_begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/step-up\", axum::routing::post(step_up)",
-      "path": "\"/auth/step-up\"",
-      "handler": "axum::routing::post(step_up)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/step-up\", axum::routing::post(step_up)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/recovery-codes\", axum::routing::post(recover::issue_codes),",
-      "path": "\"/auth/recovery-codes\"",
-      "handler": "axum::routing::post(recover::issue_codes)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/recovery-codes\", axum::routing::post(recover::issue_codes),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/recover/code\", axum::routing::post(recover::redeem_code),",
-      "path": "\"/auth/recover/code\"",
-      "handler": "axum::routing::post(recover::redeem_code)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/recover/code\", axum::routing::post(recover::redeem_code),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/recover/begin\", axum::routing::post(recover::begin)",
-      "path": "\"/auth/recover/begin\"",
-      "handler": "axum::routing::post(recover::begin)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/recover/begin\", axum::routing::post(recover::begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/recover/complete\", axum::routing::post(recover::complete),",
-      "path": "\"/auth/recover/complete\"",
-      "handler": "axum::routing::post(recover::complete)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/recover/complete\", axum::routing::post(recover::complete),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/recover/contest\", axum::routing::post(recover::contest),",
-      "path": "\"/auth/recover/contest\"",
-      "handler": "axum::routing::post(recover::contest)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/recover/contest\", axum::routing::post(recover::contest),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/recover/ack\", axum::routing::post(recover::acknowledge),",
-      "path": "\"/auth/recover/ack\"",
-      "handler": "axum::routing::post(recover::acknowledge)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/recover/ack\", axum::routing::post(recover::acknowledge),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/authenticators\", axum::routing::get(authenticators::list),",
-      "path": "\"/auth/authenticators\"",
-      "handler": "axum::routing::get(authenticators::list)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/authenticators\", axum::routing::get(authenticators::list),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/authenticators/link/begin\", axum::routing::post(authenticators::link_begin),",
-      "path": "\"/auth/authenticators/link/begin\"",
-      "handler": "axum::routing::post(authenticators::link_begin)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/authenticators/link/begin\", axum::routing::post(authenticators::link_begin),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/authenticators/link\", axum::routing::post(authenticators::link),",
-      "path": "\"/auth/authenticators/link\"",
-      "handler": "axum::routing::post(authenticators::link)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/authenticators/link\", axum::routing::post(authenticators::link),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/authenticators/unlink\", axum::routing::post(authenticators::unlink),",
-      "path": "\"/auth/authenticators/unlink\"",
-      "handler": "axum::routing::post(authenticators::unlink)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/authenticators/unlink\", axum::routing::post(authenticators::unlink),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/.well-known/webauthn\", axum::routing::get(well_known_webauthn),",
-      "path": "\"/.well-known/webauthn\"",
-      "handler": "axum::routing::get(well_known_webauthn)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/.well-known/webauthn\", axum::routing::get(well_known_webauthn),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/spaces\", axum::routing::get(spaces::list)",
-      "path": "\"/auth/spaces\"",
-      "handler": "axum::routing::get(spaces::list)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/spaces\", axum::routing::get(spaces::list)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/provisioning\", axum::routing::get(signup::provisioning).post(signup::retry_provisioning),",
-      "path": "\"/auth/provisioning\"",
-      "handler": "axum::routing::get(signup::provisioning).post(signup::retry_provisioning)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/provisioning\", axum::routing::get(signup::provisioning).post(signup::retry_provisioning),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/account/delete\", axum::routing::post(account::delete)",
-      "path": "\"/auth/account/delete\"",
-      "handler": "axum::routing::post(account::delete)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/account/delete\", axum::routing::post(account::delete)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/share/peek\", axum::routing::post(share::peek)",
-      "path": "\"/auth/share/peek\"",
-      "handler": "axum::routing::post(share::peek)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/share/peek\", axum::routing::post(share::peek)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/share/accept\", axum::routing::post(share::accept)",
-      "path": "\"/auth/share/accept\"",
-      "handler": "axum::routing::post(share::accept)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/share/accept\", axum::routing::post(share::accept)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/window\", axum::routing::post(share::window)",
-      "path": "\"/auth/window\"",
-      "handler": "axum::routing::post(share::window)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/window\", axum::routing::post(share::window)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/share/leave\", axum::routing::post(share::leave)",
-      "path": "\"/auth/share/leave\"",
-      "handler": "axum::routing::post(share::leave)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/share/leave\", axum::routing::post(share::leave)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/share/decline\", axum::routing::post(decline::share_decline),",
-      "path": "\"/auth/share/decline\"",
-      "handler": "axum::routing::post(decline::share_decline)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/share/decline\", axum::routing::post(decline::share_decline),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/invitation/peek\", axum::routing::post(decline::invitation_peek),",
-      "path": "\"/auth/invitation/peek\"",
-      "handler": "axum::routing::post(decline::invitation_peek)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/invitation/peek\", axum::routing::post(decline::invitation_peek),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/invitation/decline\", axum::routing::post(decline::invitation_decline),",
-      "path": "\"/auth/invitation/decline\"",
-      "handler": "axum::routing::post(decline::invitation_decline)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/invitation/decline\", axum::routing::post(decline::invitation_decline),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/link\", axum::routing::post(link::open)",
-      "path": "\"/auth/link\"",
-      "handler": "axum::routing::post(link::open)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/link\", axum::routing::post(link::open)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/callback/{connection}\", axum::routing::get(federated::callback),",
-      "path": "\"/auth/callback/{connection}\"",
-      "handler": "axum::routing::get(federated::callback)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/callback/{connection}\", axum::routing::get(federated::callback),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/callback/t/{tenant}/{connection}\", axum::routing::get(tenant::callback),",
-      "path": "\"/auth/callback/t/{tenant}/{connection}\"",
-      "handler": "axum::routing::get(tenant::callback)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/callback/t/{tenant}/{connection}\", axum::routing::get(tenant::callback),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth.rs",
-      "expression": "\"/auth/identities\", axum::routing::get(federated::identities),",
-      "path": "\"/auth/identities\"",
-      "handler": "axum::routing::get(federated::identities)",
-      "id": "crates/ordo-host/src/signin/auth.rs:route-candidate:\"/auth/identities\", axum::routing::get(federated::identities),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/claim.rs",
-      "expression": "\"/auth/claim/begin\", axum::routing::post(begin)",
-      "path": "\"/auth/claim/begin\"",
-      "handler": "axum::routing::post(begin)",
-      "id": "crates/ordo-host/src/signin/auth/claim.rs:route-candidate:\"/auth/claim/begin\", axum::routing::post(begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/claim.rs",
-      "expression": "\"/auth/claim/complete\", axum::routing::post(complete)",
-      "path": "\"/auth/claim/complete\"",
-      "handler": "axum::routing::post(complete)",
-      "id": "crates/ordo-host/src/signin/auth/claim.rs:route-candidate:\"/auth/claim/complete\", axum::routing::post(complete)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/claim.rs",
-      "expression": "\"/auth/claim/passkey\", axum::routing::post(passkey_begin)",
-      "path": "\"/auth/claim/passkey\"",
-      "handler": "axum::routing::post(passkey_begin)",
-      "id": "crates/ordo-host/src/signin/auth/claim.rs:route-candidate:\"/auth/claim/passkey\", axum::routing::post(passkey_begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/contact.rs",
-      "expression": "\"/auth/email\", axum::routing::get(read)",
-      "path": "\"/auth/email\"",
-      "handler": "axum::routing::get(read)",
-      "id": "crates/ordo-host/src/signin/auth/contact.rs:route-candidate:\"/auth/email\", axum::routing::get(read)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/contact.rs",
-      "expression": "\"/auth/email/begin\", axum::routing::post(begin)",
-      "path": "\"/auth/email/begin\"",
-      "handler": "axum::routing::post(begin)",
-      "id": "crates/ordo-host/src/signin/auth/contact.rs:route-candidate:\"/auth/email/begin\", axum::routing::post(begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/contact.rs",
-      "expression": "\"/auth/email/complete\", axum::routing::post(complete)",
-      "path": "\"/auth/email/complete\"",
-      "handler": "axum::routing::post(complete)",
-      "id": "crates/ordo-host/src/signin/auth/contact.rs:route-candidate:\"/auth/email/complete\", axum::routing::post(complete)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/contact.rs",
-      "expression": "\"/auth/email/remove\", axum::routing::post(remove)",
-      "path": "\"/auth/email/remove\"",
-      "handler": "axum::routing::post(remove)",
-      "id": "crates/ordo-host/src/signin/auth/contact.rs:route-candidate:\"/auth/email/remove\", axum::routing::post(remove)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/factors.rs",
-      "expression": "\"/auth/factors/totp/begin\", axum::routing::post(totp_begin)",
-      "path": "\"/auth/factors/totp/begin\"",
-      "handler": "axum::routing::post(totp_begin)",
-      "id": "crates/ordo-host/src/signin/auth/factors.rs:route-candidate:\"/auth/factors/totp/begin\", axum::routing::post(totp_begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/factors.rs",
-      "expression": "\"/auth/factors/totp/confirm\", axum::routing::post(totp_confirm),",
-      "path": "\"/auth/factors/totp/confirm\"",
-      "handler": "axum::routing::post(totp_confirm)",
-      "id": "crates/ordo-host/src/signin/auth/factors.rs:route-candidate:\"/auth/factors/totp/confirm\", axum::routing::post(totp_confirm),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/factors.rs",
-      "expression": "\"/auth/factors\", axum::routing::get(list)",
-      "path": "\"/auth/factors\"",
-      "handler": "axum::routing::get(list)",
-      "id": "crates/ordo-host/src/signin/auth/factors.rs:route-candidate:\"/auth/factors\", axum::routing::get(list)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/factors.rs",
-      "expression": "\"/auth/factors/policy\", axum::routing::post(policy)",
-      "path": "\"/auth/factors/policy\"",
-      "handler": "axum::routing::post(policy)",
-      "id": "crates/ordo-host/src/signin/auth/factors.rs:route-candidate:\"/auth/factors/policy\", axum::routing::post(policy)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/factors.rs",
-      "expression": "\"/auth/factors/{id}/remove\", axum::routing::post(remove)",
-      "path": "\"/auth/factors/{id}/remove\"",
-      "handler": "axum::routing::post(remove)",
-      "id": "crates/ordo-host/src/signin/auth/factors.rs:route-candidate:\"/auth/factors/{id}/remove\", axum::routing::post(remove)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/factors.rs",
-      "expression": "\"/auth/factors/key/begin\", axum::routing::post(key_begin)",
-      "path": "\"/auth/factors/key/begin\"",
-      "handler": "axum::routing::post(key_begin)",
-      "id": "crates/ordo-host/src/signin/auth/factors.rs:route-candidate:\"/auth/factors/key/begin\", axum::routing::post(key_begin)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/factors.rs",
-      "expression": "\"/auth/factors/key/complete\", axum::routing::post(key_complete),",
-      "path": "\"/auth/factors/key/complete\"",
-      "handler": "axum::routing::post(key_complete)",
-      "id": "crates/ordo-host/src/signin/auth/factors.rs:route-candidate:\"/auth/factors/key/complete\", axum::routing::post(key_complete),"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin/auth/guest.rs",
-      "expression": "std.deployment.setGuest",
-      "symbol": "SET_GUEST",
-      "id": "crates/ordo-host/src/signin/auth/guest.rs:operation-candidate:std.deployment.setGuest"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/handoff.rs",
-      "expression": "\"/auth/handoff\", axum::routing::post(issue)",
-      "path": "\"/auth/handoff\"",
-      "handler": "axum::routing::post(issue)",
-      "id": "crates/ordo-host/src/signin/auth/handoff.rs:route-candidate:\"/auth/handoff\", axum::routing::post(issue)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/handoff.rs",
-      "expression": "\"/auth/handoff/redeem\", axum::routing::post(redeem)",
-      "path": "\"/auth/handoff/redeem\"",
-      "handler": "axum::routing::post(redeem)",
-      "id": "crates/ordo-host/src/signin/auth/handoff.rs:route-candidate:\"/auth/handoff/redeem\", axum::routing::post(redeem)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/second_step.rs",
-      "expression": "\"/auth/second-step\", axum::routing::post(second_step)",
-      "path": "\"/auth/second-step\"",
-      "handler": "axum::routing::post(second_step)",
-      "id": "crates/ordo-host/src/signin/auth/second_step.rs:route-candidate:\"/auth/second-step\", axum::routing::post(second_step)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-host/src/signin/auth/second_step.rs",
-      "expression": "\"/auth/second-step/begin\", axum::routing::post(second_step_begin),",
-      "path": "\"/auth/second-step/begin\"",
-      "handler": "axum::routing::post(second_step_begin)",
-      "id": "crates/ordo-host/src/signin/auth/second_step.rs:route-candidate:\"/auth/second-step/begin\", axum::routing::post(second_step_begin),"
     },
     {
       "kind": "operation-candidate",

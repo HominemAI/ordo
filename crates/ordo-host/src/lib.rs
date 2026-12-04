@@ -52,6 +52,7 @@ pub mod apply_op;
 pub mod attest;
 pub mod attest_ops;
 pub mod attestdrain;
+pub mod auth;
 pub mod blob;
 pub mod boot_record;
 pub mod branch_ops;
@@ -142,10 +143,10 @@ pub mod workers;
 // Sign-in moved under `signin/` (plan-host-split.md, "Auth"); the old
 // paths stay so no caller changes.
 pub use signin::{
-    admission, auth, ceremonies, contact_email, credentials, email_code, enrolment, federation,
+    admission, ceremonies, contact_email, credentials, email_code, enrolment, federation,
     guess_limits, identity_keys, oidc, passkeys, principal_directory, recovery, recovery_codes,
     recovery_settings, renewal, second_factor_store, second_factors, security_level,
-    session_policy, sessions, tickets,
+    session_policy, sessions, store_failure, tickets,
 };
 
 // Evolution moved under `evolution/` (plan-host-split.md, "Evolution");

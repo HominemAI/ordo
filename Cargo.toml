@@ -59,25 +59,13 @@ crate = "ordo-host"
 dir = "src/signin"
 cycles = [
   "access_template",
-  "consent",
-  "console_keys",
-  "credential_ops",
   "mail",
   "member_ops",
-  "pause",
-  "pgsync",
   "platform_ops",
   "presence",
   "provision",
-  "registrations",
-  "release_ops",
   "runtime",
-  "self_serve",
-  "serve",
-  "share_accept",
   "share_links",
-  "share_ops",
-  "tenant_providers",
 ]
 
 [workspace.package]

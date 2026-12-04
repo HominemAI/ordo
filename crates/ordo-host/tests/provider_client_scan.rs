@@ -67,9 +67,9 @@ fn provider_files() -> Vec<String> {
         "ordo-host/src/signin/federation.rs",
         "ordo-host/src/signin/oidc.rs",
         "ordo-host/src/tenant_providers.rs",
-        "ordo-host/src/signin/auth/oidc.rs",
-        "ordo-host/src/signin/auth/federated.rs",
-        "ordo-host/src/signin/auth/tenant.rs",
+        "ordo-host/src/auth/oidc.rs",
+        "ordo-host/src/auth/federated.rs",
+        "ordo-host/src/auth/tenant.rs",
     ] {
         if crates_dir().join(rel).is_file() {
             out.push(rel.to_string());

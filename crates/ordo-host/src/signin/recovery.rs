@@ -51,8 +51,8 @@ use ordo_identity::session::SessionRevocations;
 use ordo_identity::{Contested, Directory, DirectoryError, RecoveryTicket, Timestamp};
 use ordo_secevent::{EventKind, Observation, Recorder, Relationship, Subject};
 
-use crate::auth::store_failure::IntoFault;
 use crate::pgsync::{cell, PgSync, Source};
+use crate::signin::store_failure::IntoFault;
 use crate::tickets::{Purpose, TicketSpec, Tickets, Want};
 use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError};
 use ordo_identity::StoreFault;
@@ -1329,8 +1329,8 @@ pub const OUTSIDE_PROVIDER_SENTENCE: &str = "this person signs in through an out
 pub enum CompleteError {
     Refused(&'static str),
     /// A store did not answer: the word for the stream, and whether it was
-    /// busy (`crate::auth::StoreFailure`).
-    Unavailable(&'static str, crate::auth::StoreFailure),
+    /// busy (`crate::signin::store_failure::StoreFailure`).
+    Unavailable(&'static str, crate::signin::store_failure::StoreFailure),
 }
 
 /// What a completed recovery did.

@@ -324,7 +324,7 @@ impl PgRenewals {
     fn run(&self, sql: String) -> Result<Vec<Vec<Option<String>>>, StoreFault> {
         let pool = self.pool.clone();
         crate::sessions::block_on(async move { pool.rows(&sql).await }).map_err(|e| {
-            crate::auth::store_failure::pool_fault(e, "the renewal table could not be read")
+            crate::signin::store_failure::pool_fault(e, "the renewal table could not be read")
         })
     }
 }

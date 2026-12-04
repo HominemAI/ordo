@@ -312,6 +312,24 @@ and the coverage inventory were updated.
   `consent`, `tenant_providers` and `self_serve`. They are operations,
   a layer above.
 
+### Stage 2, 2026-12-03: the HTTP app moved back up
+
+The HTTP sign-in app is wiring: routes, and an app state holding handles
+to host op surfaces. It moved back to `src/auth.rs` (3,168 lines) and
+`src/auth/` (20 files, 7,868 lines). `lib.rs` declares `pub mod auth;`
+again.
+
+- `store_failure` stayed down, as `src/signin/store_failure.rs` (393
+  lines). The lower files use its fault mapping and `StoreFailure`.
+- One impl went up with the app: `IntoFault for mail::MailError`, now in
+  `auth.rs`, since `mail` is a host service.
+- `crate::auth::store_failure::*` and `crate::auth::StoreFailure` still
+  resolve, re-exported from `auth.rs`. Files in `src/signin/` name
+  `crate::signin::store_failure`.
+- Cycles for `src/signin`: 20 before, 8 after. Left: `access_template`,
+  `mail`, `member_ops`, `platform_ops`, `presence`, `provision`,
+  `runtime`, `share_links`.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140

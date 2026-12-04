@@ -345,7 +345,10 @@ impl PolicyStore {
             ))
             .await
             .map_err(|e| {
-                crate::auth::store_failure::pool_fault(e, "the admission policy could not be read")
+                crate::signin::store_failure::pool_fault(
+                    e,
+                    "the admission policy could not be read",
+                )
             })?;
         let Some(r) = rows.first() else {
             return Ok(Policy::default());
@@ -394,7 +397,7 @@ impl PolicyStore {
             ))
             .await
             .map(|_| ())
-            .map_err(|e| crate::auth::store_failure::pool_fault(e, "the admission policy could not be written"))
+            .map_err(|e| crate::signin::store_failure::pool_fault(e, "the admission policy could not be written"))
     }
 }
 
@@ -608,7 +611,7 @@ impl Admission {
         };
         tickets
             .give_back(ticket, spent.spent_at)
-            .map_err(crate::auth::store_failure::exec_unavailable)
+            .map_err(crate::signin::store_failure::exec_unavailable)
     }
 
     /// Admit a newcomer whose invitation [`Admission::take_newcomer_invitation`]
@@ -951,7 +954,7 @@ pub async fn load_presence_from(
     let rows = pool
         .rows(r#"SELECT "space", "presence_from" FROM "$admissionpolicy" WHERE "presence_from" <> ''"#)
         .await
-        .map_err(|e| crate::auth::store_failure::pool_fault(e, "the tenants' accepted two-step claims could not be read"))?;
+        .map_err(|e| crate::signin::store_failure::pool_fault(e, "the tenants' accepted two-step claims could not be read"))?;
     let mut fresh = std::collections::BTreeMap::new();
     for r in &rows {
         let (Some(Some(space)), Some(Some(list))) = (r.first(), r.get(1)) else {

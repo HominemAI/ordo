@@ -395,7 +395,7 @@ impl ContactEmails {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the account's email address could not be read",
                         )
@@ -441,7 +441,7 @@ impl ContactEmails {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the account's email address could not be read",
                         )
@@ -485,7 +485,7 @@ impl ContactEmails {
                 .await
                 .map(|_| ())
                 .map_err(|e| {
-                    crate::auth::store_failure::pool_fault(
+                    crate::signin::store_failure::pool_fault(
                         e,
                         "the account's email address could not be written",
                     )
@@ -564,7 +564,7 @@ impl ContactEmails {
                 ))
                 .await
                 .map_err(|e| {
-                    crate::auth::store_failure::pool_fault(
+                    crate::signin::store_failure::pool_fault(
                         e,
                         "the account's email address could not be written",
                     )
@@ -597,7 +597,7 @@ impl ContactEmails {
                     .await
                     .map(|_| ())
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the account's email address could not be removed",
                         )
@@ -624,7 +624,7 @@ impl ContactEmails {
                 ))
                 .await
                 .map_err(|e| {
-                    crate::auth::store_failure::pool_fault(
+                    crate::signin::store_failure::pool_fault(
                         e,
                         "the account's email address could not be removed",
                     )
@@ -694,7 +694,7 @@ impl ContactEmails {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the app developer's email policy could not be read",
                         )
@@ -752,7 +752,7 @@ impl ContactEmails {
                     ),
                 };
                 pool.rows(&sql).await.map_err(|e| {
-                    crate::auth::store_failure::pool_fault(
+                    crate::signin::store_failure::pool_fault(
                         e,
                         "the app developer's email policy could not be written",
                     )

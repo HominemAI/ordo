@@ -757,7 +757,7 @@ impl SessionPolicies {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the app developer's session policy could not be read",
                         )
@@ -795,7 +795,7 @@ impl SessionPolicies {
                 ))
                 .await
                 .map(|_| ())
-                .map_err(|e| crate::auth::store_failure::pool_fault(e, "the app developer's session policy could not be written")),
+                .map_err(|e| crate::signin::store_failure::pool_fault(e, "the app developer's session policy could not be written")),
         }
     }
 
@@ -816,7 +816,7 @@ impl SessionPolicies {
                     ))
                     .await
                     .map_err(|e| {
-                        crate::auth::store_failure::pool_fault(
+                        crate::signin::store_failure::pool_fault(
                             e,
                             "the tenant's session policy could not be read",
                         )
@@ -858,7 +858,7 @@ impl SessionPolicies {
                 ))
                 .await
                 .map(|_| ())
-                .map_err(|e| crate::auth::store_failure::pool_fault(e, "the tenant's session policy could not be written")),
+                .map_err(|e| crate::signin::store_failure::pool_fault(e, "the tenant's session policy could not be written")),
         }
     }
 

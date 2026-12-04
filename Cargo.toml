@@ -52,13 +52,9 @@ layers = ["foundation", "language", "service", "host", "tool"]
 # A unit being taken out of a crate (`docs/plan-host-split.md`). `cycles`
 # is every module the unit names that names it back. It may only shrink.
 # None is open: `ordo-host` `src/evolution` became `ordo-evolution`,
-# 2026-12-03. A new unit is listed as `[[workspace.metadata.ordo.units]]`
-# with `crate`, `dir` and `cycles`.
-
-[[workspace.metadata.ordo.units]]
-crate = "ordo-host"
-dir = "src/signin"
-cycles = []
+# 2026-12-03, and `src/signin` became `ordo-signin`, 2026-12-04. A new
+# unit is listed as `[[workspace.metadata.ordo.units]]` with `crate`,
+# `dir` and `cycles`.
 
 [workspace.package]
 edition = "2021"

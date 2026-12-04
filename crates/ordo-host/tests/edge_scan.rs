@@ -5,8 +5,8 @@
 //! their status, and `ApiError` and `EdgeError` build the body. A handler
 //! names what happened and never a number.
 //!
-//! This scan reads the non-test source of `ordo-host`, `ordo-evolution`
-//! and `ordo-api` and fails on:
+//! This scan reads the non-test source of `ordo-host`, `ordo-evolution`,
+//! `ordo-signin` and `ordo-api` and fails on:
 //!
 //! - a `StatusCode::` that is not a success or a redirect, outside the
 //!   edge, beyond the short counted list below;
@@ -51,6 +51,7 @@ fn sources() -> Vec<(String, String)> {
     let mut stack: Vec<PathBuf> = vec![
         crates.join("ordo-host/src"),
         crates.join("ordo-evolution/src"),
+        crates.join("ordo-signin/src"),
         crates.join("ordo-api/src"),
     ];
     while let Some(dir) = stack.pop() {
@@ -182,7 +183,7 @@ fn errors_answer_through_the_edges_responses() {
     let allowed = [
         // Busy is `ApiError::server_busy`, anything else an `EdgeError`;
         // this impl only picks which.
-        "ordo-host/src/signin/store_failure.rs",
+        "ordo-signin/src/store_failure.rs",
     ];
     let mut wrong = Vec::new();
     for (file, body) in sources() {

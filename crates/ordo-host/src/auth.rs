@@ -98,8 +98,8 @@ pub mod spaces;
 pub mod tenant;
 
 /// The store failure type and its fault mapping live in sign-in
-/// (`signin/store_failure.rs`), below the app; this path stays so no caller
-/// changes.
+/// (`ordo-signin/src/store_failure.rs`), below the app; this path stays so
+/// no caller changes.
 pub mod store_failure {
     pub use ordo_signin::store_failure::*;
 }

@@ -5,7 +5,7 @@
 //! failure spot by spot.
 //!
 //! What it refuses, in `src/auth.rs`, `src/auth/*.rs` and the type's own
-//! file, `src/signin/store_failure.rs` (sign-in keeps it, below the app):
+//! file, `ordo-signin/src/store_failure.rs` (sign-in keeps it, below the app):
 //!
 //! - a `503` built by hand anywhere (the edge chooses every status,
 //!   `tests/edge_scan.rs`);
@@ -29,7 +29,7 @@ fn sources() -> Vec<(PathBuf, String)> {
         .collect();
     dir.sort();
     files.extend(dir);
-    files.push(root.join("signin").join("store_failure.rs"));
+    files.push(root.join("../../ordo-signin/src/store_failure.rs"));
     let read: Vec<(PathBuf, String)> = files
         .into_iter()
         .map(|p| {

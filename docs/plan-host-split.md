@@ -378,6 +378,45 @@ Cycles for `src/signin`: 8 before, 0 after. The folder is 18,558 lines.
   `with_platform_ops`. The 1 runtime site and 5 test sites pass them.
 - No interface was added for sign-in.
 
+### Stage 4, 2026-12-04: the crate `ordo-signin`
+
+- **Moved** all 27 files of `crates/ordo-host/src/signin/` to
+  `crates/ordo-signin/src/`, layer `service`. `mod.rs` became `lib.rs`.
+  No behaviour change.
+- Dependencies: axum, ed25519-dalek, hyper, hyper-util, http-body-util,
+  rustls, tokio-rustls, webpki-roots, serde_json, sha2, tokio, and
+  ordo-api, -commandlog, -crypto, -egress, -env, -evolution, -exec,
+  -fault, -identity, -mail, -secevent. No `ordo-host`
+  (`cargo tree -p ordo-signin -e normal`).
+- Inside the crate, `crate::signin::` became `crate::`, and the one
+  evolution path, `deployment_ops::PLATFORM_VERSION`, names
+  `ordo_evolution`. Doc links to host modules are plain code spans.
+- The host re-exports every module at its old path from `ordo_signin`.
+  The facades `admission` and `recovery` name `ordo_signin::<m>`.
+  No caller changed.
+- Made `pub` for the host, 7 items, each one the compiler named:
+  `APP_KEY` in `session_policy`, `contact_email` and `guess_limits`;
+  `admission::{newcomer_want, render_providers}` and the fields
+  `PolicyStore::{pool, levels}`. The host's `mail.rs` names
+  `ordo_exec::sync_pg::scrub` instead of the private re-export in
+  `passkeys`.
+- `#[non_exhaustive]` came off 6 error enums the host matches whole:
+  `TicketError`, `recovery::{OpenError, CompleteError}`, `CodeError`,
+  `ConfirmError`, `KeyEnrolError`. Inside one crate it had no effect, so
+  the host's matches stay exhaustive. The CLI's catch-all arm on
+  `OpenError` became unreachable and went.
+- No inherent impl or foreign trait had to move. No unit test needed a
+  host helper.
+- Followed the move: `.config/ci-test-map.json` (27 entries out; a change
+  to the crate now runs ordo-host whole, as for `ordo-evolution`),
+  `ci-affected.test.mjs`, `coverage/web-inventory.json`, `edge_scan` and
+  `stored_bytes_scan` (both now read `ordo-signin/src` too),
+  `auth_store_failure_scan`, `mail_error_text_scan`,
+  `provider_client_scan`, `g12_guard`. The unit entry in the root
+  `Cargo.toml` is gone: the unit is done.
+- Host `src/` lines: 113,890 before, 95,331 after. `ordo-signin/src`:
+  18,549.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
@@ -447,9 +486,9 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
      in worktrees, each checked by clippy and `layers.mjs`, merged here.
 5. `src/evolution/` is the crate `ordo-evolution`, layer `service`.
    Built 2026-12-03 (Stage 4 above).
-6. Sign-in is gathered in `src/signin/` with 0 cycles (2026-12-04, see
-   "Auth"). Next: lift it to its own crate. The HTTP app and the op
-   surfaces stay in the host.
+6. Sign-in is the crate `ordo-signin`, layer `service`. Built
+   2026-12-04 (Auth, Stage 4). The HTTP app and the op surfaces stay in
+   the host.
 7. `runtime.rs` (8,715 lines) and `platform_ops.rs` (3,493) are being
    split into submodules inside the host, moves only. Helpers for their
    repeated shapes (38 "wired no state" accessors, about 40 dispatch

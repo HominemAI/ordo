@@ -168,7 +168,6 @@ fn recover(flags: Flags, cfg: PoolConfig) -> Outcome {
         Err(OpenError::Unavailable(e)) => {
             return Outcome::failed(format!("the recovery could not be opened: {e}\n"))
         }
-        Err(e) => return Outcome::failed(format!("the recovery could not be opened: {e:?}\n")),
     };
     let at = ordo_commandlog::Timestamp(
         std::time::SystemTime::now()

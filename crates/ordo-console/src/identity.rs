@@ -5,7 +5,7 @@
 //! tokens with Ed25519. The console page gets a token from the service and
 //! sends it to the console as a bearer; the console verifies it here, with
 //! the service's published keys, as the door does
-//! (`ordo-host/src/signin/identity_keys.rs`). The console holds no people of its
+//! (`ordo-signin/src/identity_keys.rs`). The console holds no people of its
 //! own in this mode.
 //!
 //! # What it does

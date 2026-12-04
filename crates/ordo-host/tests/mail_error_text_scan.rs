@@ -17,8 +17,8 @@ const FILES: &[&str] = &[
     // worker and the composers' wiring.
     "ordo-mail/src/lib.rs",
     "ordo-host/src/mail.rs",
-    "ordo-host/src/signin/email_code.rs",
-    "ordo-host/src/signin/contact_email.rs",
+    "ordo-signin/src/email_code.rs",
+    "ordo-signin/src/contact_email.rs",
     "ordo-egress/src/smtp.rs",
     "ordo-egress/src/refusal.rs",
 ];

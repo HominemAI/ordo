@@ -346,10 +346,7 @@ impl PolicyStore {
             ))
             .await
             .map_err(|e| {
-                crate::store_failure::pool_fault(
-                    e,
-                    "the admission policy could not be read",
-                )
+                crate::store_failure::pool_fault(e, "the admission policy could not be read")
             })?;
         let Some(r) = rows.first() else {
             return Ok(Policy::default());

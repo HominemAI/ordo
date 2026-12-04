@@ -665,6 +665,30 @@ impl From<crate::versions::VersionRefusal> for LoadRefusal {
     }
 }
 
+/// **A test-only release flag** (§2.8, Tests). In a debug build,
+/// `ORDO_TEST_UNCOMPILABLE` names versions, comma-separated, that this
+/// build refuses to compile, as a release that changed the language under
+/// them would. A release build never reads it.
+pub const TEST_UNCOMPILABLE: &str = "ORDO_TEST_UNCOMPILABLE";
+
+/// Compile a stored version's source under this release. The one compile
+/// of a stored version: the load at boot, a version loaded beside the
+/// active one, and the release check all come through here.
+pub fn compile_stored(stored: &artifacts::Artifact) -> Result<ordo_conformance::Fixture, String> {
+    if cfg!(debug_assertions) {
+        if let Ok(named) = std::env::var(TEST_UNCOMPILABLE) {
+            if named.split(',').any(|v| v.trim() == stored.version) {
+                return Err(format!(
+                    "this release no longer accepts version `{}` ({TEST_UNCOMPILABLE}, a test \
+                     build's flag)",
+                    stored.version
+                ));
+            }
+        }
+    }
+    ordo_conformance::Fixture::from_source(&stored.source, "")
+}
+
 /// Compile a stored artifact, gate it, and hand back something swappable.
 ///
 /// Runs, in this order and for these reasons:
@@ -702,11 +726,10 @@ pub async fn verify_candidate(
     keys: Arc<dyn ordo_crypto::KeyProvider>,
     space: ordo_crypto::SpaceId,
 ) -> Result<Verified, LoadRefusal> {
-    let compiled =
-        crate::release_check::compile_stored(stored).map_err(|e| LoadRefusal::Compile {
-            version: stored.version.clone(),
-            error: e,
-        })?;
+    let compiled = compile_stored(stored).map_err(|e| LoadRefusal::Compile {
+        version: stored.version.clone(),
+        error: e,
+    })?;
     // **The places the stored amounts are held at** (25aa). A `money(p)`
     // column is `bigint` minor units whatever `p` is, so the shadow below
     // cannot see that the amounts were rescaled for another version. Once a
@@ -761,11 +784,10 @@ pub async fn load_pinned(
         )));
     };
     check_digest(pool, &stored).await?;
-    let compiled =
-        crate::release_check::compile_stored(&stored).map_err(|e| LoadRefusal::Compile {
-            version: stored.version.clone(),
-            error: e,
-        })?;
+    let compiled = compile_stored(&stored).map_err(|e| LoadRefusal::Compile {
+        version: stored.version.clone(),
+        error: e,
+    })?;
     gate_fixture(
         compiled,
         pool,

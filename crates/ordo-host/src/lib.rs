@@ -71,6 +71,7 @@ pub mod mail;
 mod member_access;
 pub mod own_download;
 pub mod pause;
+pub mod pause_state;
 pub mod peer_door;
 pub mod peer_ops;
 pub mod platform_ops;

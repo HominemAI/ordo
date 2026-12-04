@@ -248,6 +248,7 @@
     "crates/ordo-host/src/member_access.rs",
     "crates/ordo-host/src/own_download.rs",
     "crates/ordo-host/src/pause.rs",
+    "crates/ordo-host/src/pause_state.rs",
     "crates/ordo-host/src/peer_door.rs",
     "crates/ordo-host/src/peer_ops.rs",
     "crates/ordo-host/src/platform_ops.rs",

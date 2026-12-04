@@ -284,6 +284,34 @@ It does not hold as stated.
   so the traits are clean once `versions` is in the evolution crate.
   PinNotifier depends on DeployState and GrantSink.
 
+## Auth
+
+### Stage 1, 2026-12-03: moved inside the host
+
+23 modules (`auth.rs` with its `auth/` folder, and 22 single files),
+29,098 lines, moved to `crates/ordo-host/src/signin/`. `signin/mod.rs`
+(34 lines) declares each. `lib.rs` re-exports each at its old path, so
+no caller or test changed. Only paths in source-scan tests, the test map
+and the coverage inventory were updated.
+
+- Moved: `auth`, `recovery`, `session_policy`, `oidc`, `guess_limits`,
+  `identity_keys`, `contact_email`, `recovery_codes`, `recovery_settings`,
+  `credentials`, `sessions`, `passkeys`, `tickets`, `renewal`,
+  `admission`, `enrolment`, `email_code`, `second_factors`,
+  `second_factor_store`, `security_level`, `federation`, `ceremonies`,
+  `principal_directory`.
+- Cycles the script lists for `src/signin`: 20.
+  `access_template`, `consent`, `console_keys`, `credential_ops`, `mail`,
+  `member_ops`, `pause`, `pgsync`, `platform_ops`, `presence`,
+  `provision`, `registrations`, `release_ops`, `runtime`, `self_serve`,
+  `serve`, `share_accept`, `share_links`, `share_ops`,
+  `tenant_providers`.
+- Left in the host on purpose: the op surfaces `identity_ops`,
+  `credential_ops`, `member_ops`, `profile_ops`, `invite_ops`,
+  `people_ops`, `recovery_hold`, `identity_removal`, `console_keys`,
+  `consent`, `tenant_providers` and `self_serve`. They are operations,
+  a layer above.
+
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140

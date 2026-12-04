@@ -39,9 +39,9 @@ fn sources() -> Vec<PathBuf> {
         w.join("crates/ordo-api/src/router.rs"),
         w.join("crates/ordo-api/src/download.rs"),
         w.join("crates/ordo-host/src/serve.rs"),
-        w.join("crates/ordo-host/src/auth.rs"),
+        w.join("crates/ordo-host/src/signin/auth.rs"),
     ];
-    let auth = w.join("crates/ordo-host/src/auth");
+    let auth = w.join("crates/ordo-host/src/signin/auth");
     let mut more: Vec<PathBuf> = std::fs::read_dir(&auth)
         .expect("src/auth")
         .filter_map(|e| e.ok().map(|e| e.path()))

@@ -10,7 +10,7 @@
   "files": {
     "crates/ordo-host/src/access_template.rs": "all",
     "crates/ordo-host/src/account_removal.rs": "all",
-    "crates/ordo-host/src/admission.rs": "all",
+    "crates/ordo-host/src/signin/admission.rs": "all",
     "crates/ordo-host/src/apply_op.rs": "all",
     "crates/ordo-host/src/attest.rs": [
       "access_profiles",
@@ -65,12 +65,12 @@
     ],
     "crates/ordo-host/src/attest_ops.rs": "all",
     "crates/ordo-host/src/attestdrain.rs": "all",
-    "crates/ordo-host/src/auth.rs": "all",
-    "crates/ordo-host/src/auth/account.rs": "all",
-    "crates/ordo-host/src/auth/authenticators.rs": "all",
-    "crates/ordo-host/src/auth/claim.rs": "all",
-    "crates/ordo-host/src/auth/console.rs": "all",
-    "crates/ordo-host/src/auth/contact.rs": [
+    "crates/ordo-host/src/signin/auth.rs": "all",
+    "crates/ordo-host/src/signin/auth/account.rs": "all",
+    "crates/ordo-host/src/signin/auth/authenticators.rs": "all",
+    "crates/ordo-host/src/signin/auth/claim.rs": "all",
+    "crates/ordo-host/src/signin/auth/console.rs": "all",
+    "crates/ordo-host/src/signin/auth/contact.rs": [
       "authz_matrix",
       "contact_email",
       "marketing_site_app",
@@ -82,7 +82,7 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/auth/decline.rs": [
+    "crates/ordo-host/src/signin/auth/decline.rs": [
       "authz_matrix",
       "delegation_consent",
       "deployment",
@@ -96,7 +96,7 @@
       "tickets",
       "two_instances"
     ],
-    "crates/ordo-host/src/auth/delegate.rs": [
+    "crates/ordo-host/src/signin/auth/delegate.rs": [
       "attach_bucket",
       "callers_of",
       "exit_ops",
@@ -107,7 +107,7 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/auth/factors.rs": [
+    "crates/ordo-host/src/signin/auth/factors.rs": [
       "apply_everywhere",
       "auth_busy",
       "authz_matrix",
@@ -125,13 +125,13 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/auth/federated.rs": "all",
-    "crates/ordo-host/src/auth/guest.rs": "all",
-    "crates/ordo-host/src/auth/handoff.rs": "all",
-    "crates/ordo-host/src/auth/human.rs": "all",
-    "crates/ordo-host/src/auth/link.rs": "all",
-    "crates/ordo-host/src/auth/methods.rs": "all",
-    "crates/ordo-host/src/auth/oidc.rs": [
+    "crates/ordo-host/src/signin/auth/federated.rs": "all",
+    "crates/ordo-host/src/signin/auth/guest.rs": "all",
+    "crates/ordo-host/src/signin/auth/handoff.rs": "all",
+    "crates/ordo-host/src/signin/auth/human.rs": "all",
+    "crates/ordo-host/src/signin/auth/link.rs": "all",
+    "crates/ordo-host/src/signin/auth/methods.rs": "all",
+    "crates/ordo-host/src/signin/auth/oidc.rs": [
       "auth_oidc",
       "auth_tenant_providers",
       "marketing_site_app",
@@ -141,7 +141,7 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/auth/recover.rs": [
+    "crates/ordo-host/src/signin/auth/recover.rs": [
       "apply_everywhere",
       "auth_busy",
       "authz_matrix",
@@ -159,19 +159,19 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/auth/second_step.rs": "all",
-    "crates/ordo-host/src/auth/share.rs": "all",
-    "crates/ordo-host/src/auth/signup.rs": "all",
-    "crates/ordo-host/src/auth/spaces.rs": "all",
-    "crates/ordo-host/src/auth/store_failure.rs": "all",
-    "crates/ordo-host/src/auth/tenant.rs": "all",
+    "crates/ordo-host/src/signin/auth/second_step.rs": "all",
+    "crates/ordo-host/src/signin/auth/share.rs": "all",
+    "crates/ordo-host/src/signin/auth/signup.rs": "all",
+    "crates/ordo-host/src/signin/auth/spaces.rs": "all",
+    "crates/ordo-host/src/signin/auth/store_failure.rs": "all",
+    "crates/ordo-host/src/signin/auth/tenant.rs": "all",
     "crates/ordo-host/src/evolution/backfill.rs": "all",
     "crates/ordo-host/src/blob.rs": "all",
     "crates/ordo-host/src/boot_record.rs": "all",
     "crates/ordo-host/src/evolution/branches.rs": "all",
     "crates/ordo-host/src/branch_ops.rs": "all",
     "crates/ordo-host/src/bucket_ops.rs": "all",
-    "crates/ordo-host/src/ceremonies.rs": "all",
+    "crates/ordo-host/src/signin/ceremonies.rs": "all",
     "crates/ordo-host/src/evolution/clones.rs": "all",
     "crates/ordo-host/src/clone_ops.rs": "all",
     "crates/ordo-host/src/consent.rs": "all",
@@ -183,7 +183,7 @@
       "peer_direct",
       "peer_door"
     ],
-    "crates/ordo-host/src/contact_email.rs": [
+    "crates/ordo-host/src/signin/contact_email.rs": [
       "attest",
       "attest_webhook",
       "auth_busy",
@@ -238,7 +238,7 @@
       "usage"
     ],
     "crates/ordo-host/src/credential_ops.rs": "all",
-    "crates/ordo-host/src/credentials.rs": "all",
+    "crates/ordo-host/src/signin/credentials.rs": "all",
     "crates/ordo-host/src/decrypt_seen.rs": [
       "apply_everywhere",
       "apply_not_valid",
@@ -314,7 +314,7 @@
     "crates/ordo-host/src/evolution/dual_writes.rs": "all",
     "crates/ordo-host/src/evolution/every_tenant.rs": "all",
     "crates/ordo-host/src/evolution/grant_kills.rs": "all",
-    "crates/ordo-host/src/email_code.rs": [
+    "crates/ordo-host/src/signin/email_code.rs": [
       "attest",
       "attest_webhook",
       "auth_busy",
@@ -368,7 +368,7 @@
       "upload_seam",
       "usage"
     ],
-    "crates/ordo-host/src/enrolment.rs": "all",
+    "crates/ordo-host/src/signin/enrolment.rs": "all",
     "crates/ordo-host/src/evolution/environments.rs": [
       "environments",
       "promotion"
@@ -376,7 +376,7 @@
     "crates/ordo-host/src/evolution/evolve.rs": "all",
     "crates/ordo-host/src/exit_ops.rs": "all",
     "crates/ordo-host/src/evolution/external_check.rs": "all",
-    "crates/ordo-host/src/federation.rs": "all",
+    "crates/ordo-host/src/signin/federation.rs": "all",
     "crates/ordo-host/src/fleet.rs": [
       "apply_everywhere",
       "deploy_apply",
@@ -436,8 +436,8 @@
       "versions_loaded"
     ],
     "crates/ordo-host/src/grants.rs": "all",
-    "crates/ordo-host/src/guess_limits.rs": "all",
-    "crates/ordo-host/src/identity_keys.rs": "all",
+    "crates/ordo-host/src/signin/guess_limits.rs": "all",
+    "crates/ordo-host/src/signin/identity_keys.rs": "all",
     "crates/ordo-host/src/identity_ops.rs": "all",
     "crates/ordo-host/src/identity_removal.rs": "all",
     "crates/ordo-host/src/invalidation.rs": "all",
@@ -451,7 +451,7 @@
     "crates/ordo-host/src/metrics.rs": "all",
     "crates/ordo-host/src/node_status.rs": "all",
     "crates/ordo-host/src/observed_cost.rs": "all",
-    "crates/ordo-host/src/oidc.rs": "all",
+    "crates/ordo-host/src/signin/oidc.rs": "all",
     "crates/ordo-host/src/evolution/backups.rs": "all",
     "crates/ordo-host/src/evolution/op_catalog.rs": "all",
     "crates/ordo-host/src/evolution/orphan_ops.rs": "all",
@@ -464,7 +464,7 @@
       "teamspace_app",
       "two_instances"
     ],
-    "crates/ordo-host/src/passkeys.rs": "all",
+    "crates/ordo-host/src/signin/passkeys.rs": "all",
     "crates/ordo-host/src/pause.rs": "all",
     "crates/ordo-host/src/peer_client.rs": [
       "peer_consumer",
@@ -484,7 +484,7 @@
     "crates/ordo-host/src/platform_ops.rs": "all",
     "crates/ordo-host/src/presence.rs": "all",
     "crates/ordo-host/src/evolution/prev_offer.rs": "all",
-    "crates/ordo-host/src/principal_directory.rs": "all",
+    "crates/ordo-host/src/signin/principal_directory.rs": "all",
     "crates/ordo-host/src/profile_ops.rs": "all",
     "crates/ordo-host/src/evolution/precheck.rs": "all",
     "crates/ordo-host/src/evolution/promotion.rs": "all",
@@ -509,10 +509,10 @@
       "tenant_pause",
       "two_instances"
     ],
-    "crates/ordo-host/src/recovery.rs": "all",
-    "crates/ordo-host/src/recovery_codes.rs": "all",
+    "crates/ordo-host/src/signin/recovery.rs": "all",
+    "crates/ordo-host/src/signin/recovery_codes.rs": "all",
     "crates/ordo-host/src/recovery_hold.rs": "all",
-    "crates/ordo-host/src/recovery_settings.rs": [
+    "crates/ordo-host/src/signin/recovery_settings.rs": [
       "marketing_site_app",
       "notes_app",
       "recovery",
@@ -525,14 +525,14 @@
     "crates/ordo-host/src/registrations.rs": "all",
     "crates/ordo-host/src/release_check.rs": "all",
     "crates/ordo-host/src/release_ops.rs": "all",
-    "crates/ordo-host/src/renewal.rs": "all",
+    "crates/ordo-host/src/signin/renewal.rs": "all",
     "crates/ordo-host/src/replay.rs": "all",
     "crates/ordo-host/src/routines.rs": "all",
     "crates/ordo-host/src/runtime.rs": "all",
     "crates/ordo-host/src/evolution/schema_apply.rs": "all",
     "crates/ordo-host/src/secdrain.rs": "all",
-    "crates/ordo-host/src/second_factor_store.rs": "all",
-    "crates/ordo-host/src/second_factors.rs": "all",
+    "crates/ordo-host/src/signin/second_factor_store.rs": "all",
+    "crates/ordo-host/src/signin/second_factors.rs": "all",
     "crates/ordo-host/src/secrets.rs": "all",
     "crates/ordo-host/src/security_key.rs": "all",
     "crates/ordo-host/src/security_record.rs": [
@@ -546,9 +546,9 @@
     ],
     "crates/ordo-host/src/self_serve.rs": "all",
     "crates/ordo-host/src/serve.rs": "all",
-    "crates/ordo-host/src/security_level.rs": "all",
-    "crates/ordo-host/src/session_policy.rs": "all",
-    "crates/ordo-host/src/sessions.rs": "all",
+    "crates/ordo-host/src/signin/security_level.rs": "all",
+    "crates/ordo-host/src/signin/session_policy.rs": "all",
+    "crates/ordo-host/src/signin/sessions.rs": "all",
     "crates/ordo-host/src/settings.rs": "all",
     "crates/ordo-host/src/shape.rs": "all",
     "crates/ordo-host/src/share_accept.rs": "all",
@@ -587,7 +587,8 @@
     "crates/ordo-host/src/tenant_setup.rs": "all",
     "crates/ordo-host/src/tenant_touches.rs": "all",
     "crates/ordo-host/src/evolution/tenants.rs": "all",
-    "crates/ordo-host/src/tickets.rs": "all",
+    "crates/ordo-host/src/signin/mod.rs": "all",
+    "crates/ordo-host/src/signin/tickets.rs": "all",
     "crates/ordo-host/src/tightened.rs": [
       "runtime"
     ],

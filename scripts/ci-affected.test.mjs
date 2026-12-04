@@ -448,7 +448,7 @@ console.log('ok   testFilter');
   const got = {
     asked: outputs(runAll('a pull_request run', packages, { perf: true })).perf,
     byPath: outputs(runAll('.github/ changed', packages)).perf,
-    narrowed: run('crates/ordo-host/src/tickets.rs').perf,
+    narrowed: run('crates/ordo-host/src/signin/tickets.rs').perf,
     deferred: deferToPullRequest(outputs(runAll('ci: full', packages, { perf: true }))).perf,
   };
   const want = { asked: 'true', byPath: 'false', narrowed: 'false', deferred: 'false' };

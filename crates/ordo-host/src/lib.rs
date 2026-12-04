@@ -48,24 +48,19 @@
 
 pub mod access_template;
 pub mod account_removal;
-pub mod admission;
 pub mod apply_op;
 pub mod attest;
 pub mod attest_ops;
 pub mod attestdrain;
-pub mod auth;
 pub mod blob;
 pub mod boot_record;
 pub mod branch_ops;
 pub mod bucket_ops;
-pub mod ceremonies;
 pub mod clone_ops;
 pub mod consent;
 pub mod console_keys;
 pub mod consumer_grants;
-pub mod contact_email;
 pub mod credential_ops;
-pub mod credentials;
 pub mod decrypt_seen;
 pub mod delegable;
 pub mod delegation;
@@ -74,17 +69,12 @@ pub mod deploy_ops;
 pub mod deployment_access;
 pub mod direct_uses;
 pub mod directory;
-pub mod email_code;
-pub mod enrolment;
 pub mod evolution;
 pub mod exit_ops;
-pub mod federation;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
 pub mod grants;
-pub mod guess_limits;
-pub mod identity_keys;
 pub mod identity_ops;
 pub mod identity_removal;
 pub mod invalidation;
@@ -96,9 +86,7 @@ pub mod member_ops;
 pub mod metrics;
 pub mod node_status;
 pub mod observed_cost;
-pub mod oidc;
 pub mod own_download;
-pub mod passkeys;
 pub mod pause;
 pub mod peer_client;
 pub mod peer_door;
@@ -110,7 +98,6 @@ pub mod pgsync;
 pub mod pin_stream;
 pub mod platform_ops;
 pub mod presence;
-pub mod principal_directory;
 pub mod profile_ops;
 pub mod promotion_ops;
 pub mod provision;
@@ -118,34 +105,26 @@ pub mod proxy;
 pub mod public;
 pub mod quotas;
 pub mod reap_op;
-pub mod recovery;
-pub mod recovery_codes;
 pub mod recovery_hold;
-pub mod recovery_settings;
 mod refine_call;
 pub mod registrations;
 pub mod release_check;
 pub mod release_ops;
-pub mod renewal;
 pub mod replay;
 pub mod routines;
 pub mod runtime;
 pub mod secdrain;
-pub mod second_factor_store;
-pub mod second_factors;
 pub mod secrets;
 pub mod security_key;
-pub mod security_level;
 pub mod security_record;
 pub mod self_serve;
 pub mod serve;
-pub mod session_policy;
-pub mod sessions;
 pub mod settings;
 pub mod shape;
 pub mod share_accept;
 pub mod share_links;
 pub mod share_ops;
+pub mod signin;
 pub mod sinks;
 pub mod spaces;
 pub mod supervisor;
@@ -157,9 +136,17 @@ pub mod tenant_origins;
 pub mod tenant_providers;
 pub mod tenant_setup;
 pub mod tenant_touches;
-pub mod tickets;
 pub mod tightened;
 pub mod workers;
+
+// Sign-in moved under `signin/` (plan-host-split.md, "Auth"); the old
+// paths stay so no caller changes.
+pub use signin::{
+    admission, auth, ceremonies, contact_email, credentials, email_code, enrolment, federation,
+    guess_limits, identity_keys, oidc, passkeys, principal_directory, recovery, recovery_codes,
+    recovery_settings, renewal, second_factor_store, second_factors, security_level,
+    session_policy, sessions, tickets,
+};
 
 // Evolution moved under `evolution/` (plan-host-split.md, "Evolution");
 // the old paths stay so no caller changes.

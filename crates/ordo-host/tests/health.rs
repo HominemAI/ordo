@@ -143,7 +143,7 @@ async fn a_deployment_with_no_program_applied_is_ready() {
         Deployment::empty(space, pool.clone(), keys.clone()).expect("an empty deployment boots");
 
     // The regression, pinned directly against the fields the pre-17t
-    // `health_ready` gated on (`crates/ordo-host/src/deploy.rs`'s
+    // `health_ready` gated on (`crates/ordo-host/src/platform_ops.rs`'s
     // `empty_with_platform_ops` sets both by construction): a fresh
     // deployment's canary op is empty and it carries no shape report, so
     // the old `if canary_op.is_empty() || specs.get(&canary_op).is_none()

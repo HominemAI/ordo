@@ -35,11 +35,11 @@ use std::sync::Arc;
 
 use ordo_conformance::{Fixture, Pg};
 use ordo_crypto::SpaceId;
+use ordo_deployment_core::deploy::Deployment;
+use ordo_deployment_core::spaces::Spaces;
 use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::witness::Witness;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::deploy::Deployment;
-use ordo_host::spaces::Spaces;
 
 const SPACE: &str = "conformance";
 

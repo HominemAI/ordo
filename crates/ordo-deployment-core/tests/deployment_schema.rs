@@ -26,9 +26,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_conformance::{Fixture, Pg};
+use ordo_evolution::external_check;
+use ordo_evolution::schema_apply::{self as sa, Program};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::external_check;
-use ordo_host::schema_apply::{self as sa, Program};
 
 const ALPHA: &str = r#"
 entity widgets {
@@ -338,7 +338,7 @@ op customerByEmail($e: text) =
     );
     // The op's SQL resolves the foreign table under the gate.
     let f = Arc::new(Fixture::from_source(PROGRAM, "").expect("fixture"));
-    let shape = ordo_host::shape::verify_registry(&f, &c, &program.ddl).await;
+    let shape = ordo_deployment_core::shape::verify_registry(&f, &c, &program.ddl).await;
     assert!(shape.is_ok(), "{shape:?}");
     assert!(shape.unwrap().drift.is_empty());
 }
@@ -361,9 +361,9 @@ async fn two_load_gates_at_once_each_build_their_own_shadow() {
     let f = Arc::new(Fixture::from_source(ALPHA, "").expect("fixture"));
     for round in 0..10 {
         let (a, b, d) = tokio::join!(
-            ordo_host::shape::verify_registry(&f, &c, &program.ddl),
-            ordo_host::shape::verify_registry(&f, &c, &program.ddl),
-            ordo_host::shape::verify_registry(&f, &c, &program.ddl),
+            ordo_deployment_core::shape::verify_registry(&f, &c, &program.ddl),
+            ordo_deployment_core::shape::verify_registry(&f, &c, &program.ddl),
+            ordo_deployment_core::shape::verify_registry(&f, &c, &program.ddl),
         );
         for r in [a, b, d] {
             assert!(r.is_ok(), "round {round}: {r:?}");
@@ -412,7 +412,7 @@ async fn the_next_gate_drops_a_dead_gates_shadow_and_keeps_a_live_ones() {
         .await
         .expect("held");
 
-    let shape = ordo_host::shape::verify_registry(&f, &c, &program.ddl).await;
+    let shape = ordo_deployment_core::shape::verify_registry(&f, &c, &program.ddl).await;
     assert!(shape.is_ok(), "{shape:?}");
     let left = |name: &str| {
         one(
@@ -434,7 +434,7 @@ async fn the_next_gate_drops_a_dead_gates_shadow_and_keeps_a_live_ones() {
     drop(held);
     let mut tries = 0;
     loop {
-        let shape = ordo_host::shape::verify_registry(&f, &c, &program.ddl).await;
+        let shape = ordo_deployment_core::shape::verify_registry(&f, &c, &program.ddl).await;
         assert!(shape.is_ok(), "{shape:?}");
         if left(&live) == "0" {
             break;

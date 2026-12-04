@@ -124,7 +124,6 @@
     "crates/ordo-host/src/signin_ops/credential_ops.rs": "all",
     "crates/ordo-host/src/delegable.rs": "all",
     "crates/ordo-host/src/delegation.rs": "all",
-    "crates/ordo-host/src/deploy.rs": "all",
     "crates/ordo-host/src/evolution_ops/deploy_ops.rs": [
       "deploy_apply",
       "marketing_site_app",
@@ -207,7 +206,6 @@
     "crates/ordo-host/src/grants.rs": "all",
     "crates/ordo-host/src/signin_ops/identity_ops.rs": "all",
     "crates/ordo-host/src/signin_ops/identity_removal.rs": "all",
-    "crates/ordo-host/src/invalidation.rs": "all",
     "crates/ordo-host/src/signin_ops/invite_ops.rs": "all",
     "crates/ordo-host/src/lib.rs": "all",
     "crates/ordo-host/src/link_password.rs": "all",
@@ -275,12 +273,10 @@
     "crates/ordo-host/src/security_key.rs": "all",
     "crates/ordo-host/src/serve.rs": "all",
     "crates/ordo-host/src/settings.rs": "all",
-    "crates/ordo-host/src/shape.rs": "all",
     "crates/ordo-host/src/share_accept.rs": "all",
     "crates/ordo-host/src/share_links.rs": "all",
     "crates/ordo-host/src/share_ops.rs": "all",
     "crates/ordo-host/src/sinks.rs": "all",
-    "crates/ordo-host/src/spaces.rs": "all",
     "crates/ordo-host/src/supervisor.rs": "all",
     "crates/ordo-host/src/tenant_erased.rs": [
       "tenant_create",
@@ -315,7 +311,6 @@
     "crates/ordo-host/src/workers.rs": "all",
     "crates/ordo-host/src/signin_ops/console_key_ops.rs": "all",
     "crates/ordo-host/src/signin_ops/self_serve_ops.rs": "all",
-    "crates/ordo-host/src/signin_ops/tenant_provider_ops.rs": "all",
-    "crates/ordo-host/src/pause_state.rs": "all"
+    "crates/ordo-host/src/signin_ops/tenant_provider_ops.rs": "all"
   }
 }

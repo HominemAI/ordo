@@ -192,8 +192,8 @@ pub mod clones {
 /// The promotion gate: the gate in evolution, the op in the host
 /// (`promotion_ops`). One path for both, so no caller changes.
 pub mod promotion {
-    pub use ordo_evolution::promotion::*;
     pub use crate::promotion_ops::*;
+    pub use ordo_evolution::promotion::*;
 }
 
 use std::sync::Arc;

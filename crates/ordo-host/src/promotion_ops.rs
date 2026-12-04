@@ -12,11 +12,11 @@ use ordo_exec::Pool;
 use crate::apply_op::{self, CodeFiles};
 use crate::apply_refused::ApplyRefused;
 use crate::environments::{self as envs_mod, Environment, EnvironmentRefusal, Environments};
+use crate::schema_apply::Program;
+use crate::step_door::{StepDoor, StepDoorError};
 use ordo_evolution::promotion::{
     record, Promotion, PromotionRefusal, SourceCredential, Via, CLONE_OP_LABEL, DDL, OP_LABEL,
 };
-use crate::schema_apply::Program;
-use crate::step_door::{StepDoor, StepDoorError};
 
 /// What a promotion asks for: which version, read as whom, and whether to
 /// activate it here.

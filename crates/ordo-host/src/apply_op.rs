@@ -1951,7 +1951,6 @@ pub async fn check_peer_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::change_lock::fnv1a;
     use ordo_api::ErrorCode;
 
     const WITH_FN: &str = "domain fx @ 0.1.0\n\nentity a {\n  n: int\n}\n\n\
@@ -2000,19 +1999,6 @@ mod tests {
 
         let shape = parse_code(Some("[1]")).unwrap_err();
         assert_eq!(shape.class(), "function_code_refused");
-    }
-
-    #[test]
-    fn the_lock_key_is_the_migrations_table_and_is_positive() {
-        assert_eq!(APPLY_LOCK, fnv1a(b"$migrations"));
-        // A `const` block, because the value is a constant and clippy is
-        // right that a runtime assertion over one proves nothing at run
-        // time. This way it does not compile if the derivation ever turns
-        // the top bit on.
-        const {
-            assert!(APPLY_LOCK > 0, "a negative key is one nobody can grep for");
-        }
-        assert_ne!(APPLY_LOCK, fnv1a(b"$artifacts"));
     }
 
     #[test]

@@ -309,13 +309,13 @@ async fn op(
     }
     let bound = BoundParams(params);
     let done = if name == APPLY {
-        ordo_host::apply_op::apply(&d.deploys, &space, &bound, &principal).await
+        ordo_host::apply_op::apply(&d.deploys, None, &space, &bound, &principal).await
     } else if window_ops::OPS.contains(&name.as_str()) {
         window_ops::execute(&d.deploys, &name, &space, &bound, &principal).await
     } else if tenant_builds::OPS.contains(&name.as_str()) {
         tenant_builds::execute(&d.deploys, &name, &space, &bound, &principal).await
     } else if deploy_op {
-        ordo_host::deploy_ops::execute(&d.deploys, &name, &space, &bound, &principal).await
+        ordo_host::deploy_ops::execute(&d.deploys, None, &name, &space, &bound, &principal).await
     } else {
         d.ops.execute(&name, &space, &bound, &principal).await
     };

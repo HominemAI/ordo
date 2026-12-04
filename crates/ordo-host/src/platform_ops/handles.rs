@@ -609,6 +609,14 @@ impl PlatformOps {
         )
     }
 
+    /// This deployment's client to other deployments' doors (step G4),
+    /// once the runtime has built it: the ops that check a program's
+    /// `peer` blocks are handed it. Unset, a program with a `peer` block is
+    /// refused naming the settings.
+    pub fn peers(&self) -> Option<&crate::peer_client::PeerClient> {
+        self.peer.as_ref()?.client.get().map(|c| c.as_ref())
+    }
+
     pub(super) fn exit(&self) -> Result<&crate::exit_ops::ExitOps, ExecError> {
         wired(
             &self.exit,

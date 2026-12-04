@@ -413,7 +413,7 @@ async fn the_door_moves_a_tenant_on_demand() {
     let run = |name: &'static str, space: &'static str, v: serde_json::Value| {
         let ops = &ops;
         let b = BoundParams(v.as_object().unwrap().clone());
-        async move { deploy_ops::execute(ops, name, space, &b, "sys:updater").await }
+        async move { deploy_ops::execute(ops, None, name, space, &b, "sys:updater").await }
     };
 
     let t = run(

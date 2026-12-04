@@ -99,29 +99,7 @@ pub fn release() -> &'static str {
     ordo_plan::artifact::ORDO_RELEASE
 }
 
-/// **A test-only release flag** (§2.8, Tests). In a debug build,
-/// `ORDO_TEST_UNCOMPILABLE` names versions, comma-separated, that this
-/// build refuses to compile, as a release that changed the language under
-/// them would. A release build never reads it.
-pub const TEST_UNCOMPILABLE: &str = "ORDO_TEST_UNCOMPILABLE";
-
-/// Compile a stored version's source under this release. The one compile
-/// of a stored version: the load at boot, a version loaded beside the
-/// active one, and this check all come through here.
-pub fn compile_stored(stored: &Artifact) -> Result<ordo_conformance::Fixture, String> {
-    if cfg!(debug_assertions) {
-        if let Ok(named) = std::env::var(TEST_UNCOMPILABLE) {
-            if named.split(',').any(|v| v.trim() == stored.version) {
-                return Err(format!(
-                    "this release no longer accepts version `{}` ({TEST_UNCOMPILABLE}, a test \
-                     build's flag)",
-                    stored.version
-                ));
-            }
-        }
-    }
-    ordo_conformance::Fixture::from_source(&stored.source, "")
-}
+pub use crate::deploy::{compile_stored, TEST_UNCOMPILABLE};
 
 /// One check that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]

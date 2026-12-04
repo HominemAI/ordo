@@ -74,15 +74,6 @@ pub struct DeploymentOps {
     /// Key custody for a step that seals a field (increment 13), set by the
     /// runtime. Unset, such a step is refused naming why.
     pub backfill_keys: std::sync::OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,
-    /// The client to other deployments' doors (step G4), set by the
-    /// runtime: a program's `peer` blocks are checked against each holder
-    /// with it. Unset, a program with a `peer` block is refused naming the
-    /// settings.
-    ///
-    /// Carried, never read here: the client is the host's, a layer above.
-    /// The host puts it in and takes it out by its type
-    /// (`ordo_host::peer_client::{give, of}`).
-    pub peer_client: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl DeploymentOps {
@@ -109,7 +100,6 @@ impl DeploymentOps {
             backfill_functions: std::sync::OnceLock::new(),
             spaces: std::sync::OnceLock::new(),
             backfill_keys: std::sync::OnceLock::new(),
-            peer_client: std::sync::OnceLock::new(),
         })
     }
 

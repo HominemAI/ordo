@@ -64,7 +64,7 @@
 //!   executor has returned, and it will keep doing so. What that leaves
 //!   open is **not a re-execution**: the effect's own transaction carries
 //!   the `$replay` journal with it
-//!   ([`ordo_exec::TxConn::claim_lease`] / [`ordo_exec::TxConn::complete_lease`]),
+//!   ([`crate::TxConn::claim_lease`] / [`crate::TxConn::complete_lease`]),
 //!   so commit publishes the effect and the record of it or neither. A
 //!   retry re-claims at the door, hands its lease to the executor, and the
 //!   executor's in-transaction read answers `Applied`: the attempt rolls
@@ -96,12 +96,12 @@
 
 use std::time::Duration;
 
+use crate::route::{PoolResolver, SinglePool};
+use crate::{FaultClass, Pool, PoolError};
 use ordo_api::idempotency::{
     KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
 };
 use ordo_crypto::custody::{KeyProvider, Purpose, SpaceId};
-use ordo_exec::route::{PoolResolver, SinglePool};
-use ordo_exec::{FaultClass, Pool, PoolError};
 
 /// DDL for the store. A platform table, like `$commandlog` and
 /// `$sealedpayload`, so it is created at boot rather than generated.

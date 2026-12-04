@@ -1538,6 +1538,12 @@ impl ExecError {
     }
 }
 
+/// A store that did not answer an op: `server_busy` when it was busy,
+/// `space_unavailable` with its sentence otherwise.
+pub fn op_store_unavailable(e: impl ordo_fault::Faulty) -> ExecError {
+    ExecError::of_fault(e.fault_class(), ErrorCode::SpaceUnavailable, e.to_string())
+}
+
 /// The words of the HTTP surfaces outside the op door: sign-in, accounts,
 /// delegation, links, shares. A closed inventory of its own, beside
 /// [`ErrorCode`], because these are not op classes: a client of the op door

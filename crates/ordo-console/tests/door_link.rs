@@ -218,9 +218,9 @@ async fn op(
     };
     let bound = BoundParams(params);
     let done = if name == APPLY {
-        ordo_host::apply_op::apply(&d.deploys, &space, &bound, &principal).await
+        ordo_host::apply_op::apply(&d.deploys, None, &space, &bound, &principal).await
     } else if ordo_host::deploy_ops::OPS.contains(&name.as_str()) {
-        ordo_host::deploy_ops::execute(&d.deploys, &name, &space, &bound, &principal).await
+        ordo_host::deploy_ops::execute(&d.deploys, None, &name, &space, &bound, &principal).await
     } else if WINDOW_OPS.contains(&name.as_str()) {
         ordo_host::window_ops::execute(&d.deploys, &name, &space, &bound, &principal).await
     } else if TOUCH_OPS.contains(&name.as_str()) {

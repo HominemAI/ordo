@@ -1515,10 +1515,16 @@ async fn the_own_space_moves_with_a_seal_on_its_database_and_its_writes_land_sea
             .unwrap()
             .clone(),
     );
-    let done =
-        ordo_host::deploy_ops::execute(&ops, ordo_host::deploy_ops::EVOLVE, "home", &b, OWNER)
-            .await
-            .expect("the step runs");
+    let done = ordo_host::deploy_ops::execute(
+        &ops,
+        None,
+        ordo_host::deploy_ops::EVOLVE,
+        "home",
+        &b,
+        OWNER,
+    )
+    .await
+    .expect("the step runs");
     let row = &done.rows[0];
     assert_eq!(row["ran"]["ownSpace"]["version"], "1.1.0", "{row}");
     assert_eq!(column_type(&pg, "body"), "bytea");

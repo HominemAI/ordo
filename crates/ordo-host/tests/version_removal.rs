@@ -442,6 +442,7 @@ async fn a_tenant_database_is_brought_to_the_named_version_through_the_door() {
         async move {
             ordo_host::deploy_ops::execute(
                 &ops,
+                None,
                 ordo_host::deploy_ops::REMOVE_VERSION,
                 space,
                 &BoundParams(v.as_object().unwrap().clone()),

@@ -412,9 +412,9 @@ pub struct Spaces {
     /// the refresh timer. Separate from [`Self::quarantined`] on purpose: a
     /// pause is a decision somebody made, not a fault `/health/ready`
     /// should report.
-    paused: Mutex<BTreeMap<String, crate::pause::PauseRecord>>,
+    paused: Mutex<BTreeMap<String, crate::pause_state::PauseRecord>>,
     /// What a paused tenant answers, per reason: the app developer's setting.
-    pause_answers: Mutex<crate::pause::PauseAnswers>,
+    pause_answers: Mutex<crate::pause_state::PauseAnswers>,
     /// `(space, version, pin epoch)` whose database passed the shape
     /// fingerprint on this node (§1.4 step 6). Asked once per pin: every
     /// pin move raises the epoch, a restore's and a move's close among
@@ -459,7 +459,7 @@ impl Spaces {
             refusals: Mutex::new(BTreeMap::new()),
             checks: AtomicUsize::new(0),
             paused: Mutex::new(BTreeMap::new()),
-            pause_answers: Mutex::new(crate::pause::PauseAnswers::default()),
+            pause_answers: Mutex::new(crate::pause_state::PauseAnswers::default()),
             fits: Mutex::new(HashSet::new()),
             kept: Mutex::new(HashSet::new()),
             ahead: Mutex::new(HashMap::new()),
@@ -516,7 +516,7 @@ impl Spaces {
     }
 
     /// Whether this tenant is paused, and how. `None` serves.
-    pub fn paused_record(&self, space: &str) -> Option<crate::pause::PauseRecord> {
+    pub fn paused_record(&self, space: &str) -> Option<crate::pause_state::PauseRecord> {
         self.paused
             .lock()
             .expect("pause register is not poisoned")
@@ -525,7 +525,7 @@ impl Spaces {
     }
 
     /// What a paused tenant answers, per reason.
-    pub fn pause_answers(&self) -> crate::pause::PauseAnswers {
+    pub fn pause_answers(&self) -> crate::pause_state::PauseAnswers {
         self.pause_answers
             .lock()
             .expect("pause answers are not poisoned")
@@ -533,7 +533,7 @@ impl Spaces {
     }
 
     /// Set what a paused tenant answers, at boot.
-    pub fn set_pause_answers(&self, answers: crate::pause::PauseAnswers) {
+    pub fn set_pause_answers(&self, answers: crate::pause_state::PauseAnswers) {
         *self
             .pause_answers
             .lock()
@@ -541,7 +541,7 @@ impl Spaces {
     }
 
     /// Hold a tenant paused on this replica.
-    pub fn hold_paused(&self, record: crate::pause::PauseRecord) {
+    pub fn hold_paused(&self, record: crate::pause_state::PauseRecord) {
         self.paused
             .lock()
             .expect("pause register is not poisoned")
@@ -558,7 +558,7 @@ impl Spaces {
 
     /// Replace the whole register with what the registry says now, so a
     /// resume another replica made is lifted here as well as a pause.
-    pub fn replace_paused(&self, records: Vec<crate::pause::PauseRecord>) {
+    pub fn replace_paused(&self, records: Vec<crate::pause_state::PauseRecord>) {
         let mut held = self.paused.lock().expect("pause register is not poisoned");
         held.clear();
         for r in records {

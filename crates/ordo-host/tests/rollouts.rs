@@ -645,6 +645,7 @@ async fn a_failed_batch_pauses_and_an_unreachable_database_waits() {
     // console's Rollouts screen calls), recorded as `rollout-resumed`.
     let resumed = deploy_ops::execute(
         &ops,
+        None,
         deploy_ops::ROLLOUT_RESUME,
         "home",
         &BoundParams(serde_json::Map::new()),
@@ -899,7 +900,7 @@ async fn the_backfill_settings_are_stored_and_a_step_runs_with_them() {
     let run = |name: &'static str, v: serde_json::Value| {
         let ops = &ops;
         let b = BoundParams(v.as_object().unwrap().clone());
-        async move { deploy_ops::execute(ops, name, "home", &b, "sys:updater").await }
+        async move { deploy_ops::execute(ops, None, name, "home", &b, "sys:updater").await }
     };
     let defaults = ops.step_context().await.expect("reads").settings;
     assert_eq!(defaults, ordo_host::backfill::BackfillSettings::default());
@@ -1003,7 +1004,7 @@ async fn the_door_starts_reads_and_controls_a_rollout() {
     let run = |name: &'static str, space: &'static str, v: serde_json::Value| {
         let ops = &ops;
         let b = BoundParams(v.as_object().unwrap().clone());
-        async move { deploy_ops::execute(ops, name, space, &b, "sys:updater").await }
+        async move { deploy_ops::execute(ops, None, name, space, &b, "sys:updater").await }
     };
     let set = run(
         deploy_ops::SET_VERSION_SETTING,
@@ -1160,6 +1161,7 @@ async fn retry_reopens_a_refused_move() {
     let (ops, stream) = shared_ops(&pool);
     let done = deploy_ops::execute(
         &ops,
+        None,
         deploy_ops::ROLLOUT_RETRY,
         "home",
         &BoundParams(

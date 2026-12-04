@@ -156,7 +156,7 @@ async fn the_door_lists_and_registers_environments() {
     let run = |name: &'static str, space: &'static str, v: serde_json::Value| {
         let ops = &ops;
         let b = BoundParams(v.as_object().unwrap().clone());
-        async move { deploy_ops::execute(ops, name, space, &b, OWNER).await }
+        async move { deploy_ops::execute(ops, None, name, space, &b, OWNER).await }
     };
 
     // A deployment as it was: production, nothing done.

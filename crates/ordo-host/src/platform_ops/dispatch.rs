@@ -31,7 +31,9 @@ impl PlatformOps {
             && !crate::branches::OPS.contains(&name)
         {
             return match self.apply_ops() {
-                Ok(ops) => crate::deploy_ops::execute_boxed(ops, name, space, bound, caller),
+                Ok(ops) => {
+                    crate::deploy_ops::execute_boxed(ops, self.peers(), name, space, bound, caller)
+                }
                 Err(e) => Box::pin(async move { Err(e) }),
             };
         }
@@ -97,6 +99,7 @@ impl PlatformOps {
             crate::apply_op::APPLY if crate::branches::names_branch(bound) => {
                 let out = crate::branches::apply_op(
                     self.apply_ops()?,
+                    self.peers(),
                     self.tenant_ops()?,
                     space,
                     bound,
@@ -107,7 +110,7 @@ impl PlatformOps {
                 out
             }
             crate::apply_op::APPLY => {
-                crate::apply_op::apply(self.apply_ops()?, space, bound, caller).await
+                crate::apply_op::apply(self.apply_ops()?, self.peers(), space, bound, caller).await
             }
             name if crate::peer_ops::OPS.contains(&name) => {
                 wired(&self.peer, "the ops between deployments", "for them")?
@@ -128,13 +131,20 @@ impl PlatformOps {
                 out
             }
             name if crate::deploy_ops::OPS.contains(&name) => {
-                crate::deploy_ops::execute_boxed(self.apply_ops()?, name, space, bound, caller)
-                    .await
+                crate::deploy_ops::execute_boxed(
+                    self.apply_ops()?,
+                    self.peers(),
+                    name,
+                    space,
+                    bound,
+                    caller,
+                )
+                .await
             }
             name if crate::clones::OPS.contains(&name) => {
                 self.refresh_input_caps().await;
                 wired(&self.clones, "the clone ops", "for them")?
-                    .execute(name, space, bound, caller)
+                    .execute(self.peers(), name, space, bound, caller)
                     .await
             }
             name if crate::rehearsals::OPS.contains(&name) => {

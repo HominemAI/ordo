@@ -71,6 +71,7 @@ pub mod mail;
 mod member_access;
 pub mod own_download;
 pub mod pause;
+pub mod pause_state;
 pub mod peer_door;
 pub mod peer_ops;
 pub mod platform_ops;
@@ -84,7 +85,6 @@ mod refine_call;
 pub mod registrations;
 pub mod release_check;
 pub mod release_ops;
-pub mod replay;
 pub mod routines;
 pub mod runtime;
 pub mod secrets;
@@ -158,6 +158,10 @@ pub use ordo_peer::{consumer_grants, peer_client, peer_key, peer_reads, peer_set
 // "Security stream"); the old paths stay so no caller changes.
 // `tightened` stays here: it builds the boot's refusal.
 pub use ordo_secstream::{attest, attest_ops, attestdrain, boot_record, secdrain, security_record};
+
+// The durable replay cache is part of `ordo-exec`, with op writes (owner,
+// 2026-12-04); the old path stays so no caller changes.
+pub use ordo_exec::replay_cache as replay;
 
 pub use ordo_evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,
@@ -234,9 +238,10 @@ pub use executor::{
     FixtureExecutor,
 };
 pub use member_access::MemberAccess;
+pub use ordo_api::op_store_unavailable;
 pub(crate) use ordo_evolution::catalog::collect_entities;
 pub use ordo_evolution::catalog::{catalog, catalog_for, catalog_prose, interface_for};
-pub use ordo_signin::store_failure::{op_store_unavailable, Faulty};
+pub use ordo_fault::Faulty;
 
 // Modules name the program type as `crate::Fixture`.
 use ordo_conformance::Fixture;

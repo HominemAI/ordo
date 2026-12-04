@@ -649,6 +649,7 @@ impl CloneOps {
     /// Run one clone op. Bound to the deployment's own space.
     pub async fn execute(
         &self,
+        peers: Option<&crate::peer_client::PeerClient>,
         name: &str,
         space: &str,
         bound: &BoundParams,
@@ -737,7 +738,7 @@ impl CloneOps {
                         token: text(bound, "fromToken").unwrap_or_default(),
                         name: text(bound, "name"),
                         reason,
-                        peers: crate::peer_client::of(ops),
+                        peers,
                     },
                     caller,
                     now,

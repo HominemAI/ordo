@@ -164,7 +164,7 @@ async fn door(
     v: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let b = BoundParams(v.as_object().expect("an object").clone());
-    deploy_ops::execute(ops, name, "home", &b, "sys:updater")
+    deploy_ops::execute(ops, None, name, "home", &b, "sys:updater")
         .await
         .map(|r| r.rows[0].clone())
         .map_err(|e| e.message)

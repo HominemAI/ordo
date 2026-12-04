@@ -1,5 +1,5 @@
 //! D2: the door's deny sites already carry the space the request bound
-//! (`crates/ordo-host/src/lib.rs`'s `check` and `token_gate`, `:1192`,
+//! (`crates/ordo-host/src/access.rs`'s `check` and `token_gate`, `:1192`,
 //! `:1241`, `:1270`): `self.stream.deny(Some(&cspace), ...)` was already
 //! there. What dropped the space was `Recorder::observe` (D1b, fixed in
 //! `ordo-secevent`), so these three call sites needed **no change** to

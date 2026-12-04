@@ -163,7 +163,7 @@ const TWIN: &str = "spc_twin_t4";
 const TWIN_OWNER: &str = "mem_twin_t4_owner";
 /// A second member of the twin, role `viewer` — the door-level denial the
 /// security-event assertion needs. `engine_from_members`
-/// (`ordo-host/src/lib.rs`) never grants a write op to `Role::Viewer`, so a
+/// (`ordo-host/src/engine.rs`) never grants a write op to `Role::Viewer`, so a
 /// viewer attempting one is refused by [`ordo_identity::AccessEngine::check`]
 /// itself, which is what `IdentityAccess::check` records denials from. An
 /// entity guard's own refusal (`access_guard`) would not do: it is raised by

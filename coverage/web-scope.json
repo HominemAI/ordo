@@ -11,7 +11,8 @@
       "downstream": [
         "crates/ordo-api/src/bind.rs",
         "crates/ordo-api/src/refine.rs",
-        "crates/ordo-host/src/lib.rs"
+        "crates/ordo-host/src/access.rs",
+        "crates/ordo-host/src/executor.rs"
       ],
       "profile": "Runtime registration must be reconciled per enabled stack profile"
     },
@@ -38,7 +39,8 @@
       "downstream": [
         "crates/ordo-api/src/bind.rs",
         "crates/ordo-api/src/refine.rs",
-        "crates/ordo-host/src/lib.rs"
+        "crates/ordo-host/src/access.rs",
+        "crates/ordo-host/src/executor.rs"
       ],
       "profile": "Runtime registration must be reconciled per enabled stack profile"
     },

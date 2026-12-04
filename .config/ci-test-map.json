@@ -12,6 +12,7 @@
     "teamspace_app"
   ],
   "files": {
+    "crates/ordo-host/src/access.rs": "all",
     "crates/ordo-host/src/account_removal.rs": "all",
     "crates/ordo-host/src/admission_ops.rs": "all",
     "crates/ordo-host/src/apply_op.rs": "all",
@@ -116,6 +117,7 @@
     "crates/ordo-host/src/blob.rs": "all",
     "crates/ordo-host/src/branch_ops.rs": "all",
     "crates/ordo-host/src/bucket_ops.rs": "all",
+    "crates/ordo-host/src/catalog.rs": "all",
     "crates/ordo-host/src/clone_ops.rs": "all",
     "crates/ordo-host/src/consent.rs": "all",
     "crates/ordo-host/src/credential_ops.rs": "all",
@@ -141,6 +143,8 @@
       "direct_uses"
     ],
     "crates/ordo-host/src/directory.rs": "all",
+    "crates/ordo-host/src/engine.rs": "all",
+    "crates/ordo-host/src/executor.rs": "all",
     "crates/ordo-host/src/exit_ops.rs": "all",
     "crates/ordo-host/src/fleet.rs": [
       "apply_everywhere",
@@ -208,6 +212,7 @@
     "crates/ordo-host/src/link_password.rs": "all",
     "crates/ordo-host/src/mail.rs": "all",
     "crates/ordo-host/src/main.rs": "all",
+    "crates/ordo-host/src/member_access.rs": "all",
     "crates/ordo-host/src/member_ops.rs": "all",
     "crates/ordo-host/src/own_download.rs": [
       "marketing_site_app",

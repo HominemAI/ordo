@@ -31,7 +31,7 @@
 //!   `ORDO_CONSUMER_<NAME>_CLIENT` that ties the name to a consumer.
 //! - [`store`] the expanded lists with the version, in [`TABLE`].
 //!
-//! The door enforces the stored lists ([`crate::peer_door`], step G3). An
+//! The door enforces the stored lists (`peer_door` in the host, step G3). An
 //! unset setting is a warning here: the apply goes on, and the door refuses
 //! the calls that grant would cover, naming the setting.
 
@@ -360,7 +360,7 @@ pub struct GrantReport {
 }
 
 impl GrantReport {
-    /// The refusal lines, for [`crate::apply_op::ApplyRefused::Grant`].
+    /// The refusal lines, for the host's `apply_op::ApplyRefused::Grant`.
     pub fn refusal_lines(&self) -> Vec<String> {
         self.refusals.iter().map(|r| r.text.clone()).collect()
     }
@@ -594,10 +594,10 @@ pub async fn plan_with(
     // §4, step G4): each op a consumer recorded it calls that these grants
     // no longer open to it, named before the apply. Warned, not refused.
     if report.refusals.is_empty() {
-        let uses = crate::peer_ops::recorded(pool)
+        let uses = crate::peer_uses::recorded(pool)
             .await
             .map_err(|e| format!("the consumers' recorded uses could not be read: {e}"))?;
-        report.notes.extend(crate::peer_ops::breaks(
+        report.notes.extend(crate::peer_uses::breaks(
             &report.expanded,
             &serving,
             &ops,

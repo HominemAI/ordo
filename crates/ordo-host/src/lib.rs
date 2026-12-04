@@ -92,6 +92,8 @@ pub mod peer_door;
 pub mod peer_key;
 pub mod peer_ops;
 pub mod peer_reads;
+pub mod peer_settings;
+pub mod peer_uses;
 pub mod people_ops;
 pub mod pin_stream;
 pub mod platform_ops;

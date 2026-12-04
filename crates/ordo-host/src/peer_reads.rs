@@ -88,12 +88,13 @@ impl DoorReads {
     /// The person's id at the identity service, from their sign-in link
     /// here through the connection to the service.
     async fn subject(&self, pool: &Pool, member: &str) -> Result<String, PeerReadFail> {
-        let settings = crate::peer_door::PeerSettings::from_vars(&*self.var).map_err(|why| {
-            PeerReadFail::refused(format!(
+        let settings =
+            crate::peer_settings::PeerSettings::from_vars(&*self.var).map_err(|why| {
+                PeerReadFail::refused(format!(
                 "a peer read for a person needs this deployment's sign-in connection to Ordo's \
                  identity service: {why}"
             ))
-        })?;
+            })?;
         let prefix = format!("oidc:{}:", settings.connection);
         let busy = |e: ordo_exec::PoolError| PeerReadFail {
             code: if e.is_busy() {

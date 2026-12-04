@@ -426,7 +426,7 @@ impl ServiceSettings {
             })?;
         // The issuer of the sign-in connection to the service, when there is
         // one; the service's origin otherwise.
-        let issuer = crate::peer_door::PeerSettings::from_vars(var)
+        let issuer = crate::peer_settings::PeerSettings::from_vars(var)
             .ok()
             .map(|s| s.issuer)
             .filter(|i| !i.is_empty())
@@ -1111,7 +1111,7 @@ impl PeerClient {
         let v = self
             .call(
                 peer,
-                crate::peer_ops::GRANT,
+                crate::peer_uses::GRANT,
                 Method::Read,
                 &json!({}),
                 Acting::AsItself,
@@ -1141,7 +1141,7 @@ impl PeerClient {
     ) -> Result<(), PeerClientError> {
         self.call(
             peer,
-            crate::peer_ops::RECORD_USE,
+            crate::peer_uses::RECORD_USE,
             Method::Write,
             &json!({ "version": version, "ops": serde_json::to_string(ops).unwrap_or_default() }),
             Acting::AsItself,

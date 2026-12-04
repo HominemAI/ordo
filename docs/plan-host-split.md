@@ -306,11 +306,10 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
 **What the owner and Claude settled in conversation, and what is next:**
 
 1. `apply_op` is not moved into evolution whole, and gets no interface
-   over its 23 parts. It holds 3 things: the deployment's change lock
-   (`ApplyLock`, used by 6 evolution files), the context every deployment
-   op is given (`ApplyOps`, 8 files), and the apply sequence itself. The
-   lock and the context move down into evolution, renamed for what they
-   are. Apply stays a layer above. Not built.
+   over its 23 parts. Its change lock and its ops context moved down into
+   evolution, renamed for what they are: `change_lock::ChangeLock` and
+   `deployment_ops::DeploymentOps`. Apply stays a layer above. Built
+   2026-12-03.
 2. There are 3 layers: **carry out** (execute schema steps, activate a
    version), **logistics** (apply, evolve steps, moves, rollouts: what to
    do and in what order), **operations** (what users call: `deploy_ops`,
@@ -330,11 +329,28 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    when it fails and never moves the recorded version.
    Gap 2 was proven and fixed in the same PR: every route to "active"
    calls one trade, `schema_apply::trade_kept`.
-4. Then the remaining cycles, one small PR each: `deploy` (the running
-   deployment), `tenant_ops`, `spaces`, `functions`, then the small ones
-   (`backups`, `sinks`, `reap_op`, `pause`, `release_check`,
-   `platform_ops`, `mail`). `grant_kills` names `Fixture`, `build_specs`
-   and `op_pin` from `lib.rs`; they move down first.
+4. **The cycles are gone, 2026-12-03: 12 to 0.** How each went:
+   - Plain utilities moved down: `PLATFORM_VERSION` (to
+     `deployment_ops`), `pause::roles` (to `revoked_moves`),
+     `release_check::release` (rehearsals reads `ORDO_RELEASE`), mail
+     (evolution names `ordo_mail`), `MoveOverlays` (to `dual_writes`),
+     `ApplyRefused` (to `evolution/apply_refused.rs`), `SinkScope` (to
+     `clones`), `backups.rs` whole.
+   - Operations moved up to the host, a layer above apply: `deploy_ops`
+     and `pin_stream` whole; the op halves of `branches`, `promotion`
+     and `clones` as `branch_ops.rs`, `promotion_ops.rs`,
+     `clone_ops.rs`. `lib.rs` keeps `crate::branches`, `crate::promotion`
+     and `crate::clones` as facades over both halves, so no caller
+     changed. Files inside evolution name `crate::evolution::<m>`, never
+     the facade.
+   - One interface, for live state: `deployment_ops::ServingNode` (4
+     methods), implemented by `spaces::Spaces`.
+   - One opaque slot: `DeploymentOps.peer_client` carries the host's
+     peer client without naming its type (`peer_client::{give, of}`).
+   - `rehearsals::execute` takes the context and the keys, no longer
+     `CloneOps`.
+   - The work was planned in one session and done by 6 parallel agents
+     in worktrees, each checked by clippy and `layers.mjs`, merged here.
 5. Then lift `src/evolution/` to the crate `ordo-evolution`, layer
    `service`. Then auth (about 25k lines), then `runtime.rs` and
    `platform_ops.rs`.

@@ -11,7 +11,6 @@ pub mod consent;
 pub mod console_key_ops;
 pub mod credential_ops;
 pub mod identity_ops;
-pub mod identity_removal;
 pub mod invite_ops;
 pub mod member_ops;
 pub mod people_ops;

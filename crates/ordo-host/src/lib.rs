@@ -79,7 +79,7 @@ pub mod public;
 pub mod quotas;
 pub mod reap_op;
 mod refine_call;
-pub mod registrations;
+pub mod registrations_ops;
 pub mod release_check;
 pub mod release_ops;
 pub mod routines;
@@ -94,11 +94,9 @@ pub mod share_ops;
 pub mod signin_ops;
 pub mod sinks;
 pub mod supervisor;
-pub mod tenant_erased;
+pub mod tenant_erased_ops;
 pub mod tenant_forward;
-pub mod tenant_identities;
 pub mod tenant_ops;
-pub mod tenant_origins;
 pub mod tenant_setup;
 pub mod tenant_touches;
 pub mod tightened;
@@ -109,9 +107,8 @@ pub mod workers;
 // changes.
 pub use evolution_ops::{apply_op, branch_ops, clone_ops, deploy_ops, pin_stream, promotion_ops};
 pub use signin_ops::{
-    admission_ops, consent, console_key_ops, credential_ops, identity_ops, identity_removal,
-    invite_ops, member_ops, people_ops, profile_ops, recovery_hold, self_serve_ops,
-    tenant_provider_ops,
+    admission_ops, consent, console_key_ops, credential_ops, identity_ops, invite_ops, member_ops,
+    people_ops, profile_ops, recovery_hold, self_serve_ops, tenant_provider_ops,
 };
 
 /// Recovery: the lower half in sign-in, and the door's reader of roles,
@@ -125,9 +122,10 @@ pub mod recovery {
 // old paths stay so no caller changes.
 pub use ordo_signin::{
     access_template, ceremonies, contact_email, credentials, email_code, enrolment, federation,
-    guess_limits, identity_keys, layered_limits, oidc, passkeys, pgsync, principal_directory,
-    recovery_codes, recovery_settings, renewal, second_factor_store, second_factors,
-    security_level, session_policy, sessions, store_failure, tickets,
+    guess_limits, identity_keys, identity_removal, layered_limits, oidc, passkeys, pgsync,
+    principal_directory, recovery_codes, recovery_settings, renewal, second_factor_store,
+    second_factors, security_level, session_policy, sessions, store_failure, tenant_identities,
+    tenant_origins, tickets,
 };
 
 // Evolution is the crate `ordo-evolution` (plan-host-split.md,
@@ -198,6 +196,22 @@ pub mod self_serve {
 pub mod tenant_providers {
     pub use crate::tenant_provider_ops::*;
     pub use ordo_signin::tenant_providers::*;
+}
+
+/// The registration sweep: the sweep and identity removal in sign-in, the
+/// supervised worker in the host (`registrations_ops`). One path for both,
+/// so no caller changes.
+pub mod registrations {
+    pub use crate::registrations_ops::*;
+    pub use ordo_signin::registrations::*;
+}
+
+/// A deleted tenant's database: its end in evolution, beside the tenant
+/// registry, the retrying worker in the host (`tenant_erased_ops`). One
+/// path for both, so no caller changes.
+pub mod tenant_erased {
+    pub use crate::tenant_erased_ops::*;
+    pub use ordo_evolution::tenant_erased::*;
 }
 
 /// The branches: the record in evolution, the ops in the host

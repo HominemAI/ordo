@@ -120,7 +120,7 @@ pub const SIGNEDIN_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$signedin" (
 
 /// Every statement that makes the directory's tables, in order. The shape
 /// gate's shadow takes them too when a program reads a peer
-/// (`crate::shape`), since `$caller` there joins `$authenticator`.
+/// (`ordo_host::shape`), since `$caller` there joins `$authenticator`.
 pub fn directory_ddl() -> impl Iterator<Item = &'static str> {
     [PRINCIPAL_DDL, PRINCIPAL_DELETED_DDL, AUTHENTICATOR_DDL]
         .into_iter()

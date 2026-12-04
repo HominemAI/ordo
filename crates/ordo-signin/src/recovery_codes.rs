@@ -391,7 +391,6 @@ impl CodeStore for PgCodeStore {
 
 /// Why a code did not redeem.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CodeError {
     /// Not a code, not one this deployment issued, or already used. One
     /// answer, so a caller learns nothing about which strings were real.

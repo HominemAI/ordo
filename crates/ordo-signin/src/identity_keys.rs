@@ -390,7 +390,7 @@ enum Backend {
 pub struct IdentityKeyStore(Arc<Backend>);
 
 fn fault(e: ordo_exec::PoolError) -> StoreFault {
-    crate::signin::store_failure::pool_fault(
+    crate::store_failure::pool_fault(
         e,
         "the identity service's keys could not be read or written",
     )

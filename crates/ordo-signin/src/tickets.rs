@@ -188,7 +188,6 @@ pub struct Redeemed {
 
 /// Why a redemption did not yield a ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum TicketError {
     /// Unknown, expired, already redeemed or malformed. One answer.
     Refused,

@@ -235,7 +235,7 @@ pub struct SpentInvitation {
 /// names nobody. A newcomer has no principal yet, so the holder is the empty
 /// id, which no named ticket matches and every unnamed one does. The store
 /// applies it in the same statement that spends the ticket.
-pub(crate) fn newcomer_want(space: &str) -> Want<'_> {
+pub fn newcomer_want(space: &str) -> Want<'_> {
     Want {
         purpose: Some(Purpose::Invitation),
         space: Some(space),
@@ -243,7 +243,7 @@ pub(crate) fn newcomer_want(space: &str) -> Want<'_> {
     }
 }
 
-pub(crate) fn render_providers(rules: &[ProviderRule]) -> String {
+pub fn render_providers(rules: &[ProviderRule]) -> String {
     rules
         .iter()
         .map(|r| match &r.domain {
@@ -316,10 +316,10 @@ pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
 /// deployment's record about a tenant and not one of the tenant's rows.
 #[derive(Clone)]
 pub struct PolicyStore {
-    pub(crate) pool: Pool,
+    pub pool: Pool,
     /// The tenants' second-step levels the door and the sign-in gate read, and
     /// the deployment's setting a tenant's choice is checked against.
-    pub(crate) levels: Option<Arc<SecondStepLevels>>,
+    pub levels: Option<Arc<SecondStepLevels>>,
 }
 
 impl PolicyStore {
@@ -346,10 +346,7 @@ impl PolicyStore {
             ))
             .await
             .map_err(|e| {
-                crate::signin::store_failure::pool_fault(
-                    e,
-                    "the admission policy could not be read",
-                )
+                crate::store_failure::pool_fault(e, "the admission policy could not be read")
             })?;
         let Some(r) = rows.first() else {
             return Ok(Policy::default());
@@ -398,7 +395,7 @@ impl PolicyStore {
             ))
             .await
             .map(|_| ())
-            .map_err(|e| crate::signin::store_failure::pool_fault(e, "the admission policy could not be written"))
+            .map_err(|e| crate::store_failure::pool_fault(e, "the admission policy could not be written"))
     }
 }
 
@@ -468,7 +465,7 @@ pub async fn load_presence_from(
     let rows = pool
         .rows(r#"SELECT "space", "presence_from" FROM "$admissionpolicy" WHERE "presence_from" <> ''"#)
         .await
-        .map_err(|e| crate::signin::store_failure::pool_fault(e, "the tenants' accepted two-step claims could not be read"))?;
+        .map_err(|e| crate::store_failure::pool_fault(e, "the tenants' accepted two-step claims could not be read"))?;
     let mut fresh = std::collections::BTreeMap::new();
     for r in &rows {
         let (Some(Some(space)), Some(Some(list))) = (r.first(), r.get(1)) else {

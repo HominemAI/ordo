@@ -568,7 +568,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.recoverMember",
         Write {
             act: "opened",
-            src: "ordo-host/src/signin/recovery.rs",
+            src: "ordo-signin/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -576,7 +576,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.approveMemberRecovery",
         Write {
             act: "approved",
-            src: "ordo-host/src/signin/recovery.rs",
+            src: "ordo-signin/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -594,7 +594,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.space.succeedOwner",
         Write {
             act: "owner-succeeded",
-            src: "ordo-host/src/signin/recovery.rs",
+            src: "ordo-signin/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),
@@ -602,7 +602,7 @@ const CALLS: &[(&str, Rule)] = &[
         "std.identity.resolveObjection",
         Write {
             act: "objection-resolved",
-            src: "ordo-host/src/signin/recovery.rs",
+            src: "ordo-signin/src/recovery.rs",
             test: "recovery_ops.rs",
         },
     ),

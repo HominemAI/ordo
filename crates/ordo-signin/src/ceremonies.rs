@@ -16,7 +16,7 @@
 //! # The sweep
 //!
 //! An expired row answers nothing whether or not anything has deleted it.
-//! The sweep ([`crate::workers::CeremonySweep`], every minute) exists so the
+//! The sweep (`ordo_host::workers::CeremonySweep`, every minute) exists so the
 //! table does not grow with every abandoned page load.
 
 use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError, TextRow};

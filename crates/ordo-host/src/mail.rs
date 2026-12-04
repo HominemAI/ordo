@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 pub use ordo_mail::*;
 
-use crate::passkeys::scrub;
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
+use ordo_exec::sync_pg::scrub;
 
 /// The `mail.send` worker: [`run_pass`] on the supervisor's tick.
 pub struct MailSend {

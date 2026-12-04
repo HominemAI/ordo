@@ -98,13 +98,13 @@ pub mod spaces;
 pub mod tenant;
 
 /// The store failure type and its fault mapping live in sign-in
-/// (`signin/store_failure.rs`), below the app; this path stays so no caller
-/// changes.
+/// (`ordo-signin/src/store_failure.rs`), below the app; this path stays so
+/// no caller changes.
 pub mod store_failure {
-    pub use crate::signin::store_failure::*;
+    pub use ordo_signin::store_failure::*;
 }
 
-pub use crate::signin::store_failure::StoreFailure;
+pub use ordo_signin::store_failure::StoreFailure;
 
 /// Extracted rather than taking the whole [`PlatformState`], so these two
 /// routes depend on the one thing they use. It also means a deployment can

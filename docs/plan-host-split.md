@@ -853,6 +853,48 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
    - `catalog` moved down to `ordo-evolution` beside `op_catalog`. It named
      only `manifests`. `collect_entities` became `pub` there; the host
      re-exports it `pub(crate)` and the four public items at the root.
+11. `assemble_program` is a list of stages, moves only (2026-12-04). It
+    was one function of 2,147 lines; it is 305, and calls 50 private
+    stages in `runtime/assemble.rs` in the order the code ran.
+    - Stages in call order, with lines: `install_policies` 19,
+      `open_pools` 94, `open_custody` 41, `read_node_settings` 66,
+      `record_release_and_connections` 54, `load_program` 123,
+      `spawn_release_check` 13, `route_spaces` 51,
+      `provision_system_space` 18, `check_blob_need` 19,
+      `open_door_tables` 29, `record_deployment_owners` 26,
+      `take_signin_secrets` 27, `open_signin` 109 (it calls
+      `ensure_signin_tables` 41, `open_signin_stores` 53,
+      `register_providers` 157, `admit_guests` 31, `contact_emails` 64,
+      `wire_console_keys` 33), `start_security_drain` 64,
+      `build_access` 72, `wire_identity_service` 65, `connect_bus` 28,
+      `read_blob_switches` 27, `attestation` 20, `mount_blobs` 137,
+      `share_acl` 19, `load_tenant_origins` 24, `proxy_pacer` 25,
+      `open_secrets` 22, `member_wiring` 67, `split_platform_ops` 42,
+      `wire_peer_ops` 56, `wire_tenant_providers` 48,
+      `choose_quota_gate` 14, `read_public_path` 25, `watch_external` 73,
+      `dispatch_executor` 36, `platform_state` 52, `wire_signin_routes`
+      103 (it calls `wire_recovery` 115, `wire_second_factors` 49),
+      `track_node` 32, `routine_wiring` 28, `own_download` 18,
+      `prepare_functions` 47, `auth_label` 19, `passkey_label` 20,
+      `build_functions` 45.
+    - Two context structs: `Boot` (the pools, metrics, keys, recorder,
+      tenant credentials, deployment, spaces, second-step levels) and
+      `Wired` (`Boot` plus the access engine, home space, replica and the
+      recovery and redeem handles). References only.
+    - Left inline: taking `cfg` apart (a partial move, so no stage after
+      it can take `&cfg`); the `PlatformWiring`, `ApiState` and `Runtime`
+      literals (about 100 lines between them, one field per local); the
+      boot reconciliation call with its comment; the bus, census and mail
+      table lines. `member_wiring`, `dispatch_executor` and
+      `build_functions` are called inside those literals, at the field
+      they built, so evaluation order is unchanged.
+    - `register_providers` (157 lines) is one `match` over the methods;
+      splitting the arms would split one loop.
+    - Checked: the sorted 12-character string list is identical; the
+      sequence of 204 side-effect lines (prints, spawns, table creations,
+      opens, refusals, `set`/`wire_` calls), read with each stage expanded
+      at its call, matches the old function's source order. `.clone()`
+      count is 282 before and after.
 
 **CI, still owed:** the owner makes `test (rest 2)` a required check
 (a ruleset change); coverage floors, `ordo-mail` included, are measured

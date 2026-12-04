@@ -9,7 +9,7 @@ use ordo_api::{
     ParamTy, ReplayLease,
 };
 use ordo_conformance::Pg;
-use ordo_signin::store_failure::Faulty;
+use ordo_fault::Faulty;
 
 #[cfg(doc)]
 use crate::deploy;

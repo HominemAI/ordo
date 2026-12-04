@@ -332,48 +332,10 @@ pub fn exec_unavailable(e: impl IntoFault) -> ordo_api::ExecError {
     ordo_api::ExecError::from(e.fault())
 }
 
-/// A failure that knows its [`ordo_fault::FaultClass`], so an op that meets
-/// it answers by type: a busy one is `server_busy`, anything else the op's
-/// own class ([`ExecError::of_fault`]). A sentence knows no class, so it is
-/// broken. The door never reads the words to find a busy pool (fix order
-/// step 6, `docs/audit-service-interfaces.md`).
-pub trait Faulty: std::fmt::Display {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        ordo_fault::FaultClass::Broken
-    }
-}
-
-impl Faulty for ordo_exec::PoolError {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.class()
-    }
-}
-
-impl Faulty for ordo_identity::StoreFault {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.class()
-    }
-}
-
-impl Faulty for ordo_exec::ExecFail {
-    fn fault_class(&self) -> ordo_fault::FaultClass {
-        self.pool_error()
-            .map_or(ordo_fault::FaultClass::Broken, ordo_exec::PoolError::class)
-    }
-}
-
-impl Faulty for String {}
-impl Faulty for &str {}
-
-/// A store that did not answer an op: `server_busy` when it was busy,
-/// `space_unavailable` with its sentence otherwise.
-pub fn op_store_unavailable(e: impl Faulty) -> ordo_api::ExecError {
-    ordo_api::ExecError::of_fault(
-        e.fault_class(),
-        ordo_api::ErrorCode::SpaceUnavailable,
-        e.to_string(),
-    )
-}
+/// The trait and the answer moved below sign-in, where the failures they
+/// read are defined; these paths stay.
+pub use ordo_api::op_store_unavailable;
+pub use ordo_fault::Faulty;
 
 #[cfg(test)]
 mod tests {

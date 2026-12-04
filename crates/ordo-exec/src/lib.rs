@@ -35,6 +35,8 @@ pub mod undo;
 pub mod webhook;
 pub mod witness;
 
+mod faulty;
+
 pub use ordo_pool::*;
 
 pub use commandlog::CommandLogTx;

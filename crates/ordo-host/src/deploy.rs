@@ -281,7 +281,7 @@ impl Loaded {
     /// the old view and finishes on the old database) is the migration's own
     /// consistency argument, and it is not made here.
     pub fn in_space(&self, space: &str, pool: Pool) -> Arc<SpaceView> {
-        let now = crate::runtime::now_secs();
+        let now = ordo_exec::clock::now_secs();
         if let Some(v) = self
             .views
             .read()
@@ -335,7 +335,7 @@ impl Loaded {
     /// space's next request. The number evicted.
     pub fn evict_views(&self, idle_secs: u64, keep: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
-        let now = crate::runtime::now_secs();
+        let now = ordo_exec::clock::now_secs();
         let mut views = self
             .views
             .write()
@@ -451,7 +451,7 @@ impl Verified {
         // pin named it, so a pin moved away and back dropped and compiled it
         // again, its tenants answered `space_unavailable` meanwhile
         // (Reported fix, 2026-11-24). Swaps and installs stamp it again.
-        loaded.clock.installed(crate::runtime::now_secs());
+        loaded.clock.installed(ordo_exec::clock::now_secs());
         Ok(Verified(loaded))
     }
 
@@ -665,6 +665,30 @@ impl From<crate::versions::VersionRefusal> for LoadRefusal {
     }
 }
 
+/// **A test-only release flag** (§2.8, Tests). In a debug build,
+/// `ORDO_TEST_UNCOMPILABLE` names versions, comma-separated, that this
+/// build refuses to compile, as a release that changed the language under
+/// them would. A release build never reads it.
+pub const TEST_UNCOMPILABLE: &str = "ORDO_TEST_UNCOMPILABLE";
+
+/// Compile a stored version's source under this release. The one compile
+/// of a stored version: the load at boot, a version loaded beside the
+/// active one, and the release check all come through here.
+pub fn compile_stored(stored: &artifacts::Artifact) -> Result<ordo_conformance::Fixture, String> {
+    if cfg!(debug_assertions) {
+        if let Ok(named) = std::env::var(TEST_UNCOMPILABLE) {
+            if named.split(',').any(|v| v.trim() == stored.version) {
+                return Err(format!(
+                    "this release no longer accepts version `{}` ({TEST_UNCOMPILABLE}, a test \
+                     build's flag)",
+                    stored.version
+                ));
+            }
+        }
+    }
+    ordo_conformance::Fixture::from_source(&stored.source, "")
+}
+
 /// Compile a stored artifact, gate it, and hand back something swappable.
 ///
 /// Runs, in this order and for these reasons:
@@ -702,11 +726,10 @@ pub async fn verify_candidate(
     keys: Arc<dyn ordo_crypto::KeyProvider>,
     space: ordo_crypto::SpaceId,
 ) -> Result<Verified, LoadRefusal> {
-    let compiled =
-        crate::release_check::compile_stored(stored).map_err(|e| LoadRefusal::Compile {
-            version: stored.version.clone(),
-            error: e,
-        })?;
+    let compiled = compile_stored(stored).map_err(|e| LoadRefusal::Compile {
+        version: stored.version.clone(),
+        error: e,
+    })?;
     // **The places the stored amounts are held at** (25aa). A `money(p)`
     // column is `bigint` minor units whatever `p` is, so the shadow below
     // cannot see that the amounts were rescaled for another version. Once a
@@ -761,11 +784,10 @@ pub async fn load_pinned(
         )));
     };
     check_digest(pool, &stored).await?;
-    let compiled =
-        crate::release_check::compile_stored(&stored).map_err(|e| LoadRefusal::Compile {
-            version: stored.version.clone(),
-            error: e,
-        })?;
+    let compiled = compile_stored(&stored).map_err(|e| LoadRefusal::Compile {
+        version: stored.version.clone(),
+        error: e,
+    })?;
     gate_fixture(
         compiled,
         pool,
@@ -1172,6 +1194,11 @@ pub struct Deployment {
     /// artifact's. Putting it in `Loaded` would make it *look* swappable,
     /// and something that looks swappable eventually gets swapped.
     platform: Vec<OpSpec>,
+    /// The whole platform catalogue this build reserves, handed in by the
+    /// host with `platform`: its specs are the names a program may not
+    /// compile, and its manifests are where `platform`'s catalog entries
+    /// come from. Empty for a deployment that serves no platform op.
+    catalogue: PlatformCatalogue,
     /// The client that serves a peer read through its door (step G5,
     /// `ordo_exec::peer_reads`), set once at boot when any `peer` has an
     /// `ORDO_PEER_<NAME>_URL`. Unset, no read reaches another deployment.
@@ -1179,6 +1206,18 @@ pub struct Deployment {
 }
 
 pub use crate::dual_writes::MoveOverlays;
+
+/// **Every platform op this build has**, and its catalog manifests, handed
+/// to a deployment by the host that defines them (`platform_ops::catalogue`
+/// in the host). A deployment serving fewer platform ops than this still
+/// reserves all of their names; see [`Deployment::boot_serving`].
+#[derive(Debug, Clone, Default)]
+pub struct PlatformCatalogue {
+    /// Every platform op spec; their names are reserved.
+    pub specs: Vec<OpSpec>,
+    /// The catalog manifest of each, sorted by name.
+    pub manifests: Vec<(String, Value)>,
+}
 
 /// The pins a node holds. See [`Deployment`]'s `pins`.
 #[derive(Debug, Default, Clone)]
@@ -1245,6 +1284,7 @@ impl Deployment {
         Arc::new(Deployment {
             current: RwLock::new(Arc::new(verified.0)),
             platform: Vec::new(),
+            catalogue: PlatformCatalogue::default(),
             peer_reads: Default::default(),
             others: others_empty(),
             pins: RwLock::new(PinMap::default()),
@@ -1269,12 +1309,18 @@ impl Deployment {
     /// this"* with whatever it liked. Refused at load, like 8y's
     /// platform-entity write: a check the request path can forget is not a
     /// check.
-    pub fn boot_with_platform_ops(
+    ///
+    /// `catalogue` is every platform op this build reserves, of which
+    /// `platform` is the part served. The host's `boot_with_platform_ops`
+    /// hands in its own.
+    pub fn boot_serving(
         verified: Verified,
         platform: Vec<OpSpec>,
+        catalogue: PlatformCatalogue,
     ) -> Result<Arc<Deployment>, LoadRefusal> {
         Ok(Arc::new(Deployment {
-            platform: Self::vet_platform(&verified.0, platform)?,
+            platform: Self::vet_platform(&verified.0, platform, &catalogue.specs)?,
+            catalogue,
             peer_reads: Default::default(),
             current: RwLock::new(Arc::new(verified.0)),
             others: others_empty(),
@@ -1296,13 +1342,17 @@ impl Deployment {
     /// The collision check runs against **every** name this build reserves,
     /// not only the ones this deployment registers. A deployment that
     /// leaves the exit ops unwired (no `ORDO_EXIT_BUNDLE_DIR`) still mounts
-    /// `crate::platform_ops::PlatformExecutor`, which routes on
+    /// the host's `PlatformExecutor`, which routes on
     /// `is_platform_op` and would take a program's `std.space.delete`
     /// (derived from an entity named `space`) away from the program's
     /// executor. And a program that loads today must not start refusing the
     /// day an operator sets a variable, so the reservation cannot depend on
     /// configuration.
-    fn vet_platform(loaded: &Loaded, platform: Vec<OpSpec>) -> Result<Vec<OpSpec>, LoadRefusal> {
+    fn vet_platform(
+        loaded: &Loaded,
+        platform: Vec<OpSpec>,
+        reserved: &[OpSpec],
+    ) -> Result<Vec<OpSpec>, LoadRefusal> {
         for spec in &platform {
             // Platform ops face `OpSpec::validate` like any other — a
             // `$`-prefixed parameter is exactly as dangerous when the
@@ -1312,7 +1362,7 @@ impl Deployment {
                 error,
             })?;
         }
-        Self::vet_names(loaded, &platform)?;
+        Self::vet_names(loaded, &platform, reserved)?;
         Ok(platform)
     }
 
@@ -1324,8 +1374,11 @@ impl Deployment {
 
     /// The reserved-name half of [`Deployment::vet_platform`], which a swap
     /// repeats against the incoming version.
-    fn vet_names(loaded: &Loaded, platform: &[OpSpec]) -> Result<(), LoadRefusal> {
-        let reserved = crate::platform_ops::specs();
+    fn vet_names(
+        loaded: &Loaded,
+        platform: &[OpSpec],
+        reserved: &[OpSpec],
+    ) -> Result<(), LoadRefusal> {
         for name in reserved
             .iter()
             .map(|s| &s.name)
@@ -1374,7 +1427,9 @@ impl Deployment {
         pool: Pool,
         keys: Arc<dyn ordo_crypto::KeyProvider>,
     ) -> Result<Arc<Deployment>, LoadRefusal> {
-        Deployment::empty_with_platform_ops(space, pool, keys, Vec::new())
+        // No program and no platform op: nothing can collide, so no
+        // catalogue is needed to vet against.
+        Deployment::empty_serving(space, pool, keys, Vec::new(), PlatformCatalogue::default())
     }
 
     /// [`Deployment::empty`], serving these platform ops. The binary boots
@@ -1382,11 +1437,15 @@ impl Deployment {
     /// `ordo apply` swaps a program in beside platform ops that were
     /// already there: `swap` replaces the `Loaded` and never touches the
     /// platform list.
-    pub fn empty_with_platform_ops(
+    ///
+    /// `catalogue` is as for [`Deployment::boot_serving`]; the host's
+    /// `empty_with_platform_ops` hands in its own.
+    pub fn empty_serving(
         space: ordo_crypto::SpaceId,
         pool: Pool,
         keys: Arc<dyn ordo_crypto::KeyProvider>,
         platform: Vec<OpSpec>,
+        catalogue: PlatformCatalogue,
     ) -> Result<Arc<Deployment>, LoadRefusal> {
         let mut fixture = Fixture::from_source("", "").map_err(|error| LoadRefusal::Compile {
             version: "(none)".into(),
@@ -1415,10 +1474,11 @@ impl Deployment {
         };
         // Vetted like a boot's, so a malformed platform spec is refused
         // here too; no program means no name to collide with.
-        let platform = Self::vet_platform(&loaded, platform)?;
+        let platform = Self::vet_platform(&loaded, platform, &catalogue.specs)?;
         Ok(Arc::new(Deployment {
             current: RwLock::new(Arc::new(loaded)),
             platform,
+            catalogue,
             peer_reads: Default::default(),
             others: others_empty(),
             pins: RwLock::new(PinMap::default()),
@@ -1462,6 +1522,7 @@ impl Deployment {
                 clock: LoadClock::default(),
             })),
             platform: Vec::new(),
+            catalogue: PlatformCatalogue::default(),
             peer_reads: Default::default(),
             others: others_empty(),
             pins: RwLock::new(PinMap::default()),
@@ -1477,19 +1538,24 @@ impl Deployment {
     }
 
     /// [`Deployment::pinned`] plus platform ops, with the same collision
-    /// refusal [`Deployment::boot_with_platform_ops`] applies. In-process
+    /// refusal [`Deployment::boot_serving`] applies. In-process
     /// doors and test harnesses stand up `std.space.*` through this.
-    pub fn pinned_with_platform_ops(
+    ///
+    /// `catalogue` is as for [`Deployment::boot_serving`]; the host's
+    /// `pinned_with_platform_ops` hands in its own.
+    pub fn pinned_serving(
         version: impl Into<String>,
         fixture: Arc<Fixture>,
         exec: ordo_exec::Executor,
         platform: Vec<OpSpec>,
+        catalogue: PlatformCatalogue,
     ) -> Result<Arc<Deployment>, LoadRefusal> {
         let d = Deployment::pinned(version, fixture, exec);
-        let platform = Deployment::vet_platform(&d.current(), platform)?;
+        let platform = Deployment::vet_platform(&d.current(), platform, &catalogue.specs)?;
         Ok(Arc::new(Deployment {
             current: RwLock::new(d.current()),
             platform,
+            catalogue,
             peer_reads: Default::default(),
             others: others_empty(),
             pins: RwLock::new(PinMap::default()),
@@ -1530,9 +1596,11 @@ impl Deployment {
     fn manifests_of(&self, loaded: &Loaded) -> Vec<(String, Value)> {
         let mut out = loaded.manifests.as_ref().clone();
         out.extend(
-            crate::platform_ops::manifests()
-                .into_iter()
-                .filter(|(name, _)| self.platform.iter().any(|s| s.name == *name)),
+            self.catalogue
+                .manifests
+                .iter()
+                .filter(|(name, _)| self.platform.iter().any(|s| s.name == *name))
+                .cloned(),
         );
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -1573,7 +1641,7 @@ impl Deployment {
     /// not read this deployment: it runs under the lock.
     pub fn swap_then(&self, next: Verified, installed: impl FnOnce(&Loaded)) -> Swapped {
         if !self.platform.is_empty() {
-            if let Err(refusal) = Self::vet_names(&next.0, &self.platform) {
+            if let Err(refusal) = Self::vet_names(&next.0, &self.platform, &self.catalogue.specs) {
                 return Swapped::Refused(refusal.to_string());
             }
         }
@@ -1587,7 +1655,7 @@ impl Deployment {
         // A version a tenant was already served stays the same `Loaded`,
         // gated when it was installed.
         let incoming = others.remove(&to).unwrap_or_else(|| {
-            next.0.clock.installed(crate::runtime::now_secs());
+            next.0.clock.installed(ordo_exec::clock::now_secs());
             Arc::new(next.0)
         });
         let old = std::mem::replace(&mut *slot, incoming);
@@ -1610,7 +1678,7 @@ impl Deployment {
     /// [`Swapped::AlreadyServing`].
     pub fn install(&self, next: Verified) -> Swapped {
         if !self.platform.is_empty() {
-            if let Err(refusal) = Self::vet_names(&next.0, &self.platform) {
+            if let Err(refusal) = Self::vet_names(&next.0, &self.platform, &self.catalogue.specs) {
                 return Swapped::Refused(refusal.to_string());
             }
         }
@@ -1623,7 +1691,7 @@ impl Deployment {
             return Swapped::AlreadyServing(next.0.version.clone());
         }
         let to = next.0.version.clone();
-        next.0.clock.installed(crate::runtime::now_secs());
+        next.0.clock.installed(ordo_exec::clock::now_secs());
         others.insert(to.clone(), Arc::new(next.0));
         self.evicted.write().expect("deployment lock").remove(&to);
         self.waking.write().expect("deployment lock").remove(&to);
@@ -1677,7 +1745,7 @@ impl Deployment {
         }
         if let Some(l) = self.loaded(&version) {
             if touch {
-                l.clock.touch(crate::runtime::now_secs());
+                l.clock.touch(ordo_exec::clock::now_secs());
             }
             return Ok((l, Some(epoch)));
         }
@@ -1752,7 +1820,7 @@ impl Deployment {
             pinned
         };
         let residency = self.guards().min_residency;
-        let now = crate::runtime::now_secs();
+        let now = ordo_exec::clock::now_secs();
         let mut others = self.others.write().expect("deployment lock");
         // A version no pin names stays for `versions.min_residency` after
         // this node first saw its last tenant leave (owner, 2026-11-25), so

@@ -454,6 +454,12 @@ impl PoolError {
     }
 }
 
+impl ordo_fault::Faulty for PoolError {
+    fn fault_class(&self) -> FaultClass {
+        self.class()
+    }
+}
+
 impl std::error::Error for PoolError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

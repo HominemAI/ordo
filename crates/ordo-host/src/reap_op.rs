@@ -144,9 +144,7 @@ impl ReapOps {
     async fn registered(&self, target: &str) -> Result<tenants::Tenant, ExecError> {
         let tenant = tenants::lookup(&self.pool, target)
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?
+            .map_err(crate::op_store_unavailable)?
             .ok_or_else(|| {
                 ExecError::new(
                     ErrorCode::NotFound,
@@ -163,9 +161,9 @@ impl ReapOps {
         sid: &SpaceId,
         did: &mut Vec<serde_json::Value>,
     ) -> Result<Option<spacedb::DbAttachment>, ExecError> {
-        let attachment = spacedb::lookup(&self.pool, sid).await.map_err(|e| {
-            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-        })?;
+        let attachment = spacedb::lookup(&self.pool, sid)
+            .await
+            .map_err(crate::op_store_unavailable)?;
         match spacedb::detach(&self.pool, sid).await {
             Ok(true) => did.push(json!({"step": "detach", "outcome": "released"})),
             Ok(false) => did.push(json!({"step": "detach", "outcome": "nothing to release"})),
@@ -280,9 +278,7 @@ impl ReapOps {
         if clean {
             tenants::reaped(&self.pool, &tenant.id, at)
                 .await
-                .map_err(|e| {
-                    ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-                })?;
+                .map_err(crate::op_store_unavailable)?;
         } else {
             let note = format!(
                 "reap incomplete: {}",

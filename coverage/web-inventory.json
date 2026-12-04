@@ -241,7 +241,6 @@
     "crates/ordo-host/src/evolution_ops/pin_stream.rs",
     "crates/ordo-host/src/evolution_ops/promotion_ops.rs",
     "crates/ordo-host/src/executor.rs",
-    "crates/ordo-host/src/exit_ops.rs",
     "crates/ordo-host/src/fleet.rs",
     "crates/ordo-host/src/fn_runs.rs",
     "crates/ordo-host/src/functions.rs",
@@ -263,15 +262,11 @@
     "crates/ordo-host/src/platform_ops/manifest.rs",
     "crates/ordo-host/src/platform_ops/specs.rs",
     "crates/ordo-host/src/presence.rs",
-    "crates/ordo-host/src/provision.rs",
     "crates/ordo-host/src/proxy.rs",
     "crates/ordo-host/src/public.rs",
     "crates/ordo-host/src/quotas.rs",
-    "crates/ordo-host/src/reap_op.rs",
     "crates/ordo-host/src/refine_call.rs",
     "crates/ordo-host/src/registrations.rs",
-    "crates/ordo-host/src/release_check.rs",
-    "crates/ordo-host/src/release_ops.rs",
     "crates/ordo-host/src/routines.rs",
     "crates/ordo-host/src/runtime.rs",
     "crates/ordo-host/src/runtime/access.rs",
@@ -308,11 +303,17 @@
     "crates/ordo-host/src/sinks.rs",
     "crates/ordo-host/src/supervisor.rs",
     "crates/ordo-host/src/tenant_erased.rs",
-    "crates/ordo-host/src/tenant_forward.rs",
     "crates/ordo-host/src/tenant_identities.rs",
-    "crates/ordo-host/src/tenant_ops.rs",
+    "crates/ordo-host/src/tenant_ops/create.rs",
+    "crates/ordo-host/src/tenant_ops/exit_ops.rs",
+    "crates/ordo-host/src/tenant_ops/mod.rs",
+    "crates/ordo-host/src/tenant_ops/provision.rs",
+    "crates/ordo-host/src/tenant_ops/reap_op.rs",
+    "crates/ordo-host/src/tenant_ops/release_check.rs",
+    "crates/ordo-host/src/tenant_ops/release_ops.rs",
+    "crates/ordo-host/src/tenant_ops/tenant_forward.rs",
+    "crates/ordo-host/src/tenant_ops/tenant_setup.rs",
     "crates/ordo-host/src/tenant_origins.rs",
-    "crates/ordo-host/src/tenant_setup.rs",
     "crates/ordo-host/src/tenant_touches.rs",
     "crates/ordo-host/src/tightened.rs",
     "crates/ordo-host/src/workers.rs",
@@ -2913,27 +2914,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/exit_ops.rs",
-      "expression": "std.space.export",
-      "symbol": "EXPORT",
-      "id": "crates/ordo-host/src/exit_ops.rs:operation-candidate:std.space.export"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/exit_ops.rs",
-      "expression": "std.space.delete",
-      "symbol": "DELETE",
-      "id": "crates/ordo-host/src/exit_ops.rs:operation-candidate:std.space.delete"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/exit_ops.rs",
-      "expression": "std.space.import",
-      "symbol": "IMPORT",
-      "id": "crates/ordo-host/src/exit_ops.rs:operation-candidate:std.space.import"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/fleet.rs",
       "expression": "std.deployment.tenants",
       "symbol": "TENANTS",
@@ -3015,20 +2995,6 @@
       "expression": "std.deployment.setQuota",
       "symbol": "SET_QUOTA",
       "id": "crates/ordo-host/src/quotas.rs:operation-candidate:std.deployment.setQuota"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/reap_op.rs",
-      "expression": "std.space.reap",
-      "symbol": "REAP",
-      "id": "crates/ordo-host/src/reap_op.rs:operation-candidate:std.space.reap"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/release_ops.rs",
-      "expression": "std.space.leave",
-      "symbol": "LEAVE",
-      "id": "crates/ordo-host/src/release_ops.rs:operation-candidate:std.space.leave"
     },
     {
       "kind": "operation-candidate",
@@ -3513,10 +3479,45 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_ops.rs",
+      "file": "crates/ordo-host/src/tenant_ops/create.rs",
       "expression": "std.space.create",
       "symbol": "CREATE",
-      "id": "crates/ordo-host/src/tenant_ops.rs:operation-candidate:std.space.create"
+      "id": "crates/ordo-host/src/tenant_ops/create.rs:operation-candidate:std.space.create"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/tenant_ops/exit_ops.rs",
+      "expression": "std.space.export",
+      "symbol": "EXPORT",
+      "id": "crates/ordo-host/src/tenant_ops/exit_ops.rs:operation-candidate:std.space.export"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/tenant_ops/exit_ops.rs",
+      "expression": "std.space.delete",
+      "symbol": "DELETE",
+      "id": "crates/ordo-host/src/tenant_ops/exit_ops.rs:operation-candidate:std.space.delete"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/tenant_ops/exit_ops.rs",
+      "expression": "std.space.import",
+      "symbol": "IMPORT",
+      "id": "crates/ordo-host/src/tenant_ops/exit_ops.rs:operation-candidate:std.space.import"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/tenant_ops/reap_op.rs",
+      "expression": "std.space.reap",
+      "symbol": "REAP",
+      "id": "crates/ordo-host/src/tenant_ops/reap_op.rs:operation-candidate:std.space.reap"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/tenant_ops/release_ops.rs",
+      "expression": "std.space.leave",
+      "symbol": "LEAVE",
+      "id": "crates/ordo-host/src/tenant_ops/release_ops.rs:operation-candidate:std.space.leave"
     },
     {
       "kind": "operation-candidate",

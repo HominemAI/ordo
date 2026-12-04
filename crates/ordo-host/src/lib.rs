@@ -59,7 +59,6 @@ pub mod directory;
 mod engine;
 pub mod evolution_ops;
 mod executor;
-pub mod exit_ops;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
@@ -73,15 +72,11 @@ pub mod peer_door;
 pub mod peer_ops;
 pub mod platform_ops;
 pub mod presence;
-pub mod provision;
 pub mod proxy;
 pub mod public;
 pub mod quotas;
-pub mod reap_op;
 mod refine_call;
 pub mod registrations;
-pub mod release_check;
-pub mod release_ops;
 pub mod routines;
 pub mod runtime;
 pub mod secrets;
@@ -95,11 +90,9 @@ pub mod signin_ops;
 pub mod sinks;
 pub mod supervisor;
 pub mod tenant_erased;
-pub mod tenant_forward;
 pub mod tenant_identities;
 pub mod tenant_ops;
 pub mod tenant_origins;
-pub mod tenant_setup;
 pub mod tenant_touches;
 pub mod tightened;
 pub mod workers;
@@ -112,6 +105,9 @@ pub use signin_ops::{
     admission_ops, consent, console_key_ops, credential_ops, identity_ops, identity_removal,
     invite_ops, member_ops, people_ops, profile_ops, recovery_hold, self_serve_ops,
     tenant_provider_ops,
+};
+pub use tenant_ops::{
+    exit_ops, provision, reap_op, release_check, release_ops, tenant_forward, tenant_setup,
 };
 
 /// Recovery: the lower half in sign-in, and the door's reader of roles,

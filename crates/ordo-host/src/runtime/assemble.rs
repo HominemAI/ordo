@@ -17,8 +17,8 @@ use crate::serve::PlatformState;
 use super::access::SwappableAccess;
 use super::blob::{blob_needed, SharedSigner};
 use super::config::{
-    parsed, store_pool_config, temporary_passwords_from, BlobBinding, BlobRouting, BootRefusal,
-    RuntimeConfig,
+    parsed, store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting,
+    BootRefusal, RuntimeConfig,
 };
 use super::credentials::{
     bucket_credentials_for_routing, buckets_wired, platform_specs, report_deployment_owners,
@@ -248,10 +248,358 @@ enum ProgramSource {
     Embedded(Box<ordo_conformance::Fixture>),
 }
 
+/// The assembly itself, as a list of stages.
+///
+/// **Boot order is behaviour.** What is opened, checked, refused and logged,
+/// and in what order, is observable: a boot refusal names the first thing
+/// that failed, several stages write to the control database, and the
+/// startup lines have an order people read. Each stage below is the code
+/// that ran at that point, moved, and they are called in the order it ran.
 async fn assemble_program(
     mut cfg: RuntimeConfig,
     program: ProgramSource,
 ) -> Result<Runtime, BootRefusal> {
+    install_policies(&cfg);
+    let metrics = Arc::new(Metrics::new());
+    let Pools { pool, store_pool } = open_pools(&cfg, &metrics).await?;
+    let Custody {
+        warnings,
+        recorder,
+        keys,
+    } = open_custody(&cfg, &pool, &store_pool, &metrics).await?;
+    let NodeSettings {
+        second_levels,
+        credentials,
+        credential_labels,
+        platform,
+    } = read_node_settings(&cfg)?;
+    record_release_and_connections(&cfg, &pool).await?;
+    let LoadedProgram {
+        deployment,
+        versions_line,
+        from_registry,
+    } = load_program(&cfg, &pool, &keys, platform, program).await?;
+    spawn_release_check(from_registry, &pool, &cfg);
+    let RoutedSpaces { witness, spaces } = route_spaces(&cfg, &pool, &deployment, &credentials);
+    let boot = Boot {
+        pool: &pool,
+        store_pool: &store_pool,
+        metrics: &metrics,
+        keys: &keys,
+        recorder: &recorder,
+        credentials: &credentials,
+        deployment: &deployment,
+        spaces: &spaces,
+        second_levels: &second_levels,
+    };
+    let system_space = provision_system_space(&pool, &keys).await?;
+    check_blob_need(&cfg, &deployment)?;
+    let DoorTables {
+        delegations,
+        replay,
+    } = open_door_tables(&boot).await?;
+    record_deployment_owners(&cfg, &boot).await?;
+    let SigninSecrets {
+        mut human_check,
+        mut connections,
+        mut oidc_connections,
+    } = take_signin_secrets(&mut cfg);
+    let auth = match &cfg.auth {
+        None => None,
+        Some(a) => Some(
+            open_signin(
+                a,
+                &cfg,
+                &boot,
+                &mut human_check,
+                &mut connections,
+                &mut oidc_connections,
+            )
+            .await?,
+        ),
+    };
+    let revocations = auth.as_ref().map(|(_, r)| r.clone());
+    let secdrain = start_security_drain(&mut cfg, &boot).await?;
+    let AccessEngine { live, access } =
+        build_access(&cfg, &boot, &delegations, &revocations, &auth).await?;
+    let peer_door = wire_identity_service(&boot, &access, &auth).await?;
+    let pg_bus = connect_bus(&boot, &live).await?;
+    // Kept as the concrete bus as well: a tenant created after boot lives in
+    // a database this bus was not listening to, and the two places that
+    // learn of one (the members notification and the access refresh tick)
+    // call `refresh` on it.
+    let bus: Arc<dyn ordo_api::InvalidationBus> = pg_bus.clone();
+
+    // Layer-1 attestation, when there is a key to sign with. `NoAttestation`
+    // is the deliberate way to stand up a door that cannot attest — not an
+    // absence, a stated posture.
+    let disabled = census(&cfg);
+    let security_checkpoint = cfg.security_checkpoint;
+    let switches = read_blob_switches(&cfg)?;
+    let RuntimeConfig {
+        pg,
+        addr,
+        shutdown_grace,
+        space,
+        custody: custody_choice,
+        token_secret,
+        page_key,
+        checkpoint,
+        apex_domain,
+        cors,
+        blob,
+        exit_bundles,
+        import_bundles,
+        replica,
+        usage_flush,
+        usage_rollup,
+        sync,
+        ..
+    } = cfg;
+    let Attestation {
+        signer_for_workers,
+        attest,
+    } = attestation(&pool, checkpoint);
+
+    // **Reconciliation at boot** (17aa). Before the drain starts and before
+    // anything is served, each space this boot knows the name of has its
+    // chain compared against the control database's record of the heads it
+    // signed, which a restore of the space's own database cannot roll back.
+    //
+    // It **answers**; it does not refuse the process. The owner, 2026-09-21:
+    // *"the system should not be dependent on the rest of the data designs,
+    // deployment space, or tenants"*. A tenant whose chain moved backwards
+    // is quarantined by `Spaces` and reported by `/health/ready`, and the
+    // deployment keeps serving every other tenant and the control plane —
+    // which is also what keeps the door up for `ordo restore --record`, the
+    // command that explains the rewind. See [`reconcile_at_boot`] for what
+    // this settles on its own and what it will not.
+    let reconciled = reconcile_at_boot(&spaces, &space.0).await;
+
+    let BlobTier {
+        blob_label,
+        blobs,
+        stores,
+        pipeline,
+        buckets,
+        blob_door,
+    } = mount_blobs(blob, switches, &boot, &access).await?;
+
+    // The platform ops' state, from the runtime's own pieces.
+    let recovery_handle: crate::identity_ops::RecoveryHandle = Arc::default();
+    let acl = share_acl(&boot, &pg);
+    let tenant_origins = load_tenant_origins(&boot).await?;
+    let pacer = proxy_pacer(&metrics)?;
+    let redeem_hook: crate::credential_ops::RedeemHook = Arc::default();
+    let secrets = open_secrets(&boot, &space).await?;
+    let wired = Wired {
+        boot,
+        access: &access,
+        space: &space,
+        replica: &replica,
+        recovery_handle: &recovery_handle,
+        redeem_hook: &redeem_hook,
+    };
+    let platform_ops = platform_ops_for(PlatformWiring {
+        metrics: &metrics,
+        replica: &replica,
+        session_policy: auth.as_ref().and_then(|(a, _)| a.policy.clone()),
+        guess_limits: auth.as_ref().map(|(a, _)| a.guess.clone()),
+        contact: auth.as_ref().and_then(|(a, _)| a.contact().cloned()),
+        console_keys: auth.as_ref().and_then(|(a, _)| a.console_keys().cloned()),
+        secrets: &secrets,
+        origins: tenant_origins.clone(),
+        redeem_hook: redeem_hook.clone(),
+        second_levels: &second_levels,
+        recovery: recovery_handle.clone(),
+        recovery_policy: cfg.recovery.clone(),
+        provisioning: cfg.provisioning.clone(),
+        acl: Some(acl),
+        pool: &pool,
+        keys: &keys,
+        access: &access,
+        delegations: &delegations,
+        pools: spaces.pools(),
+        spaces: &spaces,
+        exit_bundles,
+        import_bundles,
+        blob_door,
+        attest: signer_for_workers.is_some(),
+        home: space.clone(),
+        stores: stores.clone(),
+        pipeline,
+        serving: Some(&deployment),
+        credentials: &credentials,
+        buckets,
+        members: Some(
+            member_wiring(&boot, &cfg.auth, cfg.token_secret, &access, &revocations).await?,
+        ),
+    })
+    .await?;
+
+    let Split {
+        for_signin,
+        apply_for_backfills,
+    } = split_platform_ops(&platform_ops, &keys);
+    wire_peer_ops(
+        &platform_ops,
+        &peer_door,
+        &boot,
+        &space,
+        &apply_for_backfills,
+    )
+    .await;
+    wire_tenant_providers(
+        &auth,
+        cfg.auth.as_ref(),
+        &platform_ops,
+        &for_signin.enrolment_ops,
+        &keys,
+        &space,
+    );
+
+    let Quotas { quotas, quota_gate } = choose_quota_gate(&metrics);
+    let public_path = read_public_path(&metrics)?;
+    let external_gate = watch_external(&boot)?;
+    let external_for_health = external_gate.clone();
+    let api = ApiState {
+        registry: deployment.handle(),
+        executor: dispatch_executor(&boot, &pg, platform_ops, external_gate),
+        access: access.clone(),
+        quota: quota_gate,
+        bus,
+        replay,
+        attest,
+        page_key,
+        sync,
+        live_streams: ordo_api::LiveStreams::new(ordo_api::LiveSettings::from_env()),
+        refine_limits: ordo_api::RefineLimits::from_env(),
+        public: public_path,
+    };
+
+    let platform = platform_state(
+        &wired,
+        &secdrain,
+        external_for_health,
+        blob_label.clone(),
+        credential_labels,
+        warnings.clone(),
+    );
+    if let Some((state, _)) = &auth {
+        wire_signin_routes(&wired, state, for_signin, &cfg.recovery, &cfg.second_factor)?;
+    }
+    let platform = match &auth {
+        Some((state, _)) => platform.with_auth(state.clone()),
+        None => platform,
+    };
+
+    let NodeTracking {
+        catchup,
+        node_status,
+    } = track_node(&wired, &apply_for_backfills)?;
+    let Routines { triggers, routines } = routine_wiring(&boot, &space, &cfg.mail);
+    if cfg.mail.is_some() {
+        crate::mail::ensure_table(&pool)
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    }
+    let download = own_download(&wired, &cfg.delegable);
+    let function_parts = prepare_functions(&boot, &secrets, &blobs)?;
+    Ok(Runtime {
+        mail: cfg.mail.clone(),
+        custody_label: custody_choice.label(),
+        warnings,
+        auth_label: auth_label(cfg.auth.as_ref()),
+        recovery_label: cfg.auth.as_ref().map(|_| cfg.recovery.describe()),
+        second_step_label: cfg.auth.as_ref().map(|_| cfg.second_factor.describe()),
+        second_levels: second_levels.clone(),
+        passkey_label: passkey_label(cfg.auth.as_ref()),
+        apex_domain,
+        cors,
+        tenant_origins,
+        pacer,
+        cfg_addr: addr,
+        shutdown_grace,
+        space,
+        system_space,
+        deployment_owners: cfg.deployment_owners.clone(),
+        pg,
+        witness,
+        reconciled,
+        pool,
+        keys,
+        credentials,
+        deployment,
+        access,
+        metrics,
+        api,
+        platform,
+        secdrain,
+        security_checkpoint,
+        token_secret,
+        delegations,
+        pg_bus,
+        disabled,
+        blob_label,
+        versions_line,
+        blobs,
+        download,
+        stores,
+        triggers,
+        routines,
+        checkpoint_policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+        checkpoint_signer: signer_for_workers,
+        replica,
+        usage_flush,
+        usage_rollup,
+        catchup,
+        node_status,
+        functions: build_functions(function_parts, &spaces, &apply_for_backfills),
+        spaces,
+        quotas,
+        secrets,
+    })
+}
+
+// ── the stages of `assemble_program`, in the order it calls them ─────────
+
+/// What most stages read, gathered once the spaces are routed. References
+/// only: every value here is owned by `assemble_program` and moved into the
+/// `Runtime` at the end.
+#[derive(Clone, Copy)]
+struct Boot<'a> {
+    pool: &'a Pool,
+    store_pool: &'a Pool,
+    metrics: &'a Arc<Metrics>,
+    keys: &'a Arc<dyn KeyProvider>,
+    recorder: &'a Arc<ordo_secevent::Recorder>,
+    credentials: &'a Arc<dyn ordo_exec::route::DbCredentials>,
+    deployment: &'a Arc<Deployment>,
+    spaces: &'a Arc<crate::spaces::Spaces>,
+    second_levels: &'a Arc<crate::second_factors::SecondStepLevels>,
+}
+
+/// What the stages after the configuration is taken apart read: [`Boot`],
+/// the access engine, the home space, and the handles the platform ops and
+/// the sign-in routes share.
+#[derive(Clone, Copy)]
+struct Wired<'a> {
+    boot: Boot<'a>,
+    access: &'a Arc<SwappableAccess>,
+    space: &'a SpaceId,
+    replica: &'a String,
+    recovery_handle: &'a crate::identity_ops::RecoveryHandle,
+    redeem_hook: &'a crate::credential_ops::RedeemHook,
+}
+
+/// The sign-in state and the deny list every caller holds.
+type Signin = (
+    Arc<crate::auth::AuthState>,
+    Arc<dyn ordo_identity::session::SessionRevocations>,
+);
+
+/// The process-wide policies every door this process builds reads.
+fn install_policies(cfg: &RuntimeConfig) {
     // Before any engine is built: every door this process ever builds reads
     // the same presence policy.
     crate::presence::install(cfg.presence.clone());
@@ -269,8 +617,17 @@ async fn assemble_program(
     crate::revoked_moves::install(cfg.version_moves.clone());
     crate::delegable::install(cfg.delegable.clone());
     crate::access_template::install(cfg.access_template.clone());
-    let metrics = Arc::new(Metrics::new());
+}
 
+/// The control pool and the store pool.
+struct Pools {
+    pool: Pool,
+    store_pool: Pool,
+}
+
+/// Step 3: dial the control pool and the store pool, and make the
+/// platform's own tables.
+async fn open_pools(cfg: &RuntimeConfig, metrics: &Arc<Metrics>) -> Result<Pools, BootRefusal> {
     // 3 — the pool. Dials every connection, so a bad config fails here
     // rather than on the first request.
     let pool = Pool::connect(cfg.pg.clone())
@@ -362,7 +719,23 @@ async fn assemble_program(
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
     let pool = pool.observing(metrics.clone());
+    Ok(Pools { pool, store_pool })
+}
 
+/// What custody settles on.
+struct Custody {
+    warnings: Vec<crate::tightened::Tightened>,
+    recorder: Arc<ordo_secevent::Recorder>,
+    keys: Arc<dyn KeyProvider>,
+}
+
+/// Step 5: custody, after the tightened settings are settled.
+async fn open_custody(
+    cfg: &RuntimeConfig,
+    pool: &Pool,
+    store_pool: &Pool,
+    metrics: &Arc<Metrics>,
+) -> Result<Custody, BootRefusal> {
     // 5 — custody.
     //
     // The custody table first, for the reason the registry's `ensure_tables`
@@ -373,14 +746,14 @@ async fn assemble_program(
     // `$keycustody` grants nothing, and `LocalKeyProvider::release` still
     // refuses a space with no SMK in it, so the rule that a tenant is
     // never provisioned as a boot side effect is untouched by this line.
-    ordo_exec::keystore::ensure_tables(&pool)
+    ordo_exec::keystore::ensure_tables(pool)
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
     // Owner, 2026-11-02: a setting this release tightened refuses a new
     // deployment and warns a running one. Here, after the dial and before
     // custody mints the system space's key, so a refused deployment holds
     // no key afterwards and a running one is told apart by the keys it has.
-    let warnings = crate::tightened::settle_on(&cfg.tightened, &pool).await?;
+    let warnings = crate::tightened::settle_on(&cfg.tightened, pool).await?;
     // The security recorder is made here, ahead of the custody that records
     // each release into it, the auth state that writes to it, and the drain
     // and door that read it: one recorder, so a key release, a refusal at
@@ -391,12 +764,25 @@ async fn assemble_program(
     // `ordo_key_release_total` and recorded as `KeyReleased` in the stream
     // of the space it was released for. The release-breadth alert reads
     // that counter. Wrapped once, here, and nowhere else in the runtime.
-    let keys = meter_custody(
-        build_custody(&cfg, store_pool.clone())?,
-        &metrics,
-        &recorder,
-    );
+    let keys = meter_custody(build_custody(cfg, store_pool.clone())?, metrics, &recorder);
+    Ok(Custody {
+        warnings,
+        recorder,
+        keys,
+    })
+}
 
+/// What configuration decides before the program loads.
+struct NodeSettings {
+    second_levels: Arc<crate::second_factors::SecondStepLevels>,
+    credentials: Arc<dyn ordo_exec::route::DbCredentials>,
+    credential_labels: Vec<String>,
+    platform: Vec<ordo_api::OpSpec>,
+}
+
+/// The second-step levels, the tenant credentials, and the platform ops
+/// this node serves, with the bundle directories they need.
+fn read_node_settings(cfg: &RuntimeConfig) -> Result<NodeSettings, BootRefusal> {
     // What each tenant requires of a session's second step, held once and
     // shared by the door, the sign-in gate and the admission op, so a level an
     // owner sets is the level the next request meets.
@@ -427,7 +813,7 @@ async fn assemble_program(
         cfg.exit_bundles.is_some(),
         cfg.import_bundles.is_some(),
         cfg.checkpoint.is_some(),
-        buckets_wired(&cfg),
+        buckets_wired(cfg),
     );
     if let Some(dir) = &cfg.exit_bundles {
         std::fs::create_dir_all(dir).map_err(|e| BootRefusal::Invalid {
@@ -455,11 +841,24 @@ async fn assemble_program(
             });
         }
     }
+    Ok(NodeSettings {
+        second_levels,
+        credentials,
+        credential_labels,
+        platform,
+    })
+}
 
+/// The release and the connections' fingerprints, recorded before the
+/// program loads.
+async fn record_release_and_connections(
+    cfg: &RuntimeConfig,
+    pool: &Pool,
+) -> Result<(), BootRefusal> {
     // The Ordo release this deployment runs, for a reader's release check
     // (`plan-evolution-federation.md` §5, Q16). Before the program loads,
     // so the reader grants the load makes cover it.
-    ordo_exec::sign_in_contract::record_release(&pool, crate::release_check::release(), now_secs())
+    ordo_exec::sign_in_contract::record_release(pool, crate::release_check::release(), now_secs())
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
 
@@ -469,7 +868,7 @@ async fn assemble_program(
     // by this table at load (owner ruling 2026-11-18). The table is made
     // with sign-in on even with no connection, since a peer waits for it.
     if let Some(a) = cfg.auth.as_ref() {
-        crate::federation::ensure_connection_table(&pool)
+        crate::federation::ensure_connection_table(pool)
             .await
             .map_err(BootRefusal::Database)?;
         let fingerprints = a
@@ -490,7 +889,7 @@ async fn assemble_program(
             );
         for (name, kind, fingerprint, claim) in fingerprints {
             crate::federation::ensure_fingerprint(
-                &pool,
+                pool,
                 &name,
                 kind,
                 &fingerprint,
@@ -504,7 +903,24 @@ async fn assemble_program(
             })?;
         }
     }
+    Ok(())
+}
 
+/// The program this boot serves.
+struct LoadedProgram {
+    deployment: Arc<Deployment>,
+    versions_line: String,
+    from_registry: bool,
+}
+
+/// Steps 6 and 7: the version settings, then the program.
+async fn load_program(
+    cfg: &RuntimeConfig,
+    pool: &Pool,
+    keys: &Arc<dyn KeyProvider>,
+    platform: Vec<ordo_api::OpSpec>,
+    program: ProgramSource,
+) -> Result<LoadedProgram, BootRefusal> {
     // 6/7 — load the program, and assert it seals through the provider
     // this binary built. R2a's `verify_candidate`/`verify_embedded` assert
     // the same thing; two independent mechanisms agreeing is the
@@ -516,7 +932,7 @@ async fn assemble_program(
     //
     // Then the pins (`plan-versions.md` §1.3): a tenant made before pins
     // existed is pinned to the active version.
-    let versions = crate::versions::Versions::on(&pool);
+    let versions = crate::versions::Versions::on(pool);
     versions
         .ensure()
         .await
@@ -543,9 +959,9 @@ async fn assemble_program(
     let from_registry = matches!(program, ProgramSource::Registry);
     let deployment = match program {
         ProgramSource::Registry => {
-            match deploy::load_active(&pool, &cfg.pg, keys.clone(), cfg.space.clone()).await {
+            match deploy::load_active(pool, &cfg.pg, keys.clone(), cfg.space.clone()).await {
                 Ok(verified) => {
-                    if !verified.custody_is(&keys) {
+                    if !verified.custody_is(keys) {
                         return Err(BootRefusal::CustodyMismatch);
                     }
                     // Refuses a program that compiled a reserved
@@ -598,7 +1014,7 @@ async fn assemble_program(
             // `AlreadyServing` against this one.
             let verified = deploy::verify_embedded(
                 *fixture,
-                &pool,
+                pool,
                 &cfg.pg,
                 keys.clone(),
                 cfg.space.clone(),
@@ -615,7 +1031,15 @@ async fn assemble_program(
             Deployment::boot_with_platform_ops(verified, platform).map_err(BootRefusal::Load)?
         }
     };
+    Ok(LoadedProgram {
+        deployment,
+        versions_line,
+        from_registry,
+    })
+}
 
+/// The release check, in the background, for a registry boot.
+fn spawn_release_check(from_registry: bool, pool: &Pool, cfg: &RuntimeConfig) {
     // **The release check at the first boot of a release** (§2.8, R3). In
     // the background: it only logs and records, and never holds the boot.
     // A failing version's tenants are closed by its own load refusal.
@@ -627,7 +1051,21 @@ async fn assemble_program(
             }
         });
     }
+}
 
+/// The one resolver and the spaces it routes.
+struct RoutedSpaces {
+    witness: ordo_exec::witness::Witness,
+    spaces: Arc<crate::spaces::Spaces>,
+}
+
+/// The resolver, built once, and the spaces over it.
+fn route_spaces(
+    cfg: &RuntimeConfig,
+    pool: &Pool,
+    deployment: &Arc<Deployment>,
+    credentials: &Arc<dyn ordo_exec::route::DbCredentials>,
+) -> RoutedSpaces {
     // **The resolver, built here and built once** (18d T2).
     //
     // It used to be built at the far end of this function, after the
@@ -671,7 +1109,14 @@ async fn assemble_program(
         ));
     let spaces = crate::spaces::Spaces::routed(deployment.clone(), resolver, witness.clone());
     spaces.set_pause_answers(cfg.pausing.answers().clone());
+    RoutedSpaces { witness, spaces }
+}
 
+/// 17v: the system space.
+async fn provision_system_space(
+    pool: &Pool,
+    keys: &Arc<dyn KeyProvider>,
+) -> Result<crate::provision::SystemSpace, BootRefusal> {
     // 17v: the system space, after the program and before the door.
     //
     // **After the program**, because the founding member row goes into
@@ -681,10 +1126,14 @@ async fn assemble_program(
     // engine is built from `members` a few dozen lines below, so a system
     // space created by this boot is a space *this* boot serves rather than
     // the next one.
-    let system_space = crate::provision::ensure_system_space(&pool, keys.as_ref())
+    let system_space = crate::provision::ensure_system_space(pool, keys.as_ref())
         .await
         .map_err(BootRefusal::SystemSpace)?;
+    Ok(system_space)
+}
 
+/// Whether the program needs a blob store this deployment did not name.
+fn check_blob_need(cfg: &RuntimeConfig, deployment: &Arc<Deployment>) -> Result<(), BootRefusal> {
     // The one refusal that follows the dial, and it is forced: whether a
     // blob store is *needed* is a property of the deployed program, which
     // lives in the database. `blob_from_env` already refused a malformed
@@ -701,7 +1150,20 @@ async fn assemble_program(
             });
         }
     }
+    Ok(())
+}
 
+/// The door's own tables.
+struct DoorTables {
+    delegations: Arc<crate::delegation::PgDelegationRegistry>,
+    replay: Arc<crate::replay::PgReplayCache>,
+}
+
+/// The delegation registry and the replay cache, with their tables.
+async fn open_door_tables(boot: &Boot<'_>) -> Result<DoorTables, BootRefusal> {
+    let Boot {
+        pool, keys, spaces, ..
+    } = *boot;
     // The tables the door's own state lives in. Idempotent, and the
     // deployment's rather than the operator's: these carry no program.
     let delegations = Arc::new(crate::delegation::PgDelegationRegistry::new(pool.clone()));
@@ -722,7 +1184,86 @@ async fn assemble_program(
         .ensure_table()
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    Ok(DoorTables {
+        delegations,
+        replay,
+    })
+}
 
+/// P0: the deployment owners the environment names.
+async fn record_deployment_owners(cfg: &RuntimeConfig, boot: &Boot<'_>) -> Result<(), BootRefusal> {
+    let Boot {
+        pool,
+        keys,
+        recorder,
+        ..
+    } = *boot;
+    // P0: the deployment owners the environment names, after the system
+    // space and before the door reads `members`, so this boot serves them.
+    // A failure is a refusal: a deployment that was told who owns it and
+    // cannot write that down must not come up ownerless and look healthy.
+    report_deployment_owners(
+        crate::provision::ensure_deployment_owners(
+            pool,
+            keys.as_ref(),
+            &cfg.space.0,
+            &cfg.deployment_owners,
+            Some(recorder.as_ref()),
+            now_secs(),
+        )
+        .await
+        .map_err(BootRefusal::SystemSpace)?,
+        &cfg.space.0,
+    );
+    Ok(())
+}
+
+/// What leaves the configuration because it holds a secret.
+struct SigninSecrets {
+    human_check: Option<crate::auth::human::HumanCheck>,
+    connections: std::collections::BTreeMap<String, ordo_identity::oauth2::OAuth2Connection>,
+    oidc_connections: std::collections::BTreeMap<String, ordo_identity::oidc::OidcConnection>,
+}
+
+/// The human check and the outside connections, taken out of `cfg`.
+fn take_signin_secrets(cfg: &mut RuntimeConfig) -> SigninSecrets {
+    // The human check leaves the same way: it holds a secret.
+    let human_check = cfg.auth.as_mut().and_then(|a| a.human_check.take());
+    // The connections leave the configuration here, because each holds a
+    // client secret that is not `Clone` and goes into exactly one provider.
+    let connections: std::collections::BTreeMap<String, ordo_identity::oauth2::OAuth2Connection> =
+        cfg.auth
+            .as_mut()
+            .map(|a| std::mem::take(&mut a.oauth2))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.name.clone(), c))
+            .collect();
+    let oidc_connections: std::collections::BTreeMap<String, ordo_identity::oidc::OidcConnection> =
+        cfg.auth
+            .as_mut()
+            .map(|a| std::mem::take(&mut a.oidc))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.name.clone(), c))
+            .collect();
+    SigninSecrets {
+        human_check,
+        connections,
+        oidc_connections,
+    }
+}
+
+/// Authentication: the sign-in stores, the providers, and the state the
+/// sign-in routes run.
+async fn open_signin(
+    a: &AuthConfig,
+    cfg: &RuntimeConfig,
+    boot: &Boot<'_>,
+    human_check: &mut Option<crate::auth::human::HumanCheck>,
+    connections: &mut std::collections::BTreeMap<String, ordo_identity::oauth2::OAuth2Connection>,
+    oidc_connections: &mut std::collections::BTreeMap<String, ordo_identity::oidc::OidcConnection>,
+) -> Result<Signin, BootRefusal> {
     // ── authentication: the credential store and the session deny list ──
     //
     // Built before the door, because the door takes the deny list. Both
@@ -735,353 +1276,426 @@ async fn assemble_program(
     // in-memory pair would be a deployment that authenticates people until
     // it restarts and then silently has no accounts, which is the exact
     // failure this increment exists to remove.
-    // P0: the deployment owners the environment names, after the system
-    // space and before the door reads `members`, so this boot serves them.
-    // A failure is a refusal: a deployment that was told who owns it and
-    // cannot write that down must not come up ownerless and look healthy.
-    report_deployment_owners(
-        crate::provision::ensure_deployment_owners(
-            &pool,
-            keys.as_ref(),
-            &cfg.space.0,
-            &cfg.deployment_owners,
-            Some(recorder.as_ref()),
-            now_secs(),
-        )
-        .await
-        .map_err(BootRefusal::SystemSpace)?,
-        &cfg.space.0,
+    let Boot {
+        pool,
+        store_pool,
+        recorder,
+        ..
+    } = *boot;
+    ensure_signin_tables(a, pool).await?;
+    let stores = open_signin_stores(boot).await?;
+    let Providers {
+        registry,
+        passkey,
+        oauth2,
+        oidc,
+        email,
+    } = register_providers(a, cfg, boot, &stores, connections, oidc_connections)?;
+    let SigninStores {
+        ceremonies,
+        pg_revocations,
+        guess_layers,
+        renewals,
+        revocations,
+        directory_store,
+        ..
+    } = stores;
+    let directory = ordo_identity::directory::Directory::with_store(
+        if a.auto_onboard {
+            ordo_identity::Provisioning::AutoOnboard
+        } else {
+            ordo_identity::Provisioning::InviteOnly
+        },
+        directory_store.clone(),
     );
-    // The human check leaves the same way: it holds a secret.
-    let mut human_check = cfg.auth.as_mut().and_then(|a| a.human_check.take());
-    // The connections leave the configuration here, because each holds a
-    // client secret that is not `Clone` and goes into exactly one provider.
-    let mut connections: std::collections::BTreeMap<
-        String,
-        ordo_identity::oauth2::OAuth2Connection,
-    > = cfg
-        .auth
-        .as_mut()
-        .map(|a| std::mem::take(&mut a.oauth2))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| (c.name.clone(), c))
-        .collect();
-    let mut oidc_connections: std::collections::BTreeMap<
-        String,
-        ordo_identity::oidc::OidcConnection,
-    > = cfg
-        .auth
-        .as_mut()
-        .map(|a| std::mem::take(&mut a.oidc))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| (c.name.clone(), c))
-        .collect();
-    let auth = match &cfg.auth {
-        None => None,
-        Some(a) => {
-            crate::credentials::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::sessions::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::principal_directory::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::passkeys::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::ceremonies::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::recovery::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::recovery_codes::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::second_factor_store::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::federation::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::contact_email::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            if a.contact_codes.is_some() {
-                crate::mail::ensure_table(&pool)
-                    .await
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?;
-                crate::email_code::ensure_table(&pool)
-                    .await
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    let mut state = crate::auth::AuthState::new(
+        registry,
+        directory,
+        // **The same key the door verifies with**, derived from the
+        // same secret rather than read from the environment a
+        // second time. A deployment that mints under one key and
+        // verifies under another authenticates nobody and does it
+        // silently.
+        ordo_identity::TokenKey::from_secret(&cfg.token_secret),
+    )
+    .with_revocations(revocations.clone())
+    .with_recorder(recorder.clone())
+    .with_ceremonies(ceremonies)
+    .with_session_store(pg_revocations)
+    .with_session_lifetime(a.session_secs, a.session_max_secs)
+    .with_remember(crate::renewal::Remember {
+        store: renewals,
+        config: a.remember,
+        app_origins: cfg.cors.clone(),
+    })
+    .with_policy(Arc::new(
+        crate::session_policy::SessionPolicies::on_pool(a.session_layers, pool.clone())
+            .with_home(cfg.space.0.clone())
+            .with_stream(recorder.clone()),
+    ))
+    .with_guess_limits(Arc::new(
+        crate::guess_limits::GuessLimits::on_pool(guess_layers, pool.clone())
+            .with_home(cfg.space.0.clone())
+            .with_stream(recorder.clone()),
+    ))
+    .with_handoff(a.returns.clone(), a.handoff_secs)
+    .with_linking(a.linking);
+    state.methods_max_age = a.methods_max_age;
+    let mut state = match passkey {
+        Some(p) => state.with_passkey(p),
+        None => state,
+    };
+    for p in oauth2 {
+        state = state.with_oauth2(p);
+    }
+    for p in oidc {
+        state = state.with_oidc(p);
+    }
+    if let Some(p) = email {
+        state = state.with_email(p);
+    }
+    let state = admit_guests(state, a, pool, human_check).await?;
+    let state = state.with_identity_attrs(Arc::new(
+        crate::federation::PgIdentityAttrs::open_on(store_pool.clone())
+            .map_err(|e| BootRefusal::Database(e.0.to_string()))?,
+    ));
+    let contact = contact_emails(a, cfg, boot, &state, &directory_store)?;
+    let state = Arc::new(state);
+    state.wire_contact(Arc::new(contact));
+    wire_console_keys(&state, a, cfg, pool).await?;
+    Ok((state, revocations))
+}
+
+/// The sign-in tables, made before any sign-in store opens.
+async fn ensure_signin_tables(a: &AuthConfig, pool: &Pool) -> Result<(), BootRefusal> {
+    crate::credentials::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::sessions::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::principal_directory::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::passkeys::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::ceremonies::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::recovery::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::recovery_codes::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::second_factor_store::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::federation::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::contact_email::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    if a.contact_codes.is_some() {
+        crate::mail::ensure_table(pool)
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+        crate::email_code::ensure_table(pool)
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// The sign-in stores over the store pool, and the deny list.
+struct SigninStores {
+    ceremonies: Arc<dyn ordo_identity::CeremonyStore>,
+    store: Arc<dyn ordo_identity::CredentialStore>,
+    pg_revocations: Arc<crate::sessions::PgSessionRevocations>,
+    guess_layers: crate::guess_limits::Deployment,
+    renewals: Arc<dyn crate::renewal::RenewalStore>,
+    revocations: Arc<dyn ordo_identity::session::SessionRevocations>,
+    directory_store: Arc<dyn ordo_identity::DirectoryStore>,
+}
+
+/// Opens the sign-in stores, the renewals and the password slowdown.
+async fn open_signin_stores(boot: &Boot<'_>) -> Result<SigninStores, BootRefusal> {
+    let Boot {
+        pool, store_pool, ..
+    } = *boot;
+    // The connections' fingerprints were recorded before the
+    // program loaded (above, §3.5).
+    let ceremonies: Arc<dyn ordo_identity::CeremonyStore> = Arc::new(
+        crate::ceremonies::PgCeremonyStore::open_on(store_pool.clone())
+            .map_err(|e| BootRefusal::Database(e.to_string()))?,
+    );
+    let store: Arc<dyn ordo_identity::CredentialStore> = Arc::new(
+        crate::credentials::PgCredentialStore::open_on(store_pool.clone())
+            .map_err(|e| BootRefusal::Database(e.to_string()))?,
+    );
+    let pg_revocations = Arc::new(
+        crate::sessions::PgSessionRevocations::open(pool.clone())
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?,
+    );
+    // Renewals end with the session they belong to: the deny list
+    // every caller holds is wrapped once, here ([`crate::renewal`]).
+    crate::renewal::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    crate::session_policy::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    // The password slowdown: its layers and the count every node
+    // shares ([`crate::guess_limits`]).
+    crate::guess_limits::ensure_table(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    let guess_layers = crate::guess_limits::Deployment::from_env()
+        .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
+    let renewals: Arc<dyn crate::renewal::RenewalStore> =
+        Arc::new(crate::renewal::PgRenewals::new(pool.clone()));
+    let revocations: Arc<dyn ordo_identity::session::SessionRevocations> = Arc::new(
+        crate::renewal::RenewingRevocations::new(pg_revocations.clone(), renewals.clone()),
+    );
+    let directory_store: Arc<dyn ordo_identity::DirectoryStore> = Arc::new(
+        crate::principal_directory::PgDirectoryStore::open_on(store_pool.clone())
+            .map_err(|e| BootRefusal::Database(e.to_string()))?,
+    );
+    Ok(SigninStores {
+        ceremonies,
+        store,
+        pg_revocations,
+        guess_layers,
+        renewals,
+        revocations,
+        directory_store,
+    })
+}
+
+/// The registered sign-in methods, and the providers the state is told of.
+struct Providers {
+    registry: ordo_identity::ProviderRegistry,
+    passkey: Option<Arc<ordo_identity::PasskeyProvider>>,
+    oauth2: Vec<Arc<ordo_identity::oauth2::OAuth2Provider>>,
+    oidc: Vec<Arc<ordo_identity::oidc::OidcProvider>>,
+    email: Option<Arc<crate::email_code::EmailCodeProvider>>,
+}
+
+/// One provider per configured method, then the guest's `resume`.
+fn register_providers(
+    a: &AuthConfig,
+    cfg: &RuntimeConfig,
+    boot: &Boot<'_>,
+    stores: &SigninStores,
+    connections: &mut std::collections::BTreeMap<String, ordo_identity::oauth2::OAuth2Connection>,
+    oidc_connections: &mut std::collections::BTreeMap<String, ordo_identity::oidc::OidcConnection>,
+) -> Result<Providers, BootRefusal> {
+    let Boot {
+        store_pool,
+        recorder,
+        ..
+    } = *boot;
+    let SigninStores {
+        ceremonies,
+        store,
+        directory_store,
+        ..
+    } = stores;
+    let mut registry = ordo_identity::ProviderRegistry::new();
+    let mut passkey: Option<Arc<ordo_identity::PasskeyProvider>> = None;
+    let mut oauth2: Vec<Arc<ordo_identity::oauth2::OAuth2Provider>> = Vec::new();
+    let mut oidc: Vec<Arc<ordo_identity::oidc::OidcProvider>> = Vec::new();
+    let mut email: Option<Arc<crate::email_code::EmailCodeProvider>> = None;
+    for method in &a.methods {
+        // `auth_from_env` already refused anything but these two, so
+        // the refusal lives where an operator meets it rather than
+        // here.
+        let provider: Box<dyn ordo_identity::AuthProvider> = match method.as_str() {
+            "password" => Box::new(
+                ordo_identity::LocalPasswordProvider::with_store(
+                    // The real profile, never `weak_for_tests`: this
+                    // is the one construction a deployment reaches.
+                    ordo_identity::Argon2idHasher::new(),
+                    store.clone(),
+                )
+                .with_pending_max(a.password_pending_max as usize),
+            ),
+            "passkey" => {
+                let rp = a
+                    .relying_party
+                    .clone()
+                    .expect("auth_from_env builds a relying party for passkey");
+                let keys: Arc<dyn ordo_identity::PasskeyStore> = Arc::new(
+                    crate::passkeys::PgPasskeyStore::open_on(store_pool.clone())
+                        .map_err(|e| BootRefusal::Database(e.to_string()))?,
+                );
+                let p = Arc::new(ordo_identity::PasskeyProvider::with_stores(
+                    rp,
+                    keys,
+                    ceremonies.clone(),
+                ));
+                passkey = Some(p.clone());
+                Box::new(p)
             }
-            // The connections' fingerprints were recorded before the
-            // program loaded (above, §3.5).
-            let ceremonies: Arc<dyn ordo_identity::CeremonyStore> = Arc::new(
-                crate::ceremonies::PgCeremonyStore::open_on(store_pool.clone())
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?,
-            );
-            let store: Arc<dyn ordo_identity::CredentialStore> = Arc::new(
-                crate::credentials::PgCredentialStore::open_on(store_pool.clone())
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?,
-            );
-            let pg_revocations = Arc::new(
-                crate::sessions::PgSessionRevocations::open(pool.clone())
-                    .await
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?,
-            );
-            // Renewals end with the session they belong to: the deny list
-            // every caller holds is wrapped once, here ([`crate::renewal`]).
-            crate::renewal::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            crate::session_policy::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            // The password slowdown: its layers and the count every node
-            // shares ([`crate::guess_limits`]).
-            crate::guess_limits::ensure_table(&pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            let guess_layers = crate::guess_limits::Deployment::from_env()
-                .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-            let renewals: Arc<dyn crate::renewal::RenewalStore> =
-                Arc::new(crate::renewal::PgRenewals::new(pool.clone()));
-            let revocations: Arc<dyn ordo_identity::session::SessionRevocations> = Arc::new(
-                crate::renewal::RenewingRevocations::new(pg_revocations.clone(), renewals.clone()),
-            );
-            let directory_store: Arc<dyn ordo_identity::DirectoryStore> = Arc::new(
-                crate::principal_directory::PgDirectoryStore::open_on(store_pool.clone())
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?,
-            );
-            let mut registry = ordo_identity::ProviderRegistry::new();
-            let mut passkey: Option<Arc<ordo_identity::PasskeyProvider>> = None;
-            let mut oauth2: Vec<Arc<ordo_identity::oauth2::OAuth2Provider>> = Vec::new();
-            let mut oidc: Vec<Arc<ordo_identity::oidc::OidcProvider>> = Vec::new();
-            let mut email: Option<Arc<crate::email_code::EmailCodeProvider>> = None;
-            for method in &a.methods {
-                // `auth_from_env` already refused anything but these two, so
-                // the refusal lives where an operator meets it rather than
-                // here.
-                let provider: Box<dyn ordo_identity::AuthProvider> = match method.as_str() {
-                    "password" => Box::new(
-                        ordo_identity::LocalPasswordProvider::with_store(
-                            // The real profile, never `weak_for_tests`: this
-                            // is the one construction a deployment reaches.
-                            ordo_identity::Argon2idHasher::new(),
-                            store.clone(),
-                        )
-                        .with_pending_max(a.password_pending_max as usize),
-                    ),
-                    "passkey" => {
-                        let rp = a
-                            .relying_party
-                            .clone()
-                            .expect("auth_from_env builds a relying party for passkey");
-                        let keys: Arc<dyn ordo_identity::PasskeyStore> = Arc::new(
-                            crate::passkeys::PgPasskeyStore::open_on(store_pool.clone())
-                                .map_err(|e| BootRefusal::Database(e.to_string()))?,
-                        );
-                        let p = Arc::new(ordo_identity::PasskeyProvider::with_stores(
-                            rp,
-                            keys,
-                            ceremonies.clone(),
-                        ));
-                        passkey = Some(p.clone());
-                        Box::new(p)
-                    }
-                    crate::email_code::METHOD => {
-                        let policy = a
-                            .email
-                            .clone()
-                            .expect("auth_from_env reads the email policy for `email`");
-                        let codes: Arc<dyn crate::email_code::EmailCodeStore> = Arc::new(
-                            crate::email_code::PgEmailCodeStore::open_on(store_pool.clone())
-                                .map_err(|e| BootRefusal::Database(e.0.to_string()))?,
-                        );
-                        let queue: Arc<dyn crate::mail::MailQueue> = Arc::new(
-                            crate::mail::PgMailQueue::open_on(store_pool.clone())
-                                .map_err(|e| BootRefusal::Database(e.to_string()))?,
-                        );
-                        let p = Arc::new(
-                            crate::email_code::EmailCodeProvider::new(
-                                &cfg.token_secret,
-                                policy,
-                                codes,
-                                queue,
-                                directory_store.clone(),
-                                if a.auto_onboard {
-                                    ordo_identity::Provisioning::AutoOnboard
-                                } else {
-                                    ordo_identity::Provisioning::InviteOnly
-                                },
-                            )
-                            .with_recorder(recorder.clone()),
-                        );
-                        email = Some(p.clone());
-                        Box::new(crate::email_code::Registered(p))
-                    }
-                    name if oidc_connections.contains_key(name) => {
-                        let conn = oidc_connections
-                            .remove(name)
-                            .unwrap_or_else(|| unreachable!("checked just above"));
-                        let p = Arc::new(
-                            ordo_identity::oidc::OidcProvider::new(
-                                conn,
-                                ceremonies.clone(),
-                                crate::oidc::EgressFactory::deployment(
-                                    a.egress_roots.clone(),
-                                    a.egress_deny.clone(),
-                                ),
-                            )
-                            .map_err(|e| BootRefusal::Invalid {
-                                var: "ORDO_AUTH_METHODS",
-                                detail: format!("connection `{name}`: {e}"),
-                            })?,
-                        );
-                        oidc.push(p.clone());
-                        Box::new(p)
-                    }
-                    name => {
-                        let conn = connections
-                            .remove(name)
-                            .unwrap_or_else(|| unreachable!("auth_from_env refused `{name}`"));
-                        let transport = crate::federation::deployment_transport(
-                            &conn,
+            crate::email_code::METHOD => {
+                let policy = a
+                    .email
+                    .clone()
+                    .expect("auth_from_env reads the email policy for `email`");
+                let codes: Arc<dyn crate::email_code::EmailCodeStore> = Arc::new(
+                    crate::email_code::PgEmailCodeStore::open_on(store_pool.clone())
+                        .map_err(|e| BootRefusal::Database(e.0.to_string()))?,
+                );
+                let queue: Arc<dyn crate::mail::MailQueue> = Arc::new(
+                    crate::mail::PgMailQueue::open_on(store_pool.clone())
+                        .map_err(|e| BootRefusal::Database(e.to_string()))?,
+                );
+                let p = Arc::new(
+                    crate::email_code::EmailCodeProvider::new(
+                        &cfg.token_secret,
+                        policy,
+                        codes,
+                        queue,
+                        directory_store.clone(),
+                        if a.auto_onboard {
+                            ordo_identity::Provisioning::AutoOnboard
+                        } else {
+                            ordo_identity::Provisioning::InviteOnly
+                        },
+                    )
+                    .with_recorder(recorder.clone()),
+                );
+                email = Some(p.clone());
+                Box::new(crate::email_code::Registered(p))
+            }
+            name if oidc_connections.contains_key(name) => {
+                let conn = oidc_connections
+                    .remove(name)
+                    .unwrap_or_else(|| unreachable!("checked just above"));
+                let p = Arc::new(
+                    ordo_identity::oidc::OidcProvider::new(
+                        conn,
+                        ceremonies.clone(),
+                        crate::oidc::EgressFactory::deployment(
                             a.egress_roots.clone(),
                             a.egress_deny.clone(),
-                        );
-                        let p = Arc::new(
-                            ordo_identity::oauth2::OAuth2Provider::new(
-                                conn,
-                                ceremonies.clone(),
-                                transport,
-                            )
-                            .map_err(|e| BootRefusal::Invalid {
-                                var: "ORDO_AUTH_METHODS",
-                                detail: format!("connection `{name}`: {e}"),
-                            })?,
-                        );
-                        oauth2.push(p.clone());
-                        Box::new(p)
-                    }
-                };
-                registry
-                    .register(method, provider)
+                        ),
+                    )
                     .map_err(|e| BootRefusal::Invalid {
                         var: "ORDO_AUTH_METHODS",
-                        detail: e.to_string(),
-                    })?;
+                        detail: format!("connection `{name}`: {e}"),
+                    })?,
+                );
+                oidc.push(p.clone());
+                Box::new(p)
             }
-            // A guest's `resume` is always served: it answers only a secret
-            // the directory already holds, so with guests never switched on
-            // it answers nobody. A new guest is the stored setting's
-            // (`auth::guest`).
-            registry
-                .register(
-                    crate::auth::guest::METHOD,
-                    Box::new(crate::auth::guest::GuestProvider::new(
-                        directory_store.clone(),
-                    )),
-                )
-                .map_err(|e| BootRefusal::Invalid {
-                    var: "ORDO_AUTH_METHODS",
-                    detail: e.to_string(),
-                })?;
-            let directory = ordo_identity::directory::Directory::with_store(
-                if a.auto_onboard {
-                    ordo_identity::Provisioning::AutoOnboard
-                } else {
-                    ordo_identity::Provisioning::InviteOnly
-                },
+            name => {
+                let conn = connections
+                    .remove(name)
+                    .unwrap_or_else(|| unreachable!("auth_from_env refused `{name}`"));
+                let transport = crate::federation::deployment_transport(
+                    &conn,
+                    a.egress_roots.clone(),
+                    a.egress_deny.clone(),
+                );
+                let p = Arc::new(
+                    ordo_identity::oauth2::OAuth2Provider::new(conn, ceremonies.clone(), transport)
+                        .map_err(|e| BootRefusal::Invalid {
+                            var: "ORDO_AUTH_METHODS",
+                            detail: format!("connection `{name}`: {e}"),
+                        })?,
+                );
+                oauth2.push(p.clone());
+                Box::new(p)
+            }
+        };
+        registry
+            .register(method, provider)
+            .map_err(|e| BootRefusal::Invalid {
+                var: "ORDO_AUTH_METHODS",
+                detail: e.to_string(),
+            })?;
+    }
+    // A guest's `resume` is always served: it answers only a secret
+    // the directory already holds, so with guests never switched on
+    // it answers nobody. A new guest is the stored setting's
+    // (`auth::guest`).
+    registry
+        .register(
+            crate::auth::guest::METHOD,
+            Box::new(crate::auth::guest::GuestProvider::new(
                 directory_store.clone(),
-            );
-            let mut state = crate::auth::AuthState::new(
-                registry,
-                directory,
-                // **The same key the door verifies with**, derived from the
-                // same secret rather than read from the environment a
-                // second time. A deployment that mints under one key and
-                // verifies under another authenticates nobody and does it
-                // silently.
-                ordo_identity::TokenKey::from_secret(&cfg.token_secret),
-            )
-            .with_revocations(revocations.clone())
-            .with_recorder(recorder.clone())
-            .with_ceremonies(ceremonies)
-            .with_session_store(pg_revocations)
-            .with_session_lifetime(a.session_secs, a.session_max_secs)
-            .with_remember(crate::renewal::Remember {
-                store: renewals,
-                config: a.remember,
-                app_origins: cfg.cors.clone(),
-            })
-            .with_policy(Arc::new(
-                crate::session_policy::SessionPolicies::on_pool(a.session_layers, pool.clone())
-                    .with_home(cfg.space.0.clone())
-                    .with_stream(recorder.clone()),
-            ))
-            .with_guess_limits(Arc::new(
-                crate::guess_limits::GuessLimits::on_pool(guess_layers, pool.clone())
-                    .with_home(cfg.space.0.clone())
-                    .with_stream(recorder.clone()),
-            ))
-            .with_handoff(a.returns.clone(), a.handoff_secs)
-            .with_linking(a.linking);
-            state.methods_max_age = a.methods_max_age;
-            let mut state = match passkey {
-                Some(p) => state.with_passkey(p),
-                None => state,
-            };
-            for p in oauth2 {
-                state = state.with_oauth2(p);
-            }
-            for p in oidc {
-                state = state.with_oidc(p);
-            }
-            if let Some(p) = email {
-                state = state.with_email(p);
-            }
-            // Guest sign-in: the environment seeds the stored setting, and
-            // the boot says so when guests are on with no human check.
-            let guest_store = crate::auth::guest::GuestStore::new(pool.clone());
-            for note in guest_store
-                .boot(&a.guest, now_secs())
-                .await
-                .map_err(|detail| BootRefusal::Invalid {
-                    var: crate::auth::guest::SETTING,
-                    detail: detail.to_string(),
-                })?
-            {
-                eprintln!("  {note}");
-            }
-            if let Ok(mode) = guest_store.get().await {
-                if let Some(line) = crate::auth::guest::unguarded_line(mode, human_check.is_some())
-                {
-                    eprintln!("  {line}");
-                }
-            }
-            let state = state.with_guests(crate::auth::guest::Guests::stored(guest_store));
-            let state = match human_check.take() {
-                Some(check) => state.with_human_check(check),
-                None => state,
-            };
-            let state = state.with_identity_attrs(Arc::new(
-                crate::federation::PgIdentityAttrs::open_on(store_pool.clone())
-                    .map_err(|e| BootRefusal::Database(e.0.to_string()))?,
-            ));
-            // A person's own verified address (owner ruling 2026-10-22).
-            // Its codes come from the sign-in provider when `email` is a
-            // method, else from one made for confirming addresses only,
-            // which the registry never holds.
-            let mut contact = crate::contact_email::ContactEmails::on_pool(
-                a.email_required.clone(),
-                pool.clone(),
-            )
+            )),
+        )
+        .map_err(|e| BootRefusal::Invalid {
+            var: "ORDO_AUTH_METHODS",
+            detail: e.to_string(),
+        })?;
+    Ok(Providers {
+        registry,
+        passkey,
+        oauth2,
+        oidc,
+        email,
+    })
+}
+
+/// Guest sign-in and the human check.
+async fn admit_guests(
+    state: crate::auth::AuthState,
+    a: &AuthConfig,
+    pool: &Pool,
+    human_check: &mut Option<crate::auth::human::HumanCheck>,
+) -> Result<crate::auth::AuthState, BootRefusal> {
+    // Guest sign-in: the environment seeds the stored setting, and
+    // the boot says so when guests are on with no human check.
+    let guest_store = crate::auth::guest::GuestStore::new(pool.clone());
+    for note in guest_store
+        .boot(&a.guest, now_secs())
+        .await
+        .map_err(|detail| BootRefusal::Invalid {
+            var: crate::auth::guest::SETTING,
+            detail: detail.to_string(),
+        })?
+    {
+        eprintln!("  {note}");
+    }
+    if let Ok(mode) = guest_store.get().await {
+        if let Some(line) = crate::auth::guest::unguarded_line(mode, human_check.is_some()) {
+            eprintln!("  {line}");
+        }
+    }
+    let state = state.with_guests(crate::auth::guest::Guests::stored(guest_store));
+    let state = match human_check.take() {
+        Some(check) => state.with_human_check(check),
+        None => state,
+    };
+    Ok(state)
+}
+
+/// A person's own verified address.
+fn contact_emails(
+    a: &AuthConfig,
+    cfg: &RuntimeConfig,
+    boot: &Boot<'_>,
+    state: &crate::auth::AuthState,
+    directory_store: &Arc<dyn ordo_identity::DirectoryStore>,
+) -> Result<crate::contact_email::ContactEmails, BootRefusal> {
+    let Boot {
+        pool,
+        store_pool,
+        recorder,
+        ..
+    } = *boot;
+    // A person's own verified address (owner ruling 2026-10-22).
+    // Its codes come from the sign-in provider when `email` is a
+    // method, else from one made for confirming addresses only,
+    // which the registry never holds.
+    let mut contact =
+        crate::contact_email::ContactEmails::on_pool(a.email_required.clone(), pool.clone())
             .with_platform_ops(
                 crate::platform_ops::specs()
                     .into_iter()
@@ -1091,72 +1705,91 @@ async fn assemble_program(
             .with_home(cfg.space.0.clone())
             .with_change_touch(a.email_change_touch)
             .with_stream(recorder.clone());
-            if let Some(policy) = a.contact_codes.clone() {
-                let queue: Arc<dyn crate::mail::MailQueue> = Arc::new(
-                    crate::mail::PgMailQueue::open_on(store_pool.clone())
-                        .map_err(|e| BootRefusal::Database(e.to_string()))?,
+    if let Some(policy) = a.contact_codes.clone() {
+        let queue: Arc<dyn crate::mail::MailQueue> = Arc::new(
+            crate::mail::PgMailQueue::open_on(store_pool.clone())
+                .map_err(|e| BootRefusal::Database(e.to_string()))?,
+        );
+        let codes = match state.email.clone() {
+            Some(p) => p,
+            None => {
+                let store: Arc<dyn crate::email_code::EmailCodeStore> = Arc::new(
+                    crate::email_code::PgEmailCodeStore::open_on(store_pool.clone())
+                        .map_err(|e| BootRefusal::Database(e.0.to_string()))?,
                 );
-                let codes = match state.email.clone() {
-                    Some(p) => p,
-                    None => {
-                        let store: Arc<dyn crate::email_code::EmailCodeStore> = Arc::new(
-                            crate::email_code::PgEmailCodeStore::open_on(store_pool.clone())
-                                .map_err(|e| BootRefusal::Database(e.0.to_string()))?,
-                        );
-                        Arc::new(
-                            crate::email_code::EmailCodeProvider::new(
-                                &cfg.token_secret,
-                                policy,
-                                store,
-                                queue.clone(),
-                                directory_store.clone(),
-                                ordo_identity::Provisioning::InviteOnly,
-                            )
-                            .with_recorder(recorder.clone()),
-                        )
-                    }
-                };
-                contact = contact.with_mail(codes, queue);
+                Arc::new(
+                    crate::email_code::EmailCodeProvider::new(
+                        &cfg.token_secret,
+                        policy,
+                        store,
+                        queue.clone(),
+                        directory_store.clone(),
+                        ordo_identity::Provisioning::InviteOnly,
+                    )
+                    .with_recorder(recorder.clone()),
+                )
             }
-            if !a.email_required.is_off() {
-                eprintln!(
-                    "  {}={}: a signed-in person needs a verified email address for those ops",
-                    crate::contact_email::REQUIRED_ENV,
-                    a.email_required.word()
-                );
-            }
-            let state = Arc::new(state);
-            state.wire_contact(Arc::new(contact));
-            // G14: console keys, in the control database. A challenge is
-            // stateless, under a MAC key every replica derives from the
-            // token secret.
-            let console_store = crate::console_keys::ConsoleKeyStore::pg(pool.clone());
-            console_store
-                .ensure_tables()
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            let mut keys = crate::console_keys::ConsoleKeys::new(
-                console_store,
-                crate::console_keys::ConsoleKeys::challenge_key_from(&cfg.token_secret),
-                a.console_session_secs,
-                &cfg.space.0,
-            );
-            // With the identity service the console calls the door as the
-            // signed-in person; a console key left here must not sign in
-            // (`plan-identity-service.md` 6, G14).
-            if crate::identity_keys::IdentitySettings::from_env()
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                keys = keys.closed_by(crate::identity_keys::URL_ENV);
-            }
-            state.wire_console_keys(Arc::new(keys));
-            Some((state, revocations))
-        }
-    };
-    let revocations = auth.as_ref().map(|(_, r)| r.clone());
+        };
+        contact = contact.with_mail(codes, queue);
+    }
+    if !a.email_required.is_off() {
+        eprintln!(
+            "  {}={}: a signed-in person needs a verified email address for those ops",
+            crate::contact_email::REQUIRED_ENV,
+            a.email_required.word()
+        );
+    }
+    Ok(contact)
+}
 
+/// G14: console keys.
+async fn wire_console_keys(
+    state: &Arc<crate::auth::AuthState>,
+    a: &AuthConfig,
+    cfg: &RuntimeConfig,
+    pool: &Pool,
+) -> Result<(), BootRefusal> {
+    // G14: console keys, in the control database. A challenge is
+    // stateless, under a MAC key every replica derives from the
+    // token secret.
+    let console_store = crate::console_keys::ConsoleKeyStore::pg(pool.clone());
+    console_store
+        .ensure_tables()
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    let mut keys = crate::console_keys::ConsoleKeys::new(
+        console_store,
+        crate::console_keys::ConsoleKeys::challenge_key_from(&cfg.token_secret),
+        a.console_session_secs,
+        &cfg.space.0,
+    );
+    // With the identity service the console calls the door as the
+    // signed-in person; a console key left here must not sign in
+    // (`plan-identity-service.md` 6, G14).
+    if crate::identity_keys::IdentitySettings::from_env()
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        keys = keys.closed_by(crate::identity_keys::URL_ENV);
+    }
+    state.wire_console_keys(Arc::new(keys));
+    Ok(())
+}
+
+/// Step 11: the security drain, before the door.
+async fn start_security_drain(
+    cfg: &mut RuntimeConfig,
+    boot: &Boot<'_>,
+) -> Result<SecurityDrain, BootRefusal> {
+    let Boot {
+        pool,
+        metrics,
+        keys,
+        recorder,
+        spaces,
+        ..
+    } = *boot;
     // 11 — the security drain, BEFORE the door.
     //
     // Retention is handed to the supervisor's `secevent.retain` worker
@@ -1207,18 +1840,43 @@ async fn assemble_program(
     )
     .await
     .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    Ok(secdrain)
+}
 
+/// The access engine and the program it was built over.
+struct AccessEngine {
+    live: Arc<crate::deploy::Loaded>,
+    access: Arc<SwappableAccess>,
+}
+
+/// Steps 9 and 10: the access engine.
+async fn build_access(
+    cfg: &RuntimeConfig,
+    boot: &Boot<'_>,
+    delegations: &Arc<crate::delegation::PgDelegationRegistry>,
+    revocations: &Option<Arc<dyn ordo_identity::session::SessionRevocations>>,
+    auth: &Option<Signin>,
+) -> Result<AccessEngine, BootRefusal> {
+    let Boot {
+        pool,
+        metrics,
+        recorder,
+        credentials,
+        deployment,
+        second_levels,
+        ..
+    } = *boot;
     // 9/10 — the access engine from the POOL, never the `psql` fork.
     let live = deployment.current();
     let (door, unread) = door_for(
         &live.fixture,
-        &pool,
+        pool,
         &cfg.token_secret,
-        &metrics,
+        metrics,
         recorder.clone(),
         delegations.clone(),
         revocations.clone(),
-        &credentials,
+        credentials,
     )
     .await?;
     let access = Arc::new(SwappableAccess::new(door));
@@ -1242,7 +1900,7 @@ async fn assemble_program(
     // Staging clones (`plan-versions.md` §3.4): who opens one. A deployment
     // that never cloned reads an empty register.
     let clone_access = crate::clones::CloneAccess::new();
-    if let Err(e) = clone_access.refresh(&pool).await {
+    if let Err(e) = clone_access.refresh(pool).await {
         eprintln!("  the staging clones could not be read: {e}");
     }
     access.wire_clones(clone_access);
@@ -1262,7 +1920,16 @@ async fn assemble_program(
         detail,
     })?;
     access.set_stale_grace(grace).await;
+    Ok(AccessEngine { live, access })
+}
 
+/// The identity service's keys and the door for other deployments.
+async fn wire_identity_service(
+    boot: &Boot<'_>,
+    access: &Arc<SwappableAccess>,
+    auth: &Option<Signin>,
+) -> Result<Option<Arc<crate::peer_door::PeerDoor>>, BootRefusal> {
+    let pool = boot.pool;
     // Step 3 of `plan-identity-service.md`: the identity service's keys,
     // from `$identitykeys` first so a restart with the service down still
     // verifies, then fetched. Unset, the door accepts no deployment token.
@@ -1320,7 +1987,17 @@ async fn assemble_program(
             }
         }
     }
+    Ok(peer_door)
+}
 
+/// Cross-node invalidation.
+async fn connect_bus(
+    boot: &Boot<'_>,
+    live: &Arc<crate::deploy::Loaded>,
+) -> Result<Arc<crate::invalidation::PgInvalidationBus>, BootRefusal> {
+    let Boot {
+        metrics, spaces, ..
+    } = *boot;
     // Cross-node invalidation, so `?live=1` means something with more than
     // one replica.
     //
@@ -1340,17 +2017,18 @@ async fn assemble_program(
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?,
     );
-    // Kept as the concrete bus as well: a tenant created after boot lives in
-    // a database this bus was not listening to, and the two places that
-    // learn of one (the members notification and the access refresh tick)
-    // call `refresh` on it.
-    let bus: Arc<dyn ordo_api::InvalidationBus> = pg_bus.clone();
+    Ok(pg_bus)
+}
 
-    // Layer-1 attestation, when there is a key to sign with. `NoAttestation`
-    // is the deliberate way to stand up a door that cannot attest — not an
-    // absence, a stated posture.
-    let disabled = census(&cfg);
-    let security_checkpoint = cfg.security_checkpoint;
+/// What decides the bucket routing, read while `cfg` is whole.
+struct BlobSwitches {
+    bucket_credentials: Option<Arc<dyn ordo_exec::creds::BucketCredentials>>,
+    register_buckets: bool,
+    allow_plaintext_endpoint: bool,
+}
+
+/// The bucket routing's switches.
+fn read_blob_switches(cfg: &RuntimeConfig) -> Result<BlobSwitches, BootRefusal> {
     // U5: taken before the destructure below, because both are read where
     // the blob tier is built and `cfg` is gone by then. The credential
     // provider is resolved here rather than inside the match arm for the
@@ -1359,38 +2037,36 @@ async fn assemble_program(
     let blob_routing = cfg.blob_routing;
     let bucket_credentials = match blob_routing {
         BlobRouting::Single => None,
-        BlobRouting::Attached => Some(bucket_credentials_for_routing(&cfg)?),
+        BlobRouting::Attached => Some(bucket_credentials_for_routing(cfg)?),
     };
     // 18p U6, read here for `bucket_credentials`' reason: `cfg` is whole,
     // and the one condition that decides both the registration and the
     // wiring must be evaluated from the same value the registration above
     // used.
-    let register_buckets = buckets_wired(&cfg);
+    let register_buckets = buckets_wired(cfg);
     // The loopback exception's dev flag (D-S6). Read at the edge and passed
     // down, exactly as `HostAllowlist` is and for the same reason: a check
     // that reaches for a process global cannot be tested beside another
     // test that wants the other answer.
     let allow_plaintext_endpoint = ordo_env::switch_on("ORDO_DEV_UNSAFE_BUCKET_ENDPOINT", false);
-    let RuntimeConfig {
-        pg,
-        addr,
-        shutdown_grace,
-        space,
-        custody: custody_choice,
-        token_secret,
-        page_key,
-        checkpoint,
-        apex_domain,
-        cors,
-        blob,
-        exit_bundles,
-        import_bundles,
-        replica,
-        usage_flush,
-        usage_rollup,
-        sync,
-        ..
-    } = cfg;
+    Ok(BlobSwitches {
+        bucket_credentials,
+        register_buckets,
+        allow_plaintext_endpoint,
+    })
+}
+
+/// The one signer, and the door's layer-1 attestation over it.
+struct Attestation {
+    signer_for_workers: Option<Arc<ordo_commandlog::Ed25519Signer>>,
+    attest: Arc<dyn ordo_api::attest::AttestationSource>,
+}
+
+/// The attestation source.
+fn attestation(
+    pool: &Pool,
+    checkpoint: Option<ordo_commandlog::sign::Ed25519Signer>,
+) -> Attestation {
     // One signer, shared: the door's layer-1 attestation and the checkpoint
     // and attestation workers must sign under the same key, or a receiver
     // holding the published verifying key can check one and not the other.
@@ -1402,22 +2078,37 @@ async fn assemble_program(
         )),
         None => Arc::new(ordo_api::attest::NoAttestation),
     };
+    Attestation {
+        signer_for_workers,
+        attest,
+    }
+}
 
-    // **Reconciliation at boot** (17aa). Before the drain starts and before
-    // anything is served, each space this boot knows the name of has its
-    // chain compared against the control database's record of the heads it
-    // signed, which a restore of the space's own database cannot roll back.
-    //
-    // It **answers**; it does not refuse the process. The owner, 2026-09-21:
-    // *"the system should not be dependent on the rest of the data designs,
-    // deployment space, or tenants"*. A tenant whose chain moved backwards
-    // is quarantined by `Spaces` and reported by `/health/ready`, and the
-    // deployment keeps serving every other tenant and the control plane —
-    // which is also what keeps the door up for `ordo restore --record`, the
-    // command that explains the rewind. See [`reconcile_at_boot`] for what
-    // this settles on its own and what it will not.
-    let reconciled = reconcile_at_boot(&spaces, &space.0).await;
+/// The blob tier, when a store is configured.
+struct BlobTier {
+    blob_label: Option<String>,
+    blobs: Option<ordo_api::blob::BlobState>,
+    stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
+    pipeline: Option<Arc<ordo_blob::BlobPipeline>>,
+    buckets: Option<Arc<crate::bucket_ops::BucketOps>>,
+    blob_door: Option<Arc<dyn ordo_exec::import::BlobDoor>>,
+}
 
+/// Mounts the blob tier.
+async fn mount_blobs(
+    blob: Option<BlobBinding>,
+    switches: BlobSwitches,
+    boot: &Boot<'_>,
+    access: &Arc<SwappableAccess>,
+) -> Result<BlobTier, BootRefusal> {
+    let BlobSwitches {
+        bucket_credentials,
+        register_buckets,
+        allow_plaintext_endpoint,
+    } = switches;
+    let Boot {
+        pool, keys, spaces, ..
+    } = *boot;
     // The blob tier, mounted when a store is configured.
     //
     // Held on the `Runtime` because the sweep (R3) and the exit ops both
@@ -1458,7 +2149,7 @@ async fn assemble_program(
                 // `bucket_ops::attach` ensures it on its own path for the
                 // same reason.
                 Some(credentials) => {
-                    ordo_exec::bucket::ensure_table(&pool)
+                    ordo_exec::bucket::ensure_table(pool)
                         .await
                         .map_err(|e| BootRefusal::Database(e.to_string()))?;
                     Arc::new(ordo_exec::bucket::AttachedStores::new(
@@ -1532,13 +2223,25 @@ async fn assemble_program(
             )
         }
     };
+    Ok(BlobTier {
+        blob_label,
+        blobs,
+        stores,
+        pipeline,
+        buckets,
+        blob_door,
+    })
+}
 
-    // The platform ops' state, from the runtime's own pieces.
-    let recovery_handle: crate::identity_ops::RecoveryHandle = Arc::default();
+/// G3: the executor an accepted share writes its acl rows through.
+fn share_acl(boot: &Boot<'_>, pg: &PoolConfig) -> Arc<dyn crate::share_accept::AclRunner> {
+    let Boot {
+        deployment, spaces, ..
+    } = *boot;
     // G3: an accepted share writes its acl rows through the same executor
     // the door dispatches program ops to, as the sharer, so the rows land in
     // the sharer's own chain under the sharer's guards.
-    let acl: Arc<dyn crate::share_accept::AclRunner> = Arc::new(crate::share_accept::ExecutorAcl {
+    Arc::new(crate::share_accept::ExecutorAcl {
         executor: Arc::new(crate::FixtureExecutor {
             spaces: spaces.clone(),
             pg: ordo_conformance::Pg {
@@ -1548,7 +2251,14 @@ async fn assemble_program(
             page_size: 50,
         }),
         registry: deployment.clone(),
-    });
+    })
+}
+
+/// A tenant's own CORS origins, loaded.
+async fn load_tenant_origins(
+    boot: &Boot<'_>,
+) -> Result<Arc<crate::tenant_origins::TenantOriginMap>, BootRefusal> {
+    let Boot { pool, recorder, .. } = *boot;
     // A tenant's own CORS origins (`design-public-path.md` §8). Off until
     // the deployment owner sets `ORDO_CORS_TENANT_ORIGINS_MAX`.
     let tenant_origins = {
@@ -1567,6 +2277,11 @@ async fn assemble_program(
             .map_err(|e| BootRefusal::Database(e.to_string()))?;
         map
     };
+    Ok(tenant_origins)
+}
+
+/// Proxy mode's pacer.
+fn proxy_pacer(metrics: &Arc<Metrics>) -> Result<Option<Arc<crate::proxy::Pacer>>, BootRefusal> {
     // Proxy mode (`crate::proxy`): off until the deployment owner names the
     // header and the proxies trusted to set it. Slows a busy visitor down,
     // never refuses one.
@@ -1589,7 +2304,20 @@ async fn assemble_program(
                 ))
             })
     };
-    let redeem_hook: crate::credential_ops::RedeemHook = Arc::default();
+    Ok(pacer)
+}
+
+/// The app secrets for backend functions.
+async fn open_secrets(
+    boot: &Boot<'_>,
+    space: &SpaceId,
+) -> Result<Arc<crate::secrets::SecretStore>, BootRefusal> {
+    let Boot {
+        pool,
+        keys,
+        deployment,
+        ..
+    } = *boot;
     // Backend functions: the app secrets, sealed under the deployment's own
     // keys in the control database, bound by the serving program.
     let secrets = Arc::new(
@@ -1600,92 +2328,107 @@ async fn assemble_program(
         .ensure_table()
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
-    let platform_ops = platform_ops_for(PlatformWiring {
-        metrics: &metrics,
-        replica: &replica,
-        session_policy: auth.as_ref().and_then(|(a, _)| a.policy.clone()),
-        guess_limits: auth.as_ref().map(|(a, _)| a.guess.clone()),
-        contact: auth.as_ref().and_then(|(a, _)| a.contact().cloned()),
-        console_keys: auth.as_ref().and_then(|(a, _)| a.console_keys().cloned()),
-        secrets: &secrets,
-        origins: tenant_origins.clone(),
-        redeem_hook: redeem_hook.clone(),
-        second_levels: &second_levels,
-        recovery: recovery_handle.clone(),
-        recovery_policy: cfg.recovery.clone(),
-        provisioning: cfg.provisioning.clone(),
-        acl: Some(acl),
-        pool: &pool,
-        keys: &keys,
-        access: &access,
-        delegations: &delegations,
-        pools: spaces.pools(),
-        spaces: &spaces,
-        exit_bundles,
-        import_bundles,
-        blob_door,
-        attest: signer_for_workers.is_some(),
-        home: space.clone(),
-        stores: stores.clone(),
-        pipeline,
-        serving: Some(&deployment),
-        credentials: &credentials,
-        buckets,
-        members: Some(MemberWiring {
-            token_secret: cfg.token_secret,
-            metrics: &metrics,
-            deployment: &deployment,
-            directory: match &cfg.auth {
-                Some(_) => Some(Arc::new(
-                    crate::principal_directory::PgDirectoryStore::open_on(store_pool.clone())
-                        .map_err(|e| BootRefusal::Database(e.to_string()))?,
-                )),
-                None => None,
-            },
-            tickets: match &cfg.auth {
-                Some(_) => {
-                    crate::tickets::ensure_table(&pool)
-                        .await
-                        .map_err(|e| BootRefusal::Database(e.to_string()))?;
-                    let store = crate::tickets::PgTicketStore::open_on(store_pool.clone())
-                        .map_err(|e| BootRefusal::Database(e.to_string()))?;
-                    Some(Arc::new(
-                        crate::tickets::Tickets::new(Arc::new(store))
-                            .with_recorder(access.recorder.clone()),
-                    ))
-                }
-                None => None,
-            },
-            // The same switch as the identity-enrolment policy above, read
-            // as what it now is: the ceiling. A deployment with no
-            // authentication has no sign-in to admit anybody through, and
-            // gets the narrower one.
-            ceiling: crate::admission::Ceiling::from_auto_onboard(
-                cfg.auth.as_ref().is_some_and(|a| a.auto_onboard),
-            ),
-            credentials: match (&cfg.auth, &revocations) {
-                (Some(a), Some(revocations)) => Some(CredentialWiring {
-                    store: Arc::new(
-                        crate::credentials::PgCredentialStore::open_on(store_pool.clone())
-                            .map_err(|e| BootRefusal::Database(e.to_string()))?,
-                    ),
-                    revocations: revocations.clone(),
-                    session_max_secs: a.session_max_secs,
-                    // Off unless the deployment says so: an administrator
-                    // typing somebody's password is the less secure shape
-                    // and the owner ruled it a recorded option (A4).
-                    allow_temporary: temporary_passwords_from(
-                        std::env::var("ORDO_AUTH_TEMPORARY_PASSWORDS")
-                            .ok()
-                            .as_deref(),
-                    )?,
-                }),
-                _ => None,
-            },
-        }),
-    })
-    .await?;
+    Ok(secrets)
+}
 
+/// The membership commands' wiring, part of the platform ops' state.
+async fn member_wiring<'a>(
+    boot: &Boot<'a>,
+    auth: &Option<AuthConfig>,
+    token_secret: [u8; 32],
+    access: &Arc<SwappableAccess>,
+    revocations: &Option<Arc<dyn ordo_identity::session::SessionRevocations>>,
+) -> Result<MemberWiring<'a>, BootRefusal> {
+    let Boot {
+        pool,
+        store_pool,
+        metrics,
+        deployment,
+        ..
+    } = *boot;
+    Ok(MemberWiring {
+        token_secret,
+        metrics,
+        deployment,
+        directory: match auth {
+            Some(_) => Some(Arc::new(
+                crate::principal_directory::PgDirectoryStore::open_on(store_pool.clone())
+                    .map_err(|e| BootRefusal::Database(e.to_string()))?,
+            )),
+            None => None,
+        },
+        tickets: match auth {
+            Some(_) => {
+                crate::tickets::ensure_table(pool)
+                    .await
+                    .map_err(|e| BootRefusal::Database(e.to_string()))?;
+                let store = crate::tickets::PgTicketStore::open_on(store_pool.clone())
+                    .map_err(|e| BootRefusal::Database(e.to_string()))?;
+                Some(Arc::new(
+                    crate::tickets::Tickets::new(Arc::new(store))
+                        .with_recorder(access.recorder.clone()),
+                ))
+            }
+            None => None,
+        },
+        // The same switch as the identity-enrolment policy above, read
+        // as what it now is: the ceiling. A deployment with no
+        // authentication has no sign-in to admit anybody through, and
+        // gets the narrower one.
+        ceiling: crate::admission::Ceiling::from_auto_onboard(
+            auth.as_ref().is_some_and(|a| a.auto_onboard),
+        ),
+        credentials: match (auth, revocations) {
+            (Some(a), Some(revocations)) => Some(CredentialWiring {
+                store: Arc::new(
+                    crate::credentials::PgCredentialStore::open_on(store_pool.clone())
+                        .map_err(|e| BootRefusal::Database(e.to_string()))?,
+                ),
+                revocations: revocations.clone(),
+                session_max_secs: a.session_max_secs,
+                // Off unless the deployment says so: an administrator
+                // typing somebody's password is the less secure shape
+                // and the owner ruled it a recorded option (A4).
+                allow_temporary: temporary_passwords_from(
+                    std::env::var("ORDO_AUTH_TEMPORARY_PASSWORDS")
+                        .ok()
+                        .as_deref(),
+                )?,
+            }),
+            _ => None,
+        },
+    })
+}
+
+/// What the sign-in routes take from the platform ops.
+struct ForSignin {
+    enrolment_ops: EnrolmentOps,
+    members_for_hold: Option<Arc<crate::member_ops::MemberOps>>,
+    tenants_for_signup: Option<Arc<crate::tenant_ops::TenantOps>>,
+    share_for_auth: Option<Arc<crate::share_ops::ShareOps>>,
+    release_for_auth: Option<Arc<crate::release_ops::ReleaseOps>>,
+    links_for_auth: Option<Arc<crate::share_links::ShareLinks>>,
+    consent_for_auth: Option<Arc<crate::consent::Ceremony>>,
+}
+
+/// The admission and the credential ops enrolment adds to the sign-in.
+type EnrolmentOps = (
+    Option<Arc<crate::admission::Admission>>,
+    Option<Arc<crate::credential_ops::CredentialOps>>,
+);
+
+/// The platform ops' handles taken before `platform_ops` moves into the
+/// door.
+struct Split {
+    for_signin: ForSignin,
+    apply_for_backfills: Option<Arc<crate::apply_op::DeploymentOps>>,
+}
+
+/// Takes the handles the sign-in routes and the backfills need.
+fn split_platform_ops(
+    platform_ops: &crate::platform_ops::PlatformOps,
+    keys: &Arc<dyn KeyProvider>,
+) -> Split {
     // Kept for the sign-in routes; `platform_ops` moves into the door below.
     let enrolment_ops = (
         platform_ops.admission.clone(),
@@ -1711,6 +2454,31 @@ async fn assemble_program(
     if let Some(apply) = &apply_for_backfills {
         let _ = apply.backfill_keys.set(keys.clone());
     }
+    Split {
+        for_signin: ForSignin {
+            enrolment_ops,
+            members_for_hold,
+            tenants_for_signup,
+            share_for_auth,
+            release_for_auth,
+            links_for_auth,
+            consent_for_auth,
+        },
+        apply_for_backfills,
+    }
+}
+
+/// Step G4: the door and the client for other deployments.
+async fn wire_peer_ops(
+    platform_ops: &crate::platform_ops::PlatformOps,
+    peer_door: &Option<Arc<crate::peer_door::PeerDoor>>,
+    boot: &Boot<'_>,
+    space: &SpaceId,
+    apply_for_backfills: &Option<Arc<crate::apply_op::DeploymentOps>>,
+) {
+    let Boot {
+        keys, deployment, ..
+    } = *boot;
     // Step G4 of `plan-federation-grants.md`: the holder's ops get the door
     // for other deployments; the apply and the key registration get the
     // client, signing with a key derived from this deployment's custody.
@@ -1756,11 +2524,22 @@ async fn assemble_program(
             ),
         }
     }
+}
+
+/// Tenant-owned sign-in providers.
+fn wire_tenant_providers(
+    auth: &Option<Signin>,
+    auth_config: Option<&AuthConfig>,
+    platform_ops: &crate::platform_ops::PlatformOps,
+    enrolment_ops: &EnrolmentOps,
+    keys: &Arc<dyn KeyProvider>,
+    space: &SpaceId,
+) {
     // Tenant-owned sign-in providers (`plan-tenant-providers.md`): one state
     // for the four ops and the sign-in routes. Wired whenever there is
     // authentication, so the ops answer, off, with the setting to change.
     if let (Some((state, _)), Some(a), Some(members)) =
-        (&auth, cfg.auth.as_ref(), platform_ops.members.clone())
+        (auth, auth_config, platform_ops.members.clone())
     {
         if let (Some(directory), Some(ceremonies)) =
             (members.directory.clone(), state.ceremonies.clone())
@@ -1795,7 +2574,16 @@ async fn assemble_program(
             state.wire_tenant_connections(tc);
         }
     }
+}
 
+/// The quota ledger and the gate the door checks.
+struct Quotas {
+    quotas: Option<Arc<crate::quotas::PgQuotas>>,
+    quota_gate: Arc<dyn ordo_api::QuotaGate>,
+}
+
+/// 17n M2: the quota gate.
+fn choose_quota_gate(metrics: &Arc<Metrics>) -> Quotas {
     // 17n M2: `PgQuotas` when the ledger is on, `NoQuota` otherwise — a
     // deployment with no `$quotas` row is never refused either way, since
     // `PgQuotas::check` starts with nothing configured and only gates what
@@ -1807,7 +2595,11 @@ async fn assemble_program(
         Some(q) => q.clone(),
         None => Arc::new(ordo_api::NoQuota),
     };
+    Quotas { quotas, quota_gate }
+}
 
+/// The public read path's cache and CDN hook.
+fn read_public_path(metrics: &Arc<Metrics>) -> Result<ordo_api::PublicPath, BootRefusal> {
     // The public read path's cache and CDN hook (`design-public-path.md` §3,
     // §9). Read at every boot; a bad value refuses the boot by name.
     let public_path = {
@@ -1830,6 +2622,19 @@ async fn assemble_program(
             },
         )
     };
+    Ok(public_path)
+}
+
+/// External entities: the gate, and the timer that re-reads them.
+fn watch_external(
+    boot: &Boot<'_>,
+) -> Result<Arc<crate::external_check::ExternalGate>, BootRefusal> {
+    let Boot {
+        pool,
+        deployment,
+        spaces,
+        ..
+    } = *boot;
     // External entities (slice C, `external-entities`): a timer re-reads the
     // tables the served program declares, and while one is down every op
     // that reads it answers `external_changed`. The boot read refuses a bad
@@ -1892,48 +2697,71 @@ async fn assemble_program(
         external_every,
         Some(tenants),
     );
-    let external_for_health = external_gate.clone();
-    let api = ApiState {
-        registry: deployment.handle(),
-        // Metered outside, platform ops inside, so a platform op's duration
-        // is timed like any other op's. With the order reversed the
-        // platform executor answers `std.space.*` before the meter is
-        // reached, and those ops would never appear in the histograms.
-        executor: Arc::new(crate::metrics::MeteredExecutor::new(
-            Arc::new(crate::external_check::ExternalGated::new(
-                Arc::new(crate::platform_ops::PlatformExecutor::new(
-                    Arc::new(crate::FixtureExecutor {
-                        spaces: spaces.clone(),
-                        // The `Pg` handle `FixtureExecutor` still carries. It is
-                        // used by nothing on the dispatch path — see the note on
-                        // the field — and the door's access question goes
-                        // through `SwappableAccess`, never through
-                        // `MemberAccess`.
-                        pg: ordo_conformance::Pg {
-                            db: pg.db.clone(),
-                            ..ordo_conformance::Pg::default()
-                        },
-                        page_size: 50,
-                    }),
-                    platform_ops,
-                )),
-                external_gate,
-            )),
-            metrics.clone(),
-        )),
-        access: access.clone(),
-        quota: quota_gate,
-        bus,
-        replay,
-        attest,
-        page_key,
-        sync,
-        live_streams: ordo_api::LiveStreams::new(ordo_api::LiveSettings::from_env()),
-        refine_limits: ordo_api::RefineLimits::from_env(),
-        public: public_path,
-    };
+    Ok(external_gate)
+}
 
-    let platform = PlatformState::new(
+/// The executor the door dispatches to.
+fn dispatch_executor(
+    boot: &Boot<'_>,
+    pg: &PoolConfig,
+    platform_ops: Arc<crate::platform_ops::PlatformOps>,
+    external_gate: Arc<crate::external_check::ExternalGate>,
+) -> Arc<crate::metrics::MeteredExecutor> {
+    let Boot {
+        metrics, spaces, ..
+    } = *boot;
+    // Metered outside, platform ops inside, so a platform op's duration
+    // is timed like any other op's. With the order reversed the
+    // platform executor answers `std.space.*` before the meter is
+    // reached, and those ops would never appear in the histograms.
+    Arc::new(crate::metrics::MeteredExecutor::new(
+        Arc::new(crate::external_check::ExternalGated::new(
+            Arc::new(crate::platform_ops::PlatformExecutor::new(
+                Arc::new(crate::FixtureExecutor {
+                    spaces: spaces.clone(),
+                    // The `Pg` handle `FixtureExecutor` still carries. It is
+                    // used by nothing on the dispatch path — see the note on
+                    // the field — and the door's access question goes
+                    // through `SwappableAccess`, never through
+                    // `MemberAccess`.
+                    pg: ordo_conformance::Pg {
+                        db: pg.db.clone(),
+                        ..ordo_conformance::Pg::default()
+                    },
+                    page_size: 50,
+                }),
+                platform_ops,
+            )),
+            external_gate,
+        )),
+        metrics.clone(),
+    ))
+}
+
+/// The platform routes' state.
+fn platform_state(
+    wired: &Wired<'_>,
+    secdrain: &SecurityDrain,
+    external_for_health: Arc<crate::external_check::ExternalGate>,
+    blob_label: Option<String>,
+    credential_labels: Vec<String>,
+    warnings: Vec<crate::tightened::Tightened>,
+) -> PlatformState {
+    let Wired {
+        boot,
+        access,
+        space,
+        ..
+    } = *wired;
+    let Boot {
+        pool,
+        metrics,
+        keys,
+        deployment,
+        spaces,
+        ..
+    } = boot;
+    PlatformState::new(
         access.clone(),
         deployment.clone(),
         pool.clone(),
@@ -1959,235 +2787,298 @@ async fn assemble_program(
     // check asks whether one is *attached*, not whether `ORDO_BLOB_STORE`
     // parsed — `blob_label` is `Some` only once `blob_from_env` produced a
     // working `BlobBinding` above.
-    .with_blob_label(blob_label.clone())
+    .with_blob_label(blob_label)
     .with_credential_labels(credential_labels)
-    .with_warnings(warnings.clone());
+    .with_warnings(warnings)
+}
+
+/// What enrolment, sharing, recovery and the second step add to the
+/// sign-in routes.
+fn wire_signin_routes(
+    wired: &Wired<'_>,
+    state: &Arc<crate::auth::AuthState>,
+    for_signin: ForSignin,
+    recovery_policy: &crate::recovery::RecoveryPolicy,
+    second_factor: &crate::second_factors::SecondFactorConfig,
+) -> Result<(), BootRefusal> {
+    let Wired { boot, access, .. } = *wired;
+    let Boot {
+        pool, store_pool, ..
+    } = boot;
+    let ForSignin {
+        enrolment_ops,
+        members_for_hold,
+        tenants_for_signup,
+        share_for_auth,
+        release_for_auth,
+        links_for_auth,
+        consent_for_auth,
+    } = for_signin;
     // What enrolment adds to the sign-in routes: tickets, the admission a
     // sign-in that names a tenant runs, and the credential ops a forced
     // password change needs. They are the platform ops' own, so a ticket
     // redeemed at sign-in is the same store `std.space.createPerson` issued
     // into.
-    if let Some((state, _)) = &auth {
-        let tickets = enrolment_ops
-            .0
-            .as_ref()
-            .and_then(|a| a.tickets.clone())
-            .or_else(|| enrolment_ops.1.as_ref().map(|c| c.tickets.clone()));
-        state.wire_enrolment(crate::auth::Enrolment {
-            tickets: tickets.clone(),
-            admission: enrolment_ops.0.clone(),
-            credentials: enrolment_ops.1.clone(),
-        });
-        // P4: a person's own list of tenants, read from the door's live
-        // engine so a removal or a suspension is as absent here as there.
-        {
-            let live = access.clone();
-            state.wire_spaces(Arc::new(crate::auth::spaces::TenantLister {
-                engine: Arc::new(move || live.current().engine.clone()),
-                pool: Some(pool.clone()),
-            }));
-        }
-        if let Some(share) = share_for_auth {
-            state.wire_sharing(share);
-        }
-        // 27aq: deleting one's own account, refused while any tenant's
-        // release rule still holds the person.
-        if let Some(release) = release_for_auth {
-            let live = access.clone();
-            // Whether, and when, a deleted account's data is removed: the app
-            // developer's `ORDO_ACCOUNT_REMOVAL`, default never (2026-10-06).
-            let removal = crate::account_removal::Removal::from_env().map_err(|detail| {
-                BootRefusal::Invalid {
-                    var: crate::account_removal::REMOVAL_ENV,
-                    detail,
-                }
-            })?;
-            state.wire_account(Arc::new(crate::auth::account::Accounts {
-                release,
-                engine: Arc::new(move || live.current().engine.clone()),
-                removal,
-            }));
-        }
-        if let Some(links) = links_for_auth {
-            state.wire_links(links);
-        }
-        if let Some(consent) = consent_for_auth {
-            state.wire_consent(consent);
-        }
-        if let Some(tenants) = tenants_for_signup {
-            state.wire_signup(Arc::new(crate::self_serve::Signup::new(
-                crate::self_serve::SelfServeStore::new(pool.clone()),
-                tenants,
-            )));
-        }
-        // Credential recovery (`plan-passkey-recovery.md`): its cases in
-        // `$recovery`, its tickets in the enrolment tickets' store, its acts
-        // in the door's own recorder and mirrored into each tenant the
-        // person belongs to.
-        // The factors' store, opened once: recovery removes them when it
-        // completes and the second step reads and writes them.
-        let second_store: Arc<dyn crate::second_factor_store::SecondFactorStore> = Arc::new(
-            crate::second_factor_store::PgSecondFactorStore::open_on(store_pool.clone())
-                .map_err(|e| BootRefusal::Database(e.to_string()))?,
-        );
-        if let Some(tickets) = tickets {
-            let cases = crate::recovery::PgRecoveryStore::open_on(store_pool.clone())
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            let door = access.clone();
-            let door_for_hold = access.clone();
-            let door_for_roles = access.clone();
-            let codes = crate::recovery_codes::PgCodeStore::open_on(store_pool.clone())
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            let policy = cfg.recovery.clone();
-            let mut service =
-                crate::recovery::Recovery::new(Arc::new(cases), tickets, policy.clone());
-            // A recovery removes every second factor once it completes (owner,
-            // 2026-09-29), and not when it is opened.
-            service =
-                service.with_settlement(Arc::new(crate::second_factors::RemoveSecondFactors {
-                    store: second_store.clone(),
-                    passkey: state.passkey.clone(),
-                    recorder: Some(access.recorder.clone()),
-                }));
-            // A contest puts back the sign-in settings a person can change
-            // (second-step level, contact email) to their value when the
-            // case opened (owner, 2026-10-25).
-            {
-                let mut settings: Vec<Arc<dyn crate::recovery_settings::PersonSetting>> =
-                    vec![Arc::new(crate::recovery_settings::SecondStepLevel(
-                        second_store.clone(),
-                    ))];
-                if let Some(emails) = state.contact().cloned() {
-                    settings.push(Arc::new(crate::recovery_settings::ContactEmailSetting {
-                        emails,
-                        runtime: tokio::runtime::Handle::current(),
-                    }));
-                }
-                let snapshots = crate::recovery_settings::PgSnapshots::open_on(store_pool.clone())
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?;
-                service =
-                    service.with_settlement(Arc::new(crate::recovery_settings::RestoreSettings {
-                        snapshots: Arc::new(snapshots),
-                        settings,
-                        keep_secs: policy
-                            .contest_secs
-                            .saturating_mul(2)
-                            .saturating_add(90 * 86_400),
-                    }));
-            }
-            // A tenant that holds suspends a recovered person once the
-            // recovery completes (R6).
-            if let Some(members) = members_for_hold.clone() {
-                service = service.with_settlement(Arc::new(crate::recovery_hold::HoldOnRecovery {
-                    members,
-                    tenants: crate::recovery_hold::TenantRecovery::new(
-                        pool.clone(),
-                        policy.hold_default,
-                    ),
-                    tenants_of: Box::new(move |person| {
-                        door_for_hold
-                            .current()
-                            .engine
-                            .spaces_of(&ordo_identity::PrincipalId(person.to_string()))
-                            .into_iter()
-                            .map(|(space, _, _)| space.0)
-                            .collect()
-                    }),
-                    runtime: tokio::runtime::Handle::current(),
-                }));
-            }
-            // A tenant may switch recovery codes off for the people it created.
-            if enrolment_ops.1.is_some() {
-                service =
-                    service.with_codes_gate(Arc::new(crate::recovery_hold::TenantCodesGate {
-                        managed: crate::credential_ops::ManagedStore::new(pool.clone()),
-                        tenants: crate::recovery_hold::TenantRecovery::new(
-                            pool.clone(),
-                            policy.hold_default,
-                        ),
-                        runtime: tokio::runtime::Handle::current(),
-                    }));
-            }
-            // A person whose only sign-ins belong to an outside provider is
-            // recovered by that provider, so no case is opened for them.
-            let outside_dir: Arc<dyn ordo_identity::DirectoryStore> = Arc::new(
-                crate::principal_directory::PgDirectoryStore::open_on(store_pool.clone())
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?,
-            );
-            let recovery = Arc::new(
-                service
-                    .with_directory(outside_dir)
-                    .with_recorder(access.recorder.clone())
-                    .with_codes(Arc::new(
-                        crate::recovery_codes::RecoveryCodes::new(Arc::new(codes))
-                            .with_set_size(policy.codes_per_set),
-                    ))
-                    .with_tenants(Box::new(move |person| {
-                        door.current()
-                            .engine
-                            .spaces_of(&ordo_identity::PrincipalId(person.to_string()))
-                            .into_iter()
-                            .map(|(space, _, _)| space.0)
-                            .collect()
-                    }))
-                    // A case about a tenant's owner reaches its managers.
-                    .with_roles(crate::recovery::roles_from(door_for_roles)),
-            );
-            // The deployment owner's recovery ops reach it through this
-            // handle, and the sign-in routes through the auth state.
-            let _ = recovery_handle.set(recovery.clone());
-            state.wire_recovery(recovery);
-        }
-        // The second step (`plan-second-factor.md`): its factors in
-        // `$secondfactor`, a code-generating factor's secret sealed under the
-        // deployment's own custody.
-        {
-            let factors = second_store.clone();
-            let second = cfg.second_factor.clone();
-            let factors_for_keys = factors.clone();
-            let factors_for_policy = factors.clone();
-            let totp = Arc::new(crate::second_factors::TotpMethod::new(
-                factors.clone(),
-                crate::second_factors::Sealer::new(keys.clone()),
-                second.clone(),
-            ));
-            let mut methods = crate::second_factors::SecondFactors::new(second.clone())
-                .with_levels(second_levels.clone())
-                .with_store(factors_for_policy)
-                .with_totp(totp);
-            // The same backup codes recovery issues stand in for a lost factor.
-            if let Some(codes) = state.recovery().and_then(|r| r.codes().cloned()) {
-                methods = methods.with_backup(Arc::new(
-                    crate::second_factors::BackupCodeMethod::new(codes, factors, &second),
-                ));
-            }
-            // A security key as a second factor needs the passkey provider: the
-            // same verifier and the same `$passkey` table, told apart by role.
-            if let Some(passkey) = state.passkey.clone() {
-                methods =
-                    methods.with_key(Arc::new(crate::second_factors::SecurityKeyMethod::new(
-                        factors_for_keys,
-                        passkey,
-                        second.clone(),
-                    )));
-            }
-            state.wire_second_factors(Arc::new(methods));
-            // A credential reset removes them too, when the person redeems it.
-            let (hook_store, hook_passkey) = (second_store.clone(), state.passkey.clone());
-            let _ = redeem_hook.set(Arc::new(move |principal: &str| {
-                crate::second_factors::remove_all_for(
-                    hook_store.as_ref(),
-                    hook_passkey.as_ref(),
-                    principal,
-                )
-            }));
-        }
+    let tickets = enrolment_ops
+        .0
+        .as_ref()
+        .and_then(|a| a.tickets.clone())
+        .or_else(|| enrolment_ops.1.as_ref().map(|c| c.tickets.clone()));
+    state.wire_enrolment(crate::auth::Enrolment {
+        tickets: tickets.clone(),
+        admission: enrolment_ops.0.clone(),
+        credentials: enrolment_ops.1.clone(),
+    });
+    // P4: a person's own list of tenants, read from the door's live
+    // engine so a removal or a suspension is as absent here as there.
+    {
+        let live = access.clone();
+        state.wire_spaces(Arc::new(crate::auth::spaces::TenantLister {
+            engine: Arc::new(move || live.current().engine.clone()),
+            pool: Some(pool.clone()),
+        }));
     }
-    let platform = match &auth {
-        Some((state, _)) => platform.with_auth(state.clone()),
-        None => platform,
-    };
+    if let Some(share) = share_for_auth {
+        state.wire_sharing(share);
+    }
+    // 27aq: deleting one's own account, refused while any tenant's
+    // release rule still holds the person.
+    if let Some(release) = release_for_auth {
+        let live = access.clone();
+        // Whether, and when, a deleted account's data is removed: the app
+        // developer's `ORDO_ACCOUNT_REMOVAL`, default never (2026-10-06).
+        let removal =
+            crate::account_removal::Removal::from_env().map_err(|detail| BootRefusal::Invalid {
+                var: crate::account_removal::REMOVAL_ENV,
+                detail,
+            })?;
+        state.wire_account(Arc::new(crate::auth::account::Accounts {
+            release,
+            engine: Arc::new(move || live.current().engine.clone()),
+            removal,
+        }));
+    }
+    if let Some(links) = links_for_auth {
+        state.wire_links(links);
+    }
+    if let Some(consent) = consent_for_auth {
+        state.wire_consent(consent);
+    }
+    if let Some(tenants) = tenants_for_signup {
+        state.wire_signup(Arc::new(crate::self_serve::Signup::new(
+            crate::self_serve::SelfServeStore::new(pool.clone()),
+            tenants,
+        )));
+    }
+    // Credential recovery (`plan-passkey-recovery.md`): its cases in
+    // `$recovery`, its tickets in the enrolment tickets' store, its acts
+    // in the door's own recorder and mirrored into each tenant the
+    // person belongs to.
+    // The factors' store, opened once: recovery removes them when it
+    // completes and the second step reads and writes them.
+    let second_store: Arc<dyn crate::second_factor_store::SecondFactorStore> = Arc::new(
+        crate::second_factor_store::PgSecondFactorStore::open_on(store_pool.clone())
+            .map_err(|e| BootRefusal::Database(e.to_string()))?,
+    );
+    if let Some(tickets) = tickets {
+        wire_recovery(
+            wired,
+            state,
+            tickets,
+            recovery_policy,
+            &second_store,
+            &members_for_hold,
+            &enrolment_ops,
+        )?;
+    }
+    // The second step (`plan-second-factor.md`): its factors in
+    // `$secondfactor`, a code-generating factor's secret sealed under the
+    // deployment's own custody.
+    wire_second_factors(wired, state, &second_store, second_factor);
+    Ok(())
+}
 
+/// Credential recovery.
+fn wire_recovery(
+    wired: &Wired<'_>,
+    state: &Arc<crate::auth::AuthState>,
+    tickets: Arc<crate::tickets::Tickets>,
+    recovery_policy: &crate::recovery::RecoveryPolicy,
+    second_store: &Arc<dyn crate::second_factor_store::SecondFactorStore>,
+    members_for_hold: &Option<Arc<crate::member_ops::MemberOps>>,
+    enrolment_ops: &EnrolmentOps,
+) -> Result<(), BootRefusal> {
+    let Wired {
+        boot,
+        access,
+        recovery_handle,
+        ..
+    } = *wired;
+    let Boot {
+        pool, store_pool, ..
+    } = boot;
+    let cases = crate::recovery::PgRecoveryStore::open_on(store_pool.clone())
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    let door = access.clone();
+    let door_for_hold = access.clone();
+    let door_for_roles = access.clone();
+    let codes = crate::recovery_codes::PgCodeStore::open_on(store_pool.clone())
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    let policy = recovery_policy.clone();
+    let mut service = crate::recovery::Recovery::new(Arc::new(cases), tickets, policy.clone());
+    // A recovery removes every second factor once it completes (owner,
+    // 2026-09-29), and not when it is opened.
+    service = service.with_settlement(Arc::new(crate::second_factors::RemoveSecondFactors {
+        store: second_store.clone(),
+        passkey: state.passkey.clone(),
+        recorder: Some(access.recorder.clone()),
+    }));
+    // A contest puts back the sign-in settings a person can change
+    // (second-step level, contact email) to their value when the
+    // case opened (owner, 2026-10-25).
+    {
+        let mut settings: Vec<Arc<dyn crate::recovery_settings::PersonSetting>> = vec![Arc::new(
+            crate::recovery_settings::SecondStepLevel(second_store.clone()),
+        )];
+        if let Some(emails) = state.contact().cloned() {
+            settings.push(Arc::new(crate::recovery_settings::ContactEmailSetting {
+                emails,
+                runtime: tokio::runtime::Handle::current(),
+            }));
+        }
+        let snapshots = crate::recovery_settings::PgSnapshots::open_on(store_pool.clone())
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+        service = service.with_settlement(Arc::new(crate::recovery_settings::RestoreSettings {
+            snapshots: Arc::new(snapshots),
+            settings,
+            keep_secs: policy
+                .contest_secs
+                .saturating_mul(2)
+                .saturating_add(90 * 86_400),
+        }));
+    }
+    // A tenant that holds suspends a recovered person once the
+    // recovery completes (R6).
+    if let Some(members) = members_for_hold.clone() {
+        service = service.with_settlement(Arc::new(crate::recovery_hold::HoldOnRecovery {
+            members,
+            tenants: crate::recovery_hold::TenantRecovery::new(pool.clone(), policy.hold_default),
+            tenants_of: Box::new(move |person| {
+                door_for_hold
+                    .current()
+                    .engine
+                    .spaces_of(&ordo_identity::PrincipalId(person.to_string()))
+                    .into_iter()
+                    .map(|(space, _, _)| space.0)
+                    .collect()
+            }),
+            runtime: tokio::runtime::Handle::current(),
+        }));
+    }
+    // A tenant may switch recovery codes off for the people it created.
+    if enrolment_ops.1.is_some() {
+        service = service.with_codes_gate(Arc::new(crate::recovery_hold::TenantCodesGate {
+            managed: crate::credential_ops::ManagedStore::new(pool.clone()),
+            tenants: crate::recovery_hold::TenantRecovery::new(pool.clone(), policy.hold_default),
+            runtime: tokio::runtime::Handle::current(),
+        }));
+    }
+    // A person whose only sign-ins belong to an outside provider is
+    // recovered by that provider, so no case is opened for them.
+    let outside_dir: Arc<dyn ordo_identity::DirectoryStore> = Arc::new(
+        crate::principal_directory::PgDirectoryStore::open_on(store_pool.clone())
+            .map_err(|e| BootRefusal::Database(e.to_string()))?,
+    );
+    let recovery = Arc::new(
+        service
+            .with_directory(outside_dir)
+            .with_recorder(access.recorder.clone())
+            .with_codes(Arc::new(
+                crate::recovery_codes::RecoveryCodes::new(Arc::new(codes))
+                    .with_set_size(policy.codes_per_set),
+            ))
+            .with_tenants(Box::new(move |person| {
+                door.current()
+                    .engine
+                    .spaces_of(&ordo_identity::PrincipalId(person.to_string()))
+                    .into_iter()
+                    .map(|(space, _, _)| space.0)
+                    .collect()
+            }))
+            // A case about a tenant's owner reaches its managers.
+            .with_roles(crate::recovery::roles_from(door_for_roles)),
+    );
+    // The deployment owner's recovery ops reach it through this
+    // handle, and the sign-in routes through the auth state.
+    let _ = recovery_handle.set(recovery.clone());
+    state.wire_recovery(recovery);
+    Ok(())
+}
+
+/// The second step.
+fn wire_second_factors(
+    wired: &Wired<'_>,
+    state: &Arc<crate::auth::AuthState>,
+    second_store: &Arc<dyn crate::second_factor_store::SecondFactorStore>,
+    second_factor: &crate::second_factors::SecondFactorConfig,
+) {
+    let Wired {
+        boot, redeem_hook, ..
+    } = *wired;
+    let Boot {
+        keys,
+        second_levels,
+        ..
+    } = boot;
+    let factors = second_store.clone();
+    let second = second_factor.clone();
+    let factors_for_keys = factors.clone();
+    let factors_for_policy = factors.clone();
+    let totp = Arc::new(crate::second_factors::TotpMethod::new(
+        factors.clone(),
+        crate::second_factors::Sealer::new(keys.clone()),
+        second.clone(),
+    ));
+    let mut methods = crate::second_factors::SecondFactors::new(second.clone())
+        .with_levels(second_levels.clone())
+        .with_store(factors_for_policy)
+        .with_totp(totp);
+    // The same backup codes recovery issues stand in for a lost factor.
+    if let Some(codes) = state.recovery().and_then(|r| r.codes().cloned()) {
+        methods = methods.with_backup(Arc::new(crate::second_factors::BackupCodeMethod::new(
+            codes, factors, &second,
+        )));
+    }
+    // A security key as a second factor needs the passkey provider: the
+    // same verifier and the same `$passkey` table, told apart by role.
+    if let Some(passkey) = state.passkey.clone() {
+        methods = methods.with_key(Arc::new(crate::second_factors::SecurityKeyMethod::new(
+            factors_for_keys,
+            passkey,
+            second.clone(),
+        )));
+    }
+    state.wire_second_factors(Arc::new(methods));
+    // A credential reset removes them too, when the person redeems it.
+    let (hook_store, hook_passkey) = (second_store.clone(), state.passkey.clone());
+    let _ = redeem_hook.set(Arc::new(move |principal: &str| {
+        crate::second_factors::remove_all_for(hook_store.as_ref(), hook_passkey.as_ref(), principal)
+    }));
+}
+
+/// The tenant catch-up and this node's row in `$nodes`.
+struct NodeTracking {
+    catchup: Arc<crate::tenant_forward::CatchUp>,
+    node_status: Arc<crate::node_status::NodeStatus>,
+}
+
+/// The tenant catch-up, and what this node reports it serves.
+fn track_node(
+    wired: &Wired<'_>,
+    apply_for_backfills: &Option<Arc<crate::apply_op::DeploymentOps>>,
+) -> Result<NodeTracking, BootRefusal> {
+    let Wired { boot, replica, .. } = *wired;
+    let Boot { pool, spaces, .. } = boot;
     let catchup = crate::tenant_forward::CatchUp::new(spaces.clone(), pool.clone());
     if let Some(apply) = &apply_for_backfills {
         catchup.steps_with(apply.clone());
@@ -2209,6 +3100,27 @@ async fn assemble_program(
         Duration::from_secs(beat_secs),
     );
     catchup.report_to(node_status.clone());
+    Ok(NodeTracking {
+        catchup,
+        node_status,
+    })
+}
+
+/// The program's routines and the live set the workers read.
+struct Routines {
+    triggers: TriggerWiring,
+    routines: Arc<crate::routines::LiveRoutines>,
+}
+
+/// The program's routines (checklist 12a).
+fn routine_wiring(
+    boot: &Boot<'_>,
+    space: &SpaceId,
+    mail: &Option<crate::mail::MailChannel>,
+) -> Routines {
+    let Boot {
+        deployment, spaces, ..
+    } = *boot;
     // The program's routines (checklist 12a). Empty wiring for a program
     // that declares none, so the trigger workers stay off and say why.
     let triggers = {
@@ -2218,23 +3130,28 @@ async fn assemble_program(
             &live.version,
             spaces.clone(),
             &space.0,
-            cfg.mail.is_some(),
+            mail.is_some(),
         )
     };
     let routines = Arc::new(crate::routines::LiveRoutines::following(
         triggers.clone(),
         spaces.clone(),
         space.0.clone(),
-        cfg.mail.is_some(),
+        mail.is_some(),
     ));
-    if cfg.mail.is_some() {
-        crate::mail::ensure_table(&pool)
-            .await
-            .map_err(|e| BootRefusal::Database(e.to_string()))?;
-    }
+    Routines { triggers, routines }
+}
+
+/// A person's own download.
+fn own_download(
+    wired: &Wired<'_>,
+    delegable: &crate::delegable::DelegablePolicy,
+) -> ordo_api::download::DownloadState {
+    let Wired { boot, access, .. } = *wired;
+    let deployment = boot.deployment;
     // A person's own download (owner ruling 2026-10-22). Off until the
     // program marks an op `download`; read from the live version per call.
-    let download = ordo_api::download::DownloadState::new(
+    ordo_api::download::DownloadState::new(
         Arc::new(crate::own_download::ProgramDownload {
             deployment: deployment.clone(),
             stream: Some(access.recorder.clone()),
@@ -2242,7 +3159,29 @@ async fn assemble_program(
         }),
         ordo_api::download::DownloadLimits::from_env(),
     )
-    .open_to_delegated(cfg.delegable.opens(ordo_api::download::DOWNLOAD_NAME));
+    .open_to_delegated(delegable.opens(ordo_api::download::DOWNLOAD_NAME))
+}
+
+/// What backend functions are built from, read before the `Runtime`.
+struct FunctionParts {
+    pool_for_functions: Pool,
+    secrets_for_functions: Arc<crate::secrets::SecretStore>,
+    functions_deny: ordo_egress::DenyList,
+    functions_settings: crate::functions::FnSettings,
+    functions_blobs: Option<Arc<dyn ordo_api::BlobPort>>,
+    functions_versions: Arc<Deployment>,
+    functions_engine_cache: Option<std::path::PathBuf>,
+}
+
+/// Backend functions' settings.
+fn prepare_functions(
+    boot: &Boot<'_>,
+    secrets: &Arc<crate::secrets::SecretStore>,
+    blobs: &Option<ordo_api::blob::BlobState>,
+) -> Result<FunctionParts, BootRefusal> {
+    let Boot {
+        pool, deployment, ..
+    } = *boot;
     let pool_for_functions = pool.clone();
     let secrets_for_functions = secrets.clone();
     // The deny list mail and attestation use: the categories plus
@@ -2272,127 +3211,104 @@ async fn assemble_program(
         crate::functions::engine_cache_from_vars(&env)
             .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     };
-    Ok(Runtime {
-        mail: cfg.mail.clone(),
-        custody_label: custody_choice.label(),
-        warnings,
-        auth_label: cfg.auth.as_ref().map(|a| {
-            format!(
-                "{} over $credential; session {}s, ceiling {}s; {}",
-                a.methods.join(", "),
-                a.session_secs,
-                a.session_max_secs,
-                if a.auto_onboard {
-                    "auto-onboard"
-                } else {
-                    "invite-only"
-                }
-            ) + &a
-                .email
-                .as_ref()
-                .map(|p| format!("; {}", p.describe()))
-                .unwrap_or_default()
-        }),
-        recovery_label: cfg.auth.as_ref().map(|_| cfg.recovery.describe()),
-        second_step_label: cfg.auth.as_ref().map(|_| cfg.second_factor.describe()),
-        second_levels: second_levels.clone(),
-        passkey_label: cfg
-            .auth
-            .as_ref()
-            .and_then(|a| a.relying_party.as_ref())
-            .map(|rp| {
-                format!(
-                    "relying party {} ({}); {} origin(s) under it{}",
-                    rp.rp_id(),
-                    rp.name(),
-                    rp.origins().len(),
-                    if rp.related_origins().is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            ", {} related origin(s) on other domains (publish \
-                             /.well-known/webauthn on {})",
-                            rp.related_origins().len(),
-                            rp.rp_id()
-                        )
-                    }
-                )
-            }),
-        apex_domain,
-        cors,
-        tenant_origins,
-        pacer,
-        cfg_addr: addr,
-        shutdown_grace,
-        space,
-        system_space,
-        deployment_owners: cfg.deployment_owners.clone(),
-        pg,
-        witness,
-        reconciled,
-        pool,
-        keys,
-        credentials,
-        deployment,
-        access,
-        metrics,
-        api,
-        platform,
-        secdrain,
-        security_checkpoint,
-        token_secret,
-        delegations,
-        pg_bus,
-        disabled,
-        blob_label,
-        versions_line,
-        blobs,
-        download,
-        stores,
-        triggers,
-        routines,
-        checkpoint_policy: ordo_exec::cadence::LogPolicy::DEFAULT,
-        checkpoint_signer: signer_for_workers,
-        replica,
-        usage_flush,
-        usage_rollup,
-        catchup,
-        node_status,
-        functions: {
-            let functions = Arc::new(
-                crate::functions::HostFunctions::new(
-                    ordo_fn::HostConfig {
-                        engine_cache: functions_engine_cache,
-                        ..ordo_fn::HostConfig::default()
-                    },
-                    crate::functions::FnTable::default(),
-                    spaces.clone(),
-                    pool_for_functions.clone(),
-                    crate::secrets::fn_fetch_sinking(
-                        secrets_for_functions.clone(),
-                        ordo_egress::TlsRoots::webpki(),
-                        functions_deny,
-                        functions_settings.fetch_limits(),
-                        pool_for_functions,
-                    ),
-                    secrets_for_functions,
-                )
-                .with_blobs(functions_blobs)
-                .with_settings(functions_settings)
-                .with_versions(functions_versions),
-            );
-            if let Some(apply) = &apply_for_backfills {
-                let runner: Arc<dyn crate::backfill::BackfillFunctions> = functions.clone();
-                let _ = apply.backfill_functions.set(runner);
-                let _ = apply
-                    .spaces
-                    .set(spaces.clone() as Arc<dyn crate::deployment_ops::ServingNode>);
+    Ok(FunctionParts {
+        pool_for_functions,
+        secrets_for_functions,
+        functions_deny,
+        functions_settings,
+        functions_blobs,
+        functions_versions,
+        functions_engine_cache,
+    })
+}
+
+/// Backend functions, handed to the backfills.
+fn build_functions(
+    parts: FunctionParts,
+    spaces: &Arc<crate::spaces::Spaces>,
+    apply_for_backfills: &Option<Arc<crate::apply_op::DeploymentOps>>,
+) -> Arc<crate::functions::HostFunctions> {
+    let FunctionParts {
+        pool_for_functions,
+        secrets_for_functions,
+        functions_deny,
+        functions_settings,
+        functions_blobs,
+        functions_versions,
+        functions_engine_cache,
+    } = parts;
+    let functions = Arc::new(
+        crate::functions::HostFunctions::new(
+            ordo_fn::HostConfig {
+                engine_cache: functions_engine_cache,
+                ..ordo_fn::HostConfig::default()
+            },
+            crate::functions::FnTable::default(),
+            spaces.clone(),
+            pool_for_functions.clone(),
+            crate::secrets::fn_fetch_sinking(
+                secrets_for_functions.clone(),
+                ordo_egress::TlsRoots::webpki(),
+                functions_deny,
+                functions_settings.fetch_limits(),
+                pool_for_functions,
+            ),
+            secrets_for_functions,
+        )
+        .with_blobs(functions_blobs)
+        .with_settings(functions_settings)
+        .with_versions(functions_versions),
+    );
+    if let Some(apply) = &apply_for_backfills {
+        let runner: Arc<dyn crate::backfill::BackfillFunctions> = functions.clone();
+        let _ = apply.backfill_functions.set(runner);
+        let _ = apply
+            .spaces
+            .set(spaces.clone() as Arc<dyn crate::deployment_ops::ServingNode>);
+    }
+    functions
+}
+
+/// What the startup log prints for the authentication surface.
+fn auth_label(auth: Option<&AuthConfig>) -> Option<String> {
+    auth.map(|a| {
+        format!(
+            "{} over $credential; session {}s, ceiling {}s; {}",
+            a.methods.join(", "),
+            a.session_secs,
+            a.session_max_secs,
+            if a.auto_onboard {
+                "auto-onboard"
+            } else {
+                "invite-only"
             }
-            functions
-        },
-        spaces,
-        quotas,
-        secrets,
+        ) + &a
+            .email
+            .as_ref()
+            .map(|p| format!("; {}", p.describe()))
+            .unwrap_or_default()
+    })
+}
+
+/// What the startup log prints for passkeys.
+fn passkey_label(auth: Option<&AuthConfig>) -> Option<String> {
+    auth.and_then(|a| a.relying_party.as_ref()).map(|rp| {
+        format!(
+            "relying party {} ({}); {} origin(s) under it{}",
+            rp.rp_id(),
+            rp.name(),
+            rp.origins().len(),
+            if rp.related_origins().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", {} related origin(s) on other domains (publish \
+                         /.well-known/webauthn on {})",
+                    rp.related_origins().len(),
+                    rp.rp_id()
+                )
+            }
+        )
     })
 }
 

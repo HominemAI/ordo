@@ -170,6 +170,36 @@ pub struct PlatformOps {
     pub security_record: Option<Arc<crate::security_record::SecurityRecordOps>>,
 }
 
+/// The state a deployment wired for an op surface, or the refusal for an
+/// assembly that registered the surface and wired nothing for it:
+/// "this deployment registered {registered} and wired no state {for_what}".
+///
+/// That is a bug in the assembly, not a state a caller reaches on a correct
+/// one, so the refusal is internal. Every "wired no state" message in
+/// `PlatformOps` is built here; `for_what` carries the pronoun and any reason.
+pub(super) fn wired<'a, T: ?Sized>(
+    slot: &'a Option<Arc<T>>,
+    registered: &str,
+    for_what: &str,
+) -> Result<&'a T, ExecError> {
+    slot.as_deref().ok_or_else(|| {
+        ExecError::internal(format!(
+            "this deployment registered {registered} and wired no state {for_what}"
+        ))
+    })
+}
+
+/// The state a deployment wired, or a tenant refusal saying which setting
+/// it lacks. For surfaces whose state is absent by configuration (no
+/// sign-in), not by an assembly bug; `why` is the whole message.
+pub(super) fn configured<'a, T: ?Sized>(
+    slot: &'a Option<Arc<T>>,
+    why: &'static str,
+) -> Result<&'a T, ExecError> {
+    slot.as_deref()
+        .ok_or_else(|| ExecError::new(ordo_api::ErrorCode::TenantRefused, why))
+}
+
 impl PlatformOps {
     /// Read the engine the door decides with on every call, rather than the
     /// one handed to [`PlatformOps::new`]. For an assembly that swaps its
@@ -260,11 +290,7 @@ impl PlatformOps {
     }
 
     pub(super) fn pause_ops(&self) -> Result<&crate::pause::PauseOps, ExecError> {
-        self.pause.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered the pause ops and wired no state for them",
-            )
-        })
+        wired(&self.pause, "the pause ops", "for them")
     }
 
     /// Give the audit surface the delegation registry the door consults, so
@@ -288,13 +314,12 @@ impl PlatformOps {
     }
 
     pub(super) fn attest(&self) -> Result<&crate::attest_ops::AttestOps, ExecError> {
-        self.attest.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered an attestation op and wired no state for it; \
-                 the two go together, because an attestation surface that answers \
-                 partially is worse than one that is not there",
-            )
-        })
+        wired(
+            &self.attest,
+            "an attestation op",
+            "for it; the two go together, because an attestation surface that answers \
+             partially is worse than one that is not there",
+        )
     }
 
     /// Wire the bucket op. Same builder shape and same reason: a
@@ -305,11 +330,13 @@ impl PlatformOps {
     }
 
     pub(super) fn buckets(&self) -> Result<&crate::bucket_ops::BucketOps, ExecError> {
-        self.buckets.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered `std.space.attachBucket` and wired no state                  for it — a storage-custody op that answers partially is worse than one                  that is not there",
-            )
-        })
+        // The run of spaces in this message is a line continuation lost in an
+        // earlier edit. It is kept as it is: the text is what callers see.
+        wired(
+            &self.buckets,
+            "`std.space.attachBucket`",
+            "                 for it — a storage-custody op that answers partially is worse than one                  that is not there",
+        )
     }
 
     /// Wire the deploy door (18l). Same builder shape: a deployment that
@@ -342,11 +369,7 @@ impl PlatformOps {
     }
 
     pub(super) fn release_ops(&self) -> Result<&crate::release_ops::ReleaseOps, ExecError> {
-        self.release.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered std.space.leave and wired no state for it",
-            )
-        })
+        wired(&self.release, "std.space.leave", "for it")
     }
 
     pub fn with_members(mut self, members: Arc<crate::member_ops::MemberOps>) -> PlatformOps {
@@ -355,13 +378,12 @@ impl PlatformOps {
     }
 
     pub(super) fn member_ops(&self) -> Result<&crate::member_ops::MemberOps, ExecError> {
-        self.members.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered the membership commands and wired no state for \
-                 them, and a door that accepts a member and admits nobody is worse than one \
-                 that is not there",
-            )
-        })
+        wired(
+            &self.members,
+            "the membership commands",
+            "for them, and a door that accepts a member and admits nobody is worse than one \
+             that is not there",
+        )
     }
 
     pub fn with_share(mut self, share: Arc<crate::share_ops::ShareOps>) -> PlatformOps {
@@ -375,13 +397,11 @@ impl PlatformOps {
     }
 
     pub(super) fn link_ops(&self) -> Result<&crate::share_links::ShareLinks, ExecError> {
-        self.links.as_deref().ok_or_else(|| {
-            ExecError::new(
-                ordo_api::ErrorCode::TenantRefused,
-                "this deployment has no authentication configured (ORDO_AUTH_METHODS), so a \
-                 share link has nothing to open it with",
-            )
-        })
+        configured(
+            &self.links,
+            "this deployment has no authentication configured (ORDO_AUTH_METHODS), so a \
+             share link has nothing to open it with",
+        )
     }
 
     pub fn with_observed_cost(
@@ -476,23 +496,19 @@ impl PlatformOps {
     }
 
     pub(super) fn invite_ops(&self) -> Result<&crate::invite_ops::InviteOps, ExecError> {
-        self.invite.as_deref().ok_or_else(|| {
-            ExecError::new(
-                ordo_api::ErrorCode::TenantRefused,
-                "this deployment has no authentication configured (ORDO_AUTH_METHODS), so an \
-                 invitation has nobody to be redeemed by",
-            )
-        })
+        configured(
+            &self.invite,
+            "this deployment has no authentication configured (ORDO_AUTH_METHODS), so an \
+             invitation has nobody to be redeemed by",
+        )
     }
 
     pub(super) fn share_ops(&self) -> Result<&crate::share_ops::ShareOps, ExecError> {
-        self.share.as_deref().ok_or_else(|| {
-            ExecError::new(
-                ordo_api::ErrorCode::TenantRefused,
-                "this deployment has no authentication configured (ORDO_AUTH_METHODS), so a \
-                 share has nobody to be redeemed by",
-            )
-        })
+        configured(
+            &self.share,
+            "this deployment has no authentication configured (ORDO_AUTH_METHODS), so a \
+             share has nobody to be redeemed by",
+        )
     }
 
     pub fn with_identities(
@@ -509,13 +525,11 @@ impl PlatformOps {
     }
 
     pub(super) fn identity_ops(&self) -> Result<&crate::identity_ops::IdentityOps, ExecError> {
-        self.identity.as_deref().ok_or_else(|| {
-            ExecError::new(
-                ordo_api::ErrorCode::TenantRefused,
-                "this deployment has no credential recovery configured (it needs passkey \
-                 authentication, ORDO_AUTH_METHODS)",
-            )
-        })
+        configured(
+            &self.identity,
+            "this deployment has no credential recovery configured (it needs passkey \
+             authentication, ORDO_AUTH_METHODS)",
+        )
     }
 
     pub fn with_admission(mut self, admission: Arc<crate::admission::Admission>) -> PlatformOps {
@@ -532,11 +546,7 @@ impl PlatformOps {
     }
 
     pub(super) fn admission_ops(&self) -> Result<&crate::admission::Admission, ExecError> {
-        self.admission.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered the admission ops and wired no state for them",
-            )
-        })
+        wired(&self.admission, "the admission ops", "for them")
     }
 
     pub fn with_credentials(
@@ -550,13 +560,11 @@ impl PlatformOps {
     pub(super) fn credential_ops(
         &self,
     ) -> Result<&crate::credential_ops::CredentialOps, ExecError> {
-        self.credentials.as_deref().ok_or_else(|| {
-            ExecError::new(
-                ordo_api::ErrorCode::TenantRefused,
-                "this deployment has no authentication configured (ORDO_AUTH_METHODS), so it \
-                 holds no credentials for a tenant to give or reset",
-            )
-        })
+        configured(
+            &self.credentials,
+            "this deployment has no authentication configured (ORDO_AUTH_METHODS), so it \
+             holds no credentials for a tenant to give or reset",
+        )
     }
 
     pub fn with_reap(mut self, reap: Arc<crate::reap_op::ReapOps>) -> PlatformOps {
@@ -565,13 +573,12 @@ impl PlatformOps {
     }
 
     pub(super) fn reap_ops(&self) -> Result<&crate::reap_op::ReapOps, ExecError> {
-        self.reap.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered `std.space.reap` and wired no state for it — an \
-                 op that releases resources and answers partially is worse than one that is \
-                 not there",
-            )
-        })
+        wired(
+            &self.reap,
+            "`std.space.reap`",
+            "for it — an op that releases resources and answers partially is worse than one \
+             that is not there",
+        )
     }
 
     /// The door reads which tenants are dev branches, so a deployment admin
@@ -585,32 +592,124 @@ impl PlatformOps {
     }
 
     pub(super) fn tenant_ops(&self) -> Result<&crate::tenant_ops::TenantOps, ExecError> {
-        self.tenants.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered `std.space.create` and wired no state for it — a \
-                 door that accepts a tenant and creates nothing is worse than one that is not \
-                 there",
-            )
-        })
+        wired(
+            &self.tenants,
+            "`std.space.create`",
+            "for it — a door that accepts a tenant and creates nothing is worse than one \
+             that is not there",
+        )
     }
 
     pub(super) fn apply_ops(&self) -> Result<&crate::apply_op::DeploymentOps, ExecError> {
-        self.apply.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered `std.deployment.apply` and wired no state for \
-                 it — a deploy door that answers partially is worse than one that is not \
-                 there",
-            )
-        })
+        wired(
+            &self.apply,
+            "`std.deployment.apply`",
+            "for it — a deploy door that answers partially is worse than one that is not \
+             there",
+        )
     }
 
     pub(super) fn exit(&self) -> Result<&crate::exit_ops::ExitOps, ExecError> {
-        self.exit.as_deref().ok_or_else(|| {
-            ExecError::internal(
-                "this deployment registered an exit op and wired no state for it — the two \
-                 go together, because an exit op that answers partially is worse than one \
-                 that is not there",
+        wired(
+            &self.exit,
+            "an exit op",
+            "for it — the two go together, because an exit op that answers partially is \
+             worse than one that is not there",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use ordo_api::ErrorCode;
+    use ordo_identity::grants::{GrantError, GrantRecord, NewGrant};
+    use ordo_identity::principal::{GrantId, PrincipalId, SpaceId, Timestamp};
+
+    struct NoGrants;
+
+    #[async_trait]
+    impl GrantRegistry for NoGrants {
+        async fn record(&self, _: &NewGrant) -> Result<(), GrantError> {
+            Ok(())
+        }
+        async fn revoke(&self, _: &SpaceId, _: &GrantId, _: Timestamp) -> Result<(), GrantError> {
+            Ok(())
+        }
+        async fn callers_of(
+            &self,
+            _: &SpaceId,
+            _: &str,
+            _: Timestamp,
+        ) -> Result<Vec<GrantRecord>, GrantError> {
+            Ok(Vec::new())
+        }
+        async fn grants_of(
+            &self,
+            _: &SpaceId,
+            _: &PrincipalId,
+        ) -> Result<Vec<GrantRecord>, GrantError> {
+            Ok(Vec::new())
+        }
+        async fn is_live(
+            &self,
+            _: &SpaceId,
+            _: &GrantId,
+            _: Timestamp,
+        ) -> Result<bool, GrantError> {
+            Ok(true)
+        }
+    }
+
+    fn unwired() -> PlatformOps {
+        PlatformOps::new(
+            Arc::new(AccessEngine::new()),
+            Arc::new(NoGrants),
+            Arc::new(|| 0),
+        )
+    }
+
+    /// The text of an unwired surface's refusal is what an operator reads,
+    /// so building it in one place must leave it byte for byte as it was.
+    #[test]
+    fn unwired_refusals_keep_their_exact_text() {
+        let ops = unwired();
+
+        let pause = ops.pause_ops().err().expect("no pause state is wired");
+        assert_eq!(pause.code, ErrorCode::Internal);
+        assert_eq!(
+            pause.message,
+            "this deployment registered the pause ops and wired no state for them"
+        );
+
+        let attest = ops.attest().err().expect("no attestation state is wired");
+        assert_eq!(
+            attest.message,
+            "this deployment registered an attestation op and wired no state for it; the \
+             two go together, because an attestation surface that answers partially is \
+             worse than one that is not there"
+        );
+
+        // The run of spaces is in today's text, and is kept.
+        let buckets = ops.buckets().err().expect("no bucket state is wired");
+        assert_eq!(
+            buckets.message,
+            format!(
+                "this deployment registered `std.space.attachBucket` and wired no state{}for \
+                 it — a storage-custody op that answers partially is worse than one{}that is \
+                 not there",
+                " ".repeat(18),
+                " ".repeat(18),
             )
-        })
+        );
+
+        let links = ops.link_ops().err().expect("no share-link state is wired");
+        assert_eq!(links.code, ErrorCode::TenantRefused);
+        assert_eq!(
+            links.message,
+            "this deployment has no authentication configured (ORDO_AUTH_METHODS), so a \
+             share link has nothing to open it with"
+        );
     }
 }

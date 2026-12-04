@@ -19,8 +19,10 @@
 use std::time::{Duration, Instant};
 
 use ordo_conformance::Pg;
+use ordo_evolution::schema_apply::{
+    self as sa, Applied, ExecFailure, LockPolicy, Phase, Program, Step,
+};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::schema_apply::{self as sa, Applied, ExecFailure, LockPolicy, Phase, Program, Step};
 
 /// Two entities and one op: enough to apply, and rows to put in `a`.
 const V1: &str = r#"

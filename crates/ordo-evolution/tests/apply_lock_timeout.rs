@@ -19,8 +19,8 @@
 use std::time::{Duration, Instant};
 
 use ordo_conformance::Pg;
+use ordo_evolution::schema_apply::{self as sa, ExecFailure, Executed, LockPolicy, Phase, Step};
 use ordo_exec::{migrate, Pool, PoolConfig};
-use ordo_host::schema_apply::{self as sa, ExecFailure, Executed, LockPolicy, Phase, Step};
 
 fn cfg(db: &str) -> PoolConfig {
     PoolConfig {

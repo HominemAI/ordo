@@ -20,10 +20,10 @@ use ordo_commandlog::{
     Value,
 };
 use ordo_conformance::Pg;
+use ordo_evolution::schema_apply::{self as sa, Applied, Choices, Program};
 use ordo_exec::undo::{self, MoneyRounding, RevertPolicy};
 use ordo_exec::CommandLogTx;
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::schema_apply::{self as sa, Applied, Choices, Program};
 
 fn src(total: &str) -> String {
     format!(

@@ -108,7 +108,7 @@ test-group = 'notes-app'
 filter = '''
     package(ordo-conformance)
   | binary_id(ordo-playground::server)
-  | binary_id(ordo-host::take_param)
+  | binary_id(ordo-evolution::take_param)
 '''
 test-group = 'seeded-once'
 

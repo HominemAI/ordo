@@ -11,8 +11,8 @@
 //! Needs the conformance cluster. Its own databases, prefixed `ordo_jsonchg_`.
 
 use ordo_conformance::Pg;
+use ordo_evolution::schema_apply::{self as sa, Applied, ApplyRefusal, Program};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::schema_apply::{self as sa, Applied, ApplyRefusal, Program};
 
 fn src(ty: &str) -> String {
     format!(

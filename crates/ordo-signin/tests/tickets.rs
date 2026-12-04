@@ -10,11 +10,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use ordo_host::tickets::{
+use ordo_identity::principal::PrincipalId;
+use ordo_signin::tickets::{
     redeem, MemoryTicketStore, PgTicketStore, Purpose, TicketError, TicketSpec, TicketStore,
     Tickets, Want, DEFAULT_TTL_SECS, MAX_TTL_SECS,
 };
-use ordo_identity::principal::PrincipalId;
 
 const T0: u64 = 1_000_000;
 
@@ -213,7 +213,7 @@ async fn prepared(db: &str) -> ordo_exec::Pool {
     let pool = ordo_exec::Pool::connect(pool_config(db))
         .await
         .expect("pool");
-    ordo_host::tickets::ensure_table(&pool)
+    ordo_signin::tickets::ensure_table(&pool)
         .await
         .expect("ticket table");
     let _ = pool.rows("DELETE FROM \"$ticket\"").await;

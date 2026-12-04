@@ -25,6 +25,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+ordo-conformance = { path = "../ordo-conformance" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 
 [lints]

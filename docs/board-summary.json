@@ -1,6 +1,6 @@
 {
  "date": "2026-12-05",
- "text": "2026-12-05 The host restructuring is merged (PR 144 to 175): 8 crates split out, host 161,033 to about 79,000 lines, its dependency cycle 67 files to 4. CI does not pick tests by the file graph yet: [[pick-ci-tests-by-the-file]] has 2 asks for you. Test grouping was measured and dropped. Coverage floors for the new crates are being measured.",
+ "text": "2026-12-05 The CI and SOLID restructuring is closed (PR 137 to 185): host 161,033 to 80,396 lines, 8 crates split out, its dependency cycle 67 files to 4, a CI round about 12 min to 10, every push to bleeding fully tested. Work returns to evolution and federation. Two tasks wait under Future: [[rule-9-the-database-error-loses]] and [[split-the-two-broad-files-in]].",
  "tiles": [
   [
    "4,060",
@@ -55,16 +55,16 @@
  ],
  "look": [
   {
-   "id": "pick-ci-tests-by-the-file",
-   "why": "2 asks: replace the hand map or run beside it; the safety net"
-  },
-  {
    "id": "federation-build-5-choices-from-steps",
    "why": "asks 20 and 21: KMS signing key, first key"
   },
   {
    "id": "versions-remainders-the-build-left-with",
    "why": "ask 5: orphaned public field"
+  },
+  {
+   "id": "rule-9-the-database-error-loses",
+   "why": "3 asks, after evolution and federation"
   }
  ]
 }

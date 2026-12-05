@@ -807,6 +807,35 @@ Layer `service`. What a replica holds of its deployment.
 
 ## Where this stands, 2026-12-03 (read this first in a new session)
 
+**Closed 2026-12-05.** The restructuring is finished as far as it was
+taken, and work goes back to evolution and federation. PR 137 to 185 are
+merged (170 was closed unmerged). The numbers, measured on `bleeding`:
+
+| | Start (2026-12-02) | End (2026-12-05) |
+|---|---|---|
+| `ordo-host` `src` | 161,033 lines | 80,396 |
+| Crates | 27 | 35 (8 split out) |
+| Largest dependency cycle in the host | 67 files | 4 |
+| In `ordo-evolution`, `ordo-exec`, `ordo-signin` | 21, 8, 9 | 5, 3, 2 |
+| Functions over 150 lines | about 155 | 137 (31 broken up) |
+| Unit coverage | 87.03% | 87.90%, every floor passing |
+| A CI round | about 12 min | about 10 min, set by the host shards |
+
+What holds it in place: `node scripts/layers.mjs` (layers),
+`scripts/dep-graph/check.sh` (cycle limits for 5 crates), the scan tests
+(rule 9), `coverage/floor.json`, and a full Rust run on every push to
+`bleeding` that is never cancelled.
+
+What was decided against, with the reason, so it is not tried again
+blind: picking CI tests by the file graph (item 15), grouping host test
+files (PR 170), untangling the lower crates for test reach (item 16), an
+`ordo-tenants` crate.
+
+What waits on the owner, on the board under Future:
+`rule-9-the-database-error-loses` (3 asks),
+`split-the-two-broad-files-in` (1 ask). Items 1 to 20 below are the
+record.
+
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
 (flakes), PR 139 (`ordo-mail`), PR 141 to 143 (evolution moved under
 `src/evolution/`, the clock down to `ordo-exec`, 5 modules and
@@ -1118,6 +1147,23 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
     7 min 48 s, and the host shards now set the round at about 8 min.
     Unit coverage 87.03% to 87.90% after 106 tests for the console, CLI
     and schema; every floor passes.
+
+20. The last blocks, 2026-12-05.
+    - `ordo-evolution`, 10 long functions, moves only (PR 185):
+      `triage_counted` 616 lines to 51, `dual_writes::run` 596 to 100,
+      `evolve::execute` 524 to 23, `render_stored` 419 to 37,
+      `verify_inner` 402 to 18, `close_with` 391 to 89,
+      `Rollouts::start` 379 to 29, `run_step_with` 358 to 50, `lead` 351
+      to 58, `map_step` 343 to 50. No transaction or lock span moved.
+      Three sets of 3 identical blocks became one helper each
+      (`take_seal_step`, `leave_renames`, `take_entity_parts`).
+    - Five duplications unified in the host (PR 184): the platform op
+      name set, the "reserved before this failed" answer, the reserve
+      race, the enrolment record, a pair of table checks. Two more store
+      failures answer by class (`provision.rs`, `release_ops.rs`).
+    - Left: 137 functions over 150 lines (28 in the host, 24 in
+      `ordo-evolution`, 15 in `ordo-exec`); the longest that is logic is
+      `apply_op::sequence` at 475. `specs()` at 889 is a table.
 
 **CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
 `main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage

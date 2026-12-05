@@ -266,17 +266,17 @@ pub const EXPOSURE_SQL: &str = r#"SELECT DISTINCT ON ("situation") "situation", 
 pub const CHOICES_SQL: &str =
     r#"SELECT "space", "situation", "touch" FROM "$tenanttouches" ORDER BY "space", "situation""#;
 
-fn exists_sql(table: &str) -> String {
-    format!(r#"SELECT to_regclass('"{table}"') IS NOT NULL"#)
-}
-
-fn truthy(rows: &[Vec<Option<String>>]) -> bool {
-    matches!(
+/// Whether `table` exists in the database the conformance harness `pg`
+/// holds: the harness's form of `Pool::table_exists`, for the `read_pg`
+/// readers.
+pub fn pg_table_exists(pg: &ordo_conformance::Pg, table: &str) -> Result<bool, String> {
+    let rows = pg.query(&format!(r#"SELECT to_regclass('"{table}"') IS NOT NULL"#))?;
+    Ok(matches!(
         rows.first()
             .and_then(|r| r.first())
             .and_then(|c| c.as_deref()),
         Some("t") | Some("true")
-    )
+    ))
 }
 
 fn cell(r: &[Option<String>], i: usize) -> &str {
@@ -326,10 +326,10 @@ impl DoorTouches {
     /// From one database, over the conformance harness.
     pub fn read_pg(pg: &ordo_conformance::Pg) -> Result<DoorTouches, String> {
         let mut out = DoorTouches::default();
-        if truthy(&pg.query(&exists_sql("$touchexposure"))?) {
+        if pg_table_exists(pg, "$touchexposure")? {
             out.exposure = exposure_from(&pg.query(EXPOSURE_SQL)?);
         }
-        if truthy(&pg.query(&exists_sql("$tenanttouches"))?) {
+        if pg_table_exists(pg, "$tenanttouches")? {
             out.choices = choices_from(&pg.query(CHOICES_SQL)?);
         }
         Ok(out)

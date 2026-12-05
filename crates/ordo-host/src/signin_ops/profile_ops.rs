@@ -96,19 +96,6 @@ pub struct TenantAccess {
     pub touches: crate::tenant_touches::DoorTouches,
 }
 
-fn exists_sql(table: &str) -> String {
-    format!(r#"SELECT to_regclass('"{table}"') IS NOT NULL"#)
-}
-
-fn truthy(rows: &[Vec<Option<String>>]) -> bool {
-    matches!(
-        rows.first()
-            .and_then(|r| r.first())
-            .and_then(|c| c.as_deref()),
-        Some("t") | Some("true")
-    )
-}
-
 impl TenantAccess {
     /// From one database, over the pool. A table that does not exist yet
     /// (no tenant has changed anything) reads as empty.
@@ -134,7 +121,7 @@ impl TenantAccess {
             ("$opaccess", LINES_SQL, &mut out.lines),
             ("$memberaccess", OVERRIDES_SQL, &mut out.overrides),
         ] {
-            if truthy(&pg.query(&exists_sql(table))?) {
+            if crate::tenant_touches::pg_table_exists(pg, table)? {
                 *slot = pg.query(sql)?;
             }
         }

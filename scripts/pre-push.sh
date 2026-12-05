@@ -97,8 +97,16 @@ if [ "$crates" != "" ]; then
 
   # A full run leaves about 17 GB of test databases (measured 2026-12-04),
   # and a full disk fails tests in 0.1 s each with "No space left on
-  # device". Refuse to start one the disk cannot hold.
+  # device". Start from an empty default cluster, then refuse a run the
+  # disk cannot hold. A cluster named by ORDO_PGDATA is the caller's and is
+  # left alone.
+  reset_cluster() {
+    [ -z "${ORDO_PGDATA:-}" ] || return 0
+    scripts/conformance-pg.sh reset 2>&1 | sed 's/^/  /' || true
+  }
   if [ "$tests" = 1 ]; then
+    step "The default test cluster starts empty"
+    reset_cluster
     need=${ORDO_PREPUSH_MIN_FREE_GB:-30}
     free=$(df -Pk "$root" | awk 'NR==2 {print int($4/1048576)}')
     if [ "$free" -lt "$need" ]; then
@@ -116,7 +124,13 @@ if [ "$crates" != "" ]; then
     step "The tests this branch reaches (nextest, filter: ${filter:-every test})"
     args=(--no-fail-fast --no-tests warn)
     [ -n "$filter" ] && args+=(-E "$filter")
-    cargo nextest run "${pkgs[@]}" "${args[@]}" || fail tests
+    if cargo nextest run "${pkgs[@]}" "${args[@]}"; then
+      # Passed: nothing in the databases is wanted. A failed run keeps
+      # them, to be looked at.
+      reset_cluster
+    else
+      fail tests
+    fi
   fi
 else
   step "No crate reached: no cargo"

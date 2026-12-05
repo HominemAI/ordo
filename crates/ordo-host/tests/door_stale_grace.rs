@@ -63,8 +63,7 @@ async fn world(db: &str) -> World {
 async fn build(w: &World, cache: &mut Cache) -> Directory {
     let creds = Installed::new().as_configured("local");
     let reads = ordo_host::directory::prefetch(&w.control, &creds, &w.template, Scope::All).await;
-    cache
-        .build(reads, &w.f, &w.control, &creds, &w.template)
+    ordo_host::directory::build_directory(cache, reads, &w.f, &w.control, &creds, &w.template)
         .await
         .expect("the directory builds")
 }

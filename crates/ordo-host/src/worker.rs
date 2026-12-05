@@ -1,0 +1,205 @@
+//! The worker contract: what a supervised worker is, what it is given and
+//! what it returns.
+//!
+//! Split out of [`crate::supervisor`] so a worker names this leaf and not the
+//! registry that runs it. The supervisor names the workers; the workers name
+//! only the contract. Every item here is re-exported at its old path,
+//! `crate::supervisor::*`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ordo_crypto::{KeyProvider, SpaceId};
+use ordo_exec::triggers::{self, Run};
+use ordo_exec::Pool;
+
+use crate::deploy::Deployment;
+use crate::metrics::Metrics;
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// `ordo_trigger_deadletters_total{listener}`.
+pub const TRIGGER_DEADLETTERS: &str = "ordo_trigger_deadletters_total";
+
+// ── the contract ─────────────────────────────────────────────────────────
+
+/// What a worker did, and whether there is more waiting.
+///
+/// `more` is what makes obligation 3 cheap: a chunked pass returns
+/// `more: true` and the supervisor re-enters `run` immediately instead of
+/// waiting out the tick, so a re-seal pass gets a throttle knob (`units`
+/// per chunk) without an inner loop the supervisor cannot cancel.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Progress {
+    pub units: u64,
+    pub more: bool,
+}
+
+impl Progress {
+    pub fn idle() -> Progress {
+        Progress::default()
+    }
+    pub fn did(units: u64) -> Progress {
+        Progress { units, more: false }
+    }
+}
+
+/// How often a worker runs.
+pub enum Cadence {
+    /// Fixed interval, this replica's own clock.
+    Tick(Duration),
+    /// A named row in `$schedules`, claimed by `claim_schedule`. Obligation
+    /// 2: the name and the period travel together, so two cadences can
+    /// never advance one another's `next_due`.
+    Schedule {
+        name: &'static str,
+        period: Duration,
+    },
+    /// Runs continuously; `run` blocks on its own source.
+    Continuous,
+}
+
+/// A worker failed. One shape: the supervisor's policy is the same either
+/// way (count, back off, quarantine), and a taxonomy nothing branches on is
+/// a taxonomy that drifts.
+#[derive(Debug)]
+pub struct WorkerError(pub String);
+
+impl<E: std::fmt::Display> From<E> for WorkerError {
+    fn from(e: E) -> WorkerError {
+        WorkerError(e.to_string())
+    }
+}
+
+/// The supervisor's own clock: how long a failure backs off per unit of
+/// `backoff_secs`, and how often leadership and the orphan census are
+/// looked at again.
+///
+/// `backoff_unit` is one second in production, which makes the backoff
+/// exactly `triggers::backoff_secs` and so the platform's one backoff. A
+/// test shrinks the unit to reach the tenth consecutive failure in seconds
+/// rather than in five minutes; the sequence and the threshold stay the
+/// production ones.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub backoff_unit: Duration,
+    /// §3.5's slow tick: re-acquisition while a follower, a liveness probe
+    /// of the lock's own session while the leader.
+    pub leader_tick: Duration,
+    /// How often the orphaned-cursor census is re-read.
+    pub census_every: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            backoff_unit: Duration::from_secs(1),
+            leader_tick: Duration::from_secs(5),
+            census_every: Duration::from_secs(60),
+        }
+    }
+}
+
+impl Timing {
+    pub(crate) fn backoff(&self, attempts: u64) -> Duration {
+        self.backoff_unit
+            .saturating_mul(triggers::backoff_secs(attempts as i32) as u32)
+    }
+}
+
+/// Everything a worker is given.
+///
+/// It holds the `Arc<Deployment>` rather than a snapshot, so a worker reads
+/// the **live** program — the same reason `PlatformState` holds the
+/// deployment rather than the registry.
+pub struct WorkerCtx {
+    pub pool: Pool,
+    pub keys: Arc<dyn KeyProvider>,
+    pub deployment: Arc<Deployment>,
+    pub metrics: Arc<Metrics>,
+    pub space: SpaceId,
+    pub cancel: Cancel,
+    pub(crate) now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub(crate) timing: Timing,
+}
+
+impl WorkerCtx {
+    pub fn now(&self) -> u64 {
+        (self.now)()
+    }
+}
+
+/// One unit of supervised work.
+///
+/// A trait rather than a closure for three mechanical reasons: the name has
+/// to be `'static` because it is a metric label; the cadence has to be
+/// inspectable *before* the worker runs, for the startup log's
+/// enabled/disabled census; and `on_shutdown` has to exist on every worker
+/// without every registration site carrying a second closure it will forget
+/// to supply.
+pub trait Worker: Send + Sync + 'static {
+    /// Stable. It is a metric label, a startup-log line and a
+    /// `/health/deep` key.
+    fn name(&self) -> &'static str;
+    fn cadence(&self) -> Cadence;
+    fn requires_leadership(&self) -> bool {
+        false
+    }
+    /// One unit of work. Returns what it did and whether there is more —
+    /// **never loops internally**, or the cancellation token cannot reach
+    /// it.
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>>;
+    /// Obligation 4. Runs once, between "workers cancelled" and "drain
+    /// flushed".
+    fn on_shutdown<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Cancellation, and never a deadline (obligation 3).
+///
+/// A deadline would kill a chunked pass mid-chunk; a token lets it finish
+/// the unit it is on and stop. `tokio_util::sync::CancellationToken` is the
+/// obvious type and would be a new dependency for two fields.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Cancel {
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+    /// Sleep, unless cancelled first.
+    pub async fn sleep(&self, d: Duration) {
+        if self.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(d) => {}
+            _ = self.notify.notified() => {}
+        }
+    }
+}
+
+// ── the run handler seam ─────────────────────────────────────────────────
+
+/// What executes a routine body. **12a's**, not R3's.
+///
+/// `Run::context(at)` already builds the `$trigger` a body would receive
+/// and `triggers::reachable` already resolves `$trigger.ids` into the row
+/// bound R-G20 requires. The handler is the one thing missing.
+pub trait RunHandler: Send + Sync + 'static {
+    fn handle<'a>(&'a self, run: &'a Run, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), String>>;
+}

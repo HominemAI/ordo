@@ -14,22 +14,8 @@ use ordo_api::{EdgeCode, EdgeError};
 use ordo_identity::oidc::{OidcCallback, OidcProvider};
 use ordo_identity::{AuthError, Timestamp};
 
-use super::federated::back_to;
+use super::reply::back_to;
 use super::{auth_error_reason, refused, AuthState, SharedAuth};
-
-impl AuthState {
-    /// Give the callback route an OIDC connection. The same provider must be
-    /// in the registry under the same name, or `begin` cannot reach it.
-    pub fn with_oidc(mut self, provider: Arc<OidcProvider>) -> AuthState {
-        self.oidc.insert(provider.name().to_string(), provider);
-        self
-    }
-
-    /// The OIDC connection named `name`, typed.
-    pub fn oidc(&self, name: &str) -> Option<Arc<OidcProvider>> {
-        self.oidc.get(name).cloned()
-    }
-}
 
 /// `503 identity_provider_unavailable`: decided before any identity is
 /// known, so safe to keep distinct (§3.6). It names the connection and,

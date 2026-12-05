@@ -149,19 +149,14 @@ use crate::share_ops::{
     duration_secs, parse_rows, validate, ShareOps, ShareRefusal, ShareRow, Timing, GRANT_PREFIX,
 };
 
-pub const SHARE_LINK: &str = "std.space.shareLink";
-pub const REVOKE_LINK: &str = "std.space.revokeLink";
-pub const LINKS: &str = "std.space.links";
-pub const SET_LINK_LIFETIME: &str = "std.space.setShareLinkLifetime";
-
-pub const SET_LINK_PASSWORD: &str = "std.space.setLinkPassword";
-/// A link's maximum number of opens: a number, or `none`.
-pub const SET_LINK_MAX_OPENS: &str = "std.space.setLinkMaxOpens";
+mod op_names;
 /// A tenant's own password limits, defined with the template-governed
 /// setters in sign-in's session policy.
 pub use crate::session_policy::SET_PASSWORD_LIMITS;
-/// The app developer's password limits, in the deployment's own space.
-pub const SET_APP_PASSWORD_LIMITS: &str = "std.deployment.setLinkPasswordLimits";
+pub use op_names::{
+    LINKS, REVOKE_LINK, SET_APP_PASSWORD_LIMITS, SET_LINK_LIFETIME, SET_LINK_MAX_OPENS,
+    SET_LINK_PASSWORD, SHARE_LINK,
+};
 
 /// Every op of this module, for registration.
 pub const OPS: [&str; 8] = [

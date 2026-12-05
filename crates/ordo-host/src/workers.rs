@@ -15,7 +15,7 @@ use ordo_exec::usage;
 
 use crate::metrics::Metrics;
 use crate::quotas::PgQuotas;
-use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
+use crate::worker::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
 /// How many runs one `triggers.runner` pass claims. A bound rather than
 /// "everything due": a claim is a transaction, and one that claimed a
@@ -226,7 +226,7 @@ impl Worker for TriggersRunner {
                         let what = triggers::fail_run(&tx, run, &why, ctx.now()).await?;
                         if matches!(what, triggers::Failed::DeadLettered) {
                             ctx.metrics.incr(
-                                crate::supervisor::TRIGGER_DEADLETTERS,
+                                crate::worker::TRIGGER_DEADLETTERS,
                                 &[("listener", &run.listener)],
                             );
                         }

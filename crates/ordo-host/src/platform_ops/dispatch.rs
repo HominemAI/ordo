@@ -184,7 +184,14 @@ impl PlatformOps {
             }
             // G5: who is in a tenant and what they may do.
             name if crate::people_ops::OPS.contains(&name) => {
-                crate::people_ops::execute(self, name, space, bound, caller).await
+                let state = crate::people_ops::PeopleState {
+                    members: &self.members,
+                    grants: self.grants.as_ref(),
+                    delegations: &self.delegations,
+                    now: self.now.as_ref(),
+                    engine: &|| self.engine(),
+                };
+                crate::people_ops::execute(&state, name, space, bound, caller).await
             }
             name if crate::profile_ops::OPS.contains(&name) => {
                 wired(&self.profiles, "the profile ops", "for them")?

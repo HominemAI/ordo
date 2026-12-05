@@ -46,24 +46,38 @@
 //! to the last member id.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
 };
 use ordo_exec::sql_lit;
+use ordo_identity::delegation::DelegationRegistry;
+use ordo_identity::grants::GrantRegistry;
 use ordo_identity::principal::{PrincipalId, SpaceId, Timestamp};
+use ordo_identity::AccessEngine;
 use serde_json::{json, Value};
 
-use crate::platform_ops::PlatformOps;
+mod op_names;
+pub use op_names::{CALLABLE_BY, GRANTS, GROUP_MEMBERS, MEMBERS, OPS};
 
-pub const MEMBERS: &str = "std.space.members";
-pub const GRANTS: &str = "std.space.grants";
-pub const GROUP_MEMBERS: &str = "std.space.groupMembers";
-pub const CALLABLE_BY: &str = "std.space.callableBy";
+/// The part of the platform ops' state the four reads use, handed in by
+/// the dispatcher, so this module does not name the op tables.
+pub(crate) struct PeopleState<'a> {
+    pub members: &'a Option<Arc<crate::member_ops::MemberOps>>,
+    pub grants: &'a dyn GrantRegistry,
+    pub delegations: &'a Option<Arc<dyn DelegationRegistry>>,
+    pub now: &'a (dyn Fn() -> u64 + Send + Sync),
+    /// The engine the door decides with, read when a read needs it.
+    pub engine: &'a (dyn Fn() -> Arc<AccessEngine> + Send + Sync),
+}
 
-/// Every op of this module.
-pub const OPS: [&str; 4] = [MEMBERS, GRANTS, GROUP_MEMBERS, CALLABLE_BY];
+impl PeopleState<'_> {
+    fn engine(&self) -> Arc<AccessEngine> {
+        (self.engine)()
+    }
+}
 
 /// The most rows one page of `members` or `groupMembers` holds.
 pub const PAGE: usize = 500;
@@ -118,7 +132,7 @@ fn after(bound: &BoundParams) -> String {
 
 /// Run one of the four. `caller` is the asker's member id in `space`.
 pub(crate) async fn execute(
-    ops: &PlatformOps,
+    ops: &PeopleState<'_>,
     name: &str,
     space: &str,
     bound: &BoundParams,
@@ -135,7 +149,7 @@ pub(crate) async fn execute(
     }
 }
 
-fn tenant_rows(ops: &PlatformOps) -> Result<&crate::member_ops::MemberOps, ExecError> {
+fn tenant_rows<'a>(ops: &PeopleState<'a>) -> Result<&'a crate::member_ops::MemberOps, ExecError> {
     ops.members.as_deref().ok_or_else(|| {
         ExecError::internal(
             "this deployment registered the people reads and wired no membership state for them",
@@ -189,7 +203,7 @@ const PERSON: &str = r#""id", "principal", "displayName", "role", "status", "joi
 
 /// `std.space.members`: the people, never the groups.
 async fn members(
-    ops: &PlatformOps,
+    ops: &PeopleState<'_>,
     space: &str,
     bound: &BoundParams,
 ) -> Result<ExecResult, ExecError> {
@@ -216,7 +230,7 @@ async fn members(
 /// `std.space.groupMembers($group)`: the group must be one of this
 /// tenant's, or the answer is `not_found`.
 async fn group_members(
-    ops: &PlatformOps,
+    ops: &PeopleState<'_>,
     space: &str,
     bound: &BoundParams,
 ) -> Result<ExecResult, ExecError> {
@@ -253,7 +267,7 @@ async fn group_members(
 }
 
 /// `std.space.grants`: one row a grant, its ops gathered.
-async fn grants(ops: &PlatformOps, space: &str) -> Result<ExecResult, ExecError> {
+async fn grants(ops: &PeopleState<'_>, space: &str) -> Result<ExecResult, ExecError> {
     let sid = SpaceId(space.to_string());
     let now = Timestamp((ops.now)());
     let records = ops
@@ -290,7 +304,7 @@ async fn grants(ops: &PlatformOps, space: &str) -> Result<ExecResult, ExecError>
 
 /// `std.space.callableBy($member)`, cut to the asker's own reach.
 async fn callable_by(
-    ops: &PlatformOps,
+    ops: &PeopleState<'_>,
     space: &str,
     bound: &BoundParams,
     caller: &str,

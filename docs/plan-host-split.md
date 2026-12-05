@@ -1035,6 +1035,36 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
     `ordo-exec/src/bucket.rs` and `ordo-host/tests/apply_everywhere.rs`.
     A crate `ordo-tenants` is not made; that is the owner's call.
 
+14. The host's dependency cycle is cut (2026-12-04, branch
+    `host-cycle`). Why: CI picks tests by dependency graph, and 67 of the
+    host's 113 files named each other in one cycle, so traversal could
+    not tell them apart. Method: a feature file named a wiring, registry
+    or router file because that file defined something small the feature
+    needed; the definition moved to a leaf, with `pub use` at the old
+    path.
+    - Largest cycle: 67 files to 4. Left: 9 local loops (one of 4, one
+      of 3, seven pairs).
+    - A one-file host change selects, by file graph, a median 52% of
+      test-seconds (77% before); a quarter of the files 33% or less.
+      `ordo-signin` 78% to 64%. `ordo-evolution`, `ordo-pool`,
+      `ordo-exec`, `ordo-api`: unchanged at 79 to 83%.
+    - New leaves: `worker.rs` (the `Worker` contract), `auth/state.rs`,
+      `auth/reply.rs` and 7 more under `auth/`, `op_names.rs` files,
+      `platform_ops/{kit,names,all_names}.rs`, `recovery_roles.rs`,
+      `ordo_signin::{recovery_ops,profile_ops}`.
+    - Past pure moving: `people_ops` takes a `PeopleState` view;
+      `directory::Cache::read` returns what it read and `engine.rs`
+      builds from it; `ShareFailure::answer` is a free function; the
+      factor routes merge in `auth_routes`; `is_platform_op` reads
+      `platform_ops/all_names.rs`, held equal to `specs()` by a test.
+    - Measure: `python3 scripts/dep-graph/graph.py . <dir>` then
+      `python3 scripts/dep-graph/cycles.py <dir>/graph.json`. The graph
+      is static text parsing; it does not see trait objects, the worker
+      registry, or tables shared by name in SQL.
+    - Not done: CI does not select by this graph yet. It still uses the
+      crate graph and `.config/ci-test-map.json`. 19 test programs boot
+      the real server (23% of host test-seconds) and always run.
+
 **CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
 `main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage
 floors for the crates split out: being measured by a Coverage run on

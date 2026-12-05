@@ -54,7 +54,7 @@ use ordo_exec::sql_lit;
 use ordo_identity::directory::random_principal_suffix;
 use ordo_identity::grants::register_share;
 use ordo_identity::principal::{GrantId, PrincipalId, SpaceId, Timestamp};
-use ordo_identity::{AccessEngine, OpPin};
+use ordo_identity::OpPin;
 
 use crate::share_ops::{validate, ShareOps, ShareRefusal, ShareRow, Timing, GRANT_PREFIX};
 use crate::tickets::{Purpose, TicketError, Want};
@@ -64,39 +64,8 @@ use crate::tickets::{Purpose, TicketError, Want};
 pub const OWNER_REACH: &str =
     "The owner of this tenant can reach anything in it, and every time they do it is logged.";
 
-/// Writes and takes back the acl rows of a share, as the sharer.
-///
-/// A trait so the runtime gives it the real executor and a test can give it
-/// the fixture's. `caller` is the sharer's member id.
-pub trait AclRunner: Send + Sync {
-    /// `grant<Entity>Access($<back>: row, $member: member, $level: level)`.
-    fn grant<'a>(
-        &'a self,
-        space: &'a str,
-        entity: &'a str,
-        row: &'a str,
-        member: &'a str,
-        level: &'a str,
-        caller: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
-
-    /// `revoke<Entity>Access($<back>: row, $member: member)`.
-    fn revoke<'a>(
-        &'a self,
-        space: &'a str,
-        entity: &'a str,
-        row: &'a str,
-        member: &'a str,
-        caller: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
-}
-
-/// What accepting needs beyond what issuing needs.
-pub struct AcceptWiring {
-    /// The engine the door decides with, read on every call.
-    pub engine: Arc<dyn Fn() -> Arc<AccessEngine> + Send + Sync>,
-    pub acl: Arc<dyn AclRunner>,
-}
+mod wiring;
+pub use wiring::{AcceptWiring, AclRunner};
 
 /// The derived admin op for a link entity: `grant` or `revoke` over
 /// `<entity>Access`, with the first letter of the link's name upper-cased

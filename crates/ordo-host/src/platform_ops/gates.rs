@@ -1,7 +1,6 @@
 //! Who may call a platform op: owner-only, default roles, manager reach, and the name test.
 
 use super::person_scoped;
-use super::specs::specs;
 
 /// Which platform ops are **owner-only**.
 ///
@@ -185,7 +184,4 @@ pub fn manager_reachable(name: &str) -> bool {
         || name == crate::identity_ops::OBJECT_TO_CASE
 }
 
-/// Is `name` one of this build's platform ops?
-pub fn is_platform_op(name: &str) -> bool {
-    specs().iter().any(|s| s.name == name)
-}
+pub use super::all_names::is_platform_op;

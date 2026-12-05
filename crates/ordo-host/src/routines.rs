@@ -36,7 +36,7 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_syntax::{RoutineDecl, RoutineTrigger};
 
 use crate::spaces::Spaces;
-use crate::supervisor::{BoxFut, RunHandler, WorkerCtx};
+use crate::worker::{BoxFut, RunHandler, WorkerCtx};
 
 /// The skip record. One row per run that was not executed, keyed like the
 /// run, so a redelivered run records once.
@@ -112,6 +112,23 @@ async fn record_skip(
     ))
     .await
     .map(|_| ())
+}
+
+/// The trigger surface a deployment registers.
+///
+/// Built from the program's `routine` declarations by
+/// [`wiring`] (checklist 12a), or supplied by a test. A
+/// program with no routines gets the empty wiring and every trigger worker
+/// boots `DISABLED` with its reason.
+#[derive(Default, Clone)]
+pub struct TriggerWiring {
+    pub listeners: Vec<ordo_exec::triggers::Listener>,
+    pub clock: Vec<ordo_exec::triggers::ClockRoutine>,
+    pub handler: Option<Arc<dyn RunHandler>>,
+    /// The tenants the loop walks. `None` is the single space this process
+    /// booted with, on the control database, which is what a test that
+    /// supplies its own listeners gets.
+    pub tenants: Option<Arc<Tenants>>,
 }
 
 // ── the tenants a routine runs in ────────────────────────────────────────
@@ -748,7 +765,7 @@ pub fn wiring(
     spaces: Arc<Spaces>,
     boot: &str,
     mail: bool,
-) -> crate::runtime::TriggerWiring {
+) -> TriggerWiring {
     wiring_served(&[(version, schema)], spaces, boot, mail)
 }
 
@@ -764,9 +781,9 @@ pub fn wiring_served(
     spaces: Arc<Spaces>,
     boot: &str,
     mail: bool,
-) -> crate::runtime::TriggerWiring {
+) -> TriggerWiring {
     if versions.iter().all(|(_, s)| s.routines.is_empty()) {
-        return crate::runtime::TriggerWiring::default();
+        return TriggerWiring::default();
     }
     let mut listeners: Vec<Listener> = Vec::new();
     let mut clock: Vec<ClockRoutine> = Vec::new();
@@ -809,7 +826,7 @@ pub fn wiring_served(
             .with_idle_max(idle_max_from_env())
             .with_declared(declared),
     );
-    crate::runtime::TriggerWiring {
+    TriggerWiring {
         listeners,
         clock,
         handler: Some(Arc::new(RoutineRunner {
@@ -834,7 +851,7 @@ pub fn wiring_served(
 /// A wiring a test set by hand ([`crate::runtime::Runtime::with_triggers`])
 /// does not follow the program: the switch leaves it alone.
 pub struct LiveRoutines {
-    current: std::sync::RwLock<Arc<crate::runtime::TriggerWiring>>,
+    current: std::sync::RwLock<Arc<TriggerWiring>>,
     follows_program: bool,
     spaces: Arc<Spaces>,
     boot: String,
@@ -844,7 +861,7 @@ pub struct LiveRoutines {
 impl LiveRoutines {
     /// Routines that follow the program, starting from `boot_wiring`.
     pub fn following(
-        boot_wiring: crate::runtime::TriggerWiring,
+        boot_wiring: TriggerWiring,
         spaces: Arc<Spaces>,
         boot: String,
         mail: bool,
@@ -859,7 +876,7 @@ impl LiveRoutines {
     }
 
     /// A fixed wiring that no swap changes.
-    pub fn fixed(wiring: crate::runtime::TriggerWiring, spaces: Arc<Spaces>) -> LiveRoutines {
+    pub fn fixed(wiring: TriggerWiring, spaces: Arc<Spaces>) -> LiveRoutines {
         LiveRoutines {
             current: std::sync::RwLock::new(Arc::new(wiring)),
             follows_program: false,
@@ -885,7 +902,7 @@ impl LiveRoutines {
     }
 
     /// The wiring in force now.
-    pub fn current(&self) -> Arc<crate::runtime::TriggerWiring> {
+    pub fn current(&self) -> Arc<TriggerWiring> {
         self.current
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -939,11 +956,7 @@ impl LiveRoutines {
         Ok(format!("routines: {}", lines.join("; ")))
     }
 
-    async fn put(
-        &self,
-        control: &Pool,
-        next: crate::runtime::TriggerWiring,
-    ) -> Result<(), PoolError> {
+    async fn put(&self, control: &Pool, next: TriggerWiring) -> Result<(), PoolError> {
         if next.handler.is_some() {
             ensure_tables(control).await?;
         }
@@ -1010,32 +1023,10 @@ pub fn describe_one(r: &RoutineDecl) -> String {
 
 // ── telling people: `notify` ─────────────────────────────────────────────
 
-/// The outbox kind a routine's notice is queued under.
-pub const NOTICE_KIND: &str = "routine.notice";
-
-/// The line under every notice. The subject is the program's text. Nothing
-/// from a row is in the mail, so the detail stays in the app.
-pub const NOTICE_FOOTER: &str = "Open the app to see it.";
-
-/// Writes a routine's notice at send time. The subject is the `notify`
-/// text, which the payload carries.
-pub struct RoutineNotice;
-
-impl crate::mail::Composer for RoutineNotice {
-    fn compose(
-        &self,
-        job: &crate::mail::QueuedMail,
-        _now: u64,
-    ) -> Result<Option<crate::mail::Message>, crate::mail::MailError> {
-        let text = job.payload.trim();
-        crate::mail::Message::new(
-            job.to.clone(),
-            text,
-            &format!("{text}\n\n{NOTICE_FOOTER}\n"),
-        )
-        .map(Some)
-    }
-}
+// The notice's kind and its composer live in a leaf, so the mail wiring
+// registers them without naming this file.
+mod notice;
+pub use notice::{RoutineNotice, NOTICE_FOOTER, NOTICE_KIND};
 
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))

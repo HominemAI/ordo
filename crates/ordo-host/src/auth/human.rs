@@ -26,15 +26,11 @@
 
 use std::time::Duration;
 
-use axum::response::Response;
 use ordo_egress::{
     Allowlist, DenyList, FetchMethod, FetchRequest, HttpsUrl, Refusal as EgressRefusal, TlsRoots,
 };
 use ordo_identity::federation::{form_encode, ClientSecret};
-use ordo_identity::Timestamp;
 use serde_json::Value;
-
-use super::{refused, AuthState};
 
 /// Cloudflare's siteverify, the default for `ORDO_AUTH_HUMAN_CHECK_VERIFY_URL`.
 pub const TURNSTILE_VERIFY_URL: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
@@ -72,7 +68,7 @@ pub enum HumanFailure {
 }
 
 impl HumanFailure {
-    fn reason(self) -> &'static str {
+    pub(super) fn reason(self) -> &'static str {
         match self {
             HumanFailure::Missing => "human-check-missing",
             HumanFailure::Rejected => "human-check-rejected",
@@ -255,40 +251,6 @@ pub fn from_vars(
         .map(|c| c.with_site_key(site_key))
         .map(Some)
         .map_err(|detail| (URL, detail))
-}
-
-impl AuthState {
-    /// The human check, for any `begin`. With the check off this is `Ok` and
-    /// does nothing. With it on, the body's `human` string must verify, or
-    /// the sign-in's one refusal is returned and the reason is recorded.
-    ///
-    /// Call it before the route does any other work.
-    pub async fn check_human(&self, body: &Value, now: Timestamp) -> Result<(), Box<Response>> {
-        self.check_human_for("auth.begin", body, now).await
-    }
-
-    /// [`AuthState::check_human`] for a route that is not a `begin`: the
-    /// refusal is recorded under `op`.
-    pub async fn check_human_for(
-        &self,
-        op: &str,
-        body: &Value,
-        now: Timestamp,
-    ) -> Result<(), Box<Response>> {
-        let Some(check) = &self.human else {
-            return Ok(());
-        };
-        match check
-            .verify(body.get("human").and_then(Value::as_str))
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(why) => {
-                self.record_refusal(op, why.reason(), now);
-                Err(Box::new(refused()))
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -523,283 +523,16 @@ async fn health_ready(State(state): State<PlatformState>, headers: HeaderMap) ->
     // One read of the live version, so every check below is about the same
     // program even if a swap lands mid-probe.
     let live = state.deployment.current();
-    let mut checks = serde_json::Map::new();
-    let mut failed: Vec<&str> = Vec::new();
+    let mut c = Checks::default();
 
-    fn ok_check(checks: &mut serde_json::Map<String, Value>, name: &'static str, detail: String) {
-        checks.insert(name.to_string(), json!({ "ok": true, "detail": detail }));
-    }
-    fn fail_check(
-        checks: &mut serde_json::Map<String, Value>,
-        failed: &mut Vec<&'static str>,
-        name: &'static str,
-        detail: String,
-    ) {
-        checks.insert(name.to_string(), json!({ "ok": false, "detail": detail }));
-        failed.push(name);
-    }
-
-    // ── database ─────────────────────────────────────────────────────────
-    let db_ok = state.pool.rows("SELECT 1").await.is_ok();
-    if db_ok {
-        ok_check(&mut checks, "database", "reachable".to_string());
-    } else {
-        fail_check(
-            &mut checks,
-            &mut failed,
-            "database",
-            "a pooled round trip failed: the database is unreachable".to_string(),
-        );
-    }
-
-    // ── custody ──────────────────────────────────────────────────────────
-    //
-    // KeyProvider reachable **and holding the right master**.
-    //
-    // This was `current_epoch`, and `current_epoch` is a *presence* check:
-    // it takes the maximum epoch of the store's DEK rows and unwraps
-    // nothing. So did `release`. A replica booted with a mistyped
-    // `ORDO_MASTER_KEY` passed both, reported **ready**, and then failed
-    // every read of every sealed field — the worst available shape, because
-    // a load balancer had already sent it traffic.
-    //
-    // `blind_index` is the cheapest question that actually unwraps: it
-    // derives the per-field index key from the space's SMK, so a wrong
-    // master is `KeyError::Seal` here rather than at the first customer
-    // read. It takes no lease and releases no DEK, which is the property
-    // readiness needs. The entity and field are reserved names, so the
-    // digest it computes addresses nothing.
-    // `ordo-crypto`'s `a_wrong_master_is_invisible_to_the_presence_checks`
-    // pins the distinction this rests on.
-    // **Asked about the control plane's own space, never about a tenant**
-    // (17ac). It used to probe `state.space`, which is `ORDO_SPACE`, so a
-    // deployment pointed at a tenant nobody had provisioned answered
-    // `not_ready` and a load balancer took it out of rotation — one
-    // tenant's state deciding whether the whole deployment is ready, which
-    // is the shape 17aa removed from the boot and 17ac removes here. The
-    // system space is created unconditionally at boot, so it is the space
-    // a deployment can always be asked this of, and it is the one whose
-    // custody failing genuinely means the deployment cannot serve anyone.
-    //
-    // A tenant whose custody is missing is not silently dropped: it is
-    // quarantined and named in `quarantined` below, with the command that
-    // fixes it. That is the honest split, and it is `continuity`'s split
-    // exactly: this check answers for the control plane, the register
-    // answers for tenants.
-    //
-    // **The question itself lives in `ordo_crypto::probe`**, so this and
-    // `std.space.create`'s preflight ask the identical one. Two copies of
-    // "is custody healthy" is two answers waiting to disagree, and the
-    // reasoning above is exactly the sort that gets reproduced badly.
-    let home = ordo_crypto::SpaceId(crate::provision::SYSTEM_SPACE.to_string());
-    if ordo_crypto::probe(state.keys.as_ref(), &home).is_ok() {
-        ok_check(
-            &mut checks,
-            "custody",
-            "open for the control plane's own space".to_string(),
-        );
-    } else {
-        fail_check(
-            &mut checks,
-            &mut failed,
-            "custody",
-            "the key provider could not open custody for the control plane's own space".to_string(),
-        );
-    }
-
-    // ── config ───────────────────────────────────────────────────────────
-    //
-    // Everything `runtime::assemble` treats as required already refused to
-    // boot without — this asks the one thing a **swap** can change after
-    // boot: whether the program that is actually live declares a
-    // non-inline `blob` field with nowhere to put its bytes. See
-    // `crate::runtime::blob_needed`'s doc for the three-way rule this reads.
-    match crate::runtime::blob_needed(&live.fixture.schema) {
-        Some(field) if state.blob.is_none() => fail_check(
-            &mut checks,
-            &mut failed,
-            "config",
-            format!(
-                "`{field}` is a stored blob field and no blob store is configured \
-                 (ORDO_BLOB_STORE)"
-            ),
-        ),
-        Some(field) => ok_check(
-            &mut checks,
-            "config",
-            format!("blob store configured for `{field}`"),
-        ),
-        None => ok_check(
-            &mut checks,
-            "config",
-            "no additional configuration required by the active program".to_string(),
-        ),
-    }
-
-    // ── workers ──────────────────────────────────────────────────────────
-    match state.supervisor.as_deref() {
-        Some(sup) => {
-            let quarantined = sup.quarantined();
-            if quarantined.is_empty() {
-                ok_check(
-                    &mut checks,
-                    "workers",
-                    "all registered workers running".to_string(),
-                );
-            } else {
-                fail_check(
-                    &mut checks,
-                    &mut failed,
-                    "workers",
-                    format!("quarantined: {}", quarantined.join(", ")),
-                );
-            }
-        }
-        // `null` on `/health/deep`'s own terms: no supervisor in this
-        // process is a different fact from every worker being stopped, and
-        // there is nothing required here to be not-running.
-        None => ok_check(
-            &mut checks,
-            "workers",
-            "no supervisor in this process".to_string(),
-        ),
-    }
-
-    // ── deploy_path ──────────────────────────────────────────────────────
-    //
-    // Whether the role this deployment connects as could actually create
-    // the tables a first `ordo apply` needs. Skipped when `database`
-    // already failed, so an already-down connection is not charged a
-    // second round trip for an answer its first one already gave.
-    if db_ok {
-        match state
-            .pool
-            .rows("SELECT has_database_privilege(current_user, current_database(), 'CREATE')")
-            .await
-        {
-            Ok(rows)
-                if rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(|v| v.as_deref())
-                    == Some("t") =>
-            {
-                ok_check(
-                    &mut checks,
-                    "deploy_path",
-                    "can create schema objects".to_string(),
-                );
-            }
-            Ok(_) => fail_check(
-                &mut checks,
-                &mut failed,
-                "deploy_path",
-                "this role has no CREATE privilege, so a deploy could not create tables"
-                    .to_string(),
-            ),
-            Err(_) => fail_check(
-                &mut checks,
-                &mut failed,
-                "deploy_path",
-                "could not evaluate this role's privileges".to_string(),
-            ),
-        }
-    } else {
-        fail_check(
-            &mut checks,
-            &mut failed,
-            "deploy_path",
-            "the database is unreachable, so nothing can be applied to it".to_string(),
-        );
-    }
-
-    // ── continuity ───────────────────────────────────────────────────────
-    //
-    // **The control plane's own history, and nothing else's** (17aa). A
-    // tenant whose chain moved backwards is that tenant's fact: it is
-    // quarantined, it is named in `quarantined` below, and it does not make
-    // this deployment unready, because the deployment can still receive a
-    // program, serve every other tenant, and take the `ordo restore
-    // --record` that lifts the quarantine. Readiness that failed on it
-    // would be the process-wide refusal 17aa removed, wearing a status
-    // code.
-    //
-    // The system space is the one whose answer *is* a readiness answer:
-    // it is where the platform keeps what it knows about itself, and a
-    // deployment whose own history it cannot account for is not ready to
-    // apply and run deployments. Its id is a constant compiled into this
-    // binary, so nothing a caller or an operator types selects it.
-    // **One list, assembled here from every source that can close a
-    // space** (18d T5 / R-F1). Two sources today:
-    //
-    // - the resolver's quarantine register, which a failing resolve
-    //   writes and a later successful one lifts, and
-    // - the door's own report of tenants whose members it could not read
-    //   when it was last built.
-    //
-    // They were separate until T5, with the second reaching only a line
-    // printed at boot, so a tenant whose database was down at door-build
-    // time failed every request while `/health/ready` said nothing. An
-    // operator's first evidence was a customer.
-    //
-    // Merged rather than concatenated: a space can be in both at once (the
-    // door could not read it, and then a request for it failed to
-    // resolve), and naming it twice would make one broken tenant look like
-    // two. The register wins, because it is the more recent fact: the door
-    // is built at boot and on deploy, while the register is written on
-    // every request.
-    let mut by_space: std::collections::BTreeMap<String, String> = state
-        .access_unread
-        .as_ref()
-        .map(|f| f().into_iter().collect())
-        .unwrap_or_default();
-    for (space, reason) in state
-        .spaces
-        .as_deref()
-        .map(|s| s.quarantined())
-        .unwrap_or_default()
-    {
-        by_space.insert(space, reason);
-    }
-    let held: Vec<(String, String)> = by_space.into_iter().collect();
-    match state.spaces.as_deref() {
-        None => ok_check(
-            &mut checks,
-            "continuity",
-            "no space resolver in this process".to_string(),
-        ),
-        Some(_) => match held
-            .iter()
-            .find(|(space, _)| space == crate::provision::SYSTEM_SPACE)
-        {
-            Some((_, why)) => fail_check(
-                &mut checks,
-                &mut failed,
-                "continuity",
-                format!(
-                    "the control plane's own space `{}` is held closed: {why}",
-                    crate::provision::SYSTEM_SPACE
-                ),
-            ),
-            None if held.is_empty() => ok_check(
-                &mut checks,
-                "continuity",
-                "every space this deployment has read accounts for its history".to_string(),
-            ),
-            // Ready, and saying so in the same breath as naming what is
-            // closed. The count is here rather than only in `quarantined`
-            // so a probe that reads `checks` alone still sees it.
-            None => ok_check(
-                &mut checks,
-                "continuity",
-                format!(
-                    "the control plane accounts for its history; {} tenant space(s) held \
-                     closed, named in `quarantined`",
-                    held.len()
-                ),
-            ),
-        },
-    }
+    let db_ok = check_database(&state, &mut c).await;
+    check_custody(&state, &mut c);
+    check_config(&state, &live, &mut c);
+    check_workers(&state, &mut c);
+    check_deploy_path(&state, db_ok, &mut c).await;
+    let held = quarantined_spaces(&state);
+    check_continuity(&state, &held, &mut c);
+    let Checks { checks, failed } = c;
 
     // Whether a program is active is a fact, not a gate: a deployment with
     // none applied is exactly as ready as one that is serving, and the old
@@ -865,6 +598,317 @@ async fn health_ready(State(state): State<PlatformState>, headers: HeaderMap) ->
             })),
         }),
     )
+}
+/// The readiness checks as they are answered: each check's object, and the
+/// names of those that failed.
+#[derive(Default)]
+struct Checks {
+    checks: serde_json::Map<String, Value>,
+    failed: Vec<&'static str>,
+}
+
+fn ok_check(checks: &mut serde_json::Map<String, Value>, name: &'static str, detail: String) {
+    checks.insert(name.to_string(), json!({ "ok": true, "detail": detail }));
+}
+fn fail_check(
+    checks: &mut serde_json::Map<String, Value>,
+    failed: &mut Vec<&'static str>,
+    name: &'static str,
+    detail: String,
+) {
+    checks.insert(name.to_string(), json!({ "ok": false, "detail": detail }));
+    failed.push(name);
+}
+
+/// `database`: a pooled round trip. Answers whether it went through.
+async fn check_database(state: &PlatformState, c: &mut Checks) -> bool {
+    let Checks { checks, failed } = c;
+    let db_ok = state.pool.rows("SELECT 1").await.is_ok();
+    if db_ok {
+        ok_check(checks, "database", "reachable".to_string());
+    } else {
+        fail_check(
+            checks,
+            failed,
+            "database",
+            "a pooled round trip failed: the database is unreachable".to_string(),
+        );
+    }
+    db_ok
+}
+
+/// `custody`: the key provider opens the control plane's own space.
+fn check_custody(state: &PlatformState, c: &mut Checks) {
+    let Checks { checks, failed } = c;
+    // ── custody ──────────────────────────────────────────────────────────
+    //
+    // KeyProvider reachable **and holding the right master**.
+    //
+    // This was `current_epoch`, and `current_epoch` is a *presence* check:
+    // it takes the maximum epoch of the store's DEK rows and unwraps
+    // nothing. So did `release`. A replica booted with a mistyped
+    // `ORDO_MASTER_KEY` passed both, reported **ready**, and then failed
+    // every read of every sealed field — the worst available shape, because
+    // a load balancer had already sent it traffic.
+    //
+    // `blind_index` is the cheapest question that actually unwraps: it
+    // derives the per-field index key from the space's SMK, so a wrong
+    // master is `KeyError::Seal` here rather than at the first customer
+    // read. It takes no lease and releases no DEK, which is the property
+    // readiness needs. The entity and field are reserved names, so the
+    // digest it computes addresses nothing.
+    // `ordo-crypto`'s `a_wrong_master_is_invisible_to_the_presence_checks`
+    // pins the distinction this rests on.
+    // **Asked about the control plane's own space, never about a tenant**
+    // (17ac). It used to probe `state.space`, which is `ORDO_SPACE`, so a
+    // deployment pointed at a tenant nobody had provisioned answered
+    // `not_ready` and a load balancer took it out of rotation — one
+    // tenant's state deciding whether the whole deployment is ready, which
+    // is the shape 17aa removed from the boot and 17ac removes here. The
+    // system space is created unconditionally at boot, so it is the space
+    // a deployment can always be asked this of, and it is the one whose
+    // custody failing genuinely means the deployment cannot serve anyone.
+    //
+    // A tenant whose custody is missing is not silently dropped: it is
+    // quarantined and named in `quarantined` below, with the command that
+    // fixes it. That is the honest split, and it is `continuity`'s split
+    // exactly: this check answers for the control plane, the register
+    // answers for tenants.
+    //
+    // **The question itself lives in `ordo_crypto::probe`**, so this and
+    // `std.space.create`'s preflight ask the identical one. Two copies of
+    // "is custody healthy" is two answers waiting to disagree, and the
+    // reasoning above is exactly the sort that gets reproduced badly.
+    let home = ordo_crypto::SpaceId(crate::provision::SYSTEM_SPACE.to_string());
+    if ordo_crypto::probe(state.keys.as_ref(), &home).is_ok() {
+        ok_check(
+            checks,
+            "custody",
+            "open for the control plane's own space".to_string(),
+        );
+    } else {
+        fail_check(
+            checks,
+            failed,
+            "custody",
+            "the key provider could not open custody for the control plane's own space".to_string(),
+        );
+    }
+}
+
+/// `config`: a stored blob field in the live program has a store.
+fn check_config(state: &PlatformState, live: &crate::deploy::Loaded, c: &mut Checks) {
+    let Checks { checks, failed } = c;
+    // ── config ───────────────────────────────────────────────────────────
+    //
+    // Everything `runtime::assemble` treats as required already refused to
+    // boot without — this asks the one thing a **swap** can change after
+    // boot: whether the program that is actually live declares a
+    // non-inline `blob` field with nowhere to put its bytes. See
+    // `crate::runtime::blob_needed`'s doc for the three-way rule this reads.
+    match crate::runtime::blob_needed(&live.fixture.schema) {
+        Some(field) if state.blob.is_none() => fail_check(
+            checks,
+            failed,
+            "config",
+            format!(
+                "`{field}` is a stored blob field and no blob store is configured \
+                 (ORDO_BLOB_STORE)"
+            ),
+        ),
+        Some(field) => ok_check(
+            checks,
+            "config",
+            format!("blob store configured for `{field}`"),
+        ),
+        None => ok_check(
+            checks,
+            "config",
+            "no additional configuration required by the active program".to_string(),
+        ),
+    }
+}
+
+/// `workers`: no supervised worker is quarantined.
+fn check_workers(state: &PlatformState, c: &mut Checks) {
+    let Checks { checks, failed } = c;
+    // ── workers ──────────────────────────────────────────────────────────
+    match state.supervisor.as_deref() {
+        Some(sup) => {
+            let quarantined = sup.quarantined();
+            if quarantined.is_empty() {
+                ok_check(
+                    checks,
+                    "workers",
+                    "all registered workers running".to_string(),
+                );
+            } else {
+                fail_check(
+                    checks,
+                    failed,
+                    "workers",
+                    format!("quarantined: {}", quarantined.join(", ")),
+                );
+            }
+        }
+        // `null` on `/health/deep`'s own terms: no supervisor in this
+        // process is a different fact from every worker being stopped, and
+        // there is nothing required here to be not-running.
+        None => ok_check(
+            checks,
+            "workers",
+            "no supervisor in this process".to_string(),
+        ),
+    }
+}
+
+/// `deploy_path`: the role this deployment connects as can create tables.
+async fn check_deploy_path(state: &PlatformState, db_ok: bool, c: &mut Checks) {
+    let Checks { checks, failed } = c;
+    // ── deploy_path ──────────────────────────────────────────────────────
+    //
+    // Whether the role this deployment connects as could actually create
+    // the tables a first `ordo apply` needs. Skipped when `database`
+    // already failed, so an already-down connection is not charged a
+    // second round trip for an answer its first one already gave.
+    if db_ok {
+        match state
+            .pool
+            .rows("SELECT has_database_privilege(current_user, current_database(), 'CREATE')")
+            .await
+        {
+            Ok(rows)
+                if rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|v| v.as_deref())
+                    == Some("t") =>
+            {
+                ok_check(
+                    checks,
+                    "deploy_path",
+                    "can create schema objects".to_string(),
+                );
+            }
+            Ok(_) => fail_check(
+                checks,
+                failed,
+                "deploy_path",
+                "this role has no CREATE privilege, so a deploy could not create tables"
+                    .to_string(),
+            ),
+            Err(_) => fail_check(
+                checks,
+                failed,
+                "deploy_path",
+                "could not evaluate this role's privileges".to_string(),
+            ),
+        }
+    } else {
+        fail_check(
+            checks,
+            failed,
+            "deploy_path",
+            "the database is unreachable, so nothing can be applied to it".to_string(),
+        );
+    }
+}
+
+/// Every space held closed: the door's unread spaces and the resolver's
+/// quarantine register, merged, the register winning.
+fn quarantined_spaces(state: &PlatformState) -> Vec<(String, String)> {
+    // ── continuity ───────────────────────────────────────────────────────
+    //
+    // **The control plane's own history, and nothing else's** (17aa). A
+    // tenant whose chain moved backwards is that tenant's fact: it is
+    // quarantined, it is named in `quarantined` below, and it does not make
+    // this deployment unready, because the deployment can still receive a
+    // program, serve every other tenant, and take the `ordo restore
+    // --record` that lifts the quarantine. Readiness that failed on it
+    // would be the process-wide refusal 17aa removed, wearing a status
+    // code.
+    //
+    // The system space is the one whose answer *is* a readiness answer:
+    // it is where the platform keeps what it knows about itself, and a
+    // deployment whose own history it cannot account for is not ready to
+    // apply and run deployments. Its id is a constant compiled into this
+    // binary, so nothing a caller or an operator types selects it.
+    // **One list, assembled here from every source that can close a
+    // space** (18d T5 / R-F1). Two sources today:
+    //
+    // - the resolver's quarantine register, which a failing resolve
+    //   writes and a later successful one lifts, and
+    // - the door's own report of tenants whose members it could not read
+    //   when it was last built.
+    //
+    // They were separate until T5, with the second reaching only a line
+    // printed at boot, so a tenant whose database was down at door-build
+    // time failed every request while `/health/ready` said nothing. An
+    // operator's first evidence was a customer.
+    //
+    // Merged rather than concatenated: a space can be in both at once (the
+    // door could not read it, and then a request for it failed to
+    // resolve), and naming it twice would make one broken tenant look like
+    // two. The register wins, because it is the more recent fact: the door
+    // is built at boot and on deploy, while the register is written on
+    // every request.
+    let mut by_space: std::collections::BTreeMap<String, String> = state
+        .access_unread
+        .as_ref()
+        .map(|f| f().into_iter().collect())
+        .unwrap_or_default();
+    for (space, reason) in state
+        .spaces
+        .as_deref()
+        .map(|s| s.quarantined())
+        .unwrap_or_default()
+    {
+        by_space.insert(space, reason);
+    }
+    by_space.into_iter().collect()
+}
+
+/// `continuity`: the control plane's own history is accounted for.
+fn check_continuity(state: &PlatformState, held: &[(String, String)], c: &mut Checks) {
+    let Checks { checks, failed } = c;
+    match state.spaces.as_deref() {
+        None => ok_check(
+            checks,
+            "continuity",
+            "no space resolver in this process".to_string(),
+        ),
+        Some(_) => match held
+            .iter()
+            .find(|(space, _)| space == crate::provision::SYSTEM_SPACE)
+        {
+            Some((_, why)) => fail_check(
+                checks,
+                failed,
+                "continuity",
+                format!(
+                    "the control plane's own space `{}` is held closed: {why}",
+                    crate::provision::SYSTEM_SPACE
+                ),
+            ),
+            None if held.is_empty() => ok_check(
+                checks,
+                "continuity",
+                "every space this deployment has read accounts for its history".to_string(),
+            ),
+            // Ready, and saying so in the same breath as naming what is
+            // closed. The count is here rather than only in `quarantined`
+            // so a probe that reads `checks` alone still sees it.
+            None => ok_check(
+                checks,
+                "continuity",
+                format!(
+                    "the control plane accounts for its history; {} tenant space(s) held \
+                     closed, named in `quarantined`",
+                    held.len()
+                ),
+            ),
+        },
+    }
 }
 
 /// Per-dependency detail — **access-controlled**, since it names the

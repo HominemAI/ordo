@@ -593,20 +593,7 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
         .collect();
     let env = |k: &str| std::env::var(k).ok();
     let wildcards = wildcards_from_env()?;
-    // Where a sign-in may send the browser back to: an outside provider's
-    // return leg and a subdomain hand-off (`plan-subdomain-signin.md`).
-    // Optional here; required below by an outside provider.
-    let returns = match env("ORDO_AUTH_RETURN_URLS") {
-        Some(text) if !text.trim().is_empty() => Some(
-            crate::federation::parse_return_urls(&text, wildcards).map_err(|detail| {
-                BootRefusal::Invalid {
-                    var: "ORDO_AUTH_RETURN_URLS",
-                    detail,
-                }
-            })?,
-        ),
-        _ => None,
-    };
+    let returns = return_urls_from_env(wildcards)?;
     let handoff_secs = handoff_secs_from(env("ORDO_AUTH_HANDOFF_SECS").as_deref())?;
     let linking = crate::auth::claim::from_vars(&env)
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
@@ -617,9 +604,118 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
             var: crate::console_keys::SESSION_SECS_ENV,
             detail,
         })?;
+    let (oauth2, oidc) = outside_connections(&methods, &returns)?;
+    let (egress_deny, egress_roots, human_check) = egress_from_env()?;
+    let Contact {
+        email,
+        contact_codes,
+        email_required,
+        email_change_touch,
+    } = contact_from_env(&methods)?;
+    let relying_party = if methods.iter().any(|m| m == "passkey") {
+        Some(relying_party_from_env(wildcards)?)
+    } else {
+        None
+    };
+    let Sessions {
+        session_secs,
+        session_max_secs,
+        remember,
+        session_layers,
+    } = sessions_from_env()?;
+    let auto_onboard = auto_onboard_from_env()?;
+    let tenant_providers = tenant_providers_from_env(&returns)?;
+    let oidc_defaults = crate::oidc::defaults_from_vars(&env)
+        .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
+    let tenant_lock_wait_ms = bounded_setting(
+        &env,
+        crate::tenant_providers::LOCK_WAIT_ENV,
+        crate::tenant_providers::DEFAULT_LOCK_WAIT_MS,
+        crate::tenant_providers::MIN_LOCK_WAIT_MS,
+        crate::tenant_providers::MAX_LOCK_WAIT_MS,
+    )?;
+    let methods_max_age = bounded_setting(
+        &env,
+        crate::auth::methods::MAX_AGE_ENV,
+        crate::auth::methods::DEFAULT_MAX_AGE,
+        0,
+        crate::auth::methods::MAX_MAX_AGE,
+    )?;
+    let password_pending_max = bounded_setting(
+        &env,
+        ordo_identity::provider::PASSWORD_PENDING_MAX_ENV,
+        ordo_identity::provider::PASSWORD_PENDING_MAX as u64,
+        10,
+        1_000_000,
+    )?;
+    Ok(AuthConfig {
+        password_pending_max,
+        tenant_providers,
+        oidc_defaults,
+        methods_max_age,
+        tenant_lock_wait_ms,
+        returns,
+        handoff_secs,
+        linking,
+        guest,
+        console_session_secs,
+        methods,
+        session_secs,
+        session_max_secs,
+        remember,
+        session_layers,
+        auto_onboard,
+        relying_party,
+        oauth2,
+        oidc,
+        egress_deny,
+        egress_roots,
+        human_check,
+        email,
+        contact_codes,
+        email_required,
+        email_change_touch,
+    })
+}
+
+/// Where a sign-in may send the browser back to (`ORDO_AUTH_RETURN_URLS`).
+fn return_urls_from_env(
+    wildcards: bool,
+) -> Result<Option<ordo_identity::origin::OriginList>, BootRefusal> {
+    let env = |k: &str| std::env::var(k).ok();
+    // Where a sign-in may send the browser back to: an outside provider's
+    // return leg and a subdomain hand-off (`plan-subdomain-signin.md`).
+    // Optional here; required below by an outside provider.
+    Ok(match env("ORDO_AUTH_RETURN_URLS") {
+        Some(text) if !text.trim().is_empty() => Some(
+            crate::federation::parse_return_urls(&text, wildcards).map_err(|detail| {
+                BootRefusal::Invalid {
+                    var: "ORDO_AUTH_RETURN_URLS",
+                    detail,
+                }
+            })?,
+        ),
+        _ => None,
+    })
+}
+
+/// The deployment's outside sign-in connections, OAuth2 and OIDC, one per
+/// method that is not built in.
+#[allow(clippy::type_complexity)]
+fn outside_connections(
+    methods: &[String],
+    returns: &Option<ordo_identity::origin::OriginList>,
+) -> Result<
+    (
+        Vec<ordo_identity::oauth2::OAuth2Connection>,
+        Vec<ordo_identity::oidc::OidcConnection>,
+    ),
+    BootRefusal,
+> {
+    let env = |k: &str| std::env::var(k).ok();
     let mut oauth2 = Vec::new();
     let mut oidc = Vec::new();
-    for m in &methods {
+    for m in methods {
         if m == "password" || m == "passkey" || m == crate::email_code::METHOD {
             continue;
         }
@@ -673,6 +769,19 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
                 })?;
         oauth2.push(conn);
     }
+    Ok((oauth2, oidc))
+}
+
+/// The egress deny list, the providers' trust anchors and the human check.
+fn egress_from_env() -> Result<
+    (
+        ordo_egress::DenyList,
+        ordo_egress::TlsRoots,
+        Option<crate::auth::human::HumanCheck>,
+    ),
+    BootRefusal,
+> {
+    let env = |k: &str| std::env::var(k).ok();
     // The deployment's deny list and `ORDO_EGRESS_PRIVATE_HOSTS` are parsed
     // here once, at every boot, mail on or off. Sign-in (OIDC, OAuth2) and
     // Turnstile take clones of this list; mail parses the same two settings
@@ -686,6 +795,21 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
         egress_deny.clone(),
     )
     .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
+    Ok((egress_deny, egress_roots, human_check))
+}
+
+/// What [`contact_from_env`] reads: the emailed code and a person's own
+/// address.
+struct Contact {
+    email: Option<crate::email_code::EmailCodePolicy>,
+    contact_codes: Option<crate::email_code::EmailCodePolicy>,
+    email_required: crate::contact_email::Requirement,
+    email_change_touch: bool,
+}
+
+/// The `email` method, and how a person's own address is confirmed.
+fn contact_from_env(methods: &[String]) -> Result<Contact, BootRefusal> {
+    let env = |k: &str| std::env::var(k).ok();
     // An emailed code is sent through Ordo's mail setting (owner,
     // 2026-10-08), so `email` without one would be a sign-in that mails
     // nobody. Refused by name.
@@ -743,11 +867,25 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
             ),
         });
     }
-    let relying_party = if methods.iter().any(|m| m == "passkey") {
-        Some(relying_party_from_env(wildcards)?)
-    } else {
-        None
-    };
+    Ok(Contact {
+        email,
+        contact_codes,
+        email_required,
+        email_change_touch,
+    })
+}
+
+/// What [`sessions_from_env`] reads.
+struct Sessions {
+    session_secs: u64,
+    session_max_secs: u64,
+    remember: crate::renewal::RememberConfig,
+    session_layers: crate::session_policy::Deployment,
+}
+
+/// The session lengths, staying signed in, and the session layers.
+fn sessions_from_env() -> Result<Sessions, BootRefusal> {
+    let env = |k: &str| std::env::var(k).ok();
     let session_secs: u64 = parsed(
         "ORDO_SESSION_SECS",
         ordo_identity::session::DEFAULT_SESSION_SECS,
@@ -785,7 +923,17 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
         remember,
     )
     .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-    let auto_onboard = match std::env::var("ORDO_AUTH_PROVISIONING").as_deref() {
+    Ok(Sessions {
+        session_secs,
+        session_max_secs,
+        remember,
+        session_layers,
+    })
+}
+
+/// `ORDO_AUTH_PROVISIONING`: whether a new person is onboarded at once.
+fn auto_onboard_from_env() -> Result<bool, BootRefusal> {
+    Ok(match std::env::var("ORDO_AUTH_PROVISIONING").as_deref() {
         Ok("auto-onboard") => true,
         Ok("invite-only") | Err(_) => false,
         Ok(other) => {
@@ -794,10 +942,18 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
                 detail: format!("`{other}` is not a policy (invite-only | auto-onboard)"),
             })
         }
-    };
+    })
+}
+
+/// Tenant-owned providers: the public address their sign-in returns to,
+/// when they are on.
+fn tenant_providers_from_env(
+    returns: &Option<ordo_identity::origin::OriginList>,
+) -> Result<Option<String>, BootRefusal> {
+    let env = |k: &str| std::env::var(k).ok();
     // Tenant-owned providers (`plan-tenant-providers.md`): off by default.
     // On, they need the same two addresses a deployment connection does.
-    let tenant_providers =
+    Ok(
         if crate::tenant_providers::enabled_from_vars(&env).map_err(|detail| {
             BootRefusal::Invalid {
                 var: crate::tenant_providers::SETTING,
@@ -826,58 +982,8 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
             Some(public_url)
         } else {
             None
-        };
-    let oidc_defaults = crate::oidc::defaults_from_vars(&env)
-        .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-    let tenant_lock_wait_ms = bounded_setting(
-        &env,
-        crate::tenant_providers::LOCK_WAIT_ENV,
-        crate::tenant_providers::DEFAULT_LOCK_WAIT_MS,
-        crate::tenant_providers::MIN_LOCK_WAIT_MS,
-        crate::tenant_providers::MAX_LOCK_WAIT_MS,
-    )?;
-    let methods_max_age = bounded_setting(
-        &env,
-        crate::auth::methods::MAX_AGE_ENV,
-        crate::auth::methods::DEFAULT_MAX_AGE,
-        0,
-        crate::auth::methods::MAX_MAX_AGE,
-    )?;
-    let password_pending_max = bounded_setting(
-        &env,
-        ordo_identity::provider::PASSWORD_PENDING_MAX_ENV,
-        ordo_identity::provider::PASSWORD_PENDING_MAX as u64,
-        10,
-        1_000_000,
-    )?;
-    Ok(AuthConfig {
-        password_pending_max,
-        tenant_providers,
-        oidc_defaults,
-        methods_max_age,
-        tenant_lock_wait_ms,
-        returns,
-        handoff_secs,
-        linking,
-        guest,
-        console_session_secs,
-        methods,
-        session_secs,
-        session_max_secs,
-        remember,
-        session_layers,
-        auto_onboard,
-        relying_party,
-        oauth2,
-        oidc,
-        egress_deny,
-        egress_roots,
-        human_check,
-        email,
-        contact_codes,
-        email_required,
-        email_change_touch,
-    })
+        },
+    )
 }
 
 /// `ORDO_AUTH_PROVIDER_CA_FILE`: a PEM file of extra trust anchors for the
@@ -1107,275 +1213,8 @@ impl RuntimeConfig {
     /// Read and validate the environment. **No I/O**, so every refusal
     /// here happens before the first dial.
     pub fn from_env() -> Result<RuntimeConfig, BootRefusal> {
-        // ── the database ──
-        //
-        // Host, user and database refuse rather than default, because
-        // `PoolConfig::from_env`'s defaults are a laptop's: a Unix socket
-        // directory under `/tmp`, a throwaway cluster's non-default port,
-        // and a test database's name. Inheriting any of them in a server is
-        // how a deployment ends up pointed at nothing.
-        let host = required(
-            "ORDO_PG_HOST",
-            "the pool would otherwise default to a socket directory on a laptop",
-        )?;
-        let user = required("ORDO_PG_USER", "a server has no default database user")?;
-        let db = required(
-            "ORDO_PG_DB",
-            "`ordo_conformance` is a test database's name, not a default",
-        )?;
-        let port: u16 = parsed("ORDO_PG_PORT", 5432)?;
-        // Every on/off setting read with `ordo_env::switch_on` is checked
-        // here first, so a value that is neither on nor off refuses the boot
-        // by name rather than being read as off (PR 59 finding).
-        for name in SWITCH_SETTINGS {
-            ordo_env::switch(name, false)
-                .map_err(|detail| BootRefusal::Invalid { var: name, detail })?;
-        }
-        // The schema the deployment's tables live in (`ORDO_PG_SCHEMA`,
-        // `public` when unset). Read once, here, and carried by the pool's
-        // config: every connection is dialled into it and every catalog
-        // read asks the pool for it.
-        let schema = ordo_exec::schema_from_env();
-        ordo_exec::check_schema_name(&schema).map_err(|detail| BootRefusal::Invalid {
-            var: ordo_exec::SCHEMA_ENV,
-            detail,
-        })?;
-        // The password, or the file that holds it (`ordo_env::secret`).
-        // Read here so an unreadable file refuses before the dial;
-        // `PoolConfig::from_env` reads it again for the pool.
-        ordo_env::secret("ORDO_PG_PASSWORD").map_err(|e| BootRefusal::Invalid {
-            var: "ORDO_PG_PASSWORD_FILE",
-            detail: e.to_string(),
-        })?;
-        let size: usize = parsed("ORDO_PG_POOL_SIZE", PoolConfig::from_env().size)?;
-        if size == 0 {
-            return Err(BootRefusal::Invalid {
-                var: "ORDO_PG_POOL_SIZE",
-                detail: format!(
-                    "a pool of zero connections serves nothing; unset it for the default, {}",
-                    PoolConfig::from_env().size
-                ),
-            });
-        }
-        let acquire_ms: u64 = parsed("ORDO_PG_ACQUIRE_TIMEOUT_MS", 2000)?;
-        // How the bound is **divided** (20a) is read by
-        // `ordo_exec::PoolLimits::from_env` at `Pool::connect`, where the
-        // fields live. What happens here is the refusal: a library treats
-        // an unparseable value as absent, which is right for a library and
-        // wrong for a server, where `ORDO_PG_STATEMENT_TIMEOUT_MS=30s`
-        // would quietly mean the thirty second default by luck and a
-        // misread reserve would quietly mean none.
-        let _: u64 = parsed("ORDO_PG_STATEMENT_TIMEOUT_MS", 30_000)?;
-        // How long an idle connection is kept (25g), read by
-        // `PoolLimits::from_env` and by the invalidation bus for how long a
-        // database keeps its listener. Refused here for the reason above.
-        let _: u64 = parsed("ORDO_PG_IDLE_SECS", 30)?;
-        // Whether a busy store pool also logs Postgres's view of it, read
-        // at `assemble_program`. Refused here so a misspelt `of` is not
-        // quietly `on`.
-        ordo_exec::incident::snapshot_enabled(
-            std::env::var(ordo_exec::incident::SNAPSHOT_ENV)
-                .ok()
-                .as_deref(),
-        )
-        .map_err(|detail| BootRefusal::Invalid {
-            var: ordo_exec::incident::SNAPSHOT_ENV,
-            detail,
-        })?;
-        // How a write that lost a serialization race is tried again, read
-        // by `PoolLimits::from_env`, which clamps. Refused here naming the
-        // range, so a value out of it is never silently changed.
-        let env = |k: &str| std::env::var(k).ok();
-        bounded_setting(
-            &env,
-            ordo_exec::WRITE_RETRIES_ENV,
-            u64::from(ordo_exec::PoolLimits::DEFAULT_WRITE_RETRIES),
-            0,
-            u64::from(ordo_exec::PoolLimits::MAX_WRITE_RETRIES),
-        )?;
-        bounded_setting(
-            &env,
-            ordo_exec::WRITE_RETRY_MAX_ENV,
-            ordo_exec::PoolLimits::DEFAULT_WRITE_RETRY_MAX.as_millis() as u64,
-            1,
-            ordo_exec::PoolLimits::MAX_WRITE_RETRY_MAX_MS,
-        )?;
-        // The door's store pool, read at `assemble_program`. Refused here
-        // naming the range.
-        store_pool_config(&env, &PoolConfig::from_env())?;
-        // The longest `matches` pattern a statement runs, read by
-        // `ordo_exec::regex_max_len`, which clamps. Refused here naming
-        // the range.
-        bounded_setting(
-            &env,
-            ordo_exec::REGEX_MAX_LEN_ENV,
-            ordo_plan::REGEX_MAX_LEN_DEFAULT as u64,
-            1,
-            ordo_exec::REGEX_MAX_LEN_MAX as u64,
-        )?;
-        // How many tenant databases the boot pass, the sweeps and a deploy
-        // dial at once; read by `ordo_exec::route::AttachedPools::new`,
-        // which clamps. Refused here naming the range.
-        bounded_setting(
-            &env,
-            ordo_exec::route::TENANT_DIAL_CONCURRENCY_ENV,
-            ordo_exec::route::TENANT_DIAL_CONCURRENCY_DEFAULT as u64,
-            1,
-            ordo_exec::route::TENANT_DIAL_CONCURRENCY_MAX as u64,
-        )?;
-        // How long a walker waits for a free dial slot before its step for
-        // that tenant fails; read by `AttachedPools::new`, which clamps.
-        // Refused here naming the range and the default.
-        bounded_setting(
-            &env,
-            ordo_exec::route::TENANT_DIAL_WAIT_MS_ENV,
-            ordo_exec::route::TENANT_DIAL_WAIT_DEFAULT.as_millis() as u64,
-            1,
-            ordo_exec::route::TENANT_DIAL_WAIT_MAX_MS,
-        )?;
-        // How long a schema statement waits for its lock, and how the apply
-        // tries again (27d, `plan-evolution-plans.md` §3.7): read by
-        // `schema_apply::LockPolicy::from_env` where the apply runs.
-        // Refused here for the reason above.
-        let _: u64 = parsed(
-            "ORDO_APPLY_LOCK_TIMEOUT_MS",
-            crate::schema_apply::LOCK_TIMEOUT_MS,
-        )?;
-        let _: u32 = parsed("ORDO_APPLY_LOCK_RETRIES", crate::schema_apply::LOCK_RETRIES)?;
-        let _: u64 = parsed(
-            "ORDO_APPLY_LOCK_BACKOFF_MS",
-            crate::schema_apply::LOCK_BACKOFF_MS,
-        )?;
-        // Whether `ordo apply` makes safe additive changes itself. Refused
-        // here when the value is not a switch, and naming the setting.
-        if let Ok(v) = std::env::var(crate::schema_apply::SAFE_CHANGES_SETTING) {
-            if crate::schema_apply::safe_changes_value(Some(&v)).is_none() {
-                return Err(BootRefusal::Invalid {
-                    var: crate::schema_apply::SAFE_CHANGES_SETTING,
-                    detail: format!("`{v}` is not on or off; unset it for the default, on"),
-                });
-            }
-        }
-        // `orphans.drop_after`: an orphan's drop date, in days.
-        if let Ok(v) = std::env::var(ordo_exec::orphans::drop_after_var()) {
-            if ordo_exec::orphans::drop_after_value(Some(&v)).is_none() {
-                return Err(BootRefusal::Invalid {
-                    var: ordo_exec::orphans::drop_after_var(),
-                    detail: format!(
-                        "`{v}` is not a number of days, such as `30` or `30d`; unset it for \
-                         the default, {}",
-                        ordo_exec::orphans::DROP_AFTER_DEFAULT_DAYS
-                    ),
-                });
-            }
-        }
-        // The shared live stream's idle window and read cap (27s), read by
-        // `ordo_api::LiveSettings::from_env` where the door is built.
-        // Refused here for the reason above, and a cap of zero refuses too:
-        // a stream that admits no read serves nothing.
-        let _: u64 = parsed(
-            "ORDO_LIVE_IDLE_CLOSE_SECS",
-            ordo_api::live::DEFAULT_IDLE_CLOSE_SECS,
-        )?;
-        let live_reads: usize = parsed(
-            "ORDO_LIVE_MAX_READS",
-            ordo_api::live::DEFAULT_MAX_READS_PER_STREAM,
-        )?;
-        if live_reads == 0 {
-            return Err(BootRefusal::Invalid {
-                var: "ORDO_LIVE_MAX_READS",
-                detail: "a live stream that carries no reads serves nothing".into(),
-            });
-        }
-        // How often a quiet feed asks the door again, read by
-        // `ordo_api::LiveSettings::from_env`. Outside its bounds refuses:
-        // 0 would spin, and past an hour a logout leaves a feed open too
-        // long.
-        let recheck: u64 = parsed(
-            "ORDO_LIVE_RECHECK_SECS",
-            ordo_api::live::DEFAULT_RECHECK_SECS,
-        )?;
-        let (lo, hi) = ordo_api::live::RECHECK_SECS_BOUNDS;
-        if !(lo..=hi).contains(&recheck) {
-            return Err(BootRefusal::Invalid {
-                var: "ORDO_LIVE_RECHECK_SECS",
-                detail: format!(
-                    "`{recheck}` is outside {lo} to {hi}; unset it for the default, {}",
-                    ordo_api::live::DEFAULT_RECHECK_SECS
-                ),
-            });
-        }
-        // A refinement's size limits (`refinement-default` ask 6), read by
-        // `ordo_api::RefineLimits::from_env` where the door is built.
-        // Refused here for the reason above. Zero refuses too: a limit of
-        // no conditions, or an `in` of no values, turns the feature off,
-        // and refinement has no off switch (ruled 2026-10-05).
-        for (var, default) in [
-            (
-                "ORDO_REFINE_MAX_CONDITIONS",
-                ordo_api::refine::DEFAULT_MAX_CONDITIONS,
-            ),
-            (
-                "ORDO_REFINE_MAX_IN_VALUES",
-                ordo_api::refine::DEFAULT_MAX_IN_VALUES,
-            ),
-            ("ORDO_REFINE_MAX_LIMIT", ordo_api::refine::DEFAULT_MAX_LIMIT),
-        ] {
-            refine_limit(var, std::env::var(var).ok().as_deref(), default)?;
-        }
-        // A person's own download (owner ruling 2026-10-22), read by
-        // `ordo_api::download::DownloadLimits::from_env` where the door is
-        // built. Refused here for the reason above.
-        ordo_api::download::DownloadLimits::parse(
-            std::env::var("ORDO_OWN_DOWNLOAD_PER_HOUR").ok().as_deref(),
-            std::env::var("ORDO_OWN_DOWNLOAD_MAX_BYTES").ok().as_deref(),
-        )
-        .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-        // A `json` document's size and depth limits (28b), read by
-        // `ordo_api::json::limits` where the door is built. Refused here
-        // for the reason above; zero refuses too, since a limit of nothing
-        // would refuse every document.
-        for (var, default) in [
-            ("ORDO_JSON_MAX_BYTES", ordo_api::json::DEFAULT_MAX_BYTES),
-            ("ORDO_JSON_MAX_DEPTH", ordo_api::json::DEFAULT_MAX_DEPTH),
-        ] {
-            json_limit(var, std::env::var(var).ok().as_deref(), default)?;
-        }
-        let reserve: usize = parsed("ORDO_PG_SPACE_RESERVE", 0)?;
-        if reserve >= size {
-            return Err(BootRefusal::Invalid {
-                var: "ORDO_PG_SPACE_RESERVE",
-                detail: format!(
-                    "a reserve of {reserve} on a pool of {size} leaves nothing for the \
-                     space that asked; it is connections held out of ONE space's reach, \
-                     not out of the pool"
-                ),
-            });
-        }
-        // The password is read by `PoolConfig::from_env` (both the variable
-        // and the `_FILE` form), because that is where the field lives and
-        // a second reader is a second thing to keep in step.
-        let pg = PoolConfig {
-            host,
-            port,
-            user,
-            db,
-            size,
-            acquire_timeout: Duration::from_millis(acquire_ms),
-            password: PoolConfig::from_env().password,
-            schema,
-        };
-
-        // ── the socket ──
-        //
-        // Loopback by default: a `cargo run` must not put a door on the
-        // network. Exposure is a deliberate line in a manifest.
-        let addr_text = std::env::var("ORDO_HOST_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-        let addr: SocketAddr = addr_text.parse().map_err(|_| BootRefusal::Invalid {
-            var: "ORDO_HOST_ADDR",
-            detail: format!("`{addr_text}` is not an address:port"),
-        })?;
-        let shutdown_grace = Duration::from_secs(parsed("ORDO_SHUTDOWN_GRACE_SECS", 30u64)?);
+        let pg = database_from_env()?;
+        let (addr, shutdown_grace) = socket_from_env()?;
 
         // ── the space ──
         let space = SpaceId(required(
@@ -1407,242 +1246,28 @@ impl RuntimeConfig {
         legacy_routing(std::env::var("ORDO_PG_ROUTING").ok().as_deref())?;
         default_tenant_credential_is_answerable(credentials.is_some())?;
 
-        // ── which store this deployment serves bytes through (18e U5) ──
-        //
-        // Explicit, and both halves of the argument carry: a deployment that meant `attached` and
-        // mistyped gets a refusal rather than a silent demotion to the
-        // one bucket, and `attached` with no credential provider refuses
-        // because an attachment names a credential label and never a key.
-        //
-        // The second half is what makes the refusal worth its own line
-        // rather than being left to the first upload. Without a provider
-        // every attached tenant resolves to a bucket this node holds no
-        // material for, so the node would come up, report ready, and fail
-        // one upload at a time, and an upload has already consumed the
-        // client's bytes by the time it fails, which is §3 B-K3's reason
-        // for reading the whole credential directory at boot in the first
-        // place.
-        //
-        let blob_routing = match std::env::var("ORDO_BLOB_ROUTING")
-            .unwrap_or_else(|_| "single".into())
-            .trim()
-        {
-            "single" => BlobRouting::Single,
-            "attached" if credentials.is_none() => {
-                return Err(BootRefusal::Invalid {
-                    var: "ORDO_BLOB_ROUTING",
-                    detail: "`attached` needs a credential provider: set \
-                             ORDO_TENANT_CREDENTIALS=dir and ORDO_TENANT_CREDENTIALS_DIR. \
-                             Without one every attached tenant resolves to a bucket this \
-                             node holds no key pair for"
-                        .into(),
-                })
-            }
-            "attached" => BlobRouting::Attached,
-            other => {
-                return Err(BootRefusal::Invalid {
-                    var: "ORDO_BLOB_ROUTING",
-                    detail: format!("`{other}` is not a routing mode (single | attached)"),
-                })
-            }
-        };
+        let blob_routing = blob_routing_from_env(&credentials)?;
 
-        // ── the door's two secrets ──
-        let token_secret = ordo_identity::TokenKey::secret_from_env().map_err(|e| match e {
-            ordo_identity::TokenKeyError::Missing => BootRefusal::Missing {
-                var: "ORDO_TOKEN_KEY",
-                why: "a defaulted token key means every deployment built from this source \
-                          can mint tokens every other one accepts; set it, or set \
-                          ORDO_TOKEN_KEY_FILE to a file that holds it"
-                    .into(),
-            },
-            ordo_identity::TokenKeyError::Malformed => BootRefusal::Invalid {
-                var: "ORDO_TOKEN_KEY",
-                detail: "must be 64 hex characters (openssl rand -hex 32)".into(),
-            },
-            ordo_identity::TokenKeyError::File(why) => BootRefusal::Invalid {
-                var: "ORDO_TOKEN_KEY_FILE",
-                detail: why,
-            },
-            other => BootRefusal::Invalid {
-                var: "ORDO_TOKEN_KEY",
-                detail: other.to_string(),
-            },
-        })?;
-        let page_key = PageKey::from_env().map_err(|e| match e {
-            ordo_api::PageKeyError::Missing => BootRefusal::Missing {
-                var: "ORDO_PAGE_KEY",
-                why: "a shared page key makes a cursor minted in one deployment valid in \
-                      another; set it, or set ORDO_PAGE_KEY_FILE to a file that holds it"
-                    .into(),
-            },
-            ordo_api::PageKeyError::Malformed => BootRefusal::Invalid {
-                var: "ORDO_PAGE_KEY",
-                detail: "must be 64 hex characters (openssl rand -hex 32)".into(),
-            },
-            ordo_api::PageKeyError::File(why) => BootRefusal::Invalid {
-                var: "ORDO_PAGE_KEY_FILE",
-                detail: why,
-            },
-            other => BootRefusal::Invalid {
-                var: "ORDO_PAGE_KEY",
-                detail: other.to_string(),
-            },
-        })?;
-
-        // ── the signing keys: refuse the FEATURE, not the boot ──
-        let checkpoint = ordo_commandlog::sign::Ed25519Signer::from_env().ok();
-        let security_checkpoint = ordo_secevent::security_signer_from_env().is_ok();
-
-        // `ORDO_APEX_DOMAIN` is read, recorded, and not acted on. Two
-        // documents say the host binary should refuse to start without it;
-        // no passkey provider is wired, so a binary that refused over a
-        // missing RP id would be refusing on behalf of a feature it does
-        // not have. **The refusal belongs to the increment that mounts the
-        // passkey endpoints** — a control ships with its producer.
-        let apex_domain = std::env::var("ORDO_APEX_DOMAIN").ok();
-
-        // ── CORS ──
-        //
-        // A list of exact origins, or nothing. A malformed entry and `*`
-        // refuse the boot: a mistyped origin that was silently dropped
-        // would be discovered by a browser page as a discarded answer,
-        // which is the failure 14g exists to end.
-        let cors = Self::cors_from_env()?;
-
-        // ── the blob store ──
-        //
-        // Syntax here; *necessity* at load. See `blob_from_env`.
-        let blob = blob_from_env()?;
-
-        // ── the exit ops ──
-        //
-        // Refuse the FEATURE when unset, like the checkpoint key: a
-        // deployment with nowhere to write a bundle serves no export, and
-        // the census names the variable. A value that is set and unusable
-        // is a refusal of the BOOT, because an operator who set it meant
-        // the feature to be on.
-        let exit_bundles = exit_bundles_from_env()?;
-        let import_bundles = import_bundles_from_env()?;
-
-        // ── the metering ledger (17n): identity and the two cadences ──
-        //
-        // Both periods are tuning knobs with a stated default, never a
-        // refused boot when unset — the same posture `ORDO_PG_POOL_SIZE`
-        // takes above. `parsed` already refuses a value that is set and
-        // does not parse, which is the owner's ruling: configurable, and a
-        // malformed value refuses rather than silently falling back.
-        let replica = match std::env::var("ORDO_REPLICA_ID") {
-            Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
-            _ => random_replica_id(),
-        };
-        let usage_flush_secs: u64 = parsed("ORDO_USAGE_FLUSH_SECS", 60u64)?;
-        if usage_flush_secs == 0 {
-            return Err(BootRefusal::Invalid {
-                var: "ORDO_USAGE_FLUSH_SECS",
-                detail: "a zero-second flush never sleeps between ticks".into(),
-            });
-        }
-        // Which platform ops require presence, checked against the ops that
-        // exist so a misspelt exemption refuses the boot instead of leaving
-        // the op requiring presence while its owner believes it does not.
-        let presence = {
-            let known: Vec<String> = crate::platform_ops::specs()
-                .into_iter()
-                .map(|s| s.name)
-                .collect();
-            let reads =
-                crate::presence::reads_from_env().map_err(|detail| BootRefusal::Invalid {
-                    var: crate::presence::READS_ENV,
-                    detail,
-                })?;
-            let level = crate::security_level::SecurityLevel::from_env().map_err(|detail| {
-                BootRefusal::Invalid {
-                    var: crate::security_level::ENV,
-                    detail,
-                }
-            })?;
-            crate::presence::PresencePolicy::from_env(&known)
-                .map_err(|detail| BootRefusal::Invalid {
-                    var: crate::presence::ENV,
-                    detail,
-                })?
-                .with_reads(reads)
-                .with_level(level)
-                .required_from_env(&known)
-                .map_err(|detail| BootRefusal::Invalid {
-                    var: crate::presence::REQUIRED_ENV,
-                    detail,
-                })?
-        };
-        // Who may pause a tenant from inside it (27ar). A word that is not a
-        // role refuses the boot by name.
-        let pausing =
-            crate::pause::PausePolicy::from_env().map_err(|detail| BootRefusal::Invalid {
-                var: crate::pause::PAUSE_ROLES_ENV,
-                detail,
-            })?;
-        // What a paused tenant answers, per reason. A reason word that is
-        // not on the list, or a status outside 4xx and 503, refuses the boot.
-        let pausing =
-            pausing.with_answers(crate::pause::PauseAnswers::from_env().map_err(|detail| {
-                BootRefusal::Invalid {
-                    var: crate::pause::PAUSE_ANSWERS_ENV,
-                    detail,
-                }
-            })?);
-        // Who may move their own tenant off a revoked version. A word that
-        // is not a role refuses the boot by name.
-        let version_moves = crate::revoked_moves::MovePolicy::from_env().map_err(|detail| {
-            BootRefusal::Invalid {
-                var: crate::revoked_moves::ROLES_ENV,
-                detail,
-            }
-        })?;
-        // Which deletes a delegated token may call (SH-20, 11-4d). Naming a
-        // platform op, or writing a pattern, refuses the boot by name.
-        let delegable = {
-            let platform: Vec<String> = crate::platform_ops::specs()
-                .into_iter()
-                .map(|s| s.name)
-                .collect();
-            crate::delegable::DelegablePolicy::from_env(&platform).map_err(|detail| {
-                BootRefusal::Invalid {
-                    var: crate::delegable::ENV,
-                    detail,
-                }
-            })?
-        };
-        // The app developer's profile template (27ah). Naming a platform op,
-        // a role that does not exist, or a pattern refuses the boot by name.
-        let access_template = {
-            let platform: Vec<String> = crate::platform_ops::specs()
-                .into_iter()
-                .map(|s| s.name)
-                .collect();
-            crate::access_template::AccessTemplate::from_env(&platform).map_err(|detail| {
-                BootRefusal::Invalid {
-                    var: crate::access_template::ENV,
-                    detail,
-                }
-            })?
-        };
-        // Recovery's settings, read before anything is dialled: a quarantine
-        // longer than the contest window, or a delay below its floor, refuses
-        // the boot by name.
-        let recovery =
-            crate::recovery::RecoveryPolicy::from_env().map_err(|e| BootRefusal::Invalid {
-                var: e.var,
-                detail: e.detail,
-            })?;
-        // The second step's settings, refused by name when unknown or out of
-        // range, before anything is dialled.
-        let second_factor = crate::second_factors::SecondFactorConfig::from_env().map_err(|e| {
-            BootRefusal::Invalid {
-                var: e.var,
-                detail: e.detail,
-            }
-        })?;
+        let (token_secret, page_key) = door_secrets_from_env()?;
+        let Features {
+            checkpoint,
+            security_checkpoint,
+            apex_domain,
+            cors,
+            blob,
+            exit_bundles,
+            import_bundles,
+        } = features_from_env()?;
+        let (replica, usage_flush_secs) = usage_flush_from_env()?;
+        let Policies {
+            presence,
+            pausing,
+            version_moves,
+            delegable,
+            access_template,
+            recovery,
+            second_factor,
+        } = policies_from_env()?;
         let usage_rollup_secs: u64 = parsed("ORDO_USAGE_ROLLUP_SECS", 3600u64)?;
         if usage_rollup_secs == 0 {
             return Err(BootRefusal::Invalid {
@@ -1658,27 +1283,12 @@ impl RuntimeConfig {
         // what every deployment built from this source was until now.
         let auth = Self::auth_from_env()?;
 
-        // The deployment owners, named on the server (`plan-provisioning-on-
-        // signup.md` §3). Parsed here so a malformed id refuses the boot
-        // before the dial, like every other setting.
-        // With the identity service the setting is not read at all, so it
-        // never refuses a boot; the boot log names it (step 8).
-        let deployment_owners =
-            crate::provision::deployment_owners_from(&|k: &str| std::env::var(k).ok()).map_err(
-                |detail| BootRefusal::Invalid {
-                    var: crate::provision::DEPLOYMENT_OWNERS_ENV,
-                    detail,
-                },
-            )?;
-        let provisioning = crate::self_serve::SelfServeConfig::from_env()
-            .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-        // The mail channel (`plan-auth-federated.md` §7.6). Off unless
-        // `ORDO_MAIL_KIND` is set; a setting that is set and wrong refuses
-        // the boot, naming the setting and never a secret.
-        install_limits(&|k: &str| std::env::var(k).ok())?;
-        let mail = crate::mail::MailChannel::from_env()
-            .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-        let sync = sync_pacing_from(&|k: &str| std::env::var(k).ok())?;
+        let Accounts {
+            deployment_owners,
+            provisioning,
+            mail,
+            sync,
+        } = accounts_from_env()?;
 
         Ok(RuntimeConfig {
             pg,
@@ -1715,6 +1325,678 @@ impl RuntimeConfig {
             mail,
         })
     }
+}
+
+// ── the groups `RuntimeConfig::from_env` reads, in its order ─────────────
+
+/// The database settings [`pg_connection_from_env`] reads first.
+struct PgConnection {
+    host: String,
+    user: String,
+    db: String,
+    port: u16,
+    schema: String,
+    size: usize,
+    acquire_ms: u64,
+}
+
+/// The database: the connection, every pool and statement limit checked
+/// before the dial, and the pool's config.
+fn database_from_env() -> Result<PoolConfig, BootRefusal> {
+    let PgConnection {
+        host,
+        user,
+        db,
+        port,
+        schema,
+        size,
+        acquire_ms,
+    } = pg_connection_from_env()?;
+    check_pool_limits()?;
+    check_apply_and_live()?;
+    check_request_limits()?;
+    let reserve: usize = parsed("ORDO_PG_SPACE_RESERVE", 0)?;
+    if reserve >= size {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_PG_SPACE_RESERVE",
+            detail: format!(
+                "a reserve of {reserve} on a pool of {size} leaves nothing for the \
+                     space that asked; it is connections held out of ONE space's reach, \
+                     not out of the pool"
+            ),
+        });
+    }
+    // The password is read by `PoolConfig::from_env` (both the variable
+    // and the `_FILE` form), because that is where the field lives and
+    // a second reader is a second thing to keep in step.
+    let pg = PoolConfig {
+        host,
+        port,
+        user,
+        db,
+        size,
+        acquire_timeout: Duration::from_millis(acquire_ms),
+        password: PoolConfig::from_env().password,
+        schema,
+    };
+    Ok(pg)
+}
+
+/// Where the database is and how big its pool is.
+fn pg_connection_from_env() -> Result<PgConnection, BootRefusal> {
+    // ── the database ──
+    //
+    // Host, user and database refuse rather than default, because
+    // `PoolConfig::from_env`'s defaults are a laptop's: a Unix socket
+    // directory under `/tmp`, a throwaway cluster's non-default port,
+    // and a test database's name. Inheriting any of them in a server is
+    // how a deployment ends up pointed at nothing.
+    let host = required(
+        "ORDO_PG_HOST",
+        "the pool would otherwise default to a socket directory on a laptop",
+    )?;
+    let user = required("ORDO_PG_USER", "a server has no default database user")?;
+    let db = required(
+        "ORDO_PG_DB",
+        "`ordo_conformance` is a test database's name, not a default",
+    )?;
+    let port: u16 = parsed("ORDO_PG_PORT", 5432)?;
+    // Every on/off setting read with `ordo_env::switch_on` is checked
+    // here first, so a value that is neither on nor off refuses the boot
+    // by name rather than being read as off (PR 59 finding).
+    for name in SWITCH_SETTINGS {
+        ordo_env::switch(name, false)
+            .map_err(|detail| BootRefusal::Invalid { var: name, detail })?;
+    }
+    // The schema the deployment's tables live in (`ORDO_PG_SCHEMA`,
+    // `public` when unset). Read once, here, and carried by the pool's
+    // config: every connection is dialled into it and every catalog
+    // read asks the pool for it.
+    let schema = ordo_exec::schema_from_env();
+    ordo_exec::check_schema_name(&schema).map_err(|detail| BootRefusal::Invalid {
+        var: ordo_exec::SCHEMA_ENV,
+        detail,
+    })?;
+    // The password, or the file that holds it (`ordo_env::secret`).
+    // Read here so an unreadable file refuses before the dial;
+    // `PoolConfig::from_env` reads it again for the pool.
+    ordo_env::secret("ORDO_PG_PASSWORD").map_err(|e| BootRefusal::Invalid {
+        var: "ORDO_PG_PASSWORD_FILE",
+        detail: e.to_string(),
+    })?;
+    let size: usize = parsed("ORDO_PG_POOL_SIZE", PoolConfig::from_env().size)?;
+    if size == 0 {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_PG_POOL_SIZE",
+            detail: format!(
+                "a pool of zero connections serves nothing; unset it for the default, {}",
+                PoolConfig::from_env().size
+            ),
+        });
+    }
+    let acquire_ms: u64 = parsed("ORDO_PG_ACQUIRE_TIMEOUT_MS", 2000)?;
+    Ok(PgConnection {
+        host,
+        user,
+        db,
+        port,
+        schema,
+        size,
+        acquire_ms,
+    })
+}
+
+/// The pool's limits, read where the pool is built and refused here.
+fn check_pool_limits() -> Result<(), BootRefusal> {
+    // How the bound is **divided** (20a) is read by
+    // `ordo_exec::PoolLimits::from_env` at `Pool::connect`, where the
+    // fields live. What happens here is the refusal: a library treats
+    // an unparseable value as absent, which is right for a library and
+    // wrong for a server, where `ORDO_PG_STATEMENT_TIMEOUT_MS=30s`
+    // would quietly mean the thirty second default by luck and a
+    // misread reserve would quietly mean none.
+    let _: u64 = parsed("ORDO_PG_STATEMENT_TIMEOUT_MS", 30_000)?;
+    // How long an idle connection is kept (25g), read by
+    // `PoolLimits::from_env` and by the invalidation bus for how long a
+    // database keeps its listener. Refused here for the reason above.
+    let _: u64 = parsed("ORDO_PG_IDLE_SECS", 30)?;
+    // Whether a busy store pool also logs Postgres's view of it, read
+    // at `assemble_program`. Refused here so a misspelt `of` is not
+    // quietly `on`.
+    ordo_exec::incident::snapshot_enabled(
+        std::env::var(ordo_exec::incident::SNAPSHOT_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|detail| BootRefusal::Invalid {
+        var: ordo_exec::incident::SNAPSHOT_ENV,
+        detail,
+    })?;
+    // How a write that lost a serialization race is tried again, read
+    // by `PoolLimits::from_env`, which clamps. Refused here naming the
+    // range, so a value out of it is never silently changed.
+    let env = |k: &str| std::env::var(k).ok();
+    bounded_setting(
+        &env,
+        ordo_exec::WRITE_RETRIES_ENV,
+        u64::from(ordo_exec::PoolLimits::DEFAULT_WRITE_RETRIES),
+        0,
+        u64::from(ordo_exec::PoolLimits::MAX_WRITE_RETRIES),
+    )?;
+    bounded_setting(
+        &env,
+        ordo_exec::WRITE_RETRY_MAX_ENV,
+        ordo_exec::PoolLimits::DEFAULT_WRITE_RETRY_MAX.as_millis() as u64,
+        1,
+        ordo_exec::PoolLimits::MAX_WRITE_RETRY_MAX_MS,
+    )?;
+    // The door's store pool, read at `assemble_program`. Refused here
+    // naming the range.
+    store_pool_config(&env, &PoolConfig::from_env())?;
+    // The longest `matches` pattern a statement runs, read by
+    // `ordo_exec::regex_max_len`, which clamps. Refused here naming
+    // the range.
+    bounded_setting(
+        &env,
+        ordo_exec::REGEX_MAX_LEN_ENV,
+        ordo_plan::REGEX_MAX_LEN_DEFAULT as u64,
+        1,
+        ordo_exec::REGEX_MAX_LEN_MAX as u64,
+    )?;
+    // How many tenant databases the boot pass, the sweeps and a deploy
+    // dial at once; read by `ordo_exec::route::AttachedPools::new`,
+    // which clamps. Refused here naming the range.
+    bounded_setting(
+        &env,
+        ordo_exec::route::TENANT_DIAL_CONCURRENCY_ENV,
+        ordo_exec::route::TENANT_DIAL_CONCURRENCY_DEFAULT as u64,
+        1,
+        ordo_exec::route::TENANT_DIAL_CONCURRENCY_MAX as u64,
+    )?;
+    // How long a walker waits for a free dial slot before its step for
+    // that tenant fails; read by `AttachedPools::new`, which clamps.
+    // Refused here naming the range and the default.
+    bounded_setting(
+        &env,
+        ordo_exec::route::TENANT_DIAL_WAIT_MS_ENV,
+        ordo_exec::route::TENANT_DIAL_WAIT_DEFAULT.as_millis() as u64,
+        1,
+        ordo_exec::route::TENANT_DIAL_WAIT_MAX_MS,
+    )?;
+    Ok(())
+}
+
+/// The schema apply's lock settings, safe changes, orphans, and the live
+/// stream's limits.
+fn check_apply_and_live() -> Result<(), BootRefusal> {
+    // How long a schema statement waits for its lock, and how the apply
+    // tries again (27d, `plan-evolution-plans.md` §3.7): read by
+    // `schema_apply::LockPolicy::from_env` where the apply runs.
+    // Refused here for the reason above.
+    let _: u64 = parsed(
+        "ORDO_APPLY_LOCK_TIMEOUT_MS",
+        crate::schema_apply::LOCK_TIMEOUT_MS,
+    )?;
+    let _: u32 = parsed("ORDO_APPLY_LOCK_RETRIES", crate::schema_apply::LOCK_RETRIES)?;
+    let _: u64 = parsed(
+        "ORDO_APPLY_LOCK_BACKOFF_MS",
+        crate::schema_apply::LOCK_BACKOFF_MS,
+    )?;
+    // Whether `ordo apply` makes safe additive changes itself. Refused
+    // here when the value is not a switch, and naming the setting.
+    if let Ok(v) = std::env::var(crate::schema_apply::SAFE_CHANGES_SETTING) {
+        if crate::schema_apply::safe_changes_value(Some(&v)).is_none() {
+            return Err(BootRefusal::Invalid {
+                var: crate::schema_apply::SAFE_CHANGES_SETTING,
+                detail: format!("`{v}` is not on or off; unset it for the default, on"),
+            });
+        }
+    }
+    // `orphans.drop_after`: an orphan's drop date, in days.
+    if let Ok(v) = std::env::var(ordo_exec::orphans::drop_after_var()) {
+        if ordo_exec::orphans::drop_after_value(Some(&v)).is_none() {
+            return Err(BootRefusal::Invalid {
+                var: ordo_exec::orphans::drop_after_var(),
+                detail: format!(
+                    "`{v}` is not a number of days, such as `30` or `30d`; unset it for \
+                         the default, {}",
+                    ordo_exec::orphans::DROP_AFTER_DEFAULT_DAYS
+                ),
+            });
+        }
+    }
+    // The shared live stream's idle window and read cap (27s), read by
+    // `ordo_api::LiveSettings::from_env` where the door is built.
+    // Refused here for the reason above, and a cap of zero refuses too:
+    // a stream that admits no read serves nothing.
+    let _: u64 = parsed(
+        "ORDO_LIVE_IDLE_CLOSE_SECS",
+        ordo_api::live::DEFAULT_IDLE_CLOSE_SECS,
+    )?;
+    let live_reads: usize = parsed(
+        "ORDO_LIVE_MAX_READS",
+        ordo_api::live::DEFAULT_MAX_READS_PER_STREAM,
+    )?;
+    if live_reads == 0 {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_LIVE_MAX_READS",
+            detail: "a live stream that carries no reads serves nothing".into(),
+        });
+    }
+    // How often a quiet feed asks the door again, read by
+    // `ordo_api::LiveSettings::from_env`. Outside its bounds refuses:
+    // 0 would spin, and past an hour a logout leaves a feed open too
+    // long.
+    let recheck: u64 = parsed(
+        "ORDO_LIVE_RECHECK_SECS",
+        ordo_api::live::DEFAULT_RECHECK_SECS,
+    )?;
+    let (lo, hi) = ordo_api::live::RECHECK_SECS_BOUNDS;
+    if !(lo..=hi).contains(&recheck) {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_LIVE_RECHECK_SECS",
+            detail: format!(
+                "`{recheck}` is outside {lo} to {hi}; unset it for the default, {}",
+                ordo_api::live::DEFAULT_RECHECK_SECS
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A refinement's limits, a person's own download, and a `json` document's
+/// limits.
+fn check_request_limits() -> Result<(), BootRefusal> {
+    // A refinement's size limits (`refinement-default` ask 6), read by
+    // `ordo_api::RefineLimits::from_env` where the door is built.
+    // Refused here for the reason above. Zero refuses too: a limit of
+    // no conditions, or an `in` of no values, turns the feature off,
+    // and refinement has no off switch (ruled 2026-10-05).
+    for (var, default) in [
+        (
+            "ORDO_REFINE_MAX_CONDITIONS",
+            ordo_api::refine::DEFAULT_MAX_CONDITIONS,
+        ),
+        (
+            "ORDO_REFINE_MAX_IN_VALUES",
+            ordo_api::refine::DEFAULT_MAX_IN_VALUES,
+        ),
+        ("ORDO_REFINE_MAX_LIMIT", ordo_api::refine::DEFAULT_MAX_LIMIT),
+    ] {
+        refine_limit(var, std::env::var(var).ok().as_deref(), default)?;
+    }
+    // A person's own download (owner ruling 2026-10-22), read by
+    // `ordo_api::download::DownloadLimits::from_env` where the door is
+    // built. Refused here for the reason above.
+    ordo_api::download::DownloadLimits::parse(
+        std::env::var("ORDO_OWN_DOWNLOAD_PER_HOUR").ok().as_deref(),
+        std::env::var("ORDO_OWN_DOWNLOAD_MAX_BYTES").ok().as_deref(),
+    )
+    .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
+    // A `json` document's size and depth limits (28b), read by
+    // `ordo_api::json::limits` where the door is built. Refused here
+    // for the reason above; zero refuses too, since a limit of nothing
+    // would refuse every document.
+    for (var, default) in [
+        ("ORDO_JSON_MAX_BYTES", ordo_api::json::DEFAULT_MAX_BYTES),
+        ("ORDO_JSON_MAX_DEPTH", ordo_api::json::DEFAULT_MAX_DEPTH),
+    ] {
+        json_limit(var, std::env::var(var).ok().as_deref(), default)?;
+    }
+    Ok(())
+}
+
+/// The socket the door listens on, and the shutdown grace.
+fn socket_from_env() -> Result<(SocketAddr, Duration), BootRefusal> {
+    // ── the socket ──
+    //
+    // Loopback by default: a `cargo run` must not put a door on the
+    // network. Exposure is a deliberate line in a manifest.
+    let addr_text = std::env::var("ORDO_HOST_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let addr: SocketAddr = addr_text.parse().map_err(|_| BootRefusal::Invalid {
+        var: "ORDO_HOST_ADDR",
+        detail: format!("`{addr_text}` is not an address:port"),
+    })?;
+    let shutdown_grace = Duration::from_secs(parsed("ORDO_SHUTDOWN_GRACE_SECS", 30u64)?);
+    Ok((addr, shutdown_grace))
+}
+
+/// Which store this deployment serves bytes through.
+fn blob_routing_from_env(
+    credentials: &Option<Arc<ordo_exec::creds::Dir>>,
+) -> Result<BlobRouting, BootRefusal> {
+    // ── which store this deployment serves bytes through (18e U5) ──
+    //
+    // Explicit, and both halves of the argument carry: a deployment that meant `attached` and
+    // mistyped gets a refusal rather than a silent demotion to the
+    // one bucket, and `attached` with no credential provider refuses
+    // because an attachment names a credential label and never a key.
+    //
+    // The second half is what makes the refusal worth its own line
+    // rather than being left to the first upload. Without a provider
+    // every attached tenant resolves to a bucket this node holds no
+    // material for, so the node would come up, report ready, and fail
+    // one upload at a time, and an upload has already consumed the
+    // client's bytes by the time it fails, which is §3 B-K3's reason
+    // for reading the whole credential directory at boot in the first
+    // place.
+    //
+    Ok(
+        match std::env::var("ORDO_BLOB_ROUTING")
+            .unwrap_or_else(|_| "single".into())
+            .trim()
+        {
+            "single" => BlobRouting::Single,
+            "attached" if credentials.is_none() => {
+                return Err(BootRefusal::Invalid {
+                    var: "ORDO_BLOB_ROUTING",
+                    detail: "`attached` needs a credential provider: set \
+                             ORDO_TENANT_CREDENTIALS=dir and ORDO_TENANT_CREDENTIALS_DIR. \
+                             Without one every attached tenant resolves to a bucket this \
+                             node holds no key pair for"
+                        .into(),
+                })
+            }
+            "attached" => BlobRouting::Attached,
+            other => {
+                return Err(BootRefusal::Invalid {
+                    var: "ORDO_BLOB_ROUTING",
+                    detail: format!("`{other}` is not a routing mode (single | attached)"),
+                })
+            }
+        },
+    )
+}
+
+/// The door's two secrets: the token key and the page key.
+fn door_secrets_from_env() -> Result<([u8; 32], PageKey), BootRefusal> {
+    // ── the door's two secrets ──
+    let token_secret = ordo_identity::TokenKey::secret_from_env().map_err(|e| match e {
+        ordo_identity::TokenKeyError::Missing => BootRefusal::Missing {
+            var: "ORDO_TOKEN_KEY",
+            why: "a defaulted token key means every deployment built from this source \
+                          can mint tokens every other one accepts; set it, or set \
+                          ORDO_TOKEN_KEY_FILE to a file that holds it"
+                .into(),
+        },
+        ordo_identity::TokenKeyError::Malformed => BootRefusal::Invalid {
+            var: "ORDO_TOKEN_KEY",
+            detail: "must be 64 hex characters (openssl rand -hex 32)".into(),
+        },
+        ordo_identity::TokenKeyError::File(why) => BootRefusal::Invalid {
+            var: "ORDO_TOKEN_KEY_FILE",
+            detail: why,
+        },
+        other => BootRefusal::Invalid {
+            var: "ORDO_TOKEN_KEY",
+            detail: other.to_string(),
+        },
+    })?;
+    let page_key = PageKey::from_env().map_err(|e| match e {
+        ordo_api::PageKeyError::Missing => BootRefusal::Missing {
+            var: "ORDO_PAGE_KEY",
+            why: "a shared page key makes a cursor minted in one deployment valid in \
+                      another; set it, or set ORDO_PAGE_KEY_FILE to a file that holds it"
+                .into(),
+        },
+        ordo_api::PageKeyError::Malformed => BootRefusal::Invalid {
+            var: "ORDO_PAGE_KEY",
+            detail: "must be 64 hex characters (openssl rand -hex 32)".into(),
+        },
+        ordo_api::PageKeyError::File(why) => BootRefusal::Invalid {
+            var: "ORDO_PAGE_KEY_FILE",
+            detail: why,
+        },
+        other => BootRefusal::Invalid {
+            var: "ORDO_PAGE_KEY",
+            detail: other.to_string(),
+        },
+    })?;
+    Ok((token_secret, page_key))
+}
+
+/// What [`features_from_env`] reads.
+struct Features {
+    checkpoint: Option<ordo_commandlog::sign::Ed25519Signer>,
+    security_checkpoint: bool,
+    apex_domain: Option<String>,
+    cors: Option<ordo_api::cors::CorsPolicy>,
+    blob: Option<BlobBinding>,
+    exit_bundles: Option<std::path::PathBuf>,
+    import_bundles: Option<std::path::PathBuf>,
+}
+
+/// The signing keys, the apex domain, CORS, the blob store and the exit
+/// ops.
+fn features_from_env() -> Result<Features, BootRefusal> {
+    // ── the signing keys: refuse the FEATURE, not the boot ──
+    let checkpoint = ordo_commandlog::sign::Ed25519Signer::from_env().ok();
+    let security_checkpoint = ordo_secevent::security_signer_from_env().is_ok();
+
+    // `ORDO_APEX_DOMAIN` is read, recorded, and not acted on. Two
+    // documents say the host binary should refuse to start without it;
+    // no passkey provider is wired, so a binary that refused over a
+    // missing RP id would be refusing on behalf of a feature it does
+    // not have. **The refusal belongs to the increment that mounts the
+    // passkey endpoints** — a control ships with its producer.
+    let apex_domain = std::env::var("ORDO_APEX_DOMAIN").ok();
+
+    // ── CORS ──
+    //
+    // A list of exact origins, or nothing. A malformed entry and `*`
+    // refuse the boot: a mistyped origin that was silently dropped
+    // would be discovered by a browser page as a discarded answer,
+    // which is the failure 14g exists to end.
+    let cors = RuntimeConfig::cors_from_env()?;
+
+    // ── the blob store ──
+    //
+    // Syntax here; *necessity* at load. See `blob_from_env`.
+    let blob = blob_from_env()?;
+
+    // ── the exit ops ──
+    //
+    // Refuse the FEATURE when unset, like the checkpoint key: a
+    // deployment with nowhere to write a bundle serves no export, and
+    // the census names the variable. A value that is set and unusable
+    // is a refusal of the BOOT, because an operator who set it meant
+    // the feature to be on.
+    let exit_bundles = exit_bundles_from_env()?;
+    let import_bundles = import_bundles_from_env()?;
+    Ok(Features {
+        checkpoint,
+        security_checkpoint,
+        apex_domain,
+        cors,
+        blob,
+        exit_bundles,
+        import_bundles,
+    })
+}
+
+/// The metering ledger's replica id and flush period.
+fn usage_flush_from_env() -> Result<(String, u64), BootRefusal> {
+    // ── the metering ledger (17n): identity and the two cadences ──
+    //
+    // Both periods are tuning knobs with a stated default, never a
+    // refused boot when unset — the same posture `ORDO_PG_POOL_SIZE`
+    // takes above. `parsed` already refuses a value that is set and
+    // does not parse, which is the owner's ruling: configurable, and a
+    // malformed value refuses rather than silently falling back.
+    let replica = match std::env::var("ORDO_REPLICA_ID") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => random_replica_id(),
+    };
+    let usage_flush_secs: u64 = parsed("ORDO_USAGE_FLUSH_SECS", 60u64)?;
+    if usage_flush_secs == 0 {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_USAGE_FLUSH_SECS",
+            detail: "a zero-second flush never sleeps between ticks".into(),
+        });
+    }
+    Ok((replica, usage_flush_secs))
+}
+
+/// What [`policies_from_env`] reads.
+struct Policies {
+    presence: crate::presence::PresencePolicy,
+    pausing: crate::pause::PausePolicy,
+    version_moves: crate::revoked_moves::MovePolicy,
+    delegable: crate::delegable::DelegablePolicy,
+    access_template: crate::access_template::AccessTemplate,
+    recovery: crate::recovery::RecoveryPolicy,
+    second_factor: crate::second_factors::SecondFactorConfig,
+}
+
+/// Presence, pausing, version moves, delegation, the access template,
+/// recovery and the second step.
+fn policies_from_env() -> Result<Policies, BootRefusal> {
+    // Which platform ops require presence, checked against the ops that
+    // exist so a misspelt exemption refuses the boot instead of leaving
+    // the op requiring presence while its owner believes it does not.
+    let presence = {
+        let known: Vec<String> = crate::platform_ops::specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let reads = crate::presence::reads_from_env().map_err(|detail| BootRefusal::Invalid {
+            var: crate::presence::READS_ENV,
+            detail,
+        })?;
+        let level = crate::security_level::SecurityLevel::from_env().map_err(|detail| {
+            BootRefusal::Invalid {
+                var: crate::security_level::ENV,
+                detail,
+            }
+        })?;
+        crate::presence::PresencePolicy::from_env(&known)
+            .map_err(|detail| BootRefusal::Invalid {
+                var: crate::presence::ENV,
+                detail,
+            })?
+            .with_reads(reads)
+            .with_level(level)
+            .required_from_env(&known)
+            .map_err(|detail| BootRefusal::Invalid {
+                var: crate::presence::REQUIRED_ENV,
+                detail,
+            })?
+    };
+    // Who may pause a tenant from inside it (27ar). A word that is not a
+    // role refuses the boot by name.
+    let pausing = crate::pause::PausePolicy::from_env().map_err(|detail| BootRefusal::Invalid {
+        var: crate::pause::PAUSE_ROLES_ENV,
+        detail,
+    })?;
+    // What a paused tenant answers, per reason. A reason word that is
+    // not on the list, or a status outside 4xx and 503, refuses the boot.
+    let pausing =
+        pausing.with_answers(crate::pause::PauseAnswers::from_env().map_err(|detail| {
+            BootRefusal::Invalid {
+                var: crate::pause::PAUSE_ANSWERS_ENV,
+                detail,
+            }
+        })?);
+    // Who may move their own tenant off a revoked version. A word that
+    // is not a role refuses the boot by name.
+    let version_moves =
+        crate::revoked_moves::MovePolicy::from_env().map_err(|detail| BootRefusal::Invalid {
+            var: crate::revoked_moves::ROLES_ENV,
+            detail,
+        })?;
+    // Which deletes a delegated token may call (SH-20, 11-4d). Naming a
+    // platform op, or writing a pattern, refuses the boot by name.
+    let delegable = {
+        let platform: Vec<String> = crate::platform_ops::specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        crate::delegable::DelegablePolicy::from_env(&platform).map_err(|detail| {
+            BootRefusal::Invalid {
+                var: crate::delegable::ENV,
+                detail,
+            }
+        })?
+    };
+    // The app developer's profile template (27ah). Naming a platform op,
+    // a role that does not exist, or a pattern refuses the boot by name.
+    let access_template = {
+        let platform: Vec<String> = crate::platform_ops::specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        crate::access_template::AccessTemplate::from_env(&platform).map_err(|detail| {
+            BootRefusal::Invalid {
+                var: crate::access_template::ENV,
+                detail,
+            }
+        })?
+    };
+    // Recovery's settings, read before anything is dialled: a quarantine
+    // longer than the contest window, or a delay below its floor, refuses
+    // the boot by name.
+    let recovery =
+        crate::recovery::RecoveryPolicy::from_env().map_err(|e| BootRefusal::Invalid {
+            var: e.var,
+            detail: e.detail,
+        })?;
+    // The second step's settings, refused by name when unknown or out of
+    // range, before anything is dialled.
+    let second_factor = crate::second_factors::SecondFactorConfig::from_env().map_err(|e| {
+        BootRefusal::Invalid {
+            var: e.var,
+            detail: e.detail,
+        }
+    })?;
+    Ok(Policies {
+        presence,
+        pausing,
+        version_moves,
+        delegable,
+        access_template,
+        recovery,
+        second_factor,
+    })
+}
+
+/// What [`accounts_from_env`] reads.
+struct Accounts {
+    deployment_owners: Vec<String>,
+    provisioning: crate::self_serve::SelfServeConfig,
+    mail: Option<crate::mail::MailChannel>,
+    sync: ordo_api::SyncPacing,
+}
+
+/// The deployment owners, self-serve provisioning, the mail channel and the
+/// sync pacing.
+fn accounts_from_env() -> Result<Accounts, BootRefusal> {
+    // The deployment owners, named on the server (`plan-provisioning-on-
+    // signup.md` §3). Parsed here so a malformed id refuses the boot
+    // before the dial, like every other setting.
+    // With the identity service the setting is not read at all, so it
+    // never refuses a boot; the boot log names it (step 8).
+    let deployment_owners =
+        crate::provision::deployment_owners_from(&|k: &str| std::env::var(k).ok()).map_err(
+            |detail| BootRefusal::Invalid {
+                var: crate::provision::DEPLOYMENT_OWNERS_ENV,
+                detail,
+            },
+        )?;
+    let provisioning = crate::self_serve::SelfServeConfig::from_env()
+        .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
+    // The mail channel (`plan-auth-federated.md` §7.6). Off unless
+    // `ORDO_MAIL_KIND` is set; a setting that is set and wrong refuses
+    // the boot, naming the setting and never a secret.
+    install_limits(&|k: &str| std::env::var(k).ok())?;
+    let mail = crate::mail::MailChannel::from_env()
+        .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
+    let sync = sync_pacing_from(&|k: &str| std::env::var(k).ok())?;
+    Ok(Accounts {
+        deployment_owners,
+        provisioning,
+        mail,
+        sync,
+    })
 }
 
 #[cfg(test)]

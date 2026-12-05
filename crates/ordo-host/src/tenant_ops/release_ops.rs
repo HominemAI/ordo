@@ -336,13 +336,19 @@ impl Attempt {
 struct ReadTx {
     tx: TxConn,
     handle: tokio::runtime::Handle,
+    /// The store error a read failed on. The protocol's error channel is
+    /// text, so this is how the error's class survives it to the answer,
+    /// as `BlockingTx` keeps its conflict flag.
+    fault: std::cell::Cell<Option<PoolError>>,
 }
 
 impl WriteDb for ReadTx {
     fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
-        self.handle
-            .block_on(self.tx.rows(sql))
-            .map_err(|e| e.to_string())
+        self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
+            let text = e.to_string();
+            self.fault.set(Some(e));
+            text
+        })
     }
 }
 
@@ -636,8 +642,12 @@ impl ReleaseOps {
         let tx = bound.view.exec.pool.begin().await.map_err(unavailable)?;
         let handle = tokio::runtime::Handle::current();
         let space = space.to_string();
-        let (out, tx) = tokio::task::spawn_blocking(move || {
-            let db = ReadTx { tx, handle };
+        let (out, tx, fault) = tokio::task::spawn_blocking(move || {
+            let db = ReadTx {
+                tx,
+                handle,
+                fault: std::cell::Cell::new(None),
+            };
             let out = match seat(&db, &space, &member) {
                 Ok(Some(s)) if !is_gone(&s.status) => {
                     assess(&db, &f, &space, &member, &s, own).map(Some)
@@ -645,12 +655,17 @@ impl ReleaseOps {
                 Ok(_) => Ok(None),
                 Err(e) => Err(e),
             };
-            (out, db.tx)
+            (out, db.tx, db.fault.into_inner())
         })
         .await
         .map_err(|e| ExecError::internal(format!("release read: {e}")))?;
         let _ = tx.rollback().await;
-        out.map_err(unavailable)
+        // A failed read aborts the transaction, so a store error recorded is
+        // the one the read stopped on: its class decides, the words stay.
+        out.map_err(|text| match fault {
+            Some(e) => ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, text),
+            None => unavailable(text),
+        })
     }
 
     /// `std.space.leave`.

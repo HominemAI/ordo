@@ -253,6 +253,25 @@ impl Routing {
             hosts: &self.hosts,
         }
     }
+
+    /// Record one act on `tenant` by `by` as an enrolment, in the
+    /// deployment's own stream and mirrored to the tenant's. Nothing when
+    /// this deployment keeps no stream.
+    fn record(&self, act: &str, detail: String, by: &str, tenant: &str, at: u64) {
+        if let Some(stream) = self.stream.as_deref() {
+            crate::enrolment::record(
+                stream,
+                &crate::enrolment::Act {
+                    act,
+                    detail,
+                    by: Some(by),
+                    tenant: Some(tenant),
+                    deployment: true,
+                    at,
+                },
+            );
+        }
+    }
 }
 
 impl TenantOps {
@@ -290,6 +309,62 @@ impl TenantOps {
             holder: format!("setup-{}", tenants::mint_space_id()),
             not_ready: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Mark a reserved tenant `failed` after `refusal`, and the answer that
+    /// says so. **The row is marked, not deleted**: whatever was made before
+    /// the refusal is still there and the row is what names it;
+    /// `std.space.reap` releases it.
+    ///
+    /// **And the answer says a row was left**, which every message from
+    /// `refusal_to_error` used to deny in the same breath as being wrong
+    /// about it. A refusal that reaches here has already passed every
+    /// decidable check, so something was being built. A caller told
+    /// "nothing was created" would have no reason to look for the tenant the
+    /// owner now has to reap.
+    async fn fail_reserved(&self, id: &str, refusal: ProvisionRefusal, now: u64) -> ExecError {
+        let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+        let e = refusal_to_error(refusal);
+        ExecError::new(
+            e.code,
+            format!(
+                "{}. Tenant `{id}` was reserved before this failed and is recorded as \
+                 `failed`; releasing what it built is `std.space.reap`",
+                e.message
+            ),
+        )
+    }
+
+    /// Write the registry row that latches `principal`'s own tenant, and
+    /// pin it. `Some` is the answer when the latch held: another request
+    /// (a second sign-up for one person at the same moment, or one that won
+    /// between a look and this write) got its row in, and this answers with
+    /// it. The index is what decides.
+    async fn reserve_own(
+        &self,
+        id: &str,
+        name: &str,
+        principal: &str,
+        now: u64,
+    ) -> Result<Option<OwnTenant>, ExecError> {
+        let reserved = tenants::reserve(&self.pool, id, name, principal, now, Some(principal))
+            .await
+            .map_err(registry_unavailable)?;
+        if reserved {
+            self.pin_new(id, principal).await;
+            return Ok(None);
+        }
+        match tenants::own_of(&self.pool, principal)
+            .await
+            .map_err(registry_unavailable)?
+        {
+            Some(t) => Ok(Some(existing(t))),
+            None => Err(ExecError::new(
+                ErrorCode::SpaceUnavailable,
+                "another request was provisioning this principal's tenant and it did not \
+                 complete. Nothing was created here; asking again provisions",
+            )),
+        }
     }
 
     /// Give this server the setup settings. Once; a second call is ignored.
@@ -723,26 +798,9 @@ impl TenantOps {
                 // exists to stop, arriving through the tidy-up path.
                 // `std.space.reap` releases the resources and lands it in
                 // `reaped`.
-                let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+                let e = self.fail_reserved(id, refusal, now).await;
                 c.record("failed");
-                // **And the answer says a row was left**, which every
-                // message from `refusal_to_error` used to deny in the same
-                // breath as being wrong about it. Since phase 0 became a
-                // phase of its own, a refusal that reaches this arm has
-                // already passed every decidable check, so something was
-                // being built and the registry row is what names it. A
-                // caller told "nothing was created" here would have no
-                // reason to look for the tenant an operator now has to
-                // reap.
-                let e = refusal_to_error(refusal);
-                return Err(ExecError::new(
-                    e.code,
-                    format!(
-                        "{}. Tenant `{id}` was reserved before this failed and is recorded as \
-                         `failed`; releasing what it built is `std.space.reap`",
-                        e.message
-                    ),
-                ));
+                return Err(e);
             }
         }
         Ok(())
@@ -835,26 +893,8 @@ impl TenantOps {
         {
             return Ok(existing(t));
         }
-        let reserved = tenants::reserve(&self.pool, &id, &name, principal, now, Some(principal))
-            .await
-            .map_err(registry_unavailable)?;
-        if reserved {
-            self.pin_new(&id, principal).await;
-        }
-        if !reserved {
-            // The latch held: another request won between the look and the
-            // write. Answer with the winner's row.
-            return match tenants::own_of(&self.pool, principal)
-                .await
-                .map_err(registry_unavailable)?
-            {
-                Some(t) => Ok(existing(t)),
-                None => Err(ExecError::new(
-                    ErrorCode::SpaceUnavailable,
-                    "another request was provisioning this principal's tenant and it did not \
-                     complete. Nothing was created here; asking again provisions",
-                )),
-            };
+        if let Some(winner) = self.reserve_own(&id, &name, principal, now).await? {
+            return Ok(winner);
         }
         let run = OwnRun {
             id: &id,
@@ -899,26 +939,8 @@ impl TenantOps {
         // cannot give a tenant a database.
         self.target_for(&id, &BoundParams(serde_json::Map::new()))?;
         let now = ordo_exec::clock::now_secs();
-        let reserved = tenants::reserve(&self.pool, &id, &name, principal, now, Some(principal))
-            .await
-            .map_err(registry_unavailable)?;
-        if reserved {
-            self.pin_new(&id, principal).await;
-        }
-        if !reserved {
-            // Two sign-ups for one person at the same moment: the index let
-            // one row in, and this answers with it.
-            return match tenants::own_of(&self.pool, principal)
-                .await
-                .map_err(registry_unavailable)?
-            {
-                Some(t) => Ok(existing(t)),
-                None => Err(ExecError::new(
-                    ErrorCode::SpaceUnavailable,
-                    "another request was provisioning this principal's tenant and it did not \
-                     complete. Nothing was created here; asking again provisions",
-                )),
-            };
+        if let Some(winner) = self.reserve_own(&id, &name, principal, now).await? {
+            return Ok(winner);
         }
         // The person's first call to it is answered `tenant_not_ready` on
         // this server at once, and on the others from their next sweep.
@@ -1069,23 +1091,19 @@ impl TenantOps {
             crate::tenant_setup::STUCK_ENV,
             self.setup().stuck_secs,
         );
-        if let Some(stream) = self.routing.as_ref().and_then(|r| r.stream.as_deref()) {
-            crate::enrolment::record(
-                stream,
-                &crate::enrolment::Act {
-                    act: "own-tenant",
-                    detail: format!(
-                        "principal={principal} space={} result=stuck seconds={secs} \
-                         attempts={} step={}",
-                        t.id,
-                        t.attempts,
-                        t.phase.as_str()
-                    ),
-                    by: Some(principal),
-                    tenant: Some(&t.id),
-                    deployment: true,
-                    at: now,
-                },
+        if let Some(routing) = self.routing.as_ref() {
+            routing.record(
+                "own-tenant",
+                format!(
+                    "principal={principal} space={} result=stuck seconds={secs} attempts={} \
+                     step={}",
+                    t.id,
+                    t.attempts,
+                    t.phase.as_str()
+                ),
+                principal,
+                &t.id,
+                now,
             );
         }
     }
@@ -1253,17 +1271,9 @@ impl TenantOps {
                 return Err(refusal_to_error(refusal));
             }
             Err(refusal) => {
-                let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+                let e = self.fail_reserved(id, refusal, now).await;
                 run.record(routing, "failed");
-                let e = refusal_to_error(refusal);
-                return Err(ExecError::new(
-                    e.code,
-                    format!(
-                        "{}. Tenant `{id}` was reserved before this failed and is recorded as \
-                         `failed`; releasing what it built is `std.space.reap`",
-                        e.message
-                    ),
-                ));
+                return Err(e);
             }
         }
         Ok(())
@@ -1562,19 +1572,13 @@ impl Creation<'_> {
             caller,
             ..
         } = *self;
-        if let Some(stream) = routing.stream.as_deref() {
-            crate::enrolment::record(
-                stream,
-                &crate::enrolment::Act {
-                    act: "tenant-created",
-                    detail: format!("tenant={id} owner={owner} result={result}"),
-                    by: Some(caller),
-                    tenant: Some(id),
-                    deployment: true,
-                    at: ordo_exec::clock::now_secs(),
-                },
-            );
-        }
+        routing.record(
+            "tenant-created",
+            format!("tenant={id} owner={owner} result={result}"),
+            caller,
+            id,
+            ordo_exec::clock::now_secs(),
+        );
     }
 }
 
@@ -1618,19 +1622,13 @@ impl OwnRun<'_> {
     /// Record what the run came to as `Enrolment { act: "own-tenant" }`.
     fn record(&self, routing: &Routing, result: &str) {
         let OwnRun { id, principal, .. } = *self;
-        if let Some(stream) = routing.stream.as_deref() {
-            crate::enrolment::record(
-                stream,
-                &crate::enrolment::Act {
-                    act: "own-tenant",
-                    detail: format!("principal={principal} space={id} result={result}"),
-                    by: Some(principal),
-                    tenant: Some(id),
-                    deployment: true,
-                    at: ordo_exec::clock::now_secs(),
-                },
-            );
-        }
+        routing.record(
+            "own-tenant",
+            format!("principal={principal} space={id} result={result}"),
+            principal,
+            id,
+            ordo_exec::clock::now_secs(),
+        );
     }
 }
 

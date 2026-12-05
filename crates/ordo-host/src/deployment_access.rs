@@ -28,9 +28,6 @@
 //! [`decide`] is the one decision. `IdentityAccess::check` runs it, and
 //! `IdentityAccess::presence_required` asks it again after a denial.
 
-use std::collections::BTreeSet;
-use std::sync::LazyLock;
-
 use ordo_identity::deployment_token::{DeploymentClaims, DeploymentTokenError, Kind};
 use ordo_secevent::{RecordedDecision, Subject, TokenFacts};
 
@@ -50,17 +47,11 @@ const PLATFORM_SURFACES: [&str; 5] = [
     crate::serve::USAGE_OP,
 ];
 
-static PLATFORM_OPS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
-    crate::platform_ops::specs()
-        .into_iter()
-        .map(|s| s.name)
-        .chain(PLATFORM_SURFACES.iter().map(|s| s.to_string()))
-        .collect()
-});
-
-/// Is `op` one of this build's platform ops? Built once.
+/// Is `op` one of this build's platform ops, or a platform surface the door
+/// checks by name? The ops are read from the op-name list
+/// (`platform_ops/all_names.rs`), held equal to the catalogue by its test.
 pub fn is_platform_op(op: &str) -> bool {
-    PLATFORM_OPS.contains(op)
+    crate::platform_ops::all_names::is_platform_op(op) || PLATFORM_SURFACES.contains(&op)
 }
 
 /// What [`decide`] answers.
@@ -229,6 +220,26 @@ mod tests {
         }
         assert!(is_platform_op(APPLY));
         assert!(!is_platform_op("notes.create"));
+    }
+
+    /// The set the door once built from the whole catalogue plus the
+    /// surfaces is exactly what the name list answers.
+    #[test]
+    fn the_name_list_answers_as_the_catalogue_did() {
+        let catalogue: std::collections::BTreeSet<String> = crate::platform_ops::specs()
+            .into_iter()
+            .map(|s| s.name)
+            .chain(PLATFORM_SURFACES.iter().map(|s| s.to_string()))
+            .collect();
+        for op in &catalogue {
+            assert!(is_platform_op(op), "{op}");
+        }
+        for surface in PLATFORM_SURFACES {
+            assert!(is_platform_op(surface), "{surface}");
+        }
+        for near in ["std.deployment", "std.", "", "std.deployment.apply2"] {
+            assert_eq!(is_platform_op(near), catalogue.contains(near), "{near}");
+        }
     }
 
     #[test]

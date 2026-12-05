@@ -268,3 +268,57 @@ fn the_fixed_ops_keep_the_store_error_typed() {
         wrong.join("\n")
     );
 }
+
+/// The tenant lifecycle's two reads that flattened a store error to text
+/// keep its class: the pin read in provisioning hands the pool's own error
+/// on, and the release read keeps the error it stopped on beside its words.
+#[test]
+fn the_tenant_reads_keep_the_store_class() {
+    let sources = sources();
+    let body = |f: &str| {
+        sources
+            .iter()
+            .find(|(p, _)| p == f)
+            .map(|(_, b)| b.as_str())
+            .unwrap_or_else(|| panic!("{f} is gone; move its check"))
+    };
+    // The file, what must not appear, what must.
+    let checks = [
+        (
+            "ordo-host/src/tenant_ops/provision.rs",
+            needle(&["Target(PoolError::db(", "e.to_string()))"]),
+            needle(&[
+                "VersionRefusal::Store(e)) => ",
+                "return Err(ProvisionRefusal::Target(e))",
+            ]),
+        ),
+        (
+            "ordo-host/src/tenant_ops/release_ops.rs",
+            needle(&["out.map_err(", "unavailable)"]),
+            needle(&[
+                "ExecError::of_fault(e.class(), ",
+                "ErrorCode::SpaceUnavailable, text)",
+            ]),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (file, flattened, typed) in &checks {
+        let lines = code_lines(body(file));
+        for line in &lines {
+            if line.contains(flattened.as_str()) {
+                wrong.push(format!("{file}: {}", line.trim()));
+            }
+        }
+        if !lines.iter().any(|l| l.contains(typed.as_str())) {
+            wrong.push(format!(
+                "{file}: no longer answers by the store error's class"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a store error flattened to text on its way to the answer; keep it and \
+         answer by its class (`ExecError::of_fault(e.class(), ..)`):\n{}",
+        wrong.join("\n")
+    );
+}

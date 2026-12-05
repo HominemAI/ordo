@@ -1082,6 +1082,26 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
     PR's pick is under half (the lower crates need the host's treatment
     first); the `rest` shards no longer set the round.
 
+16. The lower crates, 2026-12-05. A hub analysis found they are not
+    worth untangling for test reach: 140 to 150 of the 160 host test
+    programs really use them (70 build an executor), and breaking every
+    cycle in them moves their median reach by at most 1.6 points. No new
+    crate is needed. Done as structure only, by the item-14 method:
+    `ordo-evolution`'s largest cycle 21 files to 5, `ordo-exec` 8 to 3.
+    `ordo-signin` reads 3 and `ordo-api` 5, unchanged in code.
+    `scripts/dep-graph/check.sh` holds each crate at its size. Left:
+    `versions` and `promotion` call each other, and `evolve.rs` and its
+    helpers do; cutting those means splitting `evolve.rs`. Board
+    `split-the-two-broad-files-in`.
+
+17. Rule 9, audited 2026-12-05: 91 places turn a typed store error into
+    text or drop it. Mail, sign-in providers and the console's door
+    client hold the rule. About 25 mechanical sites are fixed, with scan
+    tests (board `store-failures-answered-as-refusals`). The write
+    path's text seam, what a busy apply answers, and one door client for
+    the console, CLI, step door and peers wait for the owner (board
+    `rule-9-the-database-error-loses`).
+
 **CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
 `main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage
 floors for the 8 crates split out are in `coverage/floor.json`, unit and

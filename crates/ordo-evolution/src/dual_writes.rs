@@ -1922,10 +1922,86 @@ pub async fn close_with(
         .into());
     }
     let (target, shared) = cx.target(tenant, &m.from, &m.to).await?;
+    let together = closing_together(cx, tenant, &m, shared).await?;
+    let cl = Closing {
+        cx,
+        tenant,
+        actor,
+        m: &m,
+        target: &target,
+    };
+    let overlay: Value = serde_json::from_str(&m.overlay)
+        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}")))?;
+    let (Some(a), Some(b)) = (v.get(&m.from).await?, v.get(&m.to).await?) else {
+        return Err(crate::versions::VersionRefusal::UnknownVersion(m.to.clone()).into());
+    };
+    let (x, y) = (crate::evolve::compiled(&a)?, crate::evolve::compiled(&b)?);
+    cl.catch_up_fills(&x, &y, &overlay, ctx).await?;
+    let what = format!("soak closed, step {}", m.step);
+    cl.land_after(&overlay, &what).await?;
+    cl.forget_map_fills(&overlay).await?;
+    // The guards end with the move: their plain indexes go (11b part 5).
+    drop_held_indexes(&target, &overlay)
+        .await
+        .map_err(|e| cl.run_err("internal", format!("the held indexes: {e}")))?;
+    cl.forget_reverse_revisions(&x, &y, &overlay).await?;
+    let sent = || sa::Sent {
+        actor,
+        op: crate::evolve::OP,
+        what: &what,
+    };
+    sa::record_step(&target, &y.schema, &m.from, &m.to, &sent())
+        .await
+        .map_err(|e| match e {
+            sa::NotRecorded::StillBehind(other) => cl.run_err(
+                "still_behind",
+                format!(
+                    "the database lacks part of `{}` at the close: {other:?}",
+                    m.to
+                ),
+            ),
+            sa::NotRecorded::Internal(e) => cl.run_err("internal", e),
+        })?;
+    // The old columns: kept, never written again, and recorded (§2.7).
+    let mut left = orphans_in(&overlay);
+    cl.land_entity_renames(&y, &overlay, &mut left).await?;
+    cl.land_splits(&overlay).await?;
+    cl.land_merges(&x, &overlay, &mut left).await?;
+    let at = ordo_exec::clock::now_secs();
+    let orphaned = cl.record_left(&x, &y, &left, at).await?;
+    for t in &together {
+        let epoch = v.close_dual_move(t, actor, at).await?;
+        raise_fence(&target, t, epoch).await?;
+        cx.take(t).await;
+    }
+    Ok(Moved {
+        tenant: tenant.to_string(),
+        from: m.from,
+        to: m.to,
+        phase: MovePhase::Soaking,
+        statements: 0,
+        backfills: Vec::new(),
+        pinned: None,
+        soak_until: m.soak_until,
+        closed: true,
+        orphaned,
+        together: together.into_iter().filter(|t| t != tenant).collect(),
+    })
+}
+
+/// The tenants whose soaks this close ends. On the deployment's own
+/// database the soaks of one step close together, once no space there
+/// serves the version before (§4, Q1).
+async fn closing_together(
+    cx: &MoveContext<'_>,
+    tenant: &str,
+    m: &Move,
+    shared: bool,
+) -> Result<Vec<String>, EvolveRefusal> {
     // On the deployment's own database the soaks of one step close
     // together, once no space there serves the version before (§4, Q1).
     let together: Vec<String> = if shared {
-        let on_x = still_on(cx.control, &m).await?;
+        let on_x = still_on(cx.control, m).await?;
         if !on_x.is_empty() {
             return Err(cx.err(
                 tenant,
@@ -1948,194 +2024,16 @@ pub async fn close_with(
                 true,
             ));
         }
-        soaks_together(cx.control, &m).await?
+        soaks_together(cx.control, m).await?
     } else {
         vec![tenant.to_string()]
     };
-    let run_err =
-        |class: &'static str, why: String| cx.err(tenant, &m.from, &m.to, class, why, false);
-    let overlay: Value = serde_json::from_str(&m.overlay)
-        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}")))?;
-    let (Some(a), Some(b)) = (v.get(&m.from).await?, v.get(&m.to).await?) else {
-        return Err(crate::versions::VersionRefusal::UnknownVersion(m.to.clone()).into());
-    };
-    let (x, y) = (crate::evolve::compiled(&a)?, crate::evolve::compiled(&b)?);
-    // A function fill's catch-up, verified, before anything lands.
-    let fills = function_fills(&x, &y, &overlay);
-    if !fills.is_empty() {
-        let default_ctx;
-        let ctx = match ctx {
-            Some(c) => c,
-            None => {
-                default_ctx = StepContext {
-                    settings: crate::backfill::stored_settings(cx.control)
-                        .await
-                        .unwrap_or_default(),
-                    ..Default::default()
-                };
-                &default_ctx
-            }
-        };
-        Box::pin(catch_up(
-            &target,
-            &m.step,
-            &m.to,
-            &fills,
-            ctx,
-            CatchUp::After,
-        ))
-        .await
-        .map_err(|e| {
-            cx.err(
-                tenant,
-                &m.from,
-                &m.to,
-                e.class(),
-                format!(
-                    "{e} Nothing closed: the tenant keeps its soak on `{}` until the list \
-                         is empty, then close it again (`ordo evolve --tenant {tenant} \
-                         --close-soak`)",
-                    m.to
-                ),
-                e.transient(),
-            )
-        })?;
-    }
-    // What waited for the close: each new column's `NOT NULL`. Y has
-    // written every row since the switch, and the backfill every row before.
-    // And each unique or check Y adds, once the rows are checked against
-    // it (11b part 4): one that would not land is named, with its rows. A
-    // unique the switch landed is not sent again.
-    let landed = existing_constraints(&target, &overlay)
-        .await
-        .map_err(|e| run_err("internal", e))?;
-    let after: Vec<sa::Step> = overlay["after"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| s.as_str())
-        .filter(|sql| !landed.iter().any(|n| sql.contains(&q(n))))
-        .map(sa::after_step)
-        .collect();
-    let fix = format!(
-        "close the soak again (`ordo evolve --tenant {tenant} --close-soak`), or revert it \
-         (`--revert`)"
-    );
-    // A move through a link that is not unique (`forward-gaps` ask 7): a
-    // row written during the move that meets no rule took the default, and
-    // is not resolved silently. The close lists each by id and waits, as
-    // the start does; the writes themselves were never refused.
-    for p in overlay["backfills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(BackfillStep::from_json)
-        .filter_map(|b| b.pick())
-    {
-        let probed = Box::pin(sa::unmatched(&target, &p))
-            .await
-            .map_err(|e| run_err("internal", e.to_string()))?;
-        if let sa::Probe::Dirty { lines, .. } = probed {
-            return Err(run_err(
-                "move_unmatched",
-                format!(
-                    "{}, written during the move, took the default. Nothing closed. Add a rule \
-                     those rows meet (a last rule with no `where` meets every row: `--correspond \
-                     \"{}.{} first by <field>\"`) and render the step again, or change or remove \
-                     the rows through the app's own ops, then {fix}",
-                    lines.join("; "),
-                    p.many,
-                    p.link
-                ),
-            ));
-        }
-    }
-    let filled: Vec<BackfillStep> = overlay["backfills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(BackfillStep::from_json)
-        .collect();
-    let what = format!("soak closed, step {}", m.step);
-    let sent = || sa::Sent {
-        actor,
-        op: crate::evolve::OP,
-        what: &what,
-    };
-    // The close lands the one way a step finishes (`sa::land_step`): the
-    // held rows checked, the statements sent, each fill and held check
-    // forgotten.
-    sa::land_step(
-        &target,
-        &sa::Landing {
-            held: &held_in(&overlay),
-            after: &after,
-            fills: &filled,
-            to: &m.to,
-            fix: &fix,
-            sent: sent(),
-        },
-    )
-    .await
-    .map_err(|e| run_err(e.class(), e.to_string()))?;
-    // A split's or a merge's old fields (15b): orphaned now, never kept
-    // current again.
-    for m in overlay["maps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(sa::MapStep::from_json)
-    {
-        for f in &m.from {
-            match target
-                .rows(&format!(
-                    "DELETE FROM \"$fills\" WHERE \"entity\" = {} AND \"field\" = {}",
-                    sql_lit(&m.entity),
-                    sql_lit(f)
-                ))
-                .await
-            {
-                Ok(_) => {}
-                Err(e) if e.is_missing_table() => {}
-                Err(e) => return Err(run_err("internal", format!("$fills: {e}"))),
-            }
-        }
-    }
-    // The guards end with the move: their plain indexes go (11b part 5).
-    drop_held_indexes(&target, &overlay)
-        .await
-        .map_err(|e| run_err("internal", format!("the held indexes: {e}")))?;
-    // No revert reads the revisions a reverse function recorded now.
-    let none = crate::backfill::BackfillSettings::default();
-    for (bf, entity) in &reverse_fills(&x, &y, &overlay) {
-        crate::backfill::Backfill {
-            pool: &target,
-            step: &m.step,
-            version: &m.to,
-            fill: bf,
-            entity,
-            settings: &none,
-            functions: None,
-            keys: None,
-        }
-        .forget_revisions()
-        .await
-        .map_err(|e| run_err("internal", format!("$move_revs: {e}")))?;
-    }
-    sa::record_step(&target, &y.schema, &m.from, &m.to, &sent())
-        .await
-        .map_err(|e| match e {
-            sa::NotRecorded::StillBehind(other) => run_err(
-                "still_behind",
-                format!(
-                    "the database lacks part of `{}` at the close: {other:?}",
-                    m.to
-                ),
-            ),
-            sa::NotRecorded::Internal(e) => run_err("internal", e),
-        })?;
-    // The old columns: kept, never written again, and recorded (§2.7).
-    let mut left: Vec<ordo_exec::orphans::Left> = overlay["orphans"]
+    Ok(together)
+}
+
+/// The old columns the move leaves, as its overlay lists them.
+fn orphans_in(overlay: &Value) -> Vec<ordo_exec::orphans::Left> {
+    overlay["orphans"]
         .as_array()
         .into_iter()
         .flatten()
@@ -2151,144 +2049,357 @@ pub async fn close_with(
                 sealed: o["sealed"].as_bool().unwrap_or(true),
             })
         })
-        .collect();
-    // Each entity rename lands: the references move to the new table, the
-    // rename leaves `$renames`, and the old table is an orphan.
-    for (entity, from) in entities_of(&overlay) {
-        let landed = sa::land_entity_rename(&target, &y.schema, &entity, &from)
-            .await
-            .map_err(|e| run_err("execute_failed", e))?;
-        if landed {
-            left.push(ordo_exec::orphans::Left {
-                entity: from,
-                field: None,
-                columns: Vec::new(),
-                sealed: false,
-            });
-        }
+        .collect()
+}
+
+/// What every stage of [`close_with`] reads: the tenant, its move and
+/// its database.
+struct Closing<'a> {
+    cx: &'a MoveContext<'a>,
+    tenant: &'a str,
+    actor: &'a str,
+    m: &'a Move,
+    target: &'a Pool,
+}
+
+impl Closing<'_> {
+    /// A refusal of this close, never transient.
+    fn run_err(&self, class: &'static str, why: String) -> EvolveRefusal {
+        self.cx
+            .err(self.tenant, &self.m.from, &self.m.to, class, why, false)
     }
-    // Each entity split lands: no version writes the whole's moved
-    // columns again, so the split leaves `$renames`.
-    for (part, whole) in parts_of(&overlay) {
-        match target
-            .rows(&format!(
-                "DELETE FROM \"$renames\" WHERE \"entity\" = {} AND \"from\" = {}",
-                sql_lit(&part),
-                sql_lit(&whole)
+
+    /// A function fill's catch-up, verified, before anything lands.
+    async fn catch_up_fills(
+        &self,
+        x: &Program,
+        y: &Program,
+        overlay: &Value,
+        ctx: Option<&StepContext>,
+    ) -> Result<(), EvolveRefusal> {
+        let (cx, tenant, m, target) = (self.cx, self.tenant, self.m, self.target);
+        let fills = function_fills(x, y, overlay);
+        if !fills.is_empty() {
+            let default_ctx;
+            let ctx = match ctx {
+                Some(c) => c,
+                None => {
+                    default_ctx = StepContext {
+                        settings: crate::backfill::stored_settings(cx.control)
+                            .await
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    &default_ctx
+                }
+            };
+            Box::pin(catch_up(
+                target,
+                &m.step,
+                &m.to,
+                &fills,
+                ctx,
+                CatchUp::After,
             ))
             .await
-        {
-            Ok(_) => {}
-            Err(e) if e.is_missing_table() => {}
-            Err(e) => return Err(run_err("internal", format!("$renames: {e}"))),
+            .map_err(|e| {
+                cx.err(
+                    tenant,
+                    &m.from,
+                    &m.to,
+                    e.class(),
+                    format!(
+                        "{e} Nothing closed: the tenant keeps its soak on `{}` until the list \
+                             is empty, then close it again (`ordo evolve --tenant {tenant} \
+                             --close-soak`)",
+                        m.to
+                    ),
+                    e.transient(),
+                )
+            })?;
         }
+        Ok(())
     }
-    // Each move or merge lands: no version writes the old fields again, so
-    // it leaves `$renames`. A merged entity is an orphan, whole.
-    for (entity, from, merge) in merges_of(&overlay) {
-        match target
-            .rows(&format!(
-                "DELETE FROM \"$renames\" WHERE \"entity\" = {} AND \"from\" = {}",
-                sql_lit(&from),
-                sql_lit(&entity)
-            ))
+
+    /// What waited for the close: each new column's `NOT NULL`. Y has
+    /// written every row since the switch, and the backfill every row before.
+    /// And each unique or check Y adds, once the rows are checked against
+    /// it (11b part 4): one that would not land is named, with its rows. A
+    /// unique the switch landed is not sent again.
+    async fn land_after(&self, overlay: &Value, what: &str) -> Result<(), EvolveRefusal> {
+        let (tenant, actor, m, target) = (self.tenant, self.actor, self.m, self.target);
+        let run_err = |class: &'static str, why: String| self.run_err(class, why);
+        let landed = existing_constraints(target, overlay)
             .await
+            .map_err(|e| run_err("internal", e))?;
+        let after: Vec<sa::Step> = overlay["after"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str())
+            .filter(|sql| !landed.iter().any(|n| sql.contains(&q(n))))
+            .map(sa::after_step)
+            .collect();
+        let fix = format!(
+            "close the soak again (`ordo evolve --tenant {tenant} --close-soak`), or revert it \
+             (`--revert`)"
+        );
+        // A move through a link that is not unique (`forward-gaps` ask 7): a
+        // row written during the move that meets no rule took the default, and
+        // is not resolved silently. The close lists each by id and waits, as
+        // the start does; the writes themselves were never refused.
+        for p in overlay["backfills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(BackfillStep::from_json)
+            .filter_map(|b| b.pick())
         {
-            Ok(_) => {}
-            Err(e) if e.is_missing_table() => {}
-            Err(e) => return Err(run_err("internal", format!("$renames: {e}"))),
+            let probed = Box::pin(sa::unmatched(target, &p))
+                .await
+                .map_err(|e| run_err("internal", e.to_string()))?;
+            if let sa::Probe::Dirty { lines, .. } = probed {
+                return Err(run_err(
+                    "move_unmatched",
+                    format!(
+                        "{}, written during the move, took the default. Nothing closed. Add a rule \
+                         those rows meet (a last rule with no `where` meets every row: `--correspond \
+                         \"{}.{} first by <field>\"`) and render the step again, or change or remove \
+                         the rows through the app's own ops, then {fix}",
+                        lines.join("; "),
+                        p.many,
+                        p.link
+                    ),
+                ));
+            }
         }
-        if merge {
-            // The orphaned table's references go, so it never holds a
-            // write to the tables it named.
-            let refs: Vec<String> = x
-                .schema
-                .native(&from)
-                .map(|e| {
-                    e.fields
-                        .iter()
-                        .filter(|f| matches!(f.ty, ordo_schema::FieldTy::Ref { .. }))
-                        .map(|f| format!("{from}${}$fk", f.name))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for fk in refs {
-                target
+        let filled: Vec<BackfillStep> = overlay["backfills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(BackfillStep::from_json)
+            .collect();
+        let sent = || sa::Sent {
+            actor,
+            op: crate::evolve::OP,
+            what,
+        };
+        // The close lands the one way a step finishes (`sa::land_step`): the
+        // held rows checked, the statements sent, each fill and held check
+        // forgotten.
+        sa::land_step(
+            target,
+            &sa::Landing {
+                held: &held_in(overlay),
+                after: &after,
+                fills: &filled,
+                to: &m.to,
+                fix: &fix,
+                sent: sent(),
+            },
+        )
+        .await
+        .map_err(|e| run_err(e.class(), e.to_string()))?;
+        Ok(())
+    }
+
+    /// A split's or a merge's old fields (15b): orphaned now, never kept
+    /// current again.
+    async fn forget_map_fills(&self, overlay: &Value) -> Result<(), EvolveRefusal> {
+        let target = self.target;
+        for m in overlay["maps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(sa::MapStep::from_json)
+        {
+            for f in &m.from {
+                match target
                     .rows(&format!(
-                        "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}",
-                        q(&from),
-                        q(&fk)
+                        "DELETE FROM \"$fills\" WHERE \"entity\" = {} AND \"field\" = {}",
+                        sql_lit(&m.entity),
+                        sql_lit(f)
                     ))
                     .await
-                    .map_err(|e| run_err("internal", format!("`{from}`'s references: {e}")))?;
+                {
+                    Ok(_) => {}
+                    Err(e) if e.is_missing_table() => {}
+                    Err(e) => return Err(self.run_err("internal", format!("$fills: {e}"))),
+                }
             }
-            let sealed = x
-                .schema
-                .native(&from)
-                .is_some_and(|e| e.fields.iter().any(|f| f.sealed || f.private));
-            left.push(ordo_exec::orphans::Left {
-                entity: from,
-                field: None,
-                columns: Vec::new(),
-                sealed,
-            });
         }
+        Ok(())
     }
-    let at = ordo_exec::clock::now_secs();
-    ordo_exec::orphans::record(&target, &left, Some(&m.from), &m.to, actor, at)
-        .await
-        .map_err(|e| run_err("internal", format!("$orphans: {e}")))?;
-    // Each orphaned old column leaves `$renames`: no version writes it
-    // again, and Y's writes stop keeping it current.
-    for l in &left {
-        let Some(field) = &l.field else { continue };
-        match target
+
+    /// No revert reads the revisions a reverse function recorded now.
+    async fn forget_reverse_revisions(
+        &self,
+        x: &Program,
+        y: &Program,
+        overlay: &Value,
+    ) -> Result<(), EvolveRefusal> {
+        let (m, target) = (self.m, self.target);
+        let none = crate::backfill::BackfillSettings::default();
+        for (bf, entity) in &reverse_fills(x, y, overlay) {
+            crate::backfill::Backfill {
+                pool: target,
+                step: &m.step,
+                version: &m.to,
+                fill: bf,
+                entity,
+                settings: &none,
+                functions: None,
+                keys: None,
+            }
+            .forget_revisions()
+            .await
+            .map_err(|e| self.run_err("internal", format!("$move_revs: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Each entity rename lands: the references move to the new table, the
+    /// rename leaves `$renames`, and the old table is an orphan.
+    async fn land_entity_renames(
+        &self,
+        y: &Program,
+        overlay: &Value,
+        left: &mut Vec<ordo_exec::orphans::Left>,
+    ) -> Result<(), EvolveRefusal> {
+        for (entity, from) in entities_of(overlay) {
+            let landed = sa::land_entity_rename(self.target, &y.schema, &entity, &from)
+                .await
+                .map_err(|e| self.run_err("execute_failed", e))?;
+            if landed {
+                left.push(ordo_exec::orphans::Left {
+                    entity: from,
+                    field: None,
+                    columns: Vec::new(),
+                    sealed: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// One row of `$renames` forgotten; a database without the table has
+    /// none. One helper for 3 deletes that were the same.
+    async fn leave_renames(&self, entity: &str, from: &str) -> Result<(), EvolveRefusal> {
+        match self
+            .target
             .rows(&format!(
                 "DELETE FROM \"$renames\" WHERE \"entity\" = {} AND \"from\" = {}",
-                sql_lit(&l.entity),
-                sql_lit(field)
+                sql_lit(entity),
+                sql_lit(from)
             ))
             .await
         {
             Ok(_) => {}
             Err(e) if e.is_missing_table() => {}
-            Err(e) => return Err(run_err("internal", format!("$renames: {e}"))),
+            Err(e) => return Err(self.run_err("internal", format!("$renames: {e}"))),
         }
+        Ok(())
     }
-    let mut orphaned: Vec<String> = left
-        .iter()
-        .map(|l| match &l.field {
-            Some(f) => format!("{}.{f}", l.entity),
-            None => l.entity.clone(),
-        })
-        .collect();
-    orphaned.extend(
-        sa::record_orphans(&target, &x.schema, &y, Some(&m.from), actor)
+
+    /// Each entity split lands: no version writes the whole's moved
+    /// columns again, so the split leaves `$renames`.
+    async fn land_splits(&self, overlay: &Value) -> Result<(), EvolveRefusal> {
+        for (part, whole) in parts_of(overlay) {
+            self.leave_renames(&part, &whole).await?;
+        }
+        Ok(())
+    }
+
+    /// Each move or merge lands: no version writes the old fields again, so
+    /// it leaves `$renames`. A merged entity is an orphan, whole.
+    async fn land_merges(
+        &self,
+        x: &Program,
+        overlay: &Value,
+        left: &mut Vec<ordo_exec::orphans::Left>,
+    ) -> Result<(), EvolveRefusal> {
+        let target = self.target;
+        for (entity, from, merge) in merges_of(overlay) {
+            self.leave_renames(&from, &entity).await?;
+            if merge {
+                // The orphaned table's references go, so it never holds a
+                // write to the tables it named.
+                let refs: Vec<String> = x
+                    .schema
+                    .native(&from)
+                    .map(|e| {
+                        e.fields
+                            .iter()
+                            .filter(|f| matches!(f.ty, ordo_schema::FieldTy::Ref { .. }))
+                            .map(|f| format!("{from}${}$fk", f.name))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for fk in refs {
+                    target
+                        .rows(&format!(
+                            "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}",
+                            q(&from),
+                            q(&fk)
+                        ))
+                        .await
+                        .map_err(|e| {
+                            self.run_err("internal", format!("`{from}`'s references: {e}"))
+                        })?;
+                }
+                let sealed = x
+                    .schema
+                    .native(&from)
+                    .is_some_and(|e| e.fields.iter().any(|f| f.sealed || f.private));
+                left.push(ordo_exec::orphans::Left {
+                    entity: from,
+                    field: None,
+                    columns: Vec::new(),
+                    sealed,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The orphans recorded, each orphaned old column out of `$renames`,
+    /// and the readers' grants made again. Answers what was orphaned.
+    async fn record_left(
+        &self,
+        x: &Program,
+        y: &Program,
+        left: &[ordo_exec::orphans::Left],
+        at: u64,
+    ) -> Result<Vec<String>, EvolveRefusal> {
+        let (actor, m, target) = (self.actor, self.m, self.target);
+        let run_err = |class: &'static str, why: String| self.run_err(class, why);
+        ordo_exec::orphans::record(target, left, Some(&m.from), &m.to, actor, at)
             .await
-            .map_err(|e| run_err("internal", e))?,
-    );
-    // Q1: a reader loses the old column now, by a column grant.
-    ordo_exec::peer::grant_readers(&target, &y.schema)
-        .await
-        .map_err(|e| run_err("reader_grants", e.to_string()))?;
-    for t in &together {
-        let epoch = v.close_dual_move(t, actor, at).await?;
-        raise_fence(&target, t, epoch).await?;
-        cx.take(t).await;
+            .map_err(|e| run_err("internal", format!("$orphans: {e}")))?;
+        // Each orphaned old column leaves `$renames`: no version writes it
+        // again, and Y's writes stop keeping it current.
+        for l in left {
+            let Some(field) = &l.field else { continue };
+            self.leave_renames(&l.entity, field).await?;
+        }
+        let mut orphaned: Vec<String> = left
+            .iter()
+            .map(|l| match &l.field {
+                Some(f) => format!("{}.{f}", l.entity),
+                None => l.entity.clone(),
+            })
+            .collect();
+        orphaned.extend(
+            sa::record_orphans(target, &x.schema, y, Some(&m.from), actor)
+                .await
+                .map_err(|e| run_err("internal", e))?,
+        );
+        // Q1: a reader loses the old column now, by a column grant.
+        ordo_exec::peer::grant_readers(target, &y.schema)
+            .await
+            .map_err(|e| run_err("reader_grants", e.to_string()))?;
+        Ok(orphaned)
     }
-    Ok(Moved {
-        tenant: tenant.to_string(),
-        from: m.from,
-        to: m.to,
-        phase: MovePhase::Soaking,
-        statements: 0,
-        backfills: Vec::new(),
-        pinned: None,
-        soak_until: m.soak_until,
-        closed: true,
-        orphaned,
-        together: together.into_iter().filter(|t| t != tenant).collect(),
-    })
 }
 
 fn spaces_count(n: usize) -> String {

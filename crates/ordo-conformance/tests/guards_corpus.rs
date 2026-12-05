@@ -2781,7 +2781,7 @@ const EXECUTED_ELSEWHERE: &[(&str, &str)] = &[
     // R-G22: the delegation is the door's, and this crate has no door.
     (
         "GC101",
-        "crates/ordo-host/tests/delegation.rs::a_delegated_read_sees_exactly_the_delegators_rows_and_not_one_more",
+        "crates/ordo-host/tests/peers/delegation.rs::a_delegated_read_sees_exactly_the_delegators_rows_and_not_one_more",
     ),
 ];
 
@@ -2891,8 +2891,8 @@ fn gc_coverage_is_reported_not_implied() {
             include_str!("../../ordo-host/tests/sharing.rs"),
         ),
         (
-            "crates/ordo-host/tests/delegation.rs",
-            include_str!("../../ordo-host/tests/delegation.rs"),
+            "crates/ordo-host/tests/peers/delegation.rs",
+            include_str!("../../ordo-host/tests/peers/delegation.rs"),
         ),
     ];
     for (id, test) in EXECUTED_ELSEWHERE {

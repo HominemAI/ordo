@@ -69,14 +69,7 @@ set -euo pipefail
 NO_DATABASE="
 ordo-api::door_refusal_scan
 ordo-console::door_scan
-ordo-host::auth_store_failure_scan
-ordo-host::blob_error_text_scan
-ordo-host::custody_error_text_scan
-ordo-host::db_error_text_scan
-ordo-host::edge_scan
-ordo-host::mail_error_text_scan
-ordo-host::provider_client_scan
-ordo-host::stored_bytes_scan
+ordo-host::scans
 "
 
 # The load and stress tests, by name. `perf` runs them one at a time with

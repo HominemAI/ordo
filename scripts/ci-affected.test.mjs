@@ -52,10 +52,13 @@ const packages = [
     name: 'ordo-host',
     dir: 'crates/ordo-host',
     deps: [{ name: 'ordo-fn', kind: 'normal' }],
-    tests: ['usage', 'functions', 'notes_app', 'mail_api', 'authz_matrix', 'upgrade_continuity', 'old_name'].map((name) => ({
-      name,
-      path: `tests/${name}.rs`,
-    })),
+    tests: [
+      ...['usage', 'functions', 'notes_app', 'mail_api', 'authz_matrix', 'upgrade_continuity', 'old_name'].map((name) => ({
+        name,
+        path: `tests/${name}.rs`,
+      })),
+      { name: 'scans', path: 'tests/scans/main.rs' },
+    ],
   },
   // Depends on ordo-host: runs whole whenever ordo-host's code changes.
   { name: 'ordo-console', dir: 'crates/ordo-console', deps: [{ name: 'ordo-host', kind: 'normal' }] },
@@ -89,6 +92,9 @@ const FILES = {
   // Pulls usage.rs in by path.
   'crates/ordo-host/tests/old_name.rs': '#[path = "usage.rs"] mod usage;\n',
   'crates/ordo-host/tests/mail_support/mod.rs': '',
+  // A grouped program and one of its modules.
+  'crates/ordo-host/tests/scans/main.rs': 'mod edge_scan;\n',
+  'crates/ordo-host/tests/scans/edge_scan.rs': '#[test] fn e() {}\n',
   'crates/ordo-host/tests/authz_support/mod.rs': '#[path = "../mail_support/mod.rs"] mod mail_support;\n',
 };
 const io = {
@@ -248,6 +254,11 @@ const cases = [
     name: 'a test file another pulls in by #[path]: both binaries',
     files: ['crates/ordo-host/tests/usage.rs'],
     want: { test_filter: 'binary_id(ordo-host::old_name) | binary_id(ordo-host::usage)' },
+  },
+  {
+    name: 'a module of a grouped program: that program alone',
+    files: ['crates/ordo-host/tests/scans/edge_scan.rs'],
+    want: { test_filter: 'binary_id(ordo-host::scans)' },
   },
   {
     name: 'another crate: its test file alone',

@@ -14,7 +14,7 @@ treats all of them the same.
 | Made-up people and expenses | [`dev/seed.mjs`](dev/seed.mjs) |
 | The manager's side of the consent ceremony | [`manager/approve.mjs`](manager/approve.mjs) |
 | The assistant | [`agent/assistant.mjs`](agent/assistant.mjs) |
-| The proofs | `crates/ordo-host/tests/assistant_app.rs` |
+| The proofs | `crates/ordo-host/tests/serving/assistant_app.rs` |
 
 ## 1 · What delegation is
 
@@ -154,7 +154,7 @@ The throwaway Postgres listens on port 55498 and `serve.sh` keeps its data under
 To prove it without a browser or a server:
 
 ```
-cargo test -p ordo-host --test assistant_app
+cargo test -p ordo-host --test serving assistant_app
 ```
 
 It needs the conformance cluster (`scripts/conformance-pg.sh start`).

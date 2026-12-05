@@ -98,19 +98,37 @@ function watchSession(page: Page): () => Who {
 
 type Row = { id: string; rev?: number; title?: string; note?: string; star?: string; member?: string; level?: string };
 
-/** One op in her tenant, as the page would call it: a read with no body, or a write. */
+/**
+ * One op in her tenant, as the page would call it: a read with no body, or a
+ * write.
+ *
+ * `server_busy` is honoured, as a client does: nothing ran, and the answer
+ * carries a `Retry-After`. After a move the node opens the tenant's
+ * connection again and rebuilds its door, and until then a call is busy
+ * (`firstCall` in `evolve/entity-merge.spec.ts` waits the same way). On the
+ * instrumented coverage build that window outlasted one call, twice
+ * (2026-12-05: `starGrants`, "every database connection ... is in use").
+ * Any other refusal fails at once.
+ */
 async function op(request: APIRequestContext, who: Who, name: string, body?: object): Promise<Row[]> {
   const headers = { 'X-Ordo-Space': who.space, Authorization: `Bearer ${who.token}`, Origin: stack().page };
-  const r =
-    body === undefined
-      ? await request.get(`${stack().door}/op/${name}`, { headers })
-      : await request.post(`${stack().door}/op/${name}`, {
-          data: body,
-          headers: { ...headers, 'Idempotency-Key': `e2e-${Date.now()}-${Math.random()}` },
-        });
-  const text = await r.text();
-  expect(r.status(), `${name}: ${text}`).toBe(200);
-  return body === undefined ? ((JSON.parse(text) as { rows: Row[] }).rows ?? []) : [];
+  const until = Date.now() + 90_000;
+  for (;;) {
+    const r =
+      body === undefined
+        ? await request.get(`${stack().door}/op/${name}`, { headers })
+        : await request.post(`${stack().door}/op/${name}`, {
+            data: body,
+            headers: { ...headers, 'Idempotency-Key': `e2e-${Date.now()}-${Math.random()}` },
+          });
+    const text = await r.text();
+    if (r.status() === 200) return body === undefined ? ((JSON.parse(text) as { rows: Row[] }).rows ?? []) : [];
+    expect(r.status(), `${name}: ${text}`).toBe(503);
+    expect(text, name).toContain('server_busy');
+    expect(Date.now(), `${name}: still busy after 90 seconds: ${text}`).toBeLessThan(until);
+    const wait = Math.min(Math.max(Number(r.headers()['retry-after'] ?? '1'), 1), 5);
+    await new Promise((done) => setTimeout(done, wait * 1_000));
+  }
 }
 
 /** The ids of the notes `starredNotes` answers. */

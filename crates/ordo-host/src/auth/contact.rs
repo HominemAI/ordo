@@ -81,7 +81,7 @@ async fn touch_needed(
     now: Timestamp,
 ) -> Option<Response> {
     let (required, setting) = contact.change_touch().await;
-    if !required || super::recover::fresh_presence(claims, now) {
+    if !required || super::session_claims::fresh_presence(claims, now) {
         return None;
     }
     auth.record_refusal(op, "presence-required", now);

@@ -42,17 +42,17 @@ fn share_unavailable(failure: super::StoreFailure) -> Response {
     )
 }
 
-impl ShareFailure {
-    fn answer(self, auth: &AuthState, op: &str, now: Timestamp) -> Response {
-        match self {
-            ShareFailure::Refused(reason) => {
-                auth.record_refusal(op, reason, now);
-                share_refused()
-            }
-            ShareFailure::Unavailable(why) => {
-                auth.record_refusal(op, "share-store-unavailable", now);
-                share_unavailable(why.into())
-            }
+/// A share failure as the route answers it. A free function rather than a
+/// method on [`ShareFailure`], so the type's file does not reach this route.
+fn answer(failure: ShareFailure, auth: &AuthState, op: &str, now: Timestamp) -> Response {
+    match failure {
+        ShareFailure::Refused(reason) => {
+            auth.record_refusal(op, reason, now);
+            share_refused()
+        }
+        ShareFailure::Unavailable(why) => {
+            auth.record_refusal(op, "share-store-unavailable", now);
+            share_unavailable(why.into())
         }
     }
 }
@@ -113,7 +113,7 @@ pub async fn peek(State(auth): State<Option<SharedAuth>>, Json(body): Json<Value
             })),
         )
             .into_response(),
-        Err(f) => f.answer(&auth, "auth.share.peek", now),
+        Err(f) => answer(f, &auth, "auth.share.peek", now),
     }
 }
 
@@ -153,7 +153,7 @@ pub async fn accept(
             })),
         )
             .into_response(),
-        Err(f) => f.answer(&auth, "auth.share.accept", now),
+        Err(f) => answer(f, &auth, "auth.share.accept", now),
     }
 }
 
@@ -191,7 +191,7 @@ pub async fn window(
     };
     let w = match share.window(space, &claims.principal.0).await {
         Ok(w) => w,
-        Err(f) => return f.answer(&auth, "auth.window", now),
+        Err(f) => return answer(f, &auth, "auth.window", now),
     };
     let expires = w.expires.min(now.0.saturating_add(auth.session_secs));
     let ops: Vec<String> = w.pins.keys().cloned().collect();
@@ -267,9 +267,12 @@ pub async fn leave(
             )
                 .into_response()
         }
-        Err(e) if e.code == ordo_api::ErrorCode::NotFound => {
-            ShareFailure::Refused("no-seat").answer(&auth, "auth.share.leave", now)
-        }
-        Err(e) => ShareFailure::from(e).answer(&auth, "auth.share.leave", now),
+        Err(e) if e.code == ordo_api::ErrorCode::NotFound => answer(
+            ShareFailure::Refused("no-seat"),
+            &auth,
+            "auth.share.leave",
+            now,
+        ),
+        Err(e) => answer(ShareFailure::from(e), &auth, "auth.share.leave", now),
     }
 }

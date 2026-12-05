@@ -34,7 +34,8 @@ use serde_json::{json, Value};
 use super::{bearer, refused, unconfigured, AuthState, SharedAuth, StoreFailure};
 
 /// How long a hand-off code lives when `ORDO_AUTH_HANDOFF_SECS` is unset.
-pub const DEFAULT_SECS: u64 = 60;
+/// The default lives beside the state that starts with it.
+pub use super::state::DEFAULT_HANDOFF_SECS as DEFAULT_SECS;
 /// The longest `ORDO_AUTH_HANDOFF_SECS` may be.
 pub const MAX_SECS: u64 = 300;
 /// The query parameter the code arrives in.

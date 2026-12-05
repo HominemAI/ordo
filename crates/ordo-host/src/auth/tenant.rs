@@ -23,22 +23,6 @@ use serde_json::{json, Value};
 use super::{auth_error_reason, refused, unconfigured, AuthState, SharedAuth, StoreFailure};
 use crate::tenant_providers::{Live, Resolved, TenantConnections, SETTING};
 
-impl AuthState {
-    /// Give the routes the tenants' connections. Once.
-    pub fn wire_tenant_connections(&self, tc: Arc<TenantConnections>) {
-        let _ = self.tenant_connections.set(tc);
-    }
-
-    pub fn tenant_connections(&self) -> Option<&Arc<TenantConnections>> {
-        self.tenant_connections.get()
-    }
-
-    /// The connections, when the app developer switched them on.
-    fn tenant_providers_on(&self) -> Option<Arc<TenantConnections>> {
-        self.tenant_connections().filter(|t| t.enabled).cloned()
-    }
-}
-
 /// `400 tenant_providers_off`: decided before any identity is known, so it
 /// names the setting and the value that changes it.
 fn off() -> Response {

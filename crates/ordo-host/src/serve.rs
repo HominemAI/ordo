@@ -179,6 +179,19 @@ pub struct PlatformState {
     pub warnings: Vec<crate::tightened::Tightened>,
 }
 
+/// The `/auth` routes extract this rather than the whole [`PlatformState`],
+/// so they depend on the one thing they use. It also means a deployment can
+/// mount them over any state that can produce an
+/// [`AuthState`](crate::auth::AuthState), which is what lets them be
+/// exercised without standing up a pool and a deployment to answer a
+/// question about a password. It lives here, with the state it reads, so
+/// the auth routes name no serving code.
+impl axum::extract::FromRef<PlatformState> for Option<crate::auth::SharedAuth> {
+    fn from_ref(state: &PlatformState) -> Option<crate::auth::SharedAuth> {
+        state.auth.clone()
+    }
+}
+
 impl PlatformState {
     /// Assemble the deployment surface **after** the shape gate has passed.
     ///

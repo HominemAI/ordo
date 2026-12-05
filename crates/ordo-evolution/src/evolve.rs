@@ -2694,100 +2694,16 @@ pub async fn run_step_with(
     actor: &str,
     ctx: &StepContext,
 ) -> Result<StepRun, EvolveRefusal> {
-    let with_label = |mut e: EvolveRefusal| {
-        if let EvolveRefusal::Run {
-            database, from, to, ..
-        } = &mut e
-        {
-            *database = label.to_string();
-            *from = plan.from.clone();
-            *to = plan.to.clone();
-        }
-        e
+    let sr = StepRunCx {
+        registry,
+        target,
+        label,
+        plan,
+        actor,
+        ctx,
     };
-    // A split or a merge (15b) keeps both shapes current only in a move,
-    // whose overlays and soak it needs.
-    let receipt_maps: Value = serde_json::from_str(&plan.receipt).unwrap_or_default();
-    if !entity_moves(&receipt_maps).is_empty() {
-        return Err(with_label(EvolveRefusal::Run {
-            database: String::new(),
-            from: String::new(),
-            to: String::new(),
-            class: "move_needs_move",
-            why: "the step moves fields from another entity, or merges one, which keeps both \
-                  shapes current only in a move: run it per tenant with `ordo evolve --tenant \
-                  <id> --to <version>`, or roll it out with `ordo rollout`"
-                .into(),
-            transient: false,
-        }));
-    }
-    if !entity_splits(&receipt_maps).is_empty() {
-        return Err(with_label(EvolveRefusal::Run {
-            database: String::new(),
-            from: String::new(),
-            to: String::new(),
-            class: "split_needs_move",
-            why: "the step splits an entity, which keeps both shapes current only in a move: \
-                  run it per tenant with `ordo evolve --tenant <id> --to <version>`, or roll it \
-                  out with `ordo rollout`"
-                .into(),
-            transient: false,
-        }));
-    }
-    if !sa::MapStep::all_of(&receipt_maps).is_empty() {
-        return Err(with_label(EvolveRefusal::Run {
-            database: String::new(),
-            from: String::new(),
-            to: String::new(),
-            class: "map_needs_move",
-            why: "the step splits or merges a field, which keeps both shapes current only in a \
-                  move: run it per tenant with `ordo evolve --tenant <id> --to <version>`, or \
-                  roll it out with `ordo rollout`"
-                .into(),
-            transient: false,
-        }));
-    }
-    // On the deployment's own database, a tenant there in a move through
-    // this step holds its constraints until the soaks close together
-    // (increment 11b part 2): the step is not run over it.
-    if crate::dual_writes::same_database(target, registry) {
-        let shared: std::collections::BTreeSet<String> =
-            crate::dual_writes::shared_spaces(registry)
-                .await?
-                .into_iter()
-                .map(|(s, _)| s)
-                .collect();
-        let moving: Vec<String> = match Versions::on(registry).dual_moves().await {
-            Ok(m) => m
-                .into_iter()
-                .filter(|m| m.step == plan.digest && shared.contains(&m.space))
-                .map(|m| m.space)
-                .collect(),
-            Err(e) if e.is_missing_table() => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
-        if !moving.is_empty() {
-            return Err(EvolveRefusal::Run {
-                database: label.to_string(),
-                from: plan.from.clone(),
-                to: plan.to.clone(),
-                class: "moves_open",
-                why: format!(
-                    "{} on this database {} in a move with dual writes through this step ({}). \
-                     The step's constraints land when their soaks close together: `ordo evolve \
-                     --tenant <id> --close-soak`, or each soak's end",
-                    if moving.len() == 1 {
-                        "1 tenant".to_string()
-                    } else {
-                        format!("{} tenants", moving.len())
-                    },
-                    if moving.len() == 1 { "is" } else { "are" },
-                    moving.join(", ")
-                ),
-                transient: false,
-            });
-        }
-    }
+    sr.refuse_move_only()?;
+    sr.refuse_open_moves().await?;
     let Some(Expanded {
         statements,
         backfills,
@@ -2799,18 +2715,170 @@ pub async fn run_step_with(
     else {
         return Ok(StepRun::Current);
     };
-    let run_err = |class: &'static str, why: String, transient: bool| EvolveRefusal::Run {
-        database: label.to_string(),
-        from: plan.from.clone(),
-        to: plan.to.clone(),
-        class,
-        why,
-        transient,
-    };
     // The backfills (10b), each to its end and verified, then what lands
     // after them. A budget that stops one leaves the step for a run again.
     let mut reports = Vec::new();
     for bf in &backfills {
+        let (report, ended) = sr.run_backfill(bf, &y, &receipt).await?;
+        reports.push(report);
+        if !ended {
+            return Ok(StepRun::Backfilling {
+                statements,
+                backfills: reports,
+            });
+        }
+    }
+    sr.refuse_sealed_duplicates(&backfills, &y).await?;
+    let after = sr.fenced(after, &backfills);
+    sr.finish(&receipt, &after, &backfills, &x, &y).await?;
+    Ok(StepRun::Ran {
+        statements,
+        backfills: reports,
+    })
+}
+
+/// What every stage of [`run_step_with`] reads: the registry, the
+/// database the step runs on and its label, the step, and its context.
+struct StepRunCx<'a> {
+    registry: &'a Pool,
+    target: &'a Pool,
+    label: &'a str,
+    plan: &'a StoredPlan,
+    actor: &'a str,
+    ctx: &'a StepContext,
+}
+
+impl StepRunCx<'_> {
+    /// A refusal of this step on this database.
+    fn run_err(&self, class: &'static str, why: String, transient: bool) -> EvolveRefusal {
+        EvolveRefusal::Run {
+            database: self.label.to_string(),
+            from: self.plan.from.clone(),
+            to: self.plan.to.clone(),
+            class,
+            why,
+            transient,
+        }
+    }
+
+    /// A split or a merge (15b) keeps both shapes current only in a move,
+    /// whose overlays and soak it needs.
+    fn refuse_move_only(&self) -> Result<(), EvolveRefusal> {
+        let (label, plan) = (self.label, self.plan);
+        let with_label = |mut e: EvolveRefusal| {
+            if let EvolveRefusal::Run {
+                database, from, to, ..
+            } = &mut e
+            {
+                *database = label.to_string();
+                *from = plan.from.clone();
+                *to = plan.to.clone();
+            }
+            e
+        };
+        // A split or a merge (15b) keeps both shapes current only in a move,
+        // whose overlays and soak it needs.
+        let receipt_maps: Value = serde_json::from_str(&plan.receipt).unwrap_or_default();
+        if !entity_moves(&receipt_maps).is_empty() {
+            return Err(with_label(EvolveRefusal::Run {
+                database: String::new(),
+                from: String::new(),
+                to: String::new(),
+                class: "move_needs_move",
+                why: "the step moves fields from another entity, or merges one, which keeps both \
+                      shapes current only in a move: run it per tenant with `ordo evolve --tenant \
+                      <id> --to <version>`, or roll it out with `ordo rollout`"
+                    .into(),
+                transient: false,
+            }));
+        }
+        if !entity_splits(&receipt_maps).is_empty() {
+            return Err(with_label(EvolveRefusal::Run {
+                database: String::new(),
+                from: String::new(),
+                to: String::new(),
+                class: "split_needs_move",
+                why: "the step splits an entity, which keeps both shapes current only in a move: \
+                      run it per tenant with `ordo evolve --tenant <id> --to <version>`, or roll it \
+                      out with `ordo rollout`"
+                    .into(),
+                transient: false,
+            }));
+        }
+        if !sa::MapStep::all_of(&receipt_maps).is_empty() {
+            return Err(with_label(EvolveRefusal::Run {
+                database: String::new(),
+                from: String::new(),
+                to: String::new(),
+                class: "map_needs_move",
+                why:
+                    "the step splits or merges a field, which keeps both shapes current only in a \
+                      move: run it per tenant with `ordo evolve --tenant <id> --to <version>`, or \
+                      roll it out with `ordo rollout`"
+                        .into(),
+                transient: false,
+            }));
+        }
+        Ok(())
+    }
+
+    /// On the deployment's own database, a tenant there in a move through
+    /// this step holds its constraints until the soaks close together
+    /// (increment 11b part 2): the step is not run over it.
+    async fn refuse_open_moves(&self) -> Result<(), EvolveRefusal> {
+        let (registry, target, label, plan) = (self.registry, self.target, self.label, self.plan);
+        if crate::dual_writes::same_database(target, registry) {
+            let shared: std::collections::BTreeSet<String> =
+                crate::dual_writes::shared_spaces(registry)
+                    .await?
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .collect();
+            let moving: Vec<String> = match Versions::on(registry).dual_moves().await {
+                Ok(m) => m
+                    .into_iter()
+                    .filter(|m| m.step == plan.digest && shared.contains(&m.space))
+                    .map(|m| m.space)
+                    .collect(),
+                Err(e) if e.is_missing_table() => Vec::new(),
+                Err(e) => return Err(e.into()),
+            };
+            if !moving.is_empty() {
+                return Err(EvolveRefusal::Run {
+                    database: label.to_string(),
+                    from: plan.from.clone(),
+                    to: plan.to.clone(),
+                    class: "moves_open",
+                    why: format!(
+                        "{} on this database {} in a move with dual writes through this step ({}). \
+                         The step's constraints land when their soaks close together: `ordo evolve \
+                         --tenant <id> --close-soak`, or each soak's end",
+                        if moving.len() == 1 {
+                            "1 tenant".to_string()
+                        } else {
+                            format!("{} tenants", moving.len())
+                        },
+                        if moving.len() == 1 { "is" } else { "are" },
+                        moving.join(", ")
+                    ),
+                    transient: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// One backfill, to its end and verified. Answers its report, and
+    /// `false` when its budget stopped it with rows still after the cursor.
+    async fn run_backfill(
+        &self,
+        bf: &sa::BackfillStep,
+        y: &Program,
+        receipt: &Value,
+    ) -> Result<(Value, bool), EvolveRefusal> {
+        let (target, plan, ctx) = (self.target, self.plan, self.ctx);
+        let run_err =
+            |class: &'static str, why: String, transient: bool| self.run_err(class, why, transient);
         // Whether the column is new is the step's fact, not this run's: a
         // run again after the expand sees the column there (B5), and the
         // step still added it (B2), so verify still checks every row holds
@@ -2855,11 +2923,7 @@ pub async fn run_step_with(
         });
         if !progress.ended {
             // Stopped at its budget, with rows still after the cursor.
-            reports.push(report);
-            return Ok(StepRun::Backfilling {
-                statements,
-                backfills: reports,
-            });
+            return Ok((report, false));
         }
         // A rename's copy runs beside its versions' dual writes (the rename
         // overlays, increment 11a), so rows change under it by design and
@@ -2883,166 +2947,202 @@ pub async fn run_step_with(
                 "space": s.space, "rows": s.rows, "content": s.content,
             })).collect::<Vec<_>>(),
         });
-        reports.push(report);
+        Ok((report, true))
     }
-    // **`sealed unique` by backfill** (C1 over blind indexes, §7.3): equal
-    // values in one space have equal indexes, so the duplicates are read
-    // over the indexes just verified, and named, before the end. The end
-    // asks again under its lock, for a write between this read and it.
-    for bf in backfills.iter().filter(|b| b.indexing_from.is_some()) {
-        let unique = y
-            .schema
-            .native(&bf.entity)
-            .and_then(|e| e.field(&bf.field))
-            .is_some_and(|f| f.unique && !f.implicit);
-        if !unique {
-            continue;
-        }
-        let found = target
-            .rows(&format!(
-                "SELECT \"$space\", string_agg(\"id\"::text, ', ' ORDER BY \"id\"), count(*) \
-                 FROM {t} GROUP BY \"$space\", {c} HAVING count(*) > 1 ORDER BY 1, 2 LIMIT 5",
-                t = ordo_schema::ddl::q(&bf.entity),
-                c = ordo_schema::ddl::q(&bf.column),
-            ))
-            .await
-            .map_err(|e| run_err("internal", e.to_string(), true))?;
-        if !found.is_empty() {
-            let lines: Vec<String> = found
-                .iter()
-                .map(|r| {
+
+    /// **`sealed unique` by backfill** (C1 over blind indexes, §7.3): equal
+    /// values in one space have equal indexes, so the duplicates are read
+    /// over the indexes just verified, and named, before the end. The end
+    /// asks again under its lock, for a write between this read and it.
+    async fn refuse_sealed_duplicates(
+        &self,
+        backfills: &[sa::BackfillStep],
+        y: &Program,
+    ) -> Result<(), EvolveRefusal> {
+        let target = self.target;
+        let run_err =
+            |class: &'static str, why: String, transient: bool| self.run_err(class, why, transient);
+        for bf in backfills.iter().filter(|b| b.indexing_from.is_some()) {
+            let unique = y
+                .schema
+                .native(&bf.entity)
+                .and_then(|e| e.field(&bf.field))
+                .is_some_and(|f| f.unique && !f.implicit);
+            if !unique {
+                continue;
+            }
+            let found = target
+                .rows(&format!(
+                    "SELECT \"$space\", string_agg(\"id\"::text, ', ' ORDER BY \"id\"), count(*) \
+                     FROM {t} GROUP BY \"$space\", {c} HAVING count(*) > 1 ORDER BY 1, 2 LIMIT 5",
+                    t = ordo_schema::ddl::q(&bf.entity),
+                    c = ordo_schema::ddl::q(&bf.column),
+                ))
+                .await
+                .map_err(|e| run_err("internal", e.to_string(), true))?;
+            if !found.is_empty() {
+                let lines: Vec<String> = found
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "space `{}`: rows {}",
+                            r.first().cloned().flatten().unwrap_or_default(),
+                            r.get(1).cloned().flatten().unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                return Err(run_err(
+                    "sealed_unique_duplicates",
                     format!(
-                        "space `{}`: rows {}",
-                        r.first().cloned().flatten().unwrap_or_default(),
-                        r.get(1).cloned().flatten().unwrap_or_default()
-                    )
-                })
-                .collect();
-            return Err(run_err(
-                "sealed_unique_duplicates",
-                format!(
-                    "`{}.{}` is `unique`, and rows of one space hold the same value{}: {}. \
-                     Change or remove all but one of each, then run the step again; the \
-                     indexes stay computed, and every write keeps them current",
-                    bf.entity,
-                    bf.field,
-                    if bf.code == "B10" {
-                        " under its new `normalize`"
-                    } else {
-                        ""
-                    },
-                    lines.join("; ")
-                ),
-                false,
-            ));
+                        "`{}.{}` is `unique`, and rows of one space hold the same value{}: {}. \
+                         Change or remove all but one of each, then run the step again; the \
+                         indexes stay computed, and every write keeps them current",
+                        bf.entity,
+                        bf.field,
+                        if bf.code == "B10" {
+                            " under its new `normalize`"
+                        } else {
+                            ""
+                        },
+                        lines.join("; ")
+                    ),
+                    false,
+                ));
+            }
         }
+        Ok(())
     }
-    let mut after = after;
-    let sealing = backfills
-        .iter()
-        .any(|b| b.sealing_from.is_some() || b.indexing_from.is_some());
-    let fence_now = sealing && !after.is_empty();
-    let fenced: Vec<&(String, i64)> = ctx.fence.iter().chain(ctx.fences.iter()).collect();
-    for (space, epoch) in fenced.into_iter().filter(|_| fence_now) {
-        // In the end's own transaction (it runs after the records' lock).
-        after.push(sa::Step {
-            code: "B7",
-            phase: sa::Phase::Alter,
-            sql: format!(
-                "{};\nINSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {epoch}) \
-                 ON CONFLICT (\"space\") DO UPDATE \
-                 SET \"epoch\" = GREATEST(\"$pin_fence\".\"epoch\", EXCLUDED.\"epoch\");\n",
-                ordo_exec::PIN_FENCE_DDL,
-                sql_lit(space)
-            ),
-            index: None,
-            constraint: None,
-            table: String::new(),
-        });
+
+    /// `after`, with each fence the context names raised in the end's own
+    /// transaction, when the step seals or indexes and has an end.
+    fn fenced(&self, after: Vec<sa::Step>, backfills: &[sa::BackfillStep]) -> Vec<sa::Step> {
+        let ctx = self.ctx;
+        let mut after = after;
+        let sealing = backfills
+            .iter()
+            .any(|b| b.sealing_from.is_some() || b.indexing_from.is_some());
+        let fence_now = sealing && !after.is_empty();
+        let fenced: Vec<&(String, i64)> = ctx.fence.iter().chain(ctx.fences.iter()).collect();
+        for (space, epoch) in fenced.into_iter().filter(|_| fence_now) {
+            // In the end's own transaction (it runs after the records' lock).
+            after.push(sa::Step {
+                code: "B7",
+                phase: sa::Phase::Alter,
+                sql: format!(
+                    "{};\nINSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {epoch}) \
+                     ON CONFLICT (\"space\") DO UPDATE \
+                     SET \"epoch\" = GREATEST(\"$pin_fence\".\"epoch\", EXCLUDED.\"epoch\");\n",
+                    ordo_exec::PIN_FENCE_DDL,
+                    sql_lit(space)
+                ),
+                index: None,
+                constraint: None,
+                table: String::new(),
+            });
+        }
+        after
     }
-    // A unique or a check the step held lands with `after`: the rows are
-    // checked first, so one that would not land is named (11b part 4).
-    let held = held_of(&receipt);
-    let what = format!("stored plan {} ({})", plan.seq, plan.digest);
-    let sent = || sa::Sent {
-        actor,
-        op: OP,
-        what: &what,
-    };
-    // The end lands the one way a step finishes (`sa::land_step`): the
-    // held rows checked, the statements sent, each fill and held check
-    // forgotten.
-    sa::land_step(
-        target,
-        &sa::Landing {
-            held: &held,
-            after: &after,
-            fills: &backfills,
-            to: &plan.to,
-            fix: &format!(
-                "run the step again (`ordo evolve --from {} --to {} --run`)",
-                plan.from, plan.to
-            ),
-            sent: sent(),
-        },
-    )
-    .await
-    .map_err(|e| run_err(e.class(), e.to_string(), e.transient()))?;
-    // `seal.keep_plaintext`: the kept plaintext column is an orphan, for
-    // erasure, export and pruning (increment 14's table).
-    // B10's old blind index too: kept and written until it is pruned, so a
-    // rollback in the meantime reads a whole index.
-    let kept: Vec<ordo_exec::orphans::Left> = backfills
-        .iter()
-        .filter_map(|b| {
-            let column = match (&b.kept_plaintext, b.code) {
-                (Some(k), _) => k.clone(),
-                (None, "B10") => format!("{}$bidx$prev", b.field),
-                _ => return None,
-            };
-            Some(ordo_exec::orphans::Left {
-                entity: b.entity.clone(),
-                field: Some(column.clone()),
-                columns: vec![column],
-                sealed: false,
-            })
-        })
-        .collect();
-    if !kept.is_empty() {
-        ordo_exec::orphans::record(
-            target,
-            &kept,
-            Some(&plan.from),
-            &plan.to,
+
+    /// The end: the step landed, its kept columns orphaned, the step
+    /// checked and recorded, and what it leaves behind orphaned.
+    async fn finish(
+        &self,
+        receipt: &Value,
+        after: &[sa::Step],
+        backfills: &[sa::BackfillStep],
+        x: &Program,
+        y: &Program,
+    ) -> Result<(), EvolveRefusal> {
+        let (target, plan, actor) = (self.target, self.plan, self.actor);
+        let run_err =
+            |class: &'static str, why: String, transient: bool| self.run_err(class, why, transient);
+        // A unique or a check the step held lands with `after`: the rows are
+        // checked first, so one that would not land is named (11b part 4).
+        let held = held_of(receipt);
+        let what = format!("stored plan {} ({})", plan.seq, plan.digest);
+        let sent = || sa::Sent {
             actor,
-            ordo_exec::clock::now_secs(),
+            op: OP,
+            what: &what,
+        };
+        // The end lands the one way a step finishes (`sa::land_step`): the
+        // held rows checked, the statements sent, each fill and held check
+        // forgotten.
+        sa::land_step(
+            target,
+            &sa::Landing {
+                held: &held,
+                after,
+                fills: backfills,
+                to: &plan.to,
+                fix: &format!(
+                    "run the step again (`ordo evolve --from {} --to {} --run`)",
+                    plan.from, plan.to
+                ),
+                sent: sent(),
+            },
         )
         .await
-        .map_err(|e| run_err("internal", e.to_string(), true))?;
-    }
-    // What was applied is checked rather than assumed, then recorded.
-    sa::record_step(target, &y.schema, &plan.from, &plan.to, &sent())
-        .await
-        .map_err(|e| match e {
-            sa::NotRecorded::StillBehind(other) => run_err(
-                "still_behind",
-                format!(
-                    "the database still lacks part of `{}` after the step: {other:?}",
-                    plan.to
+        .map_err(|e| run_err(e.class(), e.to_string(), e.transient()))?;
+        self.orphan_kept(backfills).await?;
+        // What was applied is checked rather than assumed, then recorded.
+        sa::record_step(target, &y.schema, &plan.from, &plan.to, &sent())
+            .await
+            .map_err(|e| match e {
+                sa::NotRecorded::StillBehind(other) => run_err(
+                    "still_behind",
+                    format!(
+                        "the database still lacks part of `{}` after the step: {other:?}",
+                        plan.to
+                    ),
+                    false,
                 ),
-                false,
-            ),
-            sa::NotRecorded::Internal(e) => run_err("internal", e, true),
-        })?;
-    // What the step leaves behind (§2.7): a removed field or entity is
-    // orphaned, and `$orphans` records it for erasure, export and pruning.
-    sa::record_orphans(target, &x.schema, &y, Some(&plan.from), actor)
-        .await
-        .map_err(|e| run_err("internal", e, true))?;
-    Ok(StepRun::Ran {
-        statements,
-        backfills: reports,
-    })
+                sa::NotRecorded::Internal(e) => run_err("internal", e, true),
+            })?;
+        // What the step leaves behind (§2.7): a removed field or entity is
+        // orphaned, and `$orphans` records it for erasure, export and pruning.
+        sa::record_orphans(target, &x.schema, y, Some(&plan.from), actor)
+            .await
+            .map_err(|e| run_err("internal", e, true))?;
+        Ok(())
+    }
+
+    /// `seal.keep_plaintext`: the kept plaintext column is an orphan, for
+    /// erasure, export and pruning (increment 14's table).
+    /// B10's old blind index too: kept and written until it is pruned, so a
+    /// rollback in the meantime reads a whole index.
+    async fn orphan_kept(&self, backfills: &[sa::BackfillStep]) -> Result<(), EvolveRefusal> {
+        let (target, plan, actor) = (self.target, self.plan, self.actor);
+        let kept: Vec<ordo_exec::orphans::Left> = backfills
+            .iter()
+            .filter_map(|b| {
+                let column = match (&b.kept_plaintext, b.code) {
+                    (Some(k), _) => k.clone(),
+                    (None, "B10") => format!("{}$bidx$prev", b.field),
+                    _ => return None,
+                };
+                Some(ordo_exec::orphans::Left {
+                    entity: b.entity.clone(),
+                    field: Some(column.clone()),
+                    columns: vec![column],
+                    sealed: false,
+                })
+            })
+            .collect();
+        if !kept.is_empty() {
+            ordo_exec::orphans::record(
+                target,
+                &kept,
+                Some(&plan.from),
+                &plan.to,
+                actor,
+                ordo_exec::clock::now_secs(),
+            )
+            .await
+            .map_err(|e| self.run_err("internal", e.to_string(), true))?;
+        }
+        Ok(())
+    }
 }
 
 /// What [`replay`] did on one database.

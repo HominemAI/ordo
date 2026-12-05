@@ -1102,6 +1102,23 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
     the console, CLI, step door and peers wait for the owner (board
     `rule-9-the-database-error-loses`).
 
+18. More long functions, moves only (2026-12-05). In the host:
+    `start_supervisor` 630 lines to 74, `from_env` 609 to 113,
+    `platform_ops_for` 522 to 54, sign-in's `complete` 492 to 126,
+    `engine_from_directory_served` 453 to 56, `spawn_deploy_listener`
+    446 to 82, `execute_all` 354 to 50, `health_ready` 347 to 81,
+    `auth_from_env` 294 to 92. Proof: each file's string literals are
+    identical before and after, and the test list is the same. Context
+    structs: `Census`, `OpsCtx`, `Completing`, `Listening`, `Checks`.
+    `runtime/config.rs` (2,167 lines) and `auth.rs` (2,489) stayed
+    whole: a child file would have grown a cycle past its limit.
+
+19. CI rounds, 2026-12-05. A third `rest` shard (`test (rest 3)`, a
+    required check): the slowest `rest` shard went from about 9.6 min to
+    7 min 48 s, and the host shards now set the round at about 8 min.
+    Unit coverage 87.03% to 87.90% after 106 tests for the console, CLI
+    and schema; every floor passes.
+
 **CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
 `main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage
 floors for the 8 crates split out are in `coverage/floor.json`, unit and

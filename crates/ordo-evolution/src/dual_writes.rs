@@ -950,6 +950,16 @@ pub async fn run(
 ) -> Result<Moved, EvolveRefusal> {
     let v = Versions::on(cx.control);
     let (target, shared) = cx.target(tenant, &plan.from, &plan.to).await?;
+    let rm = RunMove {
+        cx,
+        tenant,
+        plan,
+        ctx,
+        actor,
+        v: &v,
+        target: &target,
+        shared,
+    };
     let mut statements = 0usize;
     let mut m = match v.dual_move(tenant).await? {
         Some(m) if m.step != plan.digest => {
@@ -962,161 +972,7 @@ pub async fn run(
             .into())
         }
         Some(m) => m,
-        None => {
-            // The overlays come from the stored receipt, rendered as this
-            // release renders it: the step's expand is what checks the
-            // digest, and it runs next.
-            let (a, b) = match (v.get(&plan.from).await?, v.get(&plan.to).await?) {
-                (Some(a), Some(b)) => (a, b),
-                _ => {
-                    return Err(
-                        crate::versions::VersionRefusal::UnknownVersion(plan.to.clone()).into(),
-                    )
-                }
-            };
-            let (x, y) = (crate::evolve::compiled(&a)?, crate::evolve::compiled(&b)?);
-            let receipt: Value = serde_json::from_str(&plan.receipt)
-                .map_err(|e| EvolveRefusal::Store(format!("the stored receipt: {e}")))?;
-            let backfills: Vec<BackfillStep> = receipt["backfills"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(BackfillStep::from_json)
-                .collect();
-            let after: Vec<String> = receipt["after"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.as_str().map(String::from))
-                .collect();
-            let held = crate::evolve::held_of(&receipt);
-            let maps = sa::MapStep::all_of(&receipt);
-            let entities = crate::evolve::entity_renames(&receipt);
-            // A split or a merge (15b): a row whose required new field the
-            // mapping does not parse stops the move before it opens.
-            if !maps.is_empty() {
-                let probed = sa::unparsed(&target, &y.schema, &backfills)
-                    .await
-                    .map_err(|e| {
-                        cx.err(
-                            tenant,
-                            &plan.from,
-                            &plan.to,
-                            "internal",
-                            e.to_string(),
-                            true,
-                        )
-                    })?;
-                if let sa::Probe::Dirty { lines, .. } = probed {
-                    return Err(cx.err(
-                        tenant,
-                        &plan.from,
-                        &plan.to,
-                        "map_unparsed",
-                        format!(
-                            "{}. Nothing moved. Change those rows so the mapping parses them, \
-                             or render the step with another `--fill`, then run the move \
-                             again (`ordo evolve --tenant {tenant} --to {}`)",
-                            lines.join("; "),
-                            plan.to
-                        ),
-                        false,
-                    ));
-                }
-            }
-            // A move through a link that is not unique (`forward-gaps` ask
-            // 7): a row its rules leave out stops the move before it opens.
-            for p in backfills.iter().filter_map(BackfillStep::pick) {
-                let probed = Box::pin(sa::unmatched(&target, &p)).await.map_err(|e| {
-                    cx.err(
-                        tenant,
-                        &plan.from,
-                        &plan.to,
-                        "internal",
-                        e.to_string(),
-                        true,
-                    )
-                })?;
-                if let sa::Probe::Dirty { lines, .. } = probed {
-                    return Err(cx.err(
-                        tenant,
-                        &plan.from,
-                        &plan.to,
-                        "move_unmatched",
-                        format!(
-                            "{}. Nothing moved. Render the step with a rule those rows meet (a \
-                             last rule with no `where` meets every row), or change them through \
-                             the app's own ops, then run the move again (`ordo evolve --tenant \
-                             {tenant} --to {}`)",
-                            lines.join("; "),
-                            plan.to
-                        ),
-                        false,
-                    ));
-                }
-            }
-            // A backend function keeps no other space's rows current: on
-            // the deployment's own database every space there writes the
-            // column, and only a move's catch-up computes it.
-            let functions = function_filled(&backfills, &maps);
-            if shared && !functions.is_empty() {
-                return Err(cx.err(
-                    tenant,
-                    &plan.from,
-                    &plan.to,
-                    "function_move_shared",
-                    format!(
-                        "the tenant's rows are in the deployment's own database, beside other \
-                         spaces, and the step fills {functions} with a backend function, which \
-                         keeps no other space's rows current there. Run the step on that \
-                         database (`ordo evolve --from {} --to {} --run`), fill with an \
-                         expression instead, or move a tenant with a database of its own",
-                        plan.from, plan.to,
-                    ),
-                    false,
-                ));
-            }
-            let Some(overlay) = render(
-                &x,
-                &y,
-                &plan.digest,
-                &backfills,
-                &after,
-                &held,
-                &maps,
-                &entities,
-            ) else {
-                return Err(cx.err(
-                    tenant,
-                    &plan.from,
-                    &plan.to,
-                    "internal",
-                    format!(
-                        "the step's receipt names a field `{}` or `{}` does not declare; render \
-                         the step again (`ordo evolve --from {} --to {}`)",
-                        plan.from, plan.to, plan.from, plan.to,
-                    ),
-                    false,
-                ));
-            };
-            let at = ordo_exec::clock::now_secs();
-            let epoch = v
-                .open_dual_move(
-                    tenant,
-                    &plan.from,
-                    &plan.to,
-                    &plan.digest,
-                    &overlay.to_string(),
-                    actor,
-                    at,
-                )
-                .await?;
-            raise_fence(&target, tenant, epoch).await?;
-            cx.take(tenant).await;
-            v.dual_move(tenant)
-                .await?
-                .ok_or_else(|| EvolveRefusal::Store("the move just opened is gone".into()))?
-        }
+        None => rm.open().await?,
     };
     let overlay: Value = serde_json::from_str(&m.overlay)
         .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}")))?;
@@ -1129,25 +985,307 @@ pub async fn run(
             .map_err(|e| cx.err(tenant, &plan.from, &plan.to, "internal", e, true))?;
     }
     if matches!(m.phase, MovePhase::Expanding | MovePhase::Backfilling) {
+        rm.expand(&mut m, &overlay, &mut statements).await?;
+        if !rm.backfill(&overlay, &mut reports).await? {
+            return Ok(Moved {
+                tenant: tenant.to_string(),
+                from: m.from,
+                to: m.to,
+                phase: MovePhase::Backfilling,
+                statements,
+                backfills: reports,
+                pinned: None,
+                soak_until: 0,
+                closed: false,
+                orphaned: Vec::new(),
+                together: Vec::new(),
+            });
+        }
+        v.note_dual_move(tenant, MovePhase::Gated, "").await?;
+        m.phase = MovePhase::Gated;
+    }
+    let mut pinned = None;
+    let (fx, fy) = programs(cx.control, &m.from, &m.to).await?;
+    let fills = function_fills(&fx, &fy, &overlay);
+    let reverses = reverse_fills(&fx, &fy, &overlay);
+    if m.phase == MovePhase::Gated {
+        rm.before_switch(&m, &overlay, &fills, &reverses, &mut reports)
+            .await?;
+        let hold = rm.hold_for_switch(&fills, &mut reports).await?;
+        pinned = Some(rm.switch(&mut m, hold, soak).await?);
+        if soak == 0 {
+            let closed = Box::pin(close_with(cx, tenant, actor, Some(ctx))).await?;
+            return Ok(Moved {
+                statements,
+                backfills: reports,
+                pinned,
+                ..closed
+            });
+        }
+    }
+    if m.phase == MovePhase::Soaking && !fills.is_empty() {
+        rm.catch_up_after(&fills, &mut reports).await?;
+    }
+    Ok(Moved {
+        tenant: tenant.to_string(),
+        from: m.from,
+        to: m.to,
+        phase: m.phase,
+        statements,
+        backfills: reports,
+        pinned,
+        soak_until: m.soak_until,
+        closed: false,
+        orphaned: Vec::new(),
+        together: Vec::new(),
+    })
+}
+
+/// What every stage of [`run`] reads: the tenant, its step, the registry
+/// and the tenant's database.
+struct RunMove<'a> {
+    cx: &'a MoveContext<'a>,
+    tenant: &'a str,
+    plan: &'a StoredPlan,
+    ctx: &'a StepContext,
+    actor: &'a str,
+    v: &'a Versions<'a>,
+    target: &'a Pool,
+    shared: bool,
+}
+
+impl RunMove<'_> {
+    /// A backfill worker's refusal, as this move answers it.
+    fn fail(&self, e: crate::backfill::BackfillRefusal) -> EvolveRefusal {
+        self.cx.err(
+            self.tenant,
+            &self.plan.from,
+            &self.plan.to,
+            e.class(),
+            e.to_string(),
+            e.transient(),
+        )
+    }
+
+    /// Open the move: read the step's receipt, probe the rows it cannot
+    /// move, render the overlays, record the move and raise the fence.
+    async fn open(&self) -> Result<Move, EvolveRefusal> {
+        let (cx, tenant, plan, v, target) = (self.cx, self.tenant, self.plan, self.v, self.target);
+        // The overlays come from the stored receipt, rendered as this
+        // release renders it: the step's expand is what checks the
+        // digest, and it runs next.
+        let (a, b) = match (v.get(&plan.from).await?, v.get(&plan.to).await?) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                return Err(crate::versions::VersionRefusal::UnknownVersion(plan.to.clone()).into())
+            }
+        };
+        let (x, y) = (crate::evolve::compiled(&a)?, crate::evolve::compiled(&b)?);
+        let receipt: Value = serde_json::from_str(&plan.receipt)
+            .map_err(|e| EvolveRefusal::Store(format!("the stored receipt: {e}")))?;
+        let backfills: Vec<BackfillStep> = receipt["backfills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(BackfillStep::from_json)
+            .collect();
+        let after: Vec<String> = receipt["after"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect();
+        let held = crate::evolve::held_of(&receipt);
+        let maps = sa::MapStep::all_of(&receipt);
+        let entities = crate::evolve::entity_renames(&receipt);
+        self.probe_unparsed(&y, &backfills, &maps).await?;
+        self.probe_unmatched(&backfills).await?;
+        self.refuse_shared_functions(&backfills, &maps)?;
+        let Some(overlay) = render(
+            &x,
+            &y,
+            &plan.digest,
+            &backfills,
+            &after,
+            &held,
+            &maps,
+            &entities,
+        ) else {
+            return Err(cx.err(
+                tenant,
+                &plan.from,
+                &plan.to,
+                "internal",
+                format!(
+                    "the step's receipt names a field `{}` or `{}` does not declare; render \
+                     the step again (`ordo evolve --from {} --to {}`)",
+                    plan.from, plan.to, plan.from, plan.to,
+                ),
+                false,
+            ));
+        };
+        let at = ordo_exec::clock::now_secs();
+        let epoch = v
+            .open_dual_move(
+                tenant,
+                &plan.from,
+                &plan.to,
+                &plan.digest,
+                &overlay.to_string(),
+                self.actor,
+                at,
+            )
+            .await?;
+        raise_fence(target, tenant, epoch).await?;
+        cx.take(tenant).await;
+        v.dual_move(tenant)
+            .await?
+            .ok_or_else(|| EvolveRefusal::Store("the move just opened is gone".into()))
+    }
+
+    /// A split or a merge (15b): a row whose required new field the
+    /// mapping does not parse stops the move before it opens.
+    async fn probe_unparsed(
+        &self,
+        y: &Program,
+        backfills: &[BackfillStep],
+        maps: &[sa::MapStep],
+    ) -> Result<(), EvolveRefusal> {
+        let (cx, tenant, plan, target) = (self.cx, self.tenant, self.plan, self.target);
+        if !maps.is_empty() {
+            let probed = sa::unparsed(target, &y.schema, backfills)
+                .await
+                .map_err(|e| {
+                    cx.err(
+                        tenant,
+                        &plan.from,
+                        &plan.to,
+                        "internal",
+                        e.to_string(),
+                        true,
+                    )
+                })?;
+            if let sa::Probe::Dirty { lines, .. } = probed {
+                return Err(cx.err(
+                    tenant,
+                    &plan.from,
+                    &plan.to,
+                    "map_unparsed",
+                    format!(
+                        "{}. Nothing moved. Change those rows so the mapping parses them, \
+                         or render the step with another `--fill`, then run the move \
+                         again (`ordo evolve --tenant {tenant} --to {}`)",
+                        lines.join("; "),
+                        plan.to
+                    ),
+                    false,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A move through a link that is not unique (`forward-gaps` ask
+    /// 7): a row its rules leave out stops the move before it opens.
+    async fn probe_unmatched(&self, backfills: &[BackfillStep]) -> Result<(), EvolveRefusal> {
+        let (cx, tenant, plan, target) = (self.cx, self.tenant, self.plan, self.target);
+        for p in backfills.iter().filter_map(BackfillStep::pick) {
+            let probed = Box::pin(sa::unmatched(target, &p)).await.map_err(|e| {
+                cx.err(
+                    tenant,
+                    &plan.from,
+                    &plan.to,
+                    "internal",
+                    e.to_string(),
+                    true,
+                )
+            })?;
+            if let sa::Probe::Dirty { lines, .. } = probed {
+                return Err(cx.err(
+                    tenant,
+                    &plan.from,
+                    &plan.to,
+                    "move_unmatched",
+                    format!(
+                        "{}. Nothing moved. Render the step with a rule those rows meet (a \
+                         last rule with no `where` meets every row), or change them through \
+                         the app's own ops, then run the move again (`ordo evolve --tenant \
+                         {tenant} --to {}`)",
+                        lines.join("; "),
+                        plan.to
+                    ),
+                    false,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A backend function keeps no other space's rows current: on
+    /// the deployment's own database every space there writes the
+    /// column, and only a move's catch-up computes it.
+    fn refuse_shared_functions(
+        &self,
+        backfills: &[BackfillStep],
+        maps: &[sa::MapStep],
+    ) -> Result<(), EvolveRefusal> {
+        let (cx, tenant, plan) = (self.cx, self.tenant, self.plan);
+        let functions = function_filled(backfills, maps);
+        if self.shared && !functions.is_empty() {
+            return Err(cx.err(
+                tenant,
+                &plan.from,
+                &plan.to,
+                "function_move_shared",
+                format!(
+                    "the tenant's rows are in the deployment's own database, beside other \
+                     spaces, and the step fills {functions} with a backend function, which \
+                     keeps no other space's rows current there. Run the step on that \
+                     database (`ordo evolve --from {} --to {} --run`), fill with an \
+                     expression instead, or move a tenant with a database of its own",
+                    plan.from, plan.to,
+                ),
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The expand, the held indexes and checks, and the move into
+    /// `backfilling`.
+    async fn expand(
+        &self,
+        m: &mut Move,
+        overlay: &Value,
+        statements: &mut usize,
+    ) -> Result<(), EvolveRefusal> {
+        let (cx, tenant, plan, actor, v, target) = (
+            self.cx,
+            self.tenant,
+            self.plan,
+            self.actor,
+            self.v,
+            self.target,
+        );
         // The expand, once. The database still records X after it. A move
         // stopped after its expand landed and before its phase moved finds
         // every new column there and runs it no more: run again, the drift
         // check would read the old column the expand opened to nulls as X's
         // drift.
-        if m.phase == MovePhase::Expanding && !expanded(&target, &overlay).await? {
+        if m.phase == MovePhase::Expanding && !expanded(target, overlay).await? {
             if let Some(e) = Box::pin(crate::evolve::expand_step(
-                cx.control, &target, tenant, plan, actor,
+                cx.control, target, tenant, plan, actor,
             ))
             .await?
             {
-                statements = e.statements;
+                *statements = e.statements;
             }
         }
         // The plain index each held unique's guard reads, once the expand
         // has made its columns (11b part 5). Run again, it is found there.
         index_held(
-            &target,
-            &overlay,
+            target,
+            overlay,
             &sa::Sent {
                 actor,
                 op: crate::evolve::OP,
@@ -1156,11 +1294,11 @@ pub async fn run(
         )
         .await
         .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, true))?;
-        if shared {
+        if self.shared {
             // Every space there writes under a check the step holds, once
             // the expand has made the columns it reads (11b): a space on
             // the version before is refused by name, not named at the close.
-            record_held(&target, &overlay, &plan.from, &plan.to)
+            record_held(target, overlay, &plan.from, &plan.to)
                 .await
                 .map_err(|e| cx.err(tenant, &plan.from, &plan.to, "internal", e, true))?;
         }
@@ -1168,6 +1306,17 @@ pub async fn run(
             v.note_dual_move(tenant, MovePhase::Backfilling, "").await?;
             m.phase = MovePhase::Backfilling;
         }
+        Ok(())
+    }
+
+    /// Every backfill of the move, each to its end and verified. `false`:
+    /// one stopped at its budget, and the move answers `backfilling`.
+    async fn backfill(
+        &self,
+        overlay: &Value,
+        reports: &mut Vec<Value>,
+    ) -> Result<bool, EvolveRefusal> {
+        let (plan, v) = (self.plan, self.v);
         let (Some(b), _) = (v.get(&plan.to).await?, ()) else {
             return Err(crate::versions::VersionRefusal::UnknownVersion(plan.to.clone()).into());
         };
@@ -1190,117 +1339,117 @@ pub async fn run(
             let Some(bf) = BackfillStep::from_json(r) else {
                 continue;
             };
-            let by_function = matches!(bf.mapping, sa::FillMapping::Function { .. });
-            // A function reads the old fields of a split it fills a part of.
-            let Some(entity) = (if by_function {
-                function_entity(&x, &y, &bf.entity, &maps)
-            } else {
-                y.schema.native(&bf.entity).cloned()
-            }) else {
-                continue;
-            };
-            let worker = crate::backfill::Backfill {
-                pool: &target,
-                step: &plan.digest,
-                version: &plan.to,
-                fill: &bf,
-                entity: &entity,
-                settings: &ctx.settings,
-                functions: ctx.functions.clone(),
-                keys: ctx.keys.clone(),
-            };
-            let fail = |e: crate::backfill::BackfillRefusal| {
-                cx.err(
-                    tenant,
-                    &plan.from,
-                    &plan.to,
-                    e.class(),
-                    e.to_string(),
-                    e.transient(),
-                )
-            };
-            let progress = match Box::pin(worker.run()).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = v
-                        .note_dual_move(tenant, MovePhase::Backfilling, &e.to_string())
-                        .await;
-                    return Err(fail(e));
-                }
-            };
-            let mut report = json!({
-                "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
-                "audit": bf.audit.as_str(), "progress": progress.to_json(),
-            });
-            if !progress.ended {
-                reports.push(report);
-                return Ok(Moved {
-                    tenant: tenant.to_string(),
-                    from: m.from,
-                    to: m.to,
-                    phase: MovePhase::Backfilling,
-                    statements,
-                    backfills: reports,
-                    pinned: None,
-                    soak_until: 0,
-                    closed: false,
-                    orphaned: Vec::new(),
-                    together: Vec::new(),
-                });
+            if !self.backfill_one(&x, &y, &maps, &bf, reports).await? {
+                return Ok(false);
             }
-            if by_function {
-                // Verified after the switch, at the catch-up: a row the
-                // version before wrote since the copy waits for it.
-                report["catchUp"] = json!("the copy");
-                reports.push(report);
-                continue;
-            }
-            let verified = match Box::pin(worker.verify_live_and_close()).await {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = v
-                        .note_dual_move(tenant, MovePhase::Backfilling, &e.to_string())
-                        .await;
-                    return Err(fail(e));
-                }
-            };
-            report["verified"] = json!({
-                "rows": verified.rows,
-                "already": verified.already,
-                "spaces": verified.spaces.iter().map(|s| json!({
-                    "space": s.space, "rows": s.rows, "content": s.content,
-                })).collect::<Vec<_>>(),
-            });
-            reports.push(report);
         }
-        v.note_dual_move(tenant, MovePhase::Gated, "").await?;
-        m.phase = MovePhase::Gated;
+        Ok(true)
     }
-    let mut pinned = None;
-    let fail = |e: crate::backfill::BackfillRefusal| {
-        cx.err(
-            tenant,
-            &plan.from,
-            &plan.to,
-            e.class(),
-            e.to_string(),
-            e.transient(),
-        )
-    };
-    let (fx, fy) = programs(cx.control, &m.from, &m.to).await?;
-    let fills = function_fills(&fx, &fy, &overlay);
-    let reverses = reverse_fills(&fx, &fy, &overlay);
-    if m.phase == MovePhase::Gated {
+
+    /// One backfill: run it, and verify it under live writes unless a
+    /// function fills it. `false`: it stopped at its budget.
+    async fn backfill_one(
+        &self,
+        x: &Program,
+        y: &Program,
+        maps: &[sa::MapStep],
+        bf: &BackfillStep,
+        reports: &mut Vec<Value>,
+    ) -> Result<bool, EvolveRefusal> {
+        let (tenant, plan, ctx, v, target) =
+            (self.tenant, self.plan, self.ctx, self.v, self.target);
+        let by_function = matches!(bf.mapping, sa::FillMapping::Function { .. });
+        // A function reads the old fields of a split it fills a part of.
+        let Some(entity) = (if by_function {
+            function_entity(x, y, &bf.entity, maps)
+        } else {
+            y.schema.native(&bf.entity).cloned()
+        }) else {
+            return Ok(true);
+        };
+        let worker = crate::backfill::Backfill {
+            pool: target,
+            step: &plan.digest,
+            version: &plan.to,
+            fill: bf,
+            entity: &entity,
+            settings: &ctx.settings,
+            functions: ctx.functions.clone(),
+            keys: ctx.keys.clone(),
+        };
+        let progress = match Box::pin(worker.run()).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = v
+                    .note_dual_move(tenant, MovePhase::Backfilling, &e.to_string())
+                    .await;
+                return Err(self.fail(e));
+            }
+        };
+        let mut report = json!({
+            "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
+            "audit": bf.audit.as_str(), "progress": progress.to_json(),
+        });
+        if !progress.ended {
+            reports.push(report);
+            return Ok(false);
+        }
+        if by_function {
+            // Verified after the switch, at the catch-up: a row the
+            // version before wrote since the copy waits for it.
+            report["catchUp"] = json!("the copy");
+            reports.push(report);
+            return Ok(true);
+        }
+        let verified = match Box::pin(worker.verify_live_and_close()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = v
+                    .note_dual_move(tenant, MovePhase::Backfilling, &e.to_string())
+                    .await;
+                return Err(self.fail(e));
+            }
+        };
+        report["verified"] = json!({
+            "rows": verified.rows,
+            "already": verified.already,
+            "spaces": verified.spaces.iter().map(|s| json!({
+                "space": s.space, "rows": s.rows, "content": s.content,
+            })).collect::<Vec<_>>(),
+        });
+        reports.push(report);
+        Ok(true)
+    }
+
+    /// Before the switch, with nothing held: the first catch-up, each
+    /// row's revision, the held constraints checked and the uniques landed.
+    async fn before_switch(
+        &self,
+        m: &Move,
+        overlay: &Value,
+        fills: &[(BackfillStep, ordo_schema::Entity)],
+        reverses: &[(BackfillStep, ordo_schema::Entity)],
+        reports: &mut Vec<Value>,
+    ) -> Result<(), EvolveRefusal> {
+        let (cx, tenant, plan, ctx, actor, target) = (
+            self.cx,
+            self.tenant,
+            self.plan,
+            self.ctx,
+            self.actor,
+            self.target,
+        );
+        let fail = |e| self.fail(e);
         // A function fill's catch-up, once while the version before still
         // writes, so few rows wait for the one after the switch (owner
         // ruling 2026-11-30, ask 1: no write hold). A listed row keeps the
         // tenant on the version before.
         if !fills.is_empty() {
             let caught = Box::pin(catch_up(
-                &target,
+                target,
                 &plan.digest,
                 &plan.to,
-                &fills,
+                fills,
                 ctx,
                 CatchUp::Before,
             ))
@@ -1310,9 +1459,9 @@ pub async fn run(
         }
         // A reverse function reads, at a revert, which rows the new
         // version wrote: each row's revision, recorded before the switch.
-        for (bf, entity) in &reverses {
+        for (bf, entity) in reverses {
             crate::backfill::Backfill {
-                pool: &target,
+                pool: target,
                 step: &plan.digest,
                 version: &plan.to,
                 fill: bf,
@@ -1333,7 +1482,7 @@ pub async fn run(
              `{}` meanwhile",
             plan.to, plan.from
         );
-        sa::check_held(&target, &held_in(&overlay), &m.to, &fix)
+        sa::check_held(target, &held_in(overlay), &m.to, &fix)
             .await
             .map_err(|why| {
                 cx.err(
@@ -1349,8 +1498,8 @@ pub async fn run(
         // its key (`INSERT … ON CONFLICT`) need its index. A check waits for
         // the close.
         land_uniques(
-            &target,
-            &overlay,
+            target,
+            overlay,
             &sa::Sent {
                 actor,
                 op: crate::evolve::OP,
@@ -1362,14 +1511,26 @@ pub async fn run(
         )
         .await
         .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, false))?;
-        // **The hold at the switch** (owner ruling 2026-12-02, ask 5): a
-        // row the version before wrote since the catch-up above is empty,
-        // and the new version must never serve it so. The tenant's writes
-        // wait, the last catch-up fills those rows, the pin moves, and the
-        // writes are released. Bounded by `backfill.switch_hold_max`:
-        // past it, or at a listed row, the writes are released and the
-        // tenant stays on the version before. The only write hold a move
-        // takes; the fill above held none (ask 1).
+        Ok(())
+    }
+
+    /// **The hold at the switch** (owner ruling 2026-12-02, ask 5): a
+    /// row the version before wrote since the catch-up above is empty,
+    /// and the new version must never serve it so. The tenant's writes
+    /// wait, the last catch-up fills those rows, the pin moves, and the
+    /// writes are released. Bounded by `backfill.switch_hold_max`:
+    /// past it, or at a listed row, the writes are released and the
+    /// tenant stays on the version before. The only write hold a move
+    /// takes; the fill above held none (ask 1). The hold is begun here
+    /// and rolled back here on a failure; [`RunMove::switch`] commits it.
+    async fn hold_for_switch(
+        &self,
+        fills: &[(BackfillStep, ordo_schema::Entity)],
+        reports: &mut Vec<Value>,
+    ) -> Result<Option<ordo_exec::TxConn>, EvolveRefusal> {
+        let (cx, tenant, plan, ctx, target) =
+            (self.cx, self.tenant, self.plan, self.ctx, self.target);
+        let fail = |e| self.fail(e);
         let hold = if fills.is_empty() {
             None
         } else {
@@ -1410,7 +1571,7 @@ pub async fn run(
                         false,
                     )
                 })?;
-            let held = match hold_writes(&target, max).await {
+            let held = match hold_writes(target, max).await {
                 Ok(tx) => tx,
                 Err(e)
                     if e.is_lock_timeout()
@@ -1433,10 +1594,10 @@ pub async fn run(
             let caught = tokio::time::timeout(
                 left,
                 Box::pin(catch_up(
-                    &target,
+                    target,
                     &plan.digest,
                     &plan.to,
-                    &fills,
+                    fills,
                     ctx,
                     CatchUp::Held,
                 )),
@@ -1461,6 +1622,19 @@ pub async fn run(
             }
             Some(held)
         };
+        Ok(hold)
+    }
+
+    /// The switch (§2.1 step 5): the grants Y refuses, the pin, the fence,
+    /// then the held writes released, and the move into its soak.
+    async fn switch(
+        &self,
+        m: &mut Move,
+        hold: Option<ordo_exec::TxConn>,
+        soak: u64,
+    ) -> Result<PinChange, EvolveRefusal> {
+        let (cx, tenant, actor, v, target) =
+            (self.cx, self.tenant, self.actor, self.v, self.target);
         // The switch (§2.1 step 5).
         let at = ordo_exec::clock::now_secs();
         let until = at.saturating_add(soak).max(at);
@@ -1471,7 +1645,7 @@ pub async fn run(
             .await
             .map_err(EvolveRefusal::Store)?;
         let change = v.switch_dual_move(tenant, actor, at, until).await?;
-        raise_fence(&target, tenant, change.epoch).await?;
+        raise_fence(target, tenant, change.epoch).await?;
         // Released once the fence names the new pin: a write held under
         // the version before is refused by the fence, and its node writes
         // it again under the new version.
@@ -1483,27 +1657,24 @@ pub async fn run(
         cx.take(tenant).await;
         m.phase = MovePhase::Soaking;
         m.soak_until = until;
-        pinned = Some(change);
-        if soak == 0 {
-            let closed = Box::pin(close_with(cx, tenant, actor, Some(ctx))).await?;
-            return Ok(Moved {
-                statements,
-                backfills: reports,
-                pinned,
-                ..closed
-            });
-        }
+        Ok(change)
     }
-    if m.phase == MovePhase::Soaking && !fills.is_empty() {
-        // The catch-up after the switch: the version before writes no
-        // more, so every row it emptied is computed now and each fill is
-        // verified. A listed row leaves the tenant soaking on the new
-        // version, and the soak does not close while the list holds it.
+
+    /// The catch-up after the switch: the version before writes no
+    /// more, so every row it emptied is computed now and each fill is
+    /// verified. A listed row leaves the tenant soaking on the new
+    /// version, and the soak does not close while the list holds it.
+    async fn catch_up_after(
+        &self,
+        fills: &[(BackfillStep, ordo_schema::Entity)],
+        reports: &mut Vec<Value>,
+    ) -> Result<(), EvolveRefusal> {
+        let (plan, ctx, target) = (self.plan, self.ctx, self.target);
         let caught = Box::pin(catch_up(
-            &target,
+            target,
             &plan.digest,
             &plan.to,
-            &fills,
+            fills,
             ctx,
             CatchUp::After,
         ))
@@ -1514,27 +1685,15 @@ pub async fn run(
                  list holds a row",
                 plan.to
             );
-            let mut err = fail(e);
+            let mut err = self.fail(e);
             if let EvolveRefusal::Run { why, .. } = &mut err {
                 why.push_str(&soaking);
             }
             err
         })?;
         reports.extend(caught);
+        Ok(())
     }
-    Ok(Moved {
-        tenant: tenant.to_string(),
-        from: m.from,
-        to: m.to,
-        phase: m.phase,
-        statements,
-        backfills: reports,
-        pinned,
-        soak_until: m.soak_until,
-        closed: false,
-        orphaned: Vec::new(),
-        together: Vec::new(),
-    })
 }
 
 /// The two versions of a move, compiled.

@@ -6866,31 +6866,11 @@ pub fn map_step(
     to: &[String],
     choices: &Choices,
 ) -> Result<MapParts, Box<Refused>> {
-    let refuse = |class: &'static str, why: String| -> Box<Refused> {
-        Box::new(Refused {
-            change: c.clone(),
-            class,
-            why,
-            run: None,
-        })
-    };
     let old_names = from
         .iter()
         .map(|f| f.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    if !choices.stored {
-        return Err(refuse(
-            "map_needs_stored_plan",
-            format!(
-                "a split, a merge or a type change needs a mapping for each new field, which is a stored \
-                 plan's option. Render it with `ordo evolve --from <version> --to <version> \
-                 --fill {}.{}=<expression over {old_names}>`",
-                e.name, to[0]
-            ),
-        ));
-    }
-    let t = ordo_schema::ddl::q(&e.name);
     // The new fields' mappings read the old fields and every field the
     // two versions share, never another new one.
     let mut over: Vec<ordo_schema::Field> = e
@@ -6900,10 +6880,93 @@ pub fn map_step(
         .cloned()
         .collect();
     over.extend(from.iter().cloned());
-    let mut expand = Vec::new();
-    let mut close = Vec::new();
-    let mut bfs = Vec::new();
+    let cx = MapCx {
+        c,
+        e,
+        from,
+        to,
+        choices,
+        old_names,
+        t: ordo_schema::ddl::q(&e.name),
+        over,
+    };
+    cx.refuse_unstored()?;
+    let mut out = MapOut::default();
     for name in to {
+        cx.map_field(name, &mut out)?;
+    }
+    let (reverse, missing) = cx.reverse_sets()?;
+    cx.refuse_one_way(&missing)?;
+    cx.placeholder_defaults(live, &missing, &mut out.expand)?;
+    let MapOut { expand, close, bfs } = out;
+    let m = MapStep {
+        entity: e.name.clone(),
+        from: from.iter().map(|f| f.name.clone()).collect(),
+        to: to.to_vec(),
+        reverse,
+        one_way: !missing.is_empty(),
+    };
+    Ok((expand, bfs, close, m))
+}
+
+/// What every part of [`map_step`] reads: the change, its entity, the
+/// old fields and the new, the developer's choices, the old fields'
+/// names as a refusal lists them, the quoted table, and the fields the
+/// new fields' mappings read.
+struct MapCx<'a> {
+    c: &'a Change,
+    e: &'a ordo_schema::Entity,
+    from: &'a [ordo_schema::Field],
+    to: &'a [String],
+    choices: &'a Choices,
+    old_names: String,
+    t: String,
+    over: Vec<ordo_schema::Field>,
+}
+
+/// What [`map_step`] gathers over the new fields: the expand, the
+/// `NOT NULL`s that land at the close, and one backfill per new field.
+#[derive(Default)]
+struct MapOut {
+    expand: Vec<String>,
+    close: Vec<String>,
+    bfs: Vec<BackfillStep>,
+}
+
+impl MapCx<'_> {
+    /// A refusal of this split or merge.
+    fn refuse(&self, class: &'static str, why: String) -> Box<Refused> {
+        Box::new(Refused {
+            change: self.c.clone(),
+            class,
+            why,
+            run: None,
+        })
+    }
+
+    /// Without a stored plan (`ordo apply`) it is refused: the mapping is
+    /// a plan option, never guessed.
+    fn refuse_unstored(&self) -> Result<(), Box<Refused>> {
+        let (e, to, old_names) = (self.e, self.to, &self.old_names);
+        if !self.choices.stored {
+            return Err(self.refuse(
+                "map_needs_stored_plan",
+                format!(
+                    "a split, a merge or a type change needs a mapping for each new field, which is a stored \
+                     plan's option. Render it with `ordo evolve --from <version> --to <version> \
+                     --fill {}.{}=<expression over {old_names}>`",
+                    e.name, to[0]
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// One new field: its column added open to nulls, its `NOT NULL` at
+    /// the close when required, and its backfill by the `--fill` given.
+    fn map_field(&self, name: &String, out: &mut MapOut) -> Result<(), Box<Refused>> {
+        let (e, from, to, old_names) = (self.e, self.from, self.to, &self.old_names);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
         let Some(f) = e.field(name) else {
             return Err(refuse(
                 "mapping_invalid",
@@ -6920,7 +6983,7 @@ pub fn map_step(
                 .collect::<Vec<_>>()
                 .join(" + \" \" + ")
         };
-        let Some(fill) = choices.fill_for(&e.name, name) else {
+        let Some(fill) = self.choices.fill_for(&e.name, name) else {
             return Err(refuse(
                 "map_fill_required",
                 format!(
@@ -6936,68 +6999,100 @@ pub fn map_step(
         // build 1's list, cap, handles and `else`. The version before's
         // writes empty it, and the move's catch-up fills it again.
         if let FillMapping::Function { fallback, .. } = &fill.mapping {
-            if f.optional {
-                return Err(refuse(
-                    "map_function_optional",
-                    format!(
-                        "`{}.{name}` is optional, and a backend function's empty answer is \
-                         listed as a failure, never kept. Fill it with an expression over \
-                         {old_names} (`--fill {}.{name}={example}`), or make it required",
-                        e.name, e.name
-                    ),
-                ));
-            }
-            if f.sealed || f.is_content() {
-                return Err(refuse(
-                    "map_function_not_built",
-                    format!(
-                        "`{}.{name}` is sealed or a file: a split's part filled by a function \
-                         is built for plain fields. Fill it with an expression over {old_names}",
-                        e.name
-                    ),
-                ));
-            }
-            let fallback_sql = match fallback {
-                Some(src) => {
-                    let expr = ordo_syntax::parse_expr(src).map_err(|err| {
-                        refuse(
-                            "mapping_invalid",
-                            format!("the fallback `{src}` does not parse: {err}"),
-                        )
-                    })?;
-                    let sql = ordo_schema::check::render_mapping(&e.name, &over, &expr).map_err(
-                        |err| refuse("mapping_invalid", format!("{}: {}", err.code, err.message)),
-                    )?;
-                    Some(stored_sql(f, &sql))
-                }
-                None => None,
-            };
-            let col = f.column();
-            let ty = ordo_schema::ddl::column_ty(f);
-            expand.push(format!(
-                "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {} {ty};\n",
-                ordo_schema::ddl::q(&col)
-            ));
-            close.push(format!(
-                "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL;\n",
-                ordo_schema::ddl::q(&col)
-            ));
-            bfs.push(BackfillStep {
-                code: c.code(),
-                entity: e.name.clone(),
-                field: name.clone(),
-                column: col,
-                column_ty: ty,
-                mapping: fill.mapping.clone(),
-                sql: None,
-                audit: fill.audit,
-                sealing_from: None,
-                kept_plaintext: None,
-                fallback_sql,
-                indexing_from: None,
-            });
-            continue;
+            return self.map_by_function(name, f, fill, fallback, &example, out);
         }
+        self.map_by_expression(name, f, fill, &example, out)
+    }
+
+    /// A new field filled by a backend function: always required, its
+    /// fallback rendered when it has one.
+    fn map_by_function(
+        &self,
+        name: &String,
+        f: &ordo_schema::Field,
+        fill: &Fill,
+        fallback: &Option<String>,
+        example: &str,
+        out: &mut MapOut,
+    ) -> Result<(), Box<Refused>> {
+        let (c, e, t, old_names, over) = (self.c, self.e, &self.t, &self.old_names, &self.over);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
+        if f.optional {
+            return Err(refuse(
+                "map_function_optional",
+                format!(
+                    "`{}.{name}` is optional, and a backend function's empty answer is \
+                     listed as a failure, never kept. Fill it with an expression over \
+                     {old_names} (`--fill {}.{name}={example}`), or make it required",
+                    e.name, e.name
+                ),
+            ));
+        }
+        if f.sealed || f.is_content() {
+            return Err(refuse(
+                "map_function_not_built",
+                format!(
+                    "`{}.{name}` is sealed or a file: a split's part filled by a function \
+                     is built for plain fields. Fill it with an expression over {old_names}",
+                    e.name
+                ),
+            ));
+        }
+        let fallback_sql = match fallback {
+            Some(src) => {
+                let expr = ordo_syntax::parse_expr(src).map_err(|err| {
+                    refuse(
+                        "mapping_invalid",
+                        format!("the fallback `{src}` does not parse: {err}"),
+                    )
+                })?;
+                let sql =
+                    ordo_schema::check::render_mapping(&e.name, over, &expr).map_err(|err| {
+                        refuse("mapping_invalid", format!("{}: {}", err.code, err.message))
+                    })?;
+                Some(stored_sql(f, &sql))
+            }
+            None => None,
+        };
+        let col = f.column();
+        let ty = ordo_schema::ddl::column_ty(f);
+        out.expand.push(format!(
+            "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {} {ty};\n",
+            ordo_schema::ddl::q(&col)
+        ));
+        out.close.push(format!(
+            "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL;\n",
+            ordo_schema::ddl::q(&col)
+        ));
+        out.bfs.push(BackfillStep {
+            code: c.code(),
+            entity: e.name.clone(),
+            field: name.clone(),
+            column: col,
+            column_ty: ty,
+            mapping: fill.mapping.clone(),
+            sql: None,
+            audit: fill.audit,
+            sealing_from: None,
+            kept_plaintext: None,
+            fallback_sql,
+            indexing_from: None,
+        });
+        Ok(())
+    }
+
+    /// A new field filled by an expression over the old fields, checked
+    /// against the field's type.
+    fn map_by_expression(
+        &self,
+        name: &String,
+        f: &ordo_schema::Field,
+        fill: &Fill,
+        example: &str,
+        out: &mut MapOut,
+    ) -> Result<(), Box<Refused>> {
+        let (c, e, t, old_names, over) = (self.c, self.e, &self.t, &self.old_names, &self.over);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
         let FillMapping::Expr(src) = &fill.mapping else {
             return Err(refuse(
                 "map_function_not_built",
@@ -7015,25 +7110,25 @@ pub fn map_step(
                 format!("the mapping `{src}` does not parse: {err}"),
             )
         })?;
-        let sql = ordo_schema::check::render_mapping(&e.name, &over, &expr)
+        let sql = ordo_schema::check::render_mapping(&e.name, over, &expr)
             .map_err(|err| refuse("mapping_invalid", format!("{}: {}", err.code, err.message)))?;
-        if let Some((class, why)) = mapping_fits(&e.name, f, &over, &expr, src, &example) {
+        if let Some((class, why)) = mapping_fits(&e.name, f, over, &expr, src, example) {
             return Err(refuse(class, why));
         }
         let sql = stored_sql(f, &sql);
         let col = f.column();
         let ty = ordo_schema::ddl::column_ty(f);
-        expand.push(format!(
+        out.expand.push(format!(
             "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {} {ty};\n",
             ordo_schema::ddl::q(&col)
         ));
         if !f.optional {
-            close.push(format!(
+            out.close.push(format!(
                 "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL;\n",
                 ordo_schema::ddl::q(&col)
             ));
         }
-        bfs.push(BackfillStep {
+        out.bfs.push(BackfillStep {
             code: c.code(),
             entity: e.name.clone(),
             field: name.clone(),
@@ -7047,15 +7142,38 @@ pub fn map_step(
             fallback_sql: None,
             indexing_from: None,
         });
+        Ok(())
     }
-    // The reverses read the new version's fields.
-    let mut reverse = Vec::new();
-    let mut missing = Vec::new();
-    for old in from {
-        let Some(src) = choices.reverses.get(&(e.name.clone(), old.name.clone())) else {
-            missing.push(old.name.clone());
-            continue;
-        };
+
+    /// The reverses read the new version's fields. Answers each old
+    /// field's reverse, and the old fields with none.
+    fn reverse_sets(&self) -> Result<(Vec<ReverseSet>, Vec<String>), Box<Refused>> {
+        let (e, from) = (self.e, self.from);
+        let mut reverse = Vec::new();
+        let mut missing = Vec::new();
+        for old in from {
+            let Some(src) = self
+                .choices
+                .reverses
+                .get(&(e.name.clone(), old.name.clone()))
+            else {
+                missing.push(old.name.clone());
+                continue;
+            };
+            reverse.push(self.reverse_set(old, src)?);
+        }
+        Ok((reverse, missing))
+    }
+
+    /// One old field's reverse, `src`: by a backend function, or by an
+    /// expression over the new version's fields.
+    fn reverse_set(
+        &self,
+        old: &ordo_schema::Field,
+        src: &String,
+    ) -> Result<ReverseSet, Box<Refused>> {
+        let (e, to) = (self.e, self.to);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
         // A reverse by a backend function (D16: optional): a revert in the
         // soak calls it over the rows the new version wrote, before the pin
         // moves back. No per-write rule, so no SQL.
@@ -7081,14 +7199,13 @@ pub fn map_step(
                     ),
                 ));
             }
-            reverse.push(ReverseSet {
+            return Ok(ReverseSet {
                 field: old.name.clone(),
                 column: old.column(),
                 mapping: src.trim().to_string(),
                 sql: String::new(),
                 required: !old.optional,
             });
-            continue;
         }
         let expr = ordo_syntax::parse_expr(src).map_err(|err| {
             refuse(
@@ -7116,90 +7233,100 @@ pub fn map_step(
             return Err(refuse(class, why.replace("--fill", "--reverse")));
         }
         let sql = stored_sql(old, &sql);
-        reverse.push(ReverseSet {
+        Ok(ReverseSet {
             field: old.name.clone(),
             column: old.column(),
             mapping: src.clone(),
             sql,
             required: !old.optional,
-        });
+        })
     }
-    if !missing.is_empty() && !choices.one_way {
-        let join = if to.len() > 1 {
-            to.join(" + \" \" + ")
-        } else {
-            format!("before({}, \" \")", to[0])
-        };
-        return Err(refuse(
-            "one_way_unconfirmed",
-            format!(
-                "no reverse is given for {}, so a revert in the soak could not give the \
-                 version before its values. Give one: `--reverse {}.{}={join}`, or accept this \
-                 one way change with `--one-way`; revert then requires this or manual \
-                 intervention",
-                missing
-                    .iter()
-                    .map(|m| format!("`{}.{m}`", e.name))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                e.name,
-                missing[0]
-            ),
-        ));
-    }
-    // An old required column the new version's inserts do not name takes
-    // a placeholder its type's zero, only where the reverse sets the real
-    // value in the same write. With no reverse the placeholder would stay,
-    // where the version before can read it as data (a share read by a space
-    // on it, a later rollback), so it is refused by name.
-    for old in from.iter().filter(|o| !o.optional) {
-        let held = live
-            .table(&e.name)
-            .and_then(|lt| lt.columns.get(&old.column()));
-        if !held.is_some_and(|c| !c.nullable && !c.has_default) {
-            continue;
-        }
-        if missing.contains(&old.name) {
-            return Err(refuse(
-                "map_default_required",
+
+    /// An old field with no `--reverse` makes the step one way: refused
+    /// unless `--one-way` accepts it.
+    fn refuse_one_way(&self, missing: &[String]) -> Result<(), Box<Refused>> {
+        let (e, to) = (self.e, self.to);
+        if !missing.is_empty() && !self.choices.one_way {
+            let join = if to.len() > 1 {
+                to.join(" + \" \" + ")
+            } else {
+                format!("before({}, \" \")", to[0])
+            };
+            return Err(self.refuse(
+                "one_way_unconfirmed",
                 format!(
-                    "`{}.{}` is required with no default and has no reverse, so the new \
-                     version's inserts would leave it a value nobody wrote, which the \
-                     version before reads as data. Give a reverse (`--reverse {}.{}=<expression>`), \
-                     or give `{}` a default in a version before this one",
-                    e.name, old.name, e.name, old.name, old.name
+                    "no reverse is given for {}, so a revert in the soak could not give the \
+                     version before its values. Give one: `--reverse {}.{}={join}`, or accept this \
+                     one way change with `--one-way`; revert then requires this or manual \
+                     intervention",
+                    missing
+                        .iter()
+                        .map(|m| format!("`{}.{m}`", e.name))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    e.name,
+                    missing[0]
                 ),
             ));
         }
-        let zero = match ordo_schema::ddl::column_ty(old).as_str() {
-            "text" => "''",
-            "bigint" | "integer" | "smallint" | "numeric" => "0",
-            "boolean" => "false",
-            other => {
+        Ok(())
+    }
+
+    /// An old required column the new version's inserts do not name takes
+    /// a placeholder its type's zero, only where the reverse sets the real
+    /// value in the same write. With no reverse the placeholder would stay,
+    /// where the version before can read it as data (a share read by a space
+    /// on it, a later rollback), so it is refused by name.
+    fn placeholder_defaults(
+        &self,
+        live: &LiveShape,
+        missing: &[String],
+        expand: &mut Vec<String>,
+    ) -> Result<(), Box<Refused>> {
+        let (e, from, t) = (self.e, self.from, &self.t);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
+        for old in from.iter().filter(|o| !o.optional) {
+            let held = live
+                .table(&e.name)
+                .and_then(|lt| lt.columns.get(&old.column()));
+            if !held.is_some_and(|c| !c.nullable && !c.has_default) {
+                continue;
+            }
+            if missing.contains(&old.name) {
                 return Err(refuse(
-                    "map_type_not_built",
+                    "map_default_required",
                     format!(
+                        "`{}.{}` is required with no default and has no reverse, so the new \
+                         version's inserts would leave it a value nobody wrote, which the \
+                         version before reads as data. Give a reverse (`--reverse {}.{}=<expression>`), \
+                         or give `{}` a default in a version before this one",
+                        e.name, old.name, e.name, old.name, old.name
+                    ),
+                ));
+            }
+            let zero = match ordo_schema::ddl::column_ty(old).as_str() {
+                "text" => "''",
+                "bigint" | "integer" | "smallint" | "numeric" => "0",
+                "boolean" => "false",
+                other => {
+                    return Err(refuse(
+                        "map_type_not_built",
+                        format!(
                         "`{}.{}` is a required `{other}` with no default, and the new version's \
-                         inserts do not name it. Give it a default in a version before this \
-                         one, or make it optional there",
+                             inserts do not name it. Give it a default in a version before this \
+                             one, or make it optional there",
                         e.name, old.name
                     ),
-                ))
-            }
-        };
-        expand.push(format!(
-            "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {zero};\n",
-            ordo_schema::ddl::q(&old.column())
-        ));
+                    ))
+                }
+            };
+            expand.push(format!(
+                "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {zero};\n",
+                ordo_schema::ddl::q(&old.column())
+            ));
+        }
+        Ok(())
     }
-    let m = MapStep {
-        entity: e.name.clone(),
-        from: from.iter().map(|f| f.name.clone()).collect(),
-        to: to.to_vec(),
-        reverse,
-        one_way: !missing.is_empty(),
-    };
-    Ok((expand, bfs, close, m))
 }
 
 /// The conversion a mapping from `from` into `to` would be written with,

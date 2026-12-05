@@ -276,7 +276,7 @@ jobs:
     # The default is six hours; the failure shape here is a wait that
     # never ends.
     timeout-minutes: ${{ vars.ORDO_RUNNERS == 'k8s' && 30 || 60 }}
-    # The suite runs as 5 shards at once (`scripts/ci-test-shard.sh`). Each
+    # The suite runs as 7 shards at once (`scripts/ci-test-shard.sh`). Each
     # builds what it runs from the warm `rust-gates` cache, about a minute.
     # Shipping one shared build cost 4.5 min per shard to download (1.74 GB),
     # so it was dropped (owner, 2026-11-01, board task
@@ -285,10 +285,11 @@ jobs:
     # `.config/nextest.toml` caps the deployment-booting files at 4 at once
     # and names the files whose tests take turns.
     #
-    # `rest` and `rest 2` are every crate's test files but ordo-host's, and
+    # `rest`, `rest 2` and `rest 3` are every crate's test files but ordo-host's, and
     # the unit tests that need Postgres (DB_UNIT in scripts/ci-test-shard.sh),
     # split by measured time. `rest` also runs the once-only gates: format,
-    # the doc tests and the inventories (clippy is the job `lint`); `rest 2` the S3 contract. The `host` shards each take a quarter of ordo-host's
+    # the doc tests and the inventories (clippy is the job `lint`); `rest 2` the S3 contract;
+    # `rest 3` none. The `host` shards each take a quarter of ordo-host's
     # test FILES by measured time and build only those files (2026-12-04:
     # split by test, each shard built all of them, 3m19s of its 9m38s),
     # then the files' `connections_*` and timing tests alone, one at a time. fail-fast is off so every shard reports. The load and
@@ -309,10 +310,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `rest` and `rest 2` split the other crates' tests by measured time
-        # (owner ask 2026-12-02: no Rust job over about 12 minutes); the
-        # name `test (rest)` is kept for the required checks.
-        shard: [rest, rest 2, host 1 4, host 2 4, host 3 4, host 4 4]
+        # `rest`, `rest 2` and `rest 3` split the other crates' tests by
+        # measured time (owner ask 2026-12-02: no Rust job over about 12
+        # minutes; a third shard 2026-12-05, so the host shards set the
+        # round). The names `test (rest)` and `test (rest 2)` are kept for
+        # the required checks.
+        shard: [rest, rest 2, rest 3, host 1 4, host 2 4, host 3 4, host 4 4]
 
     # The conformance harness executes planned SQL against a real server.
     # A run without one would silently degrade to compile-only coverage,
@@ -478,7 +481,7 @@ jobs:
         # run stops at the first failure, and everything after it goes
         # unreported. That hid all of ordo-exec, ordo-host and the corpus
         # behind one ordo-cli failure.
-        run: bash scripts/ci-test-shard.sh ${{ matrix.shard == 'rest' && 'rest 1 2' || matrix.shard == 'rest 2' && 'rest 2 2' || matrix.shard }}
+        run: bash scripts/ci-test-shard.sh ${{ matrix.shard == 'rest' && 'rest 1 3' || matrix.shard == 'rest 2' && 'rest 2 3' || matrix.shard == 'rest 3' && 'rest 3 3' || matrix.shard }}
 
       # nextest runs no doc tests. They need no database.
       - name: Doc tests

@@ -2944,21 +2944,31 @@ impl<'a> Backfill<'a> {
                 already: true,
             });
         }
-        let fail = |row: Option<String>, why: String| BackfillRefusal::Verify {
+        self.verify_copies().await?;
+        // No row left null. A sealed backfill leaves a null plaintext null.
+        let plain = self.plain_col();
+        let sealed_src = self.sealed_col();
+        self.verify_filled(&plain).await?;
+        let got = self.verify_hashes(&plain, &sealed_src).await?;
+        self.verify_recorded(&got, live).await?;
+        self.record_verified(&p, &got).await
+    }
+
+    /// A verify refusal of this backfill, at `row` when one is named.
+    fn verify_fail(&self, row: Option<String>, why: String) -> BackfillRefusal {
+        BackfillRefusal::Verify {
             entity: self.fill.entity.clone(),
             field: self.fill.field.clone(),
             row,
             why,
-        };
-        let first = |rows: Vec<ordo_exec::TextRow>| {
-            rows.first().map(|r| {
-                format!(
-                    "{}/{}",
-                    r.first().cloned().flatten().unwrap_or_default(),
-                    r.get(1).cloned().flatten().unwrap_or_default()
-                )
-            })
-        };
+        }
+    }
+
+    /// The copies of an entity rename, split, move or merge: each row
+    /// holds what the other shape holds.
+    async fn verify_copies(&self) -> Result<(), BackfillRefusal> {
+        let fail = |row: Option<String>, why: String| self.verify_fail(row, why);
+        let first = first_row;
         // An entity rename's copy: both tables hold the same rows, each
         // with the same columns. Writes during the copy kept both current.
         if let Some(from) = self.fill.copy_from() {
@@ -3055,10 +3065,15 @@ impl<'a> Backfill<'a> {
                 ));
             }
         }
-        // No row left null. A sealed backfill leaves a null plaintext null.
-        let plain = self.plain_col();
-        let sealed_src = self.sealed_col();
-        let unfilled = match (&plain, self.fill.code, &self.fill.sql) {
+        Ok(())
+    }
+
+    /// No row left null, and a new column filled by an expression holds
+    /// the mapping on every row.
+    async fn verify_filled(&self, plain: &Option<String>) -> Result<(), BackfillRefusal> {
+        let fail = |row: Option<String>, why: String| self.verify_fail(row, why);
+        let first = first_row;
+        let unfilled = match (plain, self.fill.code, &self.fill.sql) {
             (Some(p), _, _) => format!("{} IS NULL AND {p} IS NOT NULL", self.col()),
             // A split's or a merge's new field (B12) may be optional, and a
             // row its mapping does not parse stays null: only a row the
@@ -3109,11 +3124,19 @@ impl<'a> Backfill<'a> {
                 ));
             }
         }
-        // Each space's count and content hash, recomputed over the table
-        // in `($space, id)` pages.
-        // A sealed backfill also opens every value, in memory, and compares
-        // it with the row's plaintext: a value written after its chunk, or a
-        // seal at the wrong row, fails here.
+        Ok(())
+    }
+
+    /// Each space's count and content hash, recomputed over the table
+    /// in `($space, id)` pages.
+    /// A sealed backfill also opens every value, in memory, and compares
+    /// it with the row's plaintext: a value written after its chunk, or a
+    /// seal at the wrong row, fails here.
+    async fn verify_hashes(
+        &self,
+        plain: &Option<String>,
+        sealed_src: &Option<String>,
+    ) -> Result<BTreeMap<String, (i64, [u8; 32])>, BackfillRefusal> {
         let mut got: BTreeMap<String, (i64, [u8; 32])> = BTreeMap::new();
         let mut cursor: Option<(String, String)> = None;
         let mut lease: Option<(String, ordo_crypto::KeyLease)> = None;
@@ -3135,71 +3158,12 @@ impl<'a> Backfill<'a> {
                 ))
                 .await?;
             if plain.is_some() {
-                for r in &page {
-                    let (Some(s), Some(id)) =
-                        (r.first().cloned().flatten(), r.get(1).cloned().flatten())
-                    else {
-                        continue;
-                    };
-                    let sealed = r.get(2).cloned().flatten();
-                    let text = r.get(3).cloned().flatten();
-                    let opened = match &sealed {
-                        None => None,
-                        Some(hexed) => {
-                            if lease.as_ref().is_none_or(|(x, _)| *x != s) {
-                                lease = Some((s.clone(), self.lease(&s)?));
-                            }
-                            let (_, l) = lease.as_ref().expect("taken just above");
-                            let bytes = unhex(hexed.strip_prefix("\\x").unwrap_or(hexed));
-                            let keys = self.keys.as_ref().expect("a lease was taken");
-                            let open = keys
-                                .open_at(
-                                    l,
-                                    &self.fill.entity,
-                                    &self.fill.field,
-                                    ordo_crypto::Anchor::Row(&id),
-                                    &bytes,
-                                )
-                                .map_err(|e| {
-                                    fail(Some(format!("{s}/{id}")), format!("does not open: {e}"))
-                                })?;
-                            Some(String::from_utf8_lossy(&open).into_owned())
-                        }
-                    };
-                    if opened != text {
-                        return Err(fail(
-                            Some(format!("{s}/{id}")),
-                            "holds a sealed value other than the row's plaintext: it changed \
-                             after its chunk"
-                                .into(),
-                        ));
-                    }
-                }
+                self.verify_seals(&page, &mut lease)?;
             }
             // A blind-index backfill (B8) computes every row's index again
             // from its sealed value and compares.
             if sealed_src.is_some() {
-                for r in &page {
-                    let (Some(s), Some(id)) =
-                        (r.first().cloned().flatten(), r.get(1).cloned().flatten())
-                    else {
-                        continue;
-                    };
-                    if lease.as_ref().is_none_or(|(x, _)| *x != s) {
-                        lease = Some((s.clone(), self.lease(&s)?));
-                    }
-                    let (_, l) = lease.as_ref().expect("taken just above");
-                    let want = self.index_of(l, &s, &id, r.get(3).cloned().flatten().as_deref())?;
-                    let held = r.get(2).cloned().flatten().unwrap_or_default();
-                    if held.strip_prefix("\\x").unwrap_or(&held) != hex(&want) {
-                        return Err(fail(
-                            Some(format!("{s}/{id}")),
-                            "holds a blind index other than its sealed value's: the value \
-                             changed after its chunk"
-                                .into(),
-                        ));
-                    }
-                }
+                self.verify_indexes(&page, &mut lease)?;
             }
             if page.is_empty() {
                 break;
@@ -3217,6 +3181,98 @@ impl<'a> Backfill<'a> {
                 cursor = Some((s, id));
             }
         }
+        Ok(got)
+    }
+
+    /// A page of a sealed backfill: every sealed value opens to its row's
+    /// plaintext.
+    fn verify_seals(
+        &self,
+        page: &[ordo_exec::TextRow],
+        lease: &mut Option<(String, ordo_crypto::KeyLease)>,
+    ) -> Result<(), BackfillRefusal> {
+        let fail = |row: Option<String>, why: String| self.verify_fail(row, why);
+        for r in page {
+            let (Some(s), Some(id)) = (r.first().cloned().flatten(), r.get(1).cloned().flatten())
+            else {
+                continue;
+            };
+            let sealed = r.get(2).cloned().flatten();
+            let text = r.get(3).cloned().flatten();
+            let opened = match &sealed {
+                None => None,
+                Some(hexed) => {
+                    if lease.as_ref().is_none_or(|(x, _)| *x != s) {
+                        *lease = Some((s.clone(), self.lease(&s)?));
+                    }
+                    let (_, l) = lease.as_ref().expect("taken just above");
+                    let bytes = unhex(hexed.strip_prefix("\\x").unwrap_or(hexed));
+                    let keys = self.keys.as_ref().expect("a lease was taken");
+                    let open = keys
+                        .open_at(
+                            l,
+                            &self.fill.entity,
+                            &self.fill.field,
+                            ordo_crypto::Anchor::Row(&id),
+                            &bytes,
+                        )
+                        .map_err(|e| {
+                            fail(Some(format!("{s}/{id}")), format!("does not open: {e}"))
+                        })?;
+                    Some(String::from_utf8_lossy(&open).into_owned())
+                }
+            };
+            if opened != text {
+                return Err(fail(
+                    Some(format!("{s}/{id}")),
+                    "holds a sealed value other than the row's plaintext: it changed \
+                     after its chunk"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A page of a blind-index backfill: every row's index is computed
+    /// again from its sealed value and compared.
+    fn verify_indexes(
+        &self,
+        page: &[ordo_exec::TextRow],
+        lease: &mut Option<(String, ordo_crypto::KeyLease)>,
+    ) -> Result<(), BackfillRefusal> {
+        let fail = |row: Option<String>, why: String| self.verify_fail(row, why);
+        for r in page {
+            let (Some(s), Some(id)) = (r.first().cloned().flatten(), r.get(1).cloned().flatten())
+            else {
+                continue;
+            };
+            if lease.as_ref().is_none_or(|(x, _)| *x != s) {
+                *lease = Some((s.clone(), self.lease(&s)?));
+            }
+            let (_, l) = lease.as_ref().expect("taken just above");
+            let want = self.index_of(l, &s, &id, r.get(3).cloned().flatten().as_deref())?;
+            let held = r.get(2).cloned().flatten().unwrap_or_default();
+            if held.strip_prefix("\\x").unwrap_or(&held) != hex(&want) {
+                return Err(fail(
+                    Some(format!("{s}/{id}")),
+                    "holds a blind index other than its sealed value's: the value \
+                     changed after its chunk"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Each space's count and hash against what the backfill recorded,
+    /// unless the tenant kept writing (`live`).
+    async fn verify_recorded(
+        &self,
+        got: &BTreeMap<String, (i64, [u8; 32])>,
+        live: bool,
+    ) -> Result<(), BackfillRefusal> {
+        let fail = |row: Option<String>, why: String| self.verify_fail(row, why);
         let held = self
             .pool
             .rows(&format!(
@@ -3270,6 +3326,16 @@ impl<'a> Backfill<'a> {
                 format!("in space `{s}` lost every row the backfill filled"),
             ));
         }
+        Ok(())
+    }
+
+    /// The record, and `done`, in one transaction: begun, committed or
+    /// rolled back here.
+    async fn record_verified(
+        &self,
+        p: &Progress,
+        got: &BTreeMap<String, (i64, [u8; 32])>,
+    ) -> Result<Verified, BackfillRefusal> {
         // The record, and `done`, in one transaction.
         let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
         let state = tx
@@ -3292,7 +3358,7 @@ impl<'a> Backfill<'a> {
             });
         }
         let mut spaces = Vec::new();
-        for (s, (n, h)) in &got {
+        for (s, (n, h)) in got {
             if self.fill.audit == BackfillAudit::Summarised {
                 let group = CommandGroup {
                     correlation: ordo_secevent::correlation::mint(),
@@ -3337,6 +3403,17 @@ impl<'a> Backfill<'a> {
             already: false,
         })
     }
+}
+
+/// The first row's space and id, as a verify refusal names it.
+fn first_row(rows: Vec<ordo_exec::TextRow>) -> Option<String> {
+    rows.first().map(|r| {
+        format!(
+            "{}/{}",
+            r.first().cloned().flatten().unwrap_or_default(),
+            r.get(1).cloned().flatten().unwrap_or_default()
+        )
+    })
 }
 
 /// What verify found, per space.

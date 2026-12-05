@@ -4087,6 +4087,92 @@ pub fn triage_counted(
 ) -> Result<Triaged, String> {
     // The columns this apply brings into existence, `(entity, column)`.
     // A constraint over only these constrains no existing data.
+    let arriving = arriving_columns(schema, assessed, choices);
+    // The sealed fields whose blind index a stored step computes (B8) or
+    // computes again (B10): a `unique` they gain lands at that backfill's
+    // end, over the indexes it computed (C1 over blind indexes).
+    let indexing = indexed_by_backfill(schema, live, assessed, choices);
+    let cx = TriageCx {
+        schema,
+        live,
+        choices,
+        version,
+        arriving: &arriving,
+        indexing: &indexing,
+    };
+    let mut out = TriageOut::default();
+    for a in assessed {
+        triage_change(&cx, a, rows, &mut out)?;
+    }
+    let TriageOut {
+        mut steps,
+        refused,
+        mut backfills,
+        mut after,
+        maps,
+    } = out;
+    // An entity rename's copy runs first: a part split off the renamed
+    // entity links to its new table, so its rows need theirs there.
+    backfills.sort_by_key(|b| b.copy_from().is_none());
+    let held = hold_to_close(
+        schema, assessed, choices, &backfills, &mut steps, &mut after,
+    );
+    steps.sort_by_key(|s| s.phase);
+    after.sort_by_key(|s| s.phase);
+    Ok(Triaged {
+        steps,
+        refused,
+        backfills,
+        after,
+        held,
+        maps,
+    })
+}
+
+/// What every change's triage reads: the program, the live shape, the
+/// developer's choices, the version, and the two sets worked out first.
+struct TriageCx<'a> {
+    schema: &'a Schema,
+    live: &'a LiveShape,
+    choices: &'a Choices,
+    version: &'a str,
+    arriving: &'a BTreeSet<(String, String)>,
+    indexing: &'a BTreeSet<(String, String)>,
+}
+
+/// What the triage gathers, change by change, before the close is held.
+#[derive(Default)]
+struct TriageOut {
+    steps: Vec<Step>,
+    refused: Vec<Refused>,
+    backfills: Vec<BackfillStep>,
+    after: Vec<Step>,
+    maps: Vec<MapStep>,
+}
+
+/// A schema error as the triage reports it.
+fn ddl_err(x: ordo_schema::SchemaError) -> String {
+    format!("{}: {}", x.code, x.message)
+}
+
+/// One statement of change `c` on `e`, in the alter phase.
+fn alter_step(c: &Change, e: &ordo_schema::Entity, sql: String) -> Step {
+    Step {
+        code: c.code(),
+        phase: Phase::Alter,
+        sql,
+        index: None,
+        constraint: None,
+        table: e.name.clone(),
+    }
+}
+
+/// The columns this apply brings into existence, `(entity, column)`.
+fn arriving_columns(
+    schema: &Schema,
+    assessed: &[Assessed],
+    choices: &Choices,
+) -> BTreeSet<(String, String)> {
     let mut arriving: BTreeSet<(String, String)> = BTreeSet::new();
     for a in assessed {
         match &a.change {
@@ -4144,476 +4230,620 @@ pub fn triage_counted(
             _ => {}
         }
     }
-    // The sealed fields whose blind index a stored step computes (B8) or
-    // computes again (B10): a `unique` they gain lands at that backfill's
-    // end, over the indexes it computed (C1 over blind indexes).
-    let indexing = indexed_by_backfill(schema, live, assessed, choices);
-    let mut steps = Vec::new();
-    let mut refused = Vec::new();
-    let mut backfills = Vec::new();
-    let mut after = Vec::new();
-    let mut maps = Vec::new();
-    let ddl_err = |x: ordo_schema::SchemaError| format!("{}: {}", x.code, x.message);
+    arriving
+}
 
-    for a in assessed {
-        let c = &a.change;
-        if !a.refused.is_empty() {
-            refused.push(Refused {
-                change: c.clone(),
-                class: "plan_refused",
-                why: a.refused.join("; "),
-                run: None,
-            });
-            continue;
+/// The statements, or the refusal, for one assessed change.
+fn triage_change(
+    cx: &TriageCx,
+    a: &Assessed,
+    rows: &BTreeMap<String, i64>,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let (schema, live, choices, version) = (cx.schema, cx.live, cx.choices, cx.version);
+    let c = &a.change;
+    if !a.refused.is_empty() {
+        out.refused.push(Refused {
+            change: c.clone(),
+            class: "plan_refused",
+            why: a.refused.join("; "),
+            run: None,
+        });
+        return Ok(());
+    }
+    let Some(e) = schema.native(c.entity()) else {
+        // A drop names an entity the program no longer declares. It is
+        // refused by class; nothing here needs its declaration.
+        out.refused.push(not_built(c));
+        return Ok(());
+    };
+    // Rows in the live table. A table this apply creates holds none.
+    let live_rows = if live.table(&e.name).is_some() {
+        rows.get(&e.name).copied().unwrap_or(0)
+    } else {
+        0
+    };
+    let alter = |sql: String| alter_step(c, e, sql);
+    match c {
+        Change::AddEntity { .. } => add_entity_steps(schema, c, e, out)?,
+        Change::AddOptionalField { field, .. } | Change::AddConstantField { field, .. } => {
+            add_field_steps(c, e, field, live_rows, out)?
         }
-        let Some(e) = schema.native(c.entity()) else {
-            // A drop names an entity the program no longer declares. It is
-            // refused by class; nothing here needs its declaration.
-            refused.push(not_built(c));
-            continue;
-        };
-        // Rows in the live table. A table this apply creates holds none.
-        let live_rows = if live.table(&e.name).is_some() {
-            rows.get(&e.name).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        let alter = |sql: String| Step {
+        Change::AddIndex { object, .. } => add_index_step(c, e, object, out)?,
+        Change::DropIndex { object, .. } => out.refused.push(drop_index_refused(c, object)),
+        // Folded into the backfill's end that computes its indexes.
+        Change::AddUnique { field, .. }
+            if cx.indexing.contains(&(e.name.clone(), field.clone())) => {}
+        Change::AddUnique { field, column, .. } => {
+            add_unique_steps(cx, c, e, field, column, live_rows, out)?
+        }
+        Change::AddCompositeUnique { key, .. } => {
+            add_composite_unique_steps(cx, c, e, key, live_rows, out)?
+        }
+        Change::AddEnum { field, object, .. } => add_enum_steps(c, e, field, object, out)?,
+        Change::AddForeignKey { field, object, .. } => {
+            add_foreign_key_steps(schema, c, e, field, object, out)?
+        }
+        Change::ChangeType {
+            field,
+            live,
+            declared,
+            ..
+        } if json_conversion(live, declared).is_some() => {
+            let way = json_conversion(live, declared).expect("matched just above");
+            out.steps
+                .extend(json_conversion_steps(e, field, way)?.into_iter().map(alter));
+        }
+        Change::ChangePlaces { field, .. } => places_change(c, e, field, choices, version, out)?,
+        Change::RenameField { from, field, .. } if choices.renames_backfill => {
+            rename_backfill_change(c, e, live, from, field, version, out)
+        }
+        Change::RenameField { from, field, .. } => {
+            out.steps.extend(
+                rename_field_steps(e, live, from, field, version)?
+                    .into_iter()
+                    .map(alter),
+            );
+        }
+        Change::MapFields { from, to, .. } => map_fields_change(c, e, live, from, to, choices, out),
+        Change::RenameEntity { from, .. } => take_entity_parts(
+            rename_entity_steps(c, schema, e, live, from, version, choices),
+            out,
+        ),
+        Change::SplitEntity { from, fields, .. } => take_entity_parts(
+            split_entity_steps(c, schema, e, from, fields, version, choices),
+            out,
+        ),
+        Change::MoveFields {
+            fields,
+            merge,
+            source,
+            ..
+        } => take_entity_parts(
+            move_steps(c, schema, e, live, source, fields, *merge, version, choices),
+            out,
+        ),
+        Change::AddCheck { object, .. } => add_check_steps(c, e, object, out)?,
+        // A required field a stored plan fills (10b): expand with the
+        // column nullable, backfill, then `SET NOT NULL` once verified.
+        Change::AddRequiredField { field, .. } | Change::RequireField { field, .. }
+            if choices.fill_for(&e.name, field).is_some() =>
+        {
+            fill_change(c, e, field, choices, out)
+        }
+        // A field that becomes sealed, in a stored plan (increment 13):
+        // expand with a `bytea` beside the plaintext, seal every row
+        // through the worker, then drop the plaintext once it verifies
+        // (D9). No plaintext dual write.
+        Change::SealField { field, .. } if choices.stored => {
+            let keep = choices.keeps_plaintext(&e.name, field);
+            take_seal_step(c, e, seal_step(c, e, live, field, version, keep), out)
+        }
+        // A sealed field that gains its blind index, in a stored plan
+        // (B8, increment 13): expand the index column open to nulls,
+        // compute every row's index through the worker, then make it
+        // required once it verifies.
+        Change::IndexSealedField { field, .. } if choices.stored => {
+            take_seal_step(c, e, index_step(c, e, live, field, version), out)
+        }
+        // B10 in a stored plan (increment 13): every row's blind index
+        // is computed again under the new normalization.
+        Change::Normalize { field, from, .. } if choices.stored && reindexes(e, live, field) => {
+            take_seal_step(
+                c,
+                e,
+                reindex_step(c, e, field, version, from.as_deref()),
+                out,
+            )
+        }
+        // No blind index is stored under the old normalization (a field
+        // with none, or one a B8 in this step computes under the new):
+        // nothing to compute again.
+        Change::Normalize { field, .. } if !reindexes(e, live, field) => {}
+        Change::Normalize { entity, field, .. } => out
+            .refused
+            .push(reindex_needs_stored_plan(c, entity, field)),
+        Change::IndexSealedField { entity, field } => {
+            out.refused.push(index_needs_stored_plan(c, entity, field))
+        }
+        Change::SealField { entity, field } => {
+            out.refused.push(seal_needs_stored_plan(c, entity, field))
+        }
+        _ => out.refused.push(not_built(c)),
+    }
+    Ok(())
+}
+
+/// A brand-new table: its constraints ride inline, in the transaction.
+fn add_entity_steps(
+    schema: &Schema,
+    c: &Change,
+    e: &ordo_schema::Entity,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let alter = |sql: String| alter_step(c, e, sql);
+    let steps = &mut out.steps;
+    // A brand-new table: its constraints ride inline, in the
+    // transaction. Nothing exists to scan or to lock out.
+    steps.push(Step {
+        code: c.code(),
+        phase: Phase::Table,
+        sql: ordo_schema::ddl::create_table(e).map_err(ddl_err)?,
+        index: None,
+        constraint: None,
+        table: e.name.clone(),
+    });
+    for f in &e.fields {
+        steps.extend(ordo_schema::ddl::foreign_key(schema, e, f).map(alter));
+        steps.extend(ordo_schema::ddl::unique(e, f).map(alter));
+    }
+    for key in &e.unique_keys {
+        steps.extend(
+            ordo_schema::ddl::composite_unique(e, key)
+                .map_err(ddl_err)?
+                .map(alter),
+        );
+    }
+    // Plain `CREATE INDEX`, inside the transaction: the table
+    // is new and empty, so there is no write to avoid blocking
+    // and no invalid-index window to surface.
+    for key in &e.all_indexes() {
+        steps.extend(
+            ordo_schema::ddl::index(e, key, false)
+                .map_err(ddl_err)?
+                .map(alter),
+        );
+    }
+    Ok(())
+}
+
+/// An optional or constant field added to `e`, or its refusal when its
+/// blind index cannot land on the rows already there.
+fn add_field_steps(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    field: &str,
+    live_rows: i64,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let alter = |sql: String| alter_step(c, e, sql);
+    let Some(f) = e.field(field) else {
+        return Err(format!("`{}.{field}` is not declared", e.name));
+    };
+    if f.indexed && live_rows > 0 {
+        out.refused.push(Refused {
+            change: c.clone(),
+            class: "blind_index_backfill_required",
+            why: format!(
+                "`{}` is `bytea NOT NULL` with no default (a null HMACs the null \
+                 sentinel), so it cannot land on the {live_rows} row(s) `{}` \
+                 holds without a digest for every one of them under every \
+                 space's key (§7.3). Increment 4 builds that backfill.",
+                f.index_column(),
+                e.name
+            ),
+            run: None,
+        });
+        return Ok(());
+    }
+    out.steps.extend(
+        ordo_schema::ddl::add_column(e, f)
+            .map_err(ddl_err)?
+            .into_iter()
+            .map(alter),
+    );
+    Ok(())
+}
+
+/// A declared index, built concurrently.
+fn add_index_step(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    object: &str,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let key = e
+        .all_indexes()
+        .into_iter()
+        .find(|k| ordo_schema::diff::index_name(&e.name, k) == *object)
+        .ok_or_else(|| format!("`{object}` is not an index `{}` declares", e.name))?;
+    if let Some(sql) = ordo_schema::ddl::index(e, &key, true).map_err(ddl_err)? {
+        out.steps.push(Step {
             code: c.code(),
-            phase: Phase::Alter,
+            phase: Phase::ConcurrentIndex,
             sql,
-            index: None,
+            index: Some(object.to_string()),
             constraint: None,
             table: e.name.clone(),
-        };
-        match c {
-            Change::AddEntity { .. } => {
-                // A brand-new table: its constraints ride inline, in the
-                // transaction. Nothing exists to scan or to lock out.
-                steps.push(Step {
+        });
+    }
+    Ok(())
+}
+
+/// A dropped index waits for the artifact that no longer declares it.
+fn drop_index_refused(c: &Change, object: &str) -> Refused {
+    Refused {
+        change: c.clone(),
+        class: "artifact_first",
+        why: "the SERVING artifact still declares this index, and the gate compares \
+              index definitions: dropping it now makes the serving artifact drift \
+              on its next load (§8.1). Activate the artifact that no longer declares \
+              it, then drop it."
+            .into(),
+        run: Some(format!(
+            "DROP INDEX CONCURRENTLY {};",
+            ordo_schema::ddl::q(object)
+        )),
+    }
+}
+
+/// A unique on one field.
+fn add_unique_steps(
+    cx: &TriageCx,
+    c: &Change,
+    e: &ordo_schema::Entity,
+    field: &str,
+    column: &String,
+    live_rows: i64,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let Some(f) = e.field(field) else {
+        return Err(format!("`{}.{field}` is not declared", e.name));
+    };
+    let sql = ordo_schema::ddl::unique(e, f).unwrap_or_default();
+    constraint(
+        c,
+        e,
+        std::slice::from_ref(column),
+        live_rows,
+        cx.arriving,
+        sql,
+        &mut out.steps,
+        &mut out.refused,
+    );
+    Ok(())
+}
+
+/// A unique over several fields.
+fn add_composite_unique_steps(
+    cx: &TriageCx,
+    c: &Change,
+    e: &ordo_schema::Entity,
+    key: &[String],
+    live_rows: i64,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let cols = resolve_columns(cx.schema, &e.name, key);
+    let sql = ordo_schema::ddl::composite_unique(e, key)
+        .map_err(ddl_err)?
+        .unwrap_or_default();
+    constraint(
+        c,
+        e,
+        &cols,
+        live_rows,
+        cx.arriving,
+        sql,
+        &mut out.steps,
+        &mut out.refused,
+    );
+    Ok(())
+}
+
+/// A value set, added not valid and then validated.
+fn add_enum_steps(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    field: &str,
+    object: &str,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let Some(f) = e.field(field) else {
+        return Err(format!("`{}.{field}` is not declared", e.name));
+    };
+    let clause = ordo_schema::ddl::enum_constraint(e, f).unwrap_or_default();
+    let sql = format!(
+        "ALTER TABLE {} ADD {clause};\n",
+        ordo_schema::ddl::q(&e.name)
+    );
+    out.steps
+        .extend(not_valid_then_validate(c, e, object, &sql));
+    Ok(())
+}
+
+/// A reference, added not valid and then validated.
+fn add_foreign_key_steps(
+    schema: &Schema,
+    c: &Change,
+    e: &ordo_schema::Entity,
+    field: &str,
+    object: &str,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let Some(f) = e.field(field) else {
+        return Err(format!("`{}.{field}` is not declared", e.name));
+    };
+    let sql = ordo_schema::ddl::foreign_key(schema, e, f).unwrap_or_default();
+    out.steps
+        .extend(not_valid_then_validate(c, e, object, &sql));
+    Ok(())
+}
+
+/// A change of places: its statements, or a refusal until the developer
+/// states how.
+fn places_change(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    field: &str,
+    choices: &Choices,
+    version: &str,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let alter = |sql: String| alter_step(c, e, sql);
+    match choices.places_for(&e.name, field) {
+        None => out.refused.push(Refused {
+            change: c.clone(),
+            class: "places_choice_required",
+            why: places_unstated(c),
+            run: None,
+        }),
+        Some(choice) => {
+            out.steps
+                .extend(places_steps(c, e, choice, version)?.into_iter().map(alter));
+        }
+    }
+    Ok(())
+}
+
+/// A field rename copied by a backfill.
+fn rename_backfill_change(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    live: &LiveShape,
+    from: &str,
+    field: &str,
+    version: &str,
+    out: &mut TriageOut,
+) {
+    let alter = |sql: String| alter_step(c, e, sql);
+    match rename_backfill(c, e, live, from, field, version) {
+        Err(r) => out.refused.push(*r),
+        Ok((expand, b, close)) => {
+            out.steps.extend(expand.into_iter().map(alter));
+            if let Some(sql) = close {
+                out.after.push(Step {
                     code: c.code(),
-                    phase: Phase::Table,
-                    sql: ordo_schema::ddl::create_table(e).map_err(ddl_err)?,
+                    phase: Phase::Alter,
+                    sql,
                     index: None,
                     constraint: None,
                     table: e.name.clone(),
                 });
-                for f in &e.fields {
-                    steps.extend(ordo_schema::ddl::foreign_key(schema, e, f).map(alter));
-                    steps.extend(ordo_schema::ddl::unique(e, f).map(alter));
-                }
-                for key in &e.unique_keys {
-                    steps.extend(
-                        ordo_schema::ddl::composite_unique(e, key)
-                            .map_err(ddl_err)?
-                            .map(alter),
-                    );
-                }
-                // Plain `CREATE INDEX`, inside the transaction: the table
-                // is new and empty, so there is no write to avoid blocking
-                // and no invalid-index window to surface.
-                for key in &e.all_indexes() {
-                    steps.extend(
-                        ordo_schema::ddl::index(e, key, false)
-                            .map_err(ddl_err)?
-                            .map(alter),
-                    );
-                }
             }
-            Change::AddOptionalField { field, .. } | Change::AddConstantField { field, .. } => {
-                let Some(f) = e.field(field) else {
-                    return Err(format!("`{}.{field}` is not declared", e.name));
-                };
-                if f.indexed && live_rows > 0 {
-                    refused.push(Refused {
-                        change: c.clone(),
-                        class: "blind_index_backfill_required",
-                        why: format!(
-                            "`{}` is `bytea NOT NULL` with no default (a null HMACs the null \
-                             sentinel), so it cannot land on the {live_rows} row(s) `{}` \
-                             holds without a digest for every one of them under every \
-                             space's key (§7.3). Increment 4 builds that backfill.",
-                            f.index_column(),
-                            e.name
-                        ),
-                        run: None,
-                    });
-                    continue;
-                }
-                steps.extend(
-                    ordo_schema::ddl::add_column(e, f)
-                        .map_err(ddl_err)?
-                        .into_iter()
-                        .map(alter),
-                );
-            }
-            Change::AddIndex { object, .. } => {
-                let key = e
-                    .all_indexes()
-                    .into_iter()
-                    .find(|k| ordo_schema::diff::index_name(&e.name, k) == *object)
-                    .ok_or_else(|| format!("`{object}` is not an index `{}` declares", e.name))?;
-                if let Some(sql) = ordo_schema::ddl::index(e, &key, true).map_err(ddl_err)? {
-                    steps.push(Step {
-                        code: c.code(),
-                        phase: Phase::ConcurrentIndex,
-                        sql,
-                        index: Some(object.clone()),
-                        constraint: None,
-                        table: e.name.clone(),
-                    });
-                }
-            }
-            Change::DropIndex { object, .. } => refused.push(Refused {
-                change: c.clone(),
-                class: "artifact_first",
-                why: "the SERVING artifact still declares this index, and the gate compares \
-                      index definitions: dropping it now makes the serving artifact drift \
-                      on its next load (§8.1). Activate the artifact that no longer declares \
-                      it, then drop it."
-                    .into(),
-                run: Some(format!(
-                    "DROP INDEX CONCURRENTLY {};",
-                    ordo_schema::ddl::q(object)
-                )),
-            }),
-            // Folded into the backfill's end that computes its indexes.
-            Change::AddUnique { field, .. }
-                if indexing.contains(&(e.name.clone(), field.clone())) => {}
-            Change::AddUnique { field, column, .. } => {
-                let Some(f) = e.field(field) else {
-                    return Err(format!("`{}.{field}` is not declared", e.name));
-                };
-                let sql = ordo_schema::ddl::unique(e, f).unwrap_or_default();
-                constraint(
-                    c,
-                    e,
-                    std::slice::from_ref(column),
-                    live_rows,
-                    &arriving,
-                    sql,
-                    &mut steps,
-                    &mut refused,
-                );
-            }
-            Change::AddCompositeUnique { key, .. } => {
-                let cols = resolve_columns(schema, &e.name, key);
-                let sql = ordo_schema::ddl::composite_unique(e, key)
-                    .map_err(ddl_err)?
-                    .unwrap_or_default();
-                constraint(
-                    c,
-                    e,
-                    &cols,
-                    live_rows,
-                    &arriving,
-                    sql,
-                    &mut steps,
-                    &mut refused,
-                );
-            }
-            Change::AddEnum { field, object, .. } => {
-                let Some(f) = e.field(field) else {
-                    return Err(format!("`{}.{field}` is not declared", e.name));
-                };
-                let clause = ordo_schema::ddl::enum_constraint(e, f).unwrap_or_default();
-                let sql = format!(
-                    "ALTER TABLE {} ADD {clause};\n",
-                    ordo_schema::ddl::q(&e.name)
-                );
-                steps.extend(not_valid_then_validate(c, e, object, &sql));
-            }
-            Change::AddForeignKey { field, object, .. } => {
-                let Some(f) = e.field(field) else {
-                    return Err(format!("`{}.{field}` is not declared", e.name));
-                };
-                let sql = ordo_schema::ddl::foreign_key(schema, e, f).unwrap_or_default();
-                steps.extend(not_valid_then_validate(c, e, object, &sql));
-            }
-            Change::ChangeType {
-                field,
-                live,
-                declared,
-                ..
-            } if json_conversion(live, declared).is_some() => {
-                let way = json_conversion(live, declared).expect("matched just above");
-                steps.extend(json_conversion_steps(e, field, way)?.into_iter().map(alter));
-            }
-            Change::ChangePlaces { field, .. } => match choices.places_for(&e.name, field) {
-                None => refused.push(Refused {
-                    change: c.clone(),
-                    class: "places_choice_required",
-                    why: places_unstated(c),
-                    run: None,
-                }),
-                Some(choice) => {
-                    steps.extend(places_steps(c, e, choice, version)?.into_iter().map(alter));
-                }
-            },
-            Change::RenameField { from, field, .. } if choices.renames_backfill => {
-                match rename_backfill(c, e, live, from, field, version) {
-                    Err(r) => refused.push(*r),
-                    Ok((expand, b, close)) => {
-                        steps.extend(expand.into_iter().map(alter));
-                        if let Some(sql) = close {
-                            after.push(Step {
-                                code: c.code(),
-                                phase: Phase::Alter,
-                                sql,
-                                index: None,
-                                constraint: None,
-                                table: e.name.clone(),
-                            });
-                        }
-                        backfills.push(b);
-                    }
-                }
-            }
-            Change::RenameField { from, field, .. } => {
-                steps.extend(
-                    rename_field_steps(e, live, from, field, version)?
-                        .into_iter()
-                        .map(alter),
-                );
-            }
-            Change::MapFields { from, to, .. } => match map_step(c, e, live, from, to, choices) {
-                Err(r) => refused.push(*r),
-                Ok((expand, bfs, close, m)) => {
-                    steps.extend(expand.into_iter().map(alter));
-                    for sql in close {
-                        after.push(Step {
-                            code: c.code(),
-                            phase: Phase::Alter,
-                            sql,
-                            index: None,
-                            constraint: None,
-                            table: e.name.clone(),
-                        });
-                    }
-                    backfills.extend(bfs);
-                    maps.push(m);
-                }
-            },
-            Change::RenameEntity { from, .. } => {
-                match rename_entity_steps(c, schema, e, live, from, version, choices) {
-                    Err(r) => refused.push(*r),
-                    Ok((s, b, a)) => {
-                        steps.extend(s);
-                        backfills.extend(b);
-                        after.extend(a);
-                    }
-                }
-            }
-            Change::SplitEntity { from, fields, .. } => {
-                match split_entity_steps(c, schema, e, from, fields, version, choices) {
-                    Err(r) => refused.push(*r),
-                    Ok((s, b, a)) => {
-                        steps.extend(s);
-                        backfills.extend(b);
-                        after.extend(a);
-                    }
-                }
-            }
-            Change::MoveFields {
-                fields,
-                merge,
-                source,
-                ..
-            } => match move_steps(c, schema, e, live, source, fields, *merge, version, choices) {
-                Err(r) => refused.push(*r),
-                Ok((s, b, a)) => {
-                    steps.extend(s);
-                    backfills.extend(b);
-                    after.extend(a);
-                }
-            },
-            Change::AddCheck { object, .. } => {
-                let Some(chk) = e.checks.iter().find(|k| k.name == *object) else {
-                    return Err(format!("`{object}` is not a check `{}` declares", e.name));
-                };
-                let clause = ordo_schema::ddl::check_constraint(chk);
-                let sql = format!(
-                    "ALTER TABLE {} ADD {clause};\n",
-                    ordo_schema::ddl::q(&e.name)
-                );
-                steps.extend(not_valid_then_validate(c, e, object, &sql));
-            }
-            // A required field a stored plan fills (10b): expand with the
-            // column nullable, backfill, then `SET NOT NULL` once verified.
-            Change::AddRequiredField { field, .. } | Change::RequireField { field, .. }
-                if choices.fill_for(&e.name, field).is_some() =>
-            {
-                let fill = choices
-                    .fill_for(&e.name, field)
-                    .expect("matched just above");
-                match backfill_step(c, e, field, fill) {
-                    Err(r) => refused.push(*r),
-                    Ok(b) => {
-                        if matches!(c, Change::AddRequiredField { .. }) {
-                            steps.push(alter(format!(
-                                "ALTER TABLE {} ADD COLUMN {} {};\n",
-                                ordo_schema::ddl::q(&e.name),
-                                ordo_schema::ddl::q(&b.column),
-                                b.column_ty
-                            )));
-                        }
-                        after.push(Step {
-                            code: c.code(),
-                            phase: Phase::Alter,
-                            sql: format!(
-                                "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL;\n",
-                                ordo_schema::ddl::q(&e.name),
-                                ordo_schema::ddl::q(&b.column)
-                            ),
-                            index: None,
-                            constraint: None,
-                            table: e.name.clone(),
-                        });
-                        backfills.push(b);
-                    }
-                }
-            }
-            // A field that becomes sealed, in a stored plan (increment 13):
-            // expand with a `bytea` beside the plaintext, seal every row
-            // through the worker, then drop the plaintext once it verifies
-            // (D9). No plaintext dual write.
-            Change::SealField { field, .. } if choices.stored => {
-                let keep = choices.keeps_plaintext(&e.name, field);
-                match seal_step(c, e, live, field, version, keep) {
-                    Err(r) => refused.push(*r),
-                    Ok(SealStep {
-                        backfill: b,
-                        record,
-                        after: contract,
-                    }) => {
-                        steps.extend(record.into_iter().map(alter));
-                        steps.push(alter(format!(
-                            "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} bytea;\n",
-                            ordo_schema::ddl::q(&e.name),
-                            ordo_schema::ddl::q(&b.column),
-                        )));
-                        after.extend(contract.into_iter().map(|sql| Step {
-                            code: c.code(),
-                            phase: Phase::Alter,
-                            sql,
-                            index: None,
-                            constraint: None,
-                            table: e.name.clone(),
-                        }));
-                        backfills.push(b);
-                    }
-                }
-            }
-            // A sealed field that gains its blind index, in a stored plan
-            // (B8, increment 13): expand the index column open to nulls,
-            // compute every row's index through the worker, then make it
-            // required once it verifies.
-            Change::IndexSealedField { field, .. } if choices.stored => {
-                match index_step(c, e, live, field, version) {
-                    Err(r) => refused.push(*r),
-                    Ok(SealStep {
-                        backfill: b,
-                        record,
-                        after: contract,
-                    }) => {
-                        steps.extend(record.into_iter().map(alter));
-                        steps.push(alter(format!(
-                            "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} bytea;\n",
-                            ordo_schema::ddl::q(&e.name),
-                            ordo_schema::ddl::q(&b.column),
-                        )));
-                        after.extend(contract.into_iter().map(|sql| Step {
-                            code: c.code(),
-                            phase: Phase::Alter,
-                            sql,
-                            index: None,
-                            constraint: None,
-                            table: e.name.clone(),
-                        }));
-                        backfills.push(b);
-                    }
-                }
-            }
-            // B10 in a stored plan (increment 13): every row's blind index
-            // is computed again under the new normalization.
-            Change::Normalize { field, from, .. }
-                if choices.stored && reindexes(e, live, field) =>
-            {
-                match reindex_step(c, e, field, version, from.as_deref()) {
-                    Err(r) => refused.push(*r),
-                    Ok(SealStep {
-                        backfill: b,
-                        record,
-                        after: contract,
-                    }) => {
-                        steps.extend(record.into_iter().map(alter));
-                        steps.push(alter(format!(
-                            "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} bytea;\n",
-                            ordo_schema::ddl::q(&e.name),
-                            ordo_schema::ddl::q(&b.column),
-                        )));
-                        after.extend(contract.into_iter().map(|sql| Step {
-                            code: c.code(),
-                            phase: Phase::Alter,
-                            sql,
-                            index: None,
-                            constraint: None,
-                            table: e.name.clone(),
-                        }));
-                        backfills.push(b);
-                    }
-                }
-            }
-            // No blind index is stored under the old normalization (a field
-            // with none, or one a B8 in this step computes under the new):
-            // nothing to compute again.
-            Change::Normalize { field, .. } if !reindexes(e, live, field) => {}
-            Change::Normalize { entity, field, .. } => refused.push(Refused {
-                change: c.clone(),
-                class: "reindex_needs_stored_plan",
-                why: format!(
-                    "sealed `{entity}.{field}` changes its `normalize`. Every row's blind \
-                         index is computed again under it by the backfill worker, with a key \
-                         lease per space (plan-versions.md increment 13, B10). `ordo apply` does \
-                         not run that. Store the version with `ordo apply --no-activate`, then \
-                         run the step with `ordo evolve --from <version> --to <version> --run`"
-                ),
-                run: None,
-            }),
-            Change::IndexSealedField { entity, field } => refused.push(Refused {
-                change: c.clone(),
-                class: "index_needs_stored_plan",
-                why: format!(
-                    "sealed `{entity}.{field}` gains a blind index. Every row's sealed value is \
-                     opened under its space's key and its index written by the backfill worker \
-                     (plan-versions.md increment 13). `ordo apply` does not run that. Store the \
-                     version with `ordo apply --no-activate`, then run the step with \
-                     `ordo evolve --from <version> --to <version> --run`"
-                ),
-                run: None,
-            }),
-            Change::SealField { entity, field } => refused.push(Refused {
-                change: c.clone(),
-                class: "seal_needs_stored_plan",
-                why: format!(
-                    "`{entity}.{field}` becomes sealed. Every row's plaintext is sealed under its \
-                     space's key by the backfill worker, then the plaintext column is dropped \
-                     (plan-versions.md increment 13). `ordo apply` does not run that. Store the \
-                     version with `ordo apply --no-activate`, then run the step with \
-                     `ordo evolve --from <version> --to <version> --run`"
-                ),
-                run: None,
-            }),
-            _ => refused.push(not_built(c)),
+            out.backfills.push(b);
         }
     }
-    // An entity rename's copy runs first: a part split off the renamed
-    // entity links to its new table, so its rows need theirs there.
-    backfills.sort_by_key(|b| b.copy_from().is_none());
-    // **Held to the close** (increment 11b part 4, `plan-backfill-dual-
-    // writes.md` §4): in a step with dual writes the version before keeps
-    // writing until the soaks close, so a unique or a check the new version
-    // adds lands then, once the rows are checked against it.
+}
+
+/// A split or merge of fields (`map`).
+fn map_fields_change(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    live: &LiveShape,
+    from: &[ordo_schema::Field],
+    to: &[String],
+    choices: &Choices,
+    out: &mut TriageOut,
+) {
+    let alter = |sql: String| alter_step(c, e, sql);
+    match map_step(c, e, live, from, to, choices) {
+        Err(r) => out.refused.push(*r),
+        Ok((expand, bfs, close, m)) => {
+            out.steps.extend(expand.into_iter().map(alter));
+            for sql in close {
+                out.after.push(Step {
+                    code: c.code(),
+                    phase: Phase::Alter,
+                    sql,
+                    index: None,
+                    constraint: None,
+                    table: e.name.clone(),
+                });
+            }
+            out.backfills.extend(bfs);
+            out.maps.push(m);
+        }
+    }
+}
+
+/// The parts of an entity rename, split or move, or its refusal. One
+/// helper for 3 arms that were the same.
+fn take_entity_parts(parts: Result<EntityRenameParts, Box<Refused>>, out: &mut TriageOut) {
+    match parts {
+        Err(r) => out.refused.push(*r),
+        Ok((s, b, a)) => {
+            out.steps.extend(s);
+            out.backfills.extend(b);
+            out.after.extend(a);
+        }
+    }
+}
+
+/// A declared check, added not valid and then validated.
+fn add_check_steps(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    object: &str,
+    out: &mut TriageOut,
+) -> Result<(), String> {
+    let Some(chk) = e.checks.iter().find(|k| k.name == *object) else {
+        return Err(format!("`{object}` is not a check `{}` declares", e.name));
+    };
+    let clause = ordo_schema::ddl::check_constraint(chk);
+    let sql = format!(
+        "ALTER TABLE {} ADD {clause};\n",
+        ordo_schema::ddl::q(&e.name)
+    );
+    out.steps
+        .extend(not_valid_then_validate(c, e, object, &sql));
+    Ok(())
+}
+
+/// A required field a stored plan fills.
+fn fill_change(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    field: &str,
+    choices: &Choices,
+    out: &mut TriageOut,
+) {
+    let alter = |sql: String| alter_step(c, e, sql);
+    let fill = choices
+        .fill_for(&e.name, field)
+        .expect("matched just above");
+    match backfill_step(c, e, field, fill) {
+        Err(r) => out.refused.push(*r),
+        Ok(b) => {
+            if matches!(c, Change::AddRequiredField { .. }) {
+                out.steps.push(alter(format!(
+                    "ALTER TABLE {} ADD COLUMN {} {};\n",
+                    ordo_schema::ddl::q(&e.name),
+                    ordo_schema::ddl::q(&b.column),
+                    b.column_ty
+                )));
+            }
+            out.after.push(Step {
+                code: c.code(),
+                phase: Phase::Alter,
+                sql: format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL;\n",
+                    ordo_schema::ddl::q(&e.name),
+                    ordo_schema::ddl::q(&b.column)
+                ),
+                index: None,
+                constraint: None,
+                table: e.name.clone(),
+            });
+            out.backfills.push(b);
+        }
+    }
+}
+
+/// A seal, a blind index or a reindex in a stored plan, or its refusal.
+/// One helper for 3 arms that were the same.
+fn take_seal_step(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    step: Result<SealStep, Box<Refused>>,
+    out: &mut TriageOut,
+) {
+    let alter = |sql: String| alter_step(c, e, sql);
+    match step {
+        Err(r) => out.refused.push(*r),
+        Ok(SealStep {
+            backfill: b,
+            record,
+            after: contract,
+        }) => {
+            out.steps.extend(record.into_iter().map(alter));
+            out.steps.push(alter(format!(
+                "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} bytea;\n",
+                ordo_schema::ddl::q(&e.name),
+                ordo_schema::ddl::q(&b.column),
+            )));
+            out.after.extend(contract.into_iter().map(|sql| Step {
+                code: c.code(),
+                phase: Phase::Alter,
+                sql,
+                index: None,
+                constraint: None,
+                table: e.name.clone(),
+            }));
+            out.backfills.push(b);
+        }
+    }
+}
+
+/// A new normalization outside a stored plan.
+fn reindex_needs_stored_plan(c: &Change, entity: &str, field: &str) -> Refused {
+    Refused {
+        change: c.clone(),
+        class: "reindex_needs_stored_plan",
+        why: format!(
+            "sealed `{entity}.{field}` changes its `normalize`. Every row's blind \
+                 index is computed again under it by the backfill worker, with a key \
+                 lease per space (plan-versions.md increment 13, B10). `ordo apply` does \
+                 not run that. Store the version with `ordo apply --no-activate`, then \
+                 run the step with `ordo evolve --from <version> --to <version> --run`"
+        ),
+        run: None,
+    }
+}
+
+/// A new blind index outside a stored plan.
+fn index_needs_stored_plan(c: &Change, entity: &str, field: &str) -> Refused {
+    Refused {
+        change: c.clone(),
+        class: "index_needs_stored_plan",
+        why: format!(
+            "sealed `{entity}.{field}` gains a blind index. Every row's sealed value is \
+             opened under its space's key and its index written by the backfill worker \
+             (plan-versions.md increment 13). `ordo apply` does not run that. Store the \
+             version with `ordo apply --no-activate`, then run the step with \
+             `ordo evolve --from <version> --to <version> --run`"
+        ),
+        run: None,
+    }
+}
+
+/// A field sealed outside a stored plan.
+fn seal_needs_stored_plan(c: &Change, entity: &str, field: &str) -> Refused {
+    Refused {
+        change: c.clone(),
+        class: "seal_needs_stored_plan",
+        why: format!(
+            "`{entity}.{field}` becomes sealed. Every row's plaintext is sealed under its \
+             space's key by the backfill worker, then the plaintext column is dropped \
+             (plan-versions.md increment 13). `ordo apply` does not run that. Store the \
+             version with `ordo apply --no-activate`, then run the step with \
+             `ordo evolve --from <version> --to <version> --run`"
+        ),
+        run: None,
+    }
+}
+
+/// **Held to the close** (increment 11b part 4, `plan-backfill-dual-
+/// writes.md` §4): in a step with dual writes the version before keeps
+/// writing until the soaks close, so a unique or a check the new version
+/// adds lands then, once the rows are checked against it.
+fn hold_to_close(
+    schema: &Schema,
+    assessed: &[Assessed],
+    choices: &Choices,
+    backfills: &[BackfillStep],
+    steps: &mut Vec<Step>,
+    after: &mut Vec<Step>,
+) -> Vec<Held> {
     let mut held = Vec::new();
     let dual = backfills
         .iter()
@@ -4677,21 +4907,13 @@ pub fn triage_counted(
         if !steps.iter().any(mine) {
             continue;
         }
-        let (moved, kept): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(mine);
-        steps = kept;
+        let (moved, kept): (Vec<Step>, Vec<Step>) =
+            std::mem::take(steps).into_iter().partition(mine);
+        *steps = kept;
         after.extend(moved);
         held.push(h);
     }
-    steps.sort_by_key(|s| s.phase);
-    after.sort_by_key(|s| s.phase);
-    Ok(Triaged {
-        steps,
-        refused,
-        backfills,
-        after,
-        held,
-        maps,
-    })
+    held
 }
 
 /// The statements of a declared rename (§5 B4, `plan-syntax-additions.md`
@@ -6644,31 +6866,11 @@ pub fn map_step(
     to: &[String],
     choices: &Choices,
 ) -> Result<MapParts, Box<Refused>> {
-    let refuse = |class: &'static str, why: String| -> Box<Refused> {
-        Box::new(Refused {
-            change: c.clone(),
-            class,
-            why,
-            run: None,
-        })
-    };
     let old_names = from
         .iter()
         .map(|f| f.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    if !choices.stored {
-        return Err(refuse(
-            "map_needs_stored_plan",
-            format!(
-                "a split, a merge or a type change needs a mapping for each new field, which is a stored \
-                 plan's option. Render it with `ordo evolve --from <version> --to <version> \
-                 --fill {}.{}=<expression over {old_names}>`",
-                e.name, to[0]
-            ),
-        ));
-    }
-    let t = ordo_schema::ddl::q(&e.name);
     // The new fields' mappings read the old fields and every field the
     // two versions share, never another new one.
     let mut over: Vec<ordo_schema::Field> = e
@@ -6678,10 +6880,93 @@ pub fn map_step(
         .cloned()
         .collect();
     over.extend(from.iter().cloned());
-    let mut expand = Vec::new();
-    let mut close = Vec::new();
-    let mut bfs = Vec::new();
+    let cx = MapCx {
+        c,
+        e,
+        from,
+        to,
+        choices,
+        old_names,
+        t: ordo_schema::ddl::q(&e.name),
+        over,
+    };
+    cx.refuse_unstored()?;
+    let mut out = MapOut::default();
     for name in to {
+        cx.map_field(name, &mut out)?;
+    }
+    let (reverse, missing) = cx.reverse_sets()?;
+    cx.refuse_one_way(&missing)?;
+    cx.placeholder_defaults(live, &missing, &mut out.expand)?;
+    let MapOut { expand, close, bfs } = out;
+    let m = MapStep {
+        entity: e.name.clone(),
+        from: from.iter().map(|f| f.name.clone()).collect(),
+        to: to.to_vec(),
+        reverse,
+        one_way: !missing.is_empty(),
+    };
+    Ok((expand, bfs, close, m))
+}
+
+/// What every part of [`map_step`] reads: the change, its entity, the
+/// old fields and the new, the developer's choices, the old fields'
+/// names as a refusal lists them, the quoted table, and the fields the
+/// new fields' mappings read.
+struct MapCx<'a> {
+    c: &'a Change,
+    e: &'a ordo_schema::Entity,
+    from: &'a [ordo_schema::Field],
+    to: &'a [String],
+    choices: &'a Choices,
+    old_names: String,
+    t: String,
+    over: Vec<ordo_schema::Field>,
+}
+
+/// What [`map_step`] gathers over the new fields: the expand, the
+/// `NOT NULL`s that land at the close, and one backfill per new field.
+#[derive(Default)]
+struct MapOut {
+    expand: Vec<String>,
+    close: Vec<String>,
+    bfs: Vec<BackfillStep>,
+}
+
+impl MapCx<'_> {
+    /// A refusal of this split or merge.
+    fn refuse(&self, class: &'static str, why: String) -> Box<Refused> {
+        Box::new(Refused {
+            change: self.c.clone(),
+            class,
+            why,
+            run: None,
+        })
+    }
+
+    /// Without a stored plan (`ordo apply`) it is refused: the mapping is
+    /// a plan option, never guessed.
+    fn refuse_unstored(&self) -> Result<(), Box<Refused>> {
+        let (e, to, old_names) = (self.e, self.to, &self.old_names);
+        if !self.choices.stored {
+            return Err(self.refuse(
+                "map_needs_stored_plan",
+                format!(
+                    "a split, a merge or a type change needs a mapping for each new field, which is a stored \
+                     plan's option. Render it with `ordo evolve --from <version> --to <version> \
+                     --fill {}.{}=<expression over {old_names}>`",
+                    e.name, to[0]
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// One new field: its column added open to nulls, its `NOT NULL` at
+    /// the close when required, and its backfill by the `--fill` given.
+    fn map_field(&self, name: &String, out: &mut MapOut) -> Result<(), Box<Refused>> {
+        let (e, from, to, old_names) = (self.e, self.from, self.to, &self.old_names);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
         let Some(f) = e.field(name) else {
             return Err(refuse(
                 "mapping_invalid",
@@ -6698,7 +6983,7 @@ pub fn map_step(
                 .collect::<Vec<_>>()
                 .join(" + \" \" + ")
         };
-        let Some(fill) = choices.fill_for(&e.name, name) else {
+        let Some(fill) = self.choices.fill_for(&e.name, name) else {
             return Err(refuse(
                 "map_fill_required",
                 format!(
@@ -6714,68 +6999,100 @@ pub fn map_step(
         // build 1's list, cap, handles and `else`. The version before's
         // writes empty it, and the move's catch-up fills it again.
         if let FillMapping::Function { fallback, .. } = &fill.mapping {
-            if f.optional {
-                return Err(refuse(
-                    "map_function_optional",
-                    format!(
-                        "`{}.{name}` is optional, and a backend function's empty answer is \
-                         listed as a failure, never kept. Fill it with an expression over \
-                         {old_names} (`--fill {}.{name}={example}`), or make it required",
-                        e.name, e.name
-                    ),
-                ));
-            }
-            if f.sealed || f.is_content() {
-                return Err(refuse(
-                    "map_function_not_built",
-                    format!(
-                        "`{}.{name}` is sealed or a file: a split's part filled by a function \
-                         is built for plain fields. Fill it with an expression over {old_names}",
-                        e.name
-                    ),
-                ));
-            }
-            let fallback_sql = match fallback {
-                Some(src) => {
-                    let expr = ordo_syntax::parse_expr(src).map_err(|err| {
-                        refuse(
-                            "mapping_invalid",
-                            format!("the fallback `{src}` does not parse: {err}"),
-                        )
-                    })?;
-                    let sql = ordo_schema::check::render_mapping(&e.name, &over, &expr).map_err(
-                        |err| refuse("mapping_invalid", format!("{}: {}", err.code, err.message)),
-                    )?;
-                    Some(stored_sql(f, &sql))
-                }
-                None => None,
-            };
-            let col = f.column();
-            let ty = ordo_schema::ddl::column_ty(f);
-            expand.push(format!(
-                "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {} {ty};\n",
-                ordo_schema::ddl::q(&col)
-            ));
-            close.push(format!(
-                "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL;\n",
-                ordo_schema::ddl::q(&col)
-            ));
-            bfs.push(BackfillStep {
-                code: c.code(),
-                entity: e.name.clone(),
-                field: name.clone(),
-                column: col,
-                column_ty: ty,
-                mapping: fill.mapping.clone(),
-                sql: None,
-                audit: fill.audit,
-                sealing_from: None,
-                kept_plaintext: None,
-                fallback_sql,
-                indexing_from: None,
-            });
-            continue;
+            return self.map_by_function(name, f, fill, fallback, &example, out);
         }
+        self.map_by_expression(name, f, fill, &example, out)
+    }
+
+    /// A new field filled by a backend function: always required, its
+    /// fallback rendered when it has one.
+    fn map_by_function(
+        &self,
+        name: &String,
+        f: &ordo_schema::Field,
+        fill: &Fill,
+        fallback: &Option<String>,
+        example: &str,
+        out: &mut MapOut,
+    ) -> Result<(), Box<Refused>> {
+        let (c, e, t, old_names, over) = (self.c, self.e, &self.t, &self.old_names, &self.over);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
+        if f.optional {
+            return Err(refuse(
+                "map_function_optional",
+                format!(
+                    "`{}.{name}` is optional, and a backend function's empty answer is \
+                     listed as a failure, never kept. Fill it with an expression over \
+                     {old_names} (`--fill {}.{name}={example}`), or make it required",
+                    e.name, e.name
+                ),
+            ));
+        }
+        if f.sealed || f.is_content() {
+            return Err(refuse(
+                "map_function_not_built",
+                format!(
+                    "`{}.{name}` is sealed or a file: a split's part filled by a function \
+                     is built for plain fields. Fill it with an expression over {old_names}",
+                    e.name
+                ),
+            ));
+        }
+        let fallback_sql = match fallback {
+            Some(src) => {
+                let expr = ordo_syntax::parse_expr(src).map_err(|err| {
+                    refuse(
+                        "mapping_invalid",
+                        format!("the fallback `{src}` does not parse: {err}"),
+                    )
+                })?;
+                let sql =
+                    ordo_schema::check::render_mapping(&e.name, over, &expr).map_err(|err| {
+                        refuse("mapping_invalid", format!("{}: {}", err.code, err.message))
+                    })?;
+                Some(stored_sql(f, &sql))
+            }
+            None => None,
+        };
+        let col = f.column();
+        let ty = ordo_schema::ddl::column_ty(f);
+        out.expand.push(format!(
+            "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {} {ty};\n",
+            ordo_schema::ddl::q(&col)
+        ));
+        out.close.push(format!(
+            "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL;\n",
+            ordo_schema::ddl::q(&col)
+        ));
+        out.bfs.push(BackfillStep {
+            code: c.code(),
+            entity: e.name.clone(),
+            field: name.clone(),
+            column: col,
+            column_ty: ty,
+            mapping: fill.mapping.clone(),
+            sql: None,
+            audit: fill.audit,
+            sealing_from: None,
+            kept_plaintext: None,
+            fallback_sql,
+            indexing_from: None,
+        });
+        Ok(())
+    }
+
+    /// A new field filled by an expression over the old fields, checked
+    /// against the field's type.
+    fn map_by_expression(
+        &self,
+        name: &String,
+        f: &ordo_schema::Field,
+        fill: &Fill,
+        example: &str,
+        out: &mut MapOut,
+    ) -> Result<(), Box<Refused>> {
+        let (c, e, t, old_names, over) = (self.c, self.e, &self.t, &self.old_names, &self.over);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
         let FillMapping::Expr(src) = &fill.mapping else {
             return Err(refuse(
                 "map_function_not_built",
@@ -6793,25 +7110,25 @@ pub fn map_step(
                 format!("the mapping `{src}` does not parse: {err}"),
             )
         })?;
-        let sql = ordo_schema::check::render_mapping(&e.name, &over, &expr)
+        let sql = ordo_schema::check::render_mapping(&e.name, over, &expr)
             .map_err(|err| refuse("mapping_invalid", format!("{}: {}", err.code, err.message)))?;
-        if let Some((class, why)) = mapping_fits(&e.name, f, &over, &expr, src, &example) {
+        if let Some((class, why)) = mapping_fits(&e.name, f, over, &expr, src, example) {
             return Err(refuse(class, why));
         }
         let sql = stored_sql(f, &sql);
         let col = f.column();
         let ty = ordo_schema::ddl::column_ty(f);
-        expand.push(format!(
+        out.expand.push(format!(
             "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {} {ty};\n",
             ordo_schema::ddl::q(&col)
         ));
         if !f.optional {
-            close.push(format!(
+            out.close.push(format!(
                 "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL;\n",
                 ordo_schema::ddl::q(&col)
             ));
         }
-        bfs.push(BackfillStep {
+        out.bfs.push(BackfillStep {
             code: c.code(),
             entity: e.name.clone(),
             field: name.clone(),
@@ -6825,15 +7142,38 @@ pub fn map_step(
             fallback_sql: None,
             indexing_from: None,
         });
+        Ok(())
     }
-    // The reverses read the new version's fields.
-    let mut reverse = Vec::new();
-    let mut missing = Vec::new();
-    for old in from {
-        let Some(src) = choices.reverses.get(&(e.name.clone(), old.name.clone())) else {
-            missing.push(old.name.clone());
-            continue;
-        };
+
+    /// The reverses read the new version's fields. Answers each old
+    /// field's reverse, and the old fields with none.
+    fn reverse_sets(&self) -> Result<(Vec<ReverseSet>, Vec<String>), Box<Refused>> {
+        let (e, from) = (self.e, self.from);
+        let mut reverse = Vec::new();
+        let mut missing = Vec::new();
+        for old in from {
+            let Some(src) = self
+                .choices
+                .reverses
+                .get(&(e.name.clone(), old.name.clone()))
+            else {
+                missing.push(old.name.clone());
+                continue;
+            };
+            reverse.push(self.reverse_set(old, src)?);
+        }
+        Ok((reverse, missing))
+    }
+
+    /// One old field's reverse, `src`: by a backend function, or by an
+    /// expression over the new version's fields.
+    fn reverse_set(
+        &self,
+        old: &ordo_schema::Field,
+        src: &String,
+    ) -> Result<ReverseSet, Box<Refused>> {
+        let (e, to) = (self.e, self.to);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
         // A reverse by a backend function (D16: optional): a revert in the
         // soak calls it over the rows the new version wrote, before the pin
         // moves back. No per-write rule, so no SQL.
@@ -6859,14 +7199,13 @@ pub fn map_step(
                     ),
                 ));
             }
-            reverse.push(ReverseSet {
+            return Ok(ReverseSet {
                 field: old.name.clone(),
                 column: old.column(),
                 mapping: src.trim().to_string(),
                 sql: String::new(),
                 required: !old.optional,
             });
-            continue;
         }
         let expr = ordo_syntax::parse_expr(src).map_err(|err| {
             refuse(
@@ -6894,90 +7233,100 @@ pub fn map_step(
             return Err(refuse(class, why.replace("--fill", "--reverse")));
         }
         let sql = stored_sql(old, &sql);
-        reverse.push(ReverseSet {
+        Ok(ReverseSet {
             field: old.name.clone(),
             column: old.column(),
             mapping: src.clone(),
             sql,
             required: !old.optional,
-        });
+        })
     }
-    if !missing.is_empty() && !choices.one_way {
-        let join = if to.len() > 1 {
-            to.join(" + \" \" + ")
-        } else {
-            format!("before({}, \" \")", to[0])
-        };
-        return Err(refuse(
-            "one_way_unconfirmed",
-            format!(
-                "no reverse is given for {}, so a revert in the soak could not give the \
-                 version before its values. Give one: `--reverse {}.{}={join}`, or accept this \
-                 one way change with `--one-way`; revert then requires this or manual \
-                 intervention",
-                missing
-                    .iter()
-                    .map(|m| format!("`{}.{m}`", e.name))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                e.name,
-                missing[0]
-            ),
-        ));
-    }
-    // An old required column the new version's inserts do not name takes
-    // a placeholder its type's zero, only where the reverse sets the real
-    // value in the same write. With no reverse the placeholder would stay,
-    // where the version before can read it as data (a share read by a space
-    // on it, a later rollback), so it is refused by name.
-    for old in from.iter().filter(|o| !o.optional) {
-        let held = live
-            .table(&e.name)
-            .and_then(|lt| lt.columns.get(&old.column()));
-        if !held.is_some_and(|c| !c.nullable && !c.has_default) {
-            continue;
-        }
-        if missing.contains(&old.name) {
-            return Err(refuse(
-                "map_default_required",
+
+    /// An old field with no `--reverse` makes the step one way: refused
+    /// unless `--one-way` accepts it.
+    fn refuse_one_way(&self, missing: &[String]) -> Result<(), Box<Refused>> {
+        let (e, to) = (self.e, self.to);
+        if !missing.is_empty() && !self.choices.one_way {
+            let join = if to.len() > 1 {
+                to.join(" + \" \" + ")
+            } else {
+                format!("before({}, \" \")", to[0])
+            };
+            return Err(self.refuse(
+                "one_way_unconfirmed",
                 format!(
-                    "`{}.{}` is required with no default and has no reverse, so the new \
-                     version's inserts would leave it a value nobody wrote, which the \
-                     version before reads as data. Give a reverse (`--reverse {}.{}=<expression>`), \
-                     or give `{}` a default in a version before this one",
-                    e.name, old.name, e.name, old.name, old.name
+                    "no reverse is given for {}, so a revert in the soak could not give the \
+                     version before its values. Give one: `--reverse {}.{}={join}`, or accept this \
+                     one way change with `--one-way`; revert then requires this or manual \
+                     intervention",
+                    missing
+                        .iter()
+                        .map(|m| format!("`{}.{m}`", e.name))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    e.name,
+                    missing[0]
                 ),
             ));
         }
-        let zero = match ordo_schema::ddl::column_ty(old).as_str() {
-            "text" => "''",
-            "bigint" | "integer" | "smallint" | "numeric" => "0",
-            "boolean" => "false",
-            other => {
+        Ok(())
+    }
+
+    /// An old required column the new version's inserts do not name takes
+    /// a placeholder its type's zero, only where the reverse sets the real
+    /// value in the same write. With no reverse the placeholder would stay,
+    /// where the version before can read it as data (a share read by a space
+    /// on it, a later rollback), so it is refused by name.
+    fn placeholder_defaults(
+        &self,
+        live: &LiveShape,
+        missing: &[String],
+        expand: &mut Vec<String>,
+    ) -> Result<(), Box<Refused>> {
+        let (e, from, t) = (self.e, self.from, &self.t);
+        let refuse = |class: &'static str, why: String| self.refuse(class, why);
+        for old in from.iter().filter(|o| !o.optional) {
+            let held = live
+                .table(&e.name)
+                .and_then(|lt| lt.columns.get(&old.column()));
+            if !held.is_some_and(|c| !c.nullable && !c.has_default) {
+                continue;
+            }
+            if missing.contains(&old.name) {
                 return Err(refuse(
-                    "map_type_not_built",
+                    "map_default_required",
                     format!(
+                        "`{}.{}` is required with no default and has no reverse, so the new \
+                         version's inserts would leave it a value nobody wrote, which the \
+                         version before reads as data. Give a reverse (`--reverse {}.{}=<expression>`), \
+                         or give `{}` a default in a version before this one",
+                        e.name, old.name, e.name, old.name, old.name
+                    ),
+                ));
+            }
+            let zero = match ordo_schema::ddl::column_ty(old).as_str() {
+                "text" => "''",
+                "bigint" | "integer" | "smallint" | "numeric" => "0",
+                "boolean" => "false",
+                other => {
+                    return Err(refuse(
+                        "map_type_not_built",
+                        format!(
                         "`{}.{}` is a required `{other}` with no default, and the new version's \
-                         inserts do not name it. Give it a default in a version before this \
-                         one, or make it optional there",
+                             inserts do not name it. Give it a default in a version before this \
+                             one, or make it optional there",
                         e.name, old.name
                     ),
-                ))
-            }
-        };
-        expand.push(format!(
-            "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {zero};\n",
-            ordo_schema::ddl::q(&old.column())
-        ));
+                    ))
+                }
+            };
+            expand.push(format!(
+                "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {zero};\n",
+                ordo_schema::ddl::q(&old.column())
+            ));
+        }
+        Ok(())
     }
-    let m = MapStep {
-        entity: e.name.clone(),
-        from: from.iter().map(|f| f.name.clone()).collect(),
-        to: to.to_vec(),
-        reverse,
-        one_way: !missing.is_empty(),
-    };
-    Ok((expand, bfs, close, m))
 }
 
 /// The conversion a mapping from `from` into `to` would be written with,

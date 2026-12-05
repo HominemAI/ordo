@@ -1279,6 +1279,183 @@ impl std::fmt::Display for RolloutRefusal {
 
 impl std::error::Error for RolloutRefusal {}
 
+/// What a rollout runs with, from its options over the stored settings.
+struct StartParams {
+    strategy: Strategy,
+    batch_interval: i64,
+    window: i64,
+    failure_threshold: i64,
+    deployment_space: DeploymentSpace,
+    batch_size: i64,
+    canary_count: i64,
+    canary_wait: i64,
+    health_error_rate: i64,
+    health_min_calls: i64,
+    alert_channel: String,
+    share_partners: bool,
+}
+
+/// A setting a rollout refuses, its value cut to 40 characters.
+fn bad_setting(setting: &str, value: &str, why: &str) -> RolloutRefusal {
+    RolloutRefusal::Setting {
+        setting: setting.to_string(),
+        value: value.chars().take(40).collect(),
+        why: why.to_string(),
+    }
+}
+
+/// The rollout's options over the stored settings, each checked.
+fn start_params(
+    opts: &StartOptions,
+    settings: &RolloutSettings,
+    off_target: u64,
+) -> Result<StartParams, RolloutRefusal> {
+    let strategy = opts
+        .strategy
+        .or(settings.strategy)
+        .unwrap_or(settings.default_strategy);
+    let check = |setting: &str, n: Option<i64>| -> Result<(), RolloutRefusal> {
+        match n {
+            Some(n) if n < 1 => Err(RolloutRefusal::Setting {
+                setting: setting.to_string(),
+                value: n.to_string(),
+                why: "it is 1 or more".into(),
+            }),
+            _ => Ok(()),
+        }
+    };
+    check(BATCH_INTERVAL_SETTING, opts.batch_interval)?;
+    check(WINDOW_SETTING, opts.window)?;
+    check(FAILURE_THRESHOLD_SETTING, opts.failure_threshold)?;
+    check("batchSize", opts.batch_size)?;
+    let batch_interval = opts.batch_interval.unwrap_or(settings.batch_interval);
+    let window = opts.window.unwrap_or(settings.window);
+    let failure_threshold = opts.failure_threshold.unwrap_or(settings.failure_threshold);
+    let deployment_space = opts.deployment_space.unwrap_or(settings.deployment_space);
+    let batch_size = match (strategy, opts.batch_size) {
+        (Strategy::All, _) => i64::MAX / 4,
+        (_, Some(n)) => n,
+        (_, None) => {
+            // Enough per batch to finish within the window: a target,
+            // never a deadline (§1.5).
+            let batches = (window / batch_interval.max(1)).max(1);
+            let total = off_target.max(1) as i64;
+            ((total + batches - 1) / batches).max(1)
+        }
+    };
+
+    // Increment 10c: the first stage, its health and the channel.
+    let bad = bad_setting;
+    let canary_count = opts.canary_count.unwrap_or(settings.canary_count);
+    if canary_count < 1 {
+        return Err(bad(
+            CANARY_COUNT_SETTING,
+            &canary_count.to_string(),
+            "it is 1 or more",
+        ));
+    }
+    let canary_wait = opts.canary_wait.unwrap_or(settings.canary_wait);
+    if canary_wait < 0 {
+        return Err(bad(
+            CANARY_WAIT_SETTING,
+            &canary_wait.to_string(),
+            "it is 0 seconds or more",
+        ));
+    }
+    let health_error_rate = opts.health_error_rate.unwrap_or(settings.health_error_rate);
+    if !(1..=10_000).contains(&health_error_rate) {
+        return Err(bad(
+            HEALTH_ERROR_RATE_SETTING,
+            &health_error_rate.to_string(),
+            "it is a percentage from 0.01% to 100%",
+        ));
+    }
+    let health_min_calls = opts.health_min_calls.unwrap_or(settings.health_min_calls);
+    if !(0..=crate::rollout_strategies::MAX_MIN_CALLS).contains(&health_min_calls) {
+        return Err(bad(
+            HEALTH_MIN_CALLS_SETTING,
+            &health_min_calls.to_string(),
+            &format!(
+                "it is a whole number of calls from 0 to {}",
+                crate::rollout_strategies::MAX_MIN_CALLS
+            ),
+        ));
+    }
+    let alert_channel = match &opts.alert_channel {
+        Some(c) => crate::rollout_strategies::check_channel(c)
+            .map_err(|why| bad(ALERT_CHANNEL_SETTING, c, &why))?,
+        None => settings.alert_channel.clone(),
+    };
+    let share_partners = opts.share_partners.unwrap_or(settings.share_partners);
+    Ok(StartParams {
+        strategy,
+        batch_interval,
+        window,
+        failure_threshold,
+        deployment_space,
+        batch_size,
+        canary_count,
+        canary_wait,
+        health_error_rate,
+        health_min_calls,
+        alert_channel,
+        share_partners,
+    })
+}
+
+/// The first stage: a random few for a canary; the group or the
+/// query's tenants, in their order, ahead of every other tenant. In the
+/// rollout's own transaction, `tx`.
+async fn mark_first_stage(
+    tx: &ordo_exec::TxConn,
+    id: i64,
+    strategy: Strategy,
+    canary_count: i64,
+    first: Option<Vec<String>>,
+) -> Result<(), RolloutRefusal> {
+    // The first stage: a random few for a canary; the group or the
+    // query's tenants, in their order, ahead of every other tenant.
+    if strategy == Strategy::Canary {
+        tx.rows(&format!(
+            "UPDATE \"$rollout_tenants\" SET \"stage\" = 0 \
+             WHERE \"rollout\" = {id} AND \"space\" IN ( \
+               SELECT \"space\" FROM \"$rollout_tenants\" \
+               WHERE \"rollout\" = {id} AND \"space\" <> {step} \
+               ORDER BY random() LIMIT {canary_count})",
+            step = sql_lit(DEPLOYMENT_STEP)
+        ))
+        .await?;
+    }
+    for (i, t) in first.iter().flatten().enumerate() {
+        tx.rows(&format!(
+            "UPDATE \"$rollout_tenants\" SET \"stage\" = 0, \"ord\" = {} \
+             WHERE \"rollout\" = {id} AND \"space\" = {}",
+            i + 1,
+            sql_lit(t)
+        ))
+        .await?;
+    }
+    if strategy.staged() {
+        // A first stage with nothing in it has nothing to wait on.
+        let none = tx
+            .rows(&format!(
+                "SELECT count(*) FROM \"$rollout_tenants\" WHERE \"rollout\" = {id} \
+                 AND \"stage\" = 0"
+            ))
+            .await?
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .is_some_and(|n| n == "0");
+        if none {
+            tx.rows(&format!(
+                "UPDATE \"$rollouts\" SET \"gate\" = 'passed' WHERE \"id\" = {id}"
+            ))
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 // ── the client ───────────────────────────────────────────────────────────
 
 /// The client. Borrowed over the control database's pool.
@@ -1605,20 +1782,50 @@ impl<'a> Rollouts<'a> {
         self.ensure().await?;
         let v = Versions::on(self.pool);
         let target = v.resolve(name).await?;
-        if let Some(mark) = v.revocation_of(&target).await? {
+        let (settings, active, off_target, program) = self.start_checks(&v, &target).await?;
+        let p = start_params(opts, &settings, off_target)?;
+        let canary_count = p.canary_count;
+        // The first stage, in its order, before the rows are written.
+        let stage: (Option<Vec<String>>, String) = match p.strategy {
+            Strategy::Group => self.group_stage(opts, &settings, at).await?,
+            Strategy::Query => {
+                self.query_stage(opts, &settings, &program, &target, at)
+                    .await?
+            }
+            Strategy::Canary => (None, format!("canary: {canary_count}")),
+            _ => (None, String::new()),
+        };
+        let id = self
+            .write_rollout(&target, active.as_deref(), &p, actor, at, stage)
+            .await?;
+        self.get(id).await?.ok_or(RolloutRefusal::NoSuch { id })
+    }
+
+    /// What [`Rollouts::start`] refuses before any option is read: a
+    /// version revoked, not arrived or below the minimum, a served list
+    /// that strands the active version, nothing to move, and the
+    /// deployment's own database not holding the version. Answers the
+    /// settings, the active version, the tenants off the target and the
+    /// target's program.
+    async fn start_checks(
+        &self,
+        v: &Versions<'_>,
+        target: &str,
+    ) -> Result<(RolloutSettings, Option<String>, u64, Program), RolloutRefusal> {
+        if let Some(mark) = v.revocation_of(target).await? {
             return Err(VersionRefusal::Revoked {
-                named: v.named(&target).await?,
+                named: v.named(target).await?,
                 mark: Box::new(mark),
                 setting: None,
             }
             .into());
         }
-        v.require_arrival(&target).await?;
+        v.require_arrival(target).await?;
         let settings = self.settings().await?;
         let stored = v.settings().await?;
-        if v.below_minimum().await?.contains(&target) {
+        if v.below_minimum().await?.iter().any(|b| b == target) {
             return Err(VersionRefusal::BelowMinimum {
-                named: v.named(&target).await?,
+                named: v.named(target).await?,
                 minimum: v
                     .named(stored.policy.minimum.as_deref().unwrap_or_default())
                     .await?,
@@ -1628,7 +1835,7 @@ impl<'a> Rollouts<'a> {
         let active = v.active_version().await?;
         let per_version = v.tenants_per_version().await?;
         if let (Some(list), Some(active)) = (&stored.policy.served, &active) {
-            if active != &target && !list.contains(active) {
+            if active != target && !list.contains(active) {
                 return Err(RolloutRefusal::Stranded {
                     version: active.clone(),
                     list: list.clone(),
@@ -1638,21 +1845,23 @@ impl<'a> Rollouts<'a> {
         }
         let off_target: u64 = per_version
             .iter()
-            .filter(|(ver, _)| *ver != &target)
+            .filter(|(ver, _)| *ver != target)
             .map(|(_, n)| *n)
             .sum();
-        if active.as_deref() == Some(target.as_str()) && off_target == 0 {
-            return Err(RolloutRefusal::Nothing { version: target });
+        if active.as_deref() == Some(target) && off_target == 0 {
+            return Err(RolloutRefusal::Nothing {
+                version: target.to_string(),
+            });
         }
         // The deployment's own database holds every table the version
         // asserts: the tenants on it are pinned with no expand of their own.
         let artifact = v
-            .get(&target)
+            .get(target)
             .await?
-            .ok_or_else(|| VersionRefusal::UnknownVersion(target.clone()))?;
+            .ok_or_else(|| VersionRefusal::UnknownVersion(target.to_string()))?;
         let program =
             Program::from_artifact(&artifact).map_err(|why| RolloutRefusal::DeploymentBehind {
-                version: target.clone(),
+                version: target.to_string(),
                 from: active.clone().unwrap_or_default(),
                 why: format!("it does not compile here: {why}"),
             })?;
@@ -1660,213 +1869,173 @@ impl<'a> Rollouts<'a> {
             Ok(sa::SchemaState::Matches { .. }) => {}
             // A rename the tenants there take by moves with dual writes,
             // as each tenant with a database of its own does (11b part 3).
-            Ok(_) if crate::every_tenant::moves_there(self.pool, &target).await => {}
+            Ok(_) if crate::every_tenant::moves_there(self.pool, target).await => {}
             Ok(other) => {
                 return Err(RolloutRefusal::DeploymentBehind {
-                    version: target,
+                    version: target.to_string(),
                     from: active.unwrap_or_default(),
                     why: format!("{other:?}"),
                 })
             }
             Err(e) => return Err(RolloutRefusal::Store(PoolError::db(e))),
         }
+        Ok((settings, active, off_target, program))
+    }
 
-        let strategy = opts
-            .strategy
-            .or(settings.strategy)
-            .unwrap_or(settings.default_strategy);
-        let check = |setting: &str, n: Option<i64>| -> Result<(), RolloutRefusal> {
-            match n {
-                Some(n) if n < 1 => Err(RolloutRefusal::Setting {
-                    setting: setting.to_string(),
-                    value: n.to_string(),
-                    why: "it is 1 or more".into(),
-                }),
-                _ => Ok(()),
-            }
-        };
-        check(BATCH_INTERVAL_SETTING, opts.batch_interval)?;
-        check(WINDOW_SETTING, opts.window)?;
-        check(FAILURE_THRESHOLD_SETTING, opts.failure_threshold)?;
-        check("batchSize", opts.batch_size)?;
-        let batch_interval = opts.batch_interval.unwrap_or(settings.batch_interval);
-        let window = opts.window.unwrap_or(settings.window);
-        let failure_threshold = opts.failure_threshold.unwrap_or(settings.failure_threshold);
-        let deployment_space = opts.deployment_space.unwrap_or(settings.deployment_space);
-        let batch_size = match (strategy, opts.batch_size) {
-            (Strategy::All, _) => i64::MAX / 4,
-            (_, Some(n)) => n,
-            (_, None) => {
-                // Enough per batch to finish within the window: a target,
-                // never a deadline (§1.5).
-                let batches = (window / batch_interval.max(1)).max(1);
-                let total = off_target.max(1) as i64;
-                ((total + batches - 1) / batches).max(1)
-            }
-        };
-
-        // Increment 10c: the first stage, its health and the channel.
-        let bad = |setting: &str, value: &str, why: &str| RolloutRefusal::Setting {
-            setting: setting.to_string(),
-            value: value.chars().take(40).collect(),
-            why: why.to_string(),
-        };
-        let canary_count = opts.canary_count.unwrap_or(settings.canary_count);
-        if canary_count < 1 {
+    /// The group strategy's first stage: the tenants the group names, each
+    /// one this deployment serves.
+    async fn group_stage(
+        &self,
+        opts: &StartOptions,
+        settings: &RolloutSettings,
+        at: u64,
+    ) -> Result<(Option<Vec<String>>, String), RolloutRefusal> {
+        let bad = bad_setting;
+        let group = opts.group.clone().unwrap_or(settings.group.clone());
+        if group.is_empty() {
             return Err(bad(
-                CANARY_COUNT_SETTING,
-                &canary_count.to_string(),
-                "it is 1 or more",
+                GROUP_SETTING,
+                "",
+                "the group strategy names the tenants that move first: `--group a,b` \
+                 or `ordo rollout set rollout.group a,b --reason \"...\"`",
             ));
         }
-        let canary_wait = opts.canary_wait.unwrap_or(settings.canary_wait);
-        if canary_wait < 0 {
+        let max_group = crate::input_caps::InputCaps::current().rollout_group;
+        if group.len() > max_group {
             return Err(bad(
-                CANARY_WAIT_SETTING,
-                &canary_wait.to_string(),
-                "it is 0 seconds or more",
-            ));
-        }
-        let health_error_rate = opts.health_error_rate.unwrap_or(settings.health_error_rate);
-        if !(1..=10_000).contains(&health_error_rate) {
-            return Err(bad(
-                HEALTH_ERROR_RATE_SETTING,
-                &health_error_rate.to_string(),
-                "it is a percentage from 0.01% to 100%",
-            ));
-        }
-        let health_min_calls = opts.health_min_calls.unwrap_or(settings.health_min_calls);
-        if !(0..=crate::rollout_strategies::MAX_MIN_CALLS).contains(&health_min_calls) {
-            return Err(bad(
-                HEALTH_MIN_CALLS_SETTING,
-                &health_min_calls.to_string(),
+                GROUP_SETTING,
+                &group.len().to_string(),
                 &format!(
-                    "it is a whole number of calls from 0 to {}",
-                    crate::rollout_strategies::MAX_MIN_CALLS
+                    "a group names {max_group} tenants at most (`limits.rollout_group`; \
+                     `ordo versions set limits.rollout_group <n> --reason \"...\"` \
+                     changes it)"
                 ),
             ));
         }
-        let alert_channel = match &opts.alert_channel {
-            Some(c) => crate::rollout_strategies::check_channel(c)
-                .map_err(|why| bad(ALERT_CHANNEL_SETTING, c, &why))?,
-            None => settings.alert_channel.clone(),
-        };
-        let share_partners = opts.share_partners.unwrap_or(settings.share_partners);
-        // The first stage, in its order, before the rows are written.
-        let (first, selection): (Option<Vec<String>>, String) = match strategy {
-            Strategy::Group => {
-                let group = opts.group.clone().unwrap_or(settings.group.clone());
-                if group.is_empty() {
-                    return Err(bad(
-                        GROUP_SETTING,
-                        "",
-                        "the group strategy names the tenants that move first: `--group a,b` \
-                         or `ordo rollout set rollout.group a,b --reason \"...\"`",
-                    ));
-                }
-                let max_group = crate::input_caps::InputCaps::current().rollout_group;
-                if group.len() > max_group {
-                    return Err(bad(
-                        GROUP_SETTING,
-                        &group.len().to_string(),
-                        &format!(
-                            "a group names {max_group} tenants at most (`limits.rollout_group`; \
-                             `ordo versions set limits.rollout_group <n> --reason \"...\"` \
-                             changes it)"
-                        ),
-                    ));
-                }
-                let known = crate::rollout_strategies::facts(
-                    self.pool,
-                    None,
-                    &crate::rollout_strategies::Needs::default(),
-                    at,
-                )
-                .await?;
-                if let Some(t) = group
-                    .iter()
-                    .find(|t| !known.iter().any(|f| &f.tenant == *t))
-                {
-                    return Err(RolloutRefusal::Tenant {
-                        tenant: t.clone(),
-                        why: "the group names it, and it is not a tenant this deployment \
-                              serves. `std.deployment.tenants` lists them"
-                            .into(),
-                    });
-                }
-                let text = format!("group: {}", group.join(","));
-                (Some(group), text)
-            }
-            Strategy::Query => {
-                let q = opts.query.clone().or(settings.query.clone());
-                let order = opts.order.clone().or(settings.order.clone());
-                let Some(q) = q.filter(|q| !q.trim().is_empty()) else {
-                    return Err(bad(
-                        QUERY_SETTING,
-                        "",
-                        "the query strategy selects with a condition over the tenant facts: \
-                         `--query \"members < 5\"` or `ordo rollout set rollout.query ...`",
-                    ));
-                };
-                let max_query = crate::input_caps::InputCaps::current().query_chars;
-                if q.chars().count() > max_query
-                    || order.as_deref().unwrap_or_default().chars().count() > max_query
-                {
-                    return Err(bad(
-                        QUERY_SETTING,
-                        &q,
-                        &format!(
-                            "a query and its order are {max_query} characters at most \
-                             (`limits.query_chars`; `ordo versions set limits.query_chars <n> \
-                             --reason \"...\"` changes it)"
-                        ),
-                    ));
-                }
-                let limit = opts.limit.or(settings.limit);
-                if let Some(n) = limit.filter(|n| *n < 1) {
-                    return Err(bad(LIMIT_SETTING, &n.to_string(), "it is 1 or more"));
-                }
-                let parsed = crate::rollout_strategies::Query::parse(&q, order.as_deref())
-                    .map_err(|why| bad(QUERY_SETTING, &q, &why))?
-                    .limited(limit.map(|n| n as usize));
-                // `rows.<entity>` names an entity of the version rolled out.
-                if let Some(e) = parsed
-                    .needs()
-                    .rows
-                    .iter()
-                    .find(|e| !program.schema.entities.iter().any(|x| &x.name == *e))
-                {
-                    return Err(bad(
-                        QUERY_SETTING,
-                        &q,
-                        &format!(
-                            "`rows.{e}` names no entity of {target}; it has {}",
-                            program
-                                .schema
-                                .entities
-                                .iter()
-                                .map(|x| x.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    ));
-                }
-                let facts =
-                    crate::rollout_strategies::facts(self.pool, self.pools, parsed.needs(), at)
-                        .await?;
-                let mut text = match &order {
-                    Some(o) => format!("query: {q}; order: {o}"),
-                    None => format!("query: {q}"),
-                };
-                if let Some(n) = limit {
-                    text.push_str(&format!("; limit: {n}"));
-                }
-                (Some(parsed.select(facts)), text)
-            }
-            Strategy::Canary => (None, format!("canary: {canary_count}")),
-            _ => (None, String::new()),
-        };
+        let known = crate::rollout_strategies::facts(
+            self.pool,
+            None,
+            &crate::rollout_strategies::Needs::default(),
+            at,
+        )
+        .await?;
+        if let Some(t) = group
+            .iter()
+            .find(|t| !known.iter().any(|f| &f.tenant == *t))
+        {
+            return Err(RolloutRefusal::Tenant {
+                tenant: t.clone(),
+                why: "the group names it, and it is not a tenant this deployment \
+                      serves. `std.deployment.tenants` lists them"
+                    .into(),
+            });
+        }
+        let text = format!("group: {}", group.join(","));
+        Ok((Some(group), text))
+    }
 
+    /// The query strategy's first stage: the tenants the query selects
+    /// over their facts, in its order, up to its limit.
+    async fn query_stage(
+        &self,
+        opts: &StartOptions,
+        settings: &RolloutSettings,
+        program: &Program,
+        target: &str,
+        at: u64,
+    ) -> Result<(Option<Vec<String>>, String), RolloutRefusal> {
+        let bad = bad_setting;
+        let q = opts.query.clone().or(settings.query.clone());
+        let order = opts.order.clone().or(settings.order.clone());
+        let Some(q) = q.filter(|q| !q.trim().is_empty()) else {
+            return Err(bad(
+                QUERY_SETTING,
+                "",
+                "the query strategy selects with a condition over the tenant facts: \
+                 `--query \"members < 5\"` or `ordo rollout set rollout.query ...`",
+            ));
+        };
+        let max_query = crate::input_caps::InputCaps::current().query_chars;
+        if q.chars().count() > max_query
+            || order.as_deref().unwrap_or_default().chars().count() > max_query
+        {
+            return Err(bad(
+                QUERY_SETTING,
+                &q,
+                &format!(
+                    "a query and its order are {max_query} characters at most \
+                     (`limits.query_chars`; `ordo versions set limits.query_chars <n> \
+                     --reason \"...\"` changes it)"
+                ),
+            ));
+        }
+        let limit = opts.limit.or(settings.limit);
+        if let Some(n) = limit.filter(|n| *n < 1) {
+            return Err(bad(LIMIT_SETTING, &n.to_string(), "it is 1 or more"));
+        }
+        let parsed = crate::rollout_strategies::Query::parse(&q, order.as_deref())
+            .map_err(|why| bad(QUERY_SETTING, &q, &why))?
+            .limited(limit.map(|n| n as usize));
+        // `rows.<entity>` names an entity of the version rolled out.
+        if let Some(e) = parsed
+            .needs()
+            .rows
+            .iter()
+            .find(|e| !program.schema.entities.iter().any(|x| &x.name == *e))
+        {
+            return Err(bad(
+                QUERY_SETTING,
+                &q,
+                &format!(
+                    "`rows.{e}` names no entity of {target}; it has {}",
+                    program
+                        .schema
+                        .entities
+                        .iter()
+                        .map(|x| x.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        let facts =
+            crate::rollout_strategies::facts(self.pool, self.pools, parsed.needs(), at).await?;
+        let mut text = match &order {
+            Some(o) => format!("query: {q}; order: {o}"),
+            None => format!("query: {q}"),
+        };
+        if let Some(n) = limit {
+            text.push_str(&format!("; limit: {n}"));
+        }
+        Ok((Some(parsed.select(facts)), text))
+    }
+
+    /// The rollout's rows, in one transaction begun and committed here:
+    /// the `$rollouts` row under the pin lock, its tenants queued, and its
+    /// first stage marked. Answers the rollout's id.
+    async fn write_rollout(
+        &self,
+        target: &str,
+        active: Option<&str>,
+        p: &StartParams,
+        actor: &str,
+        at: u64,
+        (first, selection): (Option<Vec<String>>, String),
+    ) -> Result<i64, RolloutRefusal> {
+        let StartParams {
+            strategy,
+            batch_interval,
+            window,
+            failure_threshold,
+            deployment_space,
+            batch_size,
+            canary_count,
+            canary_wait,
+            health_error_rate,
+            health_min_calls,
+            ref alert_channel,
+            share_partners,
+        } = *p;
         crate::versions::ensure_build_tables(self.pool).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
@@ -1893,12 +2062,12 @@ impl<'a> Rollouts<'a> {
                    {canary_wait}, {health_error_rate}, {}, {share_partners}, {}, {}, \
                    {health_min_calls}) \
                  RETURNING \"id\"",
-                sql_lit(&target),
-                active.as_deref().map(sql_lit).unwrap_or_else(|| "NULL".into()),
+                sql_lit(target),
+                active.map(sql_lit).unwrap_or_else(|| "NULL".into()),
                 sql_lit(strategy.as_str()),
                 sql_lit(deployment_space.as_str()),
                 sql_lit(actor),
-                sql_lit(&alert_channel),
+                sql_lit(alert_channel),
                 sql_lit(&selection),
                 sql_lit(if strategy.staged() {
                     Gate::Pending.as_str()
@@ -1911,7 +2080,7 @@ impl<'a> Rollouts<'a> {
             .and_then(|r| r.first().cloned().flatten())
             .and_then(|v| v.parse::<i64>().ok())
             .ok_or_else(|| PoolError::db("the rollout's id was not returned"))?;
-        if active.as_deref() != Some(target.as_str()) {
+        if active != Some(target) {
             tx.rows(&format!(
                 "INSERT INTO \"$rollout_tenants\" (\"rollout\", \"space\", \"ord\", \"state\", \"at\") \
                  VALUES ({id}, {}, 0, 'queued', {at})",
@@ -1927,52 +2096,13 @@ impl<'a> Rollouts<'a> {
              FROM \"$spaces\" \
              WHERE \"state\" IN ('provisioning', 'active', 'paused') \
                AND \"version\" IS NOT NULL AND \"version\" <> {} {}",
-            sql_lit(&target),
+            sql_lit(target),
             crate::versions::NOT_IN_A_BUILD,
         ))
         .await?;
-        // The first stage: a random few for a canary; the group or the
-        // query's tenants, in their order, ahead of every other tenant.
-        if strategy == Strategy::Canary {
-            tx.rows(&format!(
-                "UPDATE \"$rollout_tenants\" SET \"stage\" = 0 \
-                 WHERE \"rollout\" = {id} AND \"space\" IN ( \
-                   SELECT \"space\" FROM \"$rollout_tenants\" \
-                   WHERE \"rollout\" = {id} AND \"space\" <> {step} \
-                   ORDER BY random() LIMIT {canary_count})",
-                step = sql_lit(DEPLOYMENT_STEP)
-            ))
-            .await?;
-        }
-        for (i, t) in first.iter().flatten().enumerate() {
-            tx.rows(&format!(
-                "UPDATE \"$rollout_tenants\" SET \"stage\" = 0, \"ord\" = {} \
-                 WHERE \"rollout\" = {id} AND \"space\" = {}",
-                i + 1,
-                sql_lit(t)
-            ))
-            .await?;
-        }
-        if strategy.staged() {
-            // A first stage with nothing in it has nothing to wait on.
-            let none = tx
-                .rows(&format!(
-                    "SELECT count(*) FROM \"$rollout_tenants\" WHERE \"rollout\" = {id} \
-                     AND \"stage\" = 0"
-                ))
-                .await?
-                .first()
-                .and_then(|r| r.first().cloned().flatten())
-                .is_some_and(|n| n == "0");
-            if none {
-                tx.rows(&format!(
-                    "UPDATE \"$rollouts\" SET \"gate\" = 'passed' WHERE \"id\" = {id}"
-                ))
-                .await?;
-            }
-        }
+        mark_first_stage(&tx, id, strategy, canary_count, first).await?;
         tx.commit().await?;
-        self.get(id).await?.ok_or(RolloutRefusal::NoSuch { id })
+        Ok(id)
     }
 
     async fn set_state(
@@ -2541,79 +2671,14 @@ async fn lead(
     if r.state != RolloutState::Running {
         return Ok(());
     }
-
-    // Tenants made since it started, and any still off the target: a
-    // rollout reads its tenant set again each turn (§1.3).
-    pool.rows(&format!(
-        "INSERT INTO \"$rollout_tenants\" (\"rollout\", \"space\", \"ord\", \"state\", \"at\") \
-         SELECT {id}, s.\"$space\", \
-           (SELECT coalesce(max(\"ord\"), 0) FROM \"$rollout_tenants\" WHERE \"rollout\" = {id}) \
-             + row_number() OVER (ORDER BY s.\"$space\"), 'queued', {now} \
-         FROM \"$spaces\" s \
-         WHERE s.\"state\" IN ('provisioning', 'active', 'paused') \
-           AND s.\"version\" IS NOT NULL AND s.\"version\" <> {target} \
-           AND NOT EXISTS (SELECT 1 FROM \"$rollout_tenants\" t \
-             WHERE t.\"rollout\" = {id} AND t.\"space\" = s.\"$space\") {not_in_a_build}",
-        id = r.id,
-        target = sql_lit(&r.target),
-        not_in_a_build = crate::versions::NOT_IN_A_BUILD,
-    ))
-    .await?;
-
-    // Where each pending tenant is now: on the target already (a catch-up
-    // move, a new tenant), moved by a person on its own (a hotfix, Q3), or
-    // gone.
-    let rows = pool
-        .rows(&format!(
-            "SELECT t.\"space\", s.\"version\", s.\"state\", \
-               (SELECT p.\"cause\" || ' ' || p.\"actor\" || ' ' || p.\"to\" FROM \"$pins\" p \
-                 WHERE p.\"space\" = t.\"space\" AND p.\"seq\" > {pin_seq} \
-                 ORDER BY p.\"seq\" DESC LIMIT 1), \
-               (SELECT b.\"build\" FROM \"$tenant_build_members\" b \
-                 WHERE b.\"space\" = t.\"space\") \
-             FROM \"$rollout_tenants\" t \
-             LEFT JOIN \"$spaces\" s ON s.\"$space\" = t.\"space\" \
-             WHERE t.\"rollout\" = {id} AND t.\"space\" <> {step} \
-               AND t.\"state\" IN ('queued', 'waiting', 'moving', 'failed')",
-            pin_seq = r.pin_seq,
-            id = r.id,
-            step = sql_lit(DEPLOYMENT_STEP),
-        ))
-        .await?;
-    for row in rows {
-        let space = row.first().cloned().flatten().unwrap_or_default();
-        let version = row.get(1).cloned().flatten();
-        let state = row.get(2).cloned().flatten();
-        let last = row.get(3).cloned().flatten().unwrap_or_default();
-        let build = row.get(4).cloned().flatten();
-        let serving = matches!(state.as_deref(), Some("provisioning" | "active" | "paused"));
-        if let Some(build) = build {
-            // It joined a tenant build after the rollout started: the build
-            // moves it now (increment 16).
-            let why = format!("it is in tenant build `{build}`, which moves it");
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
-                .await?;
-            out.skipped.push((space, why));
-        } else if !serving {
-            let why = "it no longer serves (reaped or failed)".to_string();
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
-                .await?;
-            out.skipped.push((space, why));
-        } else if version.as_deref() == Some(r.target.as_str()) {
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Moved, "", now)
-                .await?;
-        } else if let Some(rest) = last.strip_prefix("pin ") {
-            let (who, to) = rest.rsplit_once(' ').unwrap_or((rest, ""));
-            let why = format!("moved on its own to {to} by {who}");
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
-                .await?;
-            out.skipped.push((space, why));
-        }
-    }
+    let turn = Turn {
+        ops,
+        pool,
+        rollouts,
+        now,
+    };
+    turn.queue_new_tenants(&r).await?;
+    turn.settle_pending(&r, out).await?;
 
     if r.deployment_space == DeploymentSpace::First {
         out.deployment_moved = rollouts.deployment_step(&r, &ops.home, ACTOR, now).await?;
@@ -2624,41 +2689,129 @@ async fn lead(
     // first stage has nothing left to move and has been healthy for
     // `rollout.canary_wait`.
     let mut r = r;
-    if r.gate == Gate::Pending {
+    if r.gate == Gate::Pending && !turn.judge_first_stage(&mut r, out).await? {
+        return Ok(());
+    }
+
+    let due = r.batches == 0
+        || r.strategy == Strategy::All
+        || now
+            >= r.last_batch_at
+                .saturating_add(r.batch_interval.max(0) as u64);
+    if due {
+        batch(ops, &r, now, out).await?;
+    }
+
+    if turn.pause_on_failures(&r, out).await? {
+        return Ok(());
+    }
+    turn.finish_when_done(&r, out).await
+}
+
+/// One turn of the leader over the open rollout: the deployment's ops
+/// and pool, the rollouts client, and the time of the turn.
+struct Turn<'a> {
+    ops: &'a DeploymentOps,
+    pool: &'a Pool,
+    rollouts: Rollouts<'a>,
+    now: u64,
+}
+
+impl Turn<'_> {
+    /// Tenants made since it started, and any still off the target: a
+    /// rollout reads its tenant set again each turn (§1.3).
+    async fn queue_new_tenants(&self, r: &Rollout) -> Result<(), RolloutRefusal> {
+        let (pool, now) = (self.pool, self.now);
+        pool.rows(&format!(
+            "INSERT INTO \"$rollout_tenants\" (\"rollout\", \"space\", \"ord\", \"state\", \"at\") \
+             SELECT {id}, s.\"$space\", \
+               (SELECT coalesce(max(\"ord\"), 0) FROM \"$rollout_tenants\" WHERE \"rollout\" = {id}) \
+                 + row_number() OVER (ORDER BY s.\"$space\"), 'queued', {now} \
+             FROM \"$spaces\" s \
+             WHERE s.\"state\" IN ('provisioning', 'active', 'paused') \
+               AND s.\"version\" IS NOT NULL AND s.\"version\" <> {target} \
+               AND NOT EXISTS (SELECT 1 FROM \"$rollout_tenants\" t \
+                 WHERE t.\"rollout\" = {id} AND t.\"space\" = s.\"$space\") {not_in_a_build}",
+            id = r.id,
+            target = sql_lit(&r.target),
+            not_in_a_build = crate::versions::NOT_IN_A_BUILD,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Where each pending tenant is now: on the target already (a catch-up
+    /// move, a new tenant), moved by a person on its own (a hotfix, Q3), or
+    /// gone.
+    async fn settle_pending(&self, r: &Rollout, out: &mut Ticked) -> Result<(), RolloutRefusal> {
+        let (pool, rollouts, now) = (self.pool, self.rollouts, self.now);
+        let rows = pool
+            .rows(&format!(
+                "SELECT t.\"space\", s.\"version\", s.\"state\", \
+                   (SELECT p.\"cause\" || ' ' || p.\"actor\" || ' ' || p.\"to\" FROM \"$pins\" p \
+                     WHERE p.\"space\" = t.\"space\" AND p.\"seq\" > {pin_seq} \
+                     ORDER BY p.\"seq\" DESC LIMIT 1), \
+                   (SELECT b.\"build\" FROM \"$tenant_build_members\" b \
+                     WHERE b.\"space\" = t.\"space\") \
+                 FROM \"$rollout_tenants\" t \
+                 LEFT JOIN \"$spaces\" s ON s.\"$space\" = t.\"space\" \
+                 WHERE t.\"rollout\" = {id} AND t.\"space\" <> {step} \
+                   AND t.\"state\" IN ('queued', 'waiting', 'moving', 'failed')",
+                pin_seq = r.pin_seq,
+                id = r.id,
+                step = sql_lit(DEPLOYMENT_STEP),
+            ))
+            .await?;
+        for row in rows {
+            let space = row.first().cloned().flatten().unwrap_or_default();
+            let version = row.get(1).cloned().flatten();
+            let state = row.get(2).cloned().flatten();
+            let last = row.get(3).cloned().flatten().unwrap_or_default();
+            let build = row.get(4).cloned().flatten();
+            let serving = matches!(state.as_deref(), Some("provisioning" | "active" | "paused"));
+            if let Some(build) = build {
+                // It joined a tenant build after the rollout started: the build
+                // moves it now (increment 16).
+                let why = format!("it is in tenant build `{build}`, which moves it");
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
+                    .await?;
+                out.skipped.push((space, why));
+            } else if !serving {
+                let why = "it no longer serves (reaped or failed)".to_string();
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
+                    .await?;
+                out.skipped.push((space, why));
+            } else if version.as_deref() == Some(r.target.as_str()) {
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Moved, "", now)
+                    .await?;
+            } else if let Some(rest) = last.strip_prefix("pin ") {
+                let (who, to) = rest.rsplit_once(' ').unwrap_or((rest, ""));
+                let why = format!("moved on its own to {to} by {who}");
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
+                    .await?;
+                out.skipped.push((space, why));
+            }
+        }
+        Ok(())
+    }
+
+    /// The pending first stage judged: paused when unhealthy, or too quiet
+    /// once its wait ends; passed once it has nothing left to move and has
+    /// waited. `false`: the rollout paused, and the turn ends.
+    async fn judge_first_stage(
+        &self,
+        r: &mut Rollout,
+        out: &mut Ticked,
+    ) -> Result<bool, RolloutRefusal> {
+        let (pool, now) = (self.pool, self.now);
         let (calls, faults) = crate::rollout_strategies::health_of(pool, r.id).await?;
         if crate::rollout_strategies::unhealthy(calls, faults, r.health_error_rate) {
-            let why = format!(
-                "{UNHEALTHY}: {faults} of {calls} calls to the tenants that moved failed on the \
-                 server, at or over {HEALTH_ERROR_RATE_SETTING} {}. The rest stay on {}. \
-                 `ordo rollout resume` moves them anyway; `ordo rollout abort` stops here, \
-                 and `ordo rollback` moves the moved tenants back",
-                crate::rollout_strategies::format_rate(r.health_error_rate),
-                r.from.as_deref().unwrap_or("their version"),
-            );
-            rollouts
-                .set_state(r.id, RolloutState::Paused, &why, now, "")
-                .await?;
-            ops.record(
-                ACTOR,
-                STATUS,
-                "rollout-paused",
-                format!(
-                    "rollout={} target={} unhealthy calls={calls} faults={faults}",
-                    r.id, r.target
-                ),
-            );
-            alert(
-                ops,
-                &r,
-                &format!("Rollout {} to {} paused: unhealthy", r.id, r.target),
-                &why,
-                now,
-                out,
-            )
-            .await;
-            out.paused = true;
-            out.unhealthy = true;
-            return Ok(());
+            self.pause_unhealthy(r, calls, faults, out).await?;
+            return Ok(false);
         }
         let first_left: i64 = pool
             .rows(&format!(
@@ -2685,83 +2838,32 @@ async fn lead(
             // fewer calls than `rollout.health_min_calls` when its wait ends
             // pause the rollout, naming the setting.
             if waited && crate::rollout_strategies::too_quiet(calls, r.health_min_calls) {
-                let why = format!(
-                    "{QUIET}: the tenants that moved first had {calls} call(s) while the \
-                     rollout waited, fewer than {HEALTH_MIN_CALLS_SETTING} {}, so their \
-                     health proves nothing. The rest stay on {}. `ordo rollout resume` moves \
-                     them anyway; `ordo rollout set {HEALTH_MIN_CALLS_SETTING} <n> --reason \
-                     \"...\"` lowers the number for the next rollout; `ordo rollout abort` \
-                     stops here",
-                    r.health_min_calls,
-                    r.from.as_deref().unwrap_or("their version"),
-                );
-                rollouts
-                    .set_state(r.id, RolloutState::Paused, &why, now, "")
-                    .await?;
-                ops.record(
-                    ACTOR,
-                    STATUS,
-                    "rollout-paused",
-                    format!(
-                        "rollout={} target={} quiet calls={calls} min={}",
-                        r.id, r.target, r.health_min_calls
-                    ),
-                );
-                alert(
-                    ops,
-                    &r,
-                    &format!("Rollout {} to {} paused: too few calls", r.id, r.target),
-                    &why,
-                    now,
-                    out,
-                )
-                .await;
-                out.paused = true;
-                out.quiet = true;
-                return Ok(());
+                self.pause_quiet(r, calls, out).await?;
+                return Ok(false);
             }
             if waited {
-                pool.rows(&format!(
-                    "UPDATE \"$rollouts\" SET \"gate\" = 'passed', \"last_batch_at\" = 0 \
-                     WHERE \"id\" = {}",
-                    r.id
-                ))
-                .await?;
-                ops.record(
-                    ACTOR,
-                    STATUS,
-                    "rollout-first-stage-healthy",
-                    format!(
-                        "rollout={} target={} calls={calls} faults={faults}",
-                        r.id, r.target
-                    ),
-                );
-                r.gate = Gate::Passed;
-                r.last_batch_at = 0;
-                out.gate_passed = true;
+                self.pass_gate(r, calls, faults, out).await?;
             }
         }
+        Ok(true)
     }
 
-    let due = r.batches == 0
-        || r.strategy == Strategy::All
-        || now
-            >= r.last_batch_at
-                .saturating_add(r.batch_interval.max(0) as u64);
-    if due {
-        batch(ops, &r, now, out).await?;
-    }
-
-    // The threshold counts failures since the last resume.
-    let failed = rollouts.count(r.id, TenantState::Failed).await?;
-    if !out.failed.is_empty() && failed - r.failed_base >= r.failure_threshold {
-        let names: Vec<String> = out.failed.iter().map(|(t, _)| t.clone()).collect();
+    /// The first stage is unhealthy: the rollout pauses, and says so.
+    async fn pause_unhealthy(
+        &self,
+        r: &Rollout,
+        calls: u64,
+        faults: u64,
+        out: &mut Ticked,
+    ) -> Result<(), RolloutRefusal> {
+        let (ops, rollouts, now) = (self.ops, self.rollouts, self.now);
         let why = format!(
-            "{} tenant(s) failed, {FAILURE_THRESHOLD_SETTING} is {}: {}. `ordo rollout \
-             retry <tenant>` or `ordo rollout skip <tenant>`, then `ordo rollout resume`",
-            failed - r.failed_base,
-            r.failure_threshold,
-            names.join(", ")
+            "{UNHEALTHY}: {faults} of {calls} calls to the tenants that moved failed on the \
+             server, at or over {HEALTH_ERROR_RATE_SETTING} {}. The rest stay on {}. \
+             `ordo rollout resume` moves them anyway; `ordo rollout abort` stops here, \
+             and `ordo rollback` moves the moved tenants back",
+            crate::rollout_strategies::format_rate(r.health_error_rate),
+            r.from.as_deref().unwrap_or("their version"),
         );
         rollouts
             .set_state(r.id, RolloutState::Paused, &why, now, "")
@@ -2771,104 +2873,232 @@ async fn lead(
             STATUS,
             "rollout-paused",
             format!(
-                "rollout={} target={} failed={}",
-                r.id,
-                r.target,
-                names.join(",")
+                "rollout={} target={} unhealthy calls={calls} faults={faults}",
+                r.id, r.target
             ),
         );
         alert(
             ops,
-            &r,
-            &format!("Rollout {} to {} paused: tenants failed", r.id, r.target),
+            r,
+            &format!("Rollout {} to {} paused: unhealthy", r.id, r.target),
             &why,
             now,
             out,
         )
         .await;
         out.paused = true;
-        return Ok(());
+        out.unhealthy = true;
+        Ok(())
     }
 
-    // Finished when nothing is left to move: the deployment's own space
-    // last when it goes last.
-    let left: i64 = pool
-        .rows(&format!(
-            "SELECT count(*) FROM \"$rollout_tenants\" WHERE \"rollout\" = {} \
-             AND \"space\" <> {} AND \"state\" IN ('queued', 'waiting', 'moving')",
-            r.id,
-            sql_lit(DEPLOYMENT_STEP)
-        ))
-        .await?
-        .first()
-        .and_then(|r| r.first().cloned().flatten())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    // A first stage still judged keeps the rollout open, even with nothing
-    // else to move: "active" flips only once it is healthy.
-    if left == 0 && r.gate != Gate::Pending {
-        if r.deployment_space == DeploymentSpace::Last {
-            out.deployment_moved |= rollouts.deployment_step(&r, &ops.home, ACTOR, now).await?;
-        }
-        // "Active" flips last (Q5): sign-in and new tenants follow now.
-        let warning = match rollouts.activate(&r, ACTOR, now).await {
-            Ok(w) => w,
-            // The deployment's own database does not hold the target: the
-            // rollout stays open and says why, told once.
-            Err(e @ RolloutRefusal::EndBehind { .. }) => {
-                let why = e.to_string();
-                if r.reason != why {
-                    rollouts.set_state(r.id, r.state, &why, now, "").await?;
-                    ops.record(
-                        ACTOR,
-                        STATUS,
-                        "rollout-end-waits",
-                        format!("rollout={} target={} {why}", r.id, r.target),
-                    );
-                    alert(
-                        ops,
-                        &r,
-                        &format!("Rollout {} to {} waits to finish", r.id, r.target),
-                        &why,
-                        now,
-                        out,
-                    )
-                    .await;
-                }
-                out.end_waits = Some(why);
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        let moved = rollouts.count(r.id, TenantState::Moved).await?;
-        let failed = rollouts.count(r.id, TenantState::Failed).await?;
-        let skipped = rollouts.count(r.id, TenantState::Skipped).await?;
-        let why = format!("{moved} moved, {failed} failed, {skipped} skipped");
-        let why = match warning {
-            Some(warning) => format!("{why}. {warning}"),
-            None => why,
-        };
+    /// The first stage had too few calls to prove anything: the rollout
+    /// pauses, naming the setting.
+    async fn pause_quiet(
+        &self,
+        r: &Rollout,
+        calls: u64,
+        out: &mut Ticked,
+    ) -> Result<(), RolloutRefusal> {
+        let (ops, rollouts, now) = (self.ops, self.rollouts, self.now);
+        let why = format!(
+            "{QUIET}: the tenants that moved first had {calls} call(s) while the \
+             rollout waited, fewer than {HEALTH_MIN_CALLS_SETTING} {}, so their \
+             health proves nothing. The rest stay on {}. `ordo rollout resume` moves \
+             them anyway; `ordo rollout set {HEALTH_MIN_CALLS_SETTING} <n> --reason \
+             \"...\"` lowers the number for the next rollout; `ordo rollout abort` \
+             stops here",
+            r.health_min_calls,
+            r.from.as_deref().unwrap_or("their version"),
+        );
         rollouts
-            .set_state(r.id, RolloutState::Finished, &why, now, "")
+            .set_state(r.id, RolloutState::Paused, &why, now, "")
             .await?;
         ops.record(
             ACTOR,
             STATUS,
-            "rollout-finished",
-            format!("rollout={} target={} {why}", r.id, r.target),
+            "rollout-paused",
+            format!(
+                "rollout={} target={} quiet calls={calls} min={}",
+                r.id, r.target, r.health_min_calls
+            ),
         );
         alert(
             ops,
-            &r,
-            &format!("Rollout {} to {} finished", r.id, r.target),
+            r,
+            &format!("Rollout {} to {} paused: too few calls", r.id, r.target),
             &why,
             now,
             out,
         )
         .await;
-        out.finished = true;
+        out.paused = true;
+        out.quiet = true;
+        Ok(())
     }
-    Ok(())
+
+    /// The first stage is healthy and has waited: the gate passes, and
+    /// the next batch is due now.
+    async fn pass_gate(
+        &self,
+        r: &mut Rollout,
+        calls: u64,
+        faults: u64,
+        out: &mut Ticked,
+    ) -> Result<(), RolloutRefusal> {
+        let (ops, pool) = (self.ops, self.pool);
+        pool.rows(&format!(
+            "UPDATE \"$rollouts\" SET \"gate\" = 'passed', \"last_batch_at\" = 0 \
+             WHERE \"id\" = {}",
+            r.id
+        ))
+        .await?;
+        ops.record(
+            ACTOR,
+            STATUS,
+            "rollout-first-stage-healthy",
+            format!(
+                "rollout={} target={} calls={calls} faults={faults}",
+                r.id, r.target
+            ),
+        );
+        r.gate = Gate::Passed;
+        r.last_batch_at = 0;
+        out.gate_passed = true;
+        Ok(())
+    }
+
+    /// The threshold counts failures since the last resume. `true`: the
+    /// rollout paused on it, and the turn ends.
+    async fn pause_on_failures(
+        &self,
+        r: &Rollout,
+        out: &mut Ticked,
+    ) -> Result<bool, RolloutRefusal> {
+        let (ops, rollouts, now) = (self.ops, self.rollouts, self.now);
+        // The threshold counts failures since the last resume.
+        let failed = rollouts.count(r.id, TenantState::Failed).await?;
+        if !out.failed.is_empty() && failed - r.failed_base >= r.failure_threshold {
+            let names: Vec<String> = out.failed.iter().map(|(t, _)| t.clone()).collect();
+            let why = format!(
+                "{} tenant(s) failed, {FAILURE_THRESHOLD_SETTING} is {}: {}. `ordo rollout \
+                 retry <tenant>` or `ordo rollout skip <tenant>`, then `ordo rollout resume`",
+                failed - r.failed_base,
+                r.failure_threshold,
+                names.join(", ")
+            );
+            rollouts
+                .set_state(r.id, RolloutState::Paused, &why, now, "")
+                .await?;
+            ops.record(
+                ACTOR,
+                STATUS,
+                "rollout-paused",
+                format!(
+                    "rollout={} target={} failed={}",
+                    r.id,
+                    r.target,
+                    names.join(",")
+                ),
+            );
+            alert(
+                ops,
+                r,
+                &format!("Rollout {} to {} paused: tenants failed", r.id, r.target),
+                &why,
+                now,
+                out,
+            )
+            .await;
+            out.paused = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Finished when nothing is left to move: the deployment's own space
+    /// last when it goes last, then `active` flips.
+    async fn finish_when_done(&self, r: &Rollout, out: &mut Ticked) -> Result<(), RolloutRefusal> {
+        let (ops, pool, rollouts, now) = (self.ops, self.pool, self.rollouts, self.now);
+        // Finished when nothing is left to move: the deployment's own space
+        // last when it goes last.
+        let left: i64 = pool
+            .rows(&format!(
+                "SELECT count(*) FROM \"$rollout_tenants\" WHERE \"rollout\" = {} \
+                 AND \"space\" <> {} AND \"state\" IN ('queued', 'waiting', 'moving')",
+                r.id,
+                sql_lit(DEPLOYMENT_STEP)
+            ))
+            .await?
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        // A first stage still judged keeps the rollout open, even with nothing
+        // else to move: "active" flips only once it is healthy.
+        if left == 0 && r.gate != Gate::Pending {
+            if r.deployment_space == DeploymentSpace::Last {
+                out.deployment_moved |= rollouts.deployment_step(r, &ops.home, ACTOR, now).await?;
+            }
+            // "Active" flips last (Q5): sign-in and new tenants follow now.
+            let warning = match rollouts.activate(r, ACTOR, now).await {
+                Ok(w) => w,
+                // The deployment's own database does not hold the target: the
+                // rollout stays open and says why, told once.
+                Err(e @ RolloutRefusal::EndBehind { .. }) => {
+                    let why = e.to_string();
+                    if r.reason != why {
+                        rollouts.set_state(r.id, r.state, &why, now, "").await?;
+                        ops.record(
+                            ACTOR,
+                            STATUS,
+                            "rollout-end-waits",
+                            format!("rollout={} target={} {why}", r.id, r.target),
+                        );
+                        alert(
+                            ops,
+                            r,
+                            &format!("Rollout {} to {} waits to finish", r.id, r.target),
+                            &why,
+                            now,
+                            out,
+                        )
+                        .await;
+                    }
+                    out.end_waits = Some(why);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            let moved = rollouts.count(r.id, TenantState::Moved).await?;
+            let failed = rollouts.count(r.id, TenantState::Failed).await?;
+            let skipped = rollouts.count(r.id, TenantState::Skipped).await?;
+            let why = format!("{moved} moved, {failed} failed, {skipped} skipped");
+            let why = match warning {
+                Some(warning) => format!("{why}. {warning}"),
+                None => why,
+            };
+            rollouts
+                .set_state(r.id, RolloutState::Finished, &why, now, "")
+                .await?;
+            ops.record(
+                ACTOR,
+                STATUS,
+                "rollout-finished",
+                format!("rollout={} target={} {why}", r.id, r.target),
+            );
+            alert(
+                ops,
+                r,
+                &format!("Rollout {} to {} finished", r.id, r.target),
+                &why,
+                now,
+                out,
+            )
+            .await;
+            out.finished = true;
+        }
+        Ok(())
+    }
 }
 
 /// Tell the deployment owner on the rollout's channel beyond the stream

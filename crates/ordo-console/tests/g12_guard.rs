@@ -42,7 +42,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "added",
             src: "ordo-host/src/signin_ops/console_key_ops.rs",
-            test: "console_key.rs",
+            test: "signin/console_key.rs",
         },
     ),
     (
@@ -50,7 +50,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "revoked",
             src: "ordo-host/src/signin_ops/console_key_ops.rs",
-            test: "console_key.rs",
+            test: "signin/console_key.rs",
         },
     ),
     // Deploys (step 4).
@@ -81,7 +81,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "revoked",
             src: "ordo-host/src/evolution_ops/deploy_ops.rs",
-            test: "versions_revoke.rs",
+            test: "versions/versions_revoke.rs",
         },
     ),
     (
@@ -89,7 +89,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "unrevoked",
             src: "ordo-host/src/evolution_ops/deploy_ops.rs",
-            test: "versions_revoke.rs",
+            test: "versions/versions_revoke.rs",
         },
     ),
     // Maintenance windows (owner, 2026-11-04).
@@ -102,7 +102,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "rollout-started",
             src: "ordo-evolution/src/rollouts.rs",
-            test: "rollouts.rs",
+            test: "versions/rollouts.rs",
         },
     ),
     (
@@ -110,7 +110,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "rollout-resumed",
             src: "ordo-evolution/src/rollouts.rs",
-            test: "rollouts.rs",
+            test: "versions/rollouts.rs",
         },
     ),
     (
@@ -118,7 +118,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "rollout-skipped",
             src: "ordo-evolution/src/rollouts.rs",
-            test: "rollouts.rs",
+            test: "versions/rollouts.rs",
         },
     ),
     (
@@ -126,7 +126,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "rollout-retried",
             src: "ordo-evolution/src/rollouts.rs",
-            test: "rollouts.rs",
+            test: "versions/rollouts.rs",
         },
     ),
     (
@@ -134,7 +134,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "rollout-aborted",
             src: "ordo-evolution/src/rollouts.rs",
-            test: "rollouts.rs",
+            test: "versions/rollouts.rs",
         },
     ),
     (
@@ -142,7 +142,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "rollout-finished",
             src: "ordo-evolution/src/rollouts.rs",
-            test: "rollouts.rs",
+            test: "versions/rollouts.rs",
         },
     ),
     (
@@ -150,7 +150,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "rollout-held",
             src: "ordo-evolution/src/rollouts.rs",
-            test: "rollouts.rs",
+            test: "versions/rollouts.rs",
         },
     ),
     // The Moves screen (versions increments 7 and 11a).
@@ -160,7 +160,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "soak-reverted",
             src: "ordo-evolution/src/evolve.rs",
-            test: "prev_rename.rs",
+            test: "evolve/prev_rename.rs",
         },
     ),
     (
@@ -168,7 +168,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "soak-closed",
             src: "ordo-evolution/src/evolve.rs",
-            test: "prev_rename.rs",
+            test: "evolve/prev_rename.rs",
         },
     ),
     // The Tenant builds screen (versions increment 16).
@@ -178,7 +178,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "tenant-build-set",
             src: "ordo-evolution/src/tenant_builds.rs",
-            test: "tenant_builds.rs",
+            test: "tenants/tenant_builds.rs",
         },
     ),
     (
@@ -186,7 +186,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "tenant-build-joined",
             src: "ordo-evolution/src/tenant_builds.rs",
-            test: "tenant_builds.rs",
+            test: "tenants/tenant_builds.rs",
         },
     ),
     (
@@ -194,7 +194,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "tenant-build-left",
             src: "ordo-evolution/src/tenant_builds.rs",
-            test: "tenant_builds.rs",
+            test: "tenants/tenant_builds.rs",
         },
     ),
     (
@@ -202,7 +202,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "tenant-build-removed",
             src: "ordo-evolution/src/tenant_builds.rs",
-            test: "tenant_builds.rs",
+            test: "tenants/tenant_builds.rs",
         },
     ),
     // Version settings (owner, 2026-11-05: they live in Ordo).
@@ -280,7 +280,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "pinned",
             src: "ordo-host/src/evolution_ops/deploy_ops.rs",
-            test: "versions_pins.rs",
+            test: "versions/versions_pins.rs",
         },
     ),
     (
@@ -306,7 +306,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "tenant-touch-exposed",
             src: "ordo-host/src/tenant_touches.rs",
-            test: "tenant_touches.rs",
+            test: "tenants/tenant_touches.rs",
         },
     ),
     (
@@ -314,7 +314,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "window-set",
             src: "ordo-evolution/src/window_ops.rs",
-            test: "windows.rs",
+            test: "versions/windows.rs",
         },
     ),
     (
@@ -322,7 +322,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "window-deleted",
             src: "ordo-evolution/src/window_ops.rs",
-            test: "windows.rs",
+            test: "versions/windows.rs",
         },
     ),
     (
@@ -330,7 +330,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "window-skipped",
             src: "ordo-evolution/src/window_ops.rs",
-            test: "windows.rs",
+            test: "versions/windows.rs",
         },
     ),
     (
@@ -338,7 +338,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "skip-deleted",
             src: "ordo-evolution/src/window_ops.rs",
-            test: "windows.rs",
+            test: "versions/windows.rs",
         },
     ),
     // Tenants (step 5).
@@ -417,7 +417,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "quota-set",
             src: "ordo-host/src/quotas.rs",
-            test: "deployment_quotas.rs",
+            test: "tenants/deployment_quotas.rs",
         },
     ),
     // Shares, links, security log (step 9).
@@ -452,7 +452,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "invitation-issued",
             src: "ordo-host/src/signin_ops/invite_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -460,7 +460,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "member-role-changed",
             src: "ordo-host/src/signin_ops/member_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -468,7 +468,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "member-removed",
             src: "ordo-host/src/signin_ops/member_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -476,7 +476,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "group-member-added",
             src: "ordo-host/src/signin_ops/profile_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     // People, the rest (step 8b).
@@ -488,7 +488,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "MembershipSuspended",
             src: "ordo-host/src/signin_ops/member_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -496,7 +496,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "MembershipReactivated",
             src: "ordo-host/src/signin_ops/member_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -504,7 +504,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "group-created",
             src: "ordo-host/src/signin_ops/profile_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -512,7 +512,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "group-deleted",
             src: "ordo-host/src/signin_ops/profile_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -520,7 +520,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "group-member-removed",
             src: "ordo-host/src/signin_ops/profile_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -528,7 +528,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "profile-op-set",
             src: "ordo-host/src/signin_ops/profile_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -536,7 +536,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "profile-op-reset",
             src: "ordo-host/src/signin_ops/profile_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -544,7 +544,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "profile-member-set",
             src: "ordo-host/src/signin_ops/profile_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -552,7 +552,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "invitation-revoked",
             src: "ordo-host/src/signin_ops/invite_ops.rs",
-            test: "people_reads.rs",
+            test: "tenants/people_reads.rs",
         },
     ),
     (
@@ -560,7 +560,7 @@ const CALLS: &[(&str, Rule)] = &[
         Write {
             act: "admission-policy-set",
             src: "ordo-host/src/signin_ops/admission_ops.rs",
-            test: "admission.rs",
+            test: "signin/admission.rs",
         },
     ),
     // Recovery: the act is recorded by `Recovery::record_split`.

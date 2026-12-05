@@ -235,6 +235,10 @@ export function testBinaries(p, rest, io) {
     }
     return [...out].sort();
   }
+  // A module of a grouped program (tests/<group>/<file>.rs beside
+  // tests/<group>/main.rs): that program.
+  const group = roots.find((t) => t.path === `tests/${stem}/main.rs`);
+  if (group && rest.split('/').length > 2) return [group.name];
   // A helper: named by its first part under tests/, a directory or a file.
   // A helper that names it (authz_support names mail_support) passes it on.
   const rootPaths = new Set(roots.map((t) => `${p.dir}/${t.path}`));

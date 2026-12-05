@@ -8,7 +8,8 @@
 #   scripts/ci-test-shard.sh doc            the doc tests (nextest runs none)
 #   scripts/ci-test-shard.sh rest           every other test but ordo-host's
 #   scripts/ci-test-shard.sh rest K N       the same, shard K of N (1-based);
-#                                           CI runs `rest 1 2` and `rest 2 2`
+#                                           CI runs `rest 1 3`, `rest 2 3`
+#                                           and `rest 3 3`
 #   scripts/ci-test-shard.sh rest K N --list    print shard K's tests only
 #   scripts/ci-test-shard.sh host K N       ordo-host's other test files,
 #                                           shard K of N (1-based)

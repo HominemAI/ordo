@@ -292,6 +292,30 @@ impl TenantOps {
         })
     }
 
+    /// Mark a reserved tenant `failed` after `refusal`, and the answer that
+    /// says so. **The row is marked, not deleted**: whatever was made before
+    /// the refusal is still there and the row is what names it;
+    /// `std.space.reap` releases it.
+    ///
+    /// **And the answer says a row was left**, which every message from
+    /// `refusal_to_error` used to deny in the same breath as being wrong
+    /// about it. A refusal that reaches here has already passed every
+    /// decidable check, so something was being built. A caller told
+    /// "nothing was created" would have no reason to look for the tenant the
+    /// owner now has to reap.
+    async fn fail_reserved(&self, id: &str, refusal: ProvisionRefusal, now: u64) -> ExecError {
+        let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+        let e = refusal_to_error(refusal);
+        ExecError::new(
+            e.code,
+            format!(
+                "{}. Tenant `{id}` was reserved before this failed and is recorded as \
+                 `failed`; releasing what it built is `std.space.reap`",
+                e.message
+            ),
+        )
+    }
+
     /// Give this server the setup settings. Once; a second call is ignored.
     pub fn set_setup(&self, settings: crate::tenant_setup::SetupSettings) {
         let _ = self.setup.set(settings);
@@ -723,26 +747,9 @@ impl TenantOps {
                 // exists to stop, arriving through the tidy-up path.
                 // `std.space.reap` releases the resources and lands it in
                 // `reaped`.
-                let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+                let e = self.fail_reserved(id, refusal, now).await;
                 c.record("failed");
-                // **And the answer says a row was left**, which every
-                // message from `refusal_to_error` used to deny in the same
-                // breath as being wrong about it. Since phase 0 became a
-                // phase of its own, a refusal that reaches this arm has
-                // already passed every decidable check, so something was
-                // being built and the registry row is what names it. A
-                // caller told "nothing was created" here would have no
-                // reason to look for the tenant an operator now has to
-                // reap.
-                let e = refusal_to_error(refusal);
-                return Err(ExecError::new(
-                    e.code,
-                    format!(
-                        "{}. Tenant `{id}` was reserved before this failed and is recorded as \
-                         `failed`; releasing what it built is `std.space.reap`",
-                        e.message
-                    ),
-                ));
+                return Err(e);
             }
         }
         Ok(())
@@ -1253,17 +1260,9 @@ impl TenantOps {
                 return Err(refusal_to_error(refusal));
             }
             Err(refusal) => {
-                let _ = tenants::fail(&self.pool, id, &refusal.to_string(), now).await;
+                let e = self.fail_reserved(id, refusal, now).await;
                 run.record(routing, "failed");
-                let e = refusal_to_error(refusal);
-                return Err(ExecError::new(
-                    e.code,
-                    format!(
-                        "{}. Tenant `{id}` was reserved before this failed and is recorded as \
-                         `failed`; releasing what it built is `std.space.reap`",
-                        e.message
-                    ),
-                ));
+                return Err(e);
             }
         }
         Ok(())

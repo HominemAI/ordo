@@ -86,6 +86,9 @@ node scripts/board-agrees.mjs || fail board-agrees
 step "Layers: each crate states its layer, none reaches up, unit cycles only shrink"
 node scripts/layers.mjs || fail "layers (node scripts/layers.mjs; AGENTS.md rule 12)"
 
+step "Host dependency cycle: the largest cycle in ordo-host only shrinks"
+bash scripts/dep-graph/check.sh || fail "host-cycle (scripts/dep-graph/check.sh; docs/plan-host-split.md item 14)"
+
 if [ "$crates" != "" ]; then
   step "cargo fmt"
   cargo fmt --all -- --check >/dev/null || fail "fmt (run cargo fmt --all)"

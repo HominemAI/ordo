@@ -158,10 +158,22 @@ class Mod:
 
 TEXT = {}   # file -> stripped text
 RAW_NOCOMMENT = {}
+INCLUDED = collections.defaultdict(list)  # file -> files it pulls in with include!("...")
+INCLUDE_RE = re.compile(r'(?<![\w!])include\s*!\s*\(\s*"([^"]+)"\s*\)')
+def with_includes(f, nc, seen):
+    """`include!("path")` pastes the file in: its uses and paths count as the includer's."""
+    def rep(m):
+        inc = os.path.normpath(os.path.join(os.path.dirname(f), m.group(1)))
+        if inc in seen or not os.path.isfile(inc):
+            return m.group(0)
+        INCLUDED[f].append(inc)
+        inner = strip_comments(open(inc, encoding='utf-8', errors='replace').read())
+        return with_includes(inc, inner, seen | {inc})
+    return INCLUDE_RE.sub(rep, nc)
 def load(f):
     if f not in TEXT:
         raw = open(f, encoding='utf-8', errors='replace').read()
-        nc = strip_comments(raw)
+        nc = with_includes(f, strip_comments(raw), {f})
         RAW_NOCOMMENT[f] = nc
         TEXT[f] = blank_strings(nc)
     return TEXT[f]
@@ -517,6 +529,15 @@ for k, v in timings.items():
     SECS[bid] += v; NTESTS[bid] += 1
 TOTAL_SECS = sum(SECS.values())
 
+# Reads source or docs from disk: compiled in (include_str!, include_bytes!)
+# or read at test time under the crate or the workspace. Its reach misses
+# what it reads; reported only, selection does not use it.
+READS_RE = re.compile(r'\binclude_(?:str|bytes)\s*!')
+READ_CALL_RE = re.compile(r'\bread_dir\b|\bread_to_string\b|\bfs::read\b')
+ROOT_RE = re.compile(r'CARGO_MANIFEST_DIR|\bworkspace(?:_root|_dir)?\b|\brepo(?:_root|_dir)\b')
+def reads_files(txt):
+    return bool(READS_RE.search(txt) or (READ_CALL_RE.search(txt) and ROOT_RE.search(txt)))
+
 progs = {}
 for rk in ROOTS:
     root, crate, kind, files = ROOTS[rk]
@@ -526,6 +547,8 @@ for rk in ROOTS:
     txt = prog_text(rk)
     boots = bool(BOOT_RE.search(txt))
     progs[name] = {'crate': crate, 'files': files, 'reach': reach, 'boots': boots,
+                   'reads_files': reads_files(txt),
+                   'includes': sorted({i for f in files for i in INCLUDED.get(f, ())}),
                    'secs': SECS.get(name, 0.0), 'tests': NTESTS.get(name, 0)}
 # unit-test binaries (lib/bin ids without ::program) are counted with the crate: treat
 # a crate's own unit tests as selected when any file of that crate changes.
@@ -549,6 +572,8 @@ summary['host_secs'] = sum(v['secs'] for v in host.values())
 summary['host_boot_secs'] = sum(v['secs'] for v in hb.values())
 summary['all_boot_programs'] = sorted(k for k, v in progs.items() if v['boots'])
 summary['all_boot_secs'] = sum(v['secs'] for v in progs.values() if v['boots'])
+summary['reads_files_programs'] = sorted(k for k, v in progs.items() if v['reads_files'])
+summary['empty_reach_programs'] = sorted(k for k, v in progs.items() if not v['reach'])
 nb = sorted((len(v['reach']) / len(SRC), k) for k, v in host.items() if not v['boots'])
 summary['host_nonboot_reach'] = {
     'n': len(nb), 'min': nb[0], 'median': nb[len(nb)//2], 'max': nb[-1],
@@ -588,7 +613,8 @@ for pk, bs in PROG_OUT.items():
 json.dump({'summary': summary,
            'per_file': per_file,
            'hubs': [(s, n, f, fanin[f], len(EDGES.get(f, ()))) for s, n, f in hub[:30]],
-           'programs': {k: {'crate': v['crate'], 'boots': v['boots'], 'secs': v['secs'], 'tests': v['tests'],
+           'programs': {k: {'crate': v['crate'], 'boots': v['boots'], 'reads_files': v['reads_files'],
+                            'includes': v['includes'], 'secs': v['secs'], 'tests': v['tests'],
                             'reach_n': len(v['reach']), 'reach_share': len(v['reach']) / len(SRC)}
                         for k, v in progs.items()},
            'reach': {k: sorted(v['reach']) for k, v in progs.items()},

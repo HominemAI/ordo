@@ -21,6 +21,7 @@ import {
   prefixes,
   PUSH_PATHS_IGNORE,
   pushIgnores,
+  pushNet,
   testFilter,
   withoutE2eTier,
 } from './ci-affected.mjs';
@@ -344,7 +345,7 @@ const cases = [
   },
 ];
 
-const everything = ['.config/ci-test-map.json', 'Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml', 'scripts/ci-test-shard.sh', '.config/nextest.toml', 'docker/Dockerfile', 'rust-toolchain.toml', 'crates/ordo-wasm/src/lib.rs', 'clients/ordo-new/x.ts', 'a-new-top-level-thing/x'];
+const everything = ['.config/ci-test-map.json', 'Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml', 'scripts/ci-test-shard.sh', 'scripts/dep-graph/cycles.py', 'scripts/dep-graph/check.sh', '.config/nextest.toml', 'docker/Dockerfile', 'rust-toolchain.toml', 'crates/ordo-wasm/src/lib.rs', 'clients/ordo-new/x.ts', 'a-new-top-level-thing/x'];
 
 let failed = 0;
 const check = (name, got, want) => {
@@ -478,11 +479,34 @@ console.log('ok   testFilter');
   check('pull request into bleeding: reach, no e2e', tiered('none', 'crates/ordo-host/src/lib.rs'), {
     full: 'false', host: 'true', perf: 'false', notes_e2e: 'false', authz: 'true', upgrade: 'true', e2e: 'none', ...off,
   });
-  check('push to bleeding: the notes evolution path only', tiered('evolution', 'crates/ordo-host/src/lib.rs'), {
+  // A push to bleeding (2026-12-05): the whole Rust suite, the rest by reach.
+  const push = (...files) => outputs({ ...pushNet(affected({ files, packages, readersOf, io, hostMap }), packages), e2e: 'evolution', e2eTierTests: ['notes_app'] });
+  const rustAll = { full: 'false', perf: 'false', crates: 'all', test_filter: '', tests_only: '', unit: 'true', rest: 'true', host: 'true', s3: 'true', upgrade: 'true', authz: 'true' };
+  check('push to bleeding: the notes evolution path only', push('crates/ordo-host/src/lib.rs'), {
     host: 'true', notes_e2e: 'true', e2e: 'evolution', ...off,
   });
-  check('push to bleeding: no e2e when the notes e2e is not reached', tiered('evolution', 'crates/ordo-blob/src/lib.rs'), {
+  check('push to bleeding: no e2e when the notes e2e is not reached', push('crates/ordo-blob/src/lib.rs'), {
     notes_e2e: 'false', s3: 'true', ...off,
+  });
+  check('push to bleeding: one mapped host file runs every crate, no narrowing', push(`${P}functions.rs`), {
+    ...rustAll, notes_e2e: 'true', clients: '', examples: '', ...off,
+  });
+  check('push to bleeding: a test file runs every crate', push('crates/ordo-fn/tests/parse.rs'), {
+    ...rustAll, notes_e2e: 'false', clients: '', ...off,
+  });
+  check('push to bleeding: clients and examples stay by reach', push('clients/ordo-cdk/src/synth.ts'), {
+    ...rustAll, clients: ' ordo-cdk ', examples: '', notes_e2e: 'false', ...off,
+  });
+  check('push to bleeding that runs everything by path: unchanged', outputs({ ...pushNet(runAll('Cargo.lock changed', packages), packages), e2e: 'evolution' }), {
+    full: 'true', crates: 'all', perf: 'false', notes_e2e: 'true', reason: 'Cargo.lock changed', ...off,
+  });
+  // A docs-only push starts no workflow (paths-ignore), so it runs nothing.
+  assert.equal(pushIgnores(['docs/howto-e2e.md', 'AGENTS.md', 'docs/board.jsonl']), true, 'a docs-only push starts nothing');
+  check('pull request into bleeding: unchanged, what the branch reaches', tiered('none', `${P}functions.rs`), {
+    full: 'false',
+    crates: ' ordo-conformance ordo-console ordo-host ',
+    test_filter: 'package(ordo-conformance) | package(ordo-console) | (package(ordo-host) & (kind(lib) | kind(bin))) | binary_id(ordo-host::functions) | binary_id(ordo-host::notes_app)',
+    notes_e2e: 'false',
   });
   check('pull request into bleeding that runs everything by path: still no e2e or perf', tiered('none', '.github/workflows/ci.yml'), {
     full: 'true', crates: 'all', perf: 'false', notes_e2e: 'false', e2e: 'none', ...off,
@@ -500,7 +524,8 @@ console.log('ok   testFilter');
   const notesOff = 'not (binary_id(ordo-host::notes_app))';
   assert.equal(apps('none', 'crates/ordo-host/src/lib.rs').test_filter, `(${testFilter(affected({ files: ['crates/ordo-host/src/lib.rs'], packages, readersOf, io, hostMap }))}) & ${notesOff}`);
   assert.equal(apps('none', '.github/workflows/ci.yml').test_filter, notesOff, 'a full pull request into bleeding leaves them out too');
-  assert.equal(apps('evolution', 'crates/ordo-host/src/lib.rs').test_filter.includes('notes_app'), false, 'a push runs what it reaches');
+  assert.equal(apps('evolution', 'crates/ordo-host/src/lib.rs').test_filter.includes('notes_app'), false, 'the evolution tier does not leave them out');
+  assert.equal(push(`${P}tickets.rs`).test_filter, '', 'a push to bleeding runs them with every other test');
   assert.equal(apps('full', '.github/workflows/ci.yml').test_filter, '', 'the release path runs them');
   assert.equal(withoutE2eTier('none()', ['notes_app']), 'none()');
   assert.equal(withoutE2eTier('package(x)', []), 'package(x)');

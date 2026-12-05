@@ -316,6 +316,38 @@ impl TenantOps {
         )
     }
 
+    /// Write the registry row that latches `principal`'s own tenant, and
+    /// pin it. `Some` is the answer when the latch held: another request
+    /// (a second sign-up for one person at the same moment, or one that won
+    /// between a look and this write) got its row in, and this answers with
+    /// it. The index is what decides.
+    async fn reserve_own(
+        &self,
+        id: &str,
+        name: &str,
+        principal: &str,
+        now: u64,
+    ) -> Result<Option<OwnTenant>, ExecError> {
+        let reserved = tenants::reserve(&self.pool, id, name, principal, now, Some(principal))
+            .await
+            .map_err(registry_unavailable)?;
+        if reserved {
+            self.pin_new(id, principal).await;
+            return Ok(None);
+        }
+        match tenants::own_of(&self.pool, principal)
+            .await
+            .map_err(registry_unavailable)?
+        {
+            Some(t) => Ok(Some(existing(t))),
+            None => Err(ExecError::new(
+                ErrorCode::SpaceUnavailable,
+                "another request was provisioning this principal's tenant and it did not \
+                 complete. Nothing was created here; asking again provisions",
+            )),
+        }
+    }
+
     /// Give this server the setup settings. Once; a second call is ignored.
     pub fn set_setup(&self, settings: crate::tenant_setup::SetupSettings) {
         let _ = self.setup.set(settings);
@@ -842,26 +874,8 @@ impl TenantOps {
         {
             return Ok(existing(t));
         }
-        let reserved = tenants::reserve(&self.pool, &id, &name, principal, now, Some(principal))
-            .await
-            .map_err(registry_unavailable)?;
-        if reserved {
-            self.pin_new(&id, principal).await;
-        }
-        if !reserved {
-            // The latch held: another request won between the look and the
-            // write. Answer with the winner's row.
-            return match tenants::own_of(&self.pool, principal)
-                .await
-                .map_err(registry_unavailable)?
-            {
-                Some(t) => Ok(existing(t)),
-                None => Err(ExecError::new(
-                    ErrorCode::SpaceUnavailable,
-                    "another request was provisioning this principal's tenant and it did not \
-                     complete. Nothing was created here; asking again provisions",
-                )),
-            };
+        if let Some(winner) = self.reserve_own(&id, &name, principal, now).await? {
+            return Ok(winner);
         }
         let run = OwnRun {
             id: &id,
@@ -906,26 +920,8 @@ impl TenantOps {
         // cannot give a tenant a database.
         self.target_for(&id, &BoundParams(serde_json::Map::new()))?;
         let now = ordo_exec::clock::now_secs();
-        let reserved = tenants::reserve(&self.pool, &id, &name, principal, now, Some(principal))
-            .await
-            .map_err(registry_unavailable)?;
-        if reserved {
-            self.pin_new(&id, principal).await;
-        }
-        if !reserved {
-            // Two sign-ups for one person at the same moment: the index let
-            // one row in, and this answers with it.
-            return match tenants::own_of(&self.pool, principal)
-                .await
-                .map_err(registry_unavailable)?
-            {
-                Some(t) => Ok(existing(t)),
-                None => Err(ExecError::new(
-                    ErrorCode::SpaceUnavailable,
-                    "another request was provisioning this principal's tenant and it did not \
-                     complete. Nothing was created here; asking again provisions",
-                )),
-            };
+        if let Some(winner) = self.reserve_own(&id, &name, principal, now).await? {
+            return Ok(winner);
         }
         // The person's first call to it is answered `tenant_not_ready` on
         // this server at once, and on the others from their next sweep.

@@ -8,7 +8,8 @@ the output for approximations.
 import json, os, re, sys, glob, collections
 
 REPO = sys.argv[1]
-OUT = sys.argv[2]
+OUT = os.path.abspath(sys.argv[2])
+os.makedirs(OUT, exist_ok=True)
 PUB_USE_EDGES = '--pub-use-edges' in sys.argv  # conservative variant
 NO_IMPL_EDGES = '--no-impl-edges' in sys.argv
 TRAIT_EDGES = '--trait-edges' in sys.argv

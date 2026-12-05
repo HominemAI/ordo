@@ -878,5 +878,4 @@ where
             "/auth/second-step/begin",
             axum::routing::post(second_step_begin),
         )
-        .merge(super::factors::routes())
 }

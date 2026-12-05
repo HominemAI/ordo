@@ -19,12 +19,13 @@
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ordo_identity::{AuthError, Timestamp};
 use serde_json::{json, Value};
 
+use super::reply::back_to;
 use super::{auth_error_reason, bearer, refused, unconfigured, SharedAuth, StoreFailure};
 
 /// `GET /auth/callback/{connection}`: the provider's redirect URI.
@@ -97,26 +98,6 @@ pub(super) async fn oauth2_callback(
             back_to(&return_to, "error", word)
         }
     }
-}
-
-/// `303` to `return_to` with one parameter added. `no-store`, and no
-/// referrer, so the handoff code does not travel on from the page it lands
-/// on.
-pub(super) fn back_to(return_to: &str, key: &str, value: &str) -> Response {
-    let joiner = if return_to.contains('?') { '&' } else { '?' };
-    let location = format!(
-        "{return_to}{joiner}{key}={}",
-        ordo_identity::federation::percent(value)
-    );
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::LOCATION, location),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-            (header::REFERRER_POLICY, "no-referrer".to_string()),
-        ],
-    )
-        .into_response()
 }
 
 /// `GET /auth/identities` with a session's bearer token: the outside

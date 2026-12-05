@@ -38,7 +38,8 @@ use super::{guest::GuestMode, SharedAuth};
 /// `ORDO_AUTH_METHODS_MAX_AGE`: how long a page or a shared cache may keep
 /// the answer, in seconds.
 pub const MAX_AGE_ENV: &str = "ORDO_AUTH_METHODS_MAX_AGE";
-pub const DEFAULT_MAX_AGE: u64 = 60;
+/// The default lives beside the state that starts with it.
+pub use super::state::DEFAULT_METHODS_MAX_AGE as DEFAULT_MAX_AGE;
 /// The longest a deployment may set: an hour.
 pub const MAX_MAX_AGE: u64 = 3600;
 

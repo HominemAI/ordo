@@ -17,6 +17,7 @@ use ordo_api::{EdgeCode, EdgeError};
 use ordo_identity::{AuthenticatorId, CompleteRequest, Timestamp};
 use serde_json::{json, Value};
 
+use super::session_claims::fresh_presence;
 use super::{
     auth_error_reason, creation_options_json, parse_complete, refused, unconfigured, SharedAuth,
     StoreFailure,
@@ -302,18 +303,6 @@ pub async fn contest(State(auth): State<Option<SharedAuth>>, Json(body): Json<Va
 }
 
 // ── recovery codes (R4) ──────────────────────────────────────────────────
-
-/// Whether the session holds presence proved inside the step-up window: a
-/// passkey's, or a fresh sign-in's for a person with no passkey
-/// (`second_step::step_up_by_reauth`). A quarantined passkey's session holds
-/// none.
-pub(super) fn fresh_presence(claims: &ordo_identity::TokenClaims, now: Timestamp) -> bool {
-    claims.user_presence_at.is_some_and(|p| {
-        now.0
-            .checked_sub(p.0)
-            .is_some_and(|age| age <= ordo_identity::access::DEFAULT_STEP_UP_MAX_AGE_SECS)
-    })
-}
 
 fn require_presence(
     auth: &super::AuthState,

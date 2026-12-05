@@ -79,7 +79,7 @@ pub(super) async fn authorise_change(
         };
     }
     let claims = step_up_claims(auth, headers, op, now)?;
-    if needs_proof && proof_asked() && !super::recover::fresh_presence(&claims, now) {
+    if needs_proof && proof_asked() && !super::session_claims::fresh_presence(&claims, now) {
         prove_change(auth, headers, &claims.principal.0, op, now).await?;
     }
     Ok((claims.principal.0.clone(), sf))
@@ -102,7 +102,7 @@ async fn proof_of_person(
     op: &str,
     now: Timestamp,
 ) -> Result<(), Box<Response>> {
-    if !proof_asked() || super::recover::fresh_presence(claims, now) {
+    if !proof_asked() || super::session_claims::fresh_presence(claims, now) {
         return Ok(());
     }
     prove_change(auth, headers, &claims.principal.0, op, now).await
@@ -709,7 +709,8 @@ pub async fn policy(
         .into_response()
 }
 
-/// The routes this module adds. Merged by [`super::second_step::routes`].
+/// The routes this module adds. Merged beside [`super::second_step::routes`]
+/// by [`super::auth_routes`].
 pub fn routes<S>() -> axum::Router<S>
 where
     S: Clone + Send + Sync + 'static,

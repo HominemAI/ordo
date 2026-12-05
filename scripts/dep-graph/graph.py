@@ -463,6 +463,9 @@ def edges_for_root(rootkey):
             for mm in IMPL_RE.finditer(t):
                 pos = mm.start()
                 if in_spans(skips, pos): continue
+                # `impl Trait` in an argument or return type is not an impl
+                # block: an inherent block is followed by `{` or `where`.
+                if not mm.group(2) and not re.match(r'\s*(\{|where\b)', t[mm.end():]): continue
                 m = region_mod(key, pos)
                 if m is None: continue
                 def res(g):

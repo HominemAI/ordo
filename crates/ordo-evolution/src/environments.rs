@@ -32,6 +32,43 @@
 use ordo_api::{ErrorCode, ExecError};
 use ordo_exec::{sql_lit, Pool, PoolError};
 
+// The two promotion settings a rehearsal reads, and the parse of one.
+// Defined here, where the settings are stored, so this module names
+// nothing in `crate::rehearsals` (2026-12-05); `rehearsals` re-exports them.
+
+/// `refuse` (the default) or `warn`: an attestation made under another
+/// Ordo release.
+pub const RELEASE_MISMATCH: &str = "promotion.release_mismatch";
+/// How old an attestation may be when it is accepted.
+pub const MAX_AGE: &str = "promotion.attestation_max_age";
+
+/// `7d`, `36h`, `90m` or seconds.
+pub fn parse_age(value: &str) -> Result<u64, String> {
+    let v = value.trim();
+    let (n, unit) = match v.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&v[..i], c),
+        _ => (v, 's'),
+    };
+    let n: u64 = n
+        .parse()
+        .map_err(|_| format!("{MAX_AGE} takes a count with d, h, m or s, like 7d, not `{v}`"))?;
+    let mult = match unit {
+        'd' => 86_400,
+        'h' => 3_600,
+        'm' => 60,
+        's' => 1,
+        _ => {
+            return Err(format!(
+                "{MAX_AGE} takes a count with d, h, m or s, like 7d, not `{v}`"
+            ))
+        }
+    };
+    if n == 0 {
+        return Err(format!("{MAX_AGE} must be more than 0"));
+    }
+    Ok(n.saturating_mul(mult))
+}
+
 /// What a deployment that registered nothing is.
 pub const DEFAULT_OWN: &str = "production";
 
@@ -166,8 +203,8 @@ impl Door {
 pub fn rehearsal_setting(setting: &str) -> Option<&'static str> {
     let setting = setting.trim();
     match setting.strip_prefix("promotion.").unwrap_or(setting) {
-        "release_mismatch" | "release-mismatch" => Some(crate::rehearsals::RELEASE_MISMATCH),
-        "attestation_max_age" | "attestation-max-age" => Some(crate::rehearsals::MAX_AGE),
+        "release_mismatch" | "release-mismatch" => Some(RELEASE_MISMATCH),
+        "attestation_max_age" | "attestation-max-age" => Some(MAX_AGE),
         _ => None,
     }
 }
@@ -542,14 +579,14 @@ impl<'a> Environments<'a> {
         // The signed rehearsal's two (`crate::rehearsals`, §3.2).
         if let Some(name) = rehearsal_setting(setting) {
             let value = value.trim();
-            if name == crate::rehearsals::RELEASE_MISMATCH {
+            if name == RELEASE_MISMATCH {
                 if !matches!(value, "refuse" | "warn") {
                     return Err(EnvironmentRefusal::Setting(format!(
                         "{name} takes `refuse` or `warn`, not `{value}`"
                     )));
                 }
             } else {
-                crate::rehearsals::parse_age(value).map_err(EnvironmentRefusal::Setting)?;
+                parse_age(value).map_err(EnvironmentRefusal::Setting)?;
             }
             let reason = crate::versions::check_reason(reason)
                 .map_err(|e| EnvironmentRefusal::Reason(e.to_string()))?;
@@ -584,8 +621,7 @@ impl<'a> Environments<'a> {
             return Err(EnvironmentRefusal::Setting(format!(
                 "`{setting}` is not a promotion setting. There are {SKIP_STAGING}, \
                  {PRUNE_ENABLED}, {} and {}",
-                crate::rehearsals::RELEASE_MISMATCH,
-                crate::rehearsals::MAX_AGE
+                RELEASE_MISMATCH, MAX_AGE
             )));
         }
         let on = match value.trim() {

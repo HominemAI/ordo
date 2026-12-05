@@ -67,10 +67,13 @@ use crate::evolve::{self, EvolveRefusal, Plans, StepContext, StepRun, StoredPlan
 use crate::step_door::{StepDoor, StepDoorError};
 use crate::versions::Versions;
 
+pub use crate::environments::{parse_age, MAX_AGE, RELEASE_MISMATCH};
+
 /// Run a stored plan on staging's clones and sign the result.
 pub const REHEARSE: &str = "std.deployment.rehearse";
 /// The signed rehearsals this deployment holds, and its signing key.
-pub const REHEARSALS: &str = "std.deployment.rehearsals";
+/// Defined in `crate::step_door`, which calls it on the step before.
+pub use crate::step_door::REHEARSALS;
 /// Read staging's attestation for one step, check it, and accept it.
 pub const ACCEPT: &str = "std.deployment.acceptRehearsal";
 
@@ -91,11 +94,6 @@ pub const BREAK_GLASS_SECS: u64 = 3600;
 /// The attestation's format.
 pub const FORMAT: &str = "ordo.rehearsal.v1";
 
-/// `refuse` (the default) or `warn`: an attestation made under another
-/// Ordo release.
-pub const RELEASE_MISMATCH: &str = "promotion.release_mismatch";
-/// How old an attestation may be when it is accepted.
-pub const MAX_AGE: &str = "promotion.attestation_max_age";
 /// 7 days (provisional, §7).
 pub const DEFAULT_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
@@ -915,33 +913,6 @@ pub async fn settings(pool: &Pool) -> Result<RehearsalSettings, RehearsalRefusal
         }
     }
     Ok(s)
-}
-
-/// `7d`, `36h`, `90m` or seconds.
-pub fn parse_age(value: &str) -> Result<u64, String> {
-    let v = value.trim();
-    let (n, unit) = match v.char_indices().last() {
-        Some((i, c)) if c.is_ascii_alphabetic() => (&v[..i], c),
-        _ => (v, 's'),
-    };
-    let n: u64 = n
-        .parse()
-        .map_err(|_| format!("{MAX_AGE} takes a count with d, h, m or s, like 7d, not `{v}`"))?;
-    let mult = match unit {
-        'd' => 86_400,
-        'h' => 3_600,
-        'm' => 60,
-        's' => 1,
-        _ => {
-            return Err(format!(
-                "{MAX_AGE} takes a count with d, h, m or s, like 7d, not `{v}`"
-            ))
-        }
-    };
-    if n == 0 {
-        return Err(format!("{MAX_AGE} must be more than 0"));
-    }
-    Ok(n.saturating_mul(mult))
 }
 
 /// Staging, when it comes before this deployment in its chain and

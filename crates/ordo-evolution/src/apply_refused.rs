@@ -7,7 +7,7 @@
 use ordo_api::ErrorCode;
 
 use crate::change_lock::LOCK_WAIT_MS;
-use crate::schema_apply as sa;
+use crate::name_refusal::NameRefusal;
 
 /// Why an apply did not happen.
 ///
@@ -232,7 +232,7 @@ impl std::fmt::Display for ApplyRefused {
             ApplyRefused::VersionTaken { version, next } => write!(
                 f,
                 "{}",
-                sa::NameRefusal::Taken {
+                NameRefusal::Taken {
                     version: version.clone(),
                     next: next.clone(),
                 }
@@ -244,7 +244,7 @@ impl std::fmt::Display for ApplyRefused {
             } => write!(
                 f,
                 "{}",
-                sa::NameRefusal::Behind {
+                NameRefusal::Behind {
                     version: version.clone(),
                     highest: highest.clone(),
                     next: next.clone(),

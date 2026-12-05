@@ -1035,9 +1035,21 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
     `ordo-exec/src/bucket.rs` and `ordo-host/tests/apply_everywhere.rs`.
     A crate `ordo-tenants` is not made; that is the owner's call.
 
-**CI, still owed:** the owner makes `test (rest 2)` a required check
-(a ruleset change); coverage floors, `ordo-mail` included, are measured
-again on the release PR. `ordo-exec` depends on 11 workspace crates, the
+**CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
+`main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage
+floors for the crates split out: being measured by a Coverage run on
+`bleeding` (run 47479536281), then written to `coverage/floor.json`.
+No `ordo-tenants` crate (the owner: "skip 2").
+
+**Grouping the small host test files: tried and dropped, 2026-12-04.**
+113 files became 7 programs on branch `test-groups` (PR 170, closed
+unmerged; 1,829 tests before and after). Measured over 2 CI runs: the
+build per host shard saved about 5 s (83 to 87 s before, 69 to 89 s
+after), and the run got less even (250 to 265 s before; 234 to 338 s
+after). The slowest host shard went from about 7 min to 7 min 57 s, then
+8 min 23 s with timings refreshed. Linking many small programs is not
+the cost; compiling the host is. The owner: "Let's skip the grouping
+then." Do not try it again for CI time. `ordo-exec` depends on 11 workspace crates, the
 most below the host; not yet looked at.
 
 **Held, unchanged:** federation G8 (PR 117) until the owner says the

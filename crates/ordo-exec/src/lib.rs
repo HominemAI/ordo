@@ -6,10 +6,12 @@
 //! exports is re-exported here at its old path, so `ordo_exec::Pool`,
 //! `ordo_exec::dburl` and the rest still resolve.
 
+pub mod attest_sink;
 pub mod blob;
 pub mod blobgc;
 pub mod bucket;
 pub mod cadence;
+pub mod chain_agreement;
 pub mod commandlog;
 pub mod creds;
 pub mod erase;
@@ -21,6 +23,7 @@ pub mod overlay;
 pub mod peer;
 pub mod peer_reads;
 pub mod pick;
+pub mod places_history;
 pub mod prune;
 pub mod registry;
 pub mod replay_cache;

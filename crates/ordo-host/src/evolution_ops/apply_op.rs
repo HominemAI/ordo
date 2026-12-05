@@ -492,7 +492,11 @@ pub async fn run_program_with(
     let lock = match ChangeLock::take(pool).await {
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(ApplyRefused::InProgress),
-        Err(e) => return Err(ApplyRefused::Internal(e)),
+        Err(e) => {
+            return Err(ApplyRefused::Internal(format!(
+                "taking the apply lock: {e}"
+            )))
+        }
     };
     let out = sequence(
         &lock, pool, pools, program, notes, actor, op, activate, provenance, peers,
@@ -1141,7 +1145,11 @@ pub async fn activate_reverting(
     let lock = match ChangeLock::take(pool).await {
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(ApplyRefused::InProgress),
-        Err(e) => return Err(ApplyRefused::Internal(e)),
+        Err(e) => {
+            return Err(ApplyRefused::Internal(format!(
+                "taking the apply lock: {e}"
+            )))
+        }
     };
     let out = match activate_locked(pool, version, actor).await {
         Ok(a) => {
@@ -1284,7 +1292,11 @@ pub async fn revoke(
     let lock = match ChangeLock::take(pool).await {
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(RevokeRefused::Apply(ApplyRefused::InProgress)),
-        Err(e) => return Err(RevokeRefused::Apply(ApplyRefused::Internal(e))),
+        Err(e) => {
+            return Err(RevokeRefused::Apply(ApplyRefused::Internal(format!(
+                "taking the apply lock: {e}"
+            ))))
+        }
     };
     let out = async {
         let v = Versions::on(pool);

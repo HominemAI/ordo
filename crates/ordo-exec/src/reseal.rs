@@ -262,8 +262,9 @@ pub enum ResealError {
     Malformed {
         at: String,
     },
-    /// The object store refused or failed.
-    Store(String),
+    /// The object store refused or failed: its own typed error, so the
+    /// class (`BlobError::class`) and the cause are kept.
+    Store(ordo_blob::BlobError),
 }
 
 impl std::fmt::Display for ResealError {
@@ -283,12 +284,20 @@ impl std::fmt::Display for ResealError {
             ResealError::Malformed { at } => {
                 write!(f, "re-seal: `{at}` does not decode as stored")
             }
-            ResealError::Store(m) => write!(f, "re-seal: object store: {m}"),
+            ResealError::Store(e) => write!(f, "re-seal: object store: {e}"),
         }
     }
 }
 
-impl std::error::Error for ResealError {}
+impl std::error::Error for ResealError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ResealError::Db(e) => Some(e),
+            ResealError::Store(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<PoolError> for ResealError {
     fn from(e: PoolError) -> Self {
@@ -1244,12 +1253,12 @@ impl Reseal<'_> {
         let (store, store_name) = stores
             .current(self.space)
             .await
-            .map_err(|e| ResealError::Store(e.to_string()))?;
+            .map_err(ResealError::Store)?;
         for item in items {
             let from_store = stores
                 .named(self.space, &item.store)
                 .await
-                .map_err(|e| ResealError::Store(e.to_string()))?;
+                .map_err(ResealError::Store)?;
             let old_handle = parse_handle(&item.at)?;
             let old_hex = ordo_crypto::hex(&old_handle);
             // Only a live reference is moved. An old pair nobody names is
@@ -1288,10 +1297,10 @@ impl Reseal<'_> {
                 from_store
                     .get(self.space, &old_handle, None)
                     .await
-                    .map_err(|e| ResealError::Store(e.to_string()))?,
+                    .map_err(ResealError::Store)?,
             )
             .await
-            .map_err(|e| ResealError::Store(e.to_string()))?;
+            .map_err(ResealError::Store)?;
             let header = StreamHeader::decode(stored.get(..HEADER).unwrap_or_default())
                 .map_err(|_| ResealError::Malformed { at: at.clone() })?;
             if header.epoch != from {
@@ -1390,7 +1399,7 @@ impl Reseal<'_> {
                     ordo_blob::once(out),
                 )
                 .await
-                .map_err(|e| ResealError::Store(e.to_string()))?;
+                .map_err(ResealError::Store)?;
 
             // The three envelopes move with the object. Each is opened at
             // the old handle and sealed at the new one, whichever epoch it

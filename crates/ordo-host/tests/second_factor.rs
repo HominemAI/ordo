@@ -2513,3 +2513,71 @@ async fn a_passkey_holder_is_told_to_touch_it() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     assert_eq!(out["error"]["code"], "presence_required", "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// A factor store that does not answer is the store's answer, never the one
+// refusal (AGENTS.md rule 9): a full pool is `server_busy` with its retry, any
+// other failure `credential_store_unavailable`. Both were a 401 before.
+
+/// A method whose store answers as it is told: 0 holds nothing, 1 is a full
+/// pool, 2 is a broken store.
+struct Switch(Arc<std::sync::atomic::AtomicU8>);
+
+impl SecondStepMethod for Switch {
+    fn kind(&self) -> SecondStepKind {
+        SecondStepKind::Totp
+    }
+    fn holds(&self, _principal: &str) -> Result<bool, ordo_identity::StoreFault> {
+        match self.0.load(Ordering::SeqCst) {
+            0 => Ok(false),
+            1 => Err(ordo_identity::StoreFault::of_class(
+                ordo_identity::FaultClass::Busy,
+                "the factor store",
+            )),
+            _ => Err(ordo_identity::StoreFault::unavailable("the factor store")),
+        }
+    }
+    fn verify(
+        &self,
+        _principal: &str,
+        _body: &Value,
+        _now: u64,
+    ) -> Result<Verdict, ordo_identity::StoreFault> {
+        Ok(Verdict::Rejected { locked: false })
+    }
+}
+
+/// Each route that reads the factor store behind a reauth handle, under a
+/// busy store and a broken one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_factor_store_that_does_not_answer_is_never_a_wrong_handle() {
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let h = harness(vec![Arc::new(Switch(state.clone()))]);
+    let app = h.app();
+    let token = token_by_password(&app).await;
+    for (fault, code) in [(1, "server_busy"), (2, "credential_store_unavailable")] {
+        // `prove_change`: starting an enrolment with a reauth handle.
+        state.store(0, Ordering::SeqCst);
+        let handle = reauth_handle(&app, &token, None, NOW).await;
+        state.store(fault, Ordering::SeqCst);
+        let (status, out) = send_with(
+            &app,
+            "POST",
+            "/auth/factors/totp/begin",
+            Some(json!({"label": "phone"})),
+            Some(&token),
+            &[("x-reauth", &handle)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{out}");
+        assert_eq!(out["error"]["code"], code, "{out}");
+
+        // `step_up_by_reauth`: a fresh sign-in as the touch.
+        state.store(0, Ordering::SeqCst);
+        let handle = reauth_handle(&app, &token, None, NOW).await;
+        state.store(fault, Ordering::SeqCst);
+        let (status, out) = step_up_by_reauth(&app, &token, &handle).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{out}");
+        assert_eq!(out["error"]["code"], code, "{out}");
+    }
+}

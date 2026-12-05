@@ -779,6 +779,40 @@ fn bound(pairs: &[(&str, Value)]) -> ordo_api::BoundParams {
     )
 }
 
+/// **A full control pool answers the run ops `server_busy`** (AGENTS.md rule
+/// 9), the typed, retryable answer, where it was `internal` (500) before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_answers_the_run_ops_server_busy() {
+    let pg = Pg::scoped("ordo_fn_runs_busy");
+    Fixture::load()
+        .expect("fixture")
+        .reset(&pg)
+        .expect("seeded");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: pg.db.clone(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let ops = fn_runs::FnRunOps {
+        control: pool.clone(),
+        home: HOME.into(),
+    };
+    let held = pool.begin().await.expect("the one connection");
+    for (op, args) in [
+        (fn_runs::RUNS, bound(&[])),
+        (fn_runs::RUN, bound(&[("seq", json!(1))])),
+    ] {
+        let e = ops.execute(op, HOME, &args).await.expect_err("busy");
+        assert_eq!(e.code, ordo_api::ErrorCode::ServerBusy, "{op}: {e}");
+    }
+    drop(held);
+    let ok = ops.execute(fn_runs::RUNS, HOME, &bound(&[])).await;
+    assert!(ok.is_ok(), "served once free: {ok:?}");
+}
+
 const CHATTY: &str =
     "function chatty in notes {\n  call($n: int) -> json\n  code \"fn/chatty.js\"\n}\n";
 

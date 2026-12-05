@@ -23,6 +23,7 @@ pub mod federation;
 pub mod guess_limits;
 pub mod identity_keys;
 pub mod identity_removal;
+pub mod into_fault;
 pub mod layered_limits;
 pub mod oidc;
 pub mod passkeys;

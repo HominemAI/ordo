@@ -509,10 +509,10 @@ impl BucketOps {
             .pools
             .resolve(&sid)
             .await
-            .map_err(|_| unavailable("this space's database could not be reached"))?;
+            .map_err(|e| pool_unavailable(e, "this space's database could not be reached"))?;
         let held = bucket::objects_held(&pool, &sid)
             .await
-            .map_err(|_| unavailable("this space's object references could not be read"))?;
+            .map_err(|e| pool_unavailable(e, "this space's object references could not be read"))?;
 
         // **A bucket may be shared; a tenant's own perimeter may not**
         // (D-S8, and the 2026-09-25 clarification of D-D).
@@ -650,12 +650,12 @@ impl BucketOps {
             .pools
             .resolve(&sid)
             .await
-            .map_err(|_| unavailable("this space's database could not be reached"))?;
+            .map_err(|e| pool_unavailable(e, "this space's database could not be reached"))?;
         // Read to say how many files stay in the detached bucket, never to
         // refuse (ruled 2026-10-06, `st-attach-existing` ask 2).
         let held = bucket::objects_held(&pool, &sid)
             .await
-            .map_err(|_| unavailable("this space's object references could not be read"))?;
+            .map_err(|e| pool_unavailable(e, "this space's object references could not be read"))?;
 
         let removed = bucket::detach(&self.pool, &sid)
             .await
@@ -848,6 +848,17 @@ fn unavailable(what: &str) -> ExecError {
     ExecError::new(
         ErrorCode::SpaceUnavailable,
         format!("{what}. Nothing was attached, and the identical call lands once it can be"),
+    )
+}
+
+/// [`unavailable`] for the space's database, by the pool error's class: a
+/// full pool is `server_busy` with its retry, anything else the same 503
+/// with the same words. The pool's text is not kept, for the same reason.
+fn pool_unavailable(e: ordo_exec::PoolError, what: &str) -> ExecError {
+    ExecError::of_fault(
+        e.class(),
+        ErrorCode::SpaceUnavailable,
+        unavailable(what).message,
     )
 }
 

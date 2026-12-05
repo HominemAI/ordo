@@ -124,6 +124,7 @@
     "crates/ordo-evolution/src/backfill.rs",
     "crates/ordo-evolution/src/backups.rs",
     "crates/ordo-evolution/src/branches.rs",
+    "crates/ordo-evolution/src/caps_in_force.rs",
     "crates/ordo-evolution/src/catalog.rs",
     "crates/ordo-evolution/src/change_lock.rs",
     "crates/ordo-evolution/src/clones.rs",
@@ -137,8 +138,10 @@
     "crates/ordo-evolution/src/grant_kills.rs",
     "crates/ordo-evolution/src/input_caps.rs",
     "crates/ordo-evolution/src/lib.rs",
+    "crates/ordo-evolution/src/name_refusal.rs",
     "crates/ordo-evolution/src/op_catalog.rs",
     "crates/ordo-evolution/src/orphan_ops.rs",
+    "crates/ordo-evolution/src/pin_tables.rs",
     "crates/ordo-evolution/src/precheck.rs",
     "crates/ordo-evolution/src/prev_offer.rs",
     "crates/ordo-evolution/src/promotion.rs",
@@ -147,6 +150,7 @@
     "crates/ordo-evolution/src/rollout_strategies.rs",
     "crates/ordo-evolution/src/rollouts.rs",
     "crates/ordo-evolution/src/schema_apply.rs",
+    "crates/ordo-evolution/src/step_context.rs",
     "crates/ordo-evolution/src/step_door.rs",
     "crates/ordo-evolution/src/tenant_builds.rs",
     "crates/ordo-evolution/src/tenant_erased.rs",
@@ -156,10 +160,12 @@
     "crates/ordo-evolution/src/versions_diff.rs",
     "crates/ordo-evolution/src/window_ops.rs",
     "crates/ordo-evolution/src/windows.rs",
+    "crates/ordo-exec/src/attest_sink.rs",
     "crates/ordo-exec/src/blob.rs",
     "crates/ordo-exec/src/blobgc.rs",
     "crates/ordo-exec/src/bucket.rs",
     "crates/ordo-exec/src/cadence.rs",
+    "crates/ordo-exec/src/chain_agreement.rs",
     "crates/ordo-exec/src/commandlog.rs",
     "crates/ordo-exec/src/creds.rs",
     "crates/ordo-exec/src/erase.rs",
@@ -173,6 +179,7 @@
     "crates/ordo-exec/src/peer.rs",
     "crates/ordo-exec/src/peer_reads.rs",
     "crates/ordo-exec/src/pick.rs",
+    "crates/ordo-exec/src/places_history.rs",
     "crates/ordo-exec/src/prune.rs",
     "crates/ordo-exec/src/registry.rs",
     "crates/ordo-exec/src/replay_cache.rs",
@@ -487,6 +494,7 @@
     "crates/ordo-signin/src/guess_limits.rs",
     "crates/ordo-signin/src/identity_keys.rs",
     "crates/ordo-signin/src/identity_removal.rs",
+    "crates/ordo-signin/src/into_fault.rs",
     "crates/ordo-signin/src/layered_limits.rs",
     "crates/ordo-signin/src/lib.rs",
     "crates/ordo-signin/src/oidc.rs",
@@ -1979,13 +1987,6 @@
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-evolution/src/clones.rs",
-      "expression": "std.deployment.cloneOut",
-      "symbol": "CLONE_OUT",
-      "id": "crates/ordo-evolution/src/clones.rs:operation-candidate:std.deployment.cloneOut"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-evolution/src/clones.rs",
       "expression": "std.deployment.cloneIn",
       "symbol": "CLONE_IN",
       "id": "crates/ordo-evolution/src/clones.rs:operation-candidate:std.deployment.cloneIn"
@@ -2105,13 +2106,6 @@
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-evolution/src/rehearsals.rs",
-      "expression": "std.deployment.rehearsals",
-      "symbol": "REHEARSALS",
-      "id": "crates/ordo-evolution/src/rehearsals.rs:operation-candidate:std.deployment.rehearsals"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-evolution/src/rehearsals.rs",
       "expression": "std.deployment.acceptRehearsal",
       "symbol": "ACCEPT",
       "id": "crates/ordo-evolution/src/rehearsals.rs:operation-candidate:std.deployment.acceptRehearsal"
@@ -2199,6 +2193,20 @@
       "expression": "std.deployment.versionSource",
       "symbol": "VERSION_SOURCE",
       "id": "crates/ordo-evolution/src/step_door.rs:operation-candidate:std.deployment.versionSource"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-evolution/src/step_door.rs",
+      "expression": "std.deployment.cloneOut",
+      "symbol": "CLONE_OUT",
+      "id": "crates/ordo-evolution/src/step_door.rs:operation-candidate:std.deployment.cloneOut"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-evolution/src/step_door.rs",
+      "expression": "std.deployment.rehearsals",
+      "symbol": "REHEARSALS",
+      "id": "crates/ordo-evolution/src/step_door.rs:operation-candidate:std.deployment.rehearsals"
     },
     {
       "kind": "operation-candidate",

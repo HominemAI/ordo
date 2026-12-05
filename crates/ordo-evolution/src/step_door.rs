@@ -50,6 +50,14 @@ pub const PLAIN_HTTP_ENV: &str = "ORDO_PROMOTION_PLAIN_HTTP";
 /// **A stored version as a promotion's source.**
 pub const VERSION_SOURCE: &str = "std.deployment.versionSource";
 
+/// Production: one tenant, masked and sealed to an environment's key
+/// (`crate::clones`, which re-exports it).
+pub const CLONE_OUT: &str = "std.deployment.cloneOut";
+
+/// The signed rehearsals a deployment holds, and its signing key
+/// (`crate::rehearsals`, which re-exports it).
+pub const REHEARSALS: &str = "std.deployment.rehearsals";
+
 /// The largest answer read from the step before.
 pub const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
@@ -207,7 +215,7 @@ impl StepDoor {
         max: usize,
     ) -> Result<Value, StepDoorError> {
         let body = serde_json::json!({ "$space": space, "tenant": tenant, "env": env });
-        let path = format!("/op/{}", crate::clones::CLONE_OUT);
+        let path = format!("/op/{}", CLONE_OUT);
         let read = self.send(
             "POST",
             &path,
@@ -231,7 +239,7 @@ impl StepDoor {
     ) -> Result<Value, StepDoorError> {
         let path = format!(
             "/op/{}?from={}&to={}",
-            crate::rehearsals::REHEARSALS,
+            REHEARSALS,
             query_escape(from),
             query_escape(to)
         );

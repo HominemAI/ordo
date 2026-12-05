@@ -4,7 +4,7 @@
 //! `apply_op`; it is named for what it is, and lives below every caller
 //! (`docs/plan-host-split.md`, "Where this stands", item 1).
 
-use ordo_exec::Pool;
+use ordo_exec::{Pool, PoolError};
 
 /// The advisory-lock key two applies contend on.
 ///
@@ -70,12 +70,11 @@ impl ChangeLock {
     /// Take the lock, waiting up to [`LOCK_WAIT_MS`].
     ///
     /// `Ok(None)` is *somebody else is applying*, which is a refusal the
-    /// caller names rather than an error.
-    pub async fn take(pool: &Pool) -> Result<Option<ChangeLock>, String> {
-        let tx = pool
-            .begin()
-            .await
-            .map_err(|e| format!("taking the apply lock: {e}"))?;
+    /// caller names rather than an error. `Err` is the pool's own typed
+    /// error, so a caller answers it by its class (`PoolError::class`): a
+    /// full pool is busy and retried, never read as a broken database.
+    pub async fn take(pool: &Pool) -> Result<Option<ChangeLock>, PoolError> {
+        let tx = pool.begin().await?;
         // `SET LOCAL`, so both die with this transaction and neither leaks
         // onto the next borrower of this pooled connection.
         //
@@ -91,8 +90,7 @@ impl ChangeLock {
         tx.rows(&format!(
             "SET LOCAL lock_timeout = '{LOCK_WAIT_MS}ms'; SET LOCAL statement_timeout = 0"
         ))
-        .await
-        .map_err(|e| format!("taking the apply lock: {e}"))?;
+        .await?;
         match tx
             .rows(&format!("SELECT pg_advisory_xact_lock({APPLY_LOCK})"))
             .await
@@ -103,7 +101,7 @@ impl ChangeLock {
             // SQLSTATE `55P03` `lock_not_available`), never its text.
             // Anything else is a real failure and stays one.
             Err(e) if e.is_lock_timeout() => Ok(None),
-            Err(e) => Err(format!("taking the apply lock: {e}")),
+            Err(e) => Err(e),
         }
     }
 

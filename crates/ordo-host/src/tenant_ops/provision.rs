@@ -1177,7 +1177,8 @@ async fn take_routing_lock(
                 space: space.to_string(),
             })
         }
-        Err(e) => return Err(ProvisionRefusal::Target(PoolError::db(e))),
+        // The pool's own error, so its class decides the answer.
+        Err(e) => return Err(ProvisionRefusal::Target(e)),
     };
     Ok(routing)
 }

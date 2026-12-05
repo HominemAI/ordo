@@ -75,7 +75,8 @@ pub const CLONE_KEY: &str = "std.deployment.cloneKey";
 /// Record on production the clone key of an environment that clones it.
 pub const SET_CLONE_KEY: &str = "std.deployment.setCloneKey";
 /// Production: one tenant, masked and sealed to an environment's key.
-pub const CLONE_OUT: &str = "std.deployment.cloneOut";
+/// Defined in `crate::step_door`, which calls it on the step before.
+pub use crate::step_door::CLONE_OUT;
 /// Staging: clone a production tenant into a new tenant here.
 pub const CLONE_IN: &str = "std.deployment.cloneIn";
 /// The clones this deployment holds, and the clone settings.

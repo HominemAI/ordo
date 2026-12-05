@@ -223,3 +223,48 @@ fn every_allowance_is_still_used() {
         );
     }
 }
+
+/// The op handlers that once dropped a store error, or flattened it to text
+/// for a `500`, keep it typed so its class decides the answer: a busy store
+/// is `server_busy`, never `internal` or a bare `space_unavailable`.
+#[test]
+fn the_fixed_ops_keep_the_store_error_typed() {
+    let dropped = needle(&["map_err(|", "_|"]);
+    // What a dropped error may still be: a blocking task that did not come
+    // back (no store error to keep), or a credential lookup whose failure is
+    // deliberately not told apart.
+    let not_a_store = ["recovery task failed", "store_config("];
+    let flattened = needle(&["ExecError::internal(", "e.to_string()"]);
+    let sources = sources();
+    let body = |f: &str| {
+        sources
+            .iter()
+            .find(|(p, _)| p == f)
+            .map(|(_, b)| b.as_str())
+            .unwrap_or_else(|| panic!("{f} is gone; move its check"))
+    };
+    let mut wrong = Vec::new();
+    for file in [
+        "ordo-host/src/bucket_ops.rs",
+        "ordo-host/src/signin_ops/member_ops.rs",
+        "ordo-host/src/signin_ops/identity_ops.rs",
+    ] {
+        for line in code_lines(body(file)) {
+            if line.contains(&dropped) && !not_a_store.iter().any(|w| line.contains(w)) {
+                wrong.push(format!("{file}: {}", line.trim()));
+            }
+        }
+    }
+    for line in code_lines(body("ordo-host/src/fn_runs.rs")) {
+        if line.contains(&flattened) {
+            wrong.push(format!("ordo-host/src/fn_runs.rs: {}", line.trim()));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a store error dropped or flattened to text on its way to the answer; \
+         keep it and answer by its class (`ExecError::of_fault(e.class(), ..)`, \
+         `op_store_unavailable`):\n{}",
+        wrong.join("\n")
+    );
+}

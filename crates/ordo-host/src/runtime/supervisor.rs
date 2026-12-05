@@ -3,6 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::supervisor::{Plan, Worker};
+use crate::workers::*;
+
 use super::assemble::Runtime;
 use super::config::BootRefusal;
 use super::now_secs;
@@ -16,9 +19,6 @@ use super::now_secs;
 pub(super) async fn start_supervisor(
     rt: &Runtime,
 ) -> Result<Arc<crate::supervisor::Supervisor>, BootRefusal> {
-    use crate::supervisor::{Plan, Worker};
-    use crate::workers::*;
-
     // Before anything registers a cursor: `register_listener` writes a
     // `$logconsumers` row, and `ensure_platform_tables` deliberately does
     // not create that table.
@@ -26,11 +26,83 @@ pub(super) async fn start_supervisor(
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
 
-    let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
-    let mut disabled: Vec<(String, String)> = Vec::new();
+    let mut census = Census::default();
 
     let listeners = Arc::new(rt.triggers.listeners.clone());
     let clock = Arc::new(rt.triggers.clock.clone());
+
+    tenant_workers(rt, &mut census);
+    refresh_workers(rt, &mut census);
+    auth_workers(rt, &mut census);
+    removal_workers(rt, &mut census)?;
+
+    // A deployment whose routines follow the program runs every trigger
+    // worker, idle while the active version declares none, so a version
+    // switch that adds a routine starts it with no restart.
+    let follows = rt.routines.follows_program();
+    trigger_workers(rt, &mut census, &listeners, &clock, follows).await?;
+    checkpoint_workers(rt, &mut census).await?;
+    security_stream_workers(rt, &mut census);
+    let external = drain_external(rt);
+    storage_workers(rt, &mut census);
+    let Census { workers, disabled } = census;
+
+    // `ORDO_WORKERS` is the role switch `implementation.md`'s "one binary,
+    // role by config" names: a worker pod runs the same image with a subset
+    // and no traffic routed to it.
+    let allow = std::env::var("ORDO_WORKERS").ok().map(|s| {
+        s.split(',')
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+    });
+
+    // §3.4's per-worker tick overrides. Read here beside `ORDO_WORKERS` and
+    // `ORDO_WORKER_PRUNE`, and refused rather than defaulted when
+    // unreadable: a variable an operator set and the process ignored is
+    // worse than one it never read.
+    let ticks =
+        crate::supervisor::tick_overrides(workers.iter().map(|w| w.name())).map_err(|detail| {
+            BootRefusal::Invalid {
+                var: "ORDO_WORKER_<NAME>_TICK_MS",
+                detail,
+            }
+        })?;
+
+    crate::supervisor::Supervisor::start(
+        rt.pool.clone(),
+        rt.keys.clone(),
+        rt.deployment.clone(),
+        rt.metrics.clone(),
+        rt.space.clone(),
+        rt.pg.clone(),
+        Plan {
+            workers,
+            allow,
+            disabled,
+            external,
+            listeners: listeners.iter().map(|l| l.key()).collect(),
+            timing: crate::supervisor::Timing::default(),
+            ticks,
+        },
+    )
+    .await
+    .map(Arc::new)
+    .map_err(BootRefusal::Database)
+}
+
+/// The worker set as it is built: what will run, and what will not with
+/// the reason the census prints.
+#[derive(Default)]
+struct Census {
+    workers: Vec<Arc<dyn Worker>>,
+    disabled: Vec<(String, String)>,
+}
+
+/// The tenant lifecycle workers: provisions that stopped, deleted tenants'
+/// databases, stalled setups, and a tenant following the program.
+fn tenant_workers(rt: &Runtime, census: &mut Census) {
+    let Census { workers, .. } = census;
 
     // 11-15: time out a provision that stopped part way, so a stuck tenant
     // becomes visible in `tenants::troubled` rather than sitting in
@@ -74,6 +146,12 @@ pub(super) async fn start_supervisor(
         catchup: rt.catchup.clone(),
         every: crate::tenant_forward::TenantCatchUp::period_from_env(),
     }));
+}
+
+/// The workers that re-read on a timer what another replica may have
+/// changed: access, sessions, pauses, second-step levels, tenant origins.
+fn refresh_workers(rt: &Runtime, census: &mut Census) {
+    let Census { workers, disabled } = census;
 
     // S6-004: who may reach what is re-read on a timer, so a member who is
     // removed or suspended stops being served within one period and no
@@ -139,6 +217,11 @@ pub(super) async fn start_supervisor(
             every: crate::workers::AccessRefresh::period_from_env(),
         }));
     }
+}
+
+/// The mail outbox and the sign-in sweeps: ceremonies and recoveries.
+fn auth_workers(rt: &Runtime, census: &mut Census) {
+    let Census { workers, disabled } = census;
 
     // The mail outbox, drained. Present when the app developer configured a
     // channel (`plan-auth-federated.md` §7.6); off by default.
@@ -200,6 +283,12 @@ pub(super) async fn start_supervisor(
             "no passkey authentication is configured, so no recovery retires a passkey".into(),
         )),
     }
+}
+
+/// The removal sweeps: deleted accounts, unadmitted registrations, and
+/// backend function runs. Each refuses the boot on a bad setting.
+fn removal_workers(rt: &Runtime, census: &mut Census) -> Result<(), BootRefusal> {
+    let Census { workers, disabled } = census;
 
     // 2026-10-06: a deleted account's data, removed when the app developer
     // said so. The worker follows the setting in force (ask 12): under
@@ -293,11 +382,20 @@ pub(super) async fn start_supervisor(
             })
         }
     }
+    Ok(())
+}
 
-    // A deployment whose routines follow the program runs every trigger
-    // worker, idle while the active version declares none, so a version
-    // switch that adds a routine starts it with no restart.
-    let follows = rt.routines.follows_program();
+/// The trigger workers, with every listener's cursor and the clock
+/// registered first.
+async fn trigger_workers(
+    rt: &Runtime,
+    census: &mut Census,
+    listeners: &Arc<Vec<ordo_exec::triggers::Listener>>,
+    clock: &Arc<Vec<ordo_exec::triggers::ClockRoutine>>,
+    follows: bool,
+) -> Result<(), BootRefusal> {
+    let Census { workers, disabled } = census;
+
     if listeners.is_empty() && !follows {
         for w in ["triggers.drain", "triggers.batch"] {
             disabled.push((
@@ -324,7 +422,7 @@ pub(super) async fn start_supervisor(
                         }
                     };
                     tenants
-                        .register(&pool, &space, &listeners, true, now)
+                        .register(&pool, &space, listeners, true, now)
                         .await
                         .map_err(|e| BootRefusal::Database(e.to_string()))?;
                 }
@@ -380,7 +478,7 @@ pub(super) async fn start_supervisor(
         ));
     } else {
         if !clock.is_empty() {
-            ordo_exec::triggers::register_clock(&rt.pool, &clock, now_secs())
+            ordo_exec::triggers::register_clock(&rt.pool, clock, now_secs())
                 .await
                 .map_err(|e| BootRefusal::Database(e.to_string()))?;
         }
@@ -388,6 +486,13 @@ pub(super) async fn start_supervisor(
             live: rt.routines.clone(),
         }));
     }
+    Ok(())
+}
+
+/// The command log's checkpoint, attestation and attestation delivery,
+/// present when `ORDO_CHECKPOINT_KEY` is.
+async fn checkpoint_workers(rt: &Runtime, census: &mut Census) -> Result<(), BootRefusal> {
+    let Census { workers, disabled } = census;
 
     match &rt.checkpoint_signer {
         Some(signer) => {
@@ -436,6 +541,12 @@ pub(super) async fn start_supervisor(
             }
         }
     }
+    Ok(())
+}
+
+/// The security stream's checkpoint and retention workers.
+fn security_stream_workers(rt: &Runtime, census: &mut Census) {
+    let Census { workers, disabled } = census;
 
     // The security stream's **checkpoint** cadence, on its own schedule row.
     // This is what makes `ordo verify`'s fourth check — nothing was removed
@@ -488,7 +599,10 @@ pub(super) async fn start_supervisor(
                 .into(),
         )),
     }
+}
 
+/// The security drain, reported in the census as an external.
+fn drain_external(rt: &Runtime) -> Vec<crate::supervisor::External> {
     // `secevent.drain` is in the census and is not a supervised worker.
     //
     // §3.4 asks for it to be wrapped in the `Worker` shape, and it is
@@ -513,7 +627,7 @@ pub(super) async fn start_supervisor(
     // So it appears as an `External`: in the census with `supervised:
     // false`, beside its own counters.
     let drain_health = rt.secdrain.health();
-    let external = vec![crate::supervisor::External {
+    vec![crate::supervisor::External {
         name: "secevent.drain",
         health: Arc::new(move || {
             serde_json::json!({
@@ -522,7 +636,12 @@ pub(super) async fn start_supervisor(
                 "pruned": drain_health.pruned(),
             })
         }),
-    }];
+    }]
+}
+
+/// Pruning, re-sealing, the storage sweep and the usage ledger.
+fn storage_workers(rt: &Runtime, census: &mut Census) {
+    let Census { workers, disabled } = census;
 
     // Pruning is the one worker whose failure mode is destructive rather
     // than delayed, so it is one deliberate variable and it needs the
@@ -599,49 +718,6 @@ pub(super) async fn start_supervisor(
         disabled.push(("usage.flush".into(), "ORDO_USAGE_LEDGER is off".into()));
         disabled.push(("usage.rollup".into(), "ORDO_USAGE_LEDGER is off".into()));
     }
-
-    // `ORDO_WORKERS` is the role switch `implementation.md`'s "one binary,
-    // role by config" names: a worker pod runs the same image with a subset
-    // and no traffic routed to it.
-    let allow = std::env::var("ORDO_WORKERS").ok().map(|s| {
-        s.split(',')
-            .map(|w| w.trim().to_string())
-            .filter(|w| !w.is_empty())
-            .collect::<Vec<_>>()
-    });
-
-    // §3.4's per-worker tick overrides. Read here beside `ORDO_WORKERS` and
-    // `ORDO_WORKER_PRUNE`, and refused rather than defaulted when
-    // unreadable: a variable an operator set and the process ignored is
-    // worse than one it never read.
-    let ticks =
-        crate::supervisor::tick_overrides(workers.iter().map(|w| w.name())).map_err(|detail| {
-            BootRefusal::Invalid {
-                var: "ORDO_WORKER_<NAME>_TICK_MS",
-                detail,
-            }
-        })?;
-
-    crate::supervisor::Supervisor::start(
-        rt.pool.clone(),
-        rt.keys.clone(),
-        rt.deployment.clone(),
-        rt.metrics.clone(),
-        rt.space.clone(),
-        rt.pg.clone(),
-        Plan {
-            workers,
-            allow,
-            disabled,
-            external,
-            listeners: listeners.iter().map(|l| l.key()).collect(),
-            timing: crate::supervisor::Timing::default(),
-            ticks,
-        },
-    )
-    .await
-    .map(Arc::new)
-    .map_err(BootRefusal::Database)
 }
 
 /// The verifying key the prune worker checks its cut point with.

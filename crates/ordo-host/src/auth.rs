@@ -896,6 +896,104 @@ pub async fn complete(
         auth.record_refusal("auth.complete", "malformed-request", now);
         return refused();
     };
+    let password_identifier =
+        match throttle_password(&auth, &req, &tenant_conn, &body, now_secs, now).await {
+            Ok(v) => v,
+            Err(answer) => return *answer,
+        };
+
+    let (subject, pending) = match run_ceremony(
+        &auth,
+        method,
+        req,
+        tenant_provider,
+        &password_identifier,
+        now,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(answer) => return *answer,
+    };
+    let c = &Completing {
+        auth: &auth,
+        body: &body,
+        subject: &subject,
+        now,
+        now_secs,
+    };
+    let first_known_late = match count_late_sign_up(c).await {
+        Ok(v) => v,
+        Err(answer) => return *answer,
+    };
+    // The name a new principal is minted with. For an outside provider it is
+    // the profile the provider vouched for, and a `display` in the request is
+    // not read: the person is who the provider says, under the name the
+    // provider gives (§0.3 item 5). Password and passkey keep the name the
+    // person typed, which is the only one there is.
+    let display_owned = sign_in_display(&subject, &body);
+    let display = display_owned.as_str();
+    let (signed, invited_outcome) = match sign_in(c, pending, display, first_known_late).await {
+        Ok(v) => v,
+        Err(answer) => return *answer,
+    };
+    // The second-step gate: a first factor has succeeded and a session would
+    // be minted. When a second step is owed no token is minted, and the answer
+    // is the half-signed-in state (`auth::second_step`).
+    if let Some(answer) = second_step::gate(&auth, &headers, &signed, &body, now).await {
+        return answer;
+    }
+    record_sign_in(c, &signed);
+    // An address the outside provider marked verified is the person's, when
+    // they have none yet (owner ruling 2026-10-22). It never replaces one
+    // they chose, and a store that cannot write costs them nothing.
+    contact::adopt_verified(&auth, &signed.principal.0, &subject, method, now).await;
+    let (via, spec, mut answer) = mint(&auth, &signed, now, now_secs);
+    add_notices(c, &mut answer, &signed, guest_new).await;
+    arrive_named(
+        c,
+        &mut answer,
+        &signed,
+        &via,
+        first_known_late,
+        invited_outcome,
+        &tenant_conn,
+    )
+    .await;
+    // Built-in provisioning (P2): after the session is minted, a person who
+    // holds no tenant of their own is given one, when the app developer's
+    // setting says so. The sign-in has succeeded whatever comes of it. A
+    // tenant's own provider admits into that tenant only, so it gives none.
+    if tenant_conn.is_none() {
+        signup::given(&auth, &mut answer, &signed.principal.0, display, now).await;
+    }
+    let space = session_space(&answer, &body, &tenant_conn);
+    let cookie = auth
+        .finish_sign_in(&headers, Some(&body), &spec, space, &mut answer, now)
+        .await;
+    with_cookie((StatusCode::OK, Json(answer)).into_response(), cookie)
+}
+
+/// What the steps of a sign-in after its ceremony share.
+#[derive(Clone, Copy)]
+struct Completing<'a> {
+    auth: &'a SharedAuth,
+    body: &'a Value,
+    subject: &'a ordo_identity::AuthenticatedSubject,
+    now: Timestamp,
+    now_secs: u64,
+}
+
+/// The password slowdown, asked before the ceremony. Answers the
+/// identifier a password try was counted against.
+async fn throttle_password(
+    auth: &SharedAuth,
+    req: &CompleteRequest,
+    tenant_conn: &Option<crate::tenant_providers::Resolved>,
+    body: &Value,
+    now_secs: u64,
+    now: Timestamp,
+) -> Result<Option<String>, Box<Response>> {
     // The slowdown (owner, 2026-10-25): a password try is counted against
     // the identifier typed before it is checked, and a try inside its wait is
     // refused unchecked. Keyed by the account, never the address, and the
@@ -912,14 +1010,32 @@ pub async fn complete(
             .await;
         if let crate::guess_limits::Attempt::Wait { retry_after } = attempt {
             auth.record_throttled("auth.complete", now);
-            return throttled(
+            return Err(Box::new(throttled(
                 "this sign-in",
                 retry_after,
                 crate::guess_limits::GuessLimits::setting_of(&eff),
-            );
+            )));
         }
     }
+    Ok(password_identifier)
+}
 
+/// The ceremony itself, on a blocking thread, and what its answer means for
+/// the password slowdown.
+async fn run_ceremony(
+    auth: &SharedAuth,
+    method: &str,
+    req: CompleteRequest,
+    tenant_provider: Option<Arc<dyn ordo_identity::AuthProvider>>,
+    password_identifier: &Option<String>,
+    now: Timestamp,
+) -> Result<
+    (
+        ordo_identity::AuthenticatedSubject,
+        Option<ordo_identity::PendingRegistration>,
+    ),
+    Box<Response>,
+> {
     // The ceremony. Every failure from here down is the same answer, with
     // one exception: a credential store that could not be read is not a
     // wrong password, it does not depend on the identifier, and telling
@@ -968,13 +1084,22 @@ pub async fn complete(
         }
         Ok(Err(e)) => {
             auth.record_refusal("auth.complete", auth_error_reason(&e), now);
-            return ceremony_refusal(&e);
+            return Err(Box::new(ceremony_refusal(&e)));
         }
         Err(_) => {
             auth.record_refusal("auth.complete", "ceremony-task-failed", now);
-            return refused();
+            return Err(Box::new(refused()));
         }
     };
+    Ok((subject, pending))
+}
+
+/// Whether this is a sign-in known to be a first one only now, and if it
+/// is, the sign-up ceiling asked.
+async fn count_late_sign_up(c: &Completing<'_>) -> Result<bool, Box<Response>> {
+    let Completing {
+        auth, subject, now, ..
+    } = *c;
     // A first sign-in through an outside provider is a sign-up, and is known
     // to be one only now that the provider has answered. It is counted
     // against the deployment's sign-up ceiling here, before anything is
@@ -991,65 +1116,47 @@ pub async fn complete(
         match known {
             Ok(Some(_)) => {}
             Ok(None) => {
-                if let Err(refusal) = signup::sign_up_allowed(&auth, "auth.complete", now).await {
-                    return *refusal;
-                }
+                signup::sign_up_allowed(auth, "auth.complete", now).await?;
             }
             Err(e) => {
                 auth.record_refusal("auth.complete", "directory-unavailable", now);
-                return StoreFailure::from(e).into_response();
+                return Err(Box::new(StoreFailure::from(e).into_response()));
             }
         }
     }
-    // The name a new principal is minted with. For an outside provider it is
-    // the profile the provider vouched for, and a `display` in the request is
-    // not read: the person is who the provider says, under the name the
-    // provider gives (§0.3 item 5). Password and passkey keep the name the
-    // person typed, which is the only one there is.
-    let display_owned = sign_in_display(&subject, &body);
-    let display = display_owned.as_str();
-    // A registration that presents a ticket is enrolment by invitation: the
-    // ticket, not the deployment's policy, is what admits the person. A
-    // ceremony begun with a ticket cannot finish without one, and the other
-    // way round.
-    let presented = body
-        .get("ticket")
-        .and_then(|t| t.as_str())
-        .map(str::to_string);
-    let bound = pending.as_ref().and_then(|p| p.binding()).is_some();
-    if bound && presented.is_none() {
-        auth.record_refusal("auth.complete", "ticket-required", now);
-        return refused();
-    }
-    let ticketed = match (&pending, presented) {
-        (Some(pending), Some(ticket)) => {
-            let auth2 = auth.clone();
-            let pending2 = pending.clone();
-            let display2 = display_of(&body);
-            let done = tokio::task::spawn_blocking(move || {
-                register_with_ticket(&auth2, &pending2, &ticket, &display2, now)
-            })
-            .await;
-            match done {
-                Ok(Ok(signed)) => Some(signed),
-                Ok(Err(e)) => return e.answer(&auth, "auth.complete", now),
-                Err(_) => {
-                    auth.record_refusal("auth.complete", "ceremony-task-failed", now);
-                    return refused();
-                }
-            }
-        }
-        _ => None,
-    };
+    Ok(first_known_late)
+}
+
+/// The person signed in: through a ticket, an invitation, or the
+/// deployment's policy.
+async fn sign_in_admitted(
+    c: &Completing<'_>,
+    pending: &Option<ordo_identity::PendingRegistration>,
+    display: &str,
+) -> Result<
+    (
+        ordo_identity::SignIn,
+        Option<crate::admission::SpentInvitation>,
+    ),
+    Box<Response>,
+> {
+    let Completing {
+        auth,
+        body,
+        subject,
+        now,
+        ..
+    } = *c;
+    let ticketed = ticket_registration(c, pending).await?;
     // An invitation lets a newcomer sign up under invite-only, with every
     // method (owner ruling 2026-10-09, federated ask 9). It is checked and
     // spent here, before anything is minted, so of two sign-ups racing with
     // one invitation only one is minted. Without a valid one the directory
     // refuses as it always did, with the one answer.
     let invited = if ticketed.is_none() {
-        match newcomer_invitation(&auth, &subject, &body, now).await {
+        match newcomer_invitation(auth, subject, body, now).await {
             Ok(role) => role,
-            Err(answer) => return *answer,
+            Err(answer) => return Err(answer),
         }
     } else {
         None
@@ -1062,7 +1169,7 @@ pub async fn complete(
             None => ordo_identity::Onboarding::ByPolicy,
         };
         let mut dir = auth.lock_directory();
-        match ordo_identity::sign_in_as(&mut dir, &subject, display, now, onboarding) {
+        match ordo_identity::sign_in_as(&mut dir, subject, display, now, onboarding) {
             Ok(s) => s,
             // Includes `NotInvited` under `InviteOnly`, which is exactly
             // the answer that must not differ from a bad signature: it
@@ -1072,7 +1179,7 @@ pub async fn complete(
                 drop(dir);
                 // The person was not minted, so a spent invitation is
                 // given back for them to try again.
-                give_back(&auth, &body, invited.as_ref(), now);
+                give_back(auth, body, invited.as_ref(), now);
                 // A retired authenticator proved possession, so its holder
                 // is told what happened and how to contest it. Nobody who
                 // did not hold the key sees this: the assertion verified.
@@ -1083,13 +1190,13 @@ pub async fn complete(
                 } = &e
                 {
                     auth.record_refusal("auth.complete", "authenticator-retired", now);
-                    return EdgeError::new(
+                    return Err(Box::new(EdgeError::new(
                         EdgeCode::RecoveryContestable,
                         "a recovery retired this passkey; contest it with POST /auth/recover/contest or sign in another way",
                     )
                     .with("case", case)
                     .with("contest_until", contest_until)
-                    .into_response();
+                    .into_response()));
                 }
                 // A deleted account is refused like any other sign-in that
                 // does not go through: the answer tells a stranger nothing
@@ -1100,10 +1207,79 @@ pub async fn complete(
                     _ => "sign-in-refused",
                 };
                 auth.record_refusal("auth.complete", reason, now);
-                return refused();
+                return Err(Box::new(refused()));
             }
         }
     };
+    Ok((signed, invited))
+}
+
+/// A registration that presents a ticket, registered by it.
+async fn ticket_registration(
+    c: &Completing<'_>,
+    pending: &Option<ordo_identity::PendingRegistration>,
+) -> Result<Option<ordo_identity::SignIn>, Box<Response>> {
+    let Completing {
+        auth, body, now, ..
+    } = *c;
+    // A registration that presents a ticket is enrolment by invitation: the
+    // ticket, not the deployment's policy, is what admits the person. A
+    // ceremony begun with a ticket cannot finish without one, and the other
+    // way round.
+    let presented = body
+        .get("ticket")
+        .and_then(|t| t.as_str())
+        .map(str::to_string);
+    let bound = pending.as_ref().and_then(|p| p.binding()).is_some();
+    if bound && presented.is_none() {
+        auth.record_refusal("auth.complete", "ticket-required", now);
+        return Err(Box::new(refused()));
+    }
+    Ok(match (&pending, presented) {
+        (Some(pending), Some(ticket)) => {
+            let auth2 = auth.clone();
+            let pending2 = pending.clone();
+            let display2 = display_of(body);
+            let done = tokio::task::spawn_blocking(move || {
+                register_with_ticket(&auth2, &pending2, &ticket, &display2, now)
+            })
+            .await;
+            match done {
+                Ok(Ok(signed)) => Some(signed),
+                Ok(Err(e)) => return Err(Box::new(e.answer(auth, "auth.complete", now))),
+                Err(_) => {
+                    auth.record_refusal("auth.complete", "ceremony-task-failed", now);
+                    return Err(Box::new(refused()));
+                }
+            }
+        }
+        _ => None,
+    })
+}
+
+/// The person signed in and what follows before a token: a password a
+/// person must change, the registration's key, the provider's profile, and
+/// an invitation's admission.
+async fn sign_in(
+    c: &Completing<'_>,
+    pending: Option<ordo_identity::PendingRegistration>,
+    display: &str,
+    first_known_late: bool,
+) -> Result<(ordo_identity::SignIn, Option<&'static str>), Box<Response>> {
+    let (signed, invited) = sign_in_admitted(c, &pending, display).await?;
+    password_change_gate(c, &signed).await?;
+    store_registration(c, pending, &invited).await?;
+    note_identity_profile(c, &signed, first_known_late).await;
+    let invited_outcome = admit_invitation(c, &signed, &invited).await;
+    Ok((signed, invited_outcome))
+}
+
+/// A person whose password an administrator typed must choose their own.
+async fn password_change_gate(
+    c: &Completing<'_>,
+    signed: &ordo_identity::SignIn,
+) -> Result<(), Box<Response>> {
+    let Completing { auth, now, .. } = *c;
     // A password sign-in by a person whose password an administrator typed
     // does not get a session: they must choose their own first
     // (`ManagedStore::must_change`, A4). Asked only after the password has
@@ -1117,15 +1293,27 @@ pub async fn complete(
                 Ok(false) => {}
                 Ok(true) => {
                     auth.record_refusal("auth.complete", "password-change-required", now);
-                    return password_change_required();
+                    return Err(Box::new(password_change_required()));
                 }
                 Err(why) => {
                     auth.record_refusal("auth.complete", "credential-store-unavailable", now);
-                    return StoreFailure::from(why).into_response();
+                    return Err(Box::new(StoreFailure::from(why).into_response()));
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// The registration's key, stored now that the person is admitted.
+async fn store_registration(
+    c: &Completing<'_>,
+    pending: Option<ordo_identity::PendingRegistration>,
+    invited: &Option<crate::admission::SpentInvitation>,
+) -> Result<(), Box<Response>> {
+    let Completing {
+        auth, body, now, ..
+    } = *c;
     // The registration's key is stored now that the person is admitted. A
     // second registration of the same credential that got in between is the
     // one refusal, and the stream says why.
@@ -1133,20 +1321,32 @@ pub async fn complete(
         let stored =
             tokio::task::spawn_blocking(move || passkey.store_registration(&pending)).await;
         if !matches!(stored, Ok(Ok(()))) {
-            give_back(&auth, &body, invited.as_ref(), now);
+            give_back(auth, body, invited.as_ref(), now);
         }
         match stored {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 auth.record_refusal("auth.complete", auth_error_reason(&e), now);
-                return ceremony_refusal(&e);
+                return Err(Box::new(ceremony_refusal(&e)));
             }
             Err(_) => {
                 auth.record_refusal("auth.complete", "ceremony-task-failed", now);
-                return refused();
+                return Err(Box::new(refused()));
             }
         }
     }
+    Ok(())
+}
+
+/// What the provider vouched for, kept beside the link.
+async fn note_identity_profile(
+    c: &Completing<'_>,
+    signed: &ordo_identity::SignIn,
+    first_known_late: bool,
+) {
+    let Completing {
+        auth, subject, now, ..
+    } = *c;
     // What the provider vouched for is kept beside the link, so the person
     // can read it back (`GET /auth/identities`). A store that cannot write
     // does not cost the person their sign-in; the stream says so. An emailed
@@ -1160,28 +1360,42 @@ pub async fn complete(
             }
         }
     }
+}
+
+/// An invited newcomer, admitted at the role the invitation named.
+async fn admit_invitation(
+    c: &Completing<'_>,
+    signed: &ordo_identity::SignIn,
+    invited: &Option<crate::admission::SpentInvitation>,
+) -> Option<&'static str> {
+    let Completing {
+        auth, body, now, ..
+    } = *c;
     // An invited newcomer is admitted now, at the role their spent invitation
     // named. Before the second-step gate, so a step owed later does not
     // leave them minted, the invitation spent, and no membership.
     let invited_outcome = match (&invited, body.get("space").and_then(|s| s.as_str())) {
         (Some(spent), Some(space)) => {
-            let outcome = admit_invited(&auth, &signed.principal.0, space, &spent.role, now).await;
+            let outcome = admit_invited(auth, &signed.principal.0, space, &spent.role, now).await;
             // Not admitted after all: the invitation is given back. The
             // person is known now, so trying again with it is an ordinary
             // arrival that spends it then.
             if outcome == "refused" {
-                give_back(&auth, &body, invited.as_ref(), now);
+                give_back(auth, body, invited.as_ref(), now);
             }
             Some(outcome)
         }
         _ => None,
     };
-    // The second-step gate: a first factor has succeeded and a session would
-    // be minted. When a second step is owed no token is minted, and the answer
-    // is the half-signed-in state (`auth::second_step`).
-    if let Some(answer) = second_step::gate(&auth, &headers, &signed, &body, now).await {
-        return answer;
-    }
+    invited_outcome
+}
+
+/// What the sign-in did to the directory, and how the person signed in
+/// upstream, recorded before the token exists.
+fn record_sign_in(c: &Completing<'_>, signed: &ordo_identity::SignIn) {
+    let Completing {
+        auth, subject, now, ..
+    } = *c;
     // What the sign-in did to the directory is recorded before the token
     // exists: an onboarding is itself an audited event, and a token minted
     // with no record of the principal it created is the gap
@@ -1203,11 +1417,16 @@ pub async fn complete(
     // What the provider said about how the person signed in there, for every
     // sign-in that carried it, and which connection vouched for presence
     // when its claim counted (§8.2).
-    oidc::record_upstream_claim(&auth, &signed, &subject, now);
-    // An address the outside provider marked verified is the person's, when
-    // they have none yet (owner ruling 2026-10-22). It never replaces one
-    // they chose, and a store that cannot write costs them nothing.
-    contact::adopt_verified(&auth, &signed.principal.0, &subject, method, now).await;
+    oidc::record_upstream_claim(auth, signed, subject, now);
+}
+
+/// The token, and the answer that carries it.
+fn mint(
+    auth: &SharedAuth,
+    signed: &ordo_identity::SignIn,
+    now: Timestamp,
+    now_secs: u64,
+) -> (String, ordo_identity::TokenSpec, Value) {
     // Every sign-in names a session, so every token this route issues is
     // one a logout can refer to. `token_spec` requires it rather than
     // taking an `Option`, which is what makes that a property of the code
@@ -1216,7 +1435,7 @@ pub async fn complete(
     let session = ordo_identity::SessionClaim::starting_at(now).with_via(via.clone());
     let spec = signed.token_spec(session, Timestamp(now_secs + auth.session_secs), None);
     let bearer = token::mint(&auth.token_key, &spec);
-    let mut answer = json!({
+    let answer = json!({
         "token": bearer,
         // Which way in this session came: what a provider admission rule
         // reads, and what the page can show.
@@ -1227,6 +1446,23 @@ pub async fn complete(
         // it is a property of the token the holder already has.
         "session_expires_at": now_secs + auth.session_max_secs,
     });
+    (via, spec, answer)
+}
+
+/// What the person is told beside the token: presence, a device marker, a
+/// guest's secret, recovery's notices and how many ways in they hold.
+async fn add_notices(
+    c: &Completing<'_>,
+    answer: &mut Value,
+    signed: &ordo_identity::SignIn,
+    guest_new: Option<String>,
+) {
+    let Completing {
+        auth,
+        subject,
+        now_secs,
+        ..
+    } = *c;
     // The person is told how many ways in they hold, and warned when it is
     // one. Information only: nothing is enforced on it (K2), and what an
     // application does with the notice is the app developer's.
@@ -1293,6 +1529,25 @@ pub async fn complete(
             answer["notices"] = json!(["single_authenticator"]);
         }
     }
+}
+
+/// A sign-in that names a tenant is an arrival there.
+async fn arrive_named(
+    c: &Completing<'_>,
+    answer: &mut Value,
+    signed: &ordo_identity::SignIn,
+    via: &str,
+    first_known_late: bool,
+    invited_outcome: Option<&'static str>,
+    tenant_conn: &Option<crate::tenant_providers::Resolved>,
+) {
+    let Completing {
+        auth,
+        body,
+        subject,
+        now,
+        ..
+    } = *c;
     // A sign-in that names a tenant is an arrival there. The person is
     // signed in to the deployment whatever the tenant decides, so a refusal
     // is not a failed sign-in: it is `refused` and nothing more, whether the
@@ -1303,42 +1558,38 @@ pub async fn complete(
         // came by, and the domain of the address it vouched for, if any.
         let domain = subject.attributes.email.as_ref().map(|e| e.domain());
         let provider = first_known_late.then_some(crate::admission::Via {
-            provider: via.as_str(),
+            provider: via,
             domain: domain.as_deref(),
         });
         let outcome = match (invited_outcome, &tenant_conn) {
             (Some(outcome), _) => outcome,
-            (None, Some(t)) => tenant::arrive(&auth, t, &signed.principal.0).await,
-            (None, None) => arrive(&auth, &signed.principal.0, space, &body, provider, now).await,
+            (None, Some(t)) => tenant::arrive(auth, t, &signed.principal.0).await,
+            (None, None) => arrive(auth, &signed.principal.0, space, body, provider, now).await,
         };
-        answer["admission"] = admission_answer(space, outcome, &body);
+        answer["admission"] = admission_answer(space, outcome, body);
     }
-    // Built-in provisioning (P2): after the session is minted, a person who
-    // holds no tenant of their own is given one, when the app developer's
-    // setting says so. The sign-in has succeeded whatever comes of it. A
-    // tenant's own provider admits into that tenant only, so it gives none.
-    if tenant_conn.is_none() {
-        signup::given(&auth, &mut answer, &signed.principal.0, display, now).await;
-    }
-    // The tenant this session is for, whose session settings apply
-    // ([`crate::session_policy`]) and whose renewal it is ([`crate::renewal`]):
-    // a tenant's own sign-in connection, a tenant the person was admitted to
-    // or already belongs to, or the tenant of their own. A tenant named in
-    // the body and refused is not one: its settings must not be borrowed.
+}
+
+/// The tenant this session is for, whose session settings apply
+/// ([`crate::session_policy`]) and whose renewal it is ([`crate::renewal`]):
+/// a tenant's own sign-in connection, a tenant the person was admitted to
+/// or already belongs to, or the tenant of their own. A tenant named in
+/// the body and refused is not one: its settings must not be borrowed.
+fn session_space(
+    answer: &Value,
+    body: &Value,
+    tenant_conn: &Option<crate::tenant_providers::Resolved>,
+) -> Option<String> {
     let arrived = answer["admission"]["outcome"]
         .as_str()
         .is_some_and(|o| o == "admitted" || o == "already-member");
     let named = body.get("space").and_then(|s| s.as_str());
-    let space = if tenant_conn.is_some() || arrived {
+    if tenant_conn.is_some() || arrived {
         named
     } else {
         answer.get("space").and_then(|s| s.as_str())
     }
-    .map(str::to_string);
-    let cookie = auth
-        .finish_sign_in(&headers, Some(&body), &spec, space, &mut answer, now)
-        .await;
-    with_cookie((StatusCode::OK, Json(answer)).into_response(), cookie)
+    .map(str::to_string)
 }
 
 /// The display name a sign-in uses. See the call in [`complete`].

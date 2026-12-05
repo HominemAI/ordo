@@ -160,13 +160,9 @@ pub async fn deployment_engine_pooled(
     // anything in, and `/health/ready` already names the two checks it
     // cannot pass.
     let applied = pool
-        .rows(r#"SELECT to_regclass('"members"') IS NOT NULL"#)
+        .table_exists("members")
         .await
         .map_err(|e| format!("members: {e}"))?;
-    let applied = matches!(
-        applied.first().and_then(|r| r[0].as_deref()),
-        Some("t") | Some("true")
-    );
     let (rows, tenant) = if applied {
         (
             pool.rows(MEMBERS_SQL)

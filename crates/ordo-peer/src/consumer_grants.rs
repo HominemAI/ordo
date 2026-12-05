@@ -539,7 +539,7 @@ pub async fn serving(pool: &Pool) -> Result<Vec<Expanded>, String> {
 
 /// Store `grants` as `version`'s, replacing what was stored for it.
 pub async fn store(pool: &Pool, version: &str, grants: &[Expanded]) -> Result<(), PoolError> {
-    if grants.is_empty() && !has_table(pool).await? {
+    if grants.is_empty() && !pool.table_exists(TABLE).await? {
         return Ok(());
     }
     ensure(pool).await?;
@@ -559,17 +559,6 @@ pub async fn store(pool: &Pool, version: &str, grants: &[Expanded]) -> Result<()
         ));
     }
     pool.rows(&sql).await.map(|_| ())
-}
-
-async fn has_table(pool: &Pool) -> Result<bool, PoolError> {
-    match pool
-        .rows(&format!("SELECT 1 FROM \"{TABLE}\" LIMIT 1"))
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(e) if e.is_missing_table() => Ok(false),
-        Err(e) => Err(e),
-    }
 }
 
 /// The program's grants, expanded and checked against the version serving

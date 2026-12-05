@@ -148,14 +148,11 @@ async fn groups_of(
     pool: &ordo_exec::Pool,
     space: &str,
 ) -> Result<BTreeMap<String, Vec<String>>, ExecError> {
-    let exists = pool
-        .rows(r#"SELECT to_regclass('"groupMembers"') IS NOT NULL"#)
+    if !pool
+        .table_exists("groupMembers")
         .await
-        .map_err(crate::op_store_unavailable)?;
-    if !matches!(
-        exists.first().and_then(|r| cell(r, 0)),
-        Some("t") | Some("true")
-    ) {
+        .map_err(crate::op_store_unavailable)?
+    {
         return Ok(BTreeMap::new());
     }
     let links = pool

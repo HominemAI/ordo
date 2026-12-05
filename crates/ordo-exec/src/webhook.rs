@@ -705,13 +705,7 @@ pub async fn recent_dead_letters(
     pool: &Pool,
     limit: usize,
 ) -> Result<(u64, Vec<DeadLetter>), PoolError> {
-    let exists = pool
-        .rows("SELECT to_regclass('\"$attestdeadletters\"') IS NOT NULL")
-        .await?;
-    if !matches!(
-        exists.first().and_then(|r| r[0].as_deref()),
-        Some("t") | Some("true")
-    ) {
+    if !pool.table_exists("$attestdeadletters").await? {
         return Ok((0, Vec::new()));
     }
     let total = pool

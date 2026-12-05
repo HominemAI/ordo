@@ -384,14 +384,9 @@ pub async fn ensure_deployment_owners(
 
 /// Does the directory table a founding row goes into exist yet?
 async fn directory_exists(pool: &Pool) -> Result<bool, ProvisionRefusal> {
-    let rows = pool
-        .rows(r#"SELECT to_regclass('"members"') IS NOT NULL"#)
+    pool.table_exists("members")
         .await
-        .map_err(ProvisionRefusal::Store)?;
-    Ok(matches!(
-        rows.first().and_then(|r| r[0].as_deref()),
-        Some("t") | Some("true")
-    ))
+        .map_err(ProvisionRefusal::Store)
 }
 
 /// Who the space belongs to, at the moment it comes into existence.

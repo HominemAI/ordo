@@ -389,16 +389,10 @@ async fn refuse_unless_empty(restore: &Restore<'_>) -> Result<(), ExecError> {
         current,
     } = *restore;
     for e in schema.entities.iter().filter(|e| !e.platform) {
-        let table = ordo_exec::sql_lit(&format!("{}.\"{}\"", pool.schema_ident(), e.name));
-        let there = pool
-            .rows(&format!("SELECT to_regclass({table}) IS NOT NULL"))
+        if !pool
+            .table_exists_in(pool.schema(), &e.name)
             .await
-            .map_err(|e| store_fault("the space's database", e.class(), &e))?;
-        if there
-            .first()
-            .and_then(|r| r.first().cloned().flatten())
-            .as_deref()
-            != Some("t")
+            .map_err(|e| store_fault("the space's database", e.class(), &e))?
         {
             continue;
         }

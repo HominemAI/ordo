@@ -1807,6 +1807,21 @@ impl Pool {
         out
     }
 
+    /// Whether the table `name` exists, resolved on the search path.
+    /// See [`table_exists_sql`] for why it is asked this way.
+    pub async fn table_exists(&self, name: &str) -> Result<bool, PoolError> {
+        Ok(first_is_true(
+            &self.rows(&table_exists_sql(None, name)).await?,
+        ))
+    }
+
+    /// Whether the table `name` exists in the Postgres schema `schema`.
+    pub async fn table_exists_in(&self, schema: &str, name: &str) -> Result<bool, PoolError> {
+        Ok(first_is_true(
+            &self.rows(&table_exists_sql(Some(schema), name)).await?,
+        ))
+    }
+
     /// `statements` in order on ONE pooled connection, each as its own
     /// query. The rows of the last one come back.
     ///
@@ -1984,6 +1999,32 @@ fn random_u64() -> u64 {
     }
 }
 
+/// The one "does this table exist?" query, behind [`Pool::table_exists`],
+/// [`Pool::table_exists_in`] and [`TxConn::table_exists`].
+///
+/// Asked with `to_regclass` rather than by reading the table and matching
+/// the error: a table that does not exist is a state (a deployment not yet
+/// applied, a tier never set up), and a table that exists and will not read
+/// is a failure and stays one. `to_regclass` answers NULL for a missing
+/// name instead of raising, so the question cannot abort a transaction.
+fn table_exists_sql(schema: Option<&str>, name: &str) -> String {
+    let qualified = match schema {
+        Some(s) => format!("{}.{}", ordo_schema::ddl::q(s), ordo_schema::ddl::q(name)),
+        None => ordo_schema::ddl::q(name),
+    };
+    format!("SELECT to_regclass({}) IS NOT NULL", sql_lit(&qualified))
+}
+
+/// The first cell of `rows` read as a boolean the text protocol sent.
+fn first_is_true(rows: &[TextRow]) -> bool {
+    matches!(
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref()),
+        Some("t") | Some("true")
+    )
+}
+
 async fn simple_rows(client: &Client, sql: &str) -> Result<Vec<TextRow>, PoolError> {
     let msgs = client.simple_query(sql).await.map_err(|e| {
         // The driver's Display is "db error"; the server's message is in
@@ -2028,6 +2069,14 @@ impl TxConn {
         out
     }
 
+    /// [`Pool::table_exists`] inside this transaction. The lookup cannot
+    /// fail on a missing table, so it never aborts the transaction.
+    pub async fn table_exists(&self, name: &str) -> Result<bool, PoolError> {
+        Ok(first_is_true(
+            &self.rows(&table_exists_sql(None, name)).await?,
+        ))
+    }
+
     /// Commit and return the connection to the pool.
     pub async fn commit(mut self) -> Result<(), PoolError> {
         let client = self.client.take().expect("live until consumed");
@@ -2058,6 +2107,33 @@ impl TxConn {
 /// to make impossible to get wrong once.
 pub fn sql_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod table_exists_tests {
+    use super::{first_is_true, table_exists_sql};
+
+    #[test]
+    fn the_name_is_quoted_and_escaped() {
+        assert_eq!(
+            table_exists_sql(None, "$places"),
+            r#"SELECT to_regclass('"$places"') IS NOT NULL"#
+        );
+        assert_eq!(
+            table_exists_sql(Some("ten'ant"), "a\"b"),
+            r#"SELECT to_regclass('"ten''ant"."a""b"') IS NOT NULL"#
+        );
+    }
+
+    #[test]
+    fn only_a_true_first_cell_is_true() {
+        let row = |v: Option<&str>| vec![vec![v.map(String::from)]];
+        assert!(first_is_true(&row(Some("t"))));
+        assert!(first_is_true(&row(Some("true"))));
+        assert!(!first_is_true(&row(Some("f"))));
+        assert!(!first_is_true(&row(None)));
+        assert!(!first_is_true(&[]));
+    }
 }
 
 #[cfg(test)]

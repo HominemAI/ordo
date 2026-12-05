@@ -2497,13 +2497,7 @@ enum Outcome {
 pub async fn tick(ops: &DeploymentOps, node: &str, now: u64) -> Result<Ticked, RolloutRefusal> {
     let pool = &ops.pool;
     let mut out = Ticked::default();
-    let there = pool
-        .rows("SELECT to_regclass('\"$rollouts\"') IS NOT NULL")
-        .await?
-        .first()
-        .and_then(|r| r.first().cloned().flatten())
-        .is_some_and(|v| v == "t" || v == "true");
-    if !there {
+    if !pool.table_exists("$rollouts").await? {
         return Ok(out);
     }
     let lock = pool.begin().await?;

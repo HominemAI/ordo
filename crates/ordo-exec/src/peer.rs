@@ -511,7 +511,11 @@ pub async fn check(pool: &Pool, schema: &Schema) -> Result<(), SchemaRefusal> {
                 missing,
             });
         }
-        if !has_table(pool, Some(&pg), CONNECTIONS).await? {
+        if !pool
+            .table_exists_in(&pg, CONNECTIONS)
+            .await
+            .map_err(SchemaRefusal::Database)?
+        {
             return Err(SchemaRefusal::NotStarted {
                 peer: peer.clone(),
                 var: schema_env(peer),
@@ -801,7 +805,11 @@ pub async fn link(
         else {
             continue;
         };
-        let remote = if has_table(pool, Some(&pg), CONNECTIONS).await? {
+        let remote = if pool
+            .table_exists_in(&pg, CONNECTIONS)
+            .await
+            .map_err(SchemaRefusal::Database)?
+        {
             connections(pool, Some(&pg)).await?
         } else if pass == Pass::Start {
             return Err(SchemaRefusal::NotStarted {
@@ -896,7 +904,11 @@ async fn write_links(
 
 /// People here whose links reach more than one live account in the peer.
 async fn ambiguous(pool: &Pool, pg: &str) -> Result<Vec<String>, SchemaRefusal> {
-    if !has_table(pool, None, "$authenticator").await? {
+    if !pool
+        .table_exists("$authenticator")
+        .await
+        .map_err(SchemaRefusal::Database)?
+    {
         return Ok(Vec::new());
     }
     let p = quote(pg);
@@ -927,7 +939,12 @@ async fn ambiguous(pool: &Pool, pg: &str) -> Result<Vec<String>, SchemaRefusal> 
 /// The subject claim is read through `to_jsonb`, so a row from before the
 /// column reads as empty.
 async fn connections(pool: &Pool, pg: Option<&str>) -> Result<Vec<Connection>, SchemaRefusal> {
-    if pg.is_none() && !has_table(pool, None, CONNECTIONS).await? {
+    if pg.is_none()
+        && !pool
+            .table_exists(CONNECTIONS)
+            .await
+            .map_err(SchemaRefusal::Database)?
+    {
         return Ok(Vec::new());
     }
     let table = match pg {
@@ -981,7 +998,11 @@ async fn connections(pool: &Pool, pg: Option<&str>) -> Result<Vec<Connection>, S
 
 /// Whether this deployment holds any tenant-owned sign-in provider.
 async fn tenant_connections(pool: &Pool) -> Result<bool, SchemaRefusal> {
-    if !has_table(pool, None, "$tenantconnection").await? {
+    if !pool
+        .table_exists("$tenantconnection")
+        .await
+        .map_err(SchemaRefusal::Database)?
+    {
         return Ok(false);
     }
     let rows = pool
@@ -1213,7 +1234,10 @@ pub async fn grant_readers_with(
 ) -> Result<Vec<String>, SchemaRefusal> {
     let shared_ok = shared_role_value(lookup(SHARED_ROLE_ENV).as_deref())?;
     let roles = reader_roles(schema, &lookup)?;
-    let recorded = has_table(pool, None, READER_TABLE).await?;
+    let recorded = pool
+        .table_exists(READER_TABLE)
+        .await
+        .map_err(SchemaRefusal::Database)?;
     if roles.is_empty() && !recorded {
         return Ok(Vec::new());
     }
@@ -1638,12 +1662,10 @@ pub async fn grant_release_to_peers(
     schema: &Schema,
 ) -> Result<Vec<String>, SchemaRefusal> {
     let own_schema = pool.schema().to_string();
-    if !has_table(
-        pool,
-        Some(&own_schema),
-        crate::sign_in_contract::RELEASE_TABLE,
-    )
-    .await?
+    if !pool
+        .table_exists_in(&own_schema, crate::sign_in_contract::RELEASE_TABLE)
+        .await
+        .map_err(SchemaRefusal::Database)?
     {
         return Ok(Vec::new());
     }
@@ -1862,21 +1884,6 @@ async fn can_select(
              WHERE n.nspname = {} AND c.relname = {}",
             sql_lit(pg),
             sql_lit(table)
-        ))
-        .await
-        .map_err(SchemaRefusal::Database)?;
-    Ok(first_is_true(&rows))
-}
-
-async fn has_table(pool: &Pool, pg: Option<&str>, table: &str) -> Result<bool, SchemaRefusal> {
-    let name = match pg {
-        Some(s) => format!("{}.{}", quote(s), quote(table)),
-        None => quote(table),
-    };
-    let rows = pool
-        .rows(&format!(
-            "SELECT to_regclass({}) IS NOT NULL",
-            sql_lit(&name)
         ))
         .await
         .map_err(SchemaRefusal::Database)?;

@@ -1402,17 +1402,7 @@ async fn rows_if_table(
     table: &str,
     sql: &str,
 ) -> Result<Vec<crate::TextRow>, PoolError> {
-    let present = pool
-        .rows(&format!(r#"SELECT to_regclass('"{table}"') IS NOT NULL"#))
-        .await?;
-    let yes = matches!(
-        present
-            .first()
-            .and_then(|r| r.first())
-            .and_then(|c| c.as_deref()),
-        Some("t") | Some("true")
-    );
-    if yes {
+    if pool.table_exists(table).await? {
         pool.rows(sql).await
     } else {
         Ok(Vec::new())

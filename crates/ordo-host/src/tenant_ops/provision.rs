@@ -1193,7 +1193,11 @@ async fn serving_artifact(
     let pinned = match crate::versions::Versions::on(control).pin_of(space).await {
         Ok(p) => p.and_then(|p| p.version),
         Err(e) if e.is_missing_table() => None,
-        Err(e) => return Err(ProvisionRefusal::Target(PoolError::db(e.to_string()))),
+        // The pool's own error, so its class decides the answer.
+        Err(crate::versions::VersionRefusal::Store(e)) => return Err(ProvisionRefusal::Target(e)),
+        // `pin_of` refuses with nothing else; were it to, it is no store
+        // error and answers as one that is broken.
+        Err(other) => return Err(ProvisionRefusal::Target(PoolError::db(other.to_string()))),
     };
     serving
         .provision_version(pinned.as_deref())

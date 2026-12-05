@@ -1067,8 +1067,9 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
 
 **CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
 `main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage
-floors for the crates split out: being measured by a Coverage run on
-`bleeding` (run 47479536281), then written to `coverage/floor.json`.
+floors for the 8 crates split out are in `coverage/floor.json`, unit and
+examples, from run 47494664390 (2026-12-05). The same run shows 9 older
+floors below their mark; board `nine-unit-coverage-floors-read-below`.
 No `ordo-tenants` crate (the owner: "skip 2").
 
 **Grouping the small host test files: tried and dropped, 2026-12-04.**

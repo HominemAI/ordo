@@ -1065,6 +1065,23 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
       crate graph and `.config/ci-test-map.json`. 19 test programs boot
       the real server (23% of host test-seconds) and always run.
 
+15. The file graph is not CI's test selector (decided 2026-12-05; the
+    reasoning is in `docs/corpus-rulings.md` under that date). Three
+    adversarial reviews found:
+    - No full run ever happened on `bleeding`, and pushes cancelled each
+      other. Fixed first: a push to `bleeding` runs the whole Rust suite
+      and is never cancelled.
+    - No time to save yet. The `rest` shards set a round's length; 13 of
+      the last 20 PRs ran everything; on the other 6 the graph picked 72%
+      against today's 73%.
+    - The graph is close to sound. Two holes, both fixed in the tool:
+      `include!`, and tests that read source or docs from disk.
+    - The graph is now a ratchet: `scripts/dep-graph/check.sh` refuses a
+      host cycle over 4 files, in pre-push and CI.
+    Look again when: the net has caught a deliberate break; a typical
+    PR's pick is under half (the lower crates need the host's treatment
+    first); the `rest` shards no longer set the round.
+
 **CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
 `main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage
 floors for the 8 crates split out are in `coverage/floor.json`, unit and

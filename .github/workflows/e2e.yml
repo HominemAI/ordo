@@ -9,7 +9,8 @@ name: Notes end-to-end
 # suite runs one path, notes upgrade, v2, evolve and v3 (E2E_PATH below).
 # The release path (a pull request to `main`, nightly, by hand,
 # `ci: full`) runs every project. The authz matrix is a Rust test, not an
-# e2e: it runs whenever the change reaches it.
+# e2e: it runs whenever the change reaches it, and on every push to
+# `bleeding` with the rest of the Rust suite (2026-12-05).
 #
 # When this runs (owner ruling, 2026-11-01), as ci.yml says in full:
 #
@@ -90,10 +91,15 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   RUST_BACKTRACE: '1'
 
-# Runs on `main` (the nightly one) are never cancelled.
+# Only a pull request's runs cancel each other (2026-12-05, as in ci.yml).
+# A push to `bleeding` runs the authz matrix every time and the notes
+# evolution path when the push reaches it; a cancelled push run left that
+# change untested after the merge. Runs on `main` (the nightly one), manual
+# and called runs are never cancelled either. A pull request's github.ref
+# (refs/pull/<n>/merge) never shares a group with a push's.
 concurrency:
   group: e2e-${{ github.ref }}-${{ inputs.coverage && 'coverage' || 'tests' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

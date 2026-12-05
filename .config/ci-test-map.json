@@ -240,6 +240,7 @@
     "crates/ordo-host/src/proxy.rs": "all",
     "crates/ordo-host/src/public.rs": "all",
     "crates/ordo-host/src/quotas.rs": "all",
+    "crates/ordo-host/src/recovery_roles.rs": "all",
     "crates/ordo-host/src/tenant_ops/reap_op.rs": [
       "deployment_tenants",
       "marketing_site_app",

@@ -266,6 +266,7 @@
     "crates/ordo-host/src/proxy.rs",
     "crates/ordo-host/src/public.rs",
     "crates/ordo-host/src/quotas.rs",
+    "crates/ordo-host/src/recovery_roles.rs",
     "crates/ordo-host/src/refine_call.rs",
     "crates/ordo-host/src/registrations_ops.rs",
     "crates/ordo-host/src/routines.rs",
@@ -469,6 +470,7 @@
     "crates/ordo-signin/src/principal_directory.rs",
     "crates/ordo-signin/src/recovery.rs",
     "crates/ordo-signin/src/recovery_codes.rs",
+    "crates/ordo-signin/src/recovery_ops.rs",
     "crates/ordo-signin/src/recovery_settings.rs",
     "crates/ordo-signin/src/registrations.rs",
     "crates/ordo-signin/src/renewal.rs",
@@ -3250,90 +3252,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.identity.recover",
-      "symbol": "RECOVER",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.identity.recover"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.identity.recoveryTicket",
-      "symbol": "RECOVERY_TICKET",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.identity.recoveryTicket"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.identity.cancelRecovery",
-      "symbol": "CANCEL_RECOVERY",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.identity.cancelRecovery"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.space.succeedOwner",
-      "symbol": "SUCCEED_OWNER",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.space.succeedOwner"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.space.recoverMember",
-      "symbol": "RECOVER_MEMBER",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.space.recoverMember"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.space.setRecoveryPolicy",
-      "symbol": "SET_RECOVERY_POLICY",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.space.setRecoveryPolicy"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.identity.approveRecovery",
-      "symbol": "APPROVE_RECOVERY",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.identity.approveRecovery"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.space.approveMemberRecovery",
-      "symbol": "APPROVE_MEMBER_RECOVERY",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.space.approveMemberRecovery"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.space.objectToCase",
-      "symbol": "OBJECT_TO_CASE",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.space.objectToCase"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.identity.resolveObjection",
-      "symbol": "RESOLVE_OBJECTION",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.identity.resolveObjection"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.identity.openCases",
-      "symbol": "OPEN_CASES",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.identity.openCases"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/identity_ops.rs",
-      "expression": "std.identity.closeContest",
-      "symbol": "CLOSE_CONTEST",
-      "id": "crates/ordo-host/src/signin_ops/identity_ops.rs:operation-candidate:std.identity.closeContest"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/signin_ops/invite_ops.rs",
       "expression": "std.space.invite",
       "symbol": "INVITE",
@@ -4105,6 +4023,90 @@
       "expression": "std.space.setPasswordSlowdown",
       "symbol": "SET_TENANT",
       "id": "crates/ordo-signin/src/guess_limits.rs:operation-candidate:std.space.setPasswordSlowdown"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.identity.recover",
+      "symbol": "RECOVER",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.identity.recover"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.identity.recoveryTicket",
+      "symbol": "RECOVERY_TICKET",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.identity.recoveryTicket"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.identity.cancelRecovery",
+      "symbol": "CANCEL_RECOVERY",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.identity.cancelRecovery"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.space.succeedOwner",
+      "symbol": "SUCCEED_OWNER",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.space.succeedOwner"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.space.recoverMember",
+      "symbol": "RECOVER_MEMBER",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.space.recoverMember"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.space.setRecoveryPolicy",
+      "symbol": "SET_RECOVERY_POLICY",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.space.setRecoveryPolicy"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.identity.approveRecovery",
+      "symbol": "APPROVE_RECOVERY",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.identity.approveRecovery"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.space.approveMemberRecovery",
+      "symbol": "APPROVE_MEMBER_RECOVERY",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.space.approveMemberRecovery"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.space.objectToCase",
+      "symbol": "OBJECT_TO_CASE",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.space.objectToCase"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.identity.resolveObjection",
+      "symbol": "RESOLVE_OBJECTION",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.identity.resolveObjection"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.identity.openCases",
+      "symbol": "OPEN_CASES",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.identity.openCases"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-signin/src/recovery_ops.rs",
+      "expression": "std.identity.closeContest",
+      "symbol": "CLOSE_CONTEST",
+      "id": "crates/ordo-signin/src/recovery_ops.rs:operation-candidate:std.identity.closeContest"
     },
     {
       "kind": "operation-candidate",

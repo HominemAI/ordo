@@ -30,6 +30,7 @@ pub mod pgsync;
 pub mod principal_directory;
 pub mod recovery;
 pub mod recovery_codes;
+pub mod recovery_ops;
 pub mod recovery_settings;
 pub mod registrations;
 pub mod renewal;

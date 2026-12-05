@@ -144,27 +144,25 @@ pub fn specs() -> Vec<OpSpec> {
 /// reach it. A new member, a share, a bucket, an attestation destination
 /// and a leave are all something new happening, and are refused.
 pub fn answers_while_paused(name: &str) -> bool {
-    use crate::{
-        attest_ops, exit_ops, invite_ops, member_ops, platform_ops, share_links, share_ops,
-    };
+    use crate::{attest_ops, exit_ops, invite_ops, member_ops};
     OPS.contains(&name)
         || name == exit_ops::EXPORT
         || name == exit_ops::DELETE
         || name == attest_ops::CHAIN_PROOF
         || name == attest_ops::ATTESTATION
         || name == attest_ops::ATTESTATION_DEAD_LETTERS
-        || name == platform_ops::CALLERS_OF
-        || name == platform_ops::MY_TENANTS
+        || name == crate::platform_ops::CALLERS_OF
+        || name == crate::platform_ops::MY_TENANTS
         // An owner can still remove a departing employee during a pause.
         || name == member_ops::SET_ROLE
         || name == member_ops::SUSPEND
         || name == member_ops::REINSTATE
         || name == member_ops::REMOVE
         // Who can reach the tenant from outside, and taking that away.
-        || name == share_ops::SHARES
-        || name == share_ops::REVOKE_SHARE
-        || name == share_links::LINKS
-        || name == share_links::REVOKE_LINK
+        || name == crate::share_ops::SHARES
+        || name == crate::share_ops::REVOKE_SHARE
+        || name == crate::share_links::LINKS
+        || name == crate::share_links::REVOKE_LINK
         || name == invite_ops::INVITATIONS
         || name == invite_ops::REVOKE_INVITATION
         || name == crate::admission::ADMISSION

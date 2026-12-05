@@ -260,9 +260,11 @@
     "crates/ordo-host/src/platform_ops/executor.rs",
     "crates/ordo-host/src/platform_ops/gates.rs",
     "crates/ordo-host/src/platform_ops/handles.rs",
+    "crates/ordo-host/src/platform_ops/kit.rs",
     "crates/ordo-host/src/platform_ops/manifest.rs",
     "crates/ordo-host/src/platform_ops/specs.rs",
     "crates/ordo-host/src/presence.rs",
+    "crates/ordo-host/src/presence/upstream.rs",
     "crates/ordo-host/src/proxy.rs",
     "crates/ordo-host/src/public.rs",
     "crates/ordo-host/src/quotas.rs",
@@ -285,17 +287,23 @@
     "crates/ordo-host/src/serve.rs",
     "crates/ordo-host/src/settings.rs",
     "crates/ordo-host/src/share_accept.rs",
+    "crates/ordo-host/src/share_accept/wiring.rs",
     "crates/ordo-host/src/share_links.rs",
+    "crates/ordo-host/src/share_links/op_names.rs",
     "crates/ordo-host/src/share_ops.rs",
+    "crates/ordo-host/src/share_ops/op_names.rs",
     "crates/ordo-host/src/signin_ops/admission_ops.rs",
     "crates/ordo-host/src/signin_ops/consent.rs",
+    "crates/ordo-host/src/signin_ops/consent/op_names.rs",
     "crates/ordo-host/src/signin_ops/console_key_ops.rs",
+    "crates/ordo-host/src/signin_ops/console_key_ops/never_exempt.rs",
     "crates/ordo-host/src/signin_ops/credential_ops.rs",
     "crates/ordo-host/src/signin_ops/identity_ops.rs",
     "crates/ordo-host/src/signin_ops/invite_ops.rs",
     "crates/ordo-host/src/signin_ops/member_ops.rs",
     "crates/ordo-host/src/signin_ops/mod.rs",
     "crates/ordo-host/src/signin_ops/people_ops.rs",
+    "crates/ordo-host/src/signin_ops/people_ops/op_names.rs",
     "crates/ordo-host/src/signin_ops/profile_ops.rs",
     "crates/ordo-host/src/signin_ops/recovery_hold.rs",
     "crates/ordo-host/src/signin_ops/self_serve_ops.rs",
@@ -2972,17 +2980,17 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/platform_ops.rs",
+      "file": "crates/ordo-host/src/platform_ops/kit.rs",
       "expression": "std.space.callersOf",
       "symbol": "CALLERS_OF",
-      "id": "crates/ordo-host/src/platform_ops.rs:operation-candidate:std.space.callersOf"
+      "id": "crates/ordo-host/src/platform_ops/kit.rs:operation-candidate:std.space.callersOf"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/platform_ops.rs",
+      "file": "crates/ordo-host/src/platform_ops/kit.rs",
       "expression": "std.person.tenants",
       "symbol": "MY_TENANTS",
-      "id": "crates/ordo-host/src/platform_ops.rs:operation-candidate:std.person.tenants"
+      "id": "crates/ordo-host/src/platform_ops/kit.rs:operation-candidate:std.person.tenants"
     },
     {
       "kind": "operation-candidate",
@@ -3124,108 +3132,108 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
+      "file": "crates/ordo-host/src/share_links/op_names.rs",
       "expression": "std.space.shareLink",
       "symbol": "SHARE_LINK",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.space.shareLink"
+      "id": "crates/ordo-host/src/share_links/op_names.rs:operation-candidate:std.space.shareLink"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
+      "file": "crates/ordo-host/src/share_links/op_names.rs",
       "expression": "std.space.revokeLink",
       "symbol": "REVOKE_LINK",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.space.revokeLink"
+      "id": "crates/ordo-host/src/share_links/op_names.rs:operation-candidate:std.space.revokeLink"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
+      "file": "crates/ordo-host/src/share_links/op_names.rs",
       "expression": "std.space.links",
       "symbol": "LINKS",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.space.links"
+      "id": "crates/ordo-host/src/share_links/op_names.rs:operation-candidate:std.space.links"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
+      "file": "crates/ordo-host/src/share_links/op_names.rs",
       "expression": "std.space.setShareLinkLifetime",
       "symbol": "SET_LINK_LIFETIME",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.space.setShareLinkLifetime"
+      "id": "crates/ordo-host/src/share_links/op_names.rs:operation-candidate:std.space.setShareLinkLifetime"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
+      "file": "crates/ordo-host/src/share_links/op_names.rs",
       "expression": "std.space.setLinkPassword",
       "symbol": "SET_LINK_PASSWORD",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.space.setLinkPassword"
+      "id": "crates/ordo-host/src/share_links/op_names.rs:operation-candidate:std.space.setLinkPassword"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
+      "file": "crates/ordo-host/src/share_links/op_names.rs",
       "expression": "std.space.setLinkMaxOpens",
       "symbol": "SET_LINK_MAX_OPENS",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.space.setLinkMaxOpens"
+      "id": "crates/ordo-host/src/share_links/op_names.rs:operation-candidate:std.space.setLinkMaxOpens"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_links.rs",
+      "file": "crates/ordo-host/src/share_links/op_names.rs",
       "expression": "std.deployment.setLinkPasswordLimits",
       "symbol": "SET_APP_PASSWORD_LIMITS",
-      "id": "crates/ordo-host/src/share_links.rs:operation-candidate:std.deployment.setLinkPasswordLimits"
+      "id": "crates/ordo-host/src/share_links/op_names.rs:operation-candidate:std.deployment.setLinkPasswordLimits"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_ops.rs",
+      "file": "crates/ordo-host/src/share_ops/op_names.rs",
       "expression": "std.space.share",
       "symbol": "SHARE",
-      "id": "crates/ordo-host/src/share_ops.rs:operation-candidate:std.space.share"
+      "id": "crates/ordo-host/src/share_ops/op_names.rs:operation-candidate:std.space.share"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_ops.rs",
+      "file": "crates/ordo-host/src/share_ops/op_names.rs",
       "expression": "std.space.revokeShare",
       "symbol": "REVOKE_SHARE",
-      "id": "crates/ordo-host/src/share_ops.rs:operation-candidate:std.space.revokeShare"
+      "id": "crates/ordo-host/src/share_ops/op_names.rs:operation-candidate:std.space.revokeShare"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/share_ops.rs",
+      "file": "crates/ordo-host/src/share_ops/op_names.rs",
       "expression": "std.space.shares",
       "symbol": "SHARES",
-      "id": "crates/ordo-host/src/share_ops.rs:operation-candidate:std.space.shares"
+      "id": "crates/ordo-host/src/share_ops/op_names.rs:operation-candidate:std.space.shares"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/consent.rs",
+      "file": "crates/ordo-host/src/signin_ops/consent/op_names.rs",
       "expression": "std.delegation.review",
       "symbol": "REVIEW",
-      "id": "crates/ordo-host/src/signin_ops/consent.rs:operation-candidate:std.delegation.review"
+      "id": "crates/ordo-host/src/signin_ops/consent/op_names.rs:operation-candidate:std.delegation.review"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/consent.rs",
+      "file": "crates/ordo-host/src/signin_ops/consent/op_names.rs",
       "expression": "std.delegation.approve",
       "symbol": "APPROVE",
-      "id": "crates/ordo-host/src/signin_ops/consent.rs:operation-candidate:std.delegation.approve"
+      "id": "crates/ordo-host/src/signin_ops/consent/op_names.rs:operation-candidate:std.delegation.approve"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/consent.rs",
+      "file": "crates/ordo-host/src/signin_ops/consent/op_names.rs",
       "expression": "std.delegation.decline",
       "symbol": "DECLINE",
-      "id": "crates/ordo-host/src/signin_ops/consent.rs:operation-candidate:std.delegation.decline"
+      "id": "crates/ordo-host/src/signin_ops/consent/op_names.rs:operation-candidate:std.delegation.decline"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/consent.rs",
+      "file": "crates/ordo-host/src/signin_ops/consent/op_names.rs",
       "expression": "std.delegation.mine",
       "symbol": "MINE",
-      "id": "crates/ordo-host/src/signin_ops/consent.rs:operation-candidate:std.delegation.mine"
+      "id": "crates/ordo-host/src/signin_ops/consent/op_names.rs:operation-candidate:std.delegation.mine"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/consent.rs",
+      "file": "crates/ordo-host/src/signin_ops/consent/op_names.rs",
       "expression": "std.delegation.revoke",
       "symbol": "REVOKE",
-      "id": "crates/ordo-host/src/signin_ops/consent.rs:operation-candidate:std.delegation.revoke"
+      "id": "crates/ordo-host/src/signin_ops/consent/op_names.rs:operation-candidate:std.delegation.revoke"
     },
     {
       "kind": "operation-candidate",
@@ -3390,31 +3398,31 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/people_ops.rs",
+      "file": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs",
       "expression": "std.space.members",
       "symbol": "MEMBERS",
-      "id": "crates/ordo-host/src/signin_ops/people_ops.rs:operation-candidate:std.space.members"
+      "id": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs:operation-candidate:std.space.members"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/people_ops.rs",
+      "file": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs",
       "expression": "std.space.grants",
       "symbol": "GRANTS",
-      "id": "crates/ordo-host/src/signin_ops/people_ops.rs:operation-candidate:std.space.grants"
+      "id": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs:operation-candidate:std.space.grants"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/people_ops.rs",
+      "file": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs",
       "expression": "std.space.groupMembers",
       "symbol": "GROUP_MEMBERS",
-      "id": "crates/ordo-host/src/signin_ops/people_ops.rs:operation-candidate:std.space.groupMembers"
+      "id": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs:operation-candidate:std.space.groupMembers"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/signin_ops/people_ops.rs",
+      "file": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs",
       "expression": "std.space.callableBy",
       "symbol": "CALLABLE_BY",
-      "id": "crates/ordo-host/src/signin_ops/people_ops.rs:operation-candidate:std.space.callableBy"
+      "id": "crates/ordo-host/src/signin_ops/people_ops/op_names.rs:operation-candidate:std.space.callableBy"
     },
     {
       "kind": "operation-candidate",

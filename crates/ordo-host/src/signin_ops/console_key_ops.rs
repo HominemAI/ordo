@@ -17,11 +17,8 @@ use ordo_signin::console_keys::{
 };
 use serde_json::{json, Value};
 
-/// The ops `ORDO_STEP_UP_EXEMPT_OPS` can never exempt: who holds a console
-/// key is decided with the owner's own touch, always. So is breaking glass
-/// on the rehearsal gate (owner, 2026-11-25), which skips the staging
-/// check and always asks the deployment owner to reauth.
-pub const NEVER_EXEMPT: [&str; 3] = [ADD, REVOKE, crate::rehearsals::BREAK_GLASS];
+mod never_exempt;
+pub use never_exempt::NEVER_EXEMPT;
 
 /// The ops a console session may call in a tenant's own space, outside the
 /// deployment's. The one list; nothing else lets a console session leave

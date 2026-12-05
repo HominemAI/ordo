@@ -706,8 +706,45 @@ pub async fn render_stored(
         ..options.clone()
     };
     let options = &stored;
-    // The `prev` marks against X (`plan-syntax-additions.md` §5): a mark the
-    // step cannot make refuses the render; a landed one is a warning.
+    let warnings = prev_warnings(a, b, &x, &y)?;
+    let live = x_shape(pool, &a.ddl).await?;
+    let changes = ordo_schema::diff_with(&live, Some(&x.schema), Some(&x.schema), &y.schema);
+    refuse_stray_options(a, b, &changes, options)?;
+    let triaged = triage_step(a, b, &y, &live, &changes, options)?;
+    refuse_stray_places(a, b, &changes, options)?;
+    let pair = Pair { a, b, x: &x, y: &y };
+    let functions = render_errors(pool, &pair, &triaged).await?;
+    let receipt = receipt_of(&pair, options, &changes, &triaged, &functions);
+    let digest = digest_of(&receipt);
+    let soak = crate::dual_writes::stored_soak_secs(pool).await?;
+    let readers = reader_notices(&x, &y, &changes, at, soak);
+    Ok(Rendered {
+        from: a.version.clone(),
+        to: b.version.clone(),
+        options: options_text(options),
+        receipt,
+        digest,
+        readers,
+        warnings,
+    })
+}
+
+/// The two versions of a stored step, as stored and as compiled.
+struct Pair<'a> {
+    a: &'a Artifact,
+    b: &'a Artifact,
+    x: &'a Program,
+    y: &'a Program,
+}
+
+/// The `prev` marks against X (`plan-syntax-additions.md` §5): a mark the
+/// step cannot make refuses the render; a landed one is a warning.
+fn prev_warnings(
+    a: &Artifact,
+    b: &Artifact,
+    x: &Program,
+    y: &Program,
+) -> Result<Vec<String>, EvolveRefusal> {
     let prev = ordo_schema::prev::check(Some(&x.schema), &y.schema);
     if !prev.errors.is_empty() {
         return Err(EvolveRefusal::Errors {
@@ -731,8 +768,17 @@ pub async fn render_stored(
         .iter()
         .map(|i| format!("{}: {}; {}", i.class, i.message, i.fix))
         .collect();
-    let live = x_shape(pool, &a.ddl).await?;
-    let changes = ordo_schema::diff_with(&live, Some(&x.schema), Some(&x.schema), &y.schema);
+    Ok(warnings)
+}
+
+/// A `--fill`, `--reverse`, `--correspond` or `--one-way` the step has no
+/// change for is refused.
+fn refuse_stray_options(
+    a: &Artifact,
+    b: &Artifact,
+    changes: &[Change],
+    options: &Choices,
+) -> Result<(), EvolveRefusal> {
     // A fill for a field the step neither adds required nor makes required
     // is refused, as a stray `--places` is.
     for (entity, field) in options.fills.keys() {
@@ -806,7 +852,19 @@ pub async fn render_stored(
             a.version, b.version
         )));
     }
+    Ok(())
+}
 
+/// Every change of the step assessed and triaged against an empty
+/// database of X; a change the triage refuses refuses the render.
+fn triage_step(
+    a: &Artifact,
+    b: &Artifact,
+    y: &Program,
+    live: &ordo_schema::LiveShape,
+    changes: &[Change],
+    options: &Choices,
+) -> Result<sa::Triaged, EvolveRefusal> {
     // Every change, assessed by the rulings alone: probes are the run's,
     // per database.
     let assessed: Vec<sa::Assessed> = changes
@@ -828,7 +886,7 @@ pub async fn render_stored(
     };
     let triaged = sa::triage_counted(
         &y.schema,
-        &live,
+        live,
         &assessed,
         &moving,
         &b.version,
@@ -859,8 +917,17 @@ pub async fn render_stored(
                 .collect(),
         });
     }
-    // An option for a change the step does not have is refused: it would be
-    // stored and mean nothing.
+    Ok(triaged)
+}
+
+/// An option for a change the step does not have is refused: it would be
+/// stored and mean nothing.
+fn refuse_stray_places(
+    a: &Artifact,
+    b: &Artifact,
+    changes: &[Change],
+    options: &Choices,
+) -> Result<(), EvolveRefusal> {
     for (entity, field) in options.places.keys() {
         let named = changes.iter().any(|c| {
             matches!(c, Change::ChangePlaces { entity: e, field: f, .. } if e == entity && f == field)
@@ -873,13 +940,24 @@ pub async fn render_stored(
             )));
         }
     }
+    Ok(())
+}
 
+/// The mappings, reverses, readers and backend functions of the step's
+/// backfills checked, every error named at once. On success, the backend
+/// functions that fill and that reverse.
+async fn render_errors(
+    pool: &Pool,
+    pair: &Pair<'_>,
+    triaged: &sa::Triaged,
+) -> Result<(Vec<FnFill>, Vec<FnFill>), EvolveRefusal> {
+    let (a, b, x, y) = (pair.a, pair.b, pair.x, pair.y);
     let mut errors = mapping_errors(pool, &a.ddl, &triaged.backfills).await?;
     errors.extend(reverse_errors(pool, &a.ddl, &triaged.backfills, &triaged.maps).await?);
-    errors.extend(sealed_under_readers(&x, &y, &triaged.backfills));
+    errors.extend(sealed_under_readers(x, y, &triaged.backfills));
     let mut functions = Vec::new();
     for bf in &triaged.backfills {
-        match function_of(bf, &y, b) {
+        match function_of(bf, y, b) {
             Ok(Some(f)) => functions.push(f),
             Ok(None) => {}
             Err(e) => errors.push(e),
@@ -893,7 +971,7 @@ pub async fn render_stored(
             let Some(bf) = r.fill(&m.entity, "") else {
                 continue;
             };
-            match function_of(&bf, &y, b) {
+            match function_of(&bf, y, b) {
                 Ok(Some(f)) => reverse_functions.push(f),
                 Ok(None) => {}
                 Err(mut e) => {
@@ -913,7 +991,19 @@ pub async fn render_stored(
             errors,
         });
     }
+    Ok((functions, reverse_functions))
+}
 
+/// The step's receipt: what its digest is taken over and what a run
+/// reads back.
+fn receipt_of(
+    pair: &Pair<'_>,
+    options: &Choices,
+    changes: &[Change],
+    triaged: &sa::Triaged,
+    (functions, reverse_functions): &(Vec<FnFill>, Vec<FnFill>),
+) -> Value {
+    let (a, b, x, y) = (pair.a, pair.b, pair.x, pair.y);
     let forward: Vec<String> = triaged
         .steps
         .iter()
@@ -925,7 +1015,7 @@ pub async fn render_stored(
         "from": { "version": a.version, "sourceId": x.source_id },
         "to": { "version": b.version, "sourceId": y.source_id },
         "options": options_text(options),
-        "changes": changes.iter().map(|c| change_json(c, &x, &y, options)).collect::<Vec<_>>(),
+        "changes": changes.iter().map(|c| change_json(c, x, y, options)).collect::<Vec<_>>(),
         "forward": forward,
     });
     // Present only when the step backfills, so every plan stored before
@@ -935,87 +1025,7 @@ pub async fn render_stored(
             triaged
                 .backfills
                 .iter()
-                .map(|bf| {
-                    let mut j = bf.to_json();
-                    let f = functions
-                        .iter()
-                        .find(|f| f.field == bf.field && f.entity == bf.entity);
-                    if let Some(f) = f {
-                        j["function"] = json!({
-                            "name": f.name, "codeHash": f.code_hash,
-                            "secrets": f.secrets, "hosts": f.hosts,
-                        });
-                        // Present only with `else`, so every plan stored
-                        // before keeps its digest (owner ruling 2026-11-30).
-                        if let Some(e) = &f.fallback {
-                            j["function"]["fallback"] = json!(e);
-                        }
-                    }
-                    // Q14: a function that reads a secret or calls out may
-                    // give staging and production different values.
-                    j["reproducible"] =
-                        json!(f.is_none_or(|f| f.secrets.is_empty() && f.hosts.is_empty()));
-                    // D9: what a sealed backfill does with the plaintext.
-                    if bf.sealing_from.is_some() {
-                        j["plaintext"] = json!(match &bf.kept_plaintext {
-                            None => "no plaintext dual write; the plaintext column is dropped \
-                                     once every row's seal opens to it and each space's count \
-                                     and hash verify. Its old values stay in earlier backups and \
-                                     WAL"
-                            .to_string(),
-                            Some(k) => format!(
-                                "kept (seal.keep_plaintext): the plaintext column is renamed \
-                                 `{k}` and orphaned, never written again, until `ordo evolve \
-                                 --prune {}.{k}` removes it. Until then every value stays \
-                                 readable in the database, and in its WAL and backups for \
-                                 good, which no later step can undo",
-                                bf.entity
-                            ),
-                        });
-                    }
-                    // B8: what the blind index costs and reveals.
-                    if bf.indexing_from.is_some() {
-                        j["index"] = json!(
-                            "every row's sealed value is opened under its space's key, one \
-                             lease per space per chunk, and its blind index written; the index \
-                             is required once every row's index verifies. Equal values in one \
-                             space have equal indexes, which is what makes `==` work"
-                        );
-                    }
-                    // B10: the index computed again, and what a rollback meets.
-                    if bf.code == "B10" {
-                        j["index"] = json!(format!(
-                            "every row's sealed value is opened under its space's key, one \
-                             lease per space per chunk, and its blind index computed again \
-                             under the new `normalize` into `{}`; once every row's index \
-                             verifies, it replaces the old one. The old index is kept as \
-                             `{}$bidx$prev` and written by every write until `ordo evolve \
-                             --prune` removes it, so a rollback to the version before trades \
-                             it back and `==` there finds every row",
-                            bf.column, bf.field
-                        ));
-                    }
-                    let unique = y
-                        .schema
-                        .native(&bf.entity)
-                        .and_then(|e| e.field(&bf.field))
-                        .is_some_and(|f| f.unique && !f.implicit);
-                    if bf.indexing_from.is_some() && unique {
-                        j["unique"] = json!(
-                            "the field is `unique`: two rows of one space with one value refuse \
-                             the end, naming the rows, and the constraint lands at the end over \
-                             the indexes computed"
-                        );
-                    }
-                    j["oldValues"] = json!(match bf.audit {
-                        ordo_commandlog::BackfillAudit::Summarised =>
-                            "summarised: the rows' old values are not in the command log; \
-                             they come back only from a backup",
-                        ordo_commandlog::BackfillAudit::Images =>
-                            "images: every row's before and after image is in the command log",
-                    });
-                    j
-                })
+                .map(|bf| backfill_receipt(bf, y, functions))
                 .collect(),
         );
         receipt["after"] = Value::Array(
@@ -1033,26 +1043,120 @@ pub async fn render_stored(
         // A split or a merge (15b): its reverses, and whether it is one way.
         if !triaged.maps.is_empty() {
             receipt["maps"] = Value::Array(triaged.maps.iter().map(sa::MapStep::to_json).collect());
-            // A reverse function's code hash, as a fill's: present only for
-            // one, so every plan stored before keeps its digest.
-            for m in receipt["maps"].as_array_mut().into_iter().flatten() {
-                let entity = m["entity"].as_str().unwrap_or_default().to_string();
-                for r in m["reverse"].as_array_mut().into_iter().flatten() {
-                    let field = r["field"].as_str().unwrap_or_default();
-                    if let Some(f) = reverse_functions
-                        .iter()
-                        .find(|f| f.entity == entity && f.field == field)
-                    {
-                        r["function"] = json!({
-                            "name": f.name, "codeHash": f.code_hash,
-                            "secrets": f.secrets, "hosts": f.hosts,
-                        });
-                        r["reproducible"] = json!(f.secrets.is_empty() && f.hosts.is_empty());
-                    }
-                }
+            mark_reverse_functions(&mut receipt, reverse_functions);
+        }
+    }
+    entity_changes_receipt(&mut receipt, changes);
+    receipt
+}
+
+/// One backfill as the receipt records it: its function, and what it
+/// does with plaintext, indexes, uniques and old values.
+fn backfill_receipt(bf: &sa::BackfillStep, y: &Program, functions: &[FnFill]) -> Value {
+    let mut j = bf.to_json();
+    let f = functions
+        .iter()
+        .find(|f| f.field == bf.field && f.entity == bf.entity);
+    if let Some(f) = f {
+        j["function"] = json!({
+            "name": f.name, "codeHash": f.code_hash,
+            "secrets": f.secrets, "hosts": f.hosts,
+        });
+        // Present only with `else`, so every plan stored
+        // before keeps its digest (owner ruling 2026-11-30).
+        if let Some(e) = &f.fallback {
+            j["function"]["fallback"] = json!(e);
+        }
+    }
+    // Q14: a function that reads a secret or calls out may
+    // give staging and production different values.
+    j["reproducible"] = json!(f.is_none_or(|f| f.secrets.is_empty() && f.hosts.is_empty()));
+    // D9: what a sealed backfill does with the plaintext.
+    if bf.sealing_from.is_some() {
+        j["plaintext"] = json!(match &bf.kept_plaintext {
+            None => "no plaintext dual write; the plaintext column is dropped \
+                     once every row's seal opens to it and each space's count \
+                     and hash verify. Its old values stay in earlier backups and \
+                     WAL"
+            .to_string(),
+            Some(k) => format!(
+                "kept (seal.keep_plaintext): the plaintext column is renamed \
+                 `{k}` and orphaned, never written again, until `ordo evolve \
+                 --prune {}.{k}` removes it. Until then every value stays \
+                 readable in the database, and in its WAL and backups for \
+                 good, which no later step can undo",
+                bf.entity
+            ),
+        });
+    }
+    // B8: what the blind index costs and reveals.
+    if bf.indexing_from.is_some() {
+        j["index"] = json!(
+            "every row's sealed value is opened under its space's key, one \
+             lease per space per chunk, and its blind index written; the index \
+             is required once every row's index verifies. Equal values in one \
+             space have equal indexes, which is what makes `==` work"
+        );
+    }
+    // B10: the index computed again, and what a rollback meets.
+    if bf.code == "B10" {
+        j["index"] = json!(format!(
+            "every row's sealed value is opened under its space's key, one \
+             lease per space per chunk, and its blind index computed again \
+             under the new `normalize` into `{}`; once every row's index \
+             verifies, it replaces the old one. The old index is kept as \
+             `{}$bidx$prev` and written by every write until `ordo evolve \
+             --prune` removes it, so a rollback to the version before trades \
+             it back and `==` there finds every row",
+            bf.column, bf.field
+        ));
+    }
+    let unique = y
+        .schema
+        .native(&bf.entity)
+        .and_then(|e| e.field(&bf.field))
+        .is_some_and(|f| f.unique && !f.implicit);
+    if bf.indexing_from.is_some() && unique {
+        j["unique"] = json!(
+            "the field is `unique`: two rows of one space with one value refuse \
+             the end, naming the rows, and the constraint lands at the end over \
+             the indexes computed"
+        );
+    }
+    j["oldValues"] = json!(match bf.audit {
+        ordo_commandlog::BackfillAudit::Summarised =>
+            "summarised: the rows' old values are not in the command log; \
+             they come back only from a backup",
+        ordo_commandlog::BackfillAudit::Images =>
+            "images: every row's before and after image is in the command log",
+    });
+    j
+}
+
+/// A reverse function's code hash, as a fill's: present only for
+/// one, so every plan stored before keeps its digest.
+fn mark_reverse_functions(receipt: &mut Value, reverse_functions: &[FnFill]) {
+    for m in receipt["maps"].as_array_mut().into_iter().flatten() {
+        let entity = m["entity"].as_str().unwrap_or_default().to_string();
+        for r in m["reverse"].as_array_mut().into_iter().flatten() {
+            let field = r["field"].as_str().unwrap_or_default();
+            if let Some(f) = reverse_functions
+                .iter()
+                .find(|f| f.entity == entity && f.field == field)
+            {
+                r["function"] = json!({
+                    "name": f.name, "codeHash": f.code_hash,
+                    "secrets": f.secrets, "hosts": f.hosts,
+                });
+                r["reproducible"] = json!(f.secrets.is_empty() && f.hosts.is_empty());
             }
         }
     }
+}
+
+/// The step's entity renames, splits and moves, each present in the
+/// receipt only when the step makes one.
+fn entity_changes_receipt(receipt: &mut Value, changes: &[Change]) {
     // An entity rename (`(prev: old)`): the step keeps both tables current
     // and lands the rename at the soak's close. Present only when the step
     // renames an entity, so every plan stored before keeps its digest.
@@ -1097,18 +1201,6 @@ pub async fn render_stored(
     if !moves.is_empty() {
         receipt["entityMoves"] = Value::Array(moves);
     }
-    let digest = digest_of(&receipt);
-    let soak = crate::dual_writes::stored_soak_secs(pool).await?;
-    let readers = reader_notices(&x, &y, &changes, at, soak);
-    Ok(Rendered {
-        from: a.version.clone(),
-        to: b.version.clone(),
-        options: options_text(options),
-        receipt,
-        digest,
-        readers,
-        warnings,
-    })
 }
 
 /// The live shape of an empty database built from `ddl`, in a shadow

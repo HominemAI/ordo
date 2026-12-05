@@ -67,33 +67,12 @@ use serde_json::{json, Value};
 use crate::access_template::role_of;
 use crate::member_ops::MemberOps;
 
-pub const PROFILE: &str = "std.space.profile";
-pub const SET_OP_ACCESS: &str = "std.space.setOpAccess";
-pub const RESET_OP_ACCESS: &str = "std.space.resetOpAccess";
-pub const SET_MEMBER_ACCESS: &str = "std.space.setMemberAccess";
-pub const CREATE_GROUP: &str = "std.space.createGroup";
-pub const ADD_TO_GROUP: &str = "std.space.addToGroup";
-pub const REMOVE_FROM_GROUP: &str = "std.space.removeFromGroup";
-pub const DELETE_GROUP: &str = "std.space.deleteGroup";
-pub const GROUPS: &str = "std.space.groups";
-
-/// Every op of this module.
-pub const OPS: [&str; 9] = [
-    PROFILE,
-    SET_OP_ACCESS,
-    RESET_OP_ACCESS,
-    SET_MEMBER_ACCESS,
-    CREATE_GROUP,
-    ADD_TO_GROUP,
-    REMOVE_FROM_GROUP,
-    DELETE_GROUP,
-    GROUPS,
-];
-
-/// The two reads.
-pub fn is_read(op: &str) -> bool {
-    op == PROFILE || op == GROUPS
-}
+// The op names live in sign-in, so the pause policy, the console's reach
+// and the op tables name them without naming this file.
+pub use ordo_signin::profile_ops::{
+    is_read, ADD_TO_GROUP, CREATE_GROUP, DELETE_GROUP, GROUPS, OPS, PROFILE, REMOVE_FROM_GROUP,
+    RESET_OP_ACCESS, SET_MEMBER_ACCESS, SET_OP_ACCESS,
+};
 
 // ── The tenants' rows, as the door reads them ─────────────────────────────
 

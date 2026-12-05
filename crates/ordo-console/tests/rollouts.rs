@@ -132,9 +132,9 @@ async fn a_start_sends_only_the_options_given() {
 
 /// `rollouts.rs` says a rollout control asks "the console's touch; no touch
 /// at the deployment" (owner, 2026-11-05), and the door here asks for none.
-/// The routes call `op_present`, which refuses without the deployment touch.
+/// Until 2026-12-05 the routes called `op_present`, which refused without
+/// the deployment touch. A regression is `deployment_touch_required` here.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "rollout controls call op_present, so they refuse deployment_touch_required, though the route's doc and the owner's 2026-11-05 ruling say no touch at the deployment"]
 async fn a_rollout_control_asks_no_touch_at_the_deployment() {
     let h = boot("roll_no_dep_touch").await;
     for (path, body) in [

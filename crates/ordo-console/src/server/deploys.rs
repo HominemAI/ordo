@@ -160,7 +160,7 @@ async fn deploys_pin(
     call.detail = format!("tenant={tenant} version={version}");
     let rows = who
         .door(c)?
-        .op_present(PIN, &json!({ "tenant": tenant, "version": version }))
+        .op(PIN, false, &json!({ "tenant": tenant, "version": version }))
         .await?;
     Ok(Reply::json(first(rows)))
 }
@@ -179,7 +179,7 @@ async fn deploys_move(
     call.detail = format!("tenant={tenant}");
     let rows = who
         .door(c)?
-        .op_present(MOVE_OFF_REVOKED, &json!({ "tenant": tenant }))
+        .op(MOVE_OFF_REVOKED, false, &json!({ "tenant": tenant }))
         .await?;
     Ok(Reply::json(first(rows)))
 }
@@ -207,8 +207,9 @@ async fn deploys_target(
     );
     let rows = who
         .door(c)?
-        .op_present(
+        .op(
             SET_MOVE_TARGET,
+            false,
             &json!({ "tenant": tenant, "version": version }),
         )
         .await?;

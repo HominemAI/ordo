@@ -3514,515 +3514,14 @@ pub async fn execute(
     bound: &ordo_api::BoundParams,
     caller: &str,
 ) -> Result<Value, ExecError> {
-    let text = |k: &str| {
-        bound
-            .0
-            .get(k)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
+    let text = |k: &str| bound_text(bound, k);
     let pool = &ops.pool;
     match name {
-        EVOLVE => {
-            const WHAT: &str = "the plan was not stored";
-            let options = typed_options_with(
-                text("places").unwrap_or_default(),
-                text("fill").unwrap_or_default(),
-                text("auditImages").unwrap_or_default(),
-                text("keepPlaintext").unwrap_or_default(),
-                text("reverse").unwrap_or_default(),
-                bound
-                    .0
-                    .get("oneWay")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-            )
-            .and_then(|mut c| {
-                c.parse_correspond(text("correspond").unwrap_or_default())
-                    .map_err(|e| EvolveRefusal::Options(format!("--correspond {e}")))?;
-                Ok(c)
-            })
-            .map_err(|e| e.to_exec_error(WHAT))?;
-            let run = bound
-                .0
-                .get("run")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let lock = if run {
-                Some(take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?)
-            } else {
-                None
-            };
-            let approved = match text("approveSignInRemoval") {
-                None => None,
-                Some(n) => Some(n.parse::<u64>().map_err(|_| {
-                    EvolveRefusal::Options(format!(
-                        "`--approve-sign-in-removal {n}` is not a count: name the number of \
-                         people the warning gave"
-                    ))
-                    .to_exec_error(WHAT)
-                })?),
-            };
-            // Boxed, as each large step below is: the door's task runs on a
-            // worker's own stack.
-            let done = Box::pin(evolve_approved(
-                pool,
-                text("from").unwrap_or_default(),
-                text("to").unwrap_or_default(),
-                &options,
-                text("expectDigest"),
-                approved,
-                caller,
-                ordo_exec::clock::now_secs(),
-            ))
-            .await
-            .map_err(|e| e.to_exec_error(WHAT))?;
-            if let Some(removal) = done.sign_in.as_ref().filter(|r| r.people > 0) {
-                // Q6: the deployment owner's approval, on the stream.
-                ops.record(
-                    caller,
-                    EVOLVE,
-                    "sign-in-removal-approved",
-                    format!(
-                        "from={} to={} removed={} people={} by={caller}",
-                        done.plan.from,
-                        done.plan.to,
-                        removal.removed.join("+"),
-                        removal.people
-                    ),
-                );
-            }
-            if done.stored {
-                ops.record(
-                    caller,
-                    EVOLVE,
-                    "plan-stored",
-                    format!(
-                        "from={} to={} digest={} by={caller}",
-                        done.plan.from, done.plan.to, done.plan.digest
-                    ),
-                );
-            }
-            let mut row = done.to_json();
-            row["ran"] = Value::Null;
-            // The pre-checks on every database (27w). The plan is stored
-            // either way: it is the same everywhere, and the data is not.
-            let checks = Box::pin(crate::precheck::precheck(
-                pool,
-                ops.pools.as_ref(),
-                &done.plan,
-            ))
-            .await
-            .map_err(|e| e.to_exec_error("the plan was stored and not checked"))?;
-            row["prechecks"] = checks.to_json();
-            if run && !checks.issues.is_empty() {
-                return Err(EvolveRefusal::PreChecks {
-                    from: done.plan.from.clone(),
-                    to: done.plan.to.clone(),
-                    issues: checks.issues,
-                }
-                .to_exec_error("the plan was stored and not run"));
-            }
-            if run {
-                let mut ctx = ops.step_context().await?;
-                // **A seal on the deployment's database** (increment 13):
-                // its end drops the plaintext (or replaces the index) the
-                // version before writes. The deployment's own space is
-                // served under a pin from here, so its end can fence the
-                // version before, and the own space then moves to the
-                // version the database holds, first, as a rollout moves it
-                // (Q4). Its writes are accepted and sealed by that version.
-                // A step that only reindexes (B10) keeps the active
-                // version's index on this database until the activation
-                // (`sa::reindex_end`): every space here, the own space
-                // included, stays on the active version and needs no fence.
-                let sealing = sealing_step(&done.plan) && !reindex_only(&done.plan);
-                if sealing {
-                    let own = Versions::on(pool)
-                        .own_pin_made(&ops.home, caller, ordo_exec::clock::now_secs())
-                        .await
-                        .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
-                    if let Some((version, epoch)) = own {
-                        take_own(ops, &version, epoch, false).await;
-                        ctx.fence = Some((ops.home.clone(), epoch + 1));
-                    }
-                }
-                let ran = Box::pin(run_step_with(
-                    pool, pool, "default", &done.plan, caller, &ctx,
-                ))
-                .await
-                .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
-                let own_moved = if sealing && !matches!(ran, StepRun::Backfilling { .. }) {
-                    let at = ordo_exec::clock::now_secs();
-                    Versions::on(pool)
-                        .pin_own_for_step(&ops.home, &done.plan.to, caller, at)
-                        .await
-                        .map_err(|e| {
-                            e.to_exec_error(
-                                "the step ran and the deployment's own space was not moved",
-                            )
-                        })?;
-                    if let Some((version, epoch)) = Versions::on(pool)
-                        .own_pin()
-                        .await
-                        .map_err(|e| e.to_exec_error("the own space's pin could not be read"))?
-                        .map(|(_, v, e)| (v, e))
-                    {
-                        take_own(ops, &version, epoch, true).await;
-                    }
-                    true
-                } else {
-                    false
-                };
-                drop(lock);
-                ops.record(
-                    caller,
-                    EVOLVE,
-                    "plan-run",
-                    format!(
-                        "from={} to={} digest={} database=default by={caller}",
-                        done.plan.from, done.plan.to, done.plan.digest
-                    ),
-                );
-                row["ran"] = json!({
-                    "database": "default",
-                    "statements": ran.statements() as i64,
-                    "current": ran == StepRun::Current,
-                    "backfills": ran.backfills(),
-                    "ownSpace": if own_moved {
-                        json!({ "space": ops.home, "version": done.plan.to })
-                    } else {
-                        Value::Null
-                    },
-                });
-            }
-            Ok(row)
-        }
-        PLANS => {
-            const WHAT: &str = "the stored plans could not be read";
-            let all = Plans::on(pool)
-                .all()
-                .await
-                .map_err(|e| e.to_exec_error(WHAT))?;
-            let v = Versions::on(pool);
-            let from = match text("from") {
-                Some(n) => Some(v.resolve(n).await.map_err(|e| e.to_exec_error(WHAT))?),
-                None => None,
-            };
-            let to = match text("to") {
-                Some(n) => Some(v.resolve(n).await.map_err(|e| e.to_exec_error(WHAT))?),
-                None => None,
-            };
-            let plans: Vec<Value> = all
-                .iter()
-                .filter(|p| from.as_deref().is_none_or(|f| p.from == f))
-                .filter(|p| to.as_deref().is_none_or(|t| p.to == t))
-                .map(StoredPlan::to_json)
-                .collect();
-            Ok(json!({ "plans": plans }))
-        }
-        FAILURES => {
-            const WHAT: &str = "the backfill list could not be read";
-            let (database, target) = match text("tenant") {
-                Some(tenant) => {
-                    let space = ordo_crypto::SpaceId(tenant.to_string());
-                    let target = ops.pools.resolve(&space).await.map_err(|e| {
-                        ExecError::new(ErrorCode::SpaceUnavailable, format!("{WHAT}: {e}"))
-                    })?;
-                    (tenant.to_string(), Some(target))
-                }
-                None => ("default".to_string(), None),
-            };
-            let pool = target.as_ref().unwrap_or(pool);
-            let rows = crate::backfill::failures(pool, text("tenant"), FAILURES_LIMIT)
-                .await
-                .map_err(|e| e.to_exec_error(WHAT))?;
-            let listed = rows.iter().filter(|r| r.outcome == "listed").count();
-            Ok(json!({
-                "database": database,
-                "rows": rows.iter().map(crate::backfill::ListedRow::to_json).collect::<Vec<_>>(),
-                "listed": listed,
-                "fallbacks": rows.len() - listed,
-            }))
-        }
-        REVERT_SOAK | CLOSE_SOAK => {
-            let what = if name == REVERT_SOAK {
-                "the tenant was not reverted"
-            } else {
-                "the soak was not closed"
-            };
-            let tenant = text("tenant").unwrap_or_default();
-            let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(what))?;
-            let cx = crate::dual_writes::MoveContext {
-                control: pool,
-                pools: ops.pools.as_ref(),
-                spaces: ops.spaces.get().map(|s| s.as_ref()),
-            };
-            // A reverse function's fill, or a function fill's catch-up,
-            // runs with this node's functions and key custody.
-            let ctx = ops.step_context().await.ok();
-            let done = if name == REVERT_SOAK {
-                crate::dual_writes::revert_with(&cx, tenant, caller, ctx.as_ref()).await
-            } else {
-                crate::dual_writes::close_with(&cx, tenant, caller, ctx.as_ref()).await
-            }
-            .map_err(|e| e.to_exec_error(what))?;
-            drop(lock);
-            ops.record(
-                caller,
-                name,
-                if name == REVERT_SOAK {
-                    "soak-reverted"
-                } else {
-                    "soak-closed"
-                },
-                format!(
-                    "tenant={tenant} from={} to={} by={caller}",
-                    done.from, done.to
-                ),
-            );
-            Ok(done.to_json())
-        }
-        REPLAY => {
-            const WHAT: &str = "the tenant was not replayed";
-            let tenant = text("tenant").unwrap_or_default();
-            let v = Versions::on(pool);
-            // **A move with dual writes** (increment 11a): a tenant with
-            // one open continues it; a tenant whose next stored step
-            // rewrites data starts one.
-            let open = v
-                .dual_move(tenant)
-                .await
-                .map_err(|e| e.to_exec_error(WHAT))?;
-            let step = match &open {
-                Some(m) => Some(
-                    Plans::on(pool)
-                        .all()
-                        .await
-                        .map_err(|e| e.to_exec_error(WHAT))?
-                        .into_iter()
-                        .find(|p| p.digest == m.step)
-                        .ok_or_else(|| {
-                            EvolveRefusal::Store(format!(
-                                "the stored plan {} of tenant `{tenant}`'s move is gone",
-                                m.step
-                            ))
-                            .to_exec_error(WHAT)
-                        })?,
-                ),
-                None => {
-                    let from = v
-                        .pin_of(tenant)
-                        .await
-                        .map_err(|e| e.to_exec_error(WHAT))?
-                        .and_then(|p| p.version);
-                    let to = match text("to") {
-                        Some(t) => Some(v.resolve(t).await.map_err(|e| e.to_exec_error(WHAT))?),
-                        None => v
-                            .active_version()
-                            .await
-                            .map_err(|e| e.to_exec_error(WHAT))?,
-                    };
-                    match (from, to) {
-                        (Some(from), Some(to)) if from != to => {
-                            let steps = path(pool, &from, &to)
-                                .await
-                                .map_err(|e| e.to_exec_error(WHAT))?;
-                            match steps.iter().position(dual_writes_step) {
-                                Some(0) if steps.len() == 1 => steps.into_iter().next(),
-                                Some(i) => {
-                                    return Err(crate::every_tenant::runs_alone(
-                                        tenant, &from, &to, &steps, i,
-                                    )
-                                    .to_exec_error(WHAT));
-                                }
-                                None => None,
-                            }
-                        }
-                        _ => None,
-                    }
-                }
-            };
-            if let Some(plan) = step {
-                let soak = match text("soak") {
-                    Some(s) => {
-                        crate::dual_writes::soak_secs(s).map_err(|e| e.to_exec_error(WHAT))?
-                    }
-                    None => crate::dual_writes::stored_soak_secs(pool)
-                        .await
-                        .map_err(|e| e.to_exec_error(WHAT))?,
-                };
-                let ctx = move_context(ops, bound).await?;
-                let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?;
-                let cx = crate::dual_writes::MoveContext {
-                    control: pool,
-                    pools: ops.pools.as_ref(),
-                    spaces: ops.spaces.get().map(|s| s.as_ref()),
-                };
-                // Boxed: the move's future is large, and the door's task
-                // stack is not.
-                let moved = Box::pin(crate::dual_writes::run(
-                    &cx, tenant, &plan, &ctx, soak, caller,
-                ))
-                .await
-                .map_err(|e| e.to_exec_error(WHAT))?;
-                drop(lock);
-                ops.record(
-                    caller,
-                    REPLAY,
-                    "moved",
-                    format!(
-                        "tenant={tenant} from={} to={} phase={} by={caller}",
-                        moved.from,
-                        moved.to,
-                        moved.to_json()["phase"].as_str().unwrap_or("")
-                    ),
-                );
-                let mv = moved.to_json();
-                return Ok(json!({
-                    "tenant": tenant,
-                    "from": moved.from,
-                    "to": moved.to,
-                    "steps": [{
-                        "from": plan.from, "to": plan.to, "seq": plan.seq, "digest": plan.digest,
-                        "statements": moved.statements as i64,
-                        "ran": moved.phase != crate::versions::MovePhase::Backfilling,
-                        "backfilling": moved.phase == crate::versions::MovePhase::Backfilling,
-                        "backfills": moved.backfills,
-                    }],
-                    "pinned": mv["pinned"],
-                    "move": mv,
-                }));
-            }
-            let Some(pin) = v.pin_of(tenant).await.map_err(|e| e.to_exec_error(WHAT))? else {
-                return Err(VersionRefusal::NoTenant {
-                    space: tenant.to_string(),
-                }
-                .to_exec_error(WHAT));
-            };
-            let to = match text("to") {
-                Some(t) => v.resolve(t).await.map_err(|e| e.to_exec_error(WHAT))?,
-                None => v
-                    .active_version()
-                    .await
-                    .map_err(|e| e.to_exec_error(WHAT))?
-                    .ok_or_else(|| {
-                        ExecError::new(
-                            ErrorCode::NotFound,
-                            format!("{WHAT}: no version is active; name one with `--to`"),
-                        )
-                    })?,
-            };
-            let space = ordo_crypto::SpaceId(tenant.to_string());
-            let target = ops.pools.resolve(&space).await.map_err(|e| {
-                EvolveRefusal::Run {
-                    database: tenant.to_string(),
-                    from: pin.version.clone().unwrap_or_default(),
-                    to: to.clone(),
-                    class: "unreachable",
-                    why: e.to_string(),
-                    transient: true,
-                }
-                .to_exec_error(WHAT)
-            })?;
-            let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?;
-            // `--budget` and `--chunk-rows` reach a step run here too.
-            let mut ctx = move_context(ops, bound).await?;
-            // **A seal under live writes** (increment 13): its end drops the
-            // plaintext, after which the version before cannot write the
-            // field. The end raises the tenant's pin fence to the epoch of
-            // the pin below, so a node still on that version is told the
-            // pin moved and writes nothing, rather than failing on the
-            // column. A seal is therefore the last step before the pin.
-            if let Some(from) = pin.version.as_deref().filter(|f| *f != to) {
-                let steps = path(pool, from, &to)
-                    .await
-                    .map_err(|e| e.to_exec_error(WHAT))?;
-                if let Some(i) = steps.iter().position(sealing_step) {
-                    if i + 1 < steps.len() {
-                        drop(lock);
-                        let stop = &steps[i].to;
-                        return Err(EvolveRefusal::Options(format!(
-                            "the stored path from `{from}` to `{to}` seals a field in the step \
-                             from `{}` to `{stop}`, and a seal ends with the tenant's pin. \
-                             Replay the tenant to `{stop}` first (`ordo evolve --tenant \
-                             {tenant} --to {stop}`), then on to `{to}`",
-                            steps[i].from,
-                        ))
-                        .to_exec_error(WHAT));
-                    }
-                    ctx.fence = Some((tenant.to_string(), pin.epoch + 1));
-                }
-            }
-            let done = Box::pin(replay_with(pool, &target, tenant, &to, caller, &ctx))
-                .await
-                .map_err(|e| e.to_exec_error(WHAT))?;
-            if done.backfilling() {
-                // A backfill stopped at its budget: the tenant stays on its
-                // version, and the next replay resumes from the cursor.
-                drop(lock);
-                let mut row = done.to_json();
-                row["tenant"] = json!(tenant);
-                row["pinned"] = Value::Null;
-                return Ok(row);
-            }
-            // The move's own check before the pin: the tenant's database
-            // holds all of the version it is about to serve.
-            let program = match v.get(&to).await.map_err(|e| e.to_exec_error(WHAT))? {
-                Some(a) => compiled(&a).map_err(|e| e.to_exec_error(WHAT))?,
-                None => return Err(VersionRefusal::UnknownVersion(to.clone()).to_exec_error(WHAT)),
-            };
-            match sa::schema_state(&target, &program.schema).await {
-                Ok(sa::SchemaState::Matches { .. }) => {}
-                Ok(other) => {
-                    return Err(EvolveRefusal::Run {
-                        database: tenant.to_string(),
-                        from: done.from.clone(),
-                        to: to.clone(),
-                        class: "still_behind",
-                        why: format!("the tenant's database lacks part of `{to}`: {other:?}"),
-                        transient: false,
-                    }
-                    .to_exec_error(WHAT))
-                }
-                Err(e) => return Err(EvolveRefusal::Store(e).to_exec_error(WHAT)),
-            }
-            let moved = v
-                .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
-                .await
-                .map_err(|e| {
-                    e.to_exec_error(
-                        "the tenant's database was replayed and the tenant was not pinned",
-                    )
-                })?;
-            drop(lock);
-            // This node takes the new pin now and serves the tenant on it
-            // before answering, as a move's switch does: the pin stream
-            // alone left the space closed on a version first served here.
-            crate::dual_writes::MoveContext {
-                control: pool,
-                pools: ops.pools.as_ref(),
-                spaces: ops.spaces.get().map(|s| s.as_ref()),
-            }
-            .take(tenant)
-            .await;
-            ops.record(
-                caller,
-                REPLAY,
-                "replayed",
-                format!(
-                    "tenant={tenant} from={} to={} steps={} by={caller}",
-                    done.from,
-                    done.to,
-                    done.steps.len()
-                ),
-            );
-            let mut row = done.to_json();
-            row["tenant"] = json!(tenant);
-            row["pinned"] = json!({ "from": moved.from, "to": moved.to, "epoch": moved.epoch });
-            Ok(row)
-        }
+        EVOLVE => evolve_op(ops, bound, caller).await,
+        PLANS => plans_op(ops, bound).await,
+        FAILURES => failures_op(ops, bound).await,
+        REVERT_SOAK | CLOSE_SOAK => soak_op(ops, name, bound, caller).await,
+        REPLAY => replay_op(ops, bound, caller).await,
         ROLLBACK_CHECK => Ok(rollback_check(pool, text("version").unwrap_or_default())
             .await
             .map_err(|e| e.to_exec_error("the version could not be checked"))?
@@ -4031,6 +3530,626 @@ pub async fn execute(
             "`{other}` is not an evolve op"
         ))),
     }
+}
+
+/// A text parameter of an op, trimmed; `None` when absent or blank.
+fn bound_text<'a>(bound: &'a ordo_api::BoundParams, k: &str) -> Option<&'a str> {
+    bound
+        .0
+        .get(k)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// `evolve`: render and store the plan, check it on every database, and
+/// run it on the deployment's database when asked.
+async fn evolve_op(
+    ops: &crate::deployment_ops::DeploymentOps,
+    bound: &ordo_api::BoundParams,
+    caller: &str,
+) -> Result<Value, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let pool = &ops.pool;
+    const WHAT: &str = "the plan was not stored";
+    let options = typed_options_with(
+        text("places").unwrap_or_default(),
+        text("fill").unwrap_or_default(),
+        text("auditImages").unwrap_or_default(),
+        text("keepPlaintext").unwrap_or_default(),
+        text("reverse").unwrap_or_default(),
+        bound
+            .0
+            .get("oneWay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    )
+    .and_then(|mut c| {
+        c.parse_correspond(text("correspond").unwrap_or_default())
+            .map_err(|e| EvolveRefusal::Options(format!("--correspond {e}")))?;
+        Ok(c)
+    })
+    .map_err(|e| e.to_exec_error(WHAT))?;
+    let run = bound
+        .0
+        .get("run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let lock = if run {
+        Some(take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?)
+    } else {
+        None
+    };
+    let approved = match text("approveSignInRemoval") {
+        None => None,
+        Some(n) => Some(n.parse::<u64>().map_err(|_| {
+            EvolveRefusal::Options(format!(
+                "`--approve-sign-in-removal {n}` is not a count: name the number of \
+                 people the warning gave"
+            ))
+            .to_exec_error(WHAT)
+        })?),
+    };
+    // Boxed, as each large step below is: the door's task runs on a
+    // worker's own stack.
+    let done = Box::pin(evolve_approved(
+        pool,
+        text("from").unwrap_or_default(),
+        text("to").unwrap_or_default(),
+        &options,
+        text("expectDigest"),
+        approved,
+        caller,
+        ordo_exec::clock::now_secs(),
+    ))
+    .await
+    .map_err(|e| e.to_exec_error(WHAT))?;
+    if let Some(removal) = done.sign_in.as_ref().filter(|r| r.people > 0) {
+        // Q6: the deployment owner's approval, on the stream.
+        ops.record(
+            caller,
+            EVOLVE,
+            "sign-in-removal-approved",
+            format!(
+                "from={} to={} removed={} people={} by={caller}",
+                done.plan.from,
+                done.plan.to,
+                removal.removed.join("+"),
+                removal.people
+            ),
+        );
+    }
+    if done.stored {
+        ops.record(
+            caller,
+            EVOLVE,
+            "plan-stored",
+            format!(
+                "from={} to={} digest={} by={caller}",
+                done.plan.from, done.plan.to, done.plan.digest
+            ),
+        );
+    }
+    let mut row = done.to_json();
+    row["ran"] = Value::Null;
+    // The pre-checks on every database (27w). The plan is stored
+    // either way: it is the same everywhere, and the data is not.
+    let checks = Box::pin(crate::precheck::precheck(
+        pool,
+        ops.pools.as_ref(),
+        &done.plan,
+    ))
+    .await
+    .map_err(|e| e.to_exec_error("the plan was stored and not checked"))?;
+    row["prechecks"] = checks.to_json();
+    if run && !checks.issues.is_empty() {
+        return Err(EvolveRefusal::PreChecks {
+            from: done.plan.from.clone(),
+            to: done.plan.to.clone(),
+            issues: checks.issues,
+        }
+        .to_exec_error("the plan was stored and not run"));
+    }
+    if run {
+        run_evolved(ops, &done, caller, lock, &mut row).await?;
+    }
+    Ok(row)
+}
+
+/// `evolve --run`: run the stored step on the deployment's database,
+/// moving its own space for a seal, then release the change lock.
+async fn run_evolved(
+    ops: &crate::deployment_ops::DeploymentOps,
+    done: &Evolved,
+    caller: &str,
+    lock: Option<crate::change_lock::ChangeLock>,
+    row: &mut Value,
+) -> Result<(), ExecError> {
+    let pool = &ops.pool;
+    let mut ctx = ops.step_context().await?;
+    // **A seal on the deployment's database** (increment 13):
+    // its end drops the plaintext (or replaces the index) the
+    // version before writes. The deployment's own space is
+    // served under a pin from here, so its end can fence the
+    // version before, and the own space then moves to the
+    // version the database holds, first, as a rollout moves it
+    // (Q4). Its writes are accepted and sealed by that version.
+    // A step that only reindexes (B10) keeps the active
+    // version's index on this database until the activation
+    // (`sa::reindex_end`): every space here, the own space
+    // included, stays on the active version and needs no fence.
+    let sealing = sealing_step(&done.plan) && !reindex_only(&done.plan);
+    if sealing {
+        let own = Versions::on(pool)
+            .own_pin_made(&ops.home, caller, ordo_exec::clock::now_secs())
+            .await
+            .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
+        if let Some((version, epoch)) = own {
+            take_own(ops, &version, epoch, false).await;
+            ctx.fence = Some((ops.home.clone(), epoch + 1));
+        }
+    }
+    let ran = Box::pin(run_step_with(
+        pool, pool, "default", &done.plan, caller, &ctx,
+    ))
+    .await
+    .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
+    let own_moved = if sealing && !matches!(ran, StepRun::Backfilling { .. }) {
+        let at = ordo_exec::clock::now_secs();
+        Versions::on(pool)
+            .pin_own_for_step(&ops.home, &done.plan.to, caller, at)
+            .await
+            .map_err(|e| {
+                e.to_exec_error("the step ran and the deployment's own space was not moved")
+            })?;
+        if let Some((version, epoch)) = Versions::on(pool)
+            .own_pin()
+            .await
+            .map_err(|e| e.to_exec_error("the own space's pin could not be read"))?
+            .map(|(_, v, e)| (v, e))
+        {
+            take_own(ops, &version, epoch, true).await;
+        }
+        true
+    } else {
+        false
+    };
+    drop(lock);
+    ops.record(
+        caller,
+        EVOLVE,
+        "plan-run",
+        format!(
+            "from={} to={} digest={} database=default by={caller}",
+            done.plan.from, done.plan.to, done.plan.digest
+        ),
+    );
+    row["ran"] = json!({
+        "database": "default",
+        "statements": ran.statements() as i64,
+        "current": ran == StepRun::Current,
+        "backfills": ran.backfills(),
+        "ownSpace": if own_moved {
+            json!({ "space": ops.home, "version": done.plan.to })
+        } else {
+            Value::Null
+        },
+    });
+    Ok(())
+}
+
+/// `plans`: the stored plans, narrowed by `from` and `to`.
+async fn plans_op(
+    ops: &crate::deployment_ops::DeploymentOps,
+    bound: &ordo_api::BoundParams,
+) -> Result<Value, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let pool = &ops.pool;
+    const WHAT: &str = "the stored plans could not be read";
+    let all = Plans::on(pool)
+        .all()
+        .await
+        .map_err(|e| e.to_exec_error(WHAT))?;
+    let v = Versions::on(pool);
+    let from = match text("from") {
+        Some(n) => Some(v.resolve(n).await.map_err(|e| e.to_exec_error(WHAT))?),
+        None => None,
+    };
+    let to = match text("to") {
+        Some(n) => Some(v.resolve(n).await.map_err(|e| e.to_exec_error(WHAT))?),
+        None => None,
+    };
+    let plans: Vec<Value> = all
+        .iter()
+        .filter(|p| from.as_deref().is_none_or(|f| p.from == f))
+        .filter(|p| to.as_deref().is_none_or(|t| p.to == t))
+        .map(StoredPlan::to_json)
+        .collect();
+    Ok(json!({ "plans": plans }))
+}
+
+/// `failures`: the backfill list of the deployment's database or a
+/// tenant's.
+async fn failures_op(
+    ops: &crate::deployment_ops::DeploymentOps,
+    bound: &ordo_api::BoundParams,
+) -> Result<Value, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let pool = &ops.pool;
+    const WHAT: &str = "the backfill list could not be read";
+    let (database, target) = match text("tenant") {
+        Some(tenant) => {
+            let space = ordo_crypto::SpaceId(tenant.to_string());
+            let target =
+                ops.pools.resolve(&space).await.map_err(|e| {
+                    ExecError::new(ErrorCode::SpaceUnavailable, format!("{WHAT}: {e}"))
+                })?;
+            (tenant.to_string(), Some(target))
+        }
+        None => ("default".to_string(), None),
+    };
+    let pool = target.as_ref().unwrap_or(pool);
+    let rows = crate::backfill::failures(pool, text("tenant"), FAILURES_LIMIT)
+        .await
+        .map_err(|e| e.to_exec_error(WHAT))?;
+    let listed = rows.iter().filter(|r| r.outcome == "listed").count();
+    Ok(json!({
+        "database": database,
+        "rows": rows.iter().map(crate::backfill::ListedRow::to_json).collect::<Vec<_>>(),
+        "listed": listed,
+        "fallbacks": rows.len() - listed,
+    }))
+}
+
+/// `revertSoak` and `closeSoak`: a tenant's move reverted or closed in
+/// its soak, under the change lock.
+async fn soak_op(
+    ops: &crate::deployment_ops::DeploymentOps,
+    name: &str,
+    bound: &ordo_api::BoundParams,
+    caller: &str,
+) -> Result<Value, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let pool = &ops.pool;
+    let what = if name == REVERT_SOAK {
+        "the tenant was not reverted"
+    } else {
+        "the soak was not closed"
+    };
+    let tenant = text("tenant").unwrap_or_default();
+    let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(what))?;
+    let cx = crate::dual_writes::MoveContext {
+        control: pool,
+        pools: ops.pools.as_ref(),
+        spaces: ops.spaces.get().map(|s| s.as_ref()),
+    };
+    // A reverse function's fill, or a function fill's catch-up,
+    // runs with this node's functions and key custody.
+    let ctx = ops.step_context().await.ok();
+    let done = if name == REVERT_SOAK {
+        crate::dual_writes::revert_with(&cx, tenant, caller, ctx.as_ref()).await
+    } else {
+        crate::dual_writes::close_with(&cx, tenant, caller, ctx.as_ref()).await
+    }
+    .map_err(|e| e.to_exec_error(what))?;
+    drop(lock);
+    ops.record(
+        caller,
+        name,
+        if name == REVERT_SOAK {
+            "soak-reverted"
+        } else {
+            "soak-closed"
+        },
+        format!(
+            "tenant={tenant} from={} to={} by={caller}",
+            done.from, done.to
+        ),
+    );
+    Ok(done.to_json())
+}
+
+/// What a refused `replay` did not do.
+const REPLAY_WHAT: &str = "the tenant was not replayed";
+
+/// `replay`: a tenant's move with dual writes, continued or started, or
+/// its database replayed through the stored path and its pin moved.
+async fn replay_op(
+    ops: &crate::deployment_ops::DeploymentOps,
+    bound: &ordo_api::BoundParams,
+    caller: &str,
+) -> Result<Value, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let tenant = text("tenant").unwrap_or_default();
+    if let Some(plan) = dual_move_step(ops, bound, tenant).await? {
+        return replay_move(ops, bound, caller, tenant, &plan).await;
+    }
+    replay_pinned(ops, bound, caller, tenant).await
+}
+
+/// **A move with dual writes** (increment 11a): a tenant with one open
+/// continues it; a tenant whose next stored step rewrites data starts
+/// one. `None`: neither.
+async fn dual_move_step(
+    ops: &crate::deployment_ops::DeploymentOps,
+    bound: &ordo_api::BoundParams,
+    tenant: &str,
+) -> Result<Option<StoredPlan>, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let pool = &ops.pool;
+    const WHAT: &str = REPLAY_WHAT;
+    let v = Versions::on(pool);
+    // **A move with dual writes** (increment 11a): a tenant with
+    // one open continues it; a tenant whose next stored step
+    // rewrites data starts one.
+    let open = v
+        .dual_move(tenant)
+        .await
+        .map_err(|e| e.to_exec_error(WHAT))?;
+    let step = match &open {
+        Some(m) => Some(
+            Plans::on(pool)
+                .all()
+                .await
+                .map_err(|e| e.to_exec_error(WHAT))?
+                .into_iter()
+                .find(|p| p.digest == m.step)
+                .ok_or_else(|| {
+                    EvolveRefusal::Store(format!(
+                        "the stored plan {} of tenant `{tenant}`'s move is gone",
+                        m.step
+                    ))
+                    .to_exec_error(WHAT)
+                })?,
+        ),
+        None => {
+            let from = v
+                .pin_of(tenant)
+                .await
+                .map_err(|e| e.to_exec_error(WHAT))?
+                .and_then(|p| p.version);
+            let to = match text("to") {
+                Some(t) => Some(v.resolve(t).await.map_err(|e| e.to_exec_error(WHAT))?),
+                None => v
+                    .active_version()
+                    .await
+                    .map_err(|e| e.to_exec_error(WHAT))?,
+            };
+            match (from, to) {
+                (Some(from), Some(to)) if from != to => {
+                    let steps = path(pool, &from, &to)
+                        .await
+                        .map_err(|e| e.to_exec_error(WHAT))?;
+                    match steps.iter().position(dual_writes_step) {
+                        Some(0) if steps.len() == 1 => steps.into_iter().next(),
+                        Some(i) => {
+                            return Err(crate::every_tenant::runs_alone(
+                                tenant, &from, &to, &steps, i,
+                            )
+                            .to_exec_error(WHAT));
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    };
+    Ok(step)
+}
+
+/// The tenant's move with dual writes through `plan`, under the change
+/// lock.
+async fn replay_move(
+    ops: &crate::deployment_ops::DeploymentOps,
+    bound: &ordo_api::BoundParams,
+    caller: &str,
+    tenant: &str,
+    plan: &StoredPlan,
+) -> Result<Value, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let pool = &ops.pool;
+    const WHAT: &str = REPLAY_WHAT;
+    let soak = match text("soak") {
+        Some(s) => crate::dual_writes::soak_secs(s).map_err(|e| e.to_exec_error(WHAT))?,
+        None => crate::dual_writes::stored_soak_secs(pool)
+            .await
+            .map_err(|e| e.to_exec_error(WHAT))?,
+    };
+    let ctx = move_context(ops, bound).await?;
+    let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?;
+    let cx = crate::dual_writes::MoveContext {
+        control: pool,
+        pools: ops.pools.as_ref(),
+        spaces: ops.spaces.get().map(|s| s.as_ref()),
+    };
+    // Boxed: the move's future is large, and the door's task
+    // stack is not.
+    let moved = Box::pin(crate::dual_writes::run(
+        &cx, tenant, plan, &ctx, soak, caller,
+    ))
+    .await
+    .map_err(|e| e.to_exec_error(WHAT))?;
+    drop(lock);
+    ops.record(
+        caller,
+        REPLAY,
+        "moved",
+        format!(
+            "tenant={tenant} from={} to={} phase={} by={caller}",
+            moved.from,
+            moved.to,
+            moved.to_json()["phase"].as_str().unwrap_or("")
+        ),
+    );
+    let mv = moved.to_json();
+    Ok(json!({
+        "tenant": tenant,
+        "from": moved.from,
+        "to": moved.to,
+        "steps": [{
+            "from": plan.from, "to": plan.to, "seq": plan.seq, "digest": plan.digest,
+            "statements": moved.statements as i64,
+            "ran": moved.phase != crate::versions::MovePhase::Backfilling,
+            "backfilling": moved.phase == crate::versions::MovePhase::Backfilling,
+            "backfills": moved.backfills,
+        }],
+        "pinned": mv["pinned"],
+        "move": mv,
+    }))
+}
+
+/// The tenant's database replayed through the stored path under the
+/// change lock, checked against the version, and its pin moved.
+async fn replay_pinned(
+    ops: &crate::deployment_ops::DeploymentOps,
+    bound: &ordo_api::BoundParams,
+    caller: &str,
+    tenant: &str,
+) -> Result<Value, ExecError> {
+    let text = |k: &str| bound_text(bound, k);
+    let pool = &ops.pool;
+    const WHAT: &str = REPLAY_WHAT;
+    let v = Versions::on(pool);
+    let Some(pin) = v.pin_of(tenant).await.map_err(|e| e.to_exec_error(WHAT))? else {
+        return Err(VersionRefusal::NoTenant {
+            space: tenant.to_string(),
+        }
+        .to_exec_error(WHAT));
+    };
+    let to = match text("to") {
+        Some(t) => v.resolve(t).await.map_err(|e| e.to_exec_error(WHAT))?,
+        None => v
+            .active_version()
+            .await
+            .map_err(|e| e.to_exec_error(WHAT))?
+            .ok_or_else(|| {
+                ExecError::new(
+                    ErrorCode::NotFound,
+                    format!("{WHAT}: no version is active; name one with `--to`"),
+                )
+            })?,
+    };
+    let space = ordo_crypto::SpaceId(tenant.to_string());
+    let target = ops.pools.resolve(&space).await.map_err(|e| {
+        EvolveRefusal::Run {
+            database: tenant.to_string(),
+            from: pin.version.clone().unwrap_or_default(),
+            to: to.clone(),
+            class: "unreachable",
+            why: e.to_string(),
+            transient: true,
+        }
+        .to_exec_error(WHAT)
+    })?;
+    let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?;
+    // `--budget` and `--chunk-rows` reach a step run here too.
+    let mut ctx = move_context(ops, bound).await?;
+    // **A seal under live writes** (increment 13): its end drops the
+    // plaintext, after which the version before cannot write the
+    // field. The end raises the tenant's pin fence to the epoch of
+    // the pin below, so a node still on that version is told the
+    // pin moved and writes nothing, rather than failing on the
+    // column. A seal is therefore the last step before the pin.
+    if let Some(from) = pin.version.as_deref().filter(|f| *f != to) {
+        let steps = path(pool, from, &to)
+            .await
+            .map_err(|e| e.to_exec_error(WHAT))?;
+        if let Some(i) = steps.iter().position(sealing_step) {
+            if i + 1 < steps.len() {
+                drop(lock);
+                let stop = &steps[i].to;
+                return Err(EvolveRefusal::Options(format!(
+                    "the stored path from `{from}` to `{to}` seals a field in the step \
+                     from `{}` to `{stop}`, and a seal ends with the tenant's pin. \
+                     Replay the tenant to `{stop}` first (`ordo evolve --tenant \
+                     {tenant} --to {stop}`), then on to `{to}`",
+                    steps[i].from,
+                ))
+                .to_exec_error(WHAT));
+            }
+            ctx.fence = Some((tenant.to_string(), pin.epoch + 1));
+        }
+    }
+    let done = Box::pin(replay_with(pool, &target, tenant, &to, caller, &ctx))
+        .await
+        .map_err(|e| e.to_exec_error(WHAT))?;
+    if done.backfilling() {
+        // A backfill stopped at its budget: the tenant stays on its
+        // version, and the next replay resumes from the cursor.
+        drop(lock);
+        let mut row = done.to_json();
+        row["tenant"] = json!(tenant);
+        row["pinned"] = Value::Null;
+        return Ok(row);
+    }
+    holds_version(&v, &target, tenant, &done, &to).await?;
+    let moved = v
+        .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| {
+            e.to_exec_error("the tenant's database was replayed and the tenant was not pinned")
+        })?;
+    drop(lock);
+    // This node takes the new pin now and serves the tenant on it
+    // before answering, as a move's switch does: the pin stream
+    // alone left the space closed on a version first served here.
+    crate::dual_writes::MoveContext {
+        control: pool,
+        pools: ops.pools.as_ref(),
+        spaces: ops.spaces.get().map(|s| s.as_ref()),
+    }
+    .take(tenant)
+    .await;
+    ops.record(
+        caller,
+        REPLAY,
+        "replayed",
+        format!(
+            "tenant={tenant} from={} to={} steps={} by={caller}",
+            done.from,
+            done.to,
+            done.steps.len()
+        ),
+    );
+    let mut row = done.to_json();
+    row["tenant"] = json!(tenant);
+    row["pinned"] = json!({ "from": moved.from, "to": moved.to, "epoch": moved.epoch });
+    Ok(row)
+}
+
+/// The move's own check before the pin: the tenant's database holds
+/// all of the version it is about to serve.
+async fn holds_version(
+    v: &Versions<'_>,
+    target: &Pool,
+    tenant: &str,
+    done: &Replayed,
+    to: &str,
+) -> Result<(), ExecError> {
+    const WHAT: &str = REPLAY_WHAT;
+    // The move's own check before the pin: the tenant's database
+    // holds all of the version it is about to serve.
+    let program = match v.get(to).await.map_err(|e| e.to_exec_error(WHAT))? {
+        Some(a) => compiled(&a).map_err(|e| e.to_exec_error(WHAT))?,
+        None => return Err(VersionRefusal::UnknownVersion(to.to_string()).to_exec_error(WHAT)),
+    };
+    match sa::schema_state(target, &program.schema).await {
+        Ok(sa::SchemaState::Matches { .. }) => {}
+        Ok(other) => {
+            return Err(EvolveRefusal::Run {
+                database: tenant.to_string(),
+                from: done.from.clone(),
+                to: to.to_string(),
+                class: "still_behind",
+                why: format!("the tenant's database lacks part of `{to}`: {other:?}"),
+                transient: false,
+            }
+            .to_exec_error(WHAT))
+        }
+        Err(e) => return Err(EvolveRefusal::Store(e).to_exec_error(WHAT)),
+    }
+    Ok(())
 }
 
 async fn take_lock(pool: &Pool) -> Result<crate::change_lock::ChangeLock, EvolveRefusal> {

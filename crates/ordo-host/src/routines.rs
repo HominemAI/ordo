@@ -1023,32 +1023,10 @@ pub fn describe_one(r: &RoutineDecl) -> String {
 
 // ── telling people: `notify` ─────────────────────────────────────────────
 
-/// The outbox kind a routine's notice is queued under.
-pub const NOTICE_KIND: &str = "routine.notice";
-
-/// The line under every notice. The subject is the program's text. Nothing
-/// from a row is in the mail, so the detail stays in the app.
-pub const NOTICE_FOOTER: &str = "Open the app to see it.";
-
-/// Writes a routine's notice at send time. The subject is the `notify`
-/// text, which the payload carries.
-pub struct RoutineNotice;
-
-impl crate::mail::Composer for RoutineNotice {
-    fn compose(
-        &self,
-        job: &crate::mail::QueuedMail,
-        _now: u64,
-    ) -> Result<Option<crate::mail::Message>, crate::mail::MailError> {
-        let text = job.payload.trim();
-        crate::mail::Message::new(
-            job.to.clone(),
-            text,
-            &format!("{text}\n\n{NOTICE_FOOTER}\n"),
-        )
-        .map(Some)
-    }
-}
+// The notice's kind and its composer live in a leaf, so the mail wiring
+// registers them without naming this file.
+mod notice;
+pub use notice::{RoutineNotice, NOTICE_FOOTER, NOTICE_KIND};
 
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))

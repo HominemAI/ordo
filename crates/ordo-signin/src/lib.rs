@@ -28,6 +28,7 @@ pub mod oidc;
 pub mod passkeys;
 pub mod pgsync;
 pub mod principal_directory;
+pub mod profile_ops;
 pub mod recovery;
 pub mod recovery_codes;
 pub mod recovery_ops;

@@ -85,6 +85,12 @@ use serde_json::json;
 
 use crate::apply_op::{self, Activation, DeploymentOps};
 
+pub mod no_presence;
+
+// The moves' names and the no-touch list live in a leaf, so the presence
+// policy names them without naming this file.
+pub use no_presence::{MOVE_OFF_REVOKED, NO_PRESENCE, PIN, SET_MOVE_TARGET};
+
 /// G1.
 pub const VERSIONS: &str = "std.deployment.versions";
 /// G2.
@@ -101,18 +107,8 @@ pub const REVOKE: &str = "std.deployment.revoke";
 pub const UNREVOKE: &str = "std.deployment.unrevoke";
 /// The revoked versions and the tenants pinned to them.
 pub const REVOKED: &str = "std.deployment.revoked";
-/// **Move one tenant to a stored version, now** (`plan-versions.md` §1.3,
-/// increment 3): the move on demand (owner, 2026-11-05). A door op, so the
-/// app developer's own system can drive moves as well as a person.
-pub const PIN: &str = "std.deployment.pin";
 /// One tenant's version, epoch and pin history.
 pub const TENANT_VERSION: &str = "std.deployment.tenantVersion";
-/// **Move one tenant off a revoked version, now** (ruled 2026-11-05): the
-/// move on demand, by the deployment owner or the app developer's own
-/// system, to the target the developer chose.
-pub const MOVE_OFF_REVOKED: &str = "std.deployment.moveOffRevoked";
-/// Where one tenant goes off a revoked version, set or cleared.
-pub const SET_MOVE_TARGET: &str = "std.deployment.setMoveTarget";
 /// **The three version settings and their history** (owner, 2026-11-05:
 /// they live in Ordo, not the environment).
 pub const VERSION_SETTINGS: &str = "std.deployment.versionSettings";
@@ -223,33 +219,6 @@ pub const OPS: [&str; 42] = [
     PRUNE,
     REMOVE_VERSION,
     BACKUPS,
-];
-
-/// The ops that move tenants between versions and ask no passkey touch, of
-/// a person or a system, strict deployment or not. The owner, 2026-11-05:
-/// *"They could be moving many at a time, It would be ridiculous to ask for
-/// each one. If they are logged in they proved their access."* A system
-/// caller is never asked either (same day). The role gate is unchanged:
-/// deployment owner only, on the deployment's own space, and a delegated
-/// token stays refused (`delegable.rs`: platform writes are not delegable).
-///
-/// The moves off a revoked version and their target are moves too
-/// (2026-11-05), and so is the tenant's own move when the app developer
-/// grants it: the grant is the control.
-///
-/// A rollout's controls are moves too: no reauth (§3.7, owner 2026-11-05).
-pub const NO_PRESENCE: [&str; 11] = [
-    PIN,
-    MOVE_OFF_REVOKED,
-    SET_MOVE_TARGET,
-    crate::revoked_moves::MOVE_SELF,
-    ROLLOUT_START,
-    ROLLOUT_RESUME,
-    ROLLOUT_SKIP,
-    ROLLOUT_RETRY,
-    ROLLOUT_ABORT,
-    ROLLOUT_FINISH,
-    ROLLOUT_HOLD,
 ];
 
 /// The activation log's length when the caller names none.

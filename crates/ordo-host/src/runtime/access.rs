@@ -654,16 +654,16 @@ async fn rebuild_access(
     };
     let mut over = vec![live.clone()];
     over.extend(others.iter().cloned());
-    let built = cache
-        .build_served(
-            reads,
-            &live.fixture,
-            &served,
-            w.pool,
-            w.credentials.as_ref(),
-            &template,
-        )
-        .await;
+    let built = crate::directory::build_directory_served(
+        &mut cache,
+        reads,
+        &live.fixture,
+        &served,
+        w.pool,
+        w.credentials.as_ref(),
+        &template,
+    )
+    .await;
     let directory = match built {
         Ok(d) => d,
         Err(e) => {

@@ -6,12 +6,12 @@ use std::sync::Arc;
 use ordo_api::{OpKind, OpSpec};
 use ordo_conformance::{Fixture, Pg};
 
-use crate::{
-    access_template, build_specs, clones, delegable, op_pin, pause, platform_ops, presence,
-    profile_ops, serve, tenant_touches,
-};
 #[cfg(doc)]
-use crate::{directory, provision};
+use crate::provision;
+use crate::{
+    access_template, build_specs, clones, delegable, directory, op_pin, pause, platform_ops,
+    presence, profile_ops, tenant_touches,
+};
 
 /// Build the deployment's access engine from the fixture: one membership
 /// per platform member (their `role` column IS their role — the platform
@@ -90,29 +90,9 @@ pub fn deployment_engine_delegating(
     )
 }
 
-/// The statement every directory reads `members` with, in one place so the
-/// single-database and the routed directory cannot select different columns.
-///
-/// **`status` is the fourth column, and until 2026-09-28 it was not read.**
-/// `definition-language.md` gives every member a `status` of `active` or
-/// `suspended` and says *"suspension is a command, not a delete"*;
-/// `AccessEngine::suspend` implements it; and this statement selected three
-/// columns, so every member loaded as active and the engine's suspension had
-/// no caller outside its own tests (`security-review-6.md` S6-002, verified
-/// against the running binary). New columns go at the END: every reader
-/// indexes by position.
-///
-/// **`principal` is the fifth column (E1, 2026-09-29).** The door resolves a
-/// verified person and the tenant a request names to the member row whose
-/// `principal` is that person, so one person is a different member in each
-/// tenant. Before this the column was written and never read, and a token
-/// for principal `usr_abc` was looked up among memberships keyed `mem_...`.
-///
-/// **`kind` is the sixth column.** A group is a `members` row with `kind:
-/// group` (DL §3 Groups); it is a set of people, never a person who holds a
-/// token, so the door skips it as a membership and reads its links from
-/// `groupMembers` instead ([`profile_ops::TenantAccess`]).
-pub const MEMBERS_SQL: &str = r#"SELECT "$space", "id", "role", "status", "principal", "kind" FROM "members" ORDER BY "$space", "id""#;
+mod members_sql;
+
+pub use members_sql::MEMBERS_SQL;
 
 /// The same engine, over the **pool** rather than over a `psql` fork.
 ///
@@ -273,6 +253,82 @@ pub fn engine_from_directory(
         delegating,
         template,
     )
+}
+
+/// Build the access engine from every space's own database, reading every
+/// one of them. The boot's build, and what a caller without a
+/// [`directory::Cache`] gets.
+pub async fn routed_engine(
+    f: &Fixture,
+    control: &ordo_exec::Pool,
+    credentials: &dyn ordo_exec::route::DbCredentials,
+    template: &ordo_exec::PoolConfig,
+) -> Result<directory::Directory, String> {
+    let reads = directory::prefetch(control, credentials, template, directory::Scope::All).await;
+    build_directory(
+        &mut directory::Cache::default(),
+        reads,
+        f,
+        control,
+        credentials,
+        template,
+    )
+    .await
+}
+
+/// Take in `reads`, read the control database through `cache`, and build
+/// the engine.
+pub async fn build_directory(
+    cache: &mut directory::Cache,
+    reads: directory::Reads,
+    f: &Fixture,
+    control: &ordo_exec::Pool,
+    credentials: &dyn ordo_exec::route::DbCredentials,
+    template: &ordo_exec::PoolConfig,
+) -> Result<directory::Directory, String> {
+    build_directory_served(
+        cache,
+        reads,
+        f,
+        &Served::default(),
+        control,
+        credentials,
+        template,
+    )
+    .await
+}
+
+/// [`build_directory`] for a node serving `served.others` beside `f`: the
+/// engine grants every served version's ops
+/// ([`engine_from_directory_served`]).
+pub async fn build_directory_served(
+    cache: &mut directory::Cache,
+    reads: directory::Reads,
+    f: &Fixture,
+    served: &Served,
+    control: &ordo_exec::Pool,
+    credentials: &dyn ordo_exec::route::DbCredentials,
+    template: &ordo_exec::PoolConfig,
+) -> Result<directory::Directory, String> {
+    let read = cache.read(reads, control, credentials, template).await?;
+    let engine = engine_from_directory_served(
+        f,
+        served,
+        &read.rows,
+        &read.tenant,
+        &presence::current(),
+        &pause::current(),
+        &delegable::current(),
+        &access_template::current(),
+    )?;
+    Ok(directory::Directory {
+        engine,
+        unread: read.unread,
+        unread_spaces: read.unread_spaces,
+        kept_stale: read.kept_stale,
+        dialled: read.dialled,
+        databases: read.databases,
+    })
 }
 
 /// The program versions a node serves beside the active one, by name
@@ -550,11 +606,11 @@ pub fn engine_from_directory_served(
     // space, and nothing deployed it, so `/usage` refused every caller of a
     // deployment built through this function, its owner included.
     for op in [
-        serve::HEALTH_DEEP_OP,
-        serve::METRICS_OP,
-        serve::ALERTS_OP,
-        serve::SECEVENTS_OP,
-        serve::USAGE_OP,
+        access_template::HEALTH_DEEP_OP,
+        access_template::METRICS_OP,
+        access_template::ALERTS_OP,
+        access_template::SECEVENTS_OP,
+        access_template::USAGE_OP,
     ] {
         profile = profile.allow(Role::Owner, op);
         // Deployed with a pin like every other op, so a capability grant

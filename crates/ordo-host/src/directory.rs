@@ -34,7 +34,6 @@
 
 use std::collections::BTreeSet;
 
-use ordo_conformance::Fixture;
 use ordo_crypto::custody::SpaceId;
 use ordo_exec::route::{target_config, DbCredentials};
 use ordo_exec::spacedb::{self, DbAttachment};
@@ -78,20 +77,9 @@ pub struct Directory {
     pub databases: usize,
 }
 
-/// Build the access engine from every space's own database, reading every
-/// one of them. The boot's build, and what a caller without a [`Cache`]
-/// gets.
-pub async fn routed_engine(
-    f: &Fixture,
-    control: &Pool,
-    credentials: &dyn DbCredentials,
-    template: &PoolConfig,
-) -> Result<Directory, String> {
-    let reads = prefetch(control, credentials, template, Scope::All).await;
-    Cache::default()
-        .build(reads, f, control, credentials, template)
-        .await
-}
+// Building the engine from what was read is the engine's own work, a
+// level above; its entry points keep their paths here.
+pub use crate::engine::{build_directory, build_directory_served, routed_engine};
 
 /// Which tenant databases a rebuild reads again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,43 +331,40 @@ pub async fn prefetch(
     Reads(reads)
 }
 
+/// What one build read: the `members` rows and each tenant's profile
+/// changes from every database, and the targets that could not be read. The
+/// engine is built from it a level above ([`build_directory_served`]).
+pub struct DirectoryRead {
+    /// The `members` rows, ordered by space then id.
+    pub rows: Vec<TextRow>,
+    /// What each tenant changed about its profile, with the touches.
+    pub tenant: crate::profile_ops::TenantAccess,
+    /// As [`Directory::unread`].
+    pub unread: Vec<String>,
+    /// As [`Directory::unread_spaces`].
+    pub unread_spaces: Vec<(String, String)>,
+    /// As [`Directory::kept_stale`].
+    pub kept_stale: Vec<(String, String)>,
+    /// As [`Directory::dialled`].
+    pub dialled: usize,
+    /// As [`Directory::databases`].
+    pub databases: usize,
+}
+
 impl Cache {
-    /// Take in `reads`, read the control database, and build the engine.
+    /// Take in `reads` and read the control database: everything the engine
+    /// is built from.
     ///
     /// A database this cache holds no read of is read here, under the lock:
     /// the first rebuild after the boot, or a tenant attached after the
     /// reads were made.
-    pub async fn build(
+    pub async fn read(
         &mut self,
         reads: Reads,
-        f: &Fixture,
         control: &Pool,
         credentials: &dyn DbCredentials,
         template: &PoolConfig,
-    ) -> Result<Directory, String> {
-        self.build_served(
-            reads,
-            f,
-            &crate::Served::default(),
-            control,
-            credentials,
-            template,
-        )
-        .await
-    }
-
-    /// [`Cache::build`] for a node serving `served.others` beside `f`: the engine
-    /// grants every served version's ops
-    /// ([`crate::engine_from_directory_served`]).
-    pub async fn build_served(
-        &mut self,
-        reads: Reads,
-        f: &Fixture,
-        served: &crate::Served,
-        control: &Pool,
-        credentials: &dyn DbCredentials,
-        template: &PoolConfig,
-    ) -> Result<Directory, String> {
+    ) -> Result<DirectoryRead, String> {
         let mut dialled = reads.0.len();
         for mut read in reads.0 {
             self.force(&mut read);
@@ -538,18 +523,9 @@ impl Cache {
         tenant.touches = crate::tenant_touches::DoorTouches::read(control)
             .await
             .map_err(|e| format!("tenant touches: {e}"))?;
-        let engine = crate::engine_from_directory_served(
-            f,
-            served,
-            &rows,
-            &tenant,
-            &crate::presence::current(),
-            &crate::pause::current(),
-            &crate::delegable::current(),
-            &crate::access_template::current(),
-        )?;
-        Ok(Directory {
-            engine,
+        Ok(DirectoryRead {
+            rows,
+            tenant,
             unread,
             unread_spaces,
             kept_stale,

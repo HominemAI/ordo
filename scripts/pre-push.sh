@@ -11,6 +11,9 @@
 #   scripts/pre-push.sh --base <ref>    diff against <ref> (default
 #                                       origin/bleeding)
 #
+# ORDO_PREPUSH_MIN_FREE_GB (default 30): the tests are refused, and the
+# run fails, with less free disk than this.
+#
 # It checks the committed branch: commit first. The tests that need
 # Postgres read ORDO_PG_* as CI does (.claude/skills/testing/SKILL.md);
 # the notes e2e needs the binaries built and Postgres as docs/howto-e2e.md
@@ -25,7 +28,7 @@ while [ $# -gt 0 ]; do
     --base) base="${2:?--base needs a ref}"; shift 2 ;;
     --e2e) e2e="${2:?--e2e needs a notes Playwright project, e.g. v3}"; shift 2 ;;
     --no-tests) tests=0; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -91,6 +94,23 @@ if [ "$crates" != "" ]; then
   if [ "$crates" = all ]; then pkgs=(--workspace); else for c in $crates; do pkgs+=(-p "$c"); done; fi
   step "cargo clippy on ${crates}"
   cargo clippy "${pkgs[@]}" --all-targets -- -D warnings || fail clippy
+
+  # A full run leaves about 17 GB of test databases (measured 2026-12-04),
+  # and a full disk fails tests in 0.1 s each with "No space left on
+  # device". Refuse to start one the disk cannot hold.
+  if [ "$tests" = 1 ]; then
+    need=${ORDO_PREPUSH_MIN_FREE_GB:-30}
+    free=$(df -Pk "$root" | awk 'NR==2 {print int($4/1048576)}')
+    if [ "$free" -lt "$need" ]; then
+      step "Free disk"
+      fail "disk: ${free} GB free, the tests need ${need}"
+      echo "  A test run leaves about 17 GB of test databases, and the build grows too."
+      echo "  Empty the throwaway test cluster: scripts/conformance-pg.sh destroy && scripts/conformance-pg.sh start"
+      echo "  Clear the incremental build cache: ./clean-build-artifacts.sh"
+      echo "  Or lower the floor: ORDO_PREPUSH_MIN_FREE_GB=<GB> scripts/pre-push.sh, or run --no-tests."
+      tests=0
+    fi
+  fi
 
   if [ "$tests" = 1 ]; then
     step "The tests this branch reaches (nextest, filter: ${filter:-every test})"

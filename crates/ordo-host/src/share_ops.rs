@@ -831,17 +831,7 @@ impl ShareOps {
             .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         {
             let table = format!("{entity}Access");
-            let exists = pool
-                .rows(&format!(
-                    r#"SELECT to_regclass({}) IS NOT NULL"#,
-                    sql_lit(&format!("\"{table}\""))
-                ))
-                .await
-                .map_err(unavailable)?;
-            if !matches!(
-                exists.first().and_then(|r| r[0].as_deref()),
-                Some("t") | Some("true")
-            ) {
+            if !pool.table_exists(&table).await.map_err(unavailable)? {
                 continue;
             }
             let gone = pool

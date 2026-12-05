@@ -533,7 +533,7 @@ async fn held_places_in(
 ) -> Result<std::collections::BTreeMap<(String, String), u8>, PoolError> {
     let mut out = std::collections::BTreeMap::new();
     let table = format!("{}.\"$places\"", ordo_schema::ddl::q(schema));
-    if !places_table_exists(pool, &table).await? {
+    if !pool.table_exists_in(schema, "$places").await? {
         return Ok(out);
     }
     let rows = pool
@@ -559,7 +559,7 @@ pub async fn stated_places(
 ) -> Result<std::collections::BTreeMap<(String, String, u8), String>, PoolError> {
     let mut out = std::collections::BTreeMap::new();
     let table = format!("{}.\"$places\"", pool.schema_ident());
-    if !places_table_exists(pool, &table).await? {
+    if !pool.table_exists_in(pool.schema(), "$places").await? {
         return Ok(out);
     }
     let rows = pool
@@ -578,20 +578,6 @@ pub async fn stated_places(
         }
     }
     Ok(out)
-}
-
-async fn places_table_exists(pool: &Pool, qualified: &str) -> Result<bool, PoolError> {
-    let present = pool
-        .rows(&format!(
-            "SELECT to_regclass({}) IS NOT NULL",
-            crate::sql_lit(qualified)
-        ))
-        .await?;
-    Ok(present
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|c| c.as_deref())
-        == Some("t"))
 }
 
 // ── the probes ───────────────────────────────────────────────────────────

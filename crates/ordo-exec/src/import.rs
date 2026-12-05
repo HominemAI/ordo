@@ -1837,18 +1837,7 @@ async fn plan_profile(
             format!(r#"SELECT count(*) FROM "members" WHERE "$space" = {sp} AND "kind" = 'group'"#),
         ),
     ] {
-        let present = exec
-            .pool
-            .rows(&format!(r#"SELECT to_regclass('"{table}"') IS NOT NULL"#))
-            .await?;
-        let yes = matches!(
-            present
-                .first()
-                .and_then(|r| r.first())
-                .and_then(|c| c.as_deref()),
-            Some("t") | Some("true")
-        );
-        if !yes {
+        if !exec.pool.table_exists(table).await? {
             continue;
         }
         let n = exec

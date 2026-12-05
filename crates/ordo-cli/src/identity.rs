@@ -269,17 +269,11 @@ fn token<'a>(detail: &'a str, key: &str) -> Option<&'a str> {
 /// **A stream trimmed by retention shows the links it covered as unexplained**,
 /// and the report says from which position the stream is retained.
 pub async fn reconcile(pool: &Pool) -> Result<(String, bool), String> {
-    let table = pool
-        .rows(r#"SELECT to_regclass('"$authenticator"') IS NOT NULL"#)
+    if !pool
+        .table_exists("$authenticator")
         .await
-        .map_err(|e| e.to_string())?;
-    if !matches!(
-        table
-            .first()
-            .and_then(|r| r.first())
-            .and_then(|c| c.as_deref()),
-        Some("t") | Some("true")
-    ) {
+        .map_err(|e| e.to_string())?
+    {
         return Ok((
             "identity  this deployment has no directory table, so no link exists to reconcile\n"
                 .to_string(),

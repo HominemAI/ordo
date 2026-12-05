@@ -302,18 +302,7 @@ pub async fn apply_schema_at_version(
 /// the row carries is NULL because there is no previous version on a
 /// database that did not exist a moment ago.
 async fn apply(pool: &Pool, ddl: &str, trailing: Option<&str>) -> Result<bool, PoolError> {
-    let present = pool
-        .rows(&format!(
-            "SELECT to_regclass({}) IS NOT NULL",
-            crate::sql_lit(&format!("{}.members", pool.schema_ident()))
-        ))
-        .await?;
-    if present
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|c| c.as_deref())
-        == Some("t")
-    {
+    if pool.table_exists_in(pool.schema(), "members").await? {
         return Ok(false);
     }
     let Some(trailing) = trailing else {
@@ -443,18 +432,7 @@ pub enum TargetVersion {
 /// to know whether the target has a *schema* asks about `members`; this
 /// function answers only what the target says about its version.
 pub async fn recorded_version(pool: &Pool) -> Result<TargetVersion, PoolError> {
-    let present = pool
-        .rows(&format!(
-            "SELECT to_regclass({}) IS NOT NULL",
-            crate::sql_lit(&format!("{}.\"$migrations\"", pool.schema_ident()))
-        ))
-        .await?;
-    if present
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|c| c.as_deref())
-        != Some("t")
-    {
+    if !pool.table_exists_in(pool.schema(), "$migrations").await? {
         return Ok(TargetVersion::Unknown);
     }
     let rows = pool

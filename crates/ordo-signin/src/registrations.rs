@@ -76,18 +76,10 @@ pub struct Report {
     pub skipped: Option<String>,
 }
 
+/// [`Pool::table_exists`] with the error as text, for the sign-in and host
+/// callers whose errors are strings.
 pub async fn table_exists(pool: &Pool, name: &str) -> Result<bool, String> {
-    let rows = pool
-        .rows(&format!(
-            "SELECT to_regclass({}) IS NOT NULL",
-            sql_lit(&format!("\"{name}\""))
-        ))
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(matches!(
-        rows.first().and_then(|r| r[0].as_deref()),
-        Some("t") | Some("true")
-    ))
+    pool.table_exists(name).await.map_err(|e| e.to_string())
 }
 
 /// Every principal any tenant has admitted, over every database served.

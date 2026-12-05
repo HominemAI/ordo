@@ -364,14 +364,7 @@ async fn belongs_elsewhere(
         let Ok(pool) = t.pool else {
             return Ok(true);
         };
-        let there = pool
-            .rows("SELECT to_regclass('\"members\"') IS NOT NULL")
-            .await
-            .map_err(unavailable)?;
-        if !matches!(
-            there.first().and_then(|r| r[0].as_deref()),
-            Some("t") | Some("true")
-        ) {
+        if !pool.table_exists("members").await.map_err(unavailable)? {
             continue;
         }
         let rows = pool

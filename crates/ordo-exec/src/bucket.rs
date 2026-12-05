@@ -446,7 +446,9 @@ pub async fn objects_held(pool: &Pool, space: &SpaceId) -> Result<i64, PoolError
         .await;
     let rows = match rows {
         Ok(rows) => rows,
-        Err(_) if !table_exists(pool, table).await? => return Ok(0),
+        // A table that does not exist is a deployment with no blob tier; one
+        // that exists and will not read is a failure and stays one.
+        Err(_) if !pool.table_exists(table).await? => return Ok(0),
         Err(e) => return Err(e),
     };
     Ok(rows
@@ -455,23 +457,6 @@ pub async fn objects_held(pool: &Pool, space: &SpaceId) -> Result<i64, PoolError
         .and_then(|c| c.as_deref())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0))
-}
-
-/// Asked with `to_regclass` rather than by matching an error string, for
-/// `provision::directory_exists`' reason: a table that does not exist is a
-/// deployment with no blob tier, and a table that exists and will not read
-/// is a failure and stays one.
-async fn table_exists(pool: &Pool, table: &str) -> Result<bool, PoolError> {
-    let rows = pool
-        .rows(&format!(
-            "SELECT to_regclass({}) IS NOT NULL",
-            sql_lit(&format!("\"{table}\""))
-        ))
-        .await?;
-    Ok(matches!(
-        rows.first().and_then(|r| r[0].as_deref()),
-        Some("t") | Some("true")
-    ))
 }
 
 /// Remove a space's attachment, so the space resolves to the deployment's

@@ -324,10 +324,10 @@ impl DoorTouches {
     /// as nothing exposed.
     pub async fn read(pool: &Pool) -> Result<DoorTouches, PoolError> {
         let mut out = DoorTouches::default();
-        if truthy(&pool.rows(&exists_sql("$touchexposure")).await?) {
+        if pool.table_exists("$touchexposure").await? {
             out.exposure = exposure_from(&pool.rows(EXPOSURE_SQL).await?);
         }
-        if truthy(&pool.rows(&exists_sql("$tenanttouches")).await?) {
+        if pool.table_exists("$tenanttouches").await? {
             out.choices = choices_from(&pool.rows(CHOICES_SQL).await?);
         }
         Ok(out)

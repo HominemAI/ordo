@@ -405,13 +405,9 @@ impl Cache {
         // fail the boot on a missing relation instead of booting into the
         // no-program state `Deployment::empty` exists for.
         let control_applied = control
-            .rows(r#"SELECT to_regclass('"members"') IS NOT NULL"#)
+            .table_exists("members")
             .await
             .map_err(|e| e.to_string())?;
-        let control_applied = matches!(
-            control_applied.first().and_then(|r| r[0].as_deref()),
-            Some("t") | Some("true")
-        );
 
         let mut rows: Vec<TextRow> = if control_applied {
             control

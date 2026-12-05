@@ -140,7 +140,7 @@ impl TenantAccess {
             ("$opaccess", LINES_SQL, &mut out.lines),
             ("$memberaccess", OVERRIDES_SQL, &mut out.overrides),
         ] {
-            if truthy(&pool.rows(&exists_sql(table)).await?) {
+            if pool.table_exists(table).await? {
                 *slot = pool.rows(sql).await?;
             }
         }
@@ -816,12 +816,7 @@ impl ProfileOps {
             engine.members_of(&sid).into_iter().collect();
         let changed: BTreeSet<String> = {
             let pool = self.members.pool_of(space).await?;
-            if truthy(
-                &pool
-                    .rows(&exists_sql("$opaccess"))
-                    .await
-                    .map_err(unavailable)?,
-            ) {
+            if pool.table_exists("$opaccess").await.map_err(unavailable)? {
                 pool.rows(&format!(
                     r#"SELECT "op" FROM "$opaccess" WHERE "$space" = {}"#,
                     ordo_exec::sql_lit(space)

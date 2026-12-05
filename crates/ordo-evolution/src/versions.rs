@@ -1222,13 +1222,7 @@ async fn active_in(tx: &ordo_exec::TxConn) -> Result<Option<String>, PoolError> 
 pub(crate) async fn open_rollout_in(
     tx: &ordo_exec::TxConn,
 ) -> Result<Option<(i64, String)>, PoolError> {
-    let there = tx
-        .rows("SELECT to_regclass('\"$rollouts\"') IS NOT NULL")
-        .await?
-        .first()
-        .and_then(|r| r.first().cloned().flatten())
-        .is_some_and(|v| v == "t" || v == "true");
-    if !there {
+    if !tx.table_exists("$rollouts").await? {
         return Ok(None);
     }
     let rows = tx
@@ -1268,13 +1262,7 @@ async fn repin_own_in(
     rollout: Option<i64>,
     space: Option<&str>,
 ) -> Result<bool, PoolError> {
-    let there = tx
-        .rows("SELECT to_regclass('\"$own_pin\"') IS NOT NULL")
-        .await?
-        .first()
-        .and_then(|r| r.first().cloned().flatten())
-        .is_some_and(|v| v == "t" || v == "true");
-    if !there {
+    if !tx.table_exists("$own_pin").await? {
         return Ok(false);
     }
     if let Some(space) = space {
@@ -2887,12 +2875,7 @@ impl<'a> Versions<'a> {
         registry::record_activation(&tx, version, actor, at).await?;
         // Whether any tenant has a database of its own. A deployment that
         // never attached one has no `$spacedb`, and every tenant moves now.
-        let attached = tx
-            .rows("SELECT to_regclass('\"$spacedb\"') IS NOT NULL")
-            .await?
-            .first()
-            .and_then(|r| r.first().cloned().flatten())
-            .is_some_and(|v| v == "t" || v == "true");
+        let attached = tx.table_exists("$spacedb").await?;
         // A tenant in a move with dual writes (increment 11a) keeps its
         // move and its pin: only the move's own commands switch it.
         tx.rows("DELETE FROM \"$moves\" WHERE \"step\" = ''")

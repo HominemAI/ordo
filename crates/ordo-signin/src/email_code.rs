@@ -62,6 +62,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::passkeys::{Source, SyncPg};
+use crate::store_failure::IntoFault;
 use ordo_mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, QueuedMail};
 
 /// The method's name in `ORDO_AUTH_METHODS`, and the ceremony rows'
@@ -987,7 +988,7 @@ impl EmailCodeProvider {
     /// Count this ceremony's message against its limits, or say which one
     /// stopped it. A refusal takes back what it counted.
     fn allowance(&self, p: &Pending, now: u64) -> Result<Result<(), &'static str>, MailError> {
-        let unavailable = |e: EmailStoreError| MailError::unavailable(e.0.to_string());
+        let unavailable = |e: EmailStoreError| MailError::from_store(e.0);
         let hour = now / 3600;
         let day = now / 86_400;
         let hour_end = (hour + 1) * 3600;
@@ -1164,7 +1165,7 @@ impl Composer for EmailCodeProvider {
     /// nothing is sent, and the caller of `begin` was told the same either
     /// way (E10).
     fn compose(&self, job: &QueuedMail, now: u64) -> Result<Option<Message>, MailError> {
-        let unavailable = |e: EmailStoreError| MailError::unavailable(e.0.to_string());
+        let unavailable = |e: EmailStoreError| MailError::from_store(e.0);
         let handle = job.payload.as_str();
         let Some(p) = self.store.load(handle, now).map_err(unavailable)? else {
             // Expired, consumed, or replaced by a newer code (E5).
@@ -1206,7 +1207,7 @@ impl Composer for EmailCodeProvider {
                     let _ = self.store.discard(handle);
                     return Ok(None);
                 }
-                Err(_) => return Err(MailError::unavailable("directory")),
+                Err(e) => return Err(MailError::from_store(e.fault())),
             },
             // §7.5 row 3: nobody could be onboarded from this address, so
             // a code could only be refused. Nothing is sent. A `begin` that
@@ -1218,7 +1219,7 @@ impl Composer for EmailCodeProvider {
                 return Ok(None);
             }
             Ok(None) => {}
-            Err(_) => return Err(MailError::unavailable("directory")),
+            Err(e) => return Err(MailError::from_store(e.fault())),
         }
         if !p.counted {
             if let Err(reason) = self.allowance(&p, now)? {

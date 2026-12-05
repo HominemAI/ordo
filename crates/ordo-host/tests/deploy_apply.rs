@@ -575,6 +575,41 @@ async fn the_lock_is_held_while_an_apply_is_running() {
     assert!(third.is_some(), "a released lock is a free lock");
 }
 
+/// **A full pool at the lock is the pool's typed error** (AGENTS.md rule 9),
+/// so each caller answers it by its class: busy, not "somebody else is
+/// applying" and not a sentence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_at_the_lock_is_a_busy_pool_error() {
+    let pg = Pg::scoped("ordo_dapply_lock_busy");
+    Fixture::load()
+        .expect("fixture")
+        .reset(&pg)
+        .expect("seeded");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: pg.db.clone(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let held = pool.begin().await.expect("the one connection");
+    let e = apply_op::ChangeLock::take(&pool)
+        .await
+        .err()
+        .expect("no connection to take it on");
+    assert!(e.is_busy(), "{e}");
+    assert_eq!(e.class(), ordo_fault::FaultClass::Busy);
+    drop(held);
+    assert!(
+        apply_op::ChangeLock::take(&pool)
+            .await
+            .expect("take")
+            .is_some(),
+        "free once the connection is back"
+    );
+}
+
 // ── the refusal classes ──────────────────────────────────────────────────
 
 /// A program the load gate would refuse over this database comes back as

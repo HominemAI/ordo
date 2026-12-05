@@ -123,7 +123,7 @@ pub async fn report(
         .await
     {
         Ok(r) => r,
-        Err(e) if e.is_missing_table() || e.to_string().contains("gate") => return Ok(0),
+        Err(e) if e.is_missing_table() || e.is_missing_column() => return Ok(0),
         Err(e) => return Err(e),
     };
     let Some(id) = open

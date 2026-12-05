@@ -4037,7 +4037,8 @@ async fn take_lock(pool: &Pool) -> Result<crate::change_lock::ChangeLock, Evolve
     match crate::change_lock::ChangeLock::take(pool).await {
         Ok(Some(l)) => Ok(l),
         Ok(None) => Err(EvolveRefusal::Busy),
-        Err(e) => Err(EvolveRefusal::Store(e)),
+        // The pool's typed error, answered by its class.
+        Err(e) => Err(EvolveRefusal::from(e)),
     }
 }
 

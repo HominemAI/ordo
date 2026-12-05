@@ -156,3 +156,48 @@ fn no_store_error_is_dropped_on_the_way_to_the_answer() {
         wrong.join("\n")
     );
 }
+
+/// A factor or ceremony store read behind a reauth handle is answered as the
+/// store's failure, never as the one refusal (`refused()`, a 401 "wrong
+/// factor"). Both files once turned a store error into a refusal word: a
+/// database outage read as a wrong code.
+#[test]
+fn no_factor_store_error_is_answered_as_a_refusal() {
+    let dropped_map = needle(&["map_err(|", "_|"]);
+    let store_word = needle(&["store-", "unavailable\""]);
+    let as_refusal = [
+        needle(&["Refused(", "\""]),
+        needle(&["Handle(", "\""]),
+        needle(&["Err(", "\""]),
+        // A closure that hands back the bare word, the error dropped.
+        needle(&["| \"", "second-factor-store"]),
+        needle(&["| \"", "ceremony-store"]),
+    ];
+    let mut wrong = Vec::new();
+    let mut seen = 0;
+    for (p, body) in sources() {
+        let n = name(&p);
+        if n != "second_step.rs" && n != "factors.rs" {
+            continue;
+        }
+        seen += 1;
+        for (i, line) in body.lines().enumerate() {
+            let at = format!("{n}:{}: {}", i + 1, line.trim());
+            // The one error dropped here is a handle's body that does not
+            // parse, which is the caller's, not a store's.
+            if line.contains(&dropped_map) && !line.contains("serde_json::from_str") {
+                wrong.push(at.clone());
+            }
+            if line.contains(&store_word) && as_refusal.iter().any(|r| line.contains(r.as_str())) {
+                wrong.push(at);
+            }
+        }
+    }
+    assert_eq!(seen, 2, "the scan is reading the wrong tree");
+    assert!(
+        wrong.is_empty(),
+        "a store error behind a reauth handle is answered as a refusal. Keep \
+         it, convert it into a `StoreFailure`, and answer that:\n{}",
+        wrong.join("\n")
+    );
+}

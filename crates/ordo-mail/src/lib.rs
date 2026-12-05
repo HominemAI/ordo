@@ -337,6 +337,24 @@ impl MailError {
         }
     }
 
+    /// A store a composer reads (a code's row, the directory) that did not
+    /// answer, by the fault's own class: busy is [`MailError::Busy`], and
+    /// anything else is retried as unavailable. The fault is kept as the
+    /// cause; it carries only what its store judged safe to keep.
+    pub fn from_store(f: ordo_fault::StoreFault) -> MailError {
+        if f.is_busy() {
+            MailError::Busy {
+                source: Some(Arc::new(f)),
+            }
+        } else {
+            MailError::Unavailable {
+                detail: f.reason().to_string(),
+                code: None,
+                source: Some(Arc::new(f)),
+            }
+        }
+    }
+
     /// What a caller can do about this, in the one type every service
     /// shares. The outbox, the sign-in edge and the store mapping all read
     /// this and nothing else.
@@ -1607,6 +1625,21 @@ pub fn claim_sql(now: u64, lease: u64) -> String {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_store_fault_keeps_its_class_and_its_cause() {
+        use std::error::Error;
+        let busy = MailError::from_store(ordo_fault::StoreFault::of_class(
+            FaultClass::Busy,
+            "the code store",
+        ));
+        assert!(busy.is_busy() && busy.retryable());
+        assert!(busy.source().is_some(), "the fault is the cause");
+        let broken = MailError::from_store(ordo_fault::StoreFault::unavailable("directory"));
+        assert!(!broken.is_busy() && broken.is_deferred() && broken.retryable());
+        assert_eq!(broken.to_string(), "unavailable: directory");
+        assert!(broken.source().is_some(), "the fault is the cause");
+    }
 
     #[test]
     fn a_mail_error_classifies_by_its_type_and_keeps_its_cause() {

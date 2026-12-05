@@ -1783,7 +1783,9 @@ fn refusal_to_error(refusal: ProvisionRefusal) -> ExecError {
                  was created, and the identical call lands in a moment",
             )
         }
-        ProvisionRefusal::Target(_) => ExecError::new(
+        // By the pool error's class: a full pool is `server_busy`.
+        ProvisionRefusal::Target(e) => ExecError::of_fault(
+            e.class(),
             ErrorCode::SpaceUnavailable,
             "the tenant's database could not be prepared, and the identical call lands once \
              it is reachable",

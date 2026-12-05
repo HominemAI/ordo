@@ -447,7 +447,13 @@ impl MemberOps {
         if let Some(dir) = &self.directory {
             let known = dir
                 .principal(&PrincipalId(principal.to_string()))
-                .map_err(|_| ExecError::internal("the directory could not be read"))?;
+                .map_err(|e| {
+                    ExecError::of_fault(
+                        e.0.class(),
+                        ErrorCode::SpaceUnavailable,
+                        "the directory could not be read",
+                    )
+                })?;
             if known.is_none() {
                 return Err(ExecError::new(
                     ErrorCode::NotFound,

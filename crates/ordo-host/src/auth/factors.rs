@@ -17,6 +17,7 @@ use ordo_identity::second_step::DeploymentMode;
 use ordo_identity::{Timestamp, TokenClaims};
 use serde_json::{json, Value};
 
+use super::second_step::Proof;
 use super::{refused, step_up_claims, unconfigured, AuthState, SharedAuth, StoreFailure};
 use crate::second_factors::{ConfirmError, KeyEnrolError, SecondFactors};
 
@@ -172,18 +173,24 @@ pub(super) async fn prove_change(
         let proof = super::second_step::redeem_reauth(&auth2, &headers2, &who, now)?;
         let holds = sf
             .holds_any(&who)
-            .map_err(|_| "second-factor-store-unavailable")?;
+            .map_err(|e| Proof::Store("second-factor-store-unavailable", StoreFailure::from(e)))?;
         if holds && !proof.second_step_done {
-            return Err("second-step-required");
+            return Err(Proof::Refused("second-step-required"));
         }
         Ok(())
     })
     .await;
     match done {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(reason)) => {
+        Ok(Err(Proof::Refused(reason))) => {
             auth.record_refusal(op, reason, now);
             Err(Box::new(refused()))
+        }
+        // A store that cannot be read is the store's answer, busy or
+        // unavailable, never a wrong handle (rule 9).
+        Ok(Err(Proof::Store(reason, failure))) => {
+            auth.record_refusal(op, reason, now);
+            Err(Box::new(failure.into_response()))
         }
         Err(_) => {
             auth.record_refusal(op, "ceremony-task-failed", now);

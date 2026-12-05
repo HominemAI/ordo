@@ -295,7 +295,13 @@ impl IdentityOps {
         if let Some(dir) = &self.directory {
             let known = dir
                 .principal(&PrincipalId(principal.to_string()))
-                .map_err(|_| ExecError::internal("the directory could not be read"))?;
+                .map_err(|e| {
+                    ExecError::of_fault(
+                        e.0.class(),
+                        ErrorCode::SpaceUnavailable,
+                        "the directory could not be read",
+                    )
+                })?;
             if known.is_none() {
                 return Err(ExecError::new(
                     ErrorCode::NotFound,
@@ -406,7 +412,13 @@ impl IdentityOps {
         })
         .await
         .map_err(|_| ExecError::internal("the recovery task failed"))?
-        .map_err(|_| ExecError::new(ErrorCode::SpaceUnavailable, "the case could not be read"))?;
+        .map_err(|e| {
+            ExecError::of_fault(
+                e.class(),
+                ErrorCode::SpaceUnavailable,
+                "the case could not be read",
+            )
+        })?;
         if !moved {
             return Err(refused(
                 "that case does not exist or has already completed. A completed recovery is \
@@ -570,8 +582,12 @@ impl IdentityOps {
         if let Some(case_id) = text(bound, "case") {
             let case = recovery
                 .case(case_id)
-                .map_err(|_| {
-                    ExecError::new(ErrorCode::SpaceUnavailable, "the case could not be read")
+                .map_err(|e| {
+                    ExecError::of_fault(
+                        e.class(),
+                        ErrorCode::SpaceUnavailable,
+                        "the case could not be read",
+                    )
                 })?
                 .filter(|c| c.principal == principal && c.space == space && c.path == Path::Tenant)
                 .ok_or_else(|| refused("that case is not one of this tenant's"))?;
@@ -824,7 +840,13 @@ impl IdentityOps {
         }
         let case = recovery
             .case(&case_id)
-            .map_err(|_| ExecError::new(ErrorCode::SpaceUnavailable, "the case could not be read"))?
+            .map_err(|e| {
+                ExecError::of_fault(
+                    e.class(),
+                    ErrorCode::SpaceUnavailable,
+                    "the case could not be read",
+                )
+            })?
             .filter(|c| c.principal == principal && c.space == space && c.path == Path::Tenant)
             .ok_or_else(|| refused("that case is not one of this tenant's for that member"))?;
         let (id, by) = (case.id.clone(), caller.to_string());
@@ -974,8 +996,12 @@ impl IdentityOps {
                 let closed = tokio::task::spawn_blocking(move || r3.close_succession(&c3))
                     .await
                     .map_err(|_| ExecError::internal("the recovery task failed"))?
-                    .map_err(|_| {
-                        ExecError::new(ErrorCode::SpaceUnavailable, "the case could not be closed")
+                    .map_err(|e| {
+                        ExecError::of_fault(
+                            e.class(),
+                            ErrorCode::SpaceUnavailable,
+                            "the case could not be closed",
+                        )
                     })?;
                 let mut ended = crate::recovery::Ended {
                     on: end_grants,
@@ -1236,7 +1262,13 @@ impl IdentityOps {
         })
         .await
         .map_err(|_| ExecError::internal("the recovery task failed"))?
-        .map_err(|_| ExecError::new(ErrorCode::SpaceUnavailable, "the cases could not be read"))?;
+        .map_err(|e| {
+            ExecError::of_fault(
+                e.class(),
+                ErrorCode::SpaceUnavailable,
+                "the cases could not be read",
+            )
+        })?;
         Ok(ExecResult {
             position: None,
             rows,

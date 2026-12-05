@@ -329,7 +329,7 @@ impl CatchUp {
         let lock = match ChangeLock::take(&self.control).await {
             Ok(Some(l)) => l,
             Ok(None) => return Caught::Busy,
-            Err(e) => return Caught::Waiting(e),
+            Err(e) => return Caught::Waiting(format!("taking the apply lock: {e}")),
         };
         // An apply that landed while this waited for the lock changed what
         // is being served. What was compiled is no longer the target.
@@ -753,7 +753,8 @@ impl CatchUp {
             Err(e) => {
                 out.transient = true;
                 for t in behind {
-                    out.held.push((t.label, e.clone()));
+                    out.held
+                        .push((t.label, format!("taking the apply lock: {e}")));
                 }
                 return Batch::Next;
             }

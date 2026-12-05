@@ -84,6 +84,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::schema_apply::{self as sa, Choices, Program};
+pub use crate::step_context::StepContext;
 use crate::versions::{Artifact, VersionRefusal, Versions};
 
 /// The receipt's format. A release that changes what a receipt holds moves
@@ -2219,28 +2220,6 @@ impl StepRun {
     }
 }
 
-/// What a step runs its backfills with (10b).
-#[derive(Clone, Default)]
-pub struct StepContext {
-    pub settings: crate::backfill::BackfillSettings,
-    /// Runs backfill functions (B6). `None` refuses a function fill.
-    pub functions: Option<std::sync::Arc<dyn crate::backfill::BackfillFunctions>>,
-    /// Key custody, for a step that seals a field (increment 13). `None`
-    /// refuses the seal, naming why.
-    pub keys: Option<std::sync::Arc<dyn ordo_crypto::KeyProvider>>,
-    /// The tenant and the pin epoch it will be pinned under once the step
-    /// ends (`ordo evolve --tenant`). A seal's end raises the tenant's pin
-    /// fence to it in the transaction that drops the plaintext, so a node
-    /// still on the version before writes nothing more there until it
-    /// reads the new pin (increment 13 under live writes).
-    pub fence: Option<(String, i64)>,
-    /// The other tenants on the same database, each with the pin epoch it
-    /// is moved under next: a seal on a database several tenants share
-    /// raises every one's fence in the end's transaction (increment 11b
-    /// part 2).
-    pub fences: Vec<(String, i64)>,
-}
-
 /// The database's recorded version.
 async fn recorded(target: &Pool) -> Result<Option<String>, EvolveRefusal> {
     match ordo_exec::spacedb::recorded_version(target).await {
@@ -4058,7 +4037,8 @@ async fn take_lock(pool: &Pool) -> Result<crate::change_lock::ChangeLock, Evolve
     match crate::change_lock::ChangeLock::take(pool).await {
         Ok(Some(l)) => Ok(l),
         Ok(None) => Err(EvolveRefusal::Busy),
-        Err(e) => Err(EvolveRefusal::Store(e)),
+        // The pool's typed error, answered by its class.
+        Err(e) => Err(EvolveRefusal::from(e)),
     }
 }
 

@@ -5,12 +5,22 @@ arrows whose removal shrinks the largest one most (greedy).
   python3 scripts/dep-graph/graph.py . /tmp/dep-graph
   python3 scripts/dep-graph/cycles.py /tmp/dep-graph/graph.json
 
+  python3 scripts/dep-graph/cycles.py /tmp/dep-graph/graph.json --max 4
+
 Prints "largest cycle N" first. Measured 2026-12-04: 67 before the cuts
 of docs/plan-host-split.md item 14, 4 after.
+
+--max N: the ratchet (scripts/dep-graph/check.sh). Exits 1, naming the
+cycle's files, when the largest cycle is larger than N.
 """
 import json,sys
 sys.setrecursionlimit(10000)
-g=json.load(open(sys.argv[1]))
+args=sys.argv[1:]
+MAX=None
+if '--max' in args:
+    i=args.index('--max')
+    MAX=int(args[i+1]); del args[i:i+2]
+g=json.load(open(args[0]))
 E={a:set(b) for a,b in g['edges'].items()}
 H='crates/ordo-host/src/'
 nodes=[n for n in g['per_file'] if n.startswith(H)]
@@ -35,6 +45,12 @@ def sccs(nodes,E):
 def big(E):
     return max(sccs(nodes,E),key=len)
 b=big(E); print('host files',len(nodes),'largest cycle',len(b))
+if MAX is not None and len(b)>MAX:
+    for f in sorted(b): print('  '+f)
+    print(f'the largest dependency cycle in ordo-host is {len(b)} files, over the limit of {MAX}: '
+          'a feature file names a wiring or router file; move what it needs to a leaf '
+          '(docs/plan-host-split.md, item 14)')
+    sys.exit(1)
 bs=set(b)
 inner=[(a,w) for a in b for w in E.get(a,()) if w in bs]
 print('edges inside',len(inner))

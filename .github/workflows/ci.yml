@@ -2,12 +2,14 @@ name: CI
 
 # When this runs (owner rulings 2026-11-01 and 2026-12-02):
 #
-# - A pull request into `bleeding` and a push to `bleeding` run what the
-#   change reaches: the pull request against its merge-base, the push
-#   against the previous `bleeding` head. The `changes` job works it out
+# - A pull request into `bleeding` runs what the change reaches, against
+#   its merge-base. The `changes` job works it out
 #   (scripts/ci-affected.mjs). A job it does not reach still runs, says
 #   "Not reached by this change" and passes, so every check name exists on
 #   every run.
+# - A push to `bleeding` runs the whole Rust suite on the merged result,
+#   and is never cancelled (2026-12-05). Clients, examples and e2e go by
+#   what the push reaches, against the previous `bleeding` head.
 # - A push that changes only docs (`paths-ignore` below) starts nothing.
 # - A pull request to `main` runs everything. Every job here is a required
 #   check, and `main` moves only through such a pull request.
@@ -59,12 +61,23 @@ env:
   # is a bug report nobody can act on.
   RUST_BACKTRACE: '1'
 
-# A superseded run holds a runner and a Postgres container for a full
-# compile. Runs on `main` (the nightly one) are never cancelled: that run's
-# result is the one that gets recorded.
+# Only a pull request's runs cancel each other (2026-12-05). A superseded
+# pull request run holds a runner and a Postgres container for a full
+# compile, and the newer run tests the whole branch again.
+#
+# A push to `bleeding` is never cancelled: a cancelled push's change was
+# never tested after the merge (160 of 289 pushes on 2026-12-04). With
+# cancel-in-progress false GitHub keeps one run going and one pending per
+# group, and a newer pending run replaces an older one; the newer push holds
+# the older one's commits and runs the whole Rust suite, so nothing is lost.
+# Runs on `main` (the nightly one), manual and called runs are never
+# cancelled either.
+#
+# Pull request runs and push runs never share a group: a pull request's
+# github.ref is refs/pull/<n>/merge, a push's is refs/heads/bleeding.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -73,8 +86,9 @@ permissions:
 
 jobs:
   # What this run must cover (scripts/ci-affected.mjs). Everything, except
-  # on a push to `bleeding`. Every job below needs it, and runs its steps
-  # only when the change reaches it.
+  # on a pull request into `bleeding` and the non-Rust jobs of a push to
+  # it. Every job below needs it, and runs its steps only when the change
+  # reaches it.
   changes:
     name: changes (ci)
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
@@ -111,6 +125,11 @@ jobs:
       # up; the cycles of a unit being split only shrink. Compiles nothing.
       - name: Layers
         run: node --test scripts/layers.test.mjs && node scripts/layers.mjs
+      # The largest dependency cycle among ordo-host's source files only
+      # shrinks (docs/plan-host-split.md, item 14). Reads text, compiles
+      # nothing, a few seconds.
+      - name: Host dependency cycle
+        run: bash scripts/dep-graph/check.sh
       - name: What this change reaches
         id: affected
         env:
@@ -130,8 +149,8 @@ jobs:
   # it, so a broken unit test fails in minutes, before the slow tiers
   # spend their time.
   #
-  # On a push to `bleeding` it tests only what the change reaches, as the
-  # other tiers do.
+  # On a pull request into `bleeding` it tests only what the change
+  # reaches, as the other tiers do. A push to `bleeding` tests every crate.
   #
   # `!cancelled()` and the first step: a job skipped because `changes`
   # failed would count as a passed required check.

@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-// Which CI jobs a change reaches (owner rulings 2026-11-01 and 2026-12-02).
+// Which CI jobs a change reaches (owner rulings 2026-11-01, 2026-12-02 and
+// 2026-12-05).
 //
-// A push to `bleeding` and a pull request into `bleeding` run only what
-// their change reaches. A pull request to `main`, the nightly run on `main`
+// A pull request into `bleeding` runs only what its change reaches. A push
+// to `bleeding` runs the whole Rust suite, and the other suites by reach
+// (the tiers below). A pull request to `main`, the nightly run on `main`
 // and a manual run run everything. So does a push or pull request whose
-// commits carry the trailer line `ci: full`. The e2e tiers are below.
+// commits carry the trailer line `ci: full`.
 //
 //   node scripts/ci-affected.mjs                  in CI (reads the env below)
 //   node scripts/ci-affected.mjs --files list.txt one changed path per line
@@ -20,7 +22,8 @@
 //
 // 1. Cargo.lock, the root Cargo.toml, rust-toolchain, .github/, .cargo/
 //    config, .config/nextest.toml, .config/ci-test-map.json, docker/,
-//    scripts/ci-* and any path it does not know: run everything.
+//    scripts/ci-*, scripts/dep-graph/ and any path it does not know: run
+//    everything.
 // 2. A path in a workspace crate (from `cargo metadata`): that crate's
 //    tests. Outside tests/, benches/, examples/ and e2e/ it is the crate's
 //    code, so every crate that depends on it runs too, transitively.
@@ -64,9 +67,14 @@
 //   its merge-base with the base branch. No perf, no e2e (`e2e=none`), and
 //   none of the ordo-host tests that boot a whole example app (`e2e_tier`
 //   in .config/ci-test-map.json: left out of test_filter).
-// - A push to `bleeding`: what the push reaches. Of the e2e suites, only
-//   the notes evolution path (upgrade, v2, evolve, v3) runs, when the push
-//   reaches the notes e2e (`e2e=evolution`).
+// - A push to `bleeding` (2026-12-05): the whole Rust suite on the merged
+//   result. Every crate, every ordo-host test program (no `test_filter`),
+//   the upgrade and authz jobs (pushNet). A narrowed push run that a newer
+//   push cancelled left its change untested after the merge: on 2026-12-04,
+//   160 of 289 pushes. The rest goes by reach as before: no perf, clients
+//   and examples by reach, and of the e2e suites only the notes evolution
+//   path (upgrade, v2, evolve, v3), when the push reaches the notes e2e
+//   (`e2e=evolution`).
 // - A pull request into `main`, nightly, a manual run: everything, perf and
 //   every e2e suite (`e2e=full`).
 // - `ci: full` in any commit of a push or pull request: everything.
@@ -108,6 +116,8 @@ const RUN_EVERYTHING = [
   /^\.config\/ci-host-timings\.json$/,
   /^docker\//,
   /^scripts\/ci-/,
+  // The dependency graph tool and its cycle ratchet (scripts/dep-graph/check.sh).
+  /^scripts\/dep-graph\//,
   // The Postgres the suites and e2e stacks start when CI gives none.
   /^scripts\/conformance-pg\.sh$/,
 ];
@@ -576,6 +586,30 @@ export function withoutE2eTier(filter, bins) {
   return filter ? `(${filter}) & not (${off})` : `not (${off})`;
 }
 
+/**
+ * A push to `bleeding` (2026-12-05): the whole Rust suite, whatever the
+ * push reaches. Every crate whole, so no `test_filter`, and the upgrade and
+ * authz jobs, which run ordo-host test programs of their own. Clients,
+ * examples, the audit and the e2e flags stay as the reach set them. `full`
+ * stays false: it is not a run of everything (no perf, e2e by reach).
+ *
+ * A push of PUSH_PATHS_IGNORE alone starts no run, so it runs nothing. Any
+ * other push runs the whole suite even when it reaches no crate: its run
+ * may have replaced a pending run of an earlier push, whose change it holds.
+ */
+export function pushNet(r, packages) {
+  if (r.full) return r;
+  return {
+    ...r,
+    rustAll: true,
+    reason: `${r.reason}; a push to bleeding runs the whole Rust suite (2026-12-05)`,
+    crates: new Set(packages.map((p) => p.name)),
+    scope: new Map(),
+    upgrade: true,
+    authz: true,
+  };
+}
+
 /** The workflow outputs. Lists are space-padded so `contains` matches whole names. */
 export function outputs(r) {
   const list = (s) => (s.size ? ` ${[...s].sort().join(' ')} ` : '');
@@ -586,19 +620,22 @@ export function outputs(r) {
     r = { ...r };
     for (const k of E2E_FLAGS) if (tier === 'none' || k !== 'notesE2e') r[k] = false;
   }
+  // Every Rust test: a run of everything, or a push to bleeding (pushNet).
+  const rust = r.full || r.rustAll;
   // Crates whose code did not change: their doc tests stay out.
-  const testsOnly = r.full ? new Set() : new Set([...r.crates].filter((c) => r.scope?.get(c) && !r.scope.get(c).unit));
+  const testsOnly = rust ? new Set() : new Set([...r.crates].filter((c) => r.scope?.get(c) && !r.scope.get(c).unit));
+  const filter = rust ? '' : testFilter(r);
   return {
     full: b(r.full),
     perf: b(r.perf),
     reason: r.reason,
-    crates: r.full ? 'all' : list(r.crates),
-    test_filter: tier === 'none' ? withoutE2eTier(testFilter(r), r.e2eTierTests) : testFilter(r),
+    crates: rust ? 'all' : list(r.crates),
+    test_filter: tier === 'none' ? withoutE2eTier(filter, r.e2eTierTests) : filter,
     tests_only: list(testsOnly),
-    unit: b(r.full || r.crates.size > 0),
-    rest: b(r.full || r.crates.size > 0),
-    host: b(r.full || r.crates.has('ordo-host')),
-    s3: b(r.full || r.crates.has('ordo-blob')),
+    unit: b(rust || r.crates.size > 0),
+    rest: b(rust || r.crates.size > 0),
+    host: b(rust || r.crates.has('ordo-host')),
+    s3: b(rust || r.crates.has('ordo-blob')),
     upgrade: b(r.upgrade),
     clients: list(r.clients),
     examples: list(r.examples),
@@ -762,12 +799,14 @@ function decide(argv, env) {
   const tier = (ciFull) => e2eTier({ event: env.EVENT, baseRef: env.BASE_REF, ciFull });
   // The whole-app ordo-host tests the `none` tier leaves out (outputs).
   const e2eTierTests = hostMapAt(fileURLToPath(new URL('../', import.meta.url)))?.e2e_tier ?? [];
-  const tiered = (r, ciFull = false) => Object.assign(r, { e2e: tier(ciFull), e2eTierTests });
+  let packages = [];
+  // A push to bleeding runs the whole Rust suite (pushNet).
+  const net = (r) => (env.EVENT === 'push' ? pushNet(r, packages) : r);
+  const tiered = (r, ciFull = false) => Object.assign(net(r), { e2e: tier(ciFull), e2eTierTests });
   if (!local && env.EVENT !== 'push' && !intoBleeding) {
     // Needs neither git history nor cargo.
     return tiered(everything(`a ${env.EVENT || 'local'} run runs everything`, [], { perf: true }));
   }
-  let packages;
   try {
     packages = workspacePackages();
   } catch (e) {

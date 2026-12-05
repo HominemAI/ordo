@@ -366,7 +366,7 @@ pub fn engine_from_directory_served(
     delegating: &delegable::DelegablePolicy,
     template: &access_template::AccessTemplate,
 ) -> Result<ordo_identity::AccessEngine, String> {
-    use ordo_identity::principal::{AccessProfile, PrincipalId, Role, SpaceId};
+    use ordo_identity::principal::{AccessProfile, SpaceId};
 
     let mut engine = ordo_identity::AccessEngine::new();
     // A provider's two-step claim counts where the app developer and the
@@ -375,8 +375,53 @@ pub fn engine_from_directory_served(
     if let Some(acceptance) = presence::upstream() {
         engine.accept_upstream(acceptance);
     }
-    let mut spaces: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut profile = AccessProfile::new();
+    let spaces = member_spaces(&mut engine, rows);
+
+    let specs = served_specs(f, served, &mut engine);
+    profile = grant_program_ops(&mut engine, profile, &specs, template);
+
+    profile = grant_functions(f, served, template, profile);
+
+    profile = grant_blob_read(&mut engine, profile);
+
+    profile = grant_deployment_surfaces(&mut engine, profile);
+
+    profile = grant_platform_ops(&mut engine, profile, tenant, policy, pausing, template);
+    // A profile per space the directory named. A
+    // space with no `members` row gets none, and is right to: there is
+    // nobody in it for a profile to grant anything to, and installing one
+    // anyway would make a space that does not exist indistinguishable from
+    // one that does to everything downstream of the engine.
+    //
+    // Each space gets the deployment's profile with its own lines laid over
+    // it, and its own group links: what one tenant changed is read from that
+    // tenant's rows and installed in that tenant alone.
+    profile_ops::install_groups(&mut engine, tenant);
+    let program: std::collections::BTreeSet<String> =
+        specs.iter().map(|(s, _)| s.name.clone()).collect();
+    for space in &spaces {
+        let own = profile_ops::tenant_profile(&engine, &profile, space, tenant, &program);
+        engine.set_profile(&SpaceId(space.clone()), own);
+    }
+    // What a delegated token may never call: every delete the app developer
+    // did not open, and every platform write (`delegable`'s module doc).
+    let specs: Vec<OpSpec> = specs.into_iter().map(|(s, _)| s).collect();
+    delegable::close(&mut engine, &specs, &platform_ops::specs(), delegating);
+    // Platform ops and functions mean the same in every version.
+    engine.share_unversioned(&program);
+    Ok(engine)
+}
+
+/// Every member row, installed in the engine: who is in which space, at
+/// which role, and whether suspended. Answers the spaces the rows named.
+fn member_spaces(
+    engine: &mut ordo_identity::AccessEngine,
+    rows: &[Vec<Option<String>>],
+) -> std::collections::BTreeSet<String> {
+    use ordo_identity::principal::{PrincipalId, Role, SpaceId};
+
+    let mut spaces: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for r in rows {
         let (Some(space), Some(id), role) = (r[0].clone(), r[1].clone(), r[2].clone()) else {
             continue;
@@ -444,7 +489,16 @@ pub fn engine_from_directory_served(
         }
         spaces.insert(space);
     }
+    spaces
+}
 
+/// Each op once, from the first served version that declares it, and each
+/// served version's ops deployed as it declares them.
+fn served_specs<'f>(
+    f: &'f Fixture,
+    served: &'f Served,
+    engine: &mut ordo_identity::AccessEngine,
+) -> Vec<(OpSpec, &'f Fixture)> {
     // Profile: reads for every role, writes for editor and up. Deliberately
     // explicit per role — `Role::level` is a level, not a hierarchy, so
     // there is no inheritance to lean on.
@@ -471,7 +525,17 @@ pub fn engine_from_directory_served(
             }
         }
     }
-    for (s, declared_by) in &specs {
+    specs
+}
+
+/// The program's ops: each one's default roles and its pin.
+fn grant_program_ops(
+    engine: &mut ordo_identity::AccessEngine,
+    mut profile: ordo_identity::principal::AccessProfile,
+    specs: &[(OpSpec, &Fixture)],
+    template: &access_template::AccessTemplate,
+) -> ordo_identity::principal::AccessProfile {
+    for (s, declared_by) in specs {
         let writes = !matches!(s.kind, OpKind::Read);
         // std ops are **registry-present, exposure opt-in**
         // (`std-library.md` §5 rules 2 and 3): deriving an op and exposing
@@ -496,6 +560,17 @@ pub fn engine_from_directory_served(
             engine.deploy_op(&s.name, pin);
         }
     }
+    profile
+}
+
+/// Backend functions, `by member` or as the template names them.
+fn grant_functions(
+    f: &Fixture,
+    served: &Served,
+    template: &access_template::AccessTemplate,
+    mut profile: ordo_identity::principal::AccessProfile,
+) -> ordo_identity::principal::AccessProfile {
+    use ordo_identity::principal::Role;
 
     // **Backend functions**, `by member`: every role in the tenant may call
     // one, and a guest, who holds no role, may not
@@ -521,6 +596,15 @@ pub fn engine_from_directory_served(
             profile = profile.allow(role, name);
         }
     }
+    profile
+}
+
+/// The blob door's read gate, for manager and owner.
+fn grant_blob_read(
+    engine: &mut ordo_identity::AccessEngine,
+    mut profile: ordo_identity::principal::AccessProfile,
+) -> ordo_identity::principal::AccessProfile {
+    use ordo_identity::principal::Role;
 
     // The deployment's own surfaces. Not registered ops — reserved names in
     // the same namespace, so who may see the deployment's internals is
@@ -573,6 +657,15 @@ pub fn engine_from_directory_served(
             },
         );
     }
+    profile
+}
+
+/// The deployment's own surfaces, for the owner.
+fn grant_deployment_surfaces(
+    engine: &mut ordo_identity::AccessEngine,
+    mut profile: ordo_identity::principal::AccessProfile,
+) -> ordo_identity::principal::AccessProfile {
+    use ordo_identity::principal::Role;
 
     // **`SECEVENTS_OP` is in this list and is not like the others.**
     //
@@ -638,6 +731,19 @@ pub fn engine_from_directory_served(
             },
         );
     }
+    profile
+}
+
+/// The platform ops: their roles, presence, delegation and pins.
+fn grant_platform_ops(
+    engine: &mut ordo_identity::AccessEngine,
+    mut profile: ordo_identity::principal::AccessProfile,
+    tenant: &profile_ops::TenantAccess,
+    policy: &presence::PresencePolicy,
+    pausing: &pause::PausePolicy,
+    template: &access_template::AccessTemplate,
+) -> ordo_identity::principal::AccessProfile {
+    use ordo_identity::principal::Role;
 
     // 8r: the platform ops. Two rules, and both are argued in
     // `platform_ops`'s module doc.
@@ -668,21 +774,7 @@ pub fn engine_from_directory_served(
         // belongs to viewers too. It is handled here and skips the role
         // list and the step-up below, which are for ops that act on a space.
         if platform_ops::person_scoped(&spec.name) {
-            for role in [Role::Viewer, Role::Editor, Role::Manager, Role::Owner] {
-                profile = profile.allow(role, &spec.name);
-            }
-            engine.deploy_op(
-                &spec.name,
-                ordo_identity::OpPin {
-                    manifest_hash: ordo_identity::principal::ManifestHash::of(
-                        platform_ops::manifest(&spec).to_string().as_bytes(),
-                    ),
-                    unguarded: false,
-                    entities: Vec::new(),
-                    version: None,
-                    contract: false,
-                },
-            );
+            profile = grant_person_scoped(engine, profile, &spec);
             continue;
         }
         // **The exit ops are the owner's alone.** `platform_ops::owner_only`
@@ -736,77 +828,92 @@ pub fn engine_from_directory_served(
         for role in roles {
             profile = profile.allow(*role, &spec.name);
         }
-        // Presence, unless the app developer said this op does not need it
-        // (`ORDO_STEP_UP_EXEMPT_OPS`, owner 2026-09-29). The default is that
-        // every platform op does, so an op nobody named still asks.
-        // The consent ceremony asks for presence at the approval alone:
-        // reading a request, declining it, listing and revoking take
-        // nothing from anyone but the agent (11-4b).
-        let consent_free =
-            crate::consent::any_member(&spec.name) && !crate::consent::asks_presence(&spec.name);
-        if policy.requires(&spec.name, spec.kind) && !consent_free {
-            engine.require_step_up(&spec.name);
-        }
-        // A tenant's own touch, where the app developer exposed it (owner,
-        // 2026-11-05): after the per-op settings, before the level.
-        if !consent_free {
-            tenant_touches::install(&mut engine, &spec.name, spec.kind, policy, &tenant.touches);
-        }
-        // **Signed in means authenticated** (owner, 2026-10-22): a read asks
-        // for no touch unless the deployment is strict
-        // (`ORDO_PRESENCE_ON_READS`). The touch was also what kept a
-        // capability token off a platform read such as `callersOf`, so a read
-        // the app developer did not name in `ORDO_STEP_UP_EXEMPT_OPS` stays
-        // undelegable by saying so directly.
-        if spec.kind == OpKind::Read && !policy.exempts(&spec.name) {
-            engine.forbid_delegation(&spec.name);
-        }
-        // **A level that frees a change of its touch frees it for a person
-        // only** (`ORDO_SECURITY_LEVEL`, owner 2026-11-05). The touch is what
-        // kept a capability grant off a platform change, so a change the app
-        // developer did not name in `ORDO_STEP_UP_EXEMPT_OPS` stays closed to
-        // grants by saying so directly.
-        if spec.kind != OpKind::Read && !policy.exempts(&spec.name) {
-            engine.forbid_capability(&spec.name);
-        }
-        // Deployed with a pin like every other op. A platform op's manifest
-        // is the hand-written spec, so the hash is over that document; it
-        // touches no compiled entity, so the entity list is empty — the same
-        // honest empty shape the deployment's own surfaces pin above.
-        engine.deploy_op(
-            &spec.name,
-            ordo_identity::OpPin {
-                manifest_hash: ordo_identity::principal::ManifestHash::of(
-                    platform_ops::manifest(&spec).to_string().as_bytes(),
-                ),
-                unguarded: false,
-                entities: Vec::new(),
-                version: None,
-                contract: false,
-            },
-        );
+        guard_platform_op(engine, &spec, tenant, policy);
     }
-    // A profile per space the directory named. A
-    // space with no `members` row gets none, and is right to: there is
-    // nobody in it for a profile to grant anything to, and installing one
-    // anyway would make a space that does not exist indistinguishable from
-    // one that does to everything downstream of the engine.
-    //
-    // Each space gets the deployment's profile with its own lines laid over
-    // it, and its own group links: what one tenant changed is read from that
-    // tenant's rows and installed in that tenant alone.
-    profile_ops::install_groups(&mut engine, tenant);
-    let program: std::collections::BTreeSet<String> =
-        specs.iter().map(|(s, _)| s.name.clone()).collect();
-    for space in &spaces {
-        let own = profile_ops::tenant_profile(&engine, &profile, space, tenant, &program);
-        engine.set_profile(&SpaceId(space.clone()), own);
+    profile
+}
+
+/// A person's own platform op: every role, no presence.
+fn grant_person_scoped(
+    engine: &mut ordo_identity::AccessEngine,
+    mut profile: ordo_identity::principal::AccessProfile,
+    spec: &OpSpec,
+) -> ordo_identity::principal::AccessProfile {
+    use ordo_identity::principal::Role;
+
+    for role in [Role::Viewer, Role::Editor, Role::Manager, Role::Owner] {
+        profile = profile.allow(role, &spec.name);
     }
-    // What a delegated token may never call: every delete the app developer
-    // did not open, and every platform write (`delegable`'s module doc).
-    let specs: Vec<OpSpec> = specs.into_iter().map(|(s, _)| s).collect();
-    delegable::close(&mut engine, &specs, &platform_ops::specs(), delegating);
-    // Platform ops and functions mean the same in every version.
-    engine.share_unversioned(&program);
-    Ok(engine)
+    engine.deploy_op(
+        &spec.name,
+        ordo_identity::OpPin {
+            manifest_hash: ordo_identity::principal::ManifestHash::of(
+                platform_ops::manifest(spec).to_string().as_bytes(),
+            ),
+            unguarded: false,
+            entities: Vec::new(),
+            version: None,
+            contract: false,
+        },
+    );
+    profile
+}
+
+/// A platform op's presence, tenant touch, delegation and capability rules,
+/// and its pin.
+fn guard_platform_op(
+    engine: &mut ordo_identity::AccessEngine,
+    spec: &OpSpec,
+    tenant: &profile_ops::TenantAccess,
+    policy: &presence::PresencePolicy,
+) {
+    // Presence, unless the app developer said this op does not need it
+    // (`ORDO_STEP_UP_EXEMPT_OPS`, owner 2026-09-29). The default is that
+    // every platform op does, so an op nobody named still asks.
+    // The consent ceremony asks for presence at the approval alone:
+    // reading a request, declining it, listing and revoking take
+    // nothing from anyone but the agent (11-4b).
+    let consent_free =
+        crate::consent::any_member(&spec.name) && !crate::consent::asks_presence(&spec.name);
+    if policy.requires(&spec.name, spec.kind) && !consent_free {
+        engine.require_step_up(&spec.name);
+    }
+    // A tenant's own touch, where the app developer exposed it (owner,
+    // 2026-11-05): after the per-op settings, before the level.
+    if !consent_free {
+        tenant_touches::install(engine, &spec.name, spec.kind, policy, &tenant.touches);
+    }
+    // **Signed in means authenticated** (owner, 2026-10-22): a read asks
+    // for no touch unless the deployment is strict
+    // (`ORDO_PRESENCE_ON_READS`). The touch was also what kept a
+    // capability token off a platform read such as `callersOf`, so a read
+    // the app developer did not name in `ORDO_STEP_UP_EXEMPT_OPS` stays
+    // undelegable by saying so directly.
+    if spec.kind == OpKind::Read && !policy.exempts(&spec.name) {
+        engine.forbid_delegation(&spec.name);
+    }
+    // **A level that frees a change of its touch frees it for a person
+    // only** (`ORDO_SECURITY_LEVEL`, owner 2026-11-05). The touch is what
+    // kept a capability grant off a platform change, so a change the app
+    // developer did not name in `ORDO_STEP_UP_EXEMPT_OPS` stays closed to
+    // grants by saying so directly.
+    if spec.kind != OpKind::Read && !policy.exempts(&spec.name) {
+        engine.forbid_capability(&spec.name);
+    }
+    // Deployed with a pin like every other op. A platform op's manifest
+    // is the hand-written spec, so the hash is over that document; it
+    // touches no compiled entity, so the entity list is empty — the same
+    // honest empty shape the deployment's own surfaces pin above.
+    engine.deploy_op(
+        &spec.name,
+        ordo_identity::OpPin {
+            manifest_hash: ordo_identity::principal::ManifestHash::of(
+                platform_ops::manifest(spec).to_string().as_bytes(),
+            ),
+            unguarded: false,
+            entities: Vec::new(),
+            version: None,
+            contract: false,
+        },
+    );
 }

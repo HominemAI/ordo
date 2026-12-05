@@ -267,12 +267,14 @@
     "crates/ordo-host/src/peer_door.rs",
     "crates/ordo-host/src/peer_ops.rs",
     "crates/ordo-host/src/platform_ops.rs",
+    "crates/ordo-host/src/platform_ops/all_names.rs",
     "crates/ordo-host/src/platform_ops/dispatch.rs",
     "crates/ordo-host/src/platform_ops/executor.rs",
     "crates/ordo-host/src/platform_ops/gates.rs",
     "crates/ordo-host/src/platform_ops/handles.rs",
     "crates/ordo-host/src/platform_ops/kit.rs",
     "crates/ordo-host/src/platform_ops/manifest.rs",
+    "crates/ordo-host/src/platform_ops/names.rs",
     "crates/ordo-host/src/platform_ops/specs.rs",
     "crates/ordo-host/src/presence.rs",
     "crates/ordo-host/src/presence/upstream.rs",
@@ -335,6 +337,7 @@
     "crates/ordo-host/src/tenant_ops/tenant_forward.rs",
     "crates/ordo-host/src/tenant_ops/tenant_setup.rs",
     "crates/ordo-host/src/tenant_touches.rs",
+    "crates/ordo-host/src/tenant_touches/op_names.rs",
     "crates/ordo-host/src/tightened.rs",
     "crates/ordo-host/src/worker.rs",
     "crates/ordo-host/src/workers.rs",
@@ -3401,31 +3404,31 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_touches.rs",
+      "file": "crates/ordo-host/src/tenant_touches/op_names.rs",
       "expression": "std.deployment.tenantTouches",
       "symbol": "TOUCHES",
-      "id": "crates/ordo-host/src/tenant_touches.rs:operation-candidate:std.deployment.tenantTouches"
+      "id": "crates/ordo-host/src/tenant_touches/op_names.rs:operation-candidate:std.deployment.tenantTouches"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_touches.rs",
+      "file": "crates/ordo-host/src/tenant_touches/op_names.rs",
       "expression": "std.deployment.exposeTouch",
       "symbol": "EXPOSE",
-      "id": "crates/ordo-host/src/tenant_touches.rs:operation-candidate:std.deployment.exposeTouch"
+      "id": "crates/ordo-host/src/tenant_touches/op_names.rs:operation-candidate:std.deployment.exposeTouch"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_touches.rs",
+      "file": "crates/ordo-host/src/tenant_touches/op_names.rs",
       "expression": "std.space.touches",
       "symbol": "SPACE_TOUCHES",
-      "id": "crates/ordo-host/src/tenant_touches.rs:operation-candidate:std.space.touches"
+      "id": "crates/ordo-host/src/tenant_touches/op_names.rs:operation-candidate:std.space.touches"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/tenant_touches.rs",
+      "file": "crates/ordo-host/src/tenant_touches/op_names.rs",
       "expression": "std.space.setTouch",
       "symbol": "SET_TOUCH",
-      "id": "crates/ordo-host/src/tenant_touches.rs:operation-candidate:std.space.setTouch"
+      "id": "crates/ordo-host/src/tenant_touches/op_names.rs:operation-candidate:std.space.setTouch"
     },
     {
       "kind": "route-candidate",

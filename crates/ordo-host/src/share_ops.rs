@@ -208,10 +208,7 @@ pub struct ValidShare {
 
 /// Is `op` one of the platform's, by name or by registration?
 fn is_platform(op: &str) -> bool {
-    op.starts_with("std.space.")
-        || op.starts_with("std.person.")
-        || op.starts_with("std.deployment.")
-        || crate::platform_ops::is_platform_op(op)
+    crate::platform_ops::names::reserved_or_platform(op)
 }
 
 fn basis_of(pin: &OpPin) -> Basis {

@@ -142,12 +142,14 @@
 //! deliberately **not** an empty result: an empty answer for an op that
 //! does have callers is the lie-by-omission that kept 8r closed.
 
+pub mod all_names;
 mod dispatch;
 mod executor;
 mod gates;
 mod handles;
 mod kit;
 mod manifest;
+pub mod names;
 mod specs;
 
 pub use executor::PlatformExecutor;

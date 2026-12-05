@@ -695,8 +695,7 @@ impl Ceremony {
         if !engine.deployed().contains_key(op) {
             return Err("not an op of this app".into());
         }
-        let platform = crate::platform_ops::specs();
-        if platform.iter().any(|s| s.name == op) || op.starts_with("std.$") {
+        if crate::platform_ops::is_platform_op(op) || op.starts_with("std.$") {
             return Err("a platform op, which is never delegated".into());
         }
         if !engine.delegable(op) {

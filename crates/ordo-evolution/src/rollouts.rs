@@ -2671,79 +2671,14 @@ async fn lead(
     if r.state != RolloutState::Running {
         return Ok(());
     }
-
-    // Tenants made since it started, and any still off the target: a
-    // rollout reads its tenant set again each turn (§1.3).
-    pool.rows(&format!(
-        "INSERT INTO \"$rollout_tenants\" (\"rollout\", \"space\", \"ord\", \"state\", \"at\") \
-         SELECT {id}, s.\"$space\", \
-           (SELECT coalesce(max(\"ord\"), 0) FROM \"$rollout_tenants\" WHERE \"rollout\" = {id}) \
-             + row_number() OVER (ORDER BY s.\"$space\"), 'queued', {now} \
-         FROM \"$spaces\" s \
-         WHERE s.\"state\" IN ('provisioning', 'active', 'paused') \
-           AND s.\"version\" IS NOT NULL AND s.\"version\" <> {target} \
-           AND NOT EXISTS (SELECT 1 FROM \"$rollout_tenants\" t \
-             WHERE t.\"rollout\" = {id} AND t.\"space\" = s.\"$space\") {not_in_a_build}",
-        id = r.id,
-        target = sql_lit(&r.target),
-        not_in_a_build = crate::versions::NOT_IN_A_BUILD,
-    ))
-    .await?;
-
-    // Where each pending tenant is now: on the target already (a catch-up
-    // move, a new tenant), moved by a person on its own (a hotfix, Q3), or
-    // gone.
-    let rows = pool
-        .rows(&format!(
-            "SELECT t.\"space\", s.\"version\", s.\"state\", \
-               (SELECT p.\"cause\" || ' ' || p.\"actor\" || ' ' || p.\"to\" FROM \"$pins\" p \
-                 WHERE p.\"space\" = t.\"space\" AND p.\"seq\" > {pin_seq} \
-                 ORDER BY p.\"seq\" DESC LIMIT 1), \
-               (SELECT b.\"build\" FROM \"$tenant_build_members\" b \
-                 WHERE b.\"space\" = t.\"space\") \
-             FROM \"$rollout_tenants\" t \
-             LEFT JOIN \"$spaces\" s ON s.\"$space\" = t.\"space\" \
-             WHERE t.\"rollout\" = {id} AND t.\"space\" <> {step} \
-               AND t.\"state\" IN ('queued', 'waiting', 'moving', 'failed')",
-            pin_seq = r.pin_seq,
-            id = r.id,
-            step = sql_lit(DEPLOYMENT_STEP),
-        ))
-        .await?;
-    for row in rows {
-        let space = row.first().cloned().flatten().unwrap_or_default();
-        let version = row.get(1).cloned().flatten();
-        let state = row.get(2).cloned().flatten();
-        let last = row.get(3).cloned().flatten().unwrap_or_default();
-        let build = row.get(4).cloned().flatten();
-        let serving = matches!(state.as_deref(), Some("provisioning" | "active" | "paused"));
-        if let Some(build) = build {
-            // It joined a tenant build after the rollout started: the build
-            // moves it now (increment 16).
-            let why = format!("it is in tenant build `{build}`, which moves it");
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
-                .await?;
-            out.skipped.push((space, why));
-        } else if !serving {
-            let why = "it no longer serves (reaped or failed)".to_string();
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
-                .await?;
-            out.skipped.push((space, why));
-        } else if version.as_deref() == Some(r.target.as_str()) {
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Moved, "", now)
-                .await?;
-        } else if let Some(rest) = last.strip_prefix("pin ") {
-            let (who, to) = rest.rsplit_once(' ').unwrap_or((rest, ""));
-            let why = format!("moved on its own to {to} by {who}");
-            rollouts
-                .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
-                .await?;
-            out.skipped.push((space, why));
-        }
-    }
+    let turn = Turn {
+        ops,
+        pool,
+        rollouts,
+        now,
+    };
+    turn.queue_new_tenants(&r).await?;
+    turn.settle_pending(&r, out).await?;
 
     if r.deployment_space == DeploymentSpace::First {
         out.deployment_moved = rollouts.deployment_step(&r, &ops.home, ACTOR, now).await?;
@@ -2754,41 +2689,129 @@ async fn lead(
     // first stage has nothing left to move and has been healthy for
     // `rollout.canary_wait`.
     let mut r = r;
-    if r.gate == Gate::Pending {
+    if r.gate == Gate::Pending && !turn.judge_first_stage(&mut r, out).await? {
+        return Ok(());
+    }
+
+    let due = r.batches == 0
+        || r.strategy == Strategy::All
+        || now
+            >= r.last_batch_at
+                .saturating_add(r.batch_interval.max(0) as u64);
+    if due {
+        batch(ops, &r, now, out).await?;
+    }
+
+    if turn.pause_on_failures(&r, out).await? {
+        return Ok(());
+    }
+    turn.finish_when_done(&r, out).await
+}
+
+/// One turn of the leader over the open rollout: the deployment's ops
+/// and pool, the rollouts client, and the time of the turn.
+struct Turn<'a> {
+    ops: &'a DeploymentOps,
+    pool: &'a Pool,
+    rollouts: Rollouts<'a>,
+    now: u64,
+}
+
+impl Turn<'_> {
+    /// Tenants made since it started, and any still off the target: a
+    /// rollout reads its tenant set again each turn (§1.3).
+    async fn queue_new_tenants(&self, r: &Rollout) -> Result<(), RolloutRefusal> {
+        let (pool, now) = (self.pool, self.now);
+        pool.rows(&format!(
+            "INSERT INTO \"$rollout_tenants\" (\"rollout\", \"space\", \"ord\", \"state\", \"at\") \
+             SELECT {id}, s.\"$space\", \
+               (SELECT coalesce(max(\"ord\"), 0) FROM \"$rollout_tenants\" WHERE \"rollout\" = {id}) \
+                 + row_number() OVER (ORDER BY s.\"$space\"), 'queued', {now} \
+             FROM \"$spaces\" s \
+             WHERE s.\"state\" IN ('provisioning', 'active', 'paused') \
+               AND s.\"version\" IS NOT NULL AND s.\"version\" <> {target} \
+               AND NOT EXISTS (SELECT 1 FROM \"$rollout_tenants\" t \
+                 WHERE t.\"rollout\" = {id} AND t.\"space\" = s.\"$space\") {not_in_a_build}",
+            id = r.id,
+            target = sql_lit(&r.target),
+            not_in_a_build = crate::versions::NOT_IN_A_BUILD,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Where each pending tenant is now: on the target already (a catch-up
+    /// move, a new tenant), moved by a person on its own (a hotfix, Q3), or
+    /// gone.
+    async fn settle_pending(&self, r: &Rollout, out: &mut Ticked) -> Result<(), RolloutRefusal> {
+        let (pool, rollouts, now) = (self.pool, self.rollouts, self.now);
+        let rows = pool
+            .rows(&format!(
+                "SELECT t.\"space\", s.\"version\", s.\"state\", \
+                   (SELECT p.\"cause\" || ' ' || p.\"actor\" || ' ' || p.\"to\" FROM \"$pins\" p \
+                     WHERE p.\"space\" = t.\"space\" AND p.\"seq\" > {pin_seq} \
+                     ORDER BY p.\"seq\" DESC LIMIT 1), \
+                   (SELECT b.\"build\" FROM \"$tenant_build_members\" b \
+                     WHERE b.\"space\" = t.\"space\") \
+                 FROM \"$rollout_tenants\" t \
+                 LEFT JOIN \"$spaces\" s ON s.\"$space\" = t.\"space\" \
+                 WHERE t.\"rollout\" = {id} AND t.\"space\" <> {step} \
+                   AND t.\"state\" IN ('queued', 'waiting', 'moving', 'failed')",
+                pin_seq = r.pin_seq,
+                id = r.id,
+                step = sql_lit(DEPLOYMENT_STEP),
+            ))
+            .await?;
+        for row in rows {
+            let space = row.first().cloned().flatten().unwrap_or_default();
+            let version = row.get(1).cloned().flatten();
+            let state = row.get(2).cloned().flatten();
+            let last = row.get(3).cloned().flatten().unwrap_or_default();
+            let build = row.get(4).cloned().flatten();
+            let serving = matches!(state.as_deref(), Some("provisioning" | "active" | "paused"));
+            if let Some(build) = build {
+                // It joined a tenant build after the rollout started: the build
+                // moves it now (increment 16).
+                let why = format!("it is in tenant build `{build}`, which moves it");
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
+                    .await?;
+                out.skipped.push((space, why));
+            } else if !serving {
+                let why = "it no longer serves (reaped or failed)".to_string();
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
+                    .await?;
+                out.skipped.push((space, why));
+            } else if version.as_deref() == Some(r.target.as_str()) {
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Moved, "", now)
+                    .await?;
+            } else if let Some(rest) = last.strip_prefix("pin ") {
+                let (who, to) = rest.rsplit_once(' ').unwrap_or((rest, ""));
+                let why = format!("moved on its own to {to} by {who}");
+                rollouts
+                    .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
+                    .await?;
+                out.skipped.push((space, why));
+            }
+        }
+        Ok(())
+    }
+
+    /// The pending first stage judged: paused when unhealthy, or too quiet
+    /// once its wait ends; passed once it has nothing left to move and has
+    /// waited. `false`: the rollout paused, and the turn ends.
+    async fn judge_first_stage(
+        &self,
+        r: &mut Rollout,
+        out: &mut Ticked,
+    ) -> Result<bool, RolloutRefusal> {
+        let (pool, now) = (self.pool, self.now);
         let (calls, faults) = crate::rollout_strategies::health_of(pool, r.id).await?;
         if crate::rollout_strategies::unhealthy(calls, faults, r.health_error_rate) {
-            let why = format!(
-                "{UNHEALTHY}: {faults} of {calls} calls to the tenants that moved failed on the \
-                 server, at or over {HEALTH_ERROR_RATE_SETTING} {}. The rest stay on {}. \
-                 `ordo rollout resume` moves them anyway; `ordo rollout abort` stops here, \
-                 and `ordo rollback` moves the moved tenants back",
-                crate::rollout_strategies::format_rate(r.health_error_rate),
-                r.from.as_deref().unwrap_or("their version"),
-            );
-            rollouts
-                .set_state(r.id, RolloutState::Paused, &why, now, "")
-                .await?;
-            ops.record(
-                ACTOR,
-                STATUS,
-                "rollout-paused",
-                format!(
-                    "rollout={} target={} unhealthy calls={calls} faults={faults}",
-                    r.id, r.target
-                ),
-            );
-            alert(
-                ops,
-                &r,
-                &format!("Rollout {} to {} paused: unhealthy", r.id, r.target),
-                &why,
-                now,
-                out,
-            )
-            .await;
-            out.paused = true;
-            out.unhealthy = true;
-            return Ok(());
+            self.pause_unhealthy(r, calls, faults, out).await?;
+            return Ok(false);
         }
         let first_left: i64 = pool
             .rows(&format!(
@@ -2815,83 +2838,32 @@ async fn lead(
             // fewer calls than `rollout.health_min_calls` when its wait ends
             // pause the rollout, naming the setting.
             if waited && crate::rollout_strategies::too_quiet(calls, r.health_min_calls) {
-                let why = format!(
-                    "{QUIET}: the tenants that moved first had {calls} call(s) while the \
-                     rollout waited, fewer than {HEALTH_MIN_CALLS_SETTING} {}, so their \
-                     health proves nothing. The rest stay on {}. `ordo rollout resume` moves \
-                     them anyway; `ordo rollout set {HEALTH_MIN_CALLS_SETTING} <n> --reason \
-                     \"...\"` lowers the number for the next rollout; `ordo rollout abort` \
-                     stops here",
-                    r.health_min_calls,
-                    r.from.as_deref().unwrap_or("their version"),
-                );
-                rollouts
-                    .set_state(r.id, RolloutState::Paused, &why, now, "")
-                    .await?;
-                ops.record(
-                    ACTOR,
-                    STATUS,
-                    "rollout-paused",
-                    format!(
-                        "rollout={} target={} quiet calls={calls} min={}",
-                        r.id, r.target, r.health_min_calls
-                    ),
-                );
-                alert(
-                    ops,
-                    &r,
-                    &format!("Rollout {} to {} paused: too few calls", r.id, r.target),
-                    &why,
-                    now,
-                    out,
-                )
-                .await;
-                out.paused = true;
-                out.quiet = true;
-                return Ok(());
+                self.pause_quiet(r, calls, out).await?;
+                return Ok(false);
             }
             if waited {
-                pool.rows(&format!(
-                    "UPDATE \"$rollouts\" SET \"gate\" = 'passed', \"last_batch_at\" = 0 \
-                     WHERE \"id\" = {}",
-                    r.id
-                ))
-                .await?;
-                ops.record(
-                    ACTOR,
-                    STATUS,
-                    "rollout-first-stage-healthy",
-                    format!(
-                        "rollout={} target={} calls={calls} faults={faults}",
-                        r.id, r.target
-                    ),
-                );
-                r.gate = Gate::Passed;
-                r.last_batch_at = 0;
-                out.gate_passed = true;
+                self.pass_gate(r, calls, faults, out).await?;
             }
         }
+        Ok(true)
     }
 
-    let due = r.batches == 0
-        || r.strategy == Strategy::All
-        || now
-            >= r.last_batch_at
-                .saturating_add(r.batch_interval.max(0) as u64);
-    if due {
-        batch(ops, &r, now, out).await?;
-    }
-
-    // The threshold counts failures since the last resume.
-    let failed = rollouts.count(r.id, TenantState::Failed).await?;
-    if !out.failed.is_empty() && failed - r.failed_base >= r.failure_threshold {
-        let names: Vec<String> = out.failed.iter().map(|(t, _)| t.clone()).collect();
+    /// The first stage is unhealthy: the rollout pauses, and says so.
+    async fn pause_unhealthy(
+        &self,
+        r: &Rollout,
+        calls: u64,
+        faults: u64,
+        out: &mut Ticked,
+    ) -> Result<(), RolloutRefusal> {
+        let (ops, rollouts, now) = (self.ops, self.rollouts, self.now);
         let why = format!(
-            "{} tenant(s) failed, {FAILURE_THRESHOLD_SETTING} is {}: {}. `ordo rollout \
-             retry <tenant>` or `ordo rollout skip <tenant>`, then `ordo rollout resume`",
-            failed - r.failed_base,
-            r.failure_threshold,
-            names.join(", ")
+            "{UNHEALTHY}: {faults} of {calls} calls to the tenants that moved failed on the \
+             server, at or over {HEALTH_ERROR_RATE_SETTING} {}. The rest stay on {}. \
+             `ordo rollout resume` moves them anyway; `ordo rollout abort` stops here, \
+             and `ordo rollback` moves the moved tenants back",
+            crate::rollout_strategies::format_rate(r.health_error_rate),
+            r.from.as_deref().unwrap_or("their version"),
         );
         rollouts
             .set_state(r.id, RolloutState::Paused, &why, now, "")
@@ -2901,104 +2873,232 @@ async fn lead(
             STATUS,
             "rollout-paused",
             format!(
-                "rollout={} target={} failed={}",
-                r.id,
-                r.target,
-                names.join(",")
+                "rollout={} target={} unhealthy calls={calls} faults={faults}",
+                r.id, r.target
             ),
         );
         alert(
             ops,
-            &r,
-            &format!("Rollout {} to {} paused: tenants failed", r.id, r.target),
+            r,
+            &format!("Rollout {} to {} paused: unhealthy", r.id, r.target),
             &why,
             now,
             out,
         )
         .await;
         out.paused = true;
-        return Ok(());
+        out.unhealthy = true;
+        Ok(())
     }
 
-    // Finished when nothing is left to move: the deployment's own space
-    // last when it goes last.
-    let left: i64 = pool
-        .rows(&format!(
-            "SELECT count(*) FROM \"$rollout_tenants\" WHERE \"rollout\" = {} \
-             AND \"space\" <> {} AND \"state\" IN ('queued', 'waiting', 'moving')",
-            r.id,
-            sql_lit(DEPLOYMENT_STEP)
-        ))
-        .await?
-        .first()
-        .and_then(|r| r.first().cloned().flatten())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    // A first stage still judged keeps the rollout open, even with nothing
-    // else to move: "active" flips only once it is healthy.
-    if left == 0 && r.gate != Gate::Pending {
-        if r.deployment_space == DeploymentSpace::Last {
-            out.deployment_moved |= rollouts.deployment_step(&r, &ops.home, ACTOR, now).await?;
-        }
-        // "Active" flips last (Q5): sign-in and new tenants follow now.
-        let warning = match rollouts.activate(&r, ACTOR, now).await {
-            Ok(w) => w,
-            // The deployment's own database does not hold the target: the
-            // rollout stays open and says why, told once.
-            Err(e @ RolloutRefusal::EndBehind { .. }) => {
-                let why = e.to_string();
-                if r.reason != why {
-                    rollouts.set_state(r.id, r.state, &why, now, "").await?;
-                    ops.record(
-                        ACTOR,
-                        STATUS,
-                        "rollout-end-waits",
-                        format!("rollout={} target={} {why}", r.id, r.target),
-                    );
-                    alert(
-                        ops,
-                        &r,
-                        &format!("Rollout {} to {} waits to finish", r.id, r.target),
-                        &why,
-                        now,
-                        out,
-                    )
-                    .await;
-                }
-                out.end_waits = Some(why);
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        let moved = rollouts.count(r.id, TenantState::Moved).await?;
-        let failed = rollouts.count(r.id, TenantState::Failed).await?;
-        let skipped = rollouts.count(r.id, TenantState::Skipped).await?;
-        let why = format!("{moved} moved, {failed} failed, {skipped} skipped");
-        let why = match warning {
-            Some(warning) => format!("{why}. {warning}"),
-            None => why,
-        };
+    /// The first stage had too few calls to prove anything: the rollout
+    /// pauses, naming the setting.
+    async fn pause_quiet(
+        &self,
+        r: &Rollout,
+        calls: u64,
+        out: &mut Ticked,
+    ) -> Result<(), RolloutRefusal> {
+        let (ops, rollouts, now) = (self.ops, self.rollouts, self.now);
+        let why = format!(
+            "{QUIET}: the tenants that moved first had {calls} call(s) while the \
+             rollout waited, fewer than {HEALTH_MIN_CALLS_SETTING} {}, so their \
+             health proves nothing. The rest stay on {}. `ordo rollout resume` moves \
+             them anyway; `ordo rollout set {HEALTH_MIN_CALLS_SETTING} <n> --reason \
+             \"...\"` lowers the number for the next rollout; `ordo rollout abort` \
+             stops here",
+            r.health_min_calls,
+            r.from.as_deref().unwrap_or("their version"),
+        );
         rollouts
-            .set_state(r.id, RolloutState::Finished, &why, now, "")
+            .set_state(r.id, RolloutState::Paused, &why, now, "")
             .await?;
         ops.record(
             ACTOR,
             STATUS,
-            "rollout-finished",
-            format!("rollout={} target={} {why}", r.id, r.target),
+            "rollout-paused",
+            format!(
+                "rollout={} target={} quiet calls={calls} min={}",
+                r.id, r.target, r.health_min_calls
+            ),
         );
         alert(
             ops,
-            &r,
-            &format!("Rollout {} to {} finished", r.id, r.target),
+            r,
+            &format!("Rollout {} to {} paused: too few calls", r.id, r.target),
             &why,
             now,
             out,
         )
         .await;
-        out.finished = true;
+        out.paused = true;
+        out.quiet = true;
+        Ok(())
     }
-    Ok(())
+
+    /// The first stage is healthy and has waited: the gate passes, and
+    /// the next batch is due now.
+    async fn pass_gate(
+        &self,
+        r: &mut Rollout,
+        calls: u64,
+        faults: u64,
+        out: &mut Ticked,
+    ) -> Result<(), RolloutRefusal> {
+        let (ops, pool) = (self.ops, self.pool);
+        pool.rows(&format!(
+            "UPDATE \"$rollouts\" SET \"gate\" = 'passed', \"last_batch_at\" = 0 \
+             WHERE \"id\" = {}",
+            r.id
+        ))
+        .await?;
+        ops.record(
+            ACTOR,
+            STATUS,
+            "rollout-first-stage-healthy",
+            format!(
+                "rollout={} target={} calls={calls} faults={faults}",
+                r.id, r.target
+            ),
+        );
+        r.gate = Gate::Passed;
+        r.last_batch_at = 0;
+        out.gate_passed = true;
+        Ok(())
+    }
+
+    /// The threshold counts failures since the last resume. `true`: the
+    /// rollout paused on it, and the turn ends.
+    async fn pause_on_failures(
+        &self,
+        r: &Rollout,
+        out: &mut Ticked,
+    ) -> Result<bool, RolloutRefusal> {
+        let (ops, rollouts, now) = (self.ops, self.rollouts, self.now);
+        // The threshold counts failures since the last resume.
+        let failed = rollouts.count(r.id, TenantState::Failed).await?;
+        if !out.failed.is_empty() && failed - r.failed_base >= r.failure_threshold {
+            let names: Vec<String> = out.failed.iter().map(|(t, _)| t.clone()).collect();
+            let why = format!(
+                "{} tenant(s) failed, {FAILURE_THRESHOLD_SETTING} is {}: {}. `ordo rollout \
+                 retry <tenant>` or `ordo rollout skip <tenant>`, then `ordo rollout resume`",
+                failed - r.failed_base,
+                r.failure_threshold,
+                names.join(", ")
+            );
+            rollouts
+                .set_state(r.id, RolloutState::Paused, &why, now, "")
+                .await?;
+            ops.record(
+                ACTOR,
+                STATUS,
+                "rollout-paused",
+                format!(
+                    "rollout={} target={} failed={}",
+                    r.id,
+                    r.target,
+                    names.join(",")
+                ),
+            );
+            alert(
+                ops,
+                r,
+                &format!("Rollout {} to {} paused: tenants failed", r.id, r.target),
+                &why,
+                now,
+                out,
+            )
+            .await;
+            out.paused = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Finished when nothing is left to move: the deployment's own space
+    /// last when it goes last, then `active` flips.
+    async fn finish_when_done(&self, r: &Rollout, out: &mut Ticked) -> Result<(), RolloutRefusal> {
+        let (ops, pool, rollouts, now) = (self.ops, self.pool, self.rollouts, self.now);
+        // Finished when nothing is left to move: the deployment's own space
+        // last when it goes last.
+        let left: i64 = pool
+            .rows(&format!(
+                "SELECT count(*) FROM \"$rollout_tenants\" WHERE \"rollout\" = {} \
+                 AND \"space\" <> {} AND \"state\" IN ('queued', 'waiting', 'moving')",
+                r.id,
+                sql_lit(DEPLOYMENT_STEP)
+            ))
+            .await?
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        // A first stage still judged keeps the rollout open, even with nothing
+        // else to move: "active" flips only once it is healthy.
+        if left == 0 && r.gate != Gate::Pending {
+            if r.deployment_space == DeploymentSpace::Last {
+                out.deployment_moved |= rollouts.deployment_step(r, &ops.home, ACTOR, now).await?;
+            }
+            // "Active" flips last (Q5): sign-in and new tenants follow now.
+            let warning = match rollouts.activate(r, ACTOR, now).await {
+                Ok(w) => w,
+                // The deployment's own database does not hold the target: the
+                // rollout stays open and says why, told once.
+                Err(e @ RolloutRefusal::EndBehind { .. }) => {
+                    let why = e.to_string();
+                    if r.reason != why {
+                        rollouts.set_state(r.id, r.state, &why, now, "").await?;
+                        ops.record(
+                            ACTOR,
+                            STATUS,
+                            "rollout-end-waits",
+                            format!("rollout={} target={} {why}", r.id, r.target),
+                        );
+                        alert(
+                            ops,
+                            r,
+                            &format!("Rollout {} to {} waits to finish", r.id, r.target),
+                            &why,
+                            now,
+                            out,
+                        )
+                        .await;
+                    }
+                    out.end_waits = Some(why);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            let moved = rollouts.count(r.id, TenantState::Moved).await?;
+            let failed = rollouts.count(r.id, TenantState::Failed).await?;
+            let skipped = rollouts.count(r.id, TenantState::Skipped).await?;
+            let why = format!("{moved} moved, {failed} failed, {skipped} skipped");
+            let why = match warning {
+                Some(warning) => format!("{why}. {warning}"),
+                None => why,
+            };
+            rollouts
+                .set_state(r.id, RolloutState::Finished, &why, now, "")
+                .await?;
+            ops.record(
+                ACTOR,
+                STATUS,
+                "rollout-finished",
+                format!("rollout={} target={} {why}", r.id, r.target),
+            );
+            alert(
+                ops,
+                r,
+                &format!("Rollout {} to {} finished", r.id, r.target),
+                &why,
+                now,
+                out,
+            )
+            .await;
+            out.finished = true;
+        }
+        Ok(())
+    }
 }
 
 /// Tell the deployment owner on the rollout's channel beyond the stream

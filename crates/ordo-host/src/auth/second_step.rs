@@ -351,6 +351,14 @@ pub(super) struct Reauth {
     pub second_step_done: bool,
 }
 
+/// Why a reauth proof was not accepted: a refusal, with its reason for the
+/// record, or a store that did not answer, with its reason and the failure
+/// the route answers (busy or unavailable, never the one refusal).
+pub(super) enum Proof {
+    Refused(&'static str),
+    Store(&'static str, StoreFailure),
+}
+
 /// The header a client sends the handle in.
 pub(super) const REAUTH_HEADER: &str = "x-reauth";
 
@@ -362,20 +370,26 @@ pub(super) fn redeem_reauth(
     headers: &axum::http::HeaderMap,
     principal: &str,
     now: Timestamp,
-) -> Result<Reauth, &'static str> {
+) -> Result<Reauth, Proof> {
     let Some(handle) = headers.get(REAUTH_HEADER).and_then(|v| v.to_str().ok()) else {
-        return Err("reauth-missing");
+        return Err(Proof::Refused("reauth-missing"));
     };
     let Some(ceremonies) = auth.ceremonies.as_ref() else {
-        return Err("second-step-not-wired");
+        return Err(Proof::Refused("second-step-not-wired"));
     };
     let key = sha_hex(handle);
     let text = match ceremonies.take(&key, REAUTH_CONNECTION, REAUTH_PHASE, now) {
         Ok(Some(t)) => t,
-        Ok(None) => return Err("reauth-unknown"),
-        Err(_) => return Err("ceremony-store-unavailable"),
+        Ok(None) => return Err(Proof::Refused("reauth-unknown")),
+        // The store's answer, busy or unavailable, never a wrong handle.
+        Err(e) => {
+            return Err(Proof::Store(
+                "ceremony-store-unavailable",
+                StoreFailure::from(e),
+            ))
+        }
     };
-    let v: Value = serde_json::from_str(&text).map_err(|_| "reauth-malformed")?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| Proof::Refused("reauth-malformed"))?;
     if v.get("principal").and_then(|p| p.as_str()) != Some(principal) {
         // Not theirs, so not theirs to spend either.
         let _ = ceremonies.put(&CeremonyRow {
@@ -387,7 +401,7 @@ pub(super) fn redeem_reauth(
             minted_at: now,
             expires_at: Timestamp(v.get("expires_at").and_then(|e| e.as_u64()).unwrap_or(0)),
         });
-        return Err("reauth-not-theirs");
+        return Err(Proof::Refused("reauth-not-theirs"));
     }
     Ok(Reauth {
         second_step_done: v
@@ -445,15 +459,18 @@ pub(super) async fn step_up_by_reauth(
                 .map_err(ReauthStepUp::Session)?
         };
         let who = &claims2.principal.0;
-        let proof = redeem_reauth(&auth2, &headers2, who, now).map_err(ReauthStepUp::Handle)?;
+        let proof = redeem_reauth(&auth2, &headers2, who, now).map_err(ReauthStepUp::Proof)?;
         let holds = match auth2.second_factors() {
-            Some(sf) => sf
-                .holds_any(who)
-                .map_err(|_| ReauthStepUp::Handle("second-factor-store-unavailable"))?,
+            Some(sf) => sf.holds_any(who).map_err(|e| {
+                ReauthStepUp::Proof(Proof::Store(
+                    "second-factor-store-unavailable",
+                    StoreFailure::from(e),
+                ))
+            })?,
             None => false,
         };
         if holds && !proof.second_step_done {
-            return Err(ReauthStepUp::Handle("second-step-required"));
+            return Err(ReauthStepUp::Proof(Proof::Refused("second-step-required")));
         }
         Ok((spec, ceiling))
     })
@@ -474,9 +491,15 @@ pub(super) async fn step_up_by_reauth(
             auth.record_refusal_of(&who, OP, super::session_error_reason(&e), now);
             return refused();
         }
-        Ok(Err(ReauthStepUp::Handle(reason))) => {
+        Ok(Err(ReauthStepUp::Proof(Proof::Refused(reason)))) => {
             auth.record_refusal_of(&who, OP, reason, now);
             return refused();
+        }
+        // A store that cannot be read is the store's answer, busy or
+        // unavailable, never a wrong handle (rule 9).
+        Ok(Err(ReauthStepUp::Proof(Proof::Store(reason, failure)))) => {
+            auth.record_refusal_of(&who, OP, reason, now);
+            return failure.into_response();
         }
         Err(_) => {
             auth.record_refusal_of(&who, OP, "ceremony-task-failed", now);
@@ -506,7 +529,7 @@ pub(super) async fn step_up_by_reauth(
 /// Why a step-up by reauth did not re-mint.
 enum ReauthStepUp {
     Session(ordo_identity::SessionError),
-    Handle(&'static str),
+    Proof(Proof),
 }
 
 /// The kind a client names. The plan's own spellings for the answers

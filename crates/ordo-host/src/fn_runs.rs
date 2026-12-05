@@ -304,9 +304,11 @@ impl FnRunOps {
                  own space",
             ));
         }
-        let exists = crate::registrations::table_exists(&self.control, "$fnruns")
+        let exists = self
+            .control
+            .table_exists("$fnruns")
             .await
-            .map_err(ExecError::internal)?;
+            .map_err(crate::op_store_unavailable)?;
         let rows = match op {
             RUNS => {
                 let limit = match whole(bound, "limit")? {
@@ -335,7 +337,7 @@ impl FnRunOps {
                              ORDER BY \"seq\" DESC LIMIT {limit}"
                         ))
                         .await
-                        .map_err(|e| ExecError::internal(e.to_string()))?
+                        .map_err(crate::op_store_unavailable)?
                         .iter()
                         .map(|r| answer(r, false))
                         .collect()
@@ -351,7 +353,7 @@ impl FnRunOps {
                             "SELECT {COLUMNS} FROM \"$fnruns\" WHERE \"seq\" = {seq}"
                         ))
                         .await
-                        .map_err(|e| ExecError::internal(e.to_string()))?
+                        .map_err(crate::op_store_unavailable)?
                 } else {
                     Vec::new()
                 };

@@ -572,6 +572,12 @@ pub fn deployment_transport(
     Arc::new(EgressTransport::new(roots, deny, &conn.hosts()))
 }
 
+impl crate::into_fault::IntoFault for IdentityAttrError {
+    fn fault(self) -> ordo_identity::StoreFault {
+        self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

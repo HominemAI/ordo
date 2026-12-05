@@ -1068,3 +1068,13 @@ impl TicketStore for PgTicketStore {
             .unwrap_or(0))
     }
 }
+
+impl crate::into_fault::IntoFault for TicketError {
+    fn fault(self) -> ordo_identity::StoreFault {
+        let text = self.to_string();
+        match self {
+            TicketError::Unavailable(f) => ordo_identity::StoreFault::of_class(f.class(), text),
+            _ => ordo_identity::StoreFault::unavailable(text),
+        }
+    }
+}

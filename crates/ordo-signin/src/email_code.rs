@@ -61,18 +61,15 @@ use ordo_identity::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::into_fault::IntoFault;
 use crate::passkeys::{Source, SyncPg};
-use crate::store_failure::IntoFault;
 use ordo_mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, QueuedMail};
 
 /// The method's name in `ORDO_AUTH_METHODS`, and the ceremony rows'
 /// `connection`.
 pub const METHOD: &str = "email";
 
-/// The word an outbox enqueue refused for a full pool carries. The door
-/// answers it as `server_busy`; any other outbox failure stays
-/// `mail-outbox-unavailable`.
-pub(crate) const MAIL_OUTBOX_BUSY: &str = "mail-outbox-busy";
+pub(crate) use crate::into_fault::MAIL_OUTBOX_BUSY;
 
 /// The outbox kind its messages are queued under.
 pub const MAIL_KIND: &str = "auth.email-code";
@@ -1305,6 +1302,12 @@ impl AuthProvider for Registered {
         now: Timestamp,
     ) -> Result<AuthenticatedSubject, AuthError> {
         self.0.complete(resp, now)
+    }
+}
+
+impl IntoFault for EmailStoreError {
+    fn fault(self) -> ordo_identity::StoreFault {
+        self.0
     }
 }
 

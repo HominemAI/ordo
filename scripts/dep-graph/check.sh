@@ -11,12 +11,12 @@
 set -euo pipefail
 
 # crate=largest cycle allowed. ordo-host: item 14, 67 files to 4.
-# ordo-evolution 21 to 5, ordo-exec 8 to 3, ordo-signin 9 to 3 (2026-12-05).
+# ordo-evolution 21 to 5, ordo-exec 8 to 3, ordo-signin 9 to 2 (2026-12-05).
 LIMITS=(
   ordo-host=4
   ordo-evolution=5
   ordo-exec=3
-  ordo-signin=3
+  ordo-signin=2
   ordo-api=5
 )
 

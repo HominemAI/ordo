@@ -198,8 +198,8 @@ async fn thirty_wrong_passwords_are_slowed_and_the_right_one_works_after_the_wai
         } else {
             assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "try {i}: {b}");
             assert_eq!(b["error"]["code"], "too_many_attempts");
-            assert_eq!(wait, Some(1), "try {i}");
-            assert_eq!(b["error"]["retry_after"], 1);
+            assert_eq!(wait, Some(2), "try {i}");
+            assert_eq!(b["error"]["retry_after"], 2);
             assert_eq!(b["error"]["setting"], SET_APP);
         }
     }
@@ -215,7 +215,8 @@ async fn thirty_wrong_passwords_are_slowed_and_the_right_one_works_after_the_wai
         "one entry for the burst"
     );
 
-    let later = door(credentials, Some(guess), recorder, NOW + 1);
+    // The 1-second wait holds through the whole next second.
+    let later = door(credentials, Some(guess), recorder, NOW + 2);
     let (st, _, b) = try_password(&later, ANA, RIGHT, None).await;
     assert_eq!(st, StatusCode::OK, "after the wait: {b}");
     assert!(b["token"].is_string());
@@ -241,7 +242,7 @@ async fn an_unknown_account_is_slowed_the_same_and_others_are_not() {
         }
         let (st, wait, b) = try_password(&app, who, "wrong", None).await;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{who}: {b}");
-        assert_eq!(wait, Some(1));
+        assert_eq!(wait, Some(2));
     }
 }
 
@@ -262,7 +263,7 @@ async fn the_count_is_shared_between_two_doors_on_one_database() {
     for app in [&a, &b] {
         let (st, wait, body) = try_password(app, ANA, "wrong", None).await;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{body}");
-        assert_eq!(wait, Some(1));
+        assert_eq!(wait, Some(2));
     }
 }
 
@@ -451,5 +452,7 @@ async fn a_door_wired_with_nothing_still_slows() {
     }
     let (st, wait, _) = try_password(&app, ANA, "wrong", None).await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(wait, Some(1));
+    // The wait is 1 second, and in the second of the miss it may have up
+    // to 2 left: `Retry-After` is never early.
+    assert_eq!(wait, Some(2));
 }

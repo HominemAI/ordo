@@ -90,6 +90,25 @@ pub const OPS: [&str; 2] = [SET_APP, SET_TENANT];
 /// Where the app developer's values are kept in `$deploymentsetting`.
 pub const APP_KEY: &str = "password_slowdown";
 
+/// Whether a try at `now` is inside the wait that ends at `next_at`.
+///
+/// The clock is in whole seconds, and a miss at any point of second `t`
+/// stores `t + wait`. A try is refused through the whole of second
+/// `next_at`, so the wait lasts at least `wait` seconds and under
+/// `wait + 1`. Refusing only while `next_at > now` made a 1-second wait
+/// last from 0 to 1 second: a miss at 10.9 s let the next try in at 11.0 s
+/// (found 2026-12-04 by `two_instances` under a slow build). The SQL in
+/// [`Counter::attempt`] states the same rule as `"next_at" < now`.
+fn waiting(next_at: u64, now: u64) -> bool {
+    next_at != 0 && next_at >= now
+}
+
+/// The `Retry-After` for a try refused at `now`: the seconds after which
+/// a try is surely outside the wait. Never early.
+fn retry_after(next_at: u64, now: u64) -> u64 {
+    next_at.saturating_sub(now) + 1
+}
+
 /// What a count is of.
 pub const KIND_PASSWORD: &str = "password";
 pub const KIND_LINK: &str = "link";
@@ -293,9 +312,9 @@ impl Counter {
                     next_at: 0,
                     last_at: now,
                 });
-                if r.next_at > now {
+                if waiting(r.next_at, now) {
                     return Ok(Attempt::Wait {
-                        retry_after: r.next_at - now,
+                        retry_after: retry_after(r.next_at, now),
                     });
                 }
                 let misses = if r.last_at < forget { 1 } else { r.misses + 1 };
@@ -329,7 +348,7 @@ impl Counter {
                                    THEN {now} + LEAST({cap}, power(2, LEAST({n} - {after}, 40))::bigint)
                                    ELSE 0 END,
                                  "last_at" = {now}
-                               WHERE "kind" = {k} AND "key" = {key} AND "next_at" <= {now}
+                               WHERE "kind" = {k} AND "key" = {key} AND "next_at" < {now}
                                RETURNING "misses""#,
                             cap = cap.max(1),
                         ))
@@ -364,9 +383,9 @@ impl Counter {
                         .and_then(|c| c.as_deref())
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(0);
-                    if next_at > now {
+                    if waiting(next_at, now) {
                         return Ok(Attempt::Wait {
-                            retry_after: next_at - now,
+                            retry_after: retry_after(next_at, now),
                         });
                     }
                 }
@@ -795,8 +814,15 @@ mod tests {
                 Attempt::Go
             );
         }
+        // The 5th miss, at second 100, asks for 1 second. The clock is in
+        // whole seconds, so the wait holds through second 101: a miss late
+        // in second 100 is not let in at the first instant of 101.
         assert_eq!(
             c.attempt("password", "a", 5, 60, 100).await.unwrap(),
+            Attempt::Wait { retry_after: 2 }
+        );
+        assert_eq!(
+            c.attempt("password", "a", 5, 60, 101).await.unwrap(),
             Attempt::Wait { retry_after: 1 }
         );
         // Another account is not slowed.
@@ -804,17 +830,18 @@ mod tests {
             c.attempt("password", "b", 5, 60, 100).await.unwrap(),
             Attempt::Go
         );
+        // Second 102: the wait is over, and the 6th miss asks for 2.
         assert_eq!(
-            c.attempt("password", "a", 5, 60, 101).await.unwrap(),
+            c.attempt("password", "a", 5, 60, 102).await.unwrap(),
             Attempt::Go
         );
         assert_eq!(
-            c.attempt("password", "a", 5, 60, 101).await.unwrap(),
-            Attempt::Wait { retry_after: 2 }
+            c.attempt("password", "a", 5, 60, 104).await.unwrap(),
+            Attempt::Wait { retry_after: 1 }
         );
         c.reset("password", "a").await.unwrap();
         assert_eq!(
-            c.attempt("password", "a", 5, 60, 101).await.unwrap(),
+            c.attempt("password", "a", 5, 60, 104).await.unwrap(),
             Attempt::Go
         );
     }

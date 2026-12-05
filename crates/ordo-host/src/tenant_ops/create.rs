@@ -253,6 +253,25 @@ impl Routing {
             hosts: &self.hosts,
         }
     }
+
+    /// Record one act on `tenant` by `by` as an enrolment, in the
+    /// deployment's own stream and mirrored to the tenant's. Nothing when
+    /// this deployment keeps no stream.
+    fn record(&self, act: &str, detail: String, by: &str, tenant: &str, at: u64) {
+        if let Some(stream) = self.stream.as_deref() {
+            crate::enrolment::record(
+                stream,
+                &crate::enrolment::Act {
+                    act,
+                    detail,
+                    by: Some(by),
+                    tenant: Some(tenant),
+                    deployment: true,
+                    at,
+                },
+            );
+        }
+    }
 }
 
 impl TenantOps {
@@ -1072,23 +1091,19 @@ impl TenantOps {
             crate::tenant_setup::STUCK_ENV,
             self.setup().stuck_secs,
         );
-        if let Some(stream) = self.routing.as_ref().and_then(|r| r.stream.as_deref()) {
-            crate::enrolment::record(
-                stream,
-                &crate::enrolment::Act {
-                    act: "own-tenant",
-                    detail: format!(
-                        "principal={principal} space={} result=stuck seconds={secs} \
-                         attempts={} step={}",
-                        t.id,
-                        t.attempts,
-                        t.phase.as_str()
-                    ),
-                    by: Some(principal),
-                    tenant: Some(&t.id),
-                    deployment: true,
-                    at: now,
-                },
+        if let Some(routing) = self.routing.as_ref() {
+            routing.record(
+                "own-tenant",
+                format!(
+                    "principal={principal} space={} result=stuck seconds={secs} attempts={} \
+                     step={}",
+                    t.id,
+                    t.attempts,
+                    t.phase.as_str()
+                ),
+                principal,
+                &t.id,
+                now,
             );
         }
     }
@@ -1557,19 +1572,13 @@ impl Creation<'_> {
             caller,
             ..
         } = *self;
-        if let Some(stream) = routing.stream.as_deref() {
-            crate::enrolment::record(
-                stream,
-                &crate::enrolment::Act {
-                    act: "tenant-created",
-                    detail: format!("tenant={id} owner={owner} result={result}"),
-                    by: Some(caller),
-                    tenant: Some(id),
-                    deployment: true,
-                    at: ordo_exec::clock::now_secs(),
-                },
-            );
-        }
+        routing.record(
+            "tenant-created",
+            format!("tenant={id} owner={owner} result={result}"),
+            caller,
+            id,
+            ordo_exec::clock::now_secs(),
+        );
     }
 }
 
@@ -1613,19 +1622,13 @@ impl OwnRun<'_> {
     /// Record what the run came to as `Enrolment { act: "own-tenant" }`.
     fn record(&self, routing: &Routing, result: &str) {
         let OwnRun { id, principal, .. } = *self;
-        if let Some(stream) = routing.stream.as_deref() {
-            crate::enrolment::record(
-                stream,
-                &crate::enrolment::Act {
-                    act: "own-tenant",
-                    detail: format!("principal={principal} space={id} result={result}"),
-                    by: Some(principal),
-                    tenant: Some(id),
-                    deployment: true,
-                    at: ordo_exec::clock::now_secs(),
-                },
-            );
-        }
+        routing.record(
+            "own-tenant",
+            format!("principal={principal} space={id} result={result}"),
+            principal,
+            id,
+            ordo_exec::clock::now_secs(),
+        );
     }
 }
 

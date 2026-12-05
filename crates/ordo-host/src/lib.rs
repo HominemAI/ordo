@@ -75,6 +75,7 @@ pub mod presence;
 pub mod proxy;
 pub mod public;
 pub mod quotas;
+mod recovery_roles;
 mod refine_call;
 pub mod registrations_ops;
 pub mod routines;

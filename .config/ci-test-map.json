@@ -297,6 +297,7 @@
     "crates/ordo-host/src/tightened.rs": [
       "runtime"
     ],
+    "crates/ordo-host/src/worker.rs": "all",
     "crates/ordo-host/src/workers.rs": "all",
     "crates/ordo-host/src/signin_ops/console_key_ops.rs": "all",
     "crates/ordo-host/src/signin_ops/self_serve_ops.rs": "all",

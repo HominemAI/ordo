@@ -314,6 +314,7 @@
     "crates/ordo-host/src/tenant_ops/tenant_setup.rs",
     "crates/ordo-host/src/tenant_touches.rs",
     "crates/ordo-host/src/tightened.rs",
+    "crates/ordo-host/src/worker.rs",
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-identity-service/src/audit.rs",
     "crates/ordo-identity-service/src/cli.rs",

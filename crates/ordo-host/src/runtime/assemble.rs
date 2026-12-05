@@ -28,6 +28,8 @@ use super::custody::{build_custody, census, connect_refusal, meter_custody, reco
 use super::door::{door_for, platform_ops_for, CredentialWiring, MemberWiring, PlatformWiring};
 use super::now_secs;
 use super::supervisor::start_supervisor;
+// Defined beside the routines that build it; the old path stays.
+pub use crate::routines::TriggerWiring;
 
 // ── assembly ─────────────────────────────────────────────────────────────
 
@@ -178,23 +180,6 @@ pub struct Runtime {
     /// §5), bound by the serving program. The function runtime's `fetch` is
     /// [`crate::secrets::fn_fetch`] over this store.
     pub secrets: Arc<crate::secrets::SecretStore>,
-}
-
-/// The trigger surface a deployment registers.
-///
-/// Built from the program's `routine` declarations by
-/// [`crate::routines::wiring`] (checklist 12a), or supplied by a test. A
-/// program with no routines gets the empty wiring and every trigger worker
-/// boots `DISABLED` with its reason.
-#[derive(Default, Clone)]
-pub struct TriggerWiring {
-    pub listeners: Vec<ordo_exec::triggers::Listener>,
-    pub clock: Vec<ordo_exec::triggers::ClockRoutine>,
-    pub handler: Option<Arc<dyn crate::supervisor::RunHandler>>,
-    /// The tenants the loop walks. `None` is the single space this process
-    /// booted with, on the control database, which is what a test that
-    /// supplies its own listeners gets.
-    pub tenants: Option<Arc<crate::routines::Tenants>>,
 }
 
 /// Steps 2–14 of the assembly, over the config struct.

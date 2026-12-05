@@ -93,6 +93,7 @@ pub mod tenant_erased_ops;
 pub mod tenant_ops;
 pub mod tenant_touches;
 pub mod tightened;
+pub mod worker;
 pub mod workers;
 
 // The operation surfaces over `ordo-evolution` and `ordo-signin` live in the

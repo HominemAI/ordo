@@ -1035,9 +1035,12 @@ Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
     `ordo-exec/src/bucket.rs` and `ordo-host/tests/apply_everywhere.rs`.
     A crate `ordo-tenants` is not made; that is the owner's call.
 
-**CI, still owed:** the owner makes `test (rest 2)` a required check
-(a ruleset change); coverage floors, `ordo-mail` included, are measured
-again on the release PR. `ordo-exec` depends on 11 workspace crates, the
+**CI, 2026-12-04:** `test (rest 2)` and `lint` are required checks on
+`main` (ruleset "Protect", 25 checks; the owner: "do 3"). Coverage
+floors for the crates split out: being measured by a Coverage run on
+`bleeding` (run 47479536281), then written to `coverage/floor.json`.
+The small host test files are being grouped into 7 programs (branch
+`test-groups`). No `ordo-tenants` crate (the owner: "skip 2"). `ordo-exec` depends on 11 workspace crates, the
 most below the host; not yet looked at.
 
 **Held, unchanged:** federation G8 (PR 117) until the owner says the

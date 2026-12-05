@@ -1527,6 +1527,14 @@
   "mark": "done",
   "at": "2026-10-23T21:01:00+00:00"
  },
+ "nine-unit-coverage-floors-read-below:1": {
+  "mark": "done",
+  "at": "2026-12-05T10:26:36+00:00"
+ },
+ "nine-unit-coverage-floors-read-below:2": {
+  "mark": "done",
+  "at": "2026-12-05T10:26:45+00:00"
+ },
  "notes-v1-would-not-start-on:1": {
   "mark": "done",
   "at": "2026-10-22T07:11:07+00:00"
@@ -1710,6 +1718,14 @@
  "person-can-leave:9": {
   "mark": "done",
   "at": "2026-10-05T08:48:49+00:00"
+ },
+ "pick-ci-tests-by-the-file:1": {
+  "mark": "done",
+  "at": "2026-12-05T10:26:22+00:00"
+ },
+ "pick-ci-tests-by-the-file:2": {
+  "mark": "done",
+  "at": "2026-12-05T10:26:23+00:00"
  },
  "plan-a-ready-made-device-dropping-unused:2": {
   "mark": "done",

@@ -1,6 +1,6 @@
 {
- "date": "2026-11-29",
- "text": "Federation G1 to G7, G5b and G9 merged; G8 waits for your codex merge. Signed consumer-key rotation is building: a stolen owner token can no longer replace a key. Versions remainders: asks 1 to 4 ruled, ask 5 back with a reply. [[federation-build-5-choices-from-steps]] asks 20 and 21 wait on you.",
+ "date": "2026-12-05",
+ "text": "2026-12-05 The host restructuring is merged (PR 144 to 175): 8 crates split out, host 161,033 to about 79,000 lines, its dependency cycle 67 files to 4. CI does not pick tests by the file graph yet: [[pick-ci-tests-by-the-file]] has 2 asks for you. Test grouping was measured and dropped. Coverage floors for the new crates are being measured.",
  "tiles": [
   [
    "4,060",
@@ -54,6 +54,10 @@
   ]
  ],
  "look": [
+  {
+   "id": "pick-ci-tests-by-the-file",
+   "why": "2 asks: replace the hand map or run beside it; the safety net"
+  },
   {
    "id": "federation-build-5-choices-from-steps",
    "why": "asks 20 and 21: KMS signing key, first key"

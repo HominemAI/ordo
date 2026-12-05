@@ -49,8 +49,27 @@ case "${1:-}" in
     rm -rf "$PGDATA"
     echo "removed $PGDATA"
     ;;
+  reset)
+    # Empty it: destroy and start again. A test run leaves its databases
+    # behind (about 17 GB for one full run, measured 2026-12-04), and
+    # nothing in them is kept. Refused while anything else is connected:
+    # that is a test run, or an instance, still using it.
+    if "$PGBIN/pg_isready" -h "$SOCKET" -p "$PORT" -q 2>/dev/null; then
+      others=$("$PGBIN/psql" -h "$SOCKET" -p "$PORT" -U "$USER_NAME" -d postgres -Atc \
+        "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()" 2>/dev/null || echo 0)
+      if [ "${others:-0}" != 0 ]; then
+        echo "not reset: $others connection(s) are open on $PGDATA. Stop the test run or instance using it, then run this again." >&2
+        exit 1
+      fi
+    fi
+    before=$(du -sk "$PGDATA" 2>/dev/null | cut -f1 || echo 0)
+    "$0" destroy >/dev/null 2>&1 || true
+    "$0" start >/dev/null
+    after=$(du -sk "$PGDATA" 2>/dev/null | cut -f1 || echo 0)
+    awk -v b="$before" -v a="$after" 'BEGIN { printf "reset: the test cluster used %.1fG, now %.0fM\n", b/1048576, a/1024 }'
+    ;;
   *)
-    echo "usage: $0 {start|stop|destroy}" >&2
+    echo "usage: $0 {start|stop|destroy|reset}" >&2
     exit 2
     ;;
 esac

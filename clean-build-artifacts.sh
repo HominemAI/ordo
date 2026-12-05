@@ -11,15 +11,25 @@
 # grows its own `target/`, which is invisible from the root and therefore
 # the kind of thing that is discovered when the disk is already full.
 #
-# Three tiers, cheapest first. The default is the one that costs nothing
+# Four tiers, cheapest first. The default is the one that costs nothing
 # but a slightly slower next build.
 #
 #   ./clean-build-artifacts.sh              # incremental cache only
 #   ./clean-build-artifacts.sh --stale      # ... plus artifacts older than N days
+#   ./clean-build-artifacts.sh --current    # ... plus every copy the current build does not use
 #   ./clean-build-artifacts.sh --deep       # cargo clean: everything, full rebuild
 #   ./clean-build-artifacts.sh --dry-run    # measure, delete nothing
 #
 #   --days N   how old an artifact must be for --stale (default 3)
+#
+# `--current` is the one for a tree that grew during a burst of work. Each
+# change gives an artifact a new hash and the old copy stays: measured
+# 2026-12-05, 66G in 14,806 files of which one copy of each was 14.4G. Age
+# does not find those (they were all under 3 days old). It asks cargo which
+# files the workspace's test and lint builds produce now, in this checkout,
+# and deletes every other file in `deps`. Nothing the
+# current build uses is touched, so the next build and lint are warm. It
+# runs in this checkout only; other worktrees get the default tier.
 #
 # It never touches source, and it cannot: every path it deletes is under a
 # `target/` directory, which is git-ignored and holds no tracked file.
@@ -33,6 +43,7 @@ DAYS=3
 while [ $# -gt 0 ]; do
   case "$1" in
     --stale)   MODE=stale ;;
+    --current) MODE=current ;;
     --deep)    MODE=deep ;;
     --dry-run) DRY=1 ;;
     --days)    shift; DAYS="${1:?--days needs a number}" ;;
@@ -73,6 +84,95 @@ roots() {
   fi
 }
 
+# The hashes of every artifact the current build names, one per line.
+# Three cargo runs, all warm on a built tree: the plain build, the test
+# build (libraries, binaries, test programs) and the lint build (its
+# metadata has its own hashes). A run that fails, or a set too small to be the workspace,
+# prints nothing, and the caller then deletes nothing.
+live_hashes() {
+  local root="$1" out
+  out=$(mktemp)
+  (
+    cd "$root"
+    # A binary is reported under its plain name (`target/debug/ordo-host`),
+    # a copy of `deps/ordo_host-<hash>`, and the plain build and the test
+    # build each leave their own. After each run, name the copies in
+    # `deps` with a plain binary's name and size.
+    plain() {
+      node -e '
+        const fs = require("fs"), path = require("path"), top = "target/debug", deps = top + "/deps";
+        const sizes = new Map();
+        for (const e of fs.readdirSync(top)) {
+          const s = fs.lstatSync(path.join(top, e));
+          if (s.isFile() && !e.includes(".")) sizes.set(e.replace(/-/g, "_"), s.size);
+        }
+        for (const e of fs.readdirSync(deps)) {
+          const h = /^(.+)-([0-9a-f]{16})$/.exec(e);
+          if (h && sizes.get(h[1]) === fs.lstatSync(path.join(deps, e)).size)
+            console.log(JSON.stringify({ reason: "plain-binary", hash: h[2] }));
+        }'
+    }
+    cargo build --workspace --message-format=json 2>/dev/null && plain
+    cargo test --workspace --no-run --message-format=json 2>/dev/null && plain
+    cargo clippy --workspace --all-targets --message-format=json -- -D warnings 2>/dev/null
+  ) >"$out" || { rm -f "$out"; return 1; }
+  node -e '
+    const fs = require("fs"); const live = new Set(); let ok = 0;
+    for (const line of fs.readFileSync(process.argv[1], "utf8").split("\n")) {
+      if (!line.startsWith("{")) continue;
+      let m; try { m = JSON.parse(line); } catch { continue; }
+      if (m.reason === "build-finished" && m.success) ok++;
+      if (m.reason === "plain-binary") live.add(m.hash);
+      if (m.reason !== "compiler-artifact") continue;
+      for (const f of [...(m.filenames || []), m.executable].filter(Boolean)) {
+        const h = /-([0-9a-f]{16})(\.|$)/.exec(f.split("/").pop());
+        if (h) live.add(h[1]);
+      }
+    }
+    if (ok < 3 || live.size < 300) process.exit(1);
+    console.log([...live].join("\n"));
+  ' "$out"
+  local rc=$?
+  rm -f "$out"
+  return $rc
+}
+
+# Delete, under `deps`, every entry that carries a hash and whose hash the
+# current build does not name. Prints what it found.
+sweep_not_current() {
+  local root="$1" hashes
+  hashes=$(mktemp)
+  echo "    asking cargo what the current build uses (builds anything stale first)"
+  if ! live_hashes "$root" >"$hashes" || [ ! -s "$hashes" ]; then
+    echo "    cargo did not finish its 3 builds cleanly: nothing deleted" >&2
+    rm -f "$hashes"; return 0
+  fi
+  echo "    the current build names $(wc -l <"$hashes" | tr -d ' ') artifacts"
+  # `deps` only. `.fingerprint` is left alone: its directory names carry
+  # a different hash from the file names in some units, and sweeping it by
+  # this set made cargo rebuild 153 live crates (2026-12-05). It is about
+  # 100M; `--stale` ages it out.
+  for d in "$root/target/debug/deps"; do
+    [ -d "$d" ] || continue
+    DRY="$DRY" node -e '
+      const fs = require("fs"), path = require("path");
+      const live = new Set(fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean));
+      const dir = process.argv[2]; let n = 0, kib = 0;
+      const size = (p) => { const s = fs.lstatSync(p); if (!s.isDirectory()) return s.blocks / 2;
+        return fs.readdirSync(p).reduce((a, e) => a + size(path.join(p, e)), 0); };
+      for (const e of fs.readdirSync(dir)) {
+        const h = /-([0-9a-f]{16})(\.|$)/.exec(e);
+        if (!h || live.has(h[1])) continue;
+        const p = path.join(dir, e); n++; kib += size(p);
+        if (process.env.DRY !== "1") fs.rmSync(p, { recursive: true, force: true });
+      }
+      const human = kib >= 1048576 ? (kib / 1048576).toFixed(1) + "G" : Math.round(kib / 1024) + "M";
+      console.log(`    ${path.basename(path.dirname(dir))}/${path.basename(dir)}: ${n} entries the current build does not use, ${human}`);
+    ' "$hashes" "$d"
+  done
+  rm -f "$hashes"
+}
+
 TOTAL_BEFORE=0
 TOTAL_AFTER=0
 VISITED=0
@@ -91,12 +191,15 @@ for root in $(roots); do
   echo "  target/ uses $(human "$before")"
 
   case "$MODE" in
-    incremental|stale)
+    incremental|stale|current)
       for d in "$root/target/debug/incremental" "$root/target/release/incremental"; do
         [ -d "$d" ] || continue
         echo "    incremental cache uses $(human "$(kib_of_dir "$d")")"
         [ "$DRY" = 1 ] || rm -rf "$d"
       done
+      if [ "$MODE" = current ] && [ "$root" = "$(pwd)" ]; then
+        sweep_not_current "$root"
+      fi
       if [ "$MODE" = stale ]; then
         # `cargo-sweep` knows which artifacts the current toolchain still
         # considers live, so prefer it when it is installed.

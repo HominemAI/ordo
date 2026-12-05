@@ -14,7 +14,14 @@
   "files": {
     "crates/ordo-host/src/access.rs": "all",
     "crates/ordo-host/src/account_removal.rs": "all",
+    "crates/ordo-host/src/platform_ops/kit.rs": "all",
+    "crates/ordo-host/src/presence/upstream.rs": "all",
+    "crates/ordo-host/src/share_accept/wiring.rs": "all",
+    "crates/ordo-host/src/share_links/op_names.rs": "all",
+    "crates/ordo-host/src/share_ops/op_names.rs": "all",
     "crates/ordo-host/src/signin_ops/admission_ops.rs": "all",
+    "crates/ordo-host/src/signin_ops/consent/op_names.rs": "all",
+    "crates/ordo-host/src/signin_ops/console_key_ops/never_exempt.rs": "all",
     "crates/ordo-host/src/signin_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/apply_op.rs": "all",
@@ -145,6 +152,7 @@
     "crates/ordo-host/src/directory.rs": "all",
     "crates/ordo-host/src/engine.rs": "all",
     "crates/ordo-host/src/executor.rs": "all",
+    "crates/ordo-host/src/signin_ops/people_ops/op_names.rs": "all",
     "crates/ordo-host/src/tenant_ops/exit_ops.rs": "all",
     "crates/ordo-host/src/fleet.rs": [
       "apply_everywhere",

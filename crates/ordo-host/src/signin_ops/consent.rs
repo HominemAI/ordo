@@ -75,31 +75,8 @@ use sha2::{Digest, Sha256};
 
 // ── the ops ──────────────────────────────────────────────────────────────
 
-/// The disclosure, for the person the request names.
-pub const REVIEW: &str = "std.delegation.review";
-/// Yes. Asks for presence unless the app developer exempted it.
-pub const APPROVE: &str = "std.delegation.approve";
-/// No.
-pub const DECLINE: &str = "std.delegation.decline";
-/// The caller's requests and delegations in this tenant.
-pub const MINE: &str = "std.delegation.mine";
-/// End one of the caller's delegations.
-pub const REVOKE: &str = "std.delegation.revoke";
-
-/// Every op of this module, for registration.
-pub const OPS: [&str; 5] = [REVIEW, APPROVE, DECLINE, MINE, REVOKE];
-
-/// Every role may call them: a person lends their own rights, whatever
-/// their role, and the delegation never exceeds that role.
-pub fn any_member(name: &str) -> bool {
-    OPS.contains(&name)
-}
-
-/// Only the approval asks for presence. Reading, declining, listing and
-/// revoking take nothing away from anyone but the agent.
-pub fn asks_presence(name: &str) -> bool {
-    name == APPROVE
-}
+mod op_names;
+pub use op_names::{any_member, asks_presence, APPROVE, DECLINE, MINE, OPS, REVIEW, REVOKE};
 
 /// The specs, registered with the other platform ops.
 pub fn specs() -> Vec<OpSpec> {

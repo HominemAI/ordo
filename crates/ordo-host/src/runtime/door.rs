@@ -230,7 +230,7 @@ pub(super) struct CredentialWiring {
 /// What is wired here must match [`platform_specs`]: state for exactly the
 /// ops registered, and nothing for the rest.
 pub(super) async fn platform_ops_for(
-    w: PlatformWiring<'_>,
+    mut w: PlatformWiring<'_>,
 ) -> Result<Arc<crate::platform_ops::PlatformOps>, BootRefusal> {
     // The grant registry `callersOf`'s token column reads. Consent writes
     // land in the same table; the door never consults it to admit a request.
@@ -263,7 +263,46 @@ pub(super) async fn platform_ops_for(
     .with_engine_source(Arc::new(move || live.current().engine.clone()))
     .with_delegations(delegations);
 
-    if let Some(bundles) = w.exit_bundles {
+    ops = with_exit_and_attest(ops, &mut w, pools, &finisher, &now, &stream);
+    let ctx = OpsCtx { w: &w, now, stream };
+    let (ops, tenants) = with_apply_and_tenants(ops, &ctx);
+
+    // E3: the membership commands. Always wired, because they are always
+    // registered. The refresh hook rebuilds the door on this replica so a
+    // suspension is refused on the next request, and `MemberOps` announces
+    // on `ordo.members` so every other replica does the same.
+    let members = member_ops(&ctx, &tenants);
+    let ops = with_admission_settings(ops, &ctx).await?;
+    let ops = with_account_ops(ops, &ctx, &members).await?;
+    let ops = with_credential_ops(ops, &ctx, &members).await?;
+    let ops = with_sharing(ops, &ctx, &members, share_grants).await?;
+    let ops = with_recovery_and_release(ops, &ctx, members, release_grants).await?;
+    let ops = with_tenant_admin(ops, &ctx).await?;
+    let mut ops = with_consent_and_reap(ops, &ctx, consent_grants).await?;
+
+    ops = ops.with_origins(w.origins.clone());
+    Ok(Arc::new(ops))
+}
+
+/// What the platform ops' wiring steps share: the wiring, the clock, and
+/// the security stream every op records to.
+struct OpsCtx<'c, 'a> {
+    w: &'c PlatformWiring<'a>,
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    stream: Arc<ordo_secevent::Recorder>,
+}
+
+/// The exit ops, the bucket attachment and attestation, each where it is
+/// configured. Takes the fields only these ops consume.
+fn with_exit_and_attest(
+    mut ops: crate::platform_ops::PlatformOps,
+    w: &mut PlatformWiring<'_>,
+    pools: Arc<dyn ordo_exec::route::PoolResolver>,
+    finisher: &Arc<crate::tenant_erased::Finisher>,
+    now: &Arc<dyn Fn() -> u64 + Send + Sync>,
+    stream: &Arc<ordo_secevent::Recorder>,
+) -> crate::platform_ops::PlatformOps {
+    if let Some(bundles) = w.exit_bundles.take() {
         ops = ops.with_exit(Arc::new(crate::exit_ops::ExitOps {
             pool: w.pool.clone(),
             pools: pools.clone(),
@@ -273,8 +312,8 @@ pub(super) async fn platform_ops_for(
             imports: w.import_bundles.clone(),
             door: w.blob_door.clone(),
             stream: Some(stream.clone()),
-            blobs: w.pipeline,
-            stores: w.stores,
+            blobs: w.pipeline.take(),
+            stores: w.stores.take(),
             finish: Some(finisher.clone()),
             now: now.clone(),
         }));
@@ -282,7 +321,7 @@ pub(super) async fn platform_ops_for(
     // 18p U6. Present exactly when `platform_specs` registered the op, so
     // the `PlatformOps` invariant holds in both directions: no registered
     // op without state, and no state for an op nobody can call.
-    if let Some(buckets) = w.buckets {
+    if let Some(buckets) = w.buckets.take() {
         ops = ops.with_buckets(buckets);
     }
     if w.attest {
@@ -299,6 +338,18 @@ pub(super) async fn platform_ops_for(
             now: now.clone(),
         }));
     }
+    ops
+}
+
+/// The deploy door, the peer ops, the tenant ops and staging clones.
+fn with_apply_and_tenants(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+) -> (
+    crate::platform_ops::PlatformOps,
+    Arc<crate::tenant_ops::TenantOps>,
+) {
+    let OpsCtx { w, now, stream } = ctx;
     // 18l. Always, matching `platform_specs`: the state is the control
     // pool and the deployment's own space, and every assembled deployment
     // has both.
@@ -376,303 +427,366 @@ pub(super) async fn platform_ops_for(
         access: w.access.clones().unwrap_or_default(),
         tenants: Some(tenants.clone()),
     }));
+    (ops, tenants)
+}
 
-    // E3: the membership commands. Always wired, because they are always
-    // registered. The refresh hook rebuilds the door on this replica so a
-    // suspension is refused on the next request, and `MemberOps` announces
-    // on `ordo.members` so every other replica does the same.
-    {
-        let (refresh, directory) = match &w.members {
-            Some(m) => {
+/// The membership commands' state, with the refresh hook that rebuilds this
+/// replica's door, and the tenant ops told of it.
+fn member_ops(
+    ctx: &OpsCtx<'_, '_>,
+    tenants: &Arc<crate::tenant_ops::TenantOps>,
+) -> Arc<crate::member_ops::MemberOps> {
+    let OpsCtx { w, now, stream } = ctx;
+    let (refresh, directory) = match &w.members {
+        Some(m) => {
+            let (deployment, pool, metrics) =
+                (m.deployment.clone(), w.pool.clone(), m.metrics.clone());
+            let (access, delegations) = (w.access.clone(), w.delegations.clone());
+            let (credentials, secret) = (w.credentials.clone(), m.token_secret);
+            let hook: crate::member_ops::Refresh = Arc::new(move |space: &str| {
                 let (deployment, pool, metrics) =
-                    (m.deployment.clone(), w.pool.clone(), m.metrics.clone());
-                let (access, delegations) = (w.access.clone(), w.delegations.clone());
-                let (credentials, secret) = (w.credentials.clone(), m.token_secret);
-                let hook: crate::member_ops::Refresh = Arc::new(move |space: &str| {
-                    let (deployment, pool, metrics) =
-                        (deployment.clone(), pool.clone(), metrics.clone());
-                    let (access, delegations) = (access.clone(), delegations.clone());
-                    let (credentials, secret) = (credentials.clone(), secret);
-                    let space = space.to_string();
-                    Box::pin(async move {
-                        refresh_access_for(
-                            &deployment,
-                            &pool,
-                            &secret,
-                            &metrics,
-                            &access,
-                            delegations,
-                            &credentials,
-                            &space,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
-                    })
-                });
-                (Some(hook), m.directory.clone())
-            }
-            None => (None, None),
-        };
-        // 25e: a tenant made here is served by this replica's door before
-        // its maker is answered.
-        if let Some(hook) = &refresh {
-            tenants.refresh_with(hook.clone());
-        }
-        // Owner, 2026-10-21: the setup settings, and the door's view of the
-        // own tenants being set up.
-        tenants.set_setup(w.provisioning.setup);
-        w.access.wire_not_ready(tenants.not_ready());
-        let members = Arc::new(crate::member_ops::MemberOps {
-            control: w.pool.clone(),
-            pools: w.pools.clone(),
-            directory,
-            stream: Some(stream.clone()),
-            refresh,
-            now: now.clone(),
-            managed: w
-                .members
-                .as_ref()
-                .and_then(|m| m.credentials.as_ref())
-                .map(|_| crate::credential_ops::ManagedStore::new(w.pool.clone())),
-        });
-        // E4: admission policy, under the deployment's ceiling. Its table is
-        // the deployment's own record about a tenant, so it is created here
-        // with the others rather than by an operator command.
-        crate::admission::ensure_table(w.pool)
-            .await
-            .map_err(|e| BootRefusal::Database(e.to_string()))?;
-        // The tenants' second-step levels, read now that their table exists.
-        // Unread is a deployment whose tenants require nothing yet.
-        let _ = w.second_levels.load(w.pool).await;
-        // The connections each tenant accepts a two-step claim from. Unread
-        // is no tenant accepting any, the safe direction.
-        if let Some(acceptance) = crate::presence::upstream() {
-            let _ = crate::admission::load_presence_from(w.pool, &acceptance).await;
-        }
-        // The claim code was removed (owner, 2026-10-30). A deployment that
-        // still sets it boots; the log says it is ignored and names the
-        // first-comer setting. Its stored row is left for the later
-        // release's drop migration.
-        if let Some(note) =
-            crate::admission::ignored_claim_code_note(&|k: &str| std::env::var(k).ok())
-        {
-            eprintln!("  {note}");
-        }
-        // P2: the self-serve provisioning setting and its limits. The
-        // environment seeds them on a boot that finds nothing stored.
-        crate::self_serve::ensure_table(w.pool)
-            .await
-            .map_err(|e| BootRefusal::Database(e.to_string()))?;
-        let self_serve = crate::self_serve::SelfServeStore::new(w.pool.clone());
-        for note in crate::self_serve::boot(&self_serve, &w.provisioning, now())
-            .await
-            .map_err(|detail| BootRefusal::Invalid {
-                var: crate::self_serve::MODE_ENV,
-                detail: detail.to_string(),
-            })?
-        {
-            eprintln!("  {note}");
-        }
-        ops = ops.with_observed_cost(Arc::new(crate::observed_cost::ObservedCostOps {
-            costs: w.metrics.clone(),
-            home: w.home.0.clone(),
-            node: w.replica.to_string(),
-        }));
-        ops = ops.with_self_serve(Arc::new(crate::self_serve::SelfServeOps {
-            store: self_serve,
-            home: w.home.0.clone(),
-            now: now.clone(),
-            stream: Some(stream.clone()),
-        }));
-        if let Some(p) = w.session_policy.clone() {
-            ops = ops.with_session_policy(p);
-        }
-        if let Some(g) = w.guess_limits.clone() {
-            ops = ops.with_guess_limits(g);
-        }
-        // The touches tenants may choose (owner, 2026-11-05).
-        crate::tenant_touches::ensure_table(w.pool)
-            .await
-            .map_err(|e| BootRefusal::Database(e.to_string()))?;
-        ops = ops.with_touches(Arc::new(
-            crate::tenant_touches::TouchOps::on_pool(w.pool, w.home.0.clone())
-                .with_stream(stream.clone()),
-        ));
-        if let Some(c) = w.contact.clone() {
-            ops = ops.with_contact(c);
-        }
-        ops = ops.with_secrets(Arc::new(crate::secrets::SecretOps {
-            store: w.secrets.clone(),
-            now: now.clone(),
-            stream: Some(stream.clone()),
-        }));
-        ops = ops.with_fn_runs(Arc::new(crate::fn_runs::FnRunOps {
-            control: w.pool.clone(),
-            home: w.home.0.clone(),
-        }));
-        if let Some(keys) = w.console_keys.clone() {
-            ops = ops.with_console_keys(Arc::new(crate::console_keys::ConsoleKeyOps {
-                keys,
-                revocations: w.access.revocations.clone(),
-                now: now.clone(),
-                stream: Some(stream.clone()),
-            }));
-        }
-        ops = ops.with_guest(Arc::new(crate::auth::guest::GuestOps {
-            store: crate::auth::guest::GuestStore::new(w.pool.clone()),
-            home: w.home.0.clone(),
-            now: now.clone(),
-            stream: Some(stream.clone()),
-        }));
-        ops = ops.with_admission(Arc::new(crate::admission::Admission {
-            members: members.clone(),
-            store: crate::admission::PolicyStore::new(w.pool.clone())
-                .with_levels(w.second_levels.clone()),
-            tickets: w.members.as_ref().and_then(|m| m.tickets.clone()),
-            ceiling: w
-                .members
-                .as_ref()
-                .map(|m| m.ceiling.clone())
-                .unwrap_or_else(crate::admission::Ceiling::invitation_only),
-            home: Some(w.home.0.clone()),
-        }));
-        // E6: the password give and the reset, where there are credentials.
-        if let Some(c) = w.members.as_ref().and_then(|m| m.credentials.as_ref()) {
-            crate::credential_ops::ensure_table(w.pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            let m = w.members.as_ref().expect("credentials imply members");
-            if let (Some(directory), Some(tickets)) = (m.directory.clone(), m.tickets.clone()) {
-                ops = ops.with_credentials(Arc::new(crate::credential_ops::CredentialOps {
-                    members: members.clone(),
-                    directory,
-                    credentials: c.store.clone(),
-                    hasher: Arc::new(ordo_identity::Argon2idHasher::new()),
-                    tickets,
-                    managed: crate::credential_ops::ManagedStore::new(w.pool.clone()),
-                    revocations: c.revocations.clone(),
-                    session_max_secs: c.session_max_secs,
-                    allow_temporary: c.allow_temporary,
-                    control: w.pool.clone(),
-                    after_redeem: w.redeem_hook.clone(),
-                }));
-                // E7: what deleting a tenant does to the people it made.
-                // Wired where `$managed` exists, which is where credentials
-                // are.
-                ops = ops.with_identities(Arc::new(crate::tenant_identities::TenantIdentities {
-                    control: w.pool.clone(),
-                    connections: Arc::new(crate::tenant_identities::NoConnections),
-                    revocations: Some(c.revocations.clone()),
-                    session_max_secs: c.session_max_secs,
-                    stream: Some(stream.clone()),
-                    now: now.clone(),
-                }));
-            }
-        }
-        // G2: sharing between tenants, where tickets exist (authentication).
-        if let Some(tickets) = w.members.as_ref().and_then(|m| m.tickets.clone()) {
-            // 24e: invitations, on the same tickets.
-            ops = ops.with_invite(Arc::new(crate::invite_ops::InviteOps {
-                tickets: tickets.clone(),
-                stream: Some(stream.clone()),
-                now: now.clone(),
-            }));
-            let max_secs =
-                crate::share_ops::max_secs_from_env().map_err(|detail| BootRefusal::Invalid {
-                    var: crate::share_ops::MAX_SECS_ENV,
-                    detail,
-                })?;
-            ops = ops.with_share(Arc::new(crate::share_ops::ShareOps {
-                tickets,
-                stream: Some(stream.clone()),
-                now: now.clone(),
-                max_secs,
-                grants: share_grants,
-                members: members.clone(),
-                accept: w.acl.clone().map(|acl| {
-                    let live = w.access.clone();
-                    crate::share_accept::AcceptWiring {
-                        engine: Arc::new(move || live.current().engine.clone()),
-                        acl,
-                    }
-                }),
-            }));
-            // L1 to L3: open share links, on the same share state.
-            if let Some(share) = ops.share.clone() {
-                let settings = crate::share_links::LinkSettings::from_env()
-                    .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-                crate::share_links::ensure_table(&share.members.control)
+                    (deployment.clone(), pool.clone(), metrics.clone());
+                let (access, delegations) = (access.clone(), delegations.clone());
+                let (credentials, secret) = (credentials.clone(), secret);
+                let space = space.to_string();
+                Box::pin(async move {
+                    refresh_access_for(
+                        &deployment,
+                        &pool,
+                        &secret,
+                        &metrics,
+                        &access,
+                        delegations,
+                        &credentials,
+                        &space,
+                    )
                     .await
-                    .map_err(|e| BootRefusal::Database(e.to_string()))?;
-                ops = ops.with_links(Arc::new(
-                    crate::share_links::ShareLinks::new(share, settings)
-                        .with_home(w.home.0.clone()),
-                ));
-            }
+                    .map_err(|e| e.to_string())
+                })
+            });
+            (Some(hook), m.directory.clone())
         }
-        // Recovery R5: the deployment owner's recovery and succession ops.
-        // They read the person's directory, change a tenant's owner through
-        // the membership commands' own store, and reach recovery through the
-        // handle the authentication state fills.
-        // A tenant's part (R6): who it created, and what it has chosen about
-        // holding a recovered person. `$managed` exists where credentials do.
-        crate::recovery_hold::ensure_table(w.pool)
-            .await
-            .map_err(|e| BootRefusal::Database(e.to_string()))?;
-        let managed = w
+        None => (None, None),
+    };
+    // 25e: a tenant made here is served by this replica's door before
+    // its maker is answered.
+    if let Some(hook) = &refresh {
+        tenants.refresh_with(hook.clone());
+    }
+    // Owner, 2026-10-21: the setup settings, and the door's view of the
+    // own tenants being set up.
+    tenants.set_setup(w.provisioning.setup);
+    w.access.wire_not_ready(tenants.not_ready());
+    Arc::new(crate::member_ops::MemberOps {
+        control: w.pool.clone(),
+        pools: w.pools.clone(),
+        directory,
+        stream: Some(stream.clone()),
+        refresh,
+        now: now.clone(),
+        managed: w
             .members
             .as_ref()
             .and_then(|m| m.credentials.as_ref())
-            .map(|_| crate::credential_ops::ManagedStore::new(w.pool.clone()));
-        let grants_for_succession = ops.grants.clone();
-        ops = ops.with_identity(Arc::new(crate::identity_ops::IdentityOps {
-            recovery: w.recovery.clone(),
-            directory: w.members.as_ref().and_then(|m| m.directory.clone()),
-            members: members.clone(),
-            home: w.home.0.clone(),
-            managed,
-            tenants: Some(crate::recovery_hold::TenantRecovery::new(
-                w.pool.clone(),
-                w.recovery_policy.hold_default,
-            )),
-            // Completing a succession ends the departed owners' delegations
-            // and their grants to apps, through the consent records.
-            consents: Some(crate::consent::Consents {
-                pool: w.pool.clone(),
-                delegations: w.delegations.clone(),
-                grants: grants_for_succession,
-            }),
+            .map(|_| crate::credential_ops::ManagedStore::new(w.pool.clone())),
+    })
+}
+
+/// The admission table, the tenants' levels and presence acceptance, the
+/// self-serve setting, observed cost.
+async fn with_admission_settings(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+) -> Result<crate::platform_ops::PlatformOps, BootRefusal> {
+    let OpsCtx { w, now, stream } = ctx;
+    // E4: admission policy, under the deployment's ceiling. Its table is
+    // the deployment's own record about a tenant, so it is created here
+    // with the others rather than by an operator command.
+    crate::admission::ensure_table(w.pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    // The tenants' second-step levels, read now that their table exists.
+    // Unread is a deployment whose tenants require nothing yet.
+    let _ = w.second_levels.load(w.pool).await;
+    // The connections each tenant accepts a two-step claim from. Unread
+    // is no tenant accepting any, the safe direction.
+    if let Some(acceptance) = crate::presence::upstream() {
+        let _ = crate::admission::load_presence_from(w.pool, &acceptance).await;
+    }
+    // The claim code was removed (owner, 2026-10-30). A deployment that
+    // still sets it boots; the log says it is ignored and names the
+    // first-comer setting. Its stored row is left for the later
+    // release's drop migration.
+    if let Some(note) = crate::admission::ignored_claim_code_note(&|k: &str| std::env::var(k).ok())
+    {
+        eprintln!("  {note}");
+    }
+    // P2: the self-serve provisioning setting and its limits. The
+    // environment seeds them on a boot that finds nothing stored.
+    crate::self_serve::ensure_table(w.pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    let self_serve = crate::self_serve::SelfServeStore::new(w.pool.clone());
+    for note in crate::self_serve::boot(&self_serve, &w.provisioning, now())
+        .await
+        .map_err(|detail| BootRefusal::Invalid {
+            var: crate::self_serve::MODE_ENV,
+            detail: detail.to_string(),
+        })?
+    {
+        eprintln!("  {note}");
+    }
+    ops = ops.with_observed_cost(Arc::new(crate::observed_cost::ObservedCostOps {
+        costs: w.metrics.clone(),
+        home: w.home.0.clone(),
+        node: w.replica.to_string(),
+    }));
+    ops = ops.with_self_serve(Arc::new(crate::self_serve::SelfServeOps {
+        store: self_serve,
+        home: w.home.0.clone(),
+        now: now.clone(),
+        stream: Some(stream.clone()),
+    }));
+    Ok(ops)
+}
+
+/// The sign-in settings ops, touches, secrets, function runs, console keys,
+/// guests and admission.
+async fn with_account_ops(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+    members: &Arc<crate::member_ops::MemberOps>,
+) -> Result<crate::platform_ops::PlatformOps, BootRefusal> {
+    let OpsCtx { w, now, stream } = ctx;
+    if let Some(p) = w.session_policy.clone() {
+        ops = ops.with_session_policy(p);
+    }
+    if let Some(g) = w.guess_limits.clone() {
+        ops = ops.with_guess_limits(g);
+    }
+    // The touches tenants may choose (owner, 2026-11-05).
+    crate::tenant_touches::ensure_table(w.pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    ops = ops.with_touches(Arc::new(
+        crate::tenant_touches::TouchOps::on_pool(w.pool, w.home.0.clone())
+            .with_stream(stream.clone()),
+    ));
+    if let Some(c) = w.contact.clone() {
+        ops = ops.with_contact(c);
+    }
+    ops = ops.with_secrets(Arc::new(crate::secrets::SecretOps {
+        store: w.secrets.clone(),
+        now: now.clone(),
+        stream: Some(stream.clone()),
+    }));
+    ops = ops.with_fn_runs(Arc::new(crate::fn_runs::FnRunOps {
+        control: w.pool.clone(),
+        home: w.home.0.clone(),
+    }));
+    if let Some(keys) = w.console_keys.clone() {
+        ops = ops.with_console_keys(Arc::new(crate::console_keys::ConsoleKeyOps {
+            keys,
+            revocations: w.access.revocations.clone(),
+            now: now.clone(),
+            stream: Some(stream.clone()),
         }));
-        // 27aq: leaving a tenant reads the release rule of the program being
-        // served, on every call, and writes through the protocol into the
-        // tenant's chain.
-        // The name a leaver's seat keeps is the app developer's choice
-        // (owner, 2026-10-06): kept unless `ORDO_MEMBER_LEFT_NAME` says
-        // otherwise. A value that cannot be used refuses the boot by name.
-        let left_name =
-            crate::release_ops::left_name_from_env().map_err(|detail| BootRefusal::Invalid {
-                var: crate::release_ops::LEFT_NAME_ENV,
-                detail,
-            })?;
-        ops = ops.with_release(Arc::new(crate::release_ops::ReleaseOps {
-            members: members.clone(),
-            spaces: w.spaces.clone(),
-            grants: Some(release_grants),
-            left_name,
-        }));
-        // 27ah: a tenant's own profile and groups, written into the tenant's
-        // chain through the same resolver an op call uses.
-        {
-            let live = w.access.clone();
-            ops = ops.with_profiles(Arc::new(crate::profile_ops::ProfileOps {
-                spaces: w.spaces.clone(),
+    }
+    ops = ops.with_guest(Arc::new(crate::auth::guest::GuestOps {
+        store: crate::auth::guest::GuestStore::new(w.pool.clone()),
+        home: w.home.0.clone(),
+        now: now.clone(),
+        stream: Some(stream.clone()),
+    }));
+    ops = ops.with_admission(Arc::new(crate::admission::Admission {
+        members: members.clone(),
+        store: crate::admission::PolicyStore::new(w.pool.clone())
+            .with_levels(w.second_levels.clone()),
+        tickets: w.members.as_ref().and_then(|m| m.tickets.clone()),
+        ceiling: w
+            .members
+            .as_ref()
+            .map(|m| m.ceiling.clone())
+            .unwrap_or_else(crate::admission::Ceiling::invitation_only),
+        home: Some(w.home.0.clone()),
+    }));
+    Ok(ops)
+}
+
+/// E6 and E7: the password give and the reset, and what deleting a tenant
+/// does to the people it made, where there are credentials.
+async fn with_credential_ops(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+    members: &Arc<crate::member_ops::MemberOps>,
+) -> Result<crate::platform_ops::PlatformOps, BootRefusal> {
+    let OpsCtx { w, now, stream } = ctx;
+    // E6: the password give and the reset, where there are credentials.
+    if let Some(c) = w.members.as_ref().and_then(|m| m.credentials.as_ref()) {
+        crate::credential_ops::ensure_table(w.pool)
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+        let m = w.members.as_ref().expect("credentials imply members");
+        if let (Some(directory), Some(tickets)) = (m.directory.clone(), m.tickets.clone()) {
+            ops = ops.with_credentials(Arc::new(crate::credential_ops::CredentialOps {
                 members: members.clone(),
-                engine: Arc::new(move || live.current().engine.clone()),
+                directory,
+                credentials: c.store.clone(),
+                hasher: Arc::new(ordo_identity::Argon2idHasher::new()),
+                tickets,
+                managed: crate::credential_ops::ManagedStore::new(w.pool.clone()),
+                revocations: c.revocations.clone(),
+                session_max_secs: c.session_max_secs,
+                allow_temporary: c.allow_temporary,
+                control: w.pool.clone(),
+                after_redeem: w.redeem_hook.clone(),
+            }));
+            // E7: what deleting a tenant does to the people it made.
+            // Wired where `$managed` exists, which is where credentials
+            // are.
+            ops = ops.with_identities(Arc::new(crate::tenant_identities::TenantIdentities {
+                control: w.pool.clone(),
+                connections: Arc::new(crate::tenant_identities::NoConnections),
+                revocations: Some(c.revocations.clone()),
+                session_max_secs: c.session_max_secs,
+                stream: Some(stream.clone()),
+                now: now.clone(),
             }));
         }
-        ops = ops.with_members(members);
     }
+    Ok(ops)
+}
 
+/// Invitations, sharing and share links, where tickets exist.
+async fn with_sharing(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+    members: &Arc<crate::member_ops::MemberOps>,
+    share_grants: Arc<dyn ordo_identity::grants::GrantRegistry>,
+) -> Result<crate::platform_ops::PlatformOps, BootRefusal> {
+    let OpsCtx { w, now, stream } = ctx;
+    // G2: sharing between tenants, where tickets exist (authentication).
+    if let Some(tickets) = w.members.as_ref().and_then(|m| m.tickets.clone()) {
+        // 24e: invitations, on the same tickets.
+        ops = ops.with_invite(Arc::new(crate::invite_ops::InviteOps {
+            tickets: tickets.clone(),
+            stream: Some(stream.clone()),
+            now: now.clone(),
+        }));
+        let max_secs =
+            crate::share_ops::max_secs_from_env().map_err(|detail| BootRefusal::Invalid {
+                var: crate::share_ops::MAX_SECS_ENV,
+                detail,
+            })?;
+        ops = ops.with_share(Arc::new(crate::share_ops::ShareOps {
+            tickets,
+            stream: Some(stream.clone()),
+            now: now.clone(),
+            max_secs,
+            grants: share_grants,
+            members: members.clone(),
+            accept: w.acl.clone().map(|acl| {
+                let live = w.access.clone();
+                crate::share_accept::AcceptWiring {
+                    engine: Arc::new(move || live.current().engine.clone()),
+                    acl,
+                }
+            }),
+        }));
+        // L1 to L3: open share links, on the same share state.
+        if let Some(share) = ops.share.clone() {
+            let settings = crate::share_links::LinkSettings::from_env()
+                .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
+            crate::share_links::ensure_table(&share.members.control)
+                .await
+                .map_err(|e| BootRefusal::Database(e.to_string()))?;
+            ops = ops.with_links(Arc::new(
+                crate::share_links::ShareLinks::new(share, settings).with_home(w.home.0.clone()),
+            ));
+        }
+    }
+    Ok(ops)
+}
+
+/// Recovery and succession, leaving a tenant, profiles, and the membership
+/// commands themselves.
+async fn with_recovery_and_release(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+    members: Arc<crate::member_ops::MemberOps>,
+    release_grants: Arc<dyn ordo_identity::grants::GrantRegistry>,
+) -> Result<crate::platform_ops::PlatformOps, BootRefusal> {
+    let OpsCtx { w, .. } = ctx;
+    // Recovery R5: the deployment owner's recovery and succession ops.
+    // They read the person's directory, change a tenant's owner through
+    // the membership commands' own store, and reach recovery through the
+    // handle the authentication state fills.
+    // A tenant's part (R6): who it created, and what it has chosen about
+    // holding a recovered person. `$managed` exists where credentials do.
+    crate::recovery_hold::ensure_table(w.pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    let managed = w
+        .members
+        .as_ref()
+        .and_then(|m| m.credentials.as_ref())
+        .map(|_| crate::credential_ops::ManagedStore::new(w.pool.clone()));
+    let grants_for_succession = ops.grants.clone();
+    ops = ops.with_identity(Arc::new(crate::identity_ops::IdentityOps {
+        recovery: w.recovery.clone(),
+        directory: w.members.as_ref().and_then(|m| m.directory.clone()),
+        members: members.clone(),
+        home: w.home.0.clone(),
+        managed,
+        tenants: Some(crate::recovery_hold::TenantRecovery::new(
+            w.pool.clone(),
+            w.recovery_policy.hold_default,
+        )),
+        // Completing a succession ends the departed owners' delegations
+        // and their grants to apps, through the consent records.
+        consents: Some(crate::consent::Consents {
+            pool: w.pool.clone(),
+            delegations: w.delegations.clone(),
+            grants: grants_for_succession,
+        }),
+    }));
+    // 27aq: leaving a tenant reads the release rule of the program being
+    // served, on every call, and writes through the protocol into the
+    // tenant's chain.
+    // The name a leaver's seat keeps is the app developer's choice
+    // (owner, 2026-10-06): kept unless `ORDO_MEMBER_LEFT_NAME` says
+    // otherwise. A value that cannot be used refuses the boot by name.
+    let left_name =
+        crate::release_ops::left_name_from_env().map_err(|detail| BootRefusal::Invalid {
+            var: crate::release_ops::LEFT_NAME_ENV,
+            detail,
+        })?;
+    ops = ops.with_release(Arc::new(crate::release_ops::ReleaseOps {
+        members: members.clone(),
+        spaces: w.spaces.clone(),
+        grants: Some(release_grants),
+        left_name,
+    }));
+    // 27ah: a tenant's own profile and groups, written into the tenant's
+    // chain through the same resolver an op call uses.
+    {
+        let live = w.access.clone();
+        ops = ops.with_profiles(Arc::new(crate::profile_ops::ProfileOps {
+            spaces: w.spaces.clone(),
+            members: members.clone(),
+            engine: Arc::new(move || live.current().engine.clone()),
+        }));
+    }
+    ops = ops.with_members(members);
+    Ok(ops)
+}
+
+/// Pausing, settings, the tenant list, the security record and quotas.
+async fn with_tenant_admin(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+) -> Result<crate::platform_ops::PlatformOps, BootRefusal> {
+    let OpsCtx { w, now, stream } = ctx;
     // 27ar: pausing a tenant. Always wired: the gate reads the register on
     // every op call, and the register is loaded here from the registry so a
     // tenant paused before this boot is refused from the first request.
@@ -713,7 +827,16 @@ pub(super) async fn platform_ops_for(
         stream: Some(stream.clone()),
         now: now.clone(),
     }));
+    Ok(ops)
+}
 
+/// The consent ceremony and `std.space.reap`.
+async fn with_consent_and_reap(
+    mut ops: crate::platform_ops::PlatformOps,
+    ctx: &OpsCtx<'_, '_>,
+    consent_grants: Arc<dyn ordo_identity::grants::GrantRegistry>,
+) -> Result<crate::platform_ops::PlatformOps, BootRefusal> {
+    let OpsCtx { w, now, stream } = ctx;
     // 11-15: `std.space.reap`. Always wired, for `with_tenants`' reason —
     // a deployment that creates tenants can leave a failed one behind, and
     // the op that releases it must not depend on configuration the failure
@@ -748,7 +871,5 @@ pub(super) async fn platform_ops_for(
         stream: Some(stream.clone()),
         now: now.clone(),
     }));
-
-    ops = ops.with_origins(w.origins.clone());
-    Ok(Arc::new(ops))
+    Ok(ops)
 }

@@ -1053,7 +1053,7 @@ codex app merge into notes-v2 is in.
 | The own database holds the version | yes, in the schema step | yes, `sa::holds` | yes since 2026-12-03, `sa::holds`; before, at start only |
 | Kept blind indexes traded back (B10) | yes since 2026-12-03 | yes | yes since 2026-12-03 |
 | Stored, not revoked, through promotion | yes | yes | yes |
-| Below `versions.minimum` | yes | yes | no, at start only |
+| Below `versions.minimum` | yes | yes | yes since 2026-12-04; before, at start only |
 | Another rollout open | refused | refused | skipped: it is that rollout |
 
 - Deliberate: the rollout's end moves no tenant pin (Q5) and is not
@@ -1069,8 +1069,12 @@ codex app merge into notes-v2 is in.
   named `..._across_a_new_normalize_finds_every_row`). Unchanged and by
   design: during a rollout back, a tenant on the own database is
   refused its pin until the end, naming `ordo rollback`.
-- Gap 3, small: `versions.minimum` raised during a rollout is not read
-  again at its end.
+- Gap 3, proven and fixed 2026-12-04: `versions.minimum` raised during
+  a rollout was not read again at its end, so a rollout back could put
+  "active" below it. All 3 routes and the rollout's pins now call
+  `Versions::refuse_below_minimum_in` under the pin lock
+  (`tests/rollouts.rs`,
+  `a_rollouts_end_is_refused_below_a_minimum_raised_meanwhile`).
 - Left duplicated: `Rollouts::start` reads `schema_state` itself, because
   it also allows a database that a move with dual writes will expand, and
   it uses the compiled program afterwards. The apply sequence reads it

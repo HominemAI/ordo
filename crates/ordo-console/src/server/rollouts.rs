@@ -22,7 +22,10 @@
 //! | `POST moves/revert-soak` | `std.deployment.revertSoak` | both touches |
 //!
 //! A rollout's controls are moves, and a move asks no touch at the
-//! deployment (owner, 2026-11-05). The moves themselves are read from
+//! deployment (owner, 2026-11-05): they are sent with the plain call, as
+//! the door's `NO_PRESENCE` list has them. Until 2026-12-05 they went
+//! through `op_present`, which refused a console key session that held no
+//! deployment touch. The moves themselves are read from
 //! `std.deployment.tenants` (`move`), on the Tenants route.
 //!
 //! The console checks only the shape of a body. What a rollout, a hold or
@@ -253,7 +256,7 @@ async fn rollout_start(
         "version={version} strategy={}",
         given(&req.strategy).unwrap_or("setting")
     );
-    let row = first(who.door(c)?.op_present(START, &params).await?);
+    let row = first(who.door(c)?.op(START, false, &params).await?);
     call.detail = format!(
         "rollout={} version={version} strategy={}",
         row["id"],
@@ -270,7 +273,7 @@ async fn rollout_resume(
     _body: &[u8],
 ) -> Result<Reply, ConsoleError> {
     let who = c.who(call, headers, Need::Touch).await?;
-    let row = first(who.door(c)?.op_present(RESUME, &json!({})).await?);
+    let row = first(who.door(c)?.op(RESUME, false, &json!({})).await?);
     call.detail = format!("rollout={}", row["id"]);
     Ok(Reply::json(row))
 }
@@ -300,7 +303,7 @@ async fn rollout_skip(
         params["reason"] = json!(r);
     }
     call.detail = format!("tenant={tenant}");
-    let rows = who.door(c)?.op_present(SKIP, &params).await?;
+    let rows = who.door(c)?.op(SKIP, false, &params).await?;
     Ok(Reply::json(first(rows)))
 }
 
@@ -316,7 +319,7 @@ async fn rollout_retry(
     call.detail = format!("tenant={tenant}");
     let rows = who
         .door(c)?
-        .op_present(RETRY, &json!({ "tenant": tenant }))
+        .op(RETRY, false, &json!({ "tenant": tenant }))
         .await?;
     Ok(Reply::json(first(rows)))
 }
@@ -339,7 +342,11 @@ async fn rollout_abort(
     let reason = reason_of(&parse::<ReasonBody>(body)?.reason)?;
     let row = first(
         who.door(c)?
-            .op_present(ABORT, &json!({ "reason": reason.unwrap_or_default() }))
+            .op(
+                ABORT,
+                false,
+                &json!({ "reason": reason.unwrap_or_default() }),
+            )
             .await?,
     );
     call.detail = format!("rollout={}", row["id"]);
@@ -358,7 +365,7 @@ async fn rollout_finish(
     if let Some(r) = reason_of(&parse::<ReasonBody>(body)?.reason)? {
         params["reason"] = json!(r);
     }
-    let row = first(who.door(c)?.op_present(FINISH, &params).await?);
+    let row = first(who.door(c)?.op(FINISH, false, &params).await?);
     call.detail = format!("rollout={}", row["id"]);
     Ok(Reply::json(row))
 }
@@ -380,7 +387,7 @@ async fn rollout_hold(
         params["reason"] = json!(r);
     }
     call.detail = format!("tenant={tenant} clear={}", req.clear);
-    let rows = who.door(c)?.op_present(HOLD, &params).await?;
+    let rows = who.door(c)?.op(HOLD, false, &params).await?;
     Ok(Reply::json(first(rows)))
 }
 

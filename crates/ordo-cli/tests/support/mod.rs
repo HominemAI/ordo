@@ -13,6 +13,7 @@
 #![allow(dead_code)]
 
 pub mod door;
+pub mod fake_door;
 
 use std::path::PathBuf;
 use std::process::Command;

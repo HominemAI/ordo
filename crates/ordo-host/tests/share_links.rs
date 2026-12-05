@@ -2345,8 +2345,8 @@ async fn thirty_wrong_link_passwords_are_slowed_and_the_right_one_opens_after_th
         } else {
             assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "try {i}: {b}");
             assert_eq!(b["error"]["code"], "too_many_attempts");
-            assert_eq!(wait, Some(1), "try {i}");
-            assert_eq!(b["error"]["retry_after"], 1);
+            assert_eq!(wait, Some(2), "try {i}");
+            assert_eq!(b["error"]["retry_after"], 2);
             assert_eq!(b["error"]["setting"], SET_PASSWORD_LIMITS);
         }
     }
@@ -2369,7 +2369,8 @@ async fn thirty_wrong_link_passwords_are_slowed_and_the_right_one_opens_after_th
     // No lock: the slowdown never locks.
     assert!(events_of(&h, "link-locked").is_empty());
 
-    let later = link_app(&h, NOW + 1);
+    // The 1-second wait holds through the whole next second.
+    let later = link_app(&h, NOW + 2);
     let (st, _, b) = open_link_waits(&later, right).await;
     assert_eq!(st, StatusCode::OK, "after the wait: {b}");
     for _ in 0..5 {
@@ -2395,7 +2396,7 @@ async fn the_link_slowdown_is_shared_between_two_doors_on_one_database() {
     for door in [&a, &b] {
         let (st, wait, out) = open_link_waits(door, wrong.clone()).await;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{out}");
-        assert_eq!(wait, Some(1));
+        assert_eq!(wait, Some(2));
     }
 }
 

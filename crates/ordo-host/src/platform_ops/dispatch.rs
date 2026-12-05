@@ -68,22 +68,7 @@ impl PlatformOps {
             // reported in the answer and never turns a completed erasure into
             // a refusal.
             crate::exit_ops::DELETE if self.identities.is_some() => {
-                let mut out = self.exit()?.delete(space, bound, caller).await?;
-                let settled = match &self.identities {
-                    Some(ids) => match ids.after_delete(space, caller).await {
-                        Ok(o) => json!({
-                            "released": o.released,
-                            "removed": o.removed,
-                            "retired": o.retired,
-                        }),
-                        Err(e) => json!({ "error": e }),
-                    },
-                    None => serde_json::Value::Null,
-                };
-                if let Some(row) = out.rows.first_mut() {
-                    row["identities"] = settled;
-                }
-                Ok(out)
+                self.delete_settled(space, bound, caller).await
             }
             crate::exit_ops::DELETE => self.exit()?.delete(space, bound, caller).await,
             crate::attest_ops::ATTEST_TO => self.attest()?.attest_to(space, bound, caller).await,
@@ -112,6 +97,44 @@ impl PlatformOps {
             crate::apply_op::APPLY => {
                 crate::apply_op::apply(self.apply_ops()?, self.peers(), space, bound, caller).await
             }
+            _ => self.execute_versions(op, space, bound, caller).await,
+        }
+    }
+
+    /// The settlement half of [`Self::execute_all`]'s guarded delete.
+    async fn delete_settled(
+        &self,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        let mut out = self.exit()?.delete(space, bound, caller).await?;
+        let settled = match &self.identities {
+            Some(ids) => match ids.after_delete(space, caller).await {
+                Ok(o) => json!({
+                    "released": o.released,
+                    "removed": o.removed,
+                    "retired": o.retired,
+                }),
+                Err(e) => json!({ "error": e }),
+            },
+            None => serde_json::Value::Null,
+        };
+        if let Some(row) = out.rows.first_mut() {
+            row["identities"] = settled;
+        }
+        Ok(out)
+    }
+
+    /// [`Self::execute_all`]'s next arms: peers, branches, versions, clones, tenants and pausing.
+    async fn execute_versions(
+        &self,
+        op: &OpSpec,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        match op.name.as_str() {
             name if crate::peer_ops::OPS.contains(&name) => {
                 wired(&self.peer, "the ops between deployments", "for them")?
                     .execute(name, space, bound, caller)
@@ -182,6 +205,19 @@ impl PlatformOps {
             name if crate::pause::OPS.contains(&name) => {
                 self.pause_ops()?.execute(name, space, bound, caller).await
             }
+            _ => self.execute_people(op, space, bound, caller).await,
+        }
+    }
+
+    /// [`Self::execute_all`]'s next arms: people, profiles, membership, providers and consent.
+    async fn execute_people(
+        &self,
+        op: &OpSpec,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        match op.name.as_str() {
             // G5: who is in a tenant and what they may do.
             name if crate::people_ops::OPS.contains(&name) => {
                 let state = crate::people_ops::PeopleState {
@@ -260,6 +296,19 @@ impl PlatformOps {
                     .execute(name, space, bound, caller)
                     .await
             }
+            _ => self.execute_settings(op, space, bound, caller).await,
+        }
+    }
+
+    /// [`Self::execute_all`]'s next arms: sharing, guests, sign-in settings and the deployment's own reads.
+    async fn execute_settings(
+        &self,
+        op: &OpSpec,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        match op.name.as_str() {
             name if crate::share_ops::OPS.contains(&name) => {
                 let engine = self.engine();
                 self.share_ops()?
@@ -333,6 +382,19 @@ impl PlatformOps {
                 .execute(space, bound)
                 .await
             }
+            _ => self.execute_accounts(op, space, bound, caller).await,
+        }
+    }
+
+    /// [`Self::execute_all`]'s last arms: quotas, keys, secrets, function runs, self-serve, people's credentials and origins.
+    async fn execute_accounts(
+        &self,
+        op: &OpSpec,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        match op.name.as_str() {
             name if crate::fleet::OPS.contains(&name) => {
                 let ops = wired(&self.tenant_list, "std.deployment.tenants", "for it")?;
                 let engine = self.engine();

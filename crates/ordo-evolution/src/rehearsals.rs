@@ -271,6 +271,17 @@ pub enum RehearsalRefusal {
     Store(PoolError),
 }
 
+impl RehearsalRefusal {
+    /// The fault class, for a caller that answers a store's typed fault
+    /// its own way. Every refusal that is not the database's is `Refused`.
+    pub fn fault_class(&self) -> ordo_fault::FaultClass {
+        match self {
+            RehearsalRefusal::Store(e) => e.class(),
+            _ => ordo_fault::FaultClass::Refused,
+        }
+    }
+}
+
 impl From<PoolError> for RehearsalRefusal {
     fn from(e: PoolError) -> Self {
         RehearsalRefusal::Store(e)

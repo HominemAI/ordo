@@ -1148,6 +1148,18 @@ pub enum RolloutRefusal {
     Store(PoolError),
 }
 
+impl RolloutRefusal {
+    /// The fault class, for a caller that answers a store's typed fault
+    /// its own way. Every refusal that is not the database's is `Refused`.
+    pub fn fault_class(&self) -> ordo_fault::FaultClass {
+        match self {
+            RolloutRefusal::Store(e) => e.class(),
+            RolloutRefusal::Version(e) => e.class(),
+            _ => ordo_fault::FaultClass::Refused,
+        }
+    }
+}
+
 impl From<PoolError> for RolloutRefusal {
     fn from(e: PoolError) -> RolloutRefusal {
         RolloutRefusal::Store(e)

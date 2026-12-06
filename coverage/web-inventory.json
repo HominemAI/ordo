@@ -3879,6 +3879,13 @@
       "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.keyStatus"
     },
     {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.recordUse",
+      "symbol": "RECORD_USE",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
+    },
+    {
       "kind": "route-candidate",
       "file": "crates/ordo-playground/src/server.rs",
       "expression": "\"/\", get(|| async { Html(include_str!(\"index.html\")) })",

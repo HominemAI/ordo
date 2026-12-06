@@ -1,6 +1,6 @@
 {
- "date": "2026-12-05",
- "text": "2026-12-05 The CI and SOLID restructuring is closed (PR 137 to 185): host 161,033 to 80,396 lines, 8 crates split out, its dependency cycle 67 files to 4, a CI round about 12 min to 10, every push to bleeding fully tested. Work returns to evolution and federation. Two tasks wait under Future: [[rule-9-the-database-error-loses]] and [[split-the-two-broad-files-in]].",
+ "date": "2026-12-06",
+ "text": "G8 is carried onto the split crates as PR 189, replacing PR 117: peers are read through the door only, and the shared-database path is gone. A review moved the grant matcher below evolution and folded 5 duplicates. See [[federation-ordo-deployments-share-data-through]]. One flaky CLI test is filed: [[cli-identity-test-races-on-table-create]].",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,12 @@
  ],
  "look": [
   {
-   "id": "federation-build-5-choices-from-steps",
-   "why": "asks 20 and 21: KMS signing key, first key"
+   "id": "federation-ordo-deployments-share-data-through",
+   "why": "PR 189, G8"
   },
   {
-   "id": "versions-remainders-the-build-left-with",
-   "why": "ask 5: orphaned public field"
+   "id": "federation-build-5-choices-from-steps",
+   "why": "asks 24, 29 to 31 after G8"
   },
   {
    "id": "rule-9-the-database-error-loses",

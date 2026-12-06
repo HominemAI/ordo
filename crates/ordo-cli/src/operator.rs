@@ -2856,6 +2856,7 @@ async fn deploys(flags: Flags) -> Outcome {
         provenance,
         stored,
         activations: log,
+        linked,
         ..
     } = match ordo_host::apply_op::history(&pool, limit).await {
         Ok(h) => h,
@@ -2894,6 +2895,16 @@ async fn deploys(flags: Flags) -> Outcome {
             a.at.0,
             a.actor
         ));
+    }
+    let linked = linked.lines();
+    if !linked.is_empty() {
+        out.push_str(
+            "\nLINKED DEPLOYMENTS (each holder as last heard, each grant of the active version)\n",
+        );
+        for line in linked {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     Outcome::ok(out)
 }

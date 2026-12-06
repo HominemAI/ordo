@@ -52,7 +52,9 @@ pub type Served = Vec<(String, Vec<PeerUses>)>;
 
 /// The peer ops of each version this deployment serves now, read from the
 /// control database. `cache` holds each version's ops once compiled: a
-/// stored version's source does not change.
+/// stored version's source does not change. A version that does not
+/// compile here is logged once and compared with nothing: this node cannot
+/// serve it either, and the release check names it.
 pub async fn served_calls(
     pool: &Pool,
     cache: &mut HashMap<String, Vec<PeerUses>>,
@@ -65,10 +67,19 @@ pub async fn served_calls(
             let Some(stored) = versions.get(&v).await.map_err(|e| e.to_string())? else {
                 continue;
             };
-            let calls = ordo_evolution::schema_apply::Program::compile(&stored.source)
-                .map(|p| calls_of(&p.schema))
-                .map_err(|e| format!("version {v} does not compile here: {e}"))?;
-            cache.insert(v.clone(), calls);
+            match ordo_evolution::schema_apply::Program::compile(&stored.source) {
+                Ok(p) => {
+                    cache.insert(v.clone(), calls_of(&p.schema));
+                }
+                Err(e) => {
+                    // Said once: the same source fails the same way.
+                    eprintln!(
+                        "peers: version {v} does not compile here ({e}); the holders' grants \
+                         are not compared with it"
+                    );
+                    cache.insert(v.clone(), Vec::new());
+                }
+            }
         }
         out.push((v.clone(), cache[&v].clone()));
     }

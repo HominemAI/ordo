@@ -335,6 +335,104 @@ pub async fn holders(pool: &Pool) -> Result<Vec<HolderSeen>, PoolError> {
         .collect())
 }
 
+// ── the linked deployments, for a person ──────────────────────────────────
+
+/// **The deployments linked to this one** (owner, 2026-11-30, ask 30):
+/// each holder it calls, with the version it serves and what that breaks
+/// here, and each grant the serving version gives, with the consumer tied
+/// to it. A holder learns nothing of a consumer's version, so a consumer
+/// is shown by its grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Linked {
+    pub holders: Vec<HolderSeen>,
+    /// Each grant of the serving version, and the consumer's handle when
+    /// `ORDO_CONSUMER_<NAME>_CLIENT` ties one.
+    pub grants: Vec<(Expanded, Option<String>)>,
+}
+
+impl Linked {
+    /// Read both from the control database: the holders as last heard,
+    /// the grants of the version `active` names.
+    pub async fn read(
+        pool: &Pool,
+        active: Option<&str>,
+        var: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Result<Linked, PoolError> {
+        let grants = match active {
+            Some(v) => crate::consumer_grants::stored(pool, v).await?,
+            None => Vec::new(),
+        };
+        Ok(Linked {
+            holders: holders(pool).await?,
+            grants: grants
+                .into_iter()
+                .map(|g| {
+                    let tied = (!g.provider)
+                        .then(|| var(&client_env(&g.name)))
+                        .flatten()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty());
+                    (g, tied)
+                })
+                .collect(),
+        })
+    }
+
+    /// The lines `ordo deploys` prints. Empty when nothing is linked.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for h in &self.holders {
+            out.push(format!("  peer      {}", h.serves_line()));
+            for b in &h.breaks {
+                out.push(format!(
+                    "            BREAKS {}: no longer granted, called by version(s) {}",
+                    b.op,
+                    b.versions.join(", ")
+                ));
+            }
+        }
+        for (g, tied) in &self.grants {
+            let to = match (g.provider, tied) {
+                (true, _) => "every deployment it vouches for".to_string(),
+                (false, Some(id)) => format!("consumer `{id}`"),
+                (false, None) => format!("no consumer: {} is not set", client_env(&g.name)),
+            };
+            out.push(format!(
+                "  grant     {} to {to}: {}",
+                g.header(),
+                g.ops.join(", ")
+            ));
+        }
+        out
+    }
+
+    /// The field `std.deployment.versions` answers.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "holders": self.holders.iter().map(|h| serde_json::json!({
+                "peer": h.peer,
+                "handle": h.handle,
+                "version": h.version,
+                "release": h.release,
+                "granted": h.granted,
+                "breaks": h.breaks.iter().map(|b| serde_json::json!({
+                    "op": b.op,
+                    "versions": b.versions,
+                })).collect::<Vec<_>>(),
+                "changedAt": h.recorded_at,
+                "heardAt": h.checked_at,
+            })).collect::<Vec<_>>(),
+            "grants": self.grants.iter().map(|(g, tied)| serde_json::json!({
+                "grant": g.name,
+                "provider": g.provider,
+                "asItself": g.as_itself,
+                "consumer": tied,
+                "ops": g.ops,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
 // ── the ops a version calls ───────────────────────────────────────────────
 
 /// **The holders' ops a version calls**, by peer: each `peer` block's ops,

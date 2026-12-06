@@ -1364,6 +1364,10 @@ pub struct History {
     /// Each revoked version's mark (§1.11). A version not revoked is
     /// absent.
     pub revoked: std::collections::BTreeMap<String, versions::Revocation>,
+    /// The deployments linked to this one (owner, 2026-11-30, ask 30): each
+    /// holder it calls, with the version it serves and what that breaks
+    /// here, and each grant the active version gives.
+    pub linked: crate::peer_ops::Linked,
 }
 
 /// The deployment's program history: `std.deployment.versions` and `ordo
@@ -1377,8 +1381,13 @@ pub async fn history(pool: &Pool, limit: usize) -> Result<History, versions::Ver
     let v = Versions::on(pool);
     empty_when_new(
         async {
+            let active = v.active_version().await?;
+            let linked =
+                crate::peer_ops::Linked::read(pool, active.as_deref(), &|k| std::env::var(k).ok())
+                    .await?;
             Ok(History {
-                active: v.active_version().await?,
+                active,
+                linked,
                 ordinals: v.ordinals().await?,
                 provenance: v.provenances().await?,
                 stored: v
@@ -1422,6 +1431,7 @@ impl History {
                 "at": a.at.0,
                 "actor": a.actor,
             })).collect::<Vec<_>>(),
+            "linked": self.linked.to_json(),
         })
     }
 }

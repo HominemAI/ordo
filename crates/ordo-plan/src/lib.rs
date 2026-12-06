@@ -1354,11 +1354,11 @@ pub fn external_source(r: &ExternalRead, alias: &str) -> String {
     // statement nobody served names why it cannot run.
     let from = match &r.door {
         None => format!("{}.{}", q(&r.schema), q(&r.table)),
-        Some(peer) => match r.served.as_ref().and_then(|s| s.get(alias)) {
+        Some(door) => match r.served.as_ref().and_then(|s| s.get(alias)) {
             Some(rows) => served_rows(r, rows),
             None => format!(
                 "{}.{}",
-                q(&format!("$peer {peer} is read through its door")),
+                q(&format!("$peer {} is read through its door", door.name)),
                 q(&r.table)
             ),
         },

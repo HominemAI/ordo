@@ -546,9 +546,9 @@ pub enum LoadRefusal {
     /// `ORDO_PEER_<NAME>_URL`, or a plain external's
     /// `ORDO_EXTERNAL_<SCHEMA>_SCHEMA` that is not a schema name. The boot
     /// is refused naming the variable.
-    ExternalSchema {
+    ExternalSetting {
         version: String,
-        refusal: Box<ordo_exec::peer::SchemaRefusal>,
+        refusal: Box<ordo_exec::peer::ExternalSettingRefusal>,
     },
     /// **The stored row is not the version it is named** (`plan-versions.md`
     /// §1.4 step 4, §6 conflict 4). The source fingerprint recomputed from
@@ -591,7 +591,7 @@ impl std::fmt::Display for LoadRefusal {
             LoadRefusal::Shape { version, refusal } => {
                 write!(f, "version `{version}`: {refusal}")
             }
-            LoadRefusal::ExternalSchema { version, refusal } => {
+            LoadRefusal::ExternalSetting { version, refusal } => {
                 write!(f, "version `{version}`: {refusal}")
             }
             LoadRefusal::SchemaDrift { version, drift } => write!(
@@ -929,11 +929,11 @@ async fn gate_fixture(
     // Each external's setting (a peer's door, or a plain external's
     // schema swap), before anything plans a statement: the compiled
     // program is the same in every environment, and the schema is not.
-    let schema_refusal = |refusal| LoadRefusal::ExternalSchema {
+    let setting_refusal = |refusal| LoadRefusal::ExternalSetting {
         version: version.to_string(),
         refusal: Box::new(refusal),
     };
-    ordo_exec::peer::resolve(&mut fixture.schema).map_err(schema_refusal)?;
+    ordo_exec::peer::resolve(&mut fixture.schema).map_err(setting_refusal)?;
     let fixture = Arc::new(fixture);
 
     // Registration's own refusal, before a shadow build pays for finding

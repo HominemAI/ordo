@@ -17,7 +17,7 @@
 //! (`"Legacy"`) has no clean variable name and is not swapped.
 //!
 //! [`resolve`] reads both, before a program serves. No I/O. A peer with no
-//! door, or a bad swap, is a [`SchemaRefusal`] naming the variable and what
+//! door, or a bad swap, is a [`ExternalSettingRefusal`] naming the variable and what
 //! to set.
 
 use ordo_schema::Schema;
@@ -48,40 +48,41 @@ pub fn external_schema_env(written: &str) -> Option<String> {
 
 /// Why a program's externals cannot be read here. Each names the setting.
 #[derive(Debug)]
-pub enum SchemaRefusal {
+pub enum ExternalSettingRefusal {
     /// A peer's `ORDO_PEER_<NAME>_URL` is not set.
-    Unset { peer: String, var: String },
+    DoorUnset { peer: String, var: String },
     /// A plain external's swap is not a schema name Ordo accepts.
-    Invalid { var: String, detail: String },
+    SwapInvalid { var: String, detail: String },
 }
 
-impl SchemaRefusal {
+impl ExternalSettingRefusal {
     /// The setting the refusal is about.
-    pub fn var(&self) -> Option<&str> {
+    pub fn var(&self) -> &str {
         match self {
-            SchemaRefusal::Unset { var, .. } | SchemaRefusal::Invalid { var, .. } => Some(var),
+            ExternalSettingRefusal::DoorUnset { var, .. }
+            | ExternalSettingRefusal::SwapInvalid { var, .. } => var,
         }
     }
 }
 
-impl std::fmt::Display for SchemaRefusal {
+impl std::fmt::Display for ExternalSettingRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SchemaRefusal::Unset { peer, var } => write!(
+            ExternalSettingRefusal::DoorUnset { peer, var } => write!(
                 f,
                 "{var} is not set. The program declares `peer {peer}`, which is read through \
                  its door, and the door's address comes from this setting. Set {var} to \
                  {peer}'s door, such as https://notes.example.com."
             ),
-            SchemaRefusal::Invalid { detail, .. } => f.write_str(detail),
+            ExternalSettingRefusal::SwapInvalid { detail, .. } => f.write_str(detail),
         }
     }
 }
 
-impl std::error::Error for SchemaRefusal {}
+impl std::error::Error for ExternalSettingRefusal {}
 
 /// [`resolve_with`] over this process's environment.
-pub fn resolve(schema: &mut Schema) -> Result<(), SchemaRefusal> {
+pub fn resolve(schema: &mut Schema) -> Result<(), ExternalSettingRefusal> {
     resolve_with(schema, schema_setting)
 }
 
@@ -91,7 +92,7 @@ pub fn resolve(schema: &mut Schema) -> Result<(), SchemaRefusal> {
 pub fn resolve_with(
     schema: &mut Schema,
     lookup: impl Fn(&str) -> Option<String>,
-) -> Result<(), SchemaRefusal> {
+) -> Result<(), ExternalSettingRefusal> {
     // A peer whose tables an external reads is read on every call, so its
     // door is needed before anything serves. A block that only lists ops
     // is checked at the apply, which refuses an unset door by name.
@@ -104,7 +105,7 @@ pub fn resolve_with(
     for peer in read {
         let var = door_url_env(peer);
         if lookup(&var).is_none_or(|v| v.trim().is_empty()) {
-            return Err(SchemaRefusal::Unset {
+            return Err(ExternalSettingRefusal::DoorUnset {
                 peer: peer.to_string(),
                 var,
             });
@@ -134,7 +135,7 @@ pub fn resolve_with(
                 src.table, src.schema
             ),
         )
-        .map_err(|detail| SchemaRefusal::Invalid {
+        .map_err(|detail| ExternalSettingRefusal::SwapInvalid {
             var: var.clone(),
             detail,
         })?;
@@ -173,15 +174,15 @@ external tags from crm.tags shared {
     #[test]
     fn a_peer_needs_its_door_and_never_reads_a_schema() {
         let e = resolve_with(&mut compiled(), |_| None).expect_err("unset");
-        assert!(matches!(e, SchemaRefusal::Unset { .. }), "{e}");
-        assert_eq!(e.var(), Some("ORDO_PEER_JOURNAL_URL"));
+        assert!(matches!(e, ExternalSettingRefusal::DoorUnset { .. }), "{e}");
+        assert_eq!(e.var(), "ORDO_PEER_JOURNAL_URL");
         assert!(e.to_string().contains("Set ORDO_PEER_JOURNAL_URL"), "{e}");
         // A blank value is unset.
         let e = resolve_with(&mut compiled(), |v| {
             (v == "ORDO_PEER_JOURNAL_URL").then(|| " ".to_string())
         })
         .expect_err("blank");
-        assert!(matches!(e, SchemaRefusal::Unset { .. }), "{e}");
+        assert!(matches!(e, ExternalSettingRefusal::DoorUnset { .. }), "{e}");
         // Set: the peer's table is read through the door, whatever a schema
         // setting says.
         let mut s = compiled();

@@ -1956,22 +1956,17 @@ pub async fn check_peer_blocks(
     // the op its `peer` block names like the table, so that op is checked
     // and recorded as if the block listed it.
     let mut uses = program.schema.peer_uses.clone();
-    if let Some(client) = client {
-        for e in &program.schema.externals {
-            let Some(src) = &e.external else { continue };
-            let Some(p) = &src.peer else { continue };
-            if client.holder(&p.name).is_err() {
-                continue;
-            }
-            let op = p.op.clone();
-            match uses.iter_mut().find(|u| u.name == p.name) {
-                Some(u) if u.ops.contains(&op) => {}
-                Some(u) => u.ops.push(op),
-                None => uses.push(ordo_schema::PeerUses {
-                    name: p.name.clone(),
-                    ops: vec![op],
-                }),
-            }
+    for e in &program.schema.externals {
+        let Some(src) = &e.external else { continue };
+        let Some(p) = &src.peer else { continue };
+        let op = p.op.clone();
+        match uses.iter_mut().find(|u| u.name == p.name) {
+            Some(u) if u.ops.contains(&op) => {}
+            Some(u) => u.ops.push(op),
+            None => uses.push(ordo_schema::PeerUses {
+                name: p.name.clone(),
+                ops: vec![op],
+            }),
         }
     }
     let found = crate::peer_ops::check_uses(client, &uses, &program.version, record).await;

@@ -363,7 +363,10 @@ pub fn doors_read(q: &Query) -> Vec<String> {
     }
     let mut sites = Vec::new();
     collect(q, &externals, true, &mut sites);
-    let names: BTreeSet<String> = sites.iter().filter_map(|s| s.read.door.clone()).collect();
+    let names: BTreeSet<String> = sites
+        .iter()
+        .filter_map(|s| s.read.door.as_ref().map(|d| d.name.clone()))
+        .collect();
     names.into_iter().collect()
 }
 
@@ -722,7 +725,7 @@ fn check_callers(q: &Query, sites: &[Site]) -> Result<(), ExecFail> {
                          is sent to the holder, which decides who `$caller` is there; it must \
                          be a plain condition of the read, not under `or` or `not`. Fix: move \
                          it out of the `or`, or read the peer's own guarded op",
-                        s.read.door.clone().unwrap_or_default()
+                        s.read.peer_name()
                     )));
                 }
                 Ok(())
@@ -895,8 +898,8 @@ fn base_fetch(s: &Site) -> Fetch {
         }
     }
     Fetch {
-        peer: r.door.clone().unwrap_or_default(),
-        op: r.door_op.clone(),
+        peer: r.peer_name().to_string(),
+        op: r.door.as_ref().map(|d| d.op.clone()).unwrap_or_default(),
         conds,
         pick,
         sort: Vec::new(),
@@ -1105,7 +1108,7 @@ fn to_rows(
     r: &ExternalRead,
     rows: &[Map<String, Value>],
 ) -> Result<Vec<Vec<Option<String>>>, ExecFail> {
-    let peer = r.door.clone().unwrap_or_default();
+    let peer = r.peer_name().to_string();
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let mut vals = Vec::with_capacity(r.columns.len() + 1);

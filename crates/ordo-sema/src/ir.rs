@@ -455,18 +455,26 @@ pub struct ExternalRead {
     pub prefix: String,
     /// Every declared field, in declaration order.
     pub columns: Vec<ExternalColumn>,
-    /// `Some(nickname)` when the table belongs to a peer, which is read
-    /// through its door (`plan-federation-grants.md` §4): the table is never
-    /// read, and each read is served the rows the holder answered
-    /// ([`Self::served`]).
-    pub door: Option<String>,
-    /// The holder's op a door read calls: `std.<table>.list`, or the op of
-    /// the `peer` block named like the table. Empty when `door` is `None`.
-    pub door_op: String,
+    /// `Some` when the table belongs to a peer, which is read through its
+    /// door (`plan-federation-grants.md` §4): the peer's nickname and the
+    /// holder's op a read calls. The table is never read, and each read is
+    /// served the rows the holder answered ([`Self::served`]).
+    pub door: Option<ordo_schema::PeerSource>,
     /// The rows the holder answered for this call, by the alias that reads
     /// them. Set by the executor for one statement and dropped with it: no
     /// copy outlives the call (`plan-federation-grants.md` §2, rule 1).
     pub served: Option<ServedRows>,
+}
+
+impl ExternalRead {
+    /// The nickname of the peer this is read from; empty for a plain
+    /// external, which no door serves.
+    pub fn peer_name(&self) -> &str {
+        self.door
+            .as_ref()
+            .map(|d| d.name.as_str())
+            .unwrap_or_default()
+    }
 }
 
 /// One door-served alias's rows: each row the key column's value, then

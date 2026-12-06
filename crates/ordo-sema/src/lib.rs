@@ -2645,8 +2645,7 @@ pub fn external_reads(schema: &Schema) -> Option<ir::ExternalReads> {
                 key_ty: src.key_ty,
                 prefix: e.key.clone(),
                 columns,
-                door: src.peer.as_ref().map(|p| p.name.clone()),
-                door_op: src.peer.as_ref().map(|p| p.op.clone()).unwrap_or_default(),
+                door: src.peer.clone(),
                 served: None,
             },
         );

@@ -534,7 +534,6 @@ async fn on_installed(l: &Listening, from: String, to: String) {
         routines,
         functions,
         live_streams,
-        pg_bus,
         peer_watch,
         ..
     } = l;
@@ -554,13 +553,10 @@ async fn on_installed(l: &Listening, from: String, to: String) {
     // opened under the old one closes with
     // `version_changed`.
     live_streams.recheck_now();
-    // **A consumer following this deployment's grant reads it again**
-    // (step G10; owner, 2026-11-30, ask 31): its answer follows the active
-    // version, which no write announces. A feed whose space moved version
-    // ends with `version_changed` above and is opened again; one whose
-    // space was already on it (a rollout moved the own space first) hears
-    // `invalidate` here.
-    pg_bus.signal_local(crate::peer_ops::GRANT);
+    // A consumer following this deployment's grant reads it again (step
+    // G10): the re-check above reads the serving version at the door, and
+    // the door signals its grant read when its grants moved
+    // (`PeerDoor::on_grants_changed`, wired at assembly).
     // This deployment's own served versions moved: what each holder it
     // calls breaks here is worked out again.
     if let Some(watch) = peer_watch {

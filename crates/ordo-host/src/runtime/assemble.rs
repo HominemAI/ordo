@@ -313,6 +313,15 @@ async fn assemble_program(
         build_access(&cfg, &boot, &delegations, &revocations, &auth).await?;
     let peer_door = wire_identity_service(&boot, &access, &auth).await?;
     let pg_bus = connect_bus(&boot, &live).await?;
+    // A consumer's live read of `std.peer.grant` on this node reads again
+    // whenever the door's grants change (step G10), on every path that
+    // changes them (`PeerDoor::on_grants_changed`).
+    if let Some(door) = &peer_door {
+        let bus = pg_bus.clone();
+        door.on_grants_changed(Arc::new(move || {
+            bus.signal_local(crate::peer_ops::GRANT);
+        }));
+    }
     // Kept as the concrete bus as well: a tenant created after boot lives in
     // a database this bus was not listening to, and the two places that
     // learn of one (the members notification and the access refresh tick)

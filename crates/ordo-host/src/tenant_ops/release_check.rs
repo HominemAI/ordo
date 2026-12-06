@@ -358,7 +358,7 @@ pub async fn neighbours(
         .iter()
         .flat_map(|s| s.peer_uses.iter().map(|p| &p.name))
         .collect();
-    let seen = crate::peer_ops::holders(pool).await?;
+    let seen = crate::peer_uses::holders(pool).await?;
     for name in peers {
         out.push(match seen.iter().find(|h| &h.peer == name) {
             Some(h) => Neighbour {
@@ -388,10 +388,10 @@ pub async fn neighbours(
             .iter()
             .flat_map(|s| s.grants.iter())
             .filter(|g| !g.provider)
-            .find(|g| crate::peer_ops::tied_to(&g.name.name, consumer, &var))
+            .find(|g| crate::peer_uses::tied_to(&g.name.name, consumer, &var))
             .map(|g| g.name.name.clone())
     };
-    for u in crate::peer_ops::recorded(pool).await? {
+    for u in crate::peer_uses::recorded(pool).await? {
         out.push(Neighbour {
             kind: "consumer",
             name: tied(&u.consumer).unwrap_or_else(|| u.consumer.clone()),

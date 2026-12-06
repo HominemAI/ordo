@@ -222,7 +222,7 @@ impl PeerOps {
         Ok(json!({
             "consumer": consumer,
             "version": version,
-            "release": crate::release_check::release(),
+            "release": ordo_plan::artifact::ORDO_RELEASE,
             "grants": grants.iter().map(|g| json!({
                 "name": g.name,
                 "provider": g.provider,
@@ -288,7 +288,7 @@ impl PeerOps {
             .unwrap_or_default();
         Ok(json!({
             "consumer": consumer, "version": version, "ops": ops,
-            "release": crate::release_check::release(), "holderVersion": serving,
+            "release": ordo_plan::artifact::ORDO_RELEASE, "holderVersion": serving,
         }))
     }
 

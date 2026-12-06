@@ -512,7 +512,7 @@ The Playwright projects:
 
 | Project | What it tests |
 |---|---|
-| `door` | The viewer's apply through its door is refused until its consumer key is registered; the developer registers it with `std.peer.registerKey`, and the apply then checks the `peer notes` block against notes' grant and records the use |
+| `door` | The viewer's apply through its door is refused until its consumer key is registered; the developer registers it with `std.peer.registerKey`, and the apply then checks the `peer notes` block against notes' grant and shows the version notes serves |
 | `api` | Postgres refuses `viewer_app` every `notes` table, and `notes_app` the viewer's schema. The viewer's door, with no token, answers only notes tagged `public` (notes' `publicNotes`, called as the viewer itself) and refuses `myNotes`. Each side's release check names the other and its release, as it came through the door |
 | `browser` | In order: Ada signs up openly from notes v2 and writes a public and a private note. Signed out, note_viewer shows the public one only. She signs in to note_viewer with the same passkey and sees both, and a reload keeps her signed in. Bo signs up from notes v2 and sees his own note and the public one, never Ada's private one. Cy signs up from note_viewer, holds nothing in notes v2, and sees no private note |
 | `v3` | notes v3 applied over v2 with both pages open: the viewer reads every note through the move |

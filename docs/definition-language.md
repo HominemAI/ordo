@@ -2561,11 +2561,21 @@ peer notes {
 - At each apply, Ordo reads the holder's grant for this deployment
   (`std.peer.grant`, as itself) and refuses, by name, any listed op it does
   not grant (`peer_refused`, line `peer_op_not_granted`). Nothing is stored.
-- When nothing is refused, the holder records what this version calls
-  (`std.peer.recordUse`). The holder's plan and apply then name each consumer
-  a change would break: "note_viewer calls archiveNote". A warning; the
-  holder's apply goes on.
-- `ordo plan` (`std.deployment.plan`) checks the same, recording nothing.
+- The holder keeps nothing about this deployment. The apply shows what it
+  serves ("peer notes serves 0.2.1 (Ordo 0.5.1)") and keeps it here.
+- Between applies, each node reads the holder's grant live
+  (`std.peer.grant?live=1`). The holder's activation of a version pushes a
+  fresh answer. Each op it no longer grants that a version served here
+  calls is a break, named by peer, op and those versions, in the next
+  apply, in `ordo deploys` and in the console's Deploys screen. A dropped
+  stream opens again; after a failure it waits `ORDO_PEER_RECONNECT_SECS`
+  (5 s).
+- The holder's own plan and apply name, from its own grants, each op a
+  change removes or stops granting and the consumer it was granted to:
+  "stops granting archiveNote, granted to note_viewer". A warning; the
+  holder's apply goes on, and from its activation this deployment's calls
+  to that op are refused by name.
+- `ordo plan` (`std.deployment.plan`) checks the same, keeping nothing.
 - A block needs no external.
 - **Removed in G8: the one-line `peer notes`.** It read another deployment's
   tables in a shared database. A file that still writes it is refused

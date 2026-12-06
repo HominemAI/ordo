@@ -197,17 +197,17 @@ pub enum BCond {
         query: Box<Query>,
         negated: bool,
     },
-    /// `expr` is a member id the person behind `caller` holds in a peer
-    /// deployment (owner, 2026-11-16, `example-apps-notes-v2-plus-note_viewer`
-    /// ask 2). What `field == $caller` binds to when the field belongs to an
-    /// external from a peer: the planner finds the peer's members for the
-    /// same person through the sign-in subject both deployments hold.
-    /// Never null: a null `expr`, or a person with no member there, is false.
+    /// `field == $caller` where the field belongs to an external from a
+    /// peer: the holder decides who `$caller` is there, for the person the
+    /// call is made for. Sent to the holder as a `caller` condition
+    /// (`ordo_exec::peer_reads`). Every row the holder answers already
+    /// meets it, so the planner reads it as "the holder found one"
+    /// (`ordo_plan`, `peer_caller`).
     PeerCaller {
         expr: BExpr,
         /// The local member id (`$caller` as bound).
         caller: BExpr,
-        /// The peer's Postgres schema.
+        /// The peer's nickname.
         peer: String,
     },
     /// Tree containment over the stored `$path` column (ruling 5): `expr`
@@ -447,9 +447,6 @@ pub struct Query {
 pub struct ExternalRead {
     /// The Postgres schema and table of the foreign table.
     pub schema: String,
-    /// `Some(schema)` when the table belongs to a peer: `schema` again, the
-    /// peer's Postgres schema, where its members and sign-in links live.
-    pub peer: Option<String>,
     pub table: String,
     /// The one unique, non-null key column, and its base type.
     pub key_column: String,
@@ -458,14 +455,26 @@ pub struct ExternalRead {
     pub prefix: String,
     /// Every declared field, in declaration order.
     pub columns: Vec<ExternalColumn>,
-    /// `Some(nickname)` when the peer is read through its door
-    /// (`ORDO_PEER_<NAME>_URL`, step G5): the table is never read, and each
-    /// read is served the rows the holder answered ([`Self::served`]).
-    pub door: Option<String>,
+    /// `Some` when the table belongs to a peer, which is read through its
+    /// door (`plan-federation-grants.md` §4): the peer's nickname and the
+    /// holder's op a read calls. The table is never read, and each read is
+    /// served the rows the holder answered ([`Self::served`]).
+    pub door: Option<ordo_schema::PeerSource>,
     /// The rows the holder answered for this call, by the alias that reads
     /// them. Set by the executor for one statement and dropped with it: no
     /// copy outlives the call (`plan-federation-grants.md` §2, rule 1).
     pub served: Option<ServedRows>,
+}
+
+impl ExternalRead {
+    /// The nickname of the peer this is read from; empty for a plain
+    /// external, which no door serves.
+    pub fn peer_name(&self) -> &str {
+        self.door
+            .as_ref()
+            .map(|d| d.name.as_str())
+            .unwrap_or_default()
+    }
 }
 
 /// One door-served alias's rows: each row the key column's value, then

@@ -2169,7 +2169,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
         let mut has_peer = false;
         let code = match crate::load_sources(&src) {
             Ok((schema, _)) => {
-                has_peer = !schema.peers.is_empty() || !schema.peer_uses.is_empty();
+                has_peer = schema.calls_peers();
                 match crate::function_code(std::path::Path::new(&path), &schema) {
                     Ok(c) => c,
                     Err(e) => return Outcome::failed(format!("REFUSED  {e}\n")),
@@ -2268,27 +2268,15 @@ async fn apply_once(flags: &Flags) -> Outcome {
         Ok(d) => d,
         Err(e) => return Outcome::failed(format!("ddl: {e}\n")),
     };
-    // Each external's schema from its setting, after the artifact and the
-    // DDL are taken, as `Program::compile` does for the door's apply. Without
-    // it a `peer` line reads `$unresolved peer <name>` and every external
-    // from it is refused as missing (reported fix, federation e2e).
-    if let Err(e) = ordo_exec::peer::resolve(&mut schema, &ordo_exec::schema_from_env()) {
+    // Each external's setting, after the artifact and the DDL are taken, as
+    // `Program::compile` does for the door's apply: a peer's door, a plain
+    // external's schema swap (reported fix, federation e2e).
+    if let Err(e) = ordo_exec::peer::resolve(&mut schema) {
         return Outcome::failed(format!("REFUSED  {e}\n"));
     }
     // What `apply_op::check_peer_blocks` checks: each `peer` block, and an
-    // external read from a peer reached through its door
-    // (`ORDO_PEER_<NAME>_URL`). A peer in this database's own cluster
-    // (`ORDO_PEER_<NAME>_SCHEMA`) has no door and needs no client.
-    let calls_peers = !schema.peer_uses.is_empty()
-        || schema.externals.iter().any(|e| {
-            e.external
-                .as_ref()
-                .and_then(|src| src.peer.as_ref())
-                .is_some_and(|p| {
-                    std::env::var(ordo_host::peer_client::url_env(&p.name))
-                        .is_ok_and(|v| !v.trim().is_empty())
-                })
-        });
+    // external read from a peer. Every peer is reached through its door.
+    let calls_peers = schema.calls_peers();
     let program =
         ordo_host::schema_apply::Program::assemble(schema, doc, ddl, src.text().to_string());
 

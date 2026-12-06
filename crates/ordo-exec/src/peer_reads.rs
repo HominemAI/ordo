@@ -1,12 +1,13 @@
 //! Peer entities served through the holder's door
 //! (`plan-federation-grants.md` §4, step G5).
 //!
-//! An external entity declared from a peer whose `ORDO_PEER_<NAME>_URL` is
-//! set is never read from the peer's tables. Each read that touches one is
-//! answered in three moves, inside one call:
+//! An external entity declared from a peer is never read from the peer's
+//! tables: the holder's door at `ORDO_PEER_<NAME>_URL` answers it. Each
+//! read that touches one is answered in three moves, inside one call:
 //!
 //! 1. **Ask the holder.** Each alias of a peer entity in the bound query is
-//!    one call to the holder's `std.<entity>.list`, with what the read says
+//!    one call to the holder's `std.<entity>.list`, or to the holder's op
+//!    the `peer` block names like the table, with what the read says
 //!    about it: its conditions as `$refine.where`, its fields as `pick`,
 //!    and, for a read whose rows are the peer's rows, its order and
 //!    `take` as `sort` and `limit`. The holder runs that as its own SQL,
@@ -40,13 +41,14 @@ use serde_json::{json, Map, Value};
 
 use crate::{ExecFail, Pool};
 
-/// One call to a holder: `std.<entity>.list` with a refinement.
+/// One call to a holder: `std.<entity>.list`, or the op the `peer` block
+/// names like the table, with a refinement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fetch {
     /// The `peer` nickname.
     pub peer: String,
-    /// The holder's entity: the call is `std.<entity>.list`.
-    pub entity: String,
+    /// The holder's op: `std.<entity>.list`, or a read op of the holder.
+    pub op: String,
     /// The `$refine.where` conditions, in the door's shape.
     pub conds: Vec<Value>,
     /// The holder's fields this read needs.
@@ -283,7 +285,6 @@ where
         for s in &keyed {
             probe_served.insert(s.alias.clone(), Vec::new());
         }
-        rewrite_callers(&mut probe, &sites);
         let first = probe.outputs.len();
         for s in &keyed {
             let Place::Joined {
@@ -340,7 +341,6 @@ where
         }
     }
 
-    rewrite_callers(q, &sites);
     set_served(q, &externals, served);
     Ok(())
 }
@@ -348,15 +348,46 @@ where
 /// Does `q` read a peer through its door? What [`serve`] would ask a
 /// holder for; `false` costs nothing to the many reads that do not.
 pub fn reads_a_door(q: &Query) -> bool {
+    !doors_read(q).is_empty()
+}
+
+/// The peers `q` reads through their doors, by nickname, sorted.
+pub fn doors_read(q: &Query) -> Vec<String> {
     let Some(externals) = externals_of(q) else {
-        return false;
+        return Vec::new();
     };
     if !externals.values().any(|r| r.door.is_some()) {
-        return false;
+        return Vec::new();
     }
     let mut sites = Vec::new();
     collect(q, &externals, true, &mut sites);
-    !sites.is_empty()
+    let names: BTreeSet<String> = sites
+        .iter()
+        .filter_map(|s| s.read.door.as_ref().map(|d| d.name.clone()))
+        .collect();
+    names.into_iter().collect()
+}
+
+/// Refuse, by name, a read of a peer that a path with no client to other
+/// deployments' doors was asked to run (`None` from [`doors_read`]'s
+/// caller): without the holder's rows the statement cannot run, and it
+/// would fail on the database as an internal error.
+pub fn refuse_unserved(q: &Query, what: &str) -> Result<(), PeerReadFail> {
+    let doors = doors_read(q);
+    if doors.is_empty() {
+        return Ok(());
+    }
+    let names = doors
+        .iter()
+        .map(|d| format!("`{d}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(PeerReadFail::refused(format!(
+        "{what} reads peer {names} through its door, and this path has no client to another \
+         deployment's door. Fix: call it through this deployment's door, with \
+         ORDO_IDENTITY_URL and ORDO_IDENTITY_ORIGIN set so the door can ask the identity \
+         service for a token"
+    )))
 }
 
 /// The member id an anonymous call carries (`ordo_api::ANONYMOUS`).
@@ -692,7 +723,7 @@ fn check_callers(q: &Query, sites: &[Site]) -> Result<(), ExecFail> {
                          is sent to the holder, which decides who `$caller` is there; it must \
                          be a plain condition of the read, not under `or` or `not`. Fix: move \
                          it out of the `or`, or read the peer's own guarded op",
-                        s.read.door.clone().unwrap_or_default()
+                        s.read.peer_name()
                     )));
                 }
                 Ok(())
@@ -737,62 +768,6 @@ fn check_callers(q: &Query, sites: &[Site]) -> Result<(), ExecFail> {
         Ok(())
     }
     walk_query(q, sites).map_err(ExecFail::from)
-}
-
-/// Every `field == $caller` on a door alias becomes "the holder found
-/// one": `field IS NOT NULL`. Each served row of that alias was answered
-/// under the holder's `field == $caller`, and a row the join did not find
-/// is null, as the peer path's `PeerCaller` was false for it.
-fn rewrite_callers(q: &mut Query, sites: &[Site]) {
-    let door: BTreeSet<&str> = sites.iter().map(|s| s.alias.as_str()).collect();
-    fn cond(c: &mut BCond, door: &BTreeSet<&str>) {
-        match c {
-            BCond::PeerCaller {
-                expr: e @ BExpr::Col { .. },
-                ..
-            } => {
-                let BExpr::Col { alias, .. } = &*e else {
-                    return;
-                };
-                if door.contains(alias.as_str()) {
-                    *c = BCond::IsNull {
-                        expr: e.clone(),
-                        negated: true,
-                    };
-                }
-            }
-            BCond::And(items) | BCond::Or(items) => items.iter_mut().for_each(|i| cond(i, door)),
-            BCond::Not(inner) => cond(inner, door),
-            BCond::Exists { query, .. } => query_mut(query, door),
-            _ => {}
-        }
-    }
-    fn query_mut(q: &mut Query, door: &BTreeSet<&str>) {
-        q.filters.iter_mut().for_each(|c| cond(c, door));
-        q.having.iter_mut().for_each(|c| cond(c, door));
-        for j in &mut q.joins {
-            if let Some(g) = &mut j.guard {
-                cond(g, door);
-            }
-        }
-        for sj in &mut q.source_joins {
-            if let Some(g) = &mut sj.guard {
-                cond(g, door);
-            }
-            if let Src::Sub { query, .. } = &mut sj.from {
-                query_mut(query, door);
-            }
-        }
-        match &mut q.from {
-            Src::Sub { query, .. } => query_mut(query, door),
-            Src::Union { arms, .. } => arms.iter_mut().for_each(|a| query_mut(a, door)),
-            _ => {}
-        }
-        for c in &mut q.ctes {
-            query_mut(&mut c.query, door);
-        }
-    }
-    query_mut(q, &door);
 }
 
 /// Drop the outermost filters that read one of `aliases`. True when one
@@ -865,8 +840,8 @@ fn base_fetch(s: &Site) -> Fetch {
         }
     }
     Fetch {
-        peer: r.door.clone().unwrap_or_default(),
-        entity: r.table.clone(),
+        peer: r.peer_name().to_string(),
+        op: r.door.as_ref().map(|d| d.op.clone()).unwrap_or_default(),
         conds,
         pick,
         sort: Vec::new(),
@@ -1075,7 +1050,7 @@ fn to_rows(
     r: &ExternalRead,
     rows: &[Map<String, Value>],
 ) -> Result<Vec<Vec<Option<String>>>, ExecFail> {
-    let peer = r.door.clone().unwrap_or_default();
+    let peer = r.peer_name().to_string();
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let mut vals = Vec::with_capacity(r.columns.len() + 1);
@@ -1155,7 +1130,7 @@ mod tests {
     fn the_refinement_carries_sort_and_limit_only_when_set() {
         let f = Fetch {
             peer: "notes".into(),
-            entity: "notes".into(),
+            op: "std.notes.list".into(),
             conds: vec![json!({ "field": "owner", "op": "caller" })],
             pick: vec!["id".into(), "title".into()],
             sort: vec![("created".into(), true), ("id".into(), false)],

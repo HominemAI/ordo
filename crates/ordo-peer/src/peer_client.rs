@@ -159,10 +159,9 @@ pub const TOKEN_PATH: &str = "/oidc/token";
 /// How a setting is read: the process environment, or a test's map.
 pub type Settings = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// `ORDO_PEER_<NAME>_URL`: where the holder's door answers.
-pub fn url_env(peer: &str) -> String {
-    format!("ORDO_PEER_{}_URL", peer.to_ascii_uppercase())
-}
+/// `ORDO_PEER_<NAME>_URL`: where the holder's door answers. Named once,
+/// where the program's externals are resolved.
+pub use ordo_exec::peer::door_url_env as url_env;
 
 /// `ORDO_PEER_<NAME>_DEPLOYMENT`: the holder's handle at the identity
 /// service.
@@ -1132,23 +1131,42 @@ impl PeerClient {
     }
 
     /// Tell the holder `peer` which of its ops this deployment's version
-    /// `version` calls: `std.peer.recordUse`, as itself.
+    /// `version` calls, and the Ordo release it runs: `std.peer.recordUse`,
+    /// as itself. Answers the holder's handle, serving version and release.
     pub async fn record_use(
         &self,
         peer: &str,
         version: &str,
         ops: &[String],
-    ) -> Result<(), PeerClientError> {
-        self.call(
-            peer,
-            crate::peer_uses::RECORD_USE,
-            Method::Write,
-            &json!({ "version": version, "ops": serde_json::to_string(ops).unwrap_or_default() }),
-            Acting::AsItself,
-            &[],
-        )
-        .await
-        .map(|_| ())
+    ) -> Result<crate::peer_uses::HolderSeen, PeerClientError> {
+        let v = self
+            .call(
+                peer,
+                crate::peer_uses::RECORD_USE,
+                Method::Write,
+                &json!({
+                    "version": version,
+                    "ops": serde_json::to_string(ops).unwrap_or_default(),
+                    "release": ordo_plan::artifact::ORDO_RELEASE,
+                }),
+                Acting::AsItself,
+                &[],
+            )
+            .await?;
+        let row = v["rows"].as_array().and_then(|r| r.first()).cloned();
+        let field = |k: &str| {
+            row.as_ref()
+                .and_then(|r| r[k].as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok(crate::peer_uses::HolderSeen {
+            peer: peer.to_string(),
+            handle: self.holder(peer)?.handle,
+            version: field("holderVersion"),
+            release: field("release"),
+            recorded_at: (self.now)(),
+        })
     }
 }
 

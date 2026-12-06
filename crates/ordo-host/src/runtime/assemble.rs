@@ -258,7 +258,7 @@ async fn assemble_program(
         credential_labels,
         platform,
     } = read_node_settings(&cfg)?;
-    record_release_and_connections(&cfg, &pool).await?;
+    record_connections(&cfg, &pool).await?;
     let LoadedProgram {
         deployment,
         versions_line,
@@ -827,58 +827,28 @@ fn read_node_settings(cfg: &RuntimeConfig) -> Result<NodeSettings, BootRefusal> 
     })
 }
 
-/// The release and the connections' fingerprints, recorded before the
-/// program loads.
-async fn record_release_and_connections(
-    cfg: &RuntimeConfig,
-    pool: &Pool,
-) -> Result<(), BootRefusal> {
-    // The Ordo release this deployment runs, for a reader's release check
-    // (`plan-evolution-federation.md` §5, Q16). Before the program loads,
-    // so the reader grants the load makes cover it.
-    ordo_exec::sign_in_contract::record_release(pool, crate::release_check::release(), now_secs())
-        .await
-        .map_err(|e| BootRefusal::Database(e.to_string()))?;
-
+/// The connections' fingerprints, recorded before the program loads.
+async fn record_connections(cfg: &RuntimeConfig, pool: &Pool) -> Result<(), BootRefusal> {
     // A connection keeps its endpoints for life under its name (§3.5): a
     // boot that finds them changed refuses. Recorded before the program
-    // loads, with the subject claim, because a `peer` line matches people
-    // by this table at load (owner ruling 2026-11-18). The table is made
-    // with sign-in on even with no connection, since a peer waits for it.
+    // loads.
     if let Some(a) = cfg.auth.as_ref() {
-        crate::federation::ensure_connection_table(pool)
-            .await
-            .map_err(BootRefusal::Database)?;
         let fingerprints = a
             .oauth2
             .iter()
-            .map(|c| {
-                (
-                    c.name.clone(),
-                    "oauth2",
-                    c.fingerprint(),
-                    c.subject_claim.clone(),
-                )
-            })
+            .map(|c| (c.name.clone(), "oauth2", c.fingerprint()))
             .chain(
                 a.oidc
                     .iter()
-                    .map(|c| (c.name.clone(), "oidc", c.fingerprint(), "sub".to_string())),
+                    .map(|c| (c.name.clone(), "oidc", c.fingerprint())),
             );
-        for (name, kind, fingerprint, claim) in fingerprints {
-            crate::federation::ensure_fingerprint(
-                pool,
-                &name,
-                kind,
-                &fingerprint,
-                &claim,
-                now_secs(),
-            )
-            .await
-            .map_err(|detail| BootRefusal::Invalid {
-                var: "ORDO_AUTH_METHODS",
-                detail,
-            })?;
+        for (name, kind, fingerprint) in fingerprints {
+            crate::federation::ensure_fingerprint(pool, &name, kind, &fingerprint, now_secs())
+                .await
+                .map_err(|detail| BootRefusal::Invalid {
+                    var: "ORDO_AUTH_METHODS",
+                    detail,
+                })?;
         }
     }
     Ok(())

@@ -1717,10 +1717,10 @@ dependencies = [
  "ordo-evolution",
  "ordo-exec",
  "ordo-identity",
+ "ordo-plan",
  "ordo-schema",
  "ordo-signin",
  "ordo-syntax",
- "regex",
  "serde_json",
  "tokio",
 ]
@@ -1778,6 +1778,7 @@ version = "0.5.1"
 dependencies = [
  "ordo-commandlog",
  "ordo-syntax",
+ "regex",
  "serde_json",
 ]
 

@@ -831,10 +831,14 @@ blind: picking CI tests by the file graph (item 15), grouping host test
 files (PR 170), untangling the lower crates for test reach (item 16), an
 `ordo-tenants` crate.
 
-What waits on the owner, on the board under Future:
-`rule-9-the-database-error-loses` (3 asks),
-`split-the-two-broad-files-in` (1 ask). Items 1 to 20 below are the
-record.
+The owner answered both Future tasks on 2026-12-05 (after the close).
+`split-the-two-broad-files-in`: "now". Done in PR 187: `versions.rs`
+(5,370 lines) is `versions/`, 10 files, and `schema_apply.rs` (9,561) is
+`schema_apply/`, 20 files; code moved, nothing rewritten.
+`rule-9-the-database-error-loses`: yes to all 3. A busy apply answers
+`server_busy` (built next); the typed write-path error and the one
+shared door client wait until evolution and federation are finished.
+Items 1 to 20 below are the record.
 
 Merged into bleeding: PR 137 and 138 (CI tiers, parallel e2e), PR 140
 (flakes), PR 139 (`ordo-mail`), PR 141 to 143 (evolution moved under

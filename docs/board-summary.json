@@ -1,6 +1,6 @@
 {
  "date": "2026-12-06",
- "text": "G8 is carried onto the split crates as PR 189, replacing PR 117: peers are read through the door only, and the shared-database path is gone. A review moved the grant matcher below evolution and folded 5 duplicates. See [[federation-ordo-deployments-share-data-through]]. One flaky CLI test is filed: [[cli-identity-test-races-on-table-create]].",
+ "text": "2026-12-06 G8 is merged (PR 189): peers are read through the door only, and the shared-database path is gone. Federation steps G1 to G9 and G5b are all built; every e2e suite is green on bleeding after the merge. See [[federation-ordo-deployments-share-data-through]]. Next: 4 open asks on [[federation-build-5-choices-from-steps]]. One flaky CLI test is filed: [[cli-identity-test-races-on-table-create]].",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,12 @@
  ],
  "look": [
   {
-   "id": "federation-ordo-deployments-share-data-through",
-   "why": "PR 189, G8"
+   "id": "federation-build-5-choices-from-steps",
+   "why": "asks 24, 29 to 31: next"
   },
   {
-   "id": "federation-build-5-choices-from-steps",
-   "why": "asks 24, 29 to 31 after G8"
+   "id": "federation-ordo-deployments-share-data-through",
+   "why": "G8 merged, all steps built"
   },
   {
    "id": "rule-9-the-database-error-loses",

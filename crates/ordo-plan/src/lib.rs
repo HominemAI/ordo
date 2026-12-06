@@ -1810,8 +1810,9 @@ impl Planner {
     /// `field == $caller` on a peer's table. The holder decides it: the
     /// executor sends it as a `caller` condition, and every row the holder
     /// answers already meets it, so here it reads "the holder found one",
-    /// `field IS NOT NULL`, as the executor's own rewrite does
-    /// (`ordo_exec::peer_reads`). A statement nobody served reads no table:
+    /// `field IS NOT NULL`. The one rendering of it: the executor serves
+    /// the rows and leaves the condition for here (`ordo_exec::peer_reads`).
+    /// A statement nobody served reads no table:
     /// its peer's source names a relation that cannot exist, and the read
     /// paths refuse it by name before it runs.
     fn peer_caller(&mut self, expr: &BExpr) -> Result<String, PlanError> {

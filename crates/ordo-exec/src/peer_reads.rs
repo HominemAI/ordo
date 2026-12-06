@@ -285,7 +285,6 @@ where
         for s in &keyed {
             probe_served.insert(s.alias.clone(), Vec::new());
         }
-        rewrite_callers(&mut probe, &sites);
         let first = probe.outputs.len();
         for s in &keyed {
             let Place::Joined {
@@ -342,7 +341,6 @@ where
         }
     }
 
-    rewrite_callers(q, &sites);
     set_served(q, &externals, served);
     Ok(())
 }
@@ -770,62 +768,6 @@ fn check_callers(q: &Query, sites: &[Site]) -> Result<(), ExecFail> {
         Ok(())
     }
     walk_query(q, sites).map_err(ExecFail::from)
-}
-
-/// Every `field == $caller` on a door alias becomes "the holder found
-/// one": `field IS NOT NULL`. Each served row of that alias was answered
-/// under the holder's `field == $caller`, and a row the join did not find
-/// is null, as the peer path's `PeerCaller` was false for it.
-fn rewrite_callers(q: &mut Query, sites: &[Site]) {
-    let door: BTreeSet<&str> = sites.iter().map(|s| s.alias.as_str()).collect();
-    fn cond(c: &mut BCond, door: &BTreeSet<&str>) {
-        match c {
-            BCond::PeerCaller {
-                expr: e @ BExpr::Col { .. },
-                ..
-            } => {
-                let BExpr::Col { alias, .. } = &*e else {
-                    return;
-                };
-                if door.contains(alias.as_str()) {
-                    *c = BCond::IsNull {
-                        expr: e.clone(),
-                        negated: true,
-                    };
-                }
-            }
-            BCond::And(items) | BCond::Or(items) => items.iter_mut().for_each(|i| cond(i, door)),
-            BCond::Not(inner) => cond(inner, door),
-            BCond::Exists { query, .. } => query_mut(query, door),
-            _ => {}
-        }
-    }
-    fn query_mut(q: &mut Query, door: &BTreeSet<&str>) {
-        q.filters.iter_mut().for_each(|c| cond(c, door));
-        q.having.iter_mut().for_each(|c| cond(c, door));
-        for j in &mut q.joins {
-            if let Some(g) = &mut j.guard {
-                cond(g, door);
-            }
-        }
-        for sj in &mut q.source_joins {
-            if let Some(g) = &mut sj.guard {
-                cond(g, door);
-            }
-            if let Src::Sub { query, .. } = &mut sj.from {
-                query_mut(query, door);
-            }
-        }
-        match &mut q.from {
-            Src::Sub { query, .. } => query_mut(query, door),
-            Src::Union { arms, .. } => arms.iter_mut().for_each(|a| query_mut(a, door)),
-            _ => {}
-        }
-        for c in &mut q.ctes {
-            query_mut(&mut c.query, door);
-        }
-    }
-    query_mut(q, &door);
 }
 
 /// Drop the outermost filters that read one of `aliases`. True when one

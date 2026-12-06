@@ -2567,9 +2567,13 @@ peer notes {
   (`std.peer.grant?live=1`). The holder's activation of a version pushes a
   fresh answer. Each op it no longer grants that a version served here
   calls is a break, named by peer, op and those versions, in the next
-  apply, in `ordo deploys` and in the console's Deploys screen. A dropped
-  stream opens again; after a failure it waits `ORDO_PEER_RECONNECT_SECS`
-  (5 s).
+  apply, in `ordo deploys` and in the console's Deploys screen. A holder
+  that no longer grants this deployment anything grants nothing: every op
+  called is a break, with the holder's words. A dropped stream opens
+  again; after a failure it waits `ORDO_PEER_RECONNECT_SECS` (5 s),
+  doubling up to `ORDO_PEER_RECONNECT_MAX_SECS` (300 s). A missing setting,
+  or a holder on a release that cannot send its grant live, is shown there
+  too.
 - The holder's own plan and apply name, from its own grants, each op a
   change removes or stops granting and the consumer it was granted to:
   "stops granting archiveNote, granted to note_viewer". A warning; the

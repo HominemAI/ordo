@@ -140,6 +140,31 @@ async fn the_consumer_registers_its_key_and_its_apply_is_checked_against_the_hol
         .expect("read");
     assert!(seen.is_empty(), "the holder names no consumer: {seen:?}");
 
+    // A 0.5.x consumer's apply still calls `std.peer.recordUse`: kept for
+    // one release, it answers the shape it had and stores nothing.
+    let answer = viewer
+        .client
+        .call(
+            "notes",
+            peer_ops::RECORD_USE,
+            Method::Write,
+            &json!({ "version": "0.9.0", "ops": "[\"addEntry\"]", "release": "0.5.1" }),
+            Acting::AsItself,
+            &[],
+        )
+        .await
+        .expect("accepted");
+    let row = &answer["rows"][0];
+    assert_eq!(row["consumer"], "viewer", "{answer}");
+    assert_eq!(row["ops"], json!(["addEntry"]), "{answer}");
+    assert_eq!(row["holderVersion"], "1.0.0", "{answer}");
+    let kept = holder
+        .pool
+        .rows("SELECT to_regclass('\"$peeruses\"')::text")
+        .await
+        .expect("read");
+    assert_eq!(kept[0][0], None, "nothing is stored: {kept:?}");
+
     // The holder's plan of a version that stops granting `addEntry` names
     // it and the consumer it was granted to, from its own grants, and
     // warns: nothing is refused.

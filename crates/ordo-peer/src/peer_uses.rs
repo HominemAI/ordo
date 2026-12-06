@@ -79,10 +79,17 @@ pub const ROTATE_KEY: &str = "std.peer.rotateKey";
 /// service was given it. A read, the deployment owner's.
 pub const KEY_STATUS: &str = "std.peer.keyStatus";
 
+/// The use record's op, from before G10: a consumer on Ordo 0.5.x calls it
+/// at its apply and refuses the apply when it fails. Kept for one release
+/// so such a consumer still applies against this holder: it is accepted,
+/// stores nothing, and answers the shape it had. The release after the one
+/// that removed the use record drops it.
+pub const RECORD_USE: &str = "std.peer.recordUse";
+
 /// Every op of this module.
-pub const OPS: [&str; 4] = [GRANT, REGISTER_KEY, ROTATE_KEY, KEY_STATUS];
+pub const OPS: [&str; 5] = [GRANT, RECORD_USE, REGISTER_KEY, ROTATE_KEY, KEY_STATUS];
 /// The ops another deployment calls, as itself.
-pub const CONSUMER_OPS: [&str; 1] = [GRANT];
+pub const CONSUMER_OPS: [&str; 2] = [GRANT, RECORD_USE];
 
 /// On the consumer: what each holder answered last, and what that breaks
 /// here, one row per peer.

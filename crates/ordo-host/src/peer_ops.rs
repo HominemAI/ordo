@@ -57,6 +57,21 @@ pub fn specs() -> Vec<OpSpec> {
             &["consumer", "version", "release", "grants", "ops"],
         ),
         spec(
+            RECORD_USE,
+            OpKind::Write,
+            // Accepted and not stored ([`RECORD_USE`]). The params a 0.5.x
+            // consumer sends, so its call still binds.
+            vec![
+                text("version", 128),
+                text("ops", 128 * 1024),
+                ParamSpec {
+                    required: false,
+                    ..text("release", 64)
+                },
+            ],
+            &["consumer", "version", "ops", "release", "holderVersion"],
+        ),
+        spec(
             REGISTER_KEY,
             OpKind::Write,
             // A token for an admin of this deployment at the identity
@@ -160,13 +175,41 @@ impl PeerOps {
                         ),
                     )
                 })?;
-                self.grant(consumer).await?
+                if name == RECORD_USE {
+                    self.record_use(consumer, bound).await
+                } else {
+                    self.grant(consumer).await?
+                }
             }
         };
         Ok(ExecResult {
             position: None,
             rows: vec![row],
             next_cursor: None,
+        })
+    }
+
+    /// [`RECORD_USE`]: what a 0.5.x consumer's apply asks, answered in the
+    /// shape it had, with nothing stored (owner, 2026-11-30, ask 29: the
+    /// holder keeps no record of a consumer). Dropped the release after.
+    async fn record_use(&self, consumer: &str, bound: &BoundParams) -> Value {
+        let text = |k: &str| {
+            bound
+                .0
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let ops: Vec<String> = serde_json::from_str(&text("ops")).unwrap_or_default();
+        let serving = crate::schema_apply::deployed_artifact(&self.pool)
+            .await
+            .map(|a| a.version)
+            .unwrap_or_default();
+        json!({
+            "consumer": consumer, "version": text("version"), "ops": ops,
+            "release": ordo_plan::artifact::ORDO_RELEASE, "holderVersion": serving,
         })
     }
 

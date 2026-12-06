@@ -1,6 +1,6 @@
 {
  "date": "2026-12-06",
- "text": "2026-12-06 G8 is merged (PR 189): peers are read through the door only, and the shared-database path is gone. Federation steps G1 to G9 and G5b are all built; every e2e suite is green on bleeding after the merge. See [[federation-ordo-deployments-share-data-through]]. Next: 4 open asks on [[federation-build-5-choices-from-steps]]. One flaky CLI test is filed: [[cli-identity-test-races-on-table-create]].",
+ "text": "2026-12-06 G8 is merged (PR 189). Two pull requests wait for a merge: PR 191 builds asks 29 to 31 of [[federation-build-5-choices-from-steps]] (a consumer follows its holder's grants live; the use record is gone), and PR 190 holds the evolution sweep's tests. 3 asks wait on you: 33 and 34 there, and 1 on [[a-backfill-function-cannot-fill-a]].",
  "tiles": [
   [
    "4,060",
@@ -56,15 +56,15 @@
  "look": [
   {
    "id": "federation-build-5-choices-from-steps",
-   "why": "asks 24, 29 to 31: next"
+   "why": "asks 33, 34 open; PR 191 to merge"
   },
   {
-   "id": "federation-ordo-deployments-share-data-through",
-   "why": "G8 merged, all steps built"
+   "id": "a-backfill-function-cannot-fill-a",
+   "why": "1 ask: build or keep refused"
   },
   {
-   "id": "rule-9-the-database-error-loses",
-   "why": "3 asks, after evolution and federation"
+   "id": "versions-remainders-the-build-left-with",
+   "why": "built; PR 190 adds 2 tests"
   }
  ]
 }

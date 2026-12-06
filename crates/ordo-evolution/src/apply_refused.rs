@@ -4,7 +4,9 @@
 //! and lives below every caller, so the evolution code that carries a
 //! refusal does not name the apply (`docs/plan-host-split.md`).
 
-use ordo_api::ErrorCode;
+use ordo_api::{ErrorCode, SERVER_BUSY_MESSAGE};
+use ordo_exec::PoolError;
+use ordo_fault::FaultClass;
 
 use crate::change_lock::LOCK_WAIT_MS;
 use crate::name_refusal::NameRefusal;
@@ -46,6 +48,11 @@ pub enum ApplyRefused {
     /// A step before the decision failed: a count, a DDL rendering, the
     /// registry.
     Internal(String),
+    /// The database was busy (a full pool, a full or starting server).
+    /// Nothing was applied and the same request can be sent again; the
+    /// door answers `server_busy` with `Retry-After`. Holds the cause, for
+    /// the log; the answer is the one every `server_busy` carries.
+    Busy(String),
     /// The declared `@` version is already applied with different content.
     /// The developer raises the number; `next` is the one to use (owner,
     /// 2026-11-03, ask 13). `ordo apply --bump` writes it into the file.
@@ -110,6 +117,7 @@ impl ApplyRefused {
             ApplyRefused::UnknownVersion(_) => "unknown_version",
             ApplyRefused::Code(_) => "function_code_refused",
             ApplyRefused::Internal(_) => "internal",
+            ApplyRefused::Busy(_) => "server_busy",
             ApplyRefused::VersionTaken { .. } => "version_taken",
             ApplyRefused::VersionBehind { .. } => "version_behind",
             ApplyRefused::Provenance(_) => "provenance_refused",
@@ -148,8 +156,31 @@ impl ApplyRefused {
             // is anywhere else, and the executor may say it.
             ApplyRefused::UnknownVersion(_) => ErrorCode::NotFound,
             ApplyRefused::Internal(_) => ErrorCode::Internal,
+            ApplyRefused::Busy(_) => ErrorCode::ServerBusy,
             ApplyRefused::Provenance(_) => ErrorCode::InvalidParam,
         }
+    }
+}
+
+impl ApplyRefused {
+    /// **The one place a store's fault becomes an apply refusal.** A busy
+    /// class is [`ApplyRefused::Busy`], the class the door answers
+    /// `server_busy` for ([`ordo_api::ExecError::of_fault`]); every other
+    /// class is [`ApplyRefused::Internal`] with `what`. A refusal that
+    /// wraps a `PoolError` and keeps its class (`VersionRefusal::class`)
+    /// passes it here; one that has already become text cannot.
+    pub fn from_fault(class: FaultClass, what: impl std::fmt::Display) -> Self {
+        if class.is_busy() {
+            ApplyRefused::Busy(what.to_string())
+        } else {
+            ApplyRefused::Internal(what.to_string())
+        }
+    }
+}
+
+impl From<PoolError> for ApplyRefused {
+    fn from(e: PoolError) -> Self {
+        ApplyRefused::from_fault(e.class(), e)
     }
 }
 
@@ -229,6 +260,7 @@ impl std::fmt::Display for ApplyRefused {
                 lines.join("\n")
             ),
             ApplyRefused::Internal(e) => write!(f, "{e}"),
+            ApplyRefused::Busy(_) => write!(f, "{SERVER_BUSY_MESSAGE}"),
             ApplyRefused::VersionTaken { version, next } => write!(
                 f,
                 "{}",
@@ -291,6 +323,7 @@ mod tests {
         }
         // The two the direct path prints by name must survive the wire as
         // themselves rather than collapsing into `internal`.
+        assert_eq!(ApplyRefused::Busy("x".into()).code(), ErrorCode::ServerBusy);
         assert_eq!(ApplyRefused::InProgress.code(), ErrorCode::ApplyInProgress);
         assert_eq!(
             ApplyRefused::NotActivated {
@@ -300,5 +333,19 @@ mod tests {
             .code(),
             ErrorCode::NotActivated
         );
+    }
+
+    #[test]
+    fn a_busy_store_is_busy_and_any_other_fault_is_internal() {
+        let busy = ApplyRefused::from(PoolError::Saturated);
+        assert!(matches!(busy, ApplyRefused::Busy(_)), "{busy:?}");
+        assert_eq!(busy.class(), "server_busy");
+        assert_eq!(busy.code(), ErrorCode::ServerBusy);
+        assert_eq!(busy.to_string(), SERVER_BUSY_MESSAGE);
+        let broken = ApplyRefused::from(PoolError::db("boom"));
+        assert!(matches!(broken, ApplyRefused::Internal(_)), "{broken:?}");
+        assert_eq!(broken.code(), ErrorCode::Internal);
+        let other = ApplyRefused::from_fault(FaultClass::Refused, "no");
+        assert_eq!(other, ApplyRefused::Internal("no".into()));
     }
 }

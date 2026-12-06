@@ -493,9 +493,10 @@ pub async fn run_program_with(
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(ApplyRefused::InProgress),
         Err(e) => {
-            return Err(ApplyRefused::Internal(format!(
-                "taking the apply lock: {e}"
-            )))
+            return Err(ApplyRefused::from_fault(
+                e.class(),
+                format!("taking the apply lock: {e}"),
+            ))
         }
     };
     let out = sequence(
@@ -526,7 +527,7 @@ async fn sequence(
     Versions::on(pool)
         .ensure()
         .await
-        .map_err(|e| ApplyRefused::Internal(format!("registry tables: {e}")))?;
+        .map_err(|e| ApplyRefused::from_fault(e.class(), format!("registry tables: {e}")))?;
 
     // **The name, before anything records it.** The declared `@` version
     // names the program, settled by comparing it with what is stored under
@@ -558,7 +559,7 @@ async fn sequence(
                 versions::VersionRefusal::NotPromoted(_) => {
                     ApplyRefused::NotPromoted(e.to_string())
                 }
-                other => ApplyRefused::Internal(other.to_string()),
+                other => ApplyRefused::from_fault(other.class(), other),
             })?;
     }
     let mut notes = notes;
@@ -671,7 +672,7 @@ async fn sequence(
                     let unrehearsed = !renames.is_empty()
                         && crate::rehearsals::required(pool)
                             .await
-                            .map_err(|e| ApplyRefused::Internal(e.to_string()))?;
+                            .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?;
                     if unrehearsed && activate {
                         return Err(ApplyRefused::NotRehearsed(format!(
                         "staging comes before this deployment, and {} renames {}: a change this \
@@ -751,27 +752,29 @@ async fn sequence(
         Ok(versions::Applied::AlreadyStored(_)) => Stored::AlreadyPresent,
         Ok(versions::Applied::Rebuilt(_)) => Stored::Rebuilt,
         Ok(versions::Applied::EditionMoved(_)) => Stored::EditionMoved,
-        Err(e) => return Err(ApplyRefused::Internal(e.to_string())),
+        Err(e) => return Err(ApplyRefused::from_fault(e.class(), e)),
     };
     // The expanded grants, with the version they were expanded for. The door
     // reads the active version's (step G3).
     crate::consumer_grants::store(pool, &program.version, &grants.expanded)
         .await
-        .map_err(|e| ApplyRefused::Internal(format!("storing the expanded grants: {e}")))?;
+        .map_err(|e| {
+            ApplyRefused::from_fault(e.class(), format!("storing the expanded grants: {e}"))
+        })?;
     let ordinal = Versions::on(pool)
         .ordinal_of(&program.version)
         .await
-        .map_err(|e| ApplyRefused::Internal(e.to_string()))?;
+        .map_err(|e| ApplyRefused::from_fault(e.class(), e))?;
     // The label and commit, on the version just stored or found. A label
     // given replaces the one a version already stored had.
     Versions::on(pool)
         .record_provenance(&program.version, provenance)
         .await
-        .map_err(|e| ApplyRefused::Internal(e.to_string()))?;
+        .map_err(|e| ApplyRefused::from_fault(e.class(), e))?;
     let provenance = Versions::on(pool)
         .provenance(&program.version)
         .await
-        .map_err(|e| ApplyRefused::Internal(e.to_string()))?;
+        .map_err(|e| ApplyRefused::from_fault(e.class(), e))?;
 
     // **Every tenant's own database** (R-S3, and 25i).
     //
@@ -884,7 +887,7 @@ async fn sequence(
     let strategy = if activate {
         match crate::rollouts::Rollouts::on(pool).settings().await {
             Ok(s) => s.apply_strategy(),
-            Err(e) => return Err(ApplyRefused::Internal(e.to_string())),
+            Err(e) => return Err(ApplyRefused::from_fault(e.fault_class(), e)),
         }
     } else {
         None
@@ -893,7 +896,7 @@ async fn sequence(
         Versions::on(pool)
             .active_version()
             .await
-            .map_err(|e| ApplyRefused::Internal(e.to_string()))?
+            .map_err(|e| ApplyRefused::from_fault(e.class(), e))?
     } else {
         None
     };
@@ -926,7 +929,7 @@ async fn sequence(
             Err(crate::rollouts::RolloutRefusal::Version(
                 e @ versions::VersionRefusal::NotPromoted(_),
             )) => return Err(ApplyRefused::NotPromoted(e.to_string())),
-            Err(e) => return Err(ApplyRefused::Internal(e.to_string())),
+            Err(e) => return Err(ApplyRefused::from_fault(e.fault_class(), e)),
         }
     } else {
         // The trade every activation makes: an apply back to a stored
@@ -956,7 +959,7 @@ async fn sequence(
             Err(e @ versions::VersionRefusal::RolloutOpen { .. }) => {
                 return Err(ApplyRefused::RolloutOpen(e.to_string()))
             }
-            Err(e) => return Err(ApplyRefused::Internal(e.to_string())),
+            Err(e) => return Err(ApplyRefused::from_fault(e.class(), e)),
         }
     };
 
@@ -1146,9 +1149,10 @@ pub async fn activate_reverting(
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(ApplyRefused::InProgress),
         Err(e) => {
-            return Err(ApplyRefused::Internal(format!(
-                "taking the apply lock: {e}"
-            )))
+            return Err(ApplyRefused::from_fault(
+                e.class(),
+                format!("taking the apply lock: {e}"),
+            ))
         }
     };
     let out = match activate_locked(pool, version, actor).await {
@@ -1186,7 +1190,7 @@ async fn activate_locked(
     Versions::on(pool)
         .ensure()
         .await
-        .map_err(|e| ApplyRefused::Internal(format!("registry tables: {e}")))?;
+        .map_err(|e| ApplyRefused::from_fault(e.class(), format!("registry tables: {e}")))?;
     restore_kept_indexes(pool, version).await?;
     gate(pool, version).await?;
     // The same re-point as an apply's, pins included.
@@ -1208,7 +1212,7 @@ async fn activate_locked(
         Err(e @ versions::VersionRefusal::RolloutOpen { .. }) => {
             Err(ApplyRefused::RolloutOpen(e.to_string()))
         }
-        Err(e) => Err(ApplyRefused::Internal(e.to_string())),
+        Err(e) => Err(ApplyRefused::from_fault(e.class(), e)),
     }
 }
 
@@ -1293,9 +1297,10 @@ pub async fn revoke(
         Ok(Some(lock)) => lock,
         Ok(None) => return Err(RevokeRefused::Apply(ApplyRefused::InProgress)),
         Err(e) => {
-            return Err(RevokeRefused::Apply(ApplyRefused::Internal(format!(
-                "taking the apply lock: {e}"
-            ))))
+            return Err(RevokeRefused::Apply(ApplyRefused::from_fault(
+                e.class(),
+                format!("taking the apply lock: {e}"),
+            )))
         }
     };
     let out = async {
@@ -1997,6 +2002,25 @@ mod tests {
             "the code hash is in the source fingerprint"
         );
         assert_ne!(program.build_id, before.1, "the code hash is in the build");
+    }
+
+    /// Owner ruling 2026-12-05: a busy database is `server_busy` with
+    /// `Retry-After`, never a 500, and the apply says nothing was applied.
+    #[test]
+    fn a_busy_store_answers_server_busy_with_retry_after() {
+        use axum::response::IntoResponse;
+        let refused = ApplyRefused::from(ordo_exec::PoolError::Saturated);
+        let exec = ExecError::new(refused.code(), refused.to_string());
+        assert_eq!(exec.code, ErrorCode::ServerBusy);
+        let response = ordo_api::ApiError::new(exec.code, exec.message).into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .is_some());
     }
 
     #[test]

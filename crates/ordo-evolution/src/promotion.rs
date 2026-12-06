@@ -415,11 +415,11 @@ pub async fn require_arrival(pool: &Pool, version: &str) -> Result<(), Promotion
         versions
             .ensure()
             .await
-            .map_err(|e| PromotionRefusal::Apply(ApplyRefused::Internal(e.to_string())))?;
+            .map_err(|e| PromotionRefusal::Apply(ApplyRefused::from_fault(e.class(), e)))?;
         let stored = versions
             .stored()
             .await
-            .map_err(|e| PromotionRefusal::Apply(ApplyRefused::Internal(e.to_string())))?;
+            .map_err(|e| PromotionRefusal::Apply(ApplyRefused::from_fault(e.class(), e)))?;
         if stored.iter().any(|(v, t, _)| v == version && t.0 < first) {
             return Ok(());
         }

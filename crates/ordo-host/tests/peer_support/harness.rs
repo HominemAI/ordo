@@ -401,7 +401,8 @@ impl Ids {
 struct Holder {
     address: String,
     pool: Pool,
-    /// The door's bus: what an activation signals `std.peer.grant` on.
+    /// The door's bus: what a change of the door's grants signals
+    /// `std.peer.grant` on, as the runtime wires it.
     bus: Arc<MemoryBus>,
 }
 
@@ -514,6 +515,15 @@ impl Holder {
             now.clone(),
         ));
         assert!(peer.settings().is_ok(), "{:?}", peer.settings());
+        // As the runtime wires it (`runtime::assemble`): a change of the
+        // door's grants signals the grant read on this node's bus.
+        let bus = Arc::new(MemoryBus::new());
+        {
+            let bus = bus.clone();
+            peer.on_grants_changed(Arc::new(move || {
+                bus.publish(peer_ops::GRANT);
+            }));
+        }
         let engine = ordo_host::deployment_engine(&f, &pg).expect("an engine");
         let door = Arc::new(
             IdentityAccess::new(
@@ -561,7 +571,6 @@ impl Holder {
             }),
             ops,
         ));
-        let bus = Arc::new(MemoryBus::new());
         let state = ApiState {
             registry: deployment.handle(),
             executor,
@@ -572,7 +581,13 @@ impl Holder {
             attest: Arc::new(ordo_api::attest::NoAttestation),
             page_key: PageKey::from_secret(b"peer-consumer"),
             sync: Default::default(),
-            live_streams: Default::default(),
+            // An open stream asks the door again each second, as it does
+            // each ORDO_LIVE_RECHECK_SECS: how a change of the serving
+            // version reaches the door with no activation signal.
+            live_streams: ordo_api::LiveStreams::new(ordo_api::LiveSettings {
+                recheck: std::time::Duration::from_secs(1),
+                ..Default::default()
+            }),
             refine_limits: Default::default(),
             public: Default::default(),
         };
@@ -591,8 +606,9 @@ impl Holder {
     }
 
     /// Store `holder` as `version`, with its expanded grants, and make it
-    /// the active version, as an apply and its activation leave them. The
-    /// signal the deploy listener then sends is [`Holder::signal`].
+    /// the active version, as an apply and its activation leave them in the
+    /// database. Nothing is signalled: the door finds the new version at
+    /// its next re-check of an open stream.
     #[allow(dead_code)]
     async fn activate(&self, version: &str, holder: &str) {
         let source = format!("{FIXTURE}\n{holder}");
@@ -617,13 +633,6 @@ impl Holder {
             ))
             .await
             .expect("active");
-    }
-
-    /// What the deploy listener does at an activation: signal every open
-    /// live read of `std.peer.grant` on this node. How many heard it.
-    #[allow(dead_code)]
-    fn signal(&self) -> usize {
-        self.bus.publish(peer_ops::GRANT)
     }
 }
 

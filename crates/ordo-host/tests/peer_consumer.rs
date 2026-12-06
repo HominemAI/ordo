@@ -1095,22 +1095,40 @@ async fn heard_until(
     );
 }
 
-/// Owner, 2026-11-30, asks 29, 30 and 31: the holder keeps nothing about
-/// its consumers and sends its changes. The consumer follows its grant
-/// live; the holder's activation of a version that stops granting an op
-/// the consumer's served version calls reaches it with no call from the
-/// consumer, and the break is kept, named by peer, op and version. A
-/// dropped stream opens again and reads again.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_holders_activation_reaches_the_consumer_and_a_dropped_stream_reads_again() {
-    let (ids, holder, viewer, _cookie) = stage("live").await;
+/// The holder's program with no grant tied to `viewer` any more.
+const HOLDER_NONE: &str = r#"
+entity journal {
+  title: text
+}
+
+op addEntry($title: text) =
+  set journal { title: $title }
+
+op archiveEntry($id: id) =
+  del journal { id: $id }
+"#;
+
+/// `viewer`, applied and its key registered, and a node of it following
+/// the holder through a relay the test can cut. Returns once the live read
+/// has answered: the clock is moved on first, so its answer is the newest.
+async fn following(
+    name: &str,
+) -> (
+    Ids,
+    Holder,
+    Consumer,
+    Relay,
+    Arc<ordo_host::peer_watch::PeerWatch>,
+) {
+    let (ids, holder, viewer, _cookie) = stage(name).await;
     register(&ids, &viewer).await;
     viewer
         .apply(&consumer_source("1.0.0", &["std.journal.list", "addEntry"]))
         .await
         .expect("granted");
-
-    // The consumer's subscription runs through a relay the test can cut.
+    // The apply kept its answer at the wall clock's time; the shared clock
+    // moves past it, so the live read's answers are the later ones.
+    ids.clock.advance(60);
     let relay = Relay::to(&holder.address).await;
     let through = Holder {
         address: relay.address.clone(),
@@ -1124,22 +1142,26 @@ async fn the_holders_activation_reaches_the_consumer_and_a_dropped_stream_reads_
     let client = node(&ids, &through, "viewer", &viewer.pool, &now).await;
     let watch = ordo_host::peer_watch::PeerWatch::new(client, viewer.pool.clone(), now);
     watch.start();
-    // Its live read is open once the holder's signal reaches a feed.
-    let mut open = false;
-    for _ in 0..200 {
-        if holder.bus.publish(peer_ops::GRANT) > 0 {
-            open = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(open, "the consumer never opened its live read");
+    let at = ids.clock.now();
+    heard_until(&viewer.pool, |h| h.checked_at == at).await;
     assert_eq!(watch.following(), ["notes"]);
+    (ids, holder, viewer, relay, watch)
+}
 
-    // The holder activates a version that stops granting addEntry. Its
-    // activation signals the read; the consumer calls nothing.
+/// Owner, 2026-11-30, asks 29, 30 and 31: the holder keeps nothing about
+/// its consumers and sends its changes. The consumer follows its grant
+/// live. The holder's activation of a version that stops granting an op
+/// the consumer's served version calls reaches it with no call from the
+/// consumer and no signal from the test: the holder's door finds the new
+/// version at its next re-check of the open stream and signals the read
+/// (`PeerDoor::on_grants_changed`, as the runtime wires it). The break is
+/// kept, named by peer, op and version. A dropped stream opens again and
+/// reads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_holders_activation_reaches_the_consumer_and_a_dropped_stream_reads_again() {
+    let (_ids, holder, viewer, relay, watch) = following("live").await;
+
     holder.activate("1.1.0", HOLDER_NEXT).await;
-    assert!(holder.signal() > 0, "the signal reaches the open read");
     let seen = heard_until(&viewer.pool, |h| h.version == "1.1.0").await;
     assert_eq!(
         seen.breaks,
@@ -1150,6 +1172,7 @@ async fn the_holders_activation_reaches_the_consumer_and_a_dropped_stream_reads_
     );
     assert_eq!(seen.granted, ["std.journal.list"]);
     assert_eq!(seen.release, ordo_host::release_check::release());
+    assert_eq!(seen.refused, None);
     // What the console and `ordo deploys` show.
     let history = ordo_host::apply_op::history(&viewer.pool, 5)
         .await
@@ -1169,10 +1192,100 @@ async fn the_holders_activation_reaches_the_consumer_and_a_dropped_stream_reads_
     );
 
     // The stream drops while the holder moves again, granting addEntry once
-    // more, with no signal: the consumer opens it again and reads again.
+    // more: the consumer opens it again and reads again.
     holder.activate("1.2.0", HOLDER).await;
     relay.cut();
     let seen = heard_until(&viewer.pool, |h| h.version == "1.2.0").await;
     assert!(seen.breaks.is_empty(), "{seen:?}");
     assert_eq!(seen.granted, ["addEntry", "std.journal.list"]);
+    assert!(watch.lost_count() >= 1, "the cut stream was lost");
+}
+
+/// A holder whose new version ties no grant to `viewer` closes its stream
+/// with a refusal: the consumer reads that as nothing granted, so every op
+/// its served version calls breaks, and keeps the holder's words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_removed_by_the_holder_is_kept_as_nothing_granted() {
+    let (_ids, holder, viewer, _relay, _watch) = following("removed").await;
+
+    holder.activate("1.1.0", HOLDER_NONE).await;
+    let seen = heard_until(&viewer.pool, |h| h.refused.is_some()).await;
+    assert_eq!(
+        seen.breaks,
+        vec![
+            peer_ops::Break {
+                op: "addEntry".into(),
+                versions: vec!["1.0.0".into()],
+            },
+            peer_ops::Break {
+                op: "std.journal.list".into(),
+                versions: vec!["1.0.0".into()],
+            },
+        ]
+    );
+    assert!(seen.granted.is_empty(), "{seen:?}");
+    let why = seen.refused.clone().unwrap();
+    assert!(
+        why.contains("`viewer` is not a consumer of this deployment"),
+        "{why}"
+    );
+    // The version last heard stays: a refusal names none.
+    assert_eq!(seen.version, "1.0.0");
+    let lines = ordo_host::apply_op::history(&viewer.pool, 5)
+        .await
+        .expect("history")
+        .linked
+        .lines()
+        .join("\n");
+    assert!(lines.contains("REFUSED: grants nothing here"), "{lines}");
+
+    // Granted again: the consumer, still asking, hears it.
+    holder.activate("1.2.0", HOLDER).await;
+    let seen = heard_until(&viewer.pool, |h| h.refused.is_none()).await;
+    assert!(seen.breaks.is_empty(), "{seen:?}");
+}
+
+/// A stream outlives its peer token: the holder's re-check closes it once
+/// the token expired on its clock. The consumer reads again with a fresh
+/// token and opens it again, and counts nothing lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_token_reopens_the_stream_silently() {
+    let (ids, _holder, viewer, _relay, watch) = following("expiry").await;
+    let lost = watch.lost_count();
+
+    // Past the token's 300 s on every clock here.
+    ids.clock.advance(400);
+    let at = ids.clock.now();
+    let seen = heard_until(&viewer.pool, |h| h.checked_at == at).await;
+    assert!(seen.breaks.is_empty(), "{seen:?}");
+    assert_eq!((seen.refused, seen.trouble), (None, None));
+    assert_eq!(watch.lost_count(), lost, "an expiry is no failure");
+}
+
+/// A consumer version that calls no peer: once it is the only one served,
+/// the peer is no longer followed and its row is forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_no_served_version_calls_is_dropped_and_forgotten() {
+    let (_ids, _holder, viewer, _relay, watch) = following("dropped").await;
+
+    viewer
+        .apply(
+            "domain viewer @ 2.0.0\n\nentity bookmark {\n  title: text\n}\n\n\
+             op bookmarks unbounded =\n  bookmark[title]\n",
+        )
+        .await
+        .expect("applied");
+    watch.nudge();
+    for _ in 0..200 {
+        if watch.following().is_empty() && peer_ops::holders(&viewer.pool).await.unwrap().is_empty()
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "still followed: {:?}, kept: {:?}",
+        watch.following(),
+        peer_ops::holders(&viewer.pool).await
+    );
 }

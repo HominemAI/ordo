@@ -38,6 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ordo_exec::{Pool, PoolError};
+use ordo_schema::grant_reach::{decide, Matcher};
 use ordo_syntax::{GrantDecl, GrantPattern};
 use serde_json::Value;
 
@@ -117,51 +118,6 @@ pub struct Refusal {
     pub text: String,
 }
 
-enum Matcher {
-    All,
-    Op(String),
-    Regex(regex::Regex),
-    /// A pattern that did not compile: it is refused, and matches nothing.
-    Broken,
-}
-
-impl Matcher {
-    fn matches(&self, op: &str) -> bool {
-        match self {
-            Matcher::All => true,
-            Matcher::Op(n) => n == op,
-            Matcher::Regex(r) => r.is_match(op),
-            Matcher::Broken => false,
-        }
-    }
-}
-
-/// The largest compiled pattern accepted. A real one is a few KiB.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
-
-/// Which ops `lines` grant, skipping line `skip`: the last line that
-/// matches an op decides.
-fn decide(
-    m: &[Matcher],
-    negated: &[bool],
-    ops: &[String],
-    skip: Option<usize>,
-) -> BTreeMap<String, usize> {
-    let mut out = BTreeMap::new();
-    for op in ops {
-        let last = (0..m.len())
-            .rev()
-            .filter(|i| Some(*i) != skip)
-            .find(|i| m[*i].matches(op));
-        if let Some(i) = last {
-            if !negated[i] {
-                out.insert(op.clone(), i);
-            }
-        }
-    }
-    out
-}
-
 /// Expand one grant against `ops`, the program's own op names. Every
 /// problem is returned, not only the first.
 pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> {
@@ -172,32 +128,24 @@ pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> 
         .lines
         .iter()
         .enumerate()
-        .map(|(i, l)| match &l.pattern {
-            GrantPattern::All => Matcher::All,
-            GrantPattern::Op(n) => Matcher::Op(n.clone()),
-            GrantPattern::Regex(r) => match regex::RegexBuilder::new(&format!("^(?:{r})$"))
-                .size_limit(REGEX_SIZE_LIMIT)
-                .build()
-            {
-                Ok(re) => Matcher::Regex(re),
-                Err(e) => {
-                    let why = e.to_string();
-                    let why = why.lines().last().unwrap_or("").trim().to_string();
-                    refusals.push(Refusal {
-                        class: PATTERN_INVALID,
-                        text: format!(
-                            "{PATTERN_INVALID} in `{header}`, {}: not a pattern ({why}). Fix: \
-                             write a Rust `regex` between the slashes, such as `/add.*/`, or \
-                             name the op exactly",
-                            at(i)
-                        ),
-                    });
-                    Matcher::Broken
-                }
-            },
+        .map(|(i, l)| {
+            Matcher::of(&l.pattern).unwrap_or_else(|e| {
+                let why = e.to_string();
+                let why = why.lines().last().unwrap_or("").trim().to_string();
+                refusals.push(Refusal {
+                    class: PATTERN_INVALID,
+                    text: format!(
+                        "{PATTERN_INVALID} in `{header}`, {}: not a pattern ({why}). Fix: \
+                         write a Rust `regex` between the slashes, such as `/add.*/`, or \
+                         name the op exactly",
+                        at(i)
+                    ),
+                });
+                Matcher::Broken
+            })
         })
         .collect();
-    let negated: Vec<bool> = g.lines.iter().map(|l| l.negated).collect();
+    let negated = ordo_schema::grant_reach::negated(g);
     let all = decide(&matchers, &negated, ops, None);
     let mut warnings = Vec::new();
 
@@ -272,6 +220,10 @@ pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> 
         warnings,
     })
 }
+
+// Who reads a table through this door is read below evolution, which
+// names it in a plan; the old paths stay.
+pub use ordo_schema::grant_reach::{readers_of, tables_read};
 
 /// The program's own ops, from its compiled document: every authored op and
 /// every derived `std.<entity>.*`, sorted.

@@ -342,9 +342,6 @@ pub async fn land(
     if !external.problems.is_empty() {
         return Err(PromotionRefusal::External(external.refusals()));
     }
-    ordo_exec::peer::check_readers(pool, &program.schema)
-        .await
-        .map_err(|e| PromotionRefusal::Readers(e.to_string()))?;
     // The holders this version calls are checked by the store sequence
     // (`apply_op::run_program_with`), through `peers`, as for an apply.
 

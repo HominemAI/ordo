@@ -49,14 +49,22 @@ pub fn specs() -> Vec<OpSpec> {
             GRANT,
             OpKind::Read,
             vec![],
-            &["consumer", "version", "grants", "ops"],
+            &["consumer", "version", "release", "grants", "ops"],
         ),
         spec(
             RECORD_USE,
             OpKind::Write,
-            // `ops` is a JSON array of op names.
-            vec![text("version", 128), text("ops", 128 * 1024)],
-            &["consumer", "version", "ops"],
+            // `ops` is a JSON array of op names; `release` the consumer's
+            // Ordo release.
+            vec![
+                text("version", 128),
+                text("ops", 128 * 1024),
+                ParamSpec {
+                    required: false,
+                    ..text("release", 64)
+                },
+            ],
+            &["consumer", "version", "ops", "release", "holderVersion"],
         ),
         spec(
             REGISTER_KEY,
@@ -214,6 +222,7 @@ impl PeerOps {
         Ok(json!({
             "consumer": consumer,
             "version": version,
+            "release": crate::release_check::release(),
             "grants": grants.iter().map(|g| json!({
                 "name": g.name,
                 "provider": g.provider,
@@ -262,10 +271,25 @@ impl PeerOps {
                 "`ops` holds op names, each at most 128 characters with no space",
             ));
         }
-        record(&self.pool, consumer, &version, &ops, (self.now)())
+        let release = Some(text("release")).filter(|r| !r.is_empty());
+        let used = RecordedUse {
+            consumer: consumer.to_string(),
+            version: version.clone(),
+            ops: ops.clone(),
+            release: release.clone(),
+            recorded_at: (self.now)(),
+        };
+        record(&self.pool, &used)
             .await
             .map_err(|e| ExecError::new(ErrorCode::ServerBusy, e.to_string()))?;
-        Ok(json!({ "consumer": consumer, "version": version, "ops": ops }))
+        let serving = crate::schema_apply::deployed_artifact(&self.pool)
+            .await
+            .map(|a| a.version)
+            .unwrap_or_default();
+        Ok(json!({
+            "consumer": consumer, "version": version, "ops": ops,
+            "release": crate::release_check::release(), "holderVersion": serving,
+        }))
     }
 
     fn key_client(&self) -> Result<&Arc<PeerClient>, ExecError> {

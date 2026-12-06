@@ -21,9 +21,6 @@ async-trait = "0.1.92"
 ed25519-dalek = "3"
 # The one request body the client sends (`peer_client.rs`).
 futures = "0.3"
-# `grant` block patterns (`plan-federation-grants.md` 3): linear time, so a
-# pattern in a definition file cannot stall an apply.
-regex = "1"
 ordo-api = { path = "../ordo-api" }
 ordo-blob = { path = "../ordo-blob" }
 ordo-crypto = { path = "../ordo-crypto" }
@@ -33,6 +30,8 @@ ordo-env = { path = "../ordo-env" }
 ordo-evolution = { path = "../ordo-evolution" }
 ordo-exec = { path = "../ordo-exec" }
 ordo-identity = { path = "../ordo-identity" }
+# This build's Ordo release, which each side tells the other.
+ordo-plan = { path = "../ordo-plan" }
 ordo-schema = { path = "../ordo-schema" }
 # The identity service's keys and settings (`identity_keys`), and a sign-in
 # connection's setting prefix (`federation`).

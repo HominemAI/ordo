@@ -43,8 +43,7 @@ fn plan_row() -> serde_json::Value {
         },
         "readers": [{ "line": "listTasks reads task" }],
         "warnings": ["a field has no default"],
-        "signIn": { "removed": ["password", "email"], "people": 2,
-                    "peerNotes": ["peer `hub` still offers password"] },
+        "signIn": { "removed": ["password", "email"], "people": 2 },
         "prechecks": {
             "checked": ["default"],
             "issues": [{ "database": "default", "code": "C2", "what": "nulls in `task.title`",
@@ -88,10 +87,6 @@ fn a_step_prints_its_digest_receipt_readers_warnings_signin_and_issues() {
         r.contains(
             "SIGN-IN    removes password, email; 2 person(s) left with no method (approved)\n"
         ),
-        "{r}"
-    );
-    assert!(
-        r.contains("PEER       peer `hub` still offers password\n"),
         "{r}"
     );
     assert!(

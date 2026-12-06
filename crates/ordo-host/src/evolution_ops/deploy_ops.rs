@@ -1077,11 +1077,11 @@ async fn plan(
         .await
         .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
     // The holders this program calls, checked as the apply checks
-    // them, recording nothing (step G4).
+    // them, keeping nothing (step G4).
     preview
         .notes
         .extend(apply_op::peer_key_note(peers, source).await);
-    match apply_op::check_peers(peers, source, false).await {
+    match apply_op::check_peers(&ops.pool, peers, source).await {
         Ok(notes) => preview.notes.extend(notes),
         Err(refusal) => {
             if !matches!(preview.would, apply_op::Would::Refuse(_)) {

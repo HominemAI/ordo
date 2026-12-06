@@ -8,7 +8,7 @@ pub const RESERVED_PREFIXES: [&str; 3] = ["std.space.", "std.person.", "std.depl
 
 /// Every platform op whose name is outside [`RESERVED_PREFIXES`]. A test
 /// holds this list equal to the catalogue's names outside those prefixes.
-pub const UNPREFIXED: [&str; 17] = [
+pub const UNPREFIXED: [&str; 16] = [
     crate::consent::REVIEW,
     crate::consent::APPROVE,
     crate::consent::DECLINE,
@@ -22,7 +22,6 @@ pub const UNPREFIXED: [&str; 17] = [
     ordo_signin::recovery_ops::OPEN_CASES,
     ordo_signin::recovery_ops::CLOSE_CONTEST,
     ordo_peer::peer_uses::GRANT,
-    ordo_peer::peer_uses::RECORD_USE,
     ordo_peer::peer_uses::REGISTER_KEY,
     ordo_peer::peer_uses::ROTATE_KEY,
     ordo_peer::peer_uses::KEY_STATUS,

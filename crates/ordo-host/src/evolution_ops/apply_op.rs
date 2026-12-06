@@ -605,24 +605,16 @@ async fn sequence(
 
     // **The holders this program calls, before anything is written**
     // (`plan-federation-grants.md` §4, step G4): each `peer` block's ops
-    // checked against the holder's grant, refused by name, and the use
-    // recorded with each holder under the name the version is stored by.
-    // Here, in the one sequence every stored version passes through (an
-    // apply, `--direct`, a branch, a promotion, a staging clone, a removed
-    // version applied again), so no way a version arrives skips it (owner,
-    // 2026-11-30, ask 26).
-    let holders = check_peer_blocks(peers, program, true).await?;
-    notes.extend(holders.notes);
-    // What each holder answered, for this deployment's release check.
-    for seen in &holders.holders {
-        if let Err(e) = crate::peer_ops::record_holder(pool, seen).await {
-            notes.push(format!(
-                "peer        {}: its release was not kept here ({e}); the release check \
-                 names it after the next apply",
-                seen.peer
-            ));
-        }
-    }
+    // checked against the holder's grant and refused by name. Here, in the
+    // one sequence every stored version passes through (an apply,
+    // `--direct`, a branch, a promotion, a staging clone, a removed version
+    // applied again), so no way a version arrives skips it (owner,
+    // 2026-11-30, ask 26). The holder records nothing (ask 29); what each
+    // answered is kept here, with what it breaks in the versions served
+    // now (ask 30).
+    let holders = check_peer_blocks(peers, program).await?;
+    notes.extend(holders.notes.iter().cloned());
+    notes.extend(holder_notes(pool, &holders, true).await);
 
     // The schema, before the artifact: a first apply creates it, a match
     // proceeds, and a database that is behind stores but does not activate.
@@ -1840,18 +1832,71 @@ pub async fn peer_key_note(
 }
 
 /// Check the `peer` blocks of `source` against each holder
-/// (`crate::peer_ops::check_uses`), recording the use with each when
-/// `record` is set. A program that does not compile, or has no block,
-/// passes here: the apply refuses the first itops.
+/// (`crate::peer_ops::check_uses`), keeping nothing: the plan's notes,
+/// with what each holder serves and what it breaks in the versions served
+/// here. A program that does not compile, or has no block, passes here:
+/// the apply refuses the first itself.
 pub async fn check_peers(
+    pool: &Pool,
     peers: Option<&crate::peer_client::PeerClient>,
     source: &str,
-    record: bool,
 ) -> Result<Vec<String>, ApplyRefused> {
     let Ok(program) = Program::compile(source) else {
         return Ok(Vec::new());
     };
-    Ok(check_peer_blocks(peers, &program, record).await?.notes)
+    let found = check_peer_blocks(peers, &program).await?;
+    let mut notes = found.notes.clone();
+    notes.extend(holder_notes(pool, &found, false).await);
+    Ok(notes)
+}
+
+/// **What each holder serves, and what that breaks here** (owner,
+/// 2026-11-30, asks 29 and 30): for each holder `found` asked, a line
+/// naming its version and Ordo release, and a warning for each op it no
+/// longer grants that a version served here calls, with those versions.
+/// Kept in `$peerholders` when `keep` is set, as the live subscription
+/// keeps it (`crate::peer_watch`).
+pub async fn holder_notes(
+    pool: &Pool,
+    found: &crate::peer_ops::UsesCheck,
+    keep: bool,
+) -> Vec<String> {
+    if found.answers.is_empty() {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    let served = match crate::peer_watch::served_calls(pool, &mut Default::default()).await {
+        Ok(s) => s,
+        Err(e) => {
+            notes.push(format!(
+                "peer        the versions served here could not be read ({e}); what the \
+                 holders' grants break in them is worked out by the live read of each grant"
+            ));
+            Vec::new()
+        }
+    };
+    for (peer, handle, answer) in &found.answers {
+        let seen = crate::peer_ops::HolderSeen::from_answer(
+            peer,
+            handle,
+            answer,
+            &served,
+            ordo_exec::clock::now_secs(),
+        );
+        notes.push(format!("peer        {}", seen.serves_line()));
+        for line in seen.break_lines() {
+            notes.push(format!("warning     {line}"));
+        }
+        if keep {
+            if let Err(e) = crate::peer_ops::keep_holder(pool, &seen).await {
+                notes.push(format!(
+                    "peer        {peer}: what it serves was not kept here ({e}); the live read \
+                     of its grant keeps it at its next answer"
+                ));
+            }
+        }
+    }
+    notes
 }
 
 /// `std.deployment.apply`.
@@ -1943,33 +1988,19 @@ pub async fn apply(
 }
 
 /// Check the `peer` blocks of `program` against each holder through
-/// `client` (`crate::peer_ops::check_uses`), recording the use with each
-/// when `record` is set. What the store sequence and the plan call, so
-/// every version stored is held to the same grants. Answers the plan's
-/// notes and, when recorded, what each holder answered.
+/// `client` (`crate::peer_ops::check_uses`). What the store sequence and
+/// the plan call, so every version stored is held to the same grants.
+/// Answers the plan's notes and what each holder answered.
 pub async fn check_peer_blocks(
     client: Option<&crate::peer_client::PeerClient>,
     program: &Program,
-    record: bool,
 ) -> Result<crate::peer_ops::UsesCheck, ApplyRefused> {
     // An external from a peer calls the holder's `std.<table>.list`, or
     // the op its `peer` block names like the table, so that op is checked
-    // and recorded as if the block listed it.
-    let mut uses = program.schema.peer_uses.clone();
-    for e in &program.schema.externals {
-        let Some(src) = &e.external else { continue };
-        let Some(p) = &src.peer else { continue };
-        let op = p.op.clone();
-        match uses.iter_mut().find(|u| u.name == p.name) {
-            Some(u) if u.ops.contains(&op) => {}
-            Some(u) => u.ops.push(op),
-            None => uses.push(ordo_schema::PeerUses {
-                name: p.name.clone(),
-                ops: vec![op],
-            }),
-        }
-    }
-    let found = crate::peer_ops::check_uses(client, &uses, &program.version, record).await;
+    // as if the block listed it (`calls_of`, which the live read of each
+    // grant compares too).
+    let uses = crate::peer_ops::calls_of(&program.schema);
+    let found = crate::peer_ops::check_uses(client, &uses).await;
     if !found.refusals.is_empty() {
         return Err(ApplyRefused::Peer(found.refusals));
     }

@@ -99,6 +99,10 @@ pub struct Runtime {
     /// The invalidation bus, kept concrete so that a tenant created after
     /// boot can be listened to (`PgInvalidationBus::refresh`).
     pub(super) pg_bus: Arc<crate::invalidation::PgInvalidationBus>,
+    /// The live reads of each holder's grant (step G10), when this
+    /// deployment has a client for other deployments' doors. Started with
+    /// the deploy listener, which nudges it when the served versions move.
+    pub(super) peer_watch: Option<Arc<crate::peer_watch::PeerWatch>>,
     /// The census the startup log prints and `serve` re-prints nothing of.
     pub disabled: Vec<(String, String)>,
     /// What the startup log prints for the authentication surface. `None`
@@ -426,7 +430,7 @@ async fn assemble_program(
         for_signin,
         apply_for_backfills,
     } = split_platform_ops(&platform_ops, &keys);
-    wire_peer_ops(&platform_ops, &peer_door, &boot, &space).await;
+    let peer_watch = wire_peer_ops(&platform_ops, &peer_door, &boot, &space).await;
     wire_tenant_providers(
         &auth,
         cfg.auth.as_ref(),
@@ -517,6 +521,7 @@ async fn assemble_program(
         token_secret,
         delegations,
         pg_bus,
+        peer_watch,
         disabled,
         blob_label,
         versions_line,
@@ -2417,13 +2422,15 @@ fn split_platform_ops(
     }
 }
 
-/// Step G4: the door and the client for other deployments.
+/// Step G4: the door and the client for other deployments. Answers the
+/// live reads of each holder's grant (step G10), not yet started, when
+/// there is a client.
 async fn wire_peer_ops(
     platform_ops: &crate::platform_ops::PlatformOps,
     peer_door: &Option<Arc<crate::peer_door::PeerDoor>>,
     boot: &Boot<'_>,
     space: &SpaceId,
-) {
+) -> Option<Arc<crate::peer_watch::PeerWatch>> {
     let Boot {
         keys, deployment, ..
     } = *boot;
@@ -2463,6 +2470,12 @@ async fn wire_peer_ops(
                     )
                     .with_directory(peer_ops.pool.clone()),
                 ));
+                // Step G10: the same client follows each holder's grant.
+                return Some(crate::peer_watch::PeerWatch::new(
+                    client,
+                    peer_ops.pool.clone(),
+                    Arc::new(now_secs),
+                ));
             }
             Err(e) => eprintln!(
                 "  the consumer key could not be derived ({e}); this deployment cannot call \
@@ -2470,6 +2483,7 @@ async fn wire_peer_ops(
             ),
         }
     }
+    None
 }
 
 /// Tenant-owned sign-in providers.

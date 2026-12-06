@@ -61,13 +61,14 @@
 //! `edition` check, naming `ordo fix`. One inside the window is a note,
 //! marked `soon` when the window ends within 3 months of this release.
 //!
-//! **Peers and consumers** ([`neighbours`], `plan-evolution-federation.md`
-//! §5, owner ruling 2026-11-23, Q16). Each holder a checked version's
-//! `peer` block names is listed with the Ordo release it answered at this
-//! deployment's last apply, and each consumer that recorded a use here with
-//! the release it sent (`peer_ops::HOLDERS_TABLE`, `peer_ops::USES_TABLE`).
-//! Both came through the door; neither fails the check. Deployments on 2
-//! releases talk only through the door, whose ops are the contract.
+//! **Peers** ([`neighbours`], `plan-evolution-federation.md` §5, owner
+//! ruling 2026-11-23, Q16). Each holder a checked version's `peer` block
+//! names is listed with the version and Ordo release it serves, as its
+//! live grant last said (`peer_ops::HOLDERS_TABLE`). It came through the
+//! door and does not fail the check. Deployments on 2 releases talk only
+//! through the door, whose ops are the contract. A consumer's release is
+//! not known here: a holder keeps nothing about its consumers (owner,
+//! 2026-11-30, `federation-build-5-choices-from-steps` ask 29).
 //!
 //! Function code is checked as the host loads it, by hash and table; the
 //! JavaScript is compiled by the engine at each call.
@@ -142,21 +143,21 @@ pub struct Report {
     /// A name the set holds with no stored row: a setting or a target that
     /// names a version this deployment does not have.
     pub missing: Vec<(String, String)>,
-    /// Each peer and consumer, with the release it runs when that is known.
+    /// Each peer, with the version and release it serves when known.
     pub neighbours: Vec<Neighbour>,
 }
 
-/// A holder this deployment calls, or a consumer that calls it
-/// (`plan-evolution-federation.md` §5).
+/// A holder this deployment calls (`plan-evolution-federation.md` §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Neighbour {
-    /// `peer` or `consumer`.
+    /// `peer`.
     pub kind: &'static str,
-    /// A peer's nickname, or the name of the grant tied to a consumer (its
-    /// handle when no grant names it).
+    /// The peer's nickname.
     pub name: String,
     /// Its handle at the identity service.
     pub at: String,
+    /// The version it serves, when it has said.
+    pub version: Option<String>,
     /// The Ordo release it said it runs, when it has said.
     pub release: Option<String>,
     /// When it said so, unix seconds; 0 when it has not.
@@ -177,15 +178,20 @@ impl Neighbour {
         } else {
             format!("`{}`", self.at)
         };
+        let serves = self
+            .version
+            .as_deref()
+            .map(|v| format!("serves {v}, "))
+            .unwrap_or_default();
         match &self.release {
             Some(r) if r == this => {
                 format!(
-                    "{} {} ({place}): Ordo {r}, this release",
+                    "{} {} ({place}): {serves}Ordo {r}, this release",
                     self.kind, self.name
                 )
             }
             Some(r) => format!(
-                "{} {} ({place}): Ordo {r}, ANOTHER RELEASE",
+                "{} {} ({place}): {serves}Ordo {r}, ANOTHER RELEASE",
                 self.kind, self.name
             ),
             None => format!("{} {} ({place}): {}", self.kind, self.name, self.unknown),
@@ -241,6 +247,7 @@ impl Report {
                 "kind": n.kind,
                 "name": n.name,
                 "at": n.at,
+                "version": n.version,
                 "release": n.release,
                 "recordedAt": n.recorded_at,
                 "otherRelease": n.release.as_ref().is_some_and(|r| r != &self.release),
@@ -327,14 +334,14 @@ impl Report {
 
 // ── peers and consumers ─────────────────────────────────────────────────
 
-/// The peers and consumers section. Empty when there are none.
+/// The peers section. Empty when there are none.
 pub fn neighbour_lines(neighbours: &[Neighbour], this: &str) -> Vec<String> {
     if neighbours.is_empty() {
         return Vec::new();
     }
     let mut out = vec![
-        "peers and consumers: each reaches this deployment only through its door, so a \
-         neighbour on another release changes nothing here"
+        "peers: this deployment reaches each only through its door, so a peer on another \
+         release changes nothing here"
             .to_string(),
     ];
     for n in neighbours {
@@ -343,28 +350,30 @@ pub fn neighbour_lines(neighbours: &[Neighbour], this: &str) -> Vec<String> {
     out
 }
 
-/// **Each holder and each consumer** of this deployment, and the release
-/// each said it runs (`plan-evolution-federation.md` §5, Q16).
+/// **Each holder** this deployment calls, and the version and release each
+/// serves (`plan-evolution-federation.md` §5, Q16).
 ///
 /// Holders come from `schemas`, the checked versions' compiled programs:
-/// each `peer` block, with what its holder answered at this deployment's
-/// last apply. Consumers come from the uses recorded here.
+/// each `peer` block, with what its holder last answered (its live grant,
+/// or this deployment's last apply). Consumers are not listed: a holder
+/// keeps nothing about them (owner, 2026-11-30, ask 29).
 pub async fn neighbours(
     pool: &Pool,
     schemas: &[ordo_schema::Schema],
 ) -> Result<Vec<Neighbour>, PoolError> {
-    let mut out = Vec::new();
-    let peers: BTreeSet<&String> = schemas
+    let peers: BTreeSet<String> = schemas
         .iter()
-        .flat_map(|s| s.peer_uses.iter().map(|p| &p.name))
+        .flat_map(|s| crate::peer_uses::calls_of(s).into_iter().map(|p| p.name))
         .collect();
     let seen = crate::peer_uses::holders(pool).await?;
-    for name in peers {
-        out.push(match seen.iter().find(|h| &h.peer == name) {
+    Ok(peers
+        .iter()
+        .map(|name| match seen.iter().find(|h| &h.peer == name) {
             Some(h) => Neighbour {
                 kind: "peer",
                 name: name.clone(),
                 at: h.handle.clone(),
+                version: Some(h.version.clone()).filter(|v| !v.is_empty()),
                 release: Some(h.release.clone()).filter(|r| !r.is_empty()),
                 recorded_at: h.recorded_at,
                 unknown: "it named no release".into(),
@@ -373,35 +382,15 @@ pub async fn neighbours(
                 kind: "peer",
                 name: name.clone(),
                 at: name.clone(),
+                version: None,
                 release: None,
                 recorded_at: 0,
-                unknown: "no apply has recorded a use there yet; it says its release when \
-                          the next `ordo apply` does"
+                unknown: "not heard yet; it says what it serves when a node of this deployment \
+                          reads its grant, or at the next `ordo apply`"
                     .into(),
             },
-        });
-    }
-    // The grant tied to each consumer names it, as the holder's plan does.
-    let var = |k: &str| std::env::var(k).ok();
-    let tied = |consumer: &str| {
-        schemas
-            .iter()
-            .flat_map(|s| s.grants.iter())
-            .filter(|g| !g.provider)
-            .find(|g| crate::peer_uses::tied_to(&g.name.name, consumer, &var))
-            .map(|g| g.name.name.clone())
-    };
-    for u in crate::peer_uses::recorded(pool).await? {
-        out.push(Neighbour {
-            kind: "consumer",
-            name: tied(&u.consumer).unwrap_or_else(|| u.consumer.clone()),
-            at: u.consumer.clone(),
-            release: u.release.clone(),
-            recorded_at: u.recorded_at,
-            unknown: "it recorded its use under an Ordo release that did not send its own".into(),
-        });
-    }
-    Ok(out)
+        })
+        .collect())
 }
 
 /// Rows of `sql`, or none when a table or column it reads is not there.
@@ -1126,17 +1115,19 @@ mod tests {
                     kind: "peer",
                     name: "journal".into(),
                     at: "journal".into(),
+                    version: Some("0.4.0".into()),
                     release: Some("9.8.0".into()),
                     recorded_at: 1_800_000_000,
                     unknown: String::new(),
                 },
                 Neighbour {
-                    kind: "consumer",
-                    name: "note_viewer".into(),
-                    at: "viewer".into(),
+                    kind: "peer",
+                    name: "notes".into(),
+                    at: "notes".into(),
+                    version: None,
                     release: None,
-                    recorded_at: 1_800_000_000,
-                    unknown: "not sent".into(),
+                    recorded_at: 0,
+                    unknown: "not heard yet".into(),
                 },
             ],
         };
@@ -1146,15 +1137,16 @@ mod tests {
         assert!(text.contains("spc_a (Acme)"), "{text}");
         assert!(text.contains("--override --reason"), "{text}");
         assert!(text.contains("ok    0.2.0"), "{text}");
-        // Peers and consumers are named, and never fail the check.
+        // Peers are named with what they serve, and never fail the check.
         assert!(
             text.contains(
-                "peer journal (`journal`, as of 2027-01-15 08:00 UTC): Ordo 9.8.0, ANOTHER RELEASE"
+                "peer journal (`journal`, as of 2027-01-15 08:00 UTC): serves 0.4.0, Ordo 9.8.0, \
+                 ANOTHER RELEASE"
             ),
             "{text}"
         );
         assert!(
-            text.contains("consumer note_viewer (`viewer`, as of 2027-01-15 08:00 UTC): not sent"),
+            text.contains("peer notes (`notes`): not heard yet"),
             "{text}"
         );
         assert!(text.contains("only through its door"), "{text}");

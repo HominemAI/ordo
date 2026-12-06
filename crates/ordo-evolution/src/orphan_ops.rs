@@ -240,21 +240,12 @@ fn orphan_json(o: &Orphan) -> Value {
 }
 
 /// The versions a tenant is served that still declare `entity.field` (or
-/// `entity`): the active one and every one a tenant is pinned to.
+/// `entity`): the active one, every one a tenant is pinned to, and the own
+/// space's ([`Versions::served`]).
 async fn served_declaring(pool: &Pool, o: &Orphan) -> Result<Vec<String>, PruneRefusal> {
     let v = Versions::on(pool);
     let store = |e: crate::versions::VersionRefusal| PruneRefusal::Store(e.to_string());
-    let mut served: Vec<String> = v
-        .tenants_per_version()
-        .await
-        .map_err(store)?
-        .into_keys()
-        .collect();
-    if let Some(a) = v.active_version().await.map_err(store)? {
-        served.push(a);
-    }
-    served.sort();
-    served.dedup();
+    let served = v.served().await.map_err(store)?;
     let mut out = Vec::new();
     for name in served {
         if declares(&v, &name, o).await? {

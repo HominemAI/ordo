@@ -1,7 +1,11 @@
 //! The peer ops (`plan-federation-grants.md` 4, step G4): their specs and
-//! the state they run on. Operations, so they stay in the host; what they
-//! keep and check, the op names and the recorded uses, is `peer_uses`,
-//! re-exported here so every `peer_ops::` path still resolves.
+//! the state they run on. Operations, so they stay in the host; the op
+//! names and what each side checks and keeps are `peer_uses`, re-exported
+//! here so every `peer_ops::` path still resolves.
+//!
+//! `std.peer.grant` is live-capable: a consumer follows it with `?live=1`,
+//! and an activation here pushes a fresh answer (the deploy listener
+//! signals the read; `peer_watch` in `ordo-peer`).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -24,7 +28,8 @@ pub fn specs() -> Vec<OpSpec> {
         kind,
         params,
         output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
-        live_capable: false,
+        // A consumer follows its grant live; an activation here signals it.
+        live_capable: name == GRANT,
         reads_external: false,
         sync: Syncability::NotSyncable(if kind == OpKind::Read {
             NotSyncable::NoAnchor
@@ -50,21 +55,6 @@ pub fn specs() -> Vec<OpSpec> {
             OpKind::Read,
             vec![],
             &["consumer", "version", "release", "grants", "ops"],
-        ),
-        spec(
-            RECORD_USE,
-            OpKind::Write,
-            // `ops` is a JSON array of op names; `release` the consumer's
-            // Ordo release.
-            vec![
-                text("version", 128),
-                text("ops", 128 * 1024),
-                ParamSpec {
-                    required: false,
-                    ..text("release", 64)
-                },
-            ],
-            &["consumer", "version", "ops", "release", "holderVersion"],
         ),
         spec(
             REGISTER_KEY,
@@ -122,15 +112,13 @@ pub fn specs() -> Vec<OpSpec> {
 /// The state the ops run on. The runtime gives it the door and the client
 /// once each is built.
 pub struct PeerOps {
-    /// The control database: where `$peeruses` and the versions are.
+    /// The control database: where the grants and the versions are.
     pub pool: Pool,
     /// The deployment's own space.
     pub home: String,
     pub door: OnceLock<Arc<crate::peer_door::PeerDoor>>,
     pub client: OnceLock<Arc<PeerClient>>,
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// [`MAX_OPS_ENV`], or why its value is refused.
-    pub max_ops: Result<usize, String>,
 }
 
 impl PeerOps {
@@ -141,14 +129,6 @@ impl PeerOps {
             door: OnceLock::new(),
             client: OnceLock::new(),
             now,
-            max_ops: crate::peer_client::whole_setting(
-                &|k| std::env::var(k).ok(),
-                MAX_OPS_ENV,
-                DEFAULT_MAX_OPS,
-                1,
-                100_000,
-            )
-            .map(|n| n as usize),
         })
     }
 
@@ -180,11 +160,7 @@ impl PeerOps {
                         ),
                     )
                 })?;
-                if name == GRANT {
-                    self.grant(consumer).await?
-                } else {
-                    self.record_use(consumer, bound).await?
-                }
+                self.grant(consumer).await?
             }
         };
         Ok(ExecResult {
@@ -230,65 +206,6 @@ impl PeerOps {
                 "ops": g.ops,
             })).collect::<Vec<_>>(),
             "ops": ops,
-        }))
-    }
-
-    async fn record_use(&self, consumer: &str, bound: &BoundParams) -> Result<Value, ExecError> {
-        let text = |k: &str| {
-            bound
-                .0
-                .get(k)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        };
-        let bad = |why: &str| ExecError::new(ErrorCode::InvalidParam, why.to_string());
-        let version = text("version");
-        if version.is_empty() {
-            return Err(bad(
-                "`version` names the consumer's version that calls the ops",
-            ));
-        }
-        let ops: Vec<String> = serde_json::from_str(&text("ops"))
-            .map_err(|_| bad("`ops` is a JSON array of op names"))?;
-        let max = self
-            .max_ops
-            .clone()
-            .map_err(|why| ExecError::new(ErrorCode::PeerRefused, why))?;
-        if ops.len() > max {
-            return Err(bad(&format!(
-                "`ops` holds {} op names, and this deployment records at most {max} \
-                 ({MAX_OPS_ENV}). Fix: raise {MAX_OPS_ENV} on this deployment",
-                ops.len()
-            )));
-        }
-        if ops
-            .iter()
-            .any(|o| o.is_empty() || o.len() > 128 || o.contains(char::is_whitespace))
-        {
-            return Err(bad(
-                "`ops` holds op names, each at most 128 characters with no space",
-            ));
-        }
-        let release = Some(text("release")).filter(|r| !r.is_empty());
-        let used = RecordedUse {
-            consumer: consumer.to_string(),
-            version: version.clone(),
-            ops: ops.clone(),
-            release: release.clone(),
-            recorded_at: (self.now)(),
-        };
-        record(&self.pool, &used)
-            .await
-            .map_err(|e| ExecError::new(ErrorCode::ServerBusy, e.to_string()))?;
-        let serving = crate::schema_apply::deployed_artifact(&self.pool)
-            .await
-            .map(|a| a.version)
-            .unwrap_or_default();
-        Ok(json!({
-            "consumer": consumer, "version": version, "ops": ops,
-            "release": ordo_plan::artifact::ORDO_RELEASE, "holderVersion": serving,
         }))
     }
 

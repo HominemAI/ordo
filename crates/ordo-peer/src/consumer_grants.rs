@@ -534,18 +534,17 @@ pub async fn plan_with(
     let serving = serving(pool).await?;
     let ops = program_ops(doc);
     let mut report = check(&schema.grants, &ops, &serving, var);
-    // **The consumers this change would break** (`plan-federation-grants.md`
-    // §4, step G4): each op a consumer recorded it calls that these grants
-    // no longer open to it, named before the apply. Warned, not refused.
+    // **What this change takes from the consumers** (`plan-federation-grants.md`
+    // §4; owner, 2026-11-30, ask 32): each op the serving version grants
+    // that this one removes or stops granting, named with the grant and
+    // its consumer, from this deployment's own grants. Warned, not
+    // refused. The holder keeps no record of what a consumer calls (ask
+    // 29): the consumer works out what breaks there.
     if report.refusals.is_empty() {
-        let uses = crate::peer_uses::recorded(pool)
-            .await
-            .map_err(|e| format!("the consumers' recorded uses could not be read: {e}"))?;
-        report.notes.extend(crate::peer_uses::breaks(
+        report.notes.extend(crate::peer_uses::losses(
             &report.expanded,
             &serving,
             &ops,
-            &uses,
             var,
         ));
     }

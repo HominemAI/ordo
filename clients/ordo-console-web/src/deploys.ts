@@ -35,11 +35,39 @@ export interface ActivationRow {
   actor: string;
 }
 
+/** A holder this deployment calls, as its live grant last said. */
+export interface LinkedHolder {
+  peer: string;
+  handle: string;
+  version: string;
+  release: string;
+  granted: string[];
+  /** Each op it no longer grants, and the versions served here that call it. */
+  breaks: { op: string; versions: string[] }[];
+  changedAt: number;
+  heardAt: number;
+  /** The holder refused this deployment its grant, in its words: nothing is granted. */
+  refused?: string | null;
+  /** What keeps this deployment from following it that waiting does not fix. */
+  trouble?: string | null;
+}
+
+/** A grant the active version gives, and the consumer tied to it. */
+export interface LinkedGrant {
+  grant: string;
+  provider: boolean;
+  asItself: boolean;
+  consumer: string | null;
+  ops: string[];
+}
+
 /** `std.deployment.versions`. */
 export interface History {
   active: string | null;
   stored: StoredVersion[];
   activations: ActivationRow[];
+  /** Absent from a host older than the live grant (federation G10). */
+  linked?: { holders: LinkedHolder[]; grants: LinkedGrant[] };
 }
 
 export interface PlannedChange {

@@ -50,7 +50,10 @@ use crate::spec::{
     ANONYMOUS,
 };
 
-const HEARTBEAT: Duration = Duration::from_secs(15);
+/// How often a live stream sends a heartbeat comment, in seconds. A client
+/// that hears nothing for several of them takes the stream as lost.
+pub const HEARTBEAT_SECS: u64 = 15;
+const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_SECS);
 
 /// How long a caller that lost the idempotency-key race waits for the winner's
 /// outcome before giving up (Z-012). It must never fall through to execution:

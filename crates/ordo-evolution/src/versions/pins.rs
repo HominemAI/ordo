@@ -932,6 +932,19 @@ impl<'a> Versions<'a> {
             .collect())
     }
 
+    /// **Every version a tenant is served now**: the active one, each one a
+    /// tenant is pinned to, and the own space's when a rollout moved it
+    /// ahead. Sorted, each once. A database from before versions answers
+    /// empty.
+    pub async fn served(&self) -> Result<Vec<String>, VersionRefusal> {
+        let mut out: Vec<String> = self.tenants_per_version().await?.into_keys().collect();
+        out.extend(self.active_version().await?);
+        out.extend(self.own_pin().await?.map(|(_, v, _)| v));
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     /// **When `version` last served**, in seconds: `now` while it is
     /// active, the deployment's own space is on it, or a tenant is pinned
     /// to it; else the latest of a tenant leaving it (`$pins`) and the

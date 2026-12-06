@@ -519,6 +519,16 @@ impl PgInvalidationBus {
         }
     }
 
+    /// **Signal this node's live reads of `op`** with no write behind it:
+    /// each answers `invalidate`, and its client reads again. For a
+    /// platform op whose answer follows the program version rather than a
+    /// table, such as `std.peer.grant` at an activation. Each node signals
+    /// its own reads as it installs the version. Answers how many feeds
+    /// heard it.
+    pub fn signal_local(&self, op: &str) -> usize {
+        self.local.publish(op)
+    }
+
     /// Mark a database lost, as the listener's end does. For tests of what
     /// the public cache does when the bus stops hearing.
     pub fn lose_for_test(&self) {

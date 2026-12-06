@@ -71,8 +71,8 @@ test('notes stops declaring `tags`: each list the viewer reads is refused by nam
     const applied = applyNotes(withoutTags());
     expect(applied).toContain('0.3.3');
     expect(applied).toContain('orphaned    `notes.tags`');
-    // The holder's plan names what the change breaks for the viewer.
-    expect(applied).toContain('breaks note_viewer: note_viewer calls publicNotes');
+    // The holder's plan names, from its own grants, the op it no longer grants the viewer.
+    expect(applied).toContain('publicNotes, granted to note_viewer (consumer `viewer`)');
 
     await expect(async () => {
       await viewer.reload();

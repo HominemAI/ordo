@@ -123,6 +123,8 @@ pub struct PeerDoor {
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// The version serving when last read, and its expanded grants.
     grants: RwLock<(Option<String>, Arc<Vec<Expanded>>)>,
+    /// Told when the grants held change ([`PeerDoor::on_grants_changed`]).
+    changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Admissions by the token's SHA-256, with the token's `exp`.
     admitted: Mutex<HashMap<[u8; 32], (u64, Admission)>>,
 }
@@ -145,7 +147,36 @@ impl PeerDoor {
             var,
             now,
             grants: RwLock::new((None, Arc::new(Vec::new()))),
+            changed: std::sync::OnceLock::new(),
             admitted: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// **Tell `f` whenever the grants this door holds change** (step G10):
+    /// the one place a consumer's live read of `std.peer.grant` learns that
+    /// its answer moved. The runtime signals that read on this node. Every
+    /// way the serving version changes reaches it: the door reads the
+    /// version at each peer call and at each re-check of an open stream
+    /// (`ORDO_LIVE_RECHECK_SECS`, and at once after an activation), whether
+    /// or not this node loaded the new version. Set once; later calls do
+    /// nothing.
+    pub fn on_grants_changed(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.changed.set(f);
+    }
+
+    /// Hold `grants` as `version`'s, and tell [`Self::on_grants_changed`]
+    /// when the version moved.
+    fn hold(&self, version: Option<String>, grants: Vec<Expanded>) {
+        let moved = {
+            let mut held = self.grants.write().expect("peer grants");
+            let moved = held.0 != version;
+            *held = (version, Arc::new(grants));
+            moved
+        };
+        if moved {
+            if let Some(f) = self.changed.get() {
+                f();
+            }
         }
     }
 
@@ -156,7 +187,7 @@ impl PeerDoor {
 
     /// Hold `grants` as the serving version's, for a door with no pool.
     pub fn hold_grants(&self, version: &str, grants: Vec<Expanded>) {
-        *self.grants.write().expect("peer grants") = (Some(version.to_string()), Arc::new(grants));
+        self.hold(Some(version.to_string()), grants);
     }
 
     /// Read the serving version and, when it changed, its grants. A failed
@@ -178,7 +209,7 @@ impl PeerDoor {
                 .map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
-        *self.grants.write().expect("peer grants") = (active, Arc::new(grants));
+        self.hold(active, grants);
         Ok(())
     }
 

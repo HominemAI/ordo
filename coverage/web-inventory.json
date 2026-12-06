@@ -447,6 +447,7 @@
     "crates/ordo-peer/src/peer_reads.rs",
     "crates/ordo-peer/src/peer_settings.rs",
     "crates/ordo-peer/src/peer_uses.rs",
+    "crates/ordo-peer/src/peer_watch.rs",
     "crates/ordo-plan/src/artifact.rs",
     "crates/ordo-plan/src/blind.rs",
     "crates/ordo-plan/src/cost.rs",
@@ -3859,13 +3860,6 @@
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-peer/src/peer_uses.rs",
-      "expression": "std.peer.recordUse",
-      "symbol": "RECORD_USE",
-      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-peer/src/peer_uses.rs",
       "expression": "std.peer.registerKey",
       "symbol": "REGISTER_KEY",
       "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.registerKey"
@@ -3883,6 +3877,13 @@
       "expression": "std.peer.keyStatus",
       "symbol": "KEY_STATUS",
       "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.keyStatus"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.recordUse",
+      "symbol": "RECORD_USE",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
     },
     {
       "kind": "route-candidate",

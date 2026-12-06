@@ -1445,6 +1445,18 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_PEER_RECONNECT_SECS",
+        "Databases and pools",
+        r#"5 s"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_PEER_RECONNECT_MAX_SECS",
+        "Databases and pools",
+        r#"300 s"#,
+        r#""#,
+    ),
+    s(
         "ORDO_PEER_DOOR_MAX_TOKENS",
         "Databases and pools",
         r#"4096"#,
@@ -1457,12 +1469,6 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s("ORDO_PEER_MAX_CHAIN", "Databases and pools", r#"8"#, r#""#),
-    s(
-        "ORDO_PEER_USES_MAX_OPS",
-        "Databases and pools",
-        r#"1000"#,
-        r#""#,
-    ),
     s(
         "ORDO_CONSUMER_<NAME>_CLIENT",
         "Databases and pools",

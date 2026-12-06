@@ -401,6 +401,9 @@ impl Ids {
 struct Holder {
     address: String,
     pool: Pool,
+    /// The door's bus: what a change of the door's grants signals
+    /// `std.peer.grant` on, as the runtime wires it.
+    bus: Arc<MemoryBus>,
 }
 
 impl Holder {
@@ -512,6 +515,15 @@ impl Holder {
             now.clone(),
         ));
         assert!(peer.settings().is_ok(), "{:?}", peer.settings());
+        // As the runtime wires it (`runtime::assemble`): a change of the
+        // door's grants signals the grant read on this node's bus.
+        let bus = Arc::new(MemoryBus::new());
+        {
+            let bus = bus.clone();
+            peer.on_grants_changed(Arc::new(move || {
+                bus.publish(peer_ops::GRANT);
+            }));
+        }
         let engine = ordo_host::deployment_engine(&f, &pg).expect("an engine");
         let door = Arc::new(
             IdentityAccess::new(
@@ -564,12 +576,18 @@ impl Holder {
             executor,
             access: door,
             quota: Arc::new(ordo_api::NoQuota),
-            bus: Arc::new(MemoryBus::new()),
+            bus: bus.clone(),
             replay: Arc::new(MemoryReplayCache::new()),
             attest: Arc::new(ordo_api::attest::NoAttestation),
             page_key: PageKey::from_secret(b"peer-consumer"),
             sync: Default::default(),
-            live_streams: Default::default(),
+            // An open stream asks the door again each second, as it does
+            // each ORDO_LIVE_RECHECK_SECS: how a change of the serving
+            // version reaches the door with no activation signal.
+            live_streams: ordo_api::LiveStreams::new(ordo_api::LiveSettings {
+                recheck: std::time::Duration::from_secs(1),
+                ..Default::default()
+            }),
             refine_limits: Default::default(),
             public: Default::default(),
         };
@@ -583,7 +601,38 @@ impl Holder {
         Holder {
             address: format!("http://{addr}"),
             pool,
+            bus,
         }
+    }
+
+    /// Store `holder` as `version`, with its expanded grants, and make it
+    /// the active version, as an apply and its activation leave them in the
+    /// database. Nothing is signalled: the door finds the new version at
+    /// its next re-check of an open stream.
+    #[allow(dead_code)]
+    async fn activate(&self, version: &str, holder: &str) {
+        let source = format!("{FIXTURE}\n{holder}");
+        let program = Program::compile(&source).expect("compiles");
+        let ops: Vec<String> = cg::program_ops(&program.doc);
+        let grants: Vec<cg::Expanded> = program
+            .schema
+            .grants
+            .iter()
+            .map(|g| cg::expand(g, &ops).expect("expands").grant)
+            .collect();
+        cg::store(&self.pool, version, &grants).await.expect("stored");
+        self.pool
+            .rows(&format!(
+                "INSERT INTO \"$artifacts\" (\"version\", \"artifact\", \"source\", \"ddl\", \
+                 \"applied_at\", \"actor\") VALUES ({v}, {}, {}, '', 0, 'test'); \
+                 INSERT INTO \"$activations\" (\"version\", \"at\", \"actor\") \
+                 VALUES ({v}, 0, 'test')",
+                ordo_exec::sql_lit(&ordo_plan::artifact::to_bytes(&program.doc)),
+                ordo_exec::sql_lit(&source),
+                v = ordo_exec::sql_lit(version),
+            ))
+            .await
+            .expect("active");
     }
 }
 
@@ -608,6 +657,8 @@ fn consumer_vars(ids: &Ids, holder: &Holder, handle: &str) -> HashMap<String, St
         ("ORDO_IDENTITY_DEPLOYMENT".into(), handle.into()),
         ("ORDO_PEER_NOTES_URL".into(), holder.address.clone()),
         ("ORDO_PEER_NOTES_SPACE".into(), DEFAULT_SPACE.into()),
+        // A dropped live read of the holder's grant opens again soon.
+        ("ORDO_PEER_RECONNECT_SECS".into(), "1".into()),
     ])
 }
 

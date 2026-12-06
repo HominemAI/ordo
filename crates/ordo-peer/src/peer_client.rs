@@ -92,11 +92,32 @@ pub const KEY_SYNC_SECS_ENV: &str = "ORDO_PEER_KEY_SYNC_SECS";
 /// [`KEY_SYNC_SECS_ENV`]'s default.
 pub const DEFAULT_KEY_SYNC_SECS: u64 = 15;
 /// How long the live subscription to a holder's grant waits before it
-/// opens again after a failure: `ORDO_PEER_RECONNECT_SECS`, 1 to 3600. A
-/// stream that ended after it had answered opens again at once.
+/// opens again after its first failure: `ORDO_PEER_RECONNECT_SECS`, 1 to
+/// 3600. Each failure in a row doubles it, up to
+/// [`RECONNECT_MAX_SECS_ENV`]. A stream that ended in order after it had
+/// answered opens again at once.
 pub const RECONNECT_SECS_ENV: &str = "ORDO_PEER_RECONNECT_SECS";
 /// [`RECONNECT_SECS_ENV`]'s default.
 pub const DEFAULT_RECONNECT_SECS: u64 = 5;
+/// The longest wait between tries, however long a holder stays down, and
+/// the wait after a failure no retry fixes (a setting, a holder whose
+/// release cannot send its grant live): `ORDO_PEER_RECONNECT_MAX_SECS`, 1
+/// to 86400.
+pub const RECONNECT_MAX_SECS_ENV: &str = "ORDO_PEER_RECONNECT_MAX_SECS";
+/// [`RECONNECT_MAX_SECS_ENV`]'s default.
+pub const DEFAULT_RECONNECT_MAX_SECS: u64 = 300;
+/// How long before its token's `exp` a live stream is closed and opened
+/// again with a fresh token: 2 of the door's heartbeats, so a heartbeat
+/// always falls inside the window. The holder re-checks a stream's token
+/// on its own tick, and closes it with an error once the token expired.
+pub const RENEW_BEFORE_SECS: u64 = 2 * ordo_api::router::HEARTBEAT_SECS;
+
+/// The wait before try `failures` + 1: `first`, doubled for each failure
+/// in a row after the first, never past `cap` (nor under `first`).
+pub fn reconnect_wait(first: u64, cap: u64, failures: u32) -> Duration {
+    let doubled = first.saturating_mul(1u64 << failures.saturating_sub(1).min(20));
+    Duration::from_secs(doubled.min(cap.max(first)))
+}
 /// How long a live stream from a holder may stay silent before it is taken
 /// as lost: 4 of the door's heartbeats.
 pub const LIVE_SILENCE: Duration = Duration::from_secs(4 * ordo_api::router::HEARTBEAT_SECS);
@@ -136,6 +157,8 @@ pub struct Limits {
     pub key_sync_secs: u64,
     /// [`RECONNECT_SECS_ENV`].
     pub reconnect_secs: u64,
+    /// [`RECONNECT_MAX_SECS_ENV`].
+    pub reconnect_max_secs: u64,
 }
 
 impl Limits {
@@ -162,6 +185,12 @@ impl Limits {
             assertion_secs: whole(ASSERTION_SECS_ENV, DEFAULT_ASSERTION_SECS, 5, 600)?,
             key_sync_secs: whole(KEY_SYNC_SECS_ENV, DEFAULT_KEY_SYNC_SECS, 1, 3600)?,
             reconnect_secs: whole(RECONNECT_SECS_ENV, DEFAULT_RECONNECT_SECS, 1, 3600)?,
+            reconnect_max_secs: whole(
+                RECONNECT_MAX_SECS_ENV,
+                DEFAULT_RECONNECT_MAX_SECS,
+                1,
+                86400,
+            )?,
         })
     }
 }
@@ -331,6 +360,15 @@ impl PeerClientError {
     /// Can the same call succeed later with nothing changed here?
     pub fn retryable(&self) -> bool {
         self.action() == Action::Retry
+    }
+
+    /// Does it wait for a person, so trying again soon changes nothing? A
+    /// setting to fix ([`Action::FixInput`]), or a holder whose release
+    /// cannot serve its grant live (`not_live`): it is upgraded by its
+    /// owner, not by a retry.
+    pub fn waits_for_a_person(&self) -> bool {
+        self.action() == Action::FixInput
+            || matches!(self, PeerClientError::HolderRefused { code, .. } if code == ordo_api::ErrorCode::NotLive.as_str())
     }
 
     /// The door's answer for it, at the one edge a door op has.
@@ -928,6 +966,19 @@ impl PeerClient {
         acting: Acting<'_>,
         chain: &[String],
     ) -> Result<String, PeerClientError> {
+        self.token_until(holder, acting, chain)
+            .await
+            .map(|(token, _)| token)
+    }
+
+    /// [`Self::token`], with when it expires, unix seconds, on this
+    /// deployment's clock: when the service said how long it lasts.
+    async fn token_until(
+        &self,
+        holder: &str,
+        acting: Acting<'_>,
+        chain: &[String],
+    ) -> Result<(String, Option<u64>), PeerClientError> {
         let s = self.service()?;
         self.sync_key().await;
         let key = self.signing_key();
@@ -991,7 +1042,10 @@ impl PeerClient {
         match status {
             200 => v["access_token"]
                 .as_str()
-                .map(str::to_string)
+                .map(|t| {
+                    let until = v["expires_in"].as_u64().map(|n| now.saturating_add(n));
+                    (t.to_string(), until)
+                })
                 .ok_or_else(|| PeerClientError::Answer {
                     what: "the identity service".into(),
                     why: "200 with no access_token".into(),
@@ -1117,20 +1171,32 @@ impl PeerClient {
     /// stream**: a live read of [`crate::peer_uses::GRANT`]
     /// (`GET /op/std.peer.grant?live=1`, as itself). Each answer goes to
     /// `heard`: the stream's first frame, and a fresh read at each
-    /// `invalidate` the holder sends, which its activation of a version
-    /// does. Returns when the stream ends: `Ok` with why when the holder
-    /// closed it in order (its version moved, the stream ended), `Err` when
-    /// it could not be opened, was refused, or went silent for
-    /// [`LIVE_SILENCE`].
+    /// `invalidate` the holder sends, which a change of its grants does.
+    ///
+    /// - The holder closes the stream in order (its version moved, it
+    ///   ended), or the token nears its `exp` ([`RENEW_BEFORE_SECS`]):
+    ///   [`Ended::Again`], opened again at once.
+    /// - The holder refuses the stream: one read with a fresh token says
+    ///   why. Answered, the refusal was the token's (it expired on the
+    ///   holder's clock): [`Ended::Again`]. Refused again (the grant tying
+    ///   this deployment is gone, the space is wrong): `heard` gets
+    ///   [`HolderGrant::refused`], nothing granted, in the holder's words,
+    ///   and [`Ended::Refused`].
+    /// - A holder whose release cannot serve the grant live (`not_live`):
+    ///   `Err`, which [`PeerClientError::waits_for_a_person`] names.
+    /// - `Err` when it could not be opened or went silent for
+    ///   [`LIVE_SILENCE`].
     pub async fn follow_grant(
         &self,
         peer: &str,
         heard: &mut (dyn FnMut(HolderGrant) + Send),
-    ) -> Result<String, PeerClientError> {
+    ) -> Result<Ended, PeerClientError> {
         use futures::StreamExt;
         let op = crate::peer_uses::GRANT;
         let holder = self.holder(peer)?;
-        let token = self.token(&holder.handle, Acting::AsItself, &[]).await?;
+        let (token, until) = self
+            .token_until(&holder.handle, Acting::AsItself, &[])
+            .await?;
         let limits = self.limits()?;
         let what = format!("peer `{}` at {}", holder.peer, holder.address());
         let unreachable = |cause: String| PeerClientError::Unreachable {
@@ -1169,11 +1235,14 @@ impl PeerClient {
                 }
                 answer.extend_from_slice(&chunk);
             }
-            answer_of(&holder, op, &what, opened.status, &answer)?;
-            return Err(PeerClientError::Answer {
-                what,
-                why: format!("{} to a live read", opened.status),
-            });
+            let e = match answer_of(&holder, op, &what, opened.status, &answer) {
+                Ok(_) => PeerClientError::Answer {
+                    what,
+                    why: format!("{} to a live read", opened.status),
+                },
+                Err(e) => e,
+            };
+            return self.after_refusal(peer, e, heard).await;
         }
         let mut buf: Vec<u8> = Vec::new();
         loop {
@@ -1184,7 +1253,7 @@ impl PeerClient {
                         LIVE_SILENCE.as_secs()
                     )))
                 }
-                Ok(None) => return Ok("it closed the stream".into()),
+                Ok(None) => return Ok(Ended::Again("it closed the stream".into())),
                 Ok(Some(Err(e))) => return Err(unreachable(e.to_string())),
                 Ok(Some(Ok(chunk))) => chunk,
             };
@@ -1213,50 +1282,101 @@ impl PeerClient {
                     }
                     Some("invalidate") => heard(self.grant(peer).await?),
                     Some(ordo_api::error::VERSION_CHANGED_EVENT) => {
-                        return Ok("its version changed".into())
+                        return Ok(Ended::Again("its version changed".into()))
                     }
-                    Some("error") | Some("space_paused") => {
+                    Some("error") => {
                         let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-                        return Err(PeerClientError::HolderRefused {
+                        let e = PeerClientError::HolderRefused {
                             peer: holder.peer.clone(),
                             op: op.to_string(),
                             status: 0,
                             code: v["error"]["code"].as_str().unwrap_or_default().to_string(),
                             message: message_of(data.as_bytes()),
-                        });
+                        };
+                        return self.after_refusal(peer, e, heard).await;
+                    }
+                    // The holder's own space was paused: it comes back.
+                    Some("space_paused") => {
+                        return Err(unreachable(format!(
+                            "its own space is paused: {}",
+                            message_of(data.as_bytes())
+                        )))
                     }
                     // A heartbeat, or a frame this client does not use.
                     _ => {}
                 }
             }
+            // Every heartbeat asks: is the token near its end?
+            if until.is_some_and(|exp| (self.now)().saturating_add(RENEW_BEFORE_SECS) >= exp) {
+                return Ok(Ended::Again("its token nears its end".into()));
+            }
+        }
+    }
+
+    /// The holder refused the live read with `e`. One plain read with a
+    /// fresh token says what holds now ([`Self::follow_grant`]).
+    async fn after_refusal(
+        &self,
+        peer: &str,
+        e: PeerClientError,
+        heard: &mut (dyn FnMut(HolderGrant) + Send),
+    ) -> Result<Ended, PeerClientError> {
+        // An older holder (`not_live`) waits for its owner's upgrade; the
+        // apply still reads its grant.
+        if !matches!(e, PeerClientError::HolderRefused { .. }) || e.waits_for_a_person() {
+            return Err(e);
+        }
+        match self.grant(peer).await {
+            Ok(answer) => {
+                heard(answer);
+                Ok(Ended::Again(format!("it refused the stream ({e})")))
+            }
+            Err(again @ PeerClientError::HolderRefused { status, .. })
+                if status == 401 || status == 403 =>
+            {
+                heard(HolderGrant::refused(&again));
+                Ok(Ended::Refused)
+            }
+            Err(other) => Err(other),
         }
     }
 
     /// **Follow `peer`'s grant for as long as the caller runs this**,
     /// opening the stream again whenever it ends ([`Self::follow_grant`]).
-    /// A stream that stayed open at least [`RECONNECT_SECS_ENV`] opens
-    /// again at once, so the holder's next answer is read with no gap;
-    /// otherwise it waits that long first, so a holder that is down is not
-    /// asked in a tight loop. `lost` hears each end that was not in order,
-    /// with the wait before the next try. Never returns: the caller aborts
-    /// the task to stop it.
+    /// A stream that ended in order after staying open at least
+    /// [`RECONNECT_SECS_ENV`] opens again at once, so the holder's next
+    /// answer is read with no gap. Otherwise each end in a row waits
+    /// longer ([`reconnect_wait`]), up to [`RECONNECT_MAX_SECS_ENV`]; one
+    /// that waits for a person ([`PeerClientError::waits_for_a_person`])
+    /// waits that cap at once. `lost` hears each `Err`, with the wait
+    /// before the next try. Never returns: the caller aborts the task.
     pub async fn watch_grant(
         &self,
         peer: &str,
         heard: &mut (dyn FnMut(HolderGrant) + Send),
         lost: &mut (dyn FnMut(&PeerClientError, Duration) + Send),
     ) {
+        let mut failures: u32 = 0;
         loop {
-            let wait = Duration::from_secs(
-                self.limits()
-                    .map(|l| l.reconnect_secs)
-                    .unwrap_or(DEFAULT_RECONNECT_SECS),
-            );
+            let (first, cap) = self
+                .limits()
+                .map(|l| (l.reconnect_secs, l.reconnect_max_secs))
+                .unwrap_or((DEFAULT_RECONNECT_SECS, DEFAULT_RECONNECT_MAX_SECS));
             let opened = tokio::time::Instant::now();
             let ended = self.follow_grant(peer, heard).await;
             let pause = match &ended {
-                Ok(_) if opened.elapsed() >= wait => Duration::ZERO,
-                _ => wait,
+                Ok(Ended::Again(_)) if opened.elapsed() >= Duration::from_secs(first) => {
+                    failures = 0;
+                    Duration::ZERO
+                }
+                Err(e) if e.waits_for_a_person() => {
+                    failures = failures.saturating_add(1);
+                    Duration::from_secs(cap.max(first))
+                }
+                _ => {
+                    failures = failures.saturating_add(1);
+                    reconnect_wait(first, cap, failures)
+                }
             };
             if let Err(e) = &ended {
                 lost(e, pause);
@@ -1264,6 +1384,17 @@ impl PeerClient {
             tokio::time::sleep(pause).await;
         }
     }
+}
+
+/// How one live read of a holder's grant ended without an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// In order: open it again. Why, for a log.
+    Again(String),
+    /// The holder refuses this deployment its grant: heard as
+    /// [`HolderGrant::refused`]. Tried again after a wait, since its owner
+    /// may grant it again.
+    Refused,
 }
 
 /// What a holder answers to `std.peer.grant`.
@@ -1280,6 +1411,10 @@ pub struct HolderGrant {
     /// Each granted op's shape: `op`, `kind` (`read` or `write`) and
     /// `params`, as the holder's compiled program states them.
     pub ops: Vec<Value>,
+    /// The holder refused this deployment its grant, in its words: no
+    /// grant ties it any more, or a setting here is wrong. Nothing is
+    /// granted then.
+    pub refused: Option<String>,
 }
 
 impl HolderGrant {
@@ -1323,7 +1458,21 @@ impl HolderGrant {
             release: row["release"].as_str().map(str::to_string),
             grants,
             ops: row["ops"].as_array().cloned().unwrap_or_default(),
+            refused: None,
         })
+    }
+
+    /// What a refusal of `std.peer.grant` says: nothing granted, with the
+    /// holder's words.
+    pub fn refused(e: &PeerClientError) -> HolderGrant {
+        HolderGrant {
+            consumer: String::new(),
+            version: None,
+            release: None,
+            grants: Vec::new(),
+            ops: Vec::new(),
+            refused: Some(e.to_string()),
+        }
     }
 
     /// Every op some grant opens to the consumer.
@@ -1639,6 +1788,15 @@ mod tests {
             "{e}"
         );
         assert!(e.to_string().contains("ORDO_PEER_RECONNECT_SECS=5"), "{e}");
+        assert_eq!(limits.reconnect_max_secs, DEFAULT_RECONNECT_MAX_SECS);
+        // Each failure in a row doubles the wait, up to the cap.
+        let waits: Vec<u64> = (1..=8)
+            .map(|n| reconnect_wait(5, 300, n).as_secs())
+            .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
+        // A cap under the first wait is the first wait.
+        assert_eq!(reconnect_wait(5, 1, 3).as_secs(), 5);
+        assert_eq!(reconnect_wait(5, 300, u32::MAX).as_secs(), 300);
     }
 
     #[test]

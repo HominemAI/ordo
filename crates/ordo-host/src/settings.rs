@@ -1451,6 +1451,12 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_PEER_RECONNECT_MAX_SECS",
+        "Databases and pools",
+        r#"300 s"#,
+        r#""#,
+    ),
+    s(
         "ORDO_PEER_DOOR_MAX_TOKENS",
         "Databases and pools",
         r#"4096"#,

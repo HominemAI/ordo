@@ -104,11 +104,33 @@ const HOLDERS_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$peerholders" (
 )"#;
 
 /// The columns the live subscription added (G10): the ops granted, what
-/// they break here, and when a node last heard the holder.
+/// they break here, when a node last heard the holder, and what keeps it
+/// from being heard.
 const HOLDERS_COLUMNS: &str = r#"ALTER TABLE "$peerholders"
   ADD COLUMN IF NOT EXISTS "granted" text NOT NULL DEFAULT '[]',
   ADD COLUMN IF NOT EXISTS "breaks" text NOT NULL DEFAULT '[]',
-  ADD COLUMN IF NOT EXISTS "checked_at" bigint NOT NULL DEFAULT 0"#;
+  ADD COLUMN IF NOT EXISTS "checked_at" bigint NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS "refused" text,
+  ADD COLUMN IF NOT EXISTS "trouble" text"#;
+
+/// Make [`HOLDERS_TABLE`] and its columns. Run when a write finds either
+/// missing, so a steady write runs no DDL.
+async fn ensure_holders(pool: &Pool) -> Result<(), PoolError> {
+    pool.rows(HOLDERS_DDL).await?;
+    pool.rows(HOLDERS_COLUMNS).await?;
+    Ok(())
+}
+
+/// Run `sql`, making the table first when it is missing or older.
+async fn write_holders(pool: &Pool, sql: &str) -> Result<(), PoolError> {
+    match pool.rows(sql).await {
+        Err(e) if e.is_missing_table() || e.is_missing_column() => {
+            ensure_holders(pool).await?;
+            pool.rows(sql).await.map(|_| ())
+        }
+        other => other.map(|_| ()),
+    }
+}
 
 /// The apply's refusal class for a `peer` block the holder does not back.
 pub const NOT_GRANTED: &str = "peer_op_not_granted";
@@ -144,18 +166,28 @@ pub struct HolderSeen {
     pub recorded_at: u64,
     /// When a node of this deployment last heard the holder, unix seconds.
     pub checked_at: u64,
+    /// The holder refused this deployment its grant, in its words: nothing
+    /// is granted, so every op called breaks. Part of its answer.
+    pub refused: Option<String>,
+    /// What keeps this deployment from following the holder that waiting
+    /// does not fix: a missing setting, a holder whose release cannot send
+    /// its grant live. Kept by the live subscription alone
+    /// ([`keep_trouble`]), and cleared when it hears the holder again.
+    pub trouble: Option<String>,
 }
 
 impl HolderSeen {
     /// What a holder's answer says, compared with `served`: each served
-    /// version and the peer ops it calls ([`calls_of`]). The same answer
-    /// and the same served set make the same value on every node.
+    /// version and the peer ops it calls ([`calls_of`]). `heard_at` is when
+    /// the answer came. The same answer and the same served set make the
+    /// same value on every node. A refusal grants nothing, so every op
+    /// called breaks, and says why.
     pub fn from_answer(
         peer: &str,
         handle: &str,
         answer: &HolderGrant,
         served: &[(String, Vec<ordo_schema::PeerUses>)],
-        now: u64,
+        heard_at: u64,
     ) -> HolderSeen {
         let granted: BTreeSet<&str> = answer.granted();
         HolderSeen {
@@ -165,9 +197,30 @@ impl HolderSeen {
             release: answer.release.clone().unwrap_or_default(),
             granted: granted.iter().map(|s| s.to_string()).collect(),
             breaks: breaks(&granted, peer, served),
-            recorded_at: now,
-            checked_at: now,
+            recorded_at: heard_at,
+            checked_at: heard_at,
+            refused: answer.refused.clone(),
+            trouble: None,
         }
+    }
+
+    /// The lines a plan, an apply and the log show: what it serves, each
+    /// break, and what keeps it from being heard.
+    pub fn notes(&self) -> Vec<String> {
+        let mut out = vec![format!("peer        {}", self.serves_line())];
+        for line in self.break_lines() {
+            out.push(format!("warning     {line}"));
+        }
+        if let Some(why) = &self.refused {
+            out.push(format!(
+                "warning     peer {}: it grants this deployment nothing: {why}",
+                self.peer
+            ));
+        }
+        if let Some(t) = &self.trouble {
+            out.push(format!("warning     peer {}: not followed: {t}", self.peer));
+        }
+        out
     }
 
     /// "notes serves 0.2.1 (Ordo 0.5.1)".
@@ -259,37 +312,89 @@ fn breaks_from(text: &str) -> Vec<Break> {
         .collect()
 }
 
-/// Keep what `seen` says, replacing the peer's row. The answer's time moves
-/// only when what it says changed, and the heard time only forward, so 2
-/// nodes writing the same answer leave the same row whichever writes last.
+/// Keep what `seen` says, replacing the peer's row, unless the row holds
+/// an answer heard later (`checked_at`): 2 nodes, or a node and an apply,
+/// that heard the holder at different times leave the later answer
+/// whichever writes last. The answer's time moves only when what it says
+/// changed, so 2 nodes writing the same answer leave the same row.
 pub async fn keep_holder(pool: &Pool, seen: &HolderSeen) -> Result<(), PoolError> {
-    pool.rows(HOLDERS_DDL).await?;
-    pool.rows(HOLDERS_COLUMNS).await?;
     let granted = serde_json::to_string(&seen.granted).unwrap_or_else(|_| "[]".into());
-    pool.rows(&format!(
-        r#"INSERT INTO "$peerholders" AS h ("peer", "handle", "version", "release",
-             "granted", "breaks", "recorded_at", "checked_at")
-           VALUES ({p}, {h}, {v}, {r}, {g}, {b}, {at}, {checked})
+    let refused = seen.refused.as_deref().map(sql_lit);
+    write_holders(
+        pool,
+        &format!(
+            r#"INSERT INTO "$peerholders" AS h ("peer", "handle", "version", "release",
+             "granted", "breaks", "recorded_at", "checked_at", "refused")
+           VALUES ({p}, {h}, {v}, {r}, {g}, {b}, {at}, {checked}, {t})
            ON CONFLICT ("peer") DO UPDATE SET "handle" = EXCLUDED."handle",
              "version" = EXCLUDED."version", "release" = EXCLUDED."release",
              "granted" = EXCLUDED."granted", "breaks" = EXCLUDED."breaks",
+             "refused" = EXCLUDED."refused",
              "recorded_at" = CASE
-               WHEN (h."handle", h."version", h."release", h."granted", h."breaks")
+               WHEN (h."handle", h."version", h."release", h."granted", h."breaks", h."refused")
                   IS DISTINCT FROM (EXCLUDED."handle", EXCLUDED."version", EXCLUDED."release",
-                                    EXCLUDED."granted", EXCLUDED."breaks")
+                                    EXCLUDED."granted", EXCLUDED."breaks", EXCLUDED."refused")
                THEN EXCLUDED."recorded_at" ELSE h."recorded_at" END,
-             "checked_at" = GREATEST(h."checked_at", EXCLUDED."checked_at")"#,
-        p = sql_lit(&seen.peer),
-        h = sql_lit(&seen.handle),
-        v = sql_lit(&seen.version),
-        r = sql_lit(&seen.release),
-        g = sql_lit(&granted),
-        b = sql_lit(&breaks_json(&seen.breaks)),
-        at = seen.recorded_at,
-        checked = seen.checked_at,
-    ))
+             "checked_at" = EXCLUDED."checked_at"
+           WHERE EXCLUDED."checked_at" >= h."checked_at""#,
+            p = sql_lit(&seen.peer),
+            h = sql_lit(&seen.handle),
+            v = sql_lit(&seen.version),
+            r = sql_lit(&seen.release),
+            g = sql_lit(&granted),
+            b = sql_lit(&breaks_json(&seen.breaks)),
+            at = seen.recorded_at,
+            checked = seen.checked_at,
+            t = refused.unwrap_or_else(|| "NULL".into()),
+        ),
+    )
     .await
-    .map(|_| ())
+}
+
+/// Keep what keeps `peer` from being heard (a missing setting, a holder
+/// whose release cannot send its grant live), or clear it with `None`.
+/// The rest of its row stays as last heard; a peer never heard gets a row
+/// with nothing known but this.
+pub async fn keep_trouble(
+    pool: &Pool,
+    peer: &str,
+    handle: &str,
+    trouble: Option<&str>,
+    at: u64,
+) -> Result<(), PoolError> {
+    let t = trouble.map(sql_lit).unwrap_or_else(|| "NULL".into());
+    write_holders(
+        pool,
+        &format!(
+            r#"INSERT INTO "$peerholders" AS h ("peer", "handle", "version", "release",
+             "recorded_at", "trouble")
+           VALUES ({p}, {h}, '', '', {at}, {t})
+           ON CONFLICT ("peer") DO UPDATE SET "trouble" = EXCLUDED."trouble",
+             "recorded_at" = CASE WHEN h."trouble" IS DISTINCT FROM EXCLUDED."trouble"
+               THEN EXCLUDED."recorded_at" ELSE h."recorded_at" END"#,
+            p = sql_lit(peer),
+            h = sql_lit(handle),
+        ),
+    )
+    .await
+}
+
+/// Forget every holder but `kept`: a peer no served version names any more
+/// is no longer linked, and its row would show a stale break.
+pub async fn forget_holders_but(pool: &Pool, kept: &BTreeSet<String>) -> Result<(), PoolError> {
+    let sql = if kept.is_empty() {
+        r#"DELETE FROM "$peerholders""#.to_string()
+    } else {
+        let list: Vec<String> = kept.iter().map(|p| sql_lit(p)).collect();
+        format!(
+            r#"DELETE FROM "$peerholders" WHERE "peer" NOT IN ({})"#,
+            list.join(", ")
+        )
+    };
+    match pool.rows(&sql).await {
+        Err(e) if e.is_missing_table() => Ok(()),
+        other => other.map(|_| ()),
+    }
 }
 
 /// Every holder this consumer has heard, by peer. None before the first.
@@ -303,12 +408,14 @@ pub async fn holders(pool: &Pool) -> Result<Vec<HolderSeen>, PoolError> {
         )
     };
     let rows = match pool
-        .rows(&read(r#""granted", "breaks", "checked_at"::text"#))
+        .rows(&read(
+            r#""granted", "breaks", "checked_at"::text, "refused", "trouble""#,
+        ))
         .await
     {
         Ok(rows) => rows,
         Err(e) if e.is_missing_table() => return Ok(Vec::new()),
-        Err(e) if e.is_missing_column() => pool.rows(&read("'[]', '[]', '0'")).await?,
+        Err(e) if e.is_missing_column() => pool.rows(&read("'[]', '[]', '0', NULL, NULL")).await?,
         Err(e) => return Err(e),
     };
     Ok(rows
@@ -328,6 +435,8 @@ pub async fn holders(pool: &Pool) -> Result<Vec<HolderSeen>, PoolError> {
                 .flatten()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
+            let refused = it.next().flatten();
+            let trouble = it.next().flatten();
             Some(HolderSeen {
                 peer,
                 handle,
@@ -337,6 +446,8 @@ pub async fn holders(pool: &Pool) -> Result<Vec<HolderSeen>, PoolError> {
                 breaks,
                 recorded_at,
                 checked_at,
+                refused,
+                trouble,
             })
         })
         .collect())
@@ -397,6 +508,12 @@ impl Linked {
                     b.versions.join(", ")
                 ));
             }
+            if let Some(why) = &h.refused {
+                out.push(format!("            REFUSED: grants nothing here: {why}"));
+            }
+            if let Some(t) = &h.trouble {
+                out.push(format!("            NOT FOLLOWED: {t}"));
+            }
         }
         for (g, tied) in &self.grants {
             let to = match (g.provider, tied) {
@@ -428,6 +545,8 @@ impl Linked {
                 })).collect::<Vec<_>>(),
                 "changedAt": h.recorded_at,
                 "heardAt": h.checked_at,
+                "refused": h.refused,
+                "trouble": h.trouble,
             })).collect::<Vec<_>>(),
             "grants": self.grants.iter().map(|(g, tied)| serde_json::json!({
                 "grant": g.name,
@@ -745,6 +864,7 @@ mod tests {
     #[test]
     fn a_holders_answer_reads_the_same_on_every_node() {
         let answer = HolderGrant {
+            refused: None,
             consumer: "viewer".into(),
             version: Some("0.2.1".into()),
             release: Some("0.5.1".into()),

@@ -1875,7 +1875,7 @@ pub async fn holder_notes(
         return Vec::new();
     }
     let mut notes = Vec::new();
-    let served = match crate::peer_watch::served_calls(pool, &mut Default::default()).await {
+    let served = match crate::peer_watch::served_calls(pool).await {
         Ok(s) => s,
         Err(e) => {
             notes.push(format!(
@@ -1893,10 +1893,7 @@ pub async fn holder_notes(
             &served,
             ordo_exec::clock::now_secs(),
         );
-        notes.push(format!("peer        {}", seen.serves_line()));
-        for line in seen.break_lines() {
-            notes.push(format!("warning     {line}"));
-        }
+        notes.extend(seen.notes());
         if keep {
             if let Err(e) = crate::peer_ops::keep_holder(pool, &seen).await {
                 notes.push(format!(

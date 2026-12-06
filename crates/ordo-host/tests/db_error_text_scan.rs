@@ -269,6 +269,41 @@ fn the_fixed_ops_keep_the_store_error_typed() {
     );
 }
 
+/// The apply and the promotion answer a busy database `server_busy`
+/// (owner, 2026-12-05): a store error that still has its class goes through
+/// `ApplyRefused::from_fault`, never `Internal(e.to_string())`.
+#[test]
+fn the_apply_keeps_the_store_class() {
+    let flattened = [
+        needle(&["ApplyRefused::Internal(", "e.to_string())"]),
+        needle(&["ApplyRefused::Internal(", "format!(\"registry tables"]),
+        needle(&["ApplyRefused::Internal(", "other.to_string())"]),
+    ];
+    let sources = sources();
+    let mut wrong = Vec::new();
+    for file in [
+        "ordo-host/src/evolution_ops/apply_op.rs",
+        "ordo-evolution/src/promotion.rs",
+    ] {
+        let body = sources
+            .iter()
+            .find(|(p, _)| p == file)
+            .map(|(_, b)| b.as_str())
+            .unwrap_or_else(|| panic!("{file} is gone; move its check"));
+        for line in code_lines(body) {
+            if flattened.iter().any(|n| line.contains(n.as_str())) {
+                wrong.push(format!("{file}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a store error flattened to text in the apply; use \
+         `ApplyRefused::from_fault(e.class(), e)`:\n{}",
+        wrong.join("\n")
+    );
+}
+
 /// The tenant lifecycle's two reads that flattened a store error to text
 /// keep its class: the pin read in provisioning hands the pool's own error
 /// on, and the release read keeps the error it stopped on beside its words.

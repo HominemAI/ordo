@@ -46,6 +46,10 @@ export interface LinkedHolder {
   breaks: { op: string; versions: string[] }[];
   changedAt: number;
   heardAt: number;
+  /** The holder refused this deployment its grant, in its words: nothing is granted. */
+  refused?: string | null;
+  /** What keeps this deployment from following it that waiting does not fix. */
+  trouble?: string | null;
 }
 
 /** A grant the active version gives, and the consumer tied to it. */

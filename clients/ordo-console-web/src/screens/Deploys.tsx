@@ -572,6 +572,8 @@ function Linked(props: { holders: LinkedHolder[]; grants: LinkedGrant[] }) {
                   <span className="mono">{b.versions.join(', ')}</span> call it, so their calls are refused.
                 </div>
               ))}
+              {h.refused && <div className="small error">It grants this deployment nothing: {h.refused}</div>}
+              {h.trouble && <div className="small error">Not followed: {h.trouble}</div>}
             </li>
           ))}
         </ul>

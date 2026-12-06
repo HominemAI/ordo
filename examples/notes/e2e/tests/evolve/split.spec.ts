@@ -41,7 +41,7 @@ let TO = '';
 /** Notes v3 at TO with `title` split, made from v3's own file. */
 function splitTitle(sealed: boolean): string {
   const v3 = readFileSync(join(stack().programV3, 'notes.ordo'), 'utf8');
-  const swaps: [string, string][] = [
+  const swaps: (readonly [string, string])[] = [
     ['domain notes @ 0.3.0', `domain notes @ ${TO}`],
     ...OFF_THE_GRANT,
     ['  title: text\n', '  heading: text = "" prev(title)\n  subtitle: text? prev(title)\n'],

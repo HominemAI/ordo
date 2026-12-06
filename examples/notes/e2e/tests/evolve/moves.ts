@@ -19,7 +19,7 @@ import { noteInList, signIn, signedIn, stack, OFF_THE_GRANT } from '../support.j
  */
 export function renamedTitle(version: string, sealed: boolean, refused?: string): string {
   const v3 = readFileSync(join(stack().programV3, 'notes.ordo'), 'utf8');
-  const swaps: [string, string][] = [
+  const swaps: (readonly [string, string])[] = [
     ['domain notes @ 0.3.0', `domain notes @ ${version}`],
     ...OFF_THE_GRANT,
     [
@@ -54,7 +54,7 @@ export function renamedTitle(version: string, sealed: boolean, refused?: string)
  */
 export function filledExcerpt(version: string, sealed: boolean): string {
   const v3 = readFileSync(join(stack().programV3, 'notes.ordo'), 'utf8');
-  const swaps: [string, string][] = [
+  const swaps: (readonly [string, string])[] = [
     ['domain notes @ 0.3.0', `domain notes @ ${version}`],
     ...OFF_THE_GRANT,
     ['  title: text\n', '  title: text\n  excerpt: text\n'],

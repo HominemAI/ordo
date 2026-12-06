@@ -66,7 +66,7 @@ let MARKS_MERGED = '';
  */
 function labelled(version: string, merged: boolean, sealed: boolean): string {
   const v3 = readFileSync(join(stack().programV3, 'notes.ordo'), 'utf8');
-  const swaps: [string, string][] = [
+  const swaps: (readonly [string, string])[] = [
     ['domain notes @ 0.3.0', `domain notes @ ${version}`],
     ...OFF_THE_GRANT,
   ];
@@ -101,7 +101,7 @@ function labelled(version: string, merged: boolean, sealed: boolean): string {
  */
 function marked(version: string, moved: boolean, sealed: boolean): string {
   let source = readFileSync(join(labelled(TO, true, sealed), 'notes.ordo'), 'utf8');
-  const swaps: [string, string][] = [
+  const swaps: (readonly [string, string])[] = [
     [`domain notes @ ${TO}`, `domain notes @ ${version}`],
     // The label landed in 0.3.12: its mark goes.
     [' prev(labels.label)', ''],
@@ -135,7 +135,7 @@ function marked(version: string, moved: boolean, sealed: boolean): string {
  */
 function marksMerged(version: string, sealed: boolean): string {
   let source = readFileSync(join(marked(MARKED, true, sealed), 'notes.ordo'), 'utf8');
-  const swaps: [string, string][] = [
+  const swaps: (readonly [string, string])[] = [
     [`domain notes @ ${MARKED}`, `domain notes @ ${version}`],
     // The mark landed in 0.3.14: its mark goes.
     [' prev(marks.mark)', ''],

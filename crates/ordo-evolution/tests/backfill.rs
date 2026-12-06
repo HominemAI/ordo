@@ -1583,3 +1583,90 @@ async fn a_function_fills_a_sealed_field_and_the_fill_seals_it() {
         );
     }
 }
+
+// ── a function fills a blind-indexed field ──────────────────────────────
+
+/// v1 with `heading` sealed and blind-indexed, filled by a function.
+fn indexed_out_v2() -> String {
+    "domain notes @ 1.1.0\n\nentity note {\n  title: text\n  body: text?\n  \
+     heading: text sealed indexed\n}\n\nop allNotes unbounded =\n  note[title]\n\n\
+     function headline in notes {\n  call() -> json\n  code \"fn/headline.js\"\n}\n"
+        .into()
+}
+
+/// **A function's answer for a `sealed indexed` field is sealed and
+/// indexed by the fill.** The blind index is the one ordinary writes
+/// compute (`KeyProvider::blind_index`), so an equality lookup of a
+/// filled value finds its row, in its own space only.
+///
+/// Ignored: today the plan refuses any fill of a blind-indexed field
+/// (`sealed_backfill_not_built`, `schema_apply/steps.rs` the `f.indexed`
+/// test). Lifting it takes a design choice: the digest column is always
+/// `NOT NULL` (`ordo-schema/src/ddl.rs`), so the add-field step needs it
+/// nullable until the fill ends, the function chunk
+/// (`backfill.rs` `write_function_chunk`) must write the digest beside
+/// the sealed value in the same UPDATE through `index_of`'s computation,
+/// and verify, reset and `unique` need the B8 treatment.
+#[ignore = "a fill of a blind-indexed field is refused at plan time; see doc"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_fills_a_blind_indexed_field_and_a_lookup_finds_the_row() {
+    use ordo_crypto::KeyProvider;
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_indexed_out", &indexed_out_v2(), &choices).await;
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::TestProvider::new());
+    let script = Script::new(|c, _| {
+        Ok(json!({ "values": titles(c).iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    });
+    let mut ctx = with(script, quick(100));
+    ctx.keys = Some(keys.clone());
+    let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
+        .await
+        .expect("runs");
+    assert!(matches!(ran, StepRun::Ran { .. }), "{ran:?}");
+    for (space, i) in [("acme", 7), ("beta", 42)] {
+        let want = keys
+            .blind_index(
+                &ordo_crypto::SpaceId(space.into()),
+                "note",
+                "heading",
+                Some(format!("{} {i}", space.to_uppercase()).as_str()).into(),
+            )
+            .unwrap();
+        let hexed: String = want.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            one(
+                &tpg,
+                &format!(
+                    "SELECT id FROM note WHERE \"$space\" = '{space}' \
+                     AND \"heading$bidx\" = '\\x{hexed}'::bytea"
+                )
+            ),
+            format!("n{i:03}"),
+            "a lookup of the filled value finds its row"
+        );
+    }
+}
+
+/// **Today a fill of a blind-indexed field is refused by name**, at the
+/// plan, before any row is touched: the digest column would stay empty and
+/// an equality lookup would find nothing. A regression looks like the
+/// refusal gone with no digest written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_of_a_blind_indexed_field_is_refused_at_the_plan() {
+    let (_pg, pool) = empty("ordo_backfill_indexed_refused").await;
+    store(&pool, &v1()).await;
+    store(&pool, &indexed_out_v2()).await;
+    let err = evolve::render(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &fills("note.heading=fn headline", ""),
+    )
+    .await
+    .expect_err("a fill of a blind-indexed field");
+    assert!(
+        err.to_string().contains("sealed_backfill_not_built"),
+        "{err}"
+    );
+}

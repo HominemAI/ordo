@@ -59,8 +59,8 @@ test('notes takes `myNotes` off its grant: the viewer’s page shows the refusal
 
     const applied = applyNotes(narrowed());
     expect(applied).toContain('0.3.5');
-    // A warning, never a refusal: the holder names the consumer it breaks.
-    expect(applied).toContain('breaks note_viewer: note_viewer calls myNotes');
+    // A warning, never a refusal: the holder names the op and whom it was granted to.
+    expect(applied).toContain('stops granting myNotes, granted to note_viewer (consumer `viewer`)');
 
     await expect(async () => {
       await viewer.reload();

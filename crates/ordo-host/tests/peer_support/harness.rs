@@ -401,6 +401,8 @@ impl Ids {
 struct Holder {
     address: String,
     pool: Pool,
+    /// The door's bus: what an activation signals `std.peer.grant` on.
+    bus: Arc<MemoryBus>,
 }
 
 impl Holder {
@@ -559,12 +561,13 @@ impl Holder {
             }),
             ops,
         ));
+        let bus = Arc::new(MemoryBus::new());
         let state = ApiState {
             registry: deployment.handle(),
             executor,
             access: door,
             quota: Arc::new(ordo_api::NoQuota),
-            bus: Arc::new(MemoryBus::new()),
+            bus: bus.clone(),
             replay: Arc::new(MemoryReplayCache::new()),
             attest: Arc::new(ordo_api::attest::NoAttestation),
             page_key: PageKey::from_secret(b"peer-consumer"),
@@ -583,7 +586,44 @@ impl Holder {
         Holder {
             address: format!("http://{addr}"),
             pool,
+            bus,
         }
+    }
+
+    /// Store `holder` as `version`, with its expanded grants, and make it
+    /// the active version, as an apply and its activation leave them. The
+    /// signal the deploy listener then sends is [`Holder::signal`].
+    #[allow(dead_code)]
+    async fn activate(&self, version: &str, holder: &str) {
+        let source = format!("{FIXTURE}\n{holder}");
+        let program = Program::compile(&source).expect("compiles");
+        let ops: Vec<String> = cg::program_ops(&program.doc);
+        let grants: Vec<cg::Expanded> = program
+            .schema
+            .grants
+            .iter()
+            .map(|g| cg::expand(g, &ops).expect("expands").grant)
+            .collect();
+        cg::store(&self.pool, version, &grants).await.expect("stored");
+        self.pool
+            .rows(&format!(
+                "INSERT INTO \"$artifacts\" (\"version\", \"artifact\", \"source\", \"ddl\", \
+                 \"applied_at\", \"actor\") VALUES ({v}, {}, {}, '', 0, 'test'); \
+                 INSERT INTO \"$activations\" (\"version\", \"at\", \"actor\") \
+                 VALUES ({v}, 0, 'test')",
+                ordo_exec::sql_lit(&ordo_plan::artifact::to_bytes(&program.doc)),
+                ordo_exec::sql_lit(&source),
+                v = ordo_exec::sql_lit(version),
+            ))
+            .await
+            .expect("active");
+    }
+
+    /// What the deploy listener does at an activation: signal every open
+    /// live read of `std.peer.grant` on this node. How many heard it.
+    #[allow(dead_code)]
+    fn signal(&self) -> usize {
+        self.bus.publish(peer_ops::GRANT)
     }
 }
 
@@ -608,6 +648,8 @@ fn consumer_vars(ids: &Ids, holder: &Holder, handle: &str) -> HashMap<String, St
         ("ORDO_IDENTITY_DEPLOYMENT".into(), handle.into()),
         ("ORDO_PEER_NOTES_URL".into(), holder.address.clone()),
         ("ORDO_PEER_NOTES_SPACE".into(), DEFAULT_SPACE.into()),
+        // A dropped live read of the holder's grant opens again soon.
+        ("ORDO_PEER_RECONNECT_SECS".into(), "1".into()),
     ])
 }
 

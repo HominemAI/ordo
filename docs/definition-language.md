@@ -2557,7 +2557,8 @@ peer notes {
   op named twice is refused (`peer_block`).
 - The holder's address is the setting `ORDO_PEER_NOTES_URL`, its handle at
   the identity service `ORDO_PEER_NOTES_DEPLOYMENT` (default the nickname),
-  and the space each call is bound to `ORDO_PEER_NOTES_SPACE`. Never the file.
+  and its default space `ORDO_PEER_NOTES_SPACE`. Never the file. A call
+  may name another space there (below, "Which space at the holder").
 - At each apply, Ordo reads the holder's grant for this deployment
   (`std.peer.grant`, as itself) and refuses, by name, any listed op it does
   not grant (`peer_refused`, line `peer_op_not_granted`). Nothing is stored.
@@ -2661,6 +2662,56 @@ at `ORDO_PEER_<NAME>_URL`, never its tables (`plan-federation-grants.md`
   `peer_refused`, with its words. A read that would take more than
   `ORDO_PEER_READ_MAX_ROWS` rows from the holder with nothing to bound them
   there is `peer_refused`, naming the setting.
+
+#### Which space at the holder [ruled 2026-12-06, built G11]
+
+Spaces are not shared across deployments. The holder has its own space
+and its tenant spaces, and every peer read is made in one of them (owner,
+2026-12-06, `federation-build-5-choices-from-steps` asks 34 and 35).
+
+- By default it is `ORDO_PEER_<NAME>_SPACE`.
+- A call names another per peer, as it names its own space:
+  `X-Ordo-Peer-Space: notes=<space id>` (several peers comma-separated),
+  or `$peerSpace` in the envelope (`"notes=<id>"`, or `{"notes": "<id>"}`
+  in a body). The app provides it; the file never names a space.
+- Every peer read of the call uses it: an external read, a batched ref,
+  and a guard's read inside a write.
+- The holder decides. It checks the token, its grant, and the named
+  space's own rules for the person, as for a direct call. Permission is
+  never space to space.
+- A space the person is not in, and one that does not exist, get the
+  holder's one answer for a stranger (`peer_refused`, 403
+  `access_denied`). This deployment adds the space and peer named and the
+  fix.
+- A call made as this deployment itself (nobody signed in) reaches only
+  the default. Naming another is refused here, before the holder is asked.
+- Only the shape is checked here: a peer name (lowercase letters and
+  digits), a space id (letters, digits, `_`, `-`, at most 128), at most 16
+  peers. A malformed value, or a header and `$peerSpace` that disagree, is
+  `invalid_param`. A peer the op never reads is ignored.
+- A person's spaces at the holder are its `std.person.tenants`: list it
+  in the `peer` block, and the holder grants it by exact name (a pattern,
+  `*` included, never opens it). Read it with an external:
+
+```
+peer notes {
+  std.person.tenants
+}
+
+external notesSpaces from notes."std.person.tenants" shared {
+  id: text <- space
+  tenant: text <- space
+  name: text? <- name
+  role: text? <- role
+  status: text <- status
+}
+```
+
+  It lists the holder's own space (no name), each tenant, guest seats
+  (no role) and suspended seats. It is asked for the person and refused
+  as itself. It takes no refinement: a condition on it runs here.
+- The SDK: `client.withPeerSpace('notes', id)`; `null` reads the default
+  again. `ordo-react`'s client has the same.
 
 ### `peer` alone and `reader`: the shared-database path [ruled 2026-11-17 and 2026-11-18, removed in G8]
 

@@ -502,6 +502,8 @@ struct FakeExecutor {
     gate: Option<Arc<Semaphore>>,
     /// The space handed to the most recent execution.
     last_space: std::sync::Mutex<Option<String>>,
+    /// The `$peerSpace` the most recent execution was handed, if any.
+    last_peer_space: std::sync::Mutex<Option<Value>>,
     /// Answer `AlreadyApplied` instead of running: the crash-window state,
     /// where an earlier attempt's effect committed with its `$replay`
     /// journal entry and died before its response was stored. A real
@@ -682,6 +684,8 @@ impl FakeExecutor {
             // Every execution records the space it was handed, so a test can
             // assert the door's space reached this far (SH2-1 / Y-015).
             *self.last_space.lock().unwrap() = Some(space.to_string());
+            *self.last_peer_space.lock().unwrap() =
+                bound.0.get(ordo_api::PEER_SPACE_PARAM).cloned();
             match op.name.as_str() {
                 "spaceEcho" => {
                     // The executor plans against the space the *door*
@@ -4085,4 +4089,132 @@ async fn shared_stream_carries_a_refinement_per_read() {
     let mut keys = invalidated_keys(&buffer);
     keys.sort();
     assert_eq!(keys, ["a", "b"]);
+}
+
+// ── the space at a peer (`$peerSpace`, owner 2026-12-06, asks 34 and 35) ──
+
+/// The header, the query and the body each name the space at a peer, and
+/// the executor is handed it under `$peerSpace`, an object of peer to
+/// space. A call that names none hands nothing.
+#[tokio::test]
+async fn the_space_at_a_peer_reaches_the_executor_from_each_carrier() {
+    let h = harness();
+    let mut by_header = get_op("vendorSpend", "from=2026-01-01");
+    by_header.headers_mut().insert(
+        ordo_api::PEER_SPACE_HEADER,
+        "notes=spc_red, billing=acme".parse().unwrap(),
+    );
+    let (status, _, body) = send(&h.app, by_header).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        *h.exec.last_peer_space.lock().unwrap(),
+        Some(json!({ "notes": "spc_red", "billing": "acme" }))
+    );
+
+    let (status, _, body) = send(
+        &h.app,
+        get_op(
+            "vendorSpend",
+            &format!("from=2026-01-01&{}=notes%3Dspc_blue", urlenc("$peerSpace")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        *h.exec.last_peer_space.lock().unwrap(),
+        Some(json!({ "notes": "spc_blue" }))
+    );
+
+    let (status, _, body) = send(
+        &h.app,
+        post_op(
+            "addNote",
+            json!({"txn": "txn_1", "body": "x", "$peerSpace": {"notes": "spc_gray"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        *h.exec.last_peer_space.lock().unwrap(),
+        Some(json!({ "notes": "spc_gray" }))
+    );
+
+    let (status, _, _) = send(&h.app, get_op("vendorSpend", "from=2026-01-01")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*h.exec.last_peer_space.lock().unwrap(), None);
+}
+
+/// A value of the wrong shape, or 2 carriers that disagree, is refused as
+/// `invalid_param` on `$peerSpace`, naming the form to write. Nothing runs.
+#[tokio::test]
+async fn a_malformed_or_contradictory_peer_space_is_refused_by_name() {
+    let h = harness();
+    for bad in [
+        "spc_red",
+        "Notes=spc_red",
+        "notes=spc red",
+        "notes=a,notes=b",
+        "notes=",
+    ] {
+        let mut req = get_op("vendorSpend", "from=2026-01-01");
+        req.headers_mut()
+            .insert(ordo_api::PEER_SPACE_HEADER, bad.parse().unwrap());
+        let (status, _, body) = send(&h.app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert_eq!(error_code(&body), "invalid_param", "{bad}: {body}");
+        assert_eq!(body["error"]["param"], "$peerSpace", "{bad}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("<peer>=<space>"),
+            "{body}"
+        );
+    }
+    let mut both = post_op(
+        "addNote",
+        json!({"txn": "txn_2", "body": "x", "$peerSpace": "notes=spc_red"}),
+    );
+    both.headers_mut().insert(
+        ordo_api::PEER_SPACE_HEADER,
+        "notes=spc_blue".parse().unwrap(),
+    );
+    let (status, _, body) = send(&h.app, both).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("name different spaces"),
+        "{body}"
+    );
+    assert_eq!(h.exec.calls.load(AtomicOrdering::SeqCst), 0);
+}
+
+/// The same `Idempotency-Key` with another space at a peer is another
+/// request: refused as a mismatch, never answered with the stored answer
+/// of the first, which a guard may have decided on that space's rows.
+#[tokio::test]
+async fn a_replay_with_another_peer_space_is_not_served_the_stored_answer() {
+    let h = harness();
+    let request = |space: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/op/addNote")
+            .header("authorization", "Bearer tok-ok")
+            .header("x-ordo-space", SPACE)
+            .header("idempotency-key", "k-peer")
+            .header(ordo_api::PEER_SPACE_HEADER, format!("notes={space}"))
+            .body(Body::from(
+                json!({"txn": "txn_01J8ZK", "body": "once"}).to_string(),
+            ))
+            .unwrap()
+    };
+    let (status, _, _) = send(&h.app, request("spc_red")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, headers, body) = send(&h.app, request("spc_blue")).await;
+    assert!(headers.get("x-ordo-idempotent-replay").is_none(), "{body}");
+    assert_eq!(error_code(&body), "idempotency_mismatch", "{body}");
+    let (_, headers, _) = send(&h.app, request("spc_red")).await;
+    assert_eq!(headers.get("x-ordo-idempotent-replay").unwrap(), "true");
 }

@@ -106,6 +106,7 @@ grant note_viewer {
   std.memo.list
   std.diary.list
   rankedMemos
+  std.person.tenants
 }
 "#;
 
@@ -114,7 +115,40 @@ const CONSUMER: &str = r#"
 peer notes {
   std.memo.list
   rankedMemos
+  std.person.tenants
 }
+
+# The person's spaces at notes: its `std.person.tenants`, asked for them.
+external theirSpaces from notes."std.person.tenants" shared {
+  id: text <- space
+  tenant: text <- space
+  name: text? <- name
+  role: text? <- role
+  status: text <- status
+}
+
+op notesSpaces =
+  theirSpaces[tenant, name, role, status]
+  sort tenant
+  take 50
+
+op allEntries =
+  entries[id, title]
+  sort title
+  take 50
+
+# A pin may be set only on a memo of rank 1: a guard that reads the
+# peer while the write runs.
+entity pin {
+  note -> entries
+  label: text
+  owner: text
+  access read   owner == $caller
+  access write  owner == $caller and note.rank == 1
+}
+
+op addPin($note: id, $label: text) =
+  set pin { note: $note, label: $label, owner: $caller }
 
 external entries from notes.memo shared {
   id: text <- id
@@ -397,9 +431,39 @@ fn executor_for(f: &Arc<Fixture>, pool: &Pool) -> ordo_exec::Executor {
 /// The `$refine` of each call to the holder's door that reads `memo`.
 type Seen = Arc<Mutex<Vec<Value>>>;
 
+/// Each call to the holder's door: the op and the space it named.
+type Addressed = Arc<Mutex<Vec<(String, String)>>>;
+
+async fn note_space(
+    axum::extract::State(seen): axum::extract::State<Addressed>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(op) = req.uri().path().strip_prefix("/op/") {
+        let space = req
+            .headers()
+            .get("x-ordo-space")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        seen.lock().unwrap().push((op.to_string(), space));
+    }
+    next.run(req).await
+}
+
+/// The holder's tenants: Ada owns red and blue, Bob owns gray. Each holds
+/// memos of its own, named for it.
+const RED: &str = "spc_red";
+const BLUE: &str = "spc_blue";
+const GRAY: &str = "spc_gray";
+/// Bob's, where Ada holds a guest seat: a seat with no role, as a share's
+/// accept makes.
+const LENT: &str = "spc_lent";
+
 struct Holder {
     address: String,
     memo_calls: Seen,
+    addressed: Addressed,
     /// Its own executor, for its own writes, and its database.
     executor: Arc<dyn OpExecutor>,
     specs: Vec<OpSpec>,
@@ -472,8 +536,41 @@ impl Holder {
         .await
         .expect("active");
 
-        person(&pg, &pool, ada, "mem_ada", "Ada").await;
-        person(&pg, &pool, bob, "mem_bob", "Bob").await;
+        let ada_here = person(&pg, &pool, ada, "mem_ada", "Ada").await;
+        let bob_here = person(&pg, &pool, bob, "mem_bob", "Bob").await;
+        // 3 tenants, each with memos of its own.
+        for (space, member, principal, name) in [
+            (RED, "mem_ada_red", &ada_here, "Ada"),
+            (BLUE, "mem_ada_blue", &ada_here, "Ada"),
+            (GRAY, "mem_bob_gray", &bob_here, "Bob"),
+            (LENT, "mem_bob_lent", &bob_here, "Bob"),
+        ] {
+            ordo_host::provision::provision_space(
+                &pool,
+                f.keys.as_ref(),
+                space,
+                &ordo_host::provision::FoundingOwner {
+                    member_id: member,
+                    principal,
+                    display_name: name,
+                },
+            )
+            .await
+            .expect("the tenant provisions");
+            let color = space.trim_start_matches("spc_");
+            pg.exec(&format!(
+                "INSERT INTO memo (\"$space\", id, title, owner, rank) VALUES \
+                 ('{space}', '{color}1', '{color} 1', '{member}', 1), \
+                 ('{space}', '{color}2', '{color} 2', '{member}', 2)"
+            ))
+            .expect("the tenant's memos");
+        }
+        pg.exec(&format!(
+            "INSERT INTO members (\"$space\", id, principal, \"displayName\", kind, \
+             \"memberCount\", role, status, joined) VALUES ('{LENT}', 'mem_ada_guest', \
+             '{ada_here}', 'Ada', 'principal', 1, NULL, 'active', '2026-11-26')"
+        ))
+        .expect("Ada's guest seat");
         let mut rows = Vec::new();
         for i in 1..=120 {
             let owner = if i % 5 == 0 { "mem_bob" } else { "mem_ada" };
@@ -550,7 +647,9 @@ impl Holder {
         registry.ensure_table().await.expect("platform table");
         let ops = Arc::new(
             PlatformOps::new(
-                Arc::new(ordo_host::engine_from_members(&f, &[]).expect("engine")),
+                // The members as the door reads them, so
+                // `std.person.tenants` lists each person's tenants.
+                Arc::new(ordo_host::deployment_engine(&f, &pg).expect("engine")),
                 registry,
                 now.clone(),
             )
@@ -586,10 +685,16 @@ impl Holder {
             public: Default::default(),
         };
         let memo_calls: Seen = Arc::default();
-        let app = router(state).layer(axum::middleware::from_fn_with_state(
-            memo_calls.clone(),
-            count_memo,
-        ));
+        let addressed: Addressed = Arc::default();
+        let app = router(state)
+            .layer(axum::middleware::from_fn_with_state(
+                memo_calls.clone(),
+                count_memo,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                addressed.clone(),
+                note_space,
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -600,6 +705,7 @@ impl Holder {
         Holder {
             address: format!("http://{addr}"),
             memo_calls,
+            addressed,
             executor,
             specs: ordo_host::build_specs(&f),
             pg,
@@ -627,6 +733,17 @@ impl Holder {
 
     fn calls(&self) -> usize {
         self.memo_calls.lock().unwrap().len()
+    }
+
+    /// The spaces the calls to `op` named, in order.
+    fn spaces_of(&self, op: &str) -> Vec<String> {
+        self.addressed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, _)| o == op)
+            .map(|(_, s)| s.clone())
+            .collect()
     }
 
     /// The `$refine` the holder was sent, call by call.
@@ -819,12 +936,29 @@ impl Consumer {
         space: &str,
         caller: &str,
     ) -> Result<Vec<Value>, ordo_api::ExecError> {
+        self.read_at(op, space, caller, None).await
+    }
+
+    /// Read `op` as `caller`, naming `peer_space` at `notes` as the door
+    /// hands it on (`$peerSpace`).
+    async fn read_at(
+        &self,
+        op: &str,
+        space: &str,
+        caller: &str,
+        peer_space: Option<&str>,
+    ) -> Result<Vec<Value>, ordo_api::ExecError> {
         let spec = self
             .specs
             .iter()
             .find(|s| s.name == op)
             .unwrap_or_else(|| panic!("no op {op}"));
-        let bound = BoundParams(json!({ "$caller": caller }).as_object().unwrap().clone());
+        let mut bound = BoundParams(json!({ "$caller": caller }).as_object().unwrap().clone());
+        if let Some(s) = peer_space {
+            bound
+                .0
+                .insert(ordo_api::PEER_SPACE_PARAM.into(), json!({ "notes": s }));
+        }
         match self
             .exec
             .execute(spec, space, bound, None, None, None)
@@ -1137,4 +1271,197 @@ async fn a_tenant_in_its_own_database_reaches_the_peer_through_the_door() {
         .expect("the own space reads");
     assert_eq!(rows.len(), 3, "{rows:?}");
     assert_eq!(holder.calls(), 2);
+}
+
+// ───────────────────── the space at the holder (`$peerSpace`) ─────────────────────
+//
+// Owner, 2026-12-06 (`federation-build-5-choices-from-steps` asks 34 and
+// 35): a call names the space at the other deployment, provided by the
+// app; the setting stays the default. Permission is never space to space:
+// the holder decides for the person in the named space.
+
+/// Ada's own memos in a tenant of notes are read in that tenant, each time
+/// the app names it; with none named, in notes' default space as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_peer_space_reaches_that_tenant_and_the_default_still_works() {
+    let (_ids, holder, viewer) = stage("named").await;
+    let rows = viewer
+        .read("allEntries", "mem_ann")
+        .await
+        .expect("the default space");
+    assert_eq!(rows.len(), 50, "{rows:?}");
+    assert_eq!(rows[0]["title"], "memo 001");
+    let red = viewer
+        .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(RED))
+        .await
+        .expect("red");
+    assert_eq!(titles(&red, "title"), ["red 1", "red 2"]);
+    let blue = viewer
+        .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(BLUE))
+        .await
+        .expect("blue");
+    assert_eq!(titles(&blue, "title"), ["blue 1", "blue 2"]);
+    // Naming the default is the default.
+    let named_default = viewer
+        .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(DEFAULT_SPACE))
+        .await
+        .expect("the default, named");
+    assert_eq!(named_default, rows);
+    assert_eq!(
+        holder.spaces_of("std.memo.list"),
+        [DEFAULT_SPACE, RED, BLUE, DEFAULT_SPACE]
+    );
+}
+
+/// A space Ada is not a member of, and one that does not exist, are both
+/// refused with the holder's one answer for a stranger, naming the peer
+/// and the fix. The 2 refusals differ only in the space named, so the
+/// caller learns nothing about whether it exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_the_person_is_not_in_is_refused_by_name_as_a_stranger_is() {
+    let (_ids, holder, viewer) = stage("stranger").await;
+    let mut said = Vec::new();
+    for space in [GRAY, "spc_nowhere"] {
+        let e = viewer
+            .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(space))
+            .await
+            .expect_err("not Ada's");
+        assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
+        for part in [
+            "peer `notes` refused `std.memo.list` (403 access_denied)",
+            &format!("space `{space}` at peer `notes`"),
+            "Fix: name a space there this person is a member of",
+        ] {
+            assert!(e.message.contains(part), "{part}: {}", e.message);
+        }
+        said.push(e.message.replace(space, "<space>"));
+    }
+    assert_eq!(said[0], said[1], "the 2 refusals tell nothing apart");
+    assert_eq!(holder.calls(), 2, "the holder decided both");
+}
+
+/// With nobody signed in, the call would be made as the consumer itself,
+/// which reaches only the holder's default space: naming another is
+/// refused here, by name, before the holder is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_as_itself_may_not_name_another_space() {
+    let (_ids, holder, viewer) = stage("asitself").await;
+    let e = viewer
+        .read_at("allEntries", DEFAULT_SPACE, "$anonymous", Some(RED))
+        .await
+        .expect_err("as itself");
+    assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
+    for part in [
+        "names space `spc_red` at peer `notes`",
+        "made as this deployment itself",
+        "ORDO_PEER_NOTES_SPACE",
+        "Fix: sign in",
+    ] {
+        assert!(e.message.contains(part), "{part}: {}", e.message);
+    }
+    assert!(holder.spaces_of("std.memo.list").is_empty());
+}
+
+/// 2 spaces never share an answer: reads of red and blue interleaved and
+/// at once each see their own tenant, and a batched join (100 bookmarks to
+/// the peer, one call) is made in the named space too. Nothing caches a
+/// holder's answer; a batch is one call's.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_spaces_never_share_an_answer() {
+    let (_ids, holder, viewer) = stage("isolated").await;
+    let viewer = Arc::new(viewer);
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let v = viewer.clone();
+        let (space, color) = if i % 2 == 0 { (RED, "red") } else { (BLUE, "blue") };
+        tasks.push(tokio::spawn(async move {
+            let rows = v
+                .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(space))
+                .await
+                .expect("read");
+            (color, titles(&rows, "title"))
+        }));
+    }
+    for t in tasks {
+        let (color, got) = t.await.expect("joined");
+        assert_eq!(got, [format!("{color} 1"), format!("{color} 2")]);
+    }
+    // The join: bookmarks here point at m001 to m100 of the default space.
+    // In red those refs find nothing; in the default, all 100.
+    let before = holder.calls();
+    let marks = viewer
+        .read_at("marks", DEFAULT_SPACE, "mem_ann", Some(RED))
+        .await
+        .expect("marks in red");
+    assert_eq!(marks.len(), 100);
+    assert!(marks.iter().all(|r| r["title"].is_null()), "{:?}", marks[0]);
+    let marks = viewer.read("marks", "mem_ann").await.expect("marks");
+    assert_eq!(marks[0]["title"], "memo 001");
+    assert_eq!(holder.calls(), before + 2, "one batched call each");
+    let spaces = holder.spaces_of("std.memo.list");
+    assert_eq!(spaces[spaces.len() - 2..], [RED, DEFAULT_SPACE]);
+}
+
+/// A write's guard that reads the peer reads it in the named space: a pin
+/// on red's memo passes the guard in red, and is refused by the guard in
+/// the default space, where that memo is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guard_in_a_write_reads_the_named_space() {
+    let (_ids, holder, viewer) = stage("guarded").await;
+    let spec = viewer
+        .specs
+        .iter()
+        .find(|s| s.name == "addPin")
+        .expect("addPin")
+        .clone();
+    let write = |peer_space: Option<&str>| {
+        let mut bound = json!({ "$caller": "mem_ann", "note": "entr_red1", "label": "a pin" })
+            .as_object()
+            .unwrap()
+            .clone();
+        if let Some(s) = peer_space {
+            bound.insert(ordo_api::PEER_SPACE_PARAM.into(), json!({ "notes": s }));
+        }
+        BoundParams(bound)
+    };
+    let e = viewer
+        .exec
+        .execute(&spec, DEFAULT_SPACE, write(None), None, None, None)
+        .await
+        .expect_err("red's memo is not in the default space");
+    assert_eq!(e.code, ErrorCode::AccessGuard, "{e:?}");
+    viewer
+        .exec
+        .execute(&spec, DEFAULT_SPACE, write(Some(RED)), None, None, None)
+        .await
+        .expect("the guard read red");
+    let spaces = holder.spaces_of("std.memo.list");
+    assert_eq!(spaces.last().map(String::as_str), Some(RED), "{spaces:?}");
+}
+
+/// Ada lists her spaces at notes through `std.person.tenants`, which notes
+/// grants by name and the viewer's block lists: the default space and the
+/// tenants she is in, her guest seat with no role, and not Bob's gray. The
+/// call is made in the default space, as a direct call is made in any
+/// space the person is in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_lists_their_spaces_at_the_holder() {
+    let (_ids, holder, viewer) = stage("listed").await;
+    let rows = viewer
+        .read("notesSpaces", "mem_ann")
+        .await
+        .expect("Ada's spaces at notes");
+    let listed: Vec<(String, Value)> = rows
+        .iter()
+        .map(|r| (r["tenant"].as_str().unwrap().to_string(), r["role"].clone()))
+        .collect();
+    let mut want = vec![
+        (BLUE.to_string(), json!("owner")),
+        (LENT.to_string(), Value::Null),
+        (RED.to_string(), json!("owner")),
+        (DEFAULT_SPACE.to_string(), json!("manager")),
+    ];
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(listed, want, "{rows:?}");
+    assert_eq!(holder.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
 }

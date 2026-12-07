@@ -3044,13 +3044,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/platform_ops/kit.rs",
-      "expression": "std.person.tenants",
-      "symbol": "MY_TENANTS",
-      "id": "crates/ordo-host/src/platform_ops/kit.rs:operation-candidate:std.person.tenants"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/quotas.rs",
       "expression": "std.deployment.quotas",
       "symbol": "QUOTAS",
@@ -3849,6 +3842,13 @@
       "expression": "std.deployment.observedCost",
       "symbol": "OBSERVED_COST",
       "id": "crates/ordo-metrics/src/observed_cost.rs:operation-candidate:std.deployment.observedCost"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/consumer_grants.rs",
+      "expression": "std.person.tenants",
+      "symbol": "PERSON_TENANTS",
+      "id": "crates/ordo-peer/src/consumer_grants.rs:operation-candidate:std.person.tenants"
     },
     {
       "kind": "operation-candidate",

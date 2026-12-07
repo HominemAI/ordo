@@ -19,7 +19,7 @@ import type { OpSpec } from '@hominemai/ordo-sdk/core/spec.js';
 export const DESCRIPTOR = {
   schemaVersion: 'ordo.interface/2',
   domain: 'noteviewer',
-  digest: '8a406fd08d6492bd',
+  digest: '77d8005c66734113',
 } as const;
 
 export const spec_myNotes = {
@@ -33,6 +33,24 @@ export const spec_myNotes = {
     sync: { entity: 'entries', key: 'id' },
     order: { keys: [{ path: 'created', desc: true }, { path: 'id', desc: false }], stated: true },
     refine: { tier: 'basic', fields: ['id', 'title', 'body', 'created'], decimals: [], types: { id: 'id', title: 'text', body: 'text', tags: 'json', created: 'datetime' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_mySpaces = {
+    op: 'mySpaces',
+    version: '554a9e5e2414fe8b',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: null,
+    order: { keys: [{ path: 'id', desc: false }], stated: false },
+    refine: { tier: 'basic', fields: ['tenant', 'name', 'role', 'status'], decimals: [], types: { tenant: 'text', name: 'text', role: 'text', status: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
     ],
@@ -114,6 +132,61 @@ export const spec_std$entries$list = {
     standingError: null,
 } as const satisfies OpSpec;
 
+export const spec_std$notesSpaces$count = {
+    op: 'std.notesSpaces.count',
+    version: '8ce385a58f2342b3',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live'],
+    paged: false,
+    singleRow: true,
+    sync: null,
+    order: { keys: [{ path: 'id', desc: false }], stated: false },
+    refine: { tier: 'basic', fields: ['id', 'tenant', 'name', 'role', 'status'], decimals: [], types: { n: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$notesSpaces$get = {
+    op: 'std.notesSpaces.get',
+    version: '0fee41a37966eca6',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: { entity: 'notesSpaces', key: 'id' },
+    order: { keys: [{ path: 'id', desc: false }], stated: true },
+    refine: { tier: 'basic', fields: ['id', 'tenant', 'name', 'role', 'status'], decimals: [], types: { id: 'id', tenant: 'text', name: 'text', role: 'text', status: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+      { name: 'id', type: 'id', required: true, idEntity: 'notesSpaces', enumValues: null, min: null, max: null, places: null },
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_param', 'invalid_refinement', 'method_mismatch', 'missing_param', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$notesSpaces$list = {
+    op: 'std.notesSpaces.list',
+    version: 'd9a28a46487b3cf4',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: { entity: 'notesSpaces', key: 'id' },
+    order: { keys: [{ path: 'id', desc: true }], stated: true },
+    refine: { tier: 'basic', fields: ['id', 'tenant', 'name', 'role', 'status'], decimals: [], types: { id: 'id', tenant: 'text', name: 'text', role: 'text', status: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
 export const spec_std$published$count = {
     op: 'std.published.count',
     version: 'bdc68d1a76c97d6d',
@@ -171,10 +244,14 @@ export const spec_std$published$list = {
 
 export const SPECS = {
   myNotes: spec_myNotes,
+  mySpaces: spec_mySpaces,
   publicNotes: spec_publicNotes,
   'std.entries.count': spec_std$entries$count,
   'std.entries.get': spec_std$entries$get,
   'std.entries.list': spec_std$entries$list,
+  'std.notesSpaces.count': spec_std$notesSpaces$count,
+  'std.notesSpaces.get': spec_std$notesSpaces$get,
+  'std.notesSpaces.list': spec_std$notesSpaces$list,
   'std.published.count': spec_std$published$count,
   'std.published.get': spec_std$published$get,
   'std.published.list': spec_std$published$list,

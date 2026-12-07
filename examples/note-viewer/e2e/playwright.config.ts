@@ -64,12 +64,24 @@ export default defineConfig({
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
       },
     },
+    // A call names the space at notes v2 (plan-federation-grants.md §8,
+    // G11): the person's spaces listed, one picked, one refused. It makes
+    // tenants at notes v2 and changes no program, so it runs before v3.
+    {
+      name: 'spaces',
+      testMatch: /spaces\/.*\.spec\.ts/,
+      dependencies: ['door'],
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
+      },
+    },
     // Notes v3 applied over the running notes v2 (plan-versions.md, increment
     // 7a). It changes notes' program for the whole stack, so it runs after.
     {
       name: 'v3',
       testMatch: /v3\/.*\.spec\.ts/,
-      dependencies: ['api', 'browser'],
+      dependencies: ['api', 'browser', 'spaces'],
       use: {
         ...devices['Desktop Chrome'],
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },

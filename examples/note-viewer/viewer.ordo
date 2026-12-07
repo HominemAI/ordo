@@ -10,12 +10,19 @@
 # Both apps sign people in through the identity service, so one person is
 # one subject in both. A read made for a person signed in here is made for
 # the same person there, and notes v2's own acl decides what they see.
+#
+# notes v2 has spaces of its own: its default space and its tenants. A
+# read is made in the default, the setting ORDO_PEER_NOTES_SPACE, unless
+# the call names another (`X-Ordo-Peer-Space: notes=<space>`). notes v2
+# decides whether the person is a member of the space named. Its
+# `std.person.tenants` lists the spaces they are in.
 
 domain noteviewer @ 0.2.0
 
 peer notes {
   myNotes
   publicNotes
+  std.person.tenants
 }
 
 # The public list: notes v2's `publicNotes`, the notes tagged `public`. A
@@ -40,13 +47,31 @@ external entries from notes.myNotes shared {
   created: datetime <- created
 }
 
+# The signed-in person's spaces at notes v2: its `std.person.tenants`,
+# asked for that person. A guest seat has no role; notes v2's own space
+# has no name.
+external notesSpaces from notes."std.person.tenants" shared {
+  id: text <- space
+  tenant: text <- space
+  name: text? <- name
+  role: text? <- role
+  status: text <- status
+}
+
 # Anyone, with no token.
 op publicNotes public =
   published[id, title, body, created]
   sort -created
   take 100
 
-# Every note the signed-in person may read in notes v2.
+# The spaces the signed-in person may read in notes v2.
+op mySpaces =
+  notesSpaces[tenant, name, role, status]
+  sort tenant
+  take 100
+
+# Every note the signed-in person may read in notes v2, in the space at
+# notes the call names.
 op myNotes =
   entries[id, title, body, tags, created]
   sort -created

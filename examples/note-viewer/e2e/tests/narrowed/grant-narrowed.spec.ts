@@ -10,8 +10,15 @@
  * `myNotes`, naming the consumer, the op and the line that would
  * allow it, and the viewer's page shows that refusal in the list's place.
  *
+ * The viewer learns it with no apply of its own (step G10; owner,
+ * 2026-11-30, asks 29 to 31): it follows notes' grant live, so notes'
+ * activation reaches it. The viewer's door answers `std.deployment.versions`
+ * with `linked` (what `ordo deploys` and the console show): notes' new
+ * version and the break, `myNotes` and the viewer's version that calls it.
+ *
  * A regression looks like the viewer still reading the list, a refusal the
- * page does not show, or one that does not say what to add.
+ * page does not show, one that does not say what to add, or a viewer whose
+ * linked deployments still show notes' old version or no break.
  *
  * It narrows the grant for the whole stack, so it runs last.
  */
@@ -21,7 +28,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
+import { developer } from '../developer.js';
 import { addNote, applyNotes, joinNotes, person, refusal, shows, signInToViewer, stack, unique } from '../support.js';
+
+/** A holder as the viewer's `std.deployment.versions` lists it under `linked`. */
+interface Holder {
+  peer: string;
+  version: string;
+  granted: string[];
+  breaks: { op: string; versions: string[] }[];
+}
 
 /** 0.3.5: the sealed 0.3.4 with `myNotes` off the grant. */
 function narrowed(): string {
@@ -71,6 +87,30 @@ test('notes takes `myNotes` off its grant: the viewer’s page shows the refusal
       await expect(said).toContainText('grant');
     }).toPass({ timeout: 90_000 });
     await expect(viewer.getByText(mine)).toHaveCount(0);
+
+    // The viewer applied nothing: its live read of notes' grant brought
+    // the change, and its linked deployments show the break.
+    const dev = await developer(browser);
+    try {
+      const token = dev.token('viewer');
+      await expect(async () => {
+        const res = await fetch(`${stack().viewerDoor}/op/std.deployment.versions`, {
+          headers: { authorization: `Bearer ${token}`, 'x-ordo-space': 'system' },
+        });
+        const text = await res.text();
+        expect(res.status, text).toBe(200);
+        const row = (JSON.parse(text) as { rows: { linked?: { holders: Holder[] } }[] }).rows[0];
+        const notes = row.linked?.holders.find((h) => h.peer === 'notes');
+        expect(notes, text).toBeDefined();
+        expect(notes?.version).toBe('0.3.5');
+        expect(notes?.granted).not.toContain('myNotes');
+        const broken = notes?.breaks.find((b) => b.op === 'myNotes');
+        expect(broken, text).toBeDefined();
+        expect(broken?.versions.length).toBeGreaterThan(0);
+      }).toPass({ timeout: 60_000 });
+    } finally {
+      await dev.close();
+    }
   } finally {
     await gil.context.close();
   }

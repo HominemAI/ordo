@@ -40,8 +40,8 @@ export default defineConfig({
   projects: [
     // note_viewer's consumer key, registered by stack.sh from `ordo peers
     // key --direct`, is the one its door shows; its key is registered again
-    // with `std.peer.registerKey`, and its apply through its door records
-    // its use at notes v2 (plan-federation-grants.md §7). Every project
+    // with `std.peer.registerKey`, and its apply through its door is checked
+    // against notes v2's grant (plan-federation-grants.md §7). Every project
     // after it reads through notes v2's door.
     {
       name: 'door',

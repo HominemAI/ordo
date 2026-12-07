@@ -524,7 +524,7 @@ The Playwright projects:
 | `rename` | notes renames `title` to `heading` (0.3.1). Both ops the viewer reads keep answering `title`, so both lists read through the rename with no change to the viewer |
 | `orphans` | notes stops declaring `tags` (0.3.3) and opens only `myNotes`. Each list shows its refusal by name, the field or the op; the viewer stops reading `tags` and calling `publicNotes`, as its apply's grant check asks, and the person's list shows again |
 | `seal` | notes seals `body` (0.3.4, `std sealed`) through its door: the plan is not refused, the table holds no plaintext, and the viewer shows the body |
-| `narrowed` | notes takes `myNotes` off its grant (0.3.5): its apply names the consumer it breaks, and the viewer's page shows the door's refusal naming the op and the grant |
+| `narrowed` | notes takes `myNotes` off its grant (0.3.5): its apply names the consumer it breaks, and the viewer's page shows the door's refusal naming the op and the grant. With no apply of its own, the viewer's door (`std.deployment.versions`, `linked`) shows notes serving 0.3.5 and `myNotes` as a break, through its live read of notes' grant (G10) |
 
 Chromium refuses a passkey on a page with a certificate error. The
 `browser` project tells Chromium to trust the test leaf's key, by its SPKI

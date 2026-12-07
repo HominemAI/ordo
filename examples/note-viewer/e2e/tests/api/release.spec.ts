@@ -3,15 +3,15 @@
  * (plan-evolution-federation.md §5, step F6; owner ruling 2026-11-23, Q16;
  * plan-federation-grants.md §6, step G8).
  *
- * The viewer's apply through its door (tests/door) recorded its use at
- * notes v2 with the Ordo release it runs, and kept the release notes v2
- * answered. `ordo release-check --direct` run as note_viewer names its peer
- * `notes` and that release; run as notes v2 it names its consumer
- * note_viewer (by the grant tied to `viewer`) and its release. Neither
- * fails the check, and neither app reads the other's database for it.
+ * The viewer keeps the version and release notes v2 answered, at its
+ * apply and through its live read of notes v2's grant (step G10).
+ * `ordo release-check --direct` run as note_viewer names its peer `notes`
+ * and that release. notes v2 keeps nothing about its consumers (owner,
+ * 2026-11-30, ask 29), so its check names none. Neither fails the check,
+ * and neither app reads the other's database for it.
  *
- * A regression looks like a release check that leaves out the peer or the
- * consumer, or names no release for either.
+ * A regression looks like a viewer's check that leaves out the peer or
+ * names no release for it, or a holder that keeps a consumer's release.
  */
 
 import { expect, test } from '@playwright/test';
@@ -41,12 +41,10 @@ test('the viewer’s release check names its peer notes and the release it answe
   expect(peer?.otherRelease).toBe(false);
 });
 
-test('notes v2’s release check names its consumer note_viewer and the release it sent', () => {
+test('notes v2’s release check names no consumer: the holder keeps nothing about one', () => {
   const report = neighbours('notes');
-  const consumer = report.neighbours.find((n) => n.kind === 'consumer');
-  expect(consumer, JSON.stringify(report.neighbours)).toMatchObject({ name: 'note_viewer', at: 'viewer' });
-  expect(consumer?.release).toBe(report.release);
-  expect(consumer?.otherRelease).toBe(false);
+  const consumers = report.neighbours.filter((n) => n.kind === 'consumer');
+  expect(consumers, JSON.stringify(report.neighbours)).toEqual([]);
 });
 
 test('neither role is granted the other’s release table', () => {

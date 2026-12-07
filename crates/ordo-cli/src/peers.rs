@@ -24,7 +24,13 @@
 //! some other way is refused by `ordo apply` and `ordo peers register-key`
 //! ([`reregister`]), naming the home reset.
 //!
-//! Both go over the door (`--host`), as the owner.
+//! Each goes over the door (`--host`), as the owner. `ordo peers key
+//! --direct` is the one exception: it prints the key from the custody
+//! `ordo apply --direct` opens (`crate::operator::direct_peer_client`),
+//! for a deployment with no program and no admin yet. Its first apply is
+//! `--direct`, which checks the `peer` block and does not register the
+//! key, so the identity service's admin registers what this prints
+//! (`ordo-identity-service deployment consumer-key <handle> <key>`).
 
 use ordo_host::peer_ops;
 use serde_json::{json, Value};
@@ -35,7 +41,8 @@ use crate::wire;
 const USAGE: &str = "ordo peers key\n\
      ordo peers register-key\n\
      ordo peers rotate-key [--overlap-secs <n>]\n\
-     each takes --host <h> [--token <t> --space <s>]";
+     each takes --host <h> [--token <t> --space <s>]\n\
+     ordo peers key --direct [--db <db>] reads this machine's settings instead";
 
 pub async fn run(flags: Flags) -> Outcome {
     let mut flags = flags;
@@ -43,6 +50,13 @@ pub async fn run(flags: Flags) -> Outcome {
         return Outcome::usage(format!("{USAGE}\n"));
     };
     flags.positional.remove(0);
+    if flags.direct {
+        // Only `key` routes here (`crate::direct::policy`).
+        if let Err(e) = flags.only(&["--db"]) {
+            return Outcome::usage(format!("{e}\n{USAGE}\n"));
+        }
+        return direct_status(&flags).await;
+    }
     if let Err(e) = flags.only(&["--host", "--token", "--space", "--overlap-secs"]) {
         return Outcome::usage(format!("{e}\n{USAGE}\n"));
     }
@@ -77,6 +91,36 @@ async fn status(flags: &Flags) -> Outcome {
         Ok(row) => Outcome::ok(render("consumer key", &row)),
         Err(o) => o,
     }
+}
+
+/// The key as `ordo apply --direct` signs with it, from the same client,
+/// and the identity service's admin command that registers it. Whether the
+/// service holds it is not shown: only the service can say, and this
+/// machine holds no token to ask it with.
+async fn direct_status(flags: &Flags) -> Outcome {
+    let pool = match crate::operator::connect(flags).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let client = match crate::operator::direct_peer_client(flags, &pool).await {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    let Some(handle) = client.handle() else {
+        return Outcome::failed(
+            "REFUSED  the identity service settings are not complete, so this deployment has \
+             no handle there. Fix: set ORDO_IDENTITY_URL and ORDO_IDENTITY_DEPLOYMENT as the \
+             host has them\n"
+                .into(),
+        );
+    };
+    let key = client.public_key();
+    Outcome::ok(format!(
+        "consumer key\n  handle      {handle}\n  version     v{}\n  public key  {key}\n\
+         register it at the identity service, as its admin:\n  \
+         ordo-identity-service deployment consumer-key {handle} {key}\n",
+        client.key_version()
+    ))
 }
 
 /// Register the key this deployment derives now, whether or not a `peer`

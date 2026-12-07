@@ -14,7 +14,7 @@
 //! | Route | Commands | Without a flag |
 //! |---|---|---|
 //! | [`Route::Door`] | `versions`, `windows`, `fleet`, `quota`, `touches`, `plan` | refused; names `--host` |
-//! | [`Route::Either`] | `apply`, `rollback` | refused; names `--host` and `--direct` |
+//! | [`Route::Either`] | `apply`, `rollback`, `peers key` | refused; names `--host` and `--direct` |
 //! | [`Route::Direct`] | `keys`, `verify`, `restore`, `identity recover`, `release-check` | refused; names `--direct` and `--host` |
 //! | [`Route::Open`] | the rest | unchanged (session 2 moves them) |
 //!
@@ -54,6 +54,10 @@ pub fn policy(cmd: &str, sub: Option<&str>, flags: &Flags) -> Route {
         // is the deployment's plan, which is the door's.
         "plan" => Route::Door,
         "apply" | "rollback" => Route::Either,
+        // The consumer key's public half. Through the door it is the
+        // host's; `--direct` derives it from the custody `apply --direct`
+        // opens, before any program or admin exists.
+        "peers" if sub == Some("key") => Route::Either,
         // The new image's check before an upgrade: no host of this release
         // is up yet (ruled 2026-11-23, Q8).
         "release-check" => Route::Direct,
@@ -84,7 +88,7 @@ fn display(cmd: &str, sub: Option<&str>) -> String {
         Some(s)
             if matches!(
                 cmd,
-                "versions" | "windows" | "environments" | "quota" | "keys" | "identity"
+                "versions" | "windows" | "environments" | "quota" | "keys" | "identity" | "peers"
             ) =>
         {
             format!("ordo {cmd} {s}")

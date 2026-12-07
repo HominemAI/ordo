@@ -38,10 +38,11 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   projects: [
-    // note_viewer's consumer key is registered at the identity service, and
-    // its apply through its door records its use at notes v2: what a
-    // deployment owner does once (plan-federation-grants.md §7). Every
-    // project after it reads through notes v2's door.
+    // note_viewer's consumer key, registered by stack.sh from `ordo peers
+    // key --direct`, is the one its door shows; its key is registered again
+    // with `std.peer.registerKey`, and its apply through its door records
+    // its use at notes v2 (plan-federation-grants.md §7). Every project
+    // after it reads through notes v2's door.
     {
       name: 'door',
       testMatch: /door\/.*\.spec\.ts/,

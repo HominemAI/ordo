@@ -15,6 +15,7 @@ import {
   checkMap,
   deferToPullRequest,
   e2eTier,
+  touchesPeers,
   everything as runAll,
   globRegex,
   outputs,
@@ -485,6 +486,13 @@ console.log('ok   testFilter');
   check('push to bleeding: the notes evolution path only', push('crates/ordo-host/src/lib.rs'), {
     host: 'true', notes_e2e: 'true', e2e: 'evolution', ...off,
   });
+  // A push that touches peers runs the federation e2e too (2026-12-07).
+  for (const f of ['crates/ordo-syntax/tests/peer.rs', 'crates/ordo-host/src/peer_door.rs', 'crates/ordo-cli/src/peers.rs', 'examples/note-viewer/web/src/App.tsx']) {
+    check(`push to bleeding that touches peers runs the federation e2e: ${f}`, push(f), { federation_e2e: 'true', console_e2e: 'false', identity_e2e: 'false', e2e: 'evolution' });
+  }
+  assert.equal(touchesPeers(['crates/ordo-peer/src/lib.rs']), true, 'the ordo-peer crate touches peers');
+  assert.equal(touchesPeers(['crates/ordo-host/src/router.rs', 'docs/a.md']), false, 'a path without peer in it does not');
+  check('pull request into bleeding that touches peers: still no e2e', tiered('none', 'crates/ordo-host/src/peer_door.rs'), { federation_e2e: 'false', notes_e2e: 'false' });
   check('push to bleeding: no e2e when the notes e2e is not reached', push('crates/ordo-blob/src/lib.rs'), {
     notes_e2e: 'false', s3: 'true', ...off,
   });

@@ -1953,3 +1953,11 @@
 {"seq": 1955, "item": "federation-build-5-choices-from-steps", "ask": 33, "at": "2026-12-06", "status": "decided", "text": "yes. But these should also be left in the audit logs no?", "source": "record", "read": true}
 {"seq": 1956, "item": "federation-build-5-choices-from-steps", "ask": 35, "at": "2026-12-06", "status": "decided", "text": "If a user is a part of multiple spaces there is no way to distinguish what is what. So it is provided by the application, no different than what we normally do.", "source": "record", "read": true}
 {"seq": 1957, "item": "federation-build-5-choices-from-steps", "ask": 34, "at": "2026-12-06", "status": "decided", "text": "Go ahead. Proceed (to: a service call stays in the deployment's own space until an example needs more; ask 33's list is built then)", "source": "record", "read": true}
+{"seq": 1958, "item": "federation-e2e-cannot-start-since-g8", "ask": 0, "at": "2026-12-07T08:32:46Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1959, "item": "host-boot-test-no-answer-once", "ask": 1, "at": "2026-12-07T08:33:15Z", "status": "open", "text": "yes", "source": "page", "read": true}
+{"seq": 1960, "item": "federation-build-5-choices-from-steps", "ask": 36, "at": "2026-12-07T08:33:56Z", "status": "open", "text": "yes document", "source": "page", "read": true}
+{"seq": 1961, "item": "federation-build-5-choices-from-steps", "ask": 37, "at": "2026-12-07T08:34:43Z", "status": "open", "text": "persons only have seats in tenant spaces... There are no other spaces to have a member  in? Do you mean something else?", "source": "page", "read": true}
+{"seq": 1962, "item": "federation-e2e-cannot-start-since-g8", "ask": 1, "at": "2026-12-07T08:35:01Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 1963, "item": "federation-build-5-choices-from-steps", "ask": 36, "at": "2026-12-07", "status": "decided", "text": "yes document", "source": "record", "read": true}
+{"seq": 1964, "item": "federation-e2e-cannot-start-since-g8", "ask": 1, "at": "2026-12-07", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 1965, "item": "host-boot-test-no-answer-once", "ask": 1, "at": "2026-12-07", "status": "decided", "text": "yes", "source": "record", "read": true}

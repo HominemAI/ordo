@@ -158,7 +158,7 @@ console-e2e.yml, identity-e2e.yml, federation-e2e.yml and examples-e2e.yml.
 | Trigger | Rust, clients, examples | e2e | perf |
 |---|---|---|---|
 | Pull request into `bleeding` | What the branch reaches (merge-base) | None | No |
-| Push to `bleeding` | What the push reaches | Notes evolution path only, when reached | No |
+| Push to `bleeding` | What the push reaches | Notes evolution path, when reached; the federation e2e when the push touches peers | No |
 | Push of docs alone | Nothing starts (`paths-ignore`) | None | No |
 | Pull request to `main` | Everything. Every job is a required check | Every suite | Yes |
 | Nightly on `main`, 09:00 UTC | Everything | Every suite | Yes |

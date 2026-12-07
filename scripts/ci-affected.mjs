@@ -74,7 +74,8 @@
 //   160 of 289 pushes. The rest goes by reach as before: no perf, clients
 //   and examples by reach, and of the e2e suites only the notes evolution
 //   path (upgrade, v2, evolve, v3), when the push reaches the notes e2e
-//   (`e2e=evolution`).
+//   (`e2e=evolution`), and the federation e2e when the push touches peers
+//   (PEER_PATHS, 2026-12-07).
 // - A pull request into `main`, nightly, a manual run: everything, perf and
 //   every e2e suite (`e2e=full`).
 // - `ci: full` in any commit of a push or pull request: everything.
@@ -99,6 +100,14 @@ const IDENTITY_E2E_BUILDS = ['ordo-identity-service'];
 // The federation e2e (examples/note-viewer/e2e): two doors, the CLI, and the
 // identity service they both sign in through.
 const FEDERATION_E2E_BUILDS = ['ordo-host', 'ordo-cli', 'ordo-identity-service'];
+// A change that touches peers: the ordo-peer crate, any crate file with
+// `peer` in its path, and note_viewer. A push to `bleeding` that changes one
+// runs the federation e2e (owner, 2026-12-07,
+// `federation-e2e-cannot-start-since-g8`): PR 189 broke that suite and the
+// push after its merge passed without running it.
+const PEER_PATHS = [/^crates\/.*peer/i, /^examples\/note-viewer\//];
+/** Whether these paths touch peers. */
+export const touchesPeers = (files) => files.some((f) => PEER_PATHS.some((r) => r.test(f)));
 // scripts/upgrade-continuity.sh builds these and runs an ordo-host test.
 const UPGRADE_BUILDS = ['ordo-host', 'ordo-cli'];
 
@@ -172,7 +181,7 @@ export const pushIgnores = (files) => files.length > 0 && files.every((f) => IGN
 const E2E_FLAGS = ['notesE2e', 'consoleE2e', 'identityE2e', 'federationE2e', 'marketingSiteE2e', 'teamspaceE2e'];
 export const E2E_NOTE = {
   none: 'No e2e on a pull request into bleeding (owner ruling 2026-12-02), and none of the whole-app ordo-host tests (e2e_tier in .config/ci-test-map.json). The push to bleeding runs the notes evolution path and the whole-app tests it reaches; the pull request to main and the nightly run every e2e suite.',
-  evolution: 'A push to bleeding runs one e2e path, the notes evolution path (upgrade, v2, evolve, v3), when the push reaches it (owner ruling 2026-12-02). Every e2e suite runs on the pull request to main and nightly.',
+  evolution: 'A push to bleeding runs the notes evolution path (upgrade, v2, evolve, v3) when the push reaches it (owner ruling 2026-12-02), and the federation e2e when the push touches peers (owner, 2026-12-07). Every e2e suite runs on the pull request to main and nightly.',
   full: '',
 };
 
@@ -547,10 +556,12 @@ export function affected({ files, packages, readersOf = () => [], io = { read: (
   if (any(built, CONSOLE_E2E_BUILDS)) flags.consoleE2e = true;
   if (any(built, IDENTITY_E2E_BUILDS)) flags.identityE2e = true;
   if (any(built, FEDERATION_E2E_BUILDS)) flags.federationE2e = true;
+  // A peer path reaches it by itself, whatever the crate graph says.
+  if (touchesPeers(files)) flags.federationE2e = true;
   // ordo-gen writes the clients' generated halves.
   if (built.has('ordo-gen')) CLIENT_JOBS.forEach((c) => clients.add(c));
 
-  return { full: false, reason: `${files.length} changed paths`, crates, scope, clients, examples, ...flags };
+  return { full: false, reason: `${files.length} changed paths`, crates, scope, clients, examples, ...flags, peers: touchesPeers(files) };
 }
 
 /**
@@ -618,7 +629,10 @@ export function outputs(r) {
   const tier = r.e2e ?? 'full';
   if (tier !== 'full') {
     r = { ...r };
-    for (const k of E2E_FLAGS) if (tier === 'none' || k !== 'notesE2e') r[k] = false;
+    // A push keeps the notes evolution path, and the federation e2e when
+    // it touches peers.
+    const kept = (k) => tier === 'evolution' && (k === 'notesE2e' || (k === 'federationE2e' && r.peers));
+    for (const k of E2E_FLAGS) if (!kept(k)) r[k] = false;
   }
   // Every Rust test: a run of everything, or a push to bleeding (pushNet).
   const rust = r.full || r.rustAll;

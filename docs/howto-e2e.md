@@ -164,6 +164,11 @@ Since 2026-12-02 (owner rulings, the tiers in `scripts/ci-affected.mjs`):
 - A pull request into `bleeding` runs no e2e.
 - A push to `bleeding` runs the evolution path alone (upgrade, v2, evolve,
   v3) in the `notes e2e` job, on one stack.
+- A push to `bleeding` that touches peers also runs the federation e2e
+  (owner, 2026-12-07). Touching peers means a changed path under
+  `crates/` with `peer` in it, or under `examples/note-viewer/`
+  (`PEER_PATHS` in `scripts/ci-affected.mjs`). A change elsewhere that
+  breaks peers is still found on the release path.
 - The release path (pull request to `main`, nightly, by hand, `ci: full`)
   runs every group. `notes e2e (build)` builds the binaries once. Each
   group then runs in a job of its own, `notes e2e (<group>)`, beside a

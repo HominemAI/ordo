@@ -15,7 +15,9 @@ name: Federation end-to-end
 # Owner ruling 2026-12-02, which overrides the first point below: this
 # suite runs only on the release path (a pull request to `main`, nightly,
 # by hand, `ci: full`). A pull request into `bleeding` runs no e2e, and a
-# push to `bleeding` runs only the notes evolution path (e2e.yml). The
+# push to `bleeding` runs only the notes evolution path (e2e.yml), and this
+# suite when the push touches peers (owner, 2026-12-07; PEER_PATHS in
+# scripts/ci-affected.mjs). The
 # `changes` job says so in the skipped run's summary.
 #
 # When this runs (owner ruling, 2026-11-01), as ci.yml says in full:

@@ -1373,7 +1373,11 @@ async fn two_spaces_never_share_an_answer() {
     let mut tasks = Vec::new();
     for i in 0..8 {
         let v = viewer.clone();
-        let (space, color) = if i % 2 == 0 { (RED, "red") } else { (BLUE, "blue") };
+        let (space, color) = if i % 2 == 0 {
+            (RED, "red")
+        } else {
+            (BLUE, "blue")
+        };
         tasks.push(tokio::spawn(async move {
             let rows = v
                 .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(space))

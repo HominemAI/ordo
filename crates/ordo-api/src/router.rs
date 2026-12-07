@@ -1770,7 +1770,9 @@ pub fn parse_peer_spaces(text: &str) -> Result<std::collections::BTreeMap<String
             ));
         }
         if !well_formed_space(space) {
-            return Err(format!("`{space}` for peer `{peer}` is not a well-formed space id"));
+            return Err(format!(
+                "`{space}` for peer `{peer}` is not a well-formed space id"
+            ));
         }
         if out.insert(peer.to_string(), space.to_string()).is_some() {
             return Err(format!("peer `{peer}` is named twice"));
@@ -2689,7 +2691,9 @@ fn unknown_envelope_key(op: &OpSpec, key: &str) -> ApiError {
     ApiError::for_op(
         ErrorCode::UnknownParam,
         op,
-        format!("unknown envelope key `{key}` — envelope keys are $refine, $page, $space, $peerSpace"),
+        format!(
+            "unknown envelope key `{key}` — envelope keys are $refine, $page, $space, $peerSpace"
+        ),
     )
     .with_param(key.to_string())
 }

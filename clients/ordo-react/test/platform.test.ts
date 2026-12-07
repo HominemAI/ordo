@@ -181,7 +181,7 @@ describe('a guest’s client', () => {
     const feed = { space: 'spc_sharer', token: () => 'win-secret' };
     const guest = guestClient({ baseUrl: 'http://door.test', iface: iface(), feed });
     expect(JSON.stringify(guest)).not.toContain('win-secret');
-    expect(Object.keys(guest).sort()).toEqual(['iface', 'space']);
+    expect(Object.keys(guest).sort()).toEqual(['iface', 'peerSpaces', 'space']);
   });
 });
 

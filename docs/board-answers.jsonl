@@ -1942,3 +1942,8 @@
 {"seq": 1944, "item": "rule-9-the-database-error-loses", "ask": 3, "at": "2026-12-05", "status": "decided", "text": "Yes For Now", "source": "record", "read": true}
 {"seq": 1945, "item": "split-the-two-broad-files-in", "ask": 1, "at": "2026-12-05", "status": "decided", "text": "now.", "source": "record", "read": true}
 {"seq": 1946, "item": "ci-rounds-take-too-long", "ask": 0, "at": "2026-12-05", "status": "decided", "text": "Note this some where. (On: keep the full Rust run on every push to bleeding, wider than the 2026-12-02 ruling.)", "source": "record", "read": true}
+{"seq": 1947, "item": "federation-build-5-choices-from-steps", "ask": 33, "at": "2026-12-07T02:50:45Z", "status": "open", "text": "reconsider this question. A tenant cannot add a deployment... unless you mean something else. check glossary", "source": "page", "read": true}
+{"seq": 1948, "item": "federation-build-5-choices-from-steps", "ask": 34, "at": "2026-12-07T02:51:40Z", "status": "open", "text": "Elaborate for me please.", "source": "page", "read": true}
+{"seq": 1949, "item": "a-backfill-function-cannot-fill-a", "ask": 1, "at": "2026-12-07T02:53:37Z", "status": "open", "text": "Refuse, warn, offer alternatives.", "source": "page", "read": true}
+{"seq": 1950, "item": "a-backfill-function-cannot-fill-a", "ask": 0, "at": "2026-12-07T02:53:44Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1951, "item": "a-backfill-function-cannot-fill-a", "ask": 1, "at": "2026-12-06", "status": "decided", "text": "Refuse, warn, offer alternatives.", "source": "record", "read": true}

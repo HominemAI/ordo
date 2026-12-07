@@ -619,6 +619,15 @@ impl PeerDoor {
                 }
             }
             PeerKind::AsItself => {
+                // It answers about the person a call is made for, and a
+                // call as itself is made for nobody.
+                if consumer_grants::GRANTABLE_PLATFORM_OPS.contains(&op) {
+                    return refuse(
+                        "this op answers about the person a call is made for, and a call as \
+                         itself is made for nobody. Fix: call it on behalf of a signed-in person"
+                            .into(),
+                    );
+                }
                 if !grants
                     .iter()
                     .any(|g| g.as_itself && g.ops.iter().any(|o| o == op))

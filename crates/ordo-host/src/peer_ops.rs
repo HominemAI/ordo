@@ -231,13 +231,21 @@ impl PeerOps {
             .await
             .and_then(|a| serde_json::from_str(&a.artifact).ok())
             .unwrap_or(Value::Null);
-        let ops: Vec<Value> = doc["ops"]
+        let mut ops: Vec<Value> = doc["ops"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|o| o["op"].as_str().is_some_and(|n| open.contains(n)))
             .map(|o| json!({ "op": o["op"], "kind": o["kind"], "params": o["params"] }))
             .collect();
+        // A platform op a grant names (`std.person.tenants`) is in no
+        // program's document.
+        ops.extend(
+            crate::consumer_grants::GRANTABLE_PLATFORM_OPS
+                .iter()
+                .filter(|p| open.contains(*p))
+                .filter_map(|p| crate::consumer_grants::platform_op_shape(p)),
+        );
         Ok(json!({
             "consumer": consumer,
             "version": version,

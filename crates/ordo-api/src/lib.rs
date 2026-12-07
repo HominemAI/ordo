@@ -65,8 +65,9 @@ pub use public::{
 pub use refine::{RefineCond, RefineLimits, RefineOp, Refinement};
 pub use registry::{MapRegistry, RegistryHandle};
 pub use router::{
-    function_routes, method_for, router, router_with_blobs, well_formed_space, ApiState,
-    AGENT_PARAM, CHAIN_PARAM, FN_BODY_LIMIT, OP_BODY_LIMIT,
+    function_routes, method_for, parse_peer_spaces, router, router_with_blobs, well_formed_space,
+    ApiState, AGENT_PARAM, CHAIN_PARAM, FN_BODY_LIMIT, MAX_PEER_SPACES, OP_BODY_LIMIT,
+    PEER_SPACE_HEADER, PEER_SPACE_PARAM,
 };
 pub use spec::{
     AccessChecker, AccessDecision, BoundParams, Bounds, CallerKind, CostClass, DoorRefusal,

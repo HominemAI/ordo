@@ -182,6 +182,22 @@ impl FixtureExecutor {
             .unwrap_or_default()
     }
 
+    /// The space at each peer the call named ([`ordo_api::PEER_SPACE_PARAM`]),
+    /// checked for shape at the door. Passed to every peer read the op
+    /// makes; never a guard input, and the holder decides what it opens.
+    fn peer_spaces_of(bound: &BoundParams) -> ordo_exec::peer_reads::PeerSpaces {
+        bound
+            .0
+            .get(ordo_api::PEER_SPACE_PARAM)
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(p, s)| s.as_str().map(|s| (p.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn call_source(op: &OpSpec, bound: &BoundParams) -> Result<String, ExecError> {
         let mut args = Vec::new();
         for p in &op.params {
@@ -368,6 +384,7 @@ impl OpExecutor for FixtureExecutor {
             let caller = Self::caller_of(&bound)?;
             let agent = Self::agent_of(&bound);
             let chain = Self::chain_of(&bound);
+            let peer_spaces = Self::peer_spaces_of(&bound);
             let call = Self::call_source(op, &bound)?;
             // One read of the live program AND of the space binding, held
             // for the whole call: a swap landing mid-request must not move
@@ -440,6 +457,7 @@ impl OpExecutor for FixtureExecutor {
                                 ordo_exec::peer_reads::Peers {
                                     fetch: &**f,
                                     chain: &chain,
+                                    spaces: &peer_spaces,
                                 }
                             }),
                         )
@@ -489,6 +507,7 @@ impl OpExecutor for FixtureExecutor {
                             fetch: f.clone(),
                             caller: Some(caller.clone()),
                             chain: chain.clone(),
+                            spaces: peer_spaces.clone(),
                         }
                     });
                     let first = view

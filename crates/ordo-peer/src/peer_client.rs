@@ -23,8 +23,8 @@
 //! - Passes the call chain on: the chain of the call this deployment is
 //!   serving goes to the service as `ordo_chain`, which writes it into the
 //!   token under its signature (rule 9, the loop check).
-//! - Calls the holder's door: `GET /op/<read>` or `POST /op/<write>`, bound
-//!   to the holder's space, with that token.
+//! - Calls the holder's door: `GET /op/<read>` or `POST /op/<write>`, in
+//!   one of the holder's spaces, with that token.
 //!
 //! # Where it reaches
 //!
@@ -32,7 +32,9 @@
 //! [`ordo_signin::identity_keys`] keeps. A holder at `ORDO_PEER_<NAME>_URL`,
 //! where `<NAME>` is the `peer` block's nickname upper-cased; its handle at
 //! the identity service is `ORDO_PEER_<NAME>_DEPLOYMENT` (default the
-//! nickname) and the space a call is bound to is `ORDO_PEER_<NAME>_SPACE`.
+//! nickname). A call is made in the space the app named at that holder
+//! (`$peerSpace`, owner 2026-12-06), or else in `ORDO_PEER_<NAME>_SPACE`,
+//! the default. A call as itself reaches only the default.
 //! The address is a setting, never the file, so one file works in every
 //! environment. Plain `http://` reaches loopback only, unless
 //! `ORDO_PEER_PLAIN_HTTP=on`: the token would cross the wire in the clear.
@@ -210,7 +212,8 @@ pub fn deployment_env(peer: &str) -> String {
     format!("ORDO_PEER_{}_DEPLOYMENT", peer.to_ascii_uppercase())
 }
 
-/// `ORDO_PEER_<NAME>_SPACE`: the holder's space a call is bound to.
+/// `ORDO_PEER_<NAME>_SPACE`: the holder's space a call is made in when the
+/// app names none (`$peerSpace`), and the only one a call as itself reaches.
 pub fn space_env(peer: &str) -> String {
     format!("ORDO_PEER_{}_SPACE", peer.to_ascii_uppercase())
 }
@@ -508,7 +511,8 @@ pub struct Holder {
     pub peer: String,
     /// The holder's handle at the identity service.
     pub handle: String,
-    /// The space each call is bound to.
+    /// The space a call is made in: the default, `ORDO_PEER_<NAME>_SPACE`,
+    /// until a read for a person sets the one the app named.
     pub space: String,
     url: ServiceUrl,
 }
@@ -769,7 +773,8 @@ impl PeerClient {
         let space = set(&space_setting).ok_or_else(|| PeerClientError::Setting {
             setting: space_setting,
             why: format!(
-                "is unset, and every call to `peer {peer}` is bound to one of its spaces. Set it \
+                "is unset, and a call to `peer {peer}` that names none of its spaces is made in \
+                 this one. Set it \
                  to that deployment's own space (its ORDO_SPACE)"
             ),
         })?;

@@ -20,7 +20,11 @@ pub const CALLERS_OF: &str = "std.space.callersOf";
 /// learns of any call, and never the other tenants named in the answer.
 /// Every role may call it and it asks for no presence: it is the person's
 /// own information, and a password session may read it.
-pub const MY_TENANTS: &str = "std.person.tenants";
+///
+/// Another deployment calls it on behalf of a person when a grant names it
+/// (`ordo_peer::consumer_grants::GRANTABLE_PLATFORM_OPS`), which holds the
+/// one spelling of the name.
+pub const MY_TENANTS: &str = ordo_peer::consumer_grants::PERSON_TENANTS;
 
 /// Ops that answer about the caller and act on no space. The engine gives
 /// them to every role and does not put them behind step-up.

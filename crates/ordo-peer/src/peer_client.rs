@@ -344,7 +344,8 @@ impl fmt::Display for PeerClientError {
                 "the identity service did not take this deployment's consumer key ({message}). \
                  Fix: register it once with `std.peer.registerKey`, giving a token for an \
                  admin of `{handle}`, or have the service's admin run `ordo-identity-service \
-                 deployment consumer-key {handle} <key>`"
+                 deployment consumer-key {handle} <key>`, where `ordo peers key` prints \
+                 `<key>` (`ordo peers key --direct` when no host is up)"
             ),
             PeerClientError::TokenRefused { code, message } => {
                 write!(

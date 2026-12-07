@@ -2380,8 +2380,10 @@ async fn apply_once(flags: &Flags) -> Outcome {
 ///
 /// It does not register the consumer key: that takes a token for the
 /// deployment's admin, which `ordo apply --host` holds. An unregistered key
-/// is refused by the check, naming how to register it.
-async fn direct_peer_client(
+/// is refused by the check, naming how to register it. `ordo peers key
+/// --direct` prints the key from this same client, for the identity
+/// service's admin to register.
+pub(crate) async fn direct_peer_client(
     flags: &Flags,
     pool: &Pool,
 ) -> Result<std::sync::Arc<ordo_host::peer_client::PeerClient>, Outcome> {

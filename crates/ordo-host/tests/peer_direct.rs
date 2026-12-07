@@ -164,6 +164,12 @@ async fn a_direct_apply_is_checked_against_the_holder_as_through_the_door() {
         "{}",
         out.report
     );
+    assert!(
+        out.report
+            .contains("`ordo peers key --direct` when no host is up"),
+        "{}",
+        out.report
+    );
     assert!(stored(&pool).await.is_empty());
 
     register_custody_key(&ids, &pool).await;
@@ -202,6 +208,55 @@ async fn a_direct_apply_is_checked_against_the_holder_as_through_the_door() {
         ("viewer", "1.0.0")
     );
     assert_eq!(uses[0].ops, ["std.journal.list", "addEntry"]);
+}
+
+/// A deployment with no program and no admin yet: `ordo peers key
+/// --direct` prints the key and the identity service's admin command, the
+/// admin runs that command, and the first `--direct` apply then passes.
+/// A regression looks like a printed key the direct apply does not sign
+/// with, or a first apply of a consumer that the refusal's own steps
+/// cannot bring through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_direct_apply_passes_once_the_admin_registers_the_printed_key() {
+    let _g = SETTINGS.lock().await;
+    let ids = Ids::start("direct_first").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 84).await;
+    let holder = Holder::start("direct_first", &ids, &ada).await;
+    let (pg, pool) = consumer_db("first").await;
+    set_consumer_settings(&ids, &holder);
+
+    let db = pg.db.clone();
+    // On a thread of its own: the command runs its own runtime.
+    let out = tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || {
+            let args = ["key", "--db", &db, "--direct"].map(String::from);
+            ordo_cli::operator::run("peers", &args)
+        })
+        .join()
+        .expect("the command ran")
+    })
+    .await
+    .expect("joined");
+    assert_eq!(out.code, 0, "{}", out.report);
+    let line = out
+        .report
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("ordo-identity-service deployment consumer-key viewer "))
+        .unwrap_or_else(|| panic!("no admin command: {}", out.report))
+        .to_string();
+    let args: Vec<String> = line.split_whitespace().skip(1).map(String::from).collect();
+    let (code, said) = ordo_identity_service::commands::run(&ids.svc, &args, "test").await;
+    assert_eq!(code, 0, "{said}");
+
+    let calls = program_file(
+        "first",
+        &consumer_source("1.0.0", &["std.journal.list", "addEntry"]),
+    );
+    let out = ordo(&ids, "apply", vec![calls], &pg.db).await;
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert_eq!(stored(&pool).await, ["1.0.0"]);
+    assert_eq!(peer_ops::recorded(&holder.pool).await.unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

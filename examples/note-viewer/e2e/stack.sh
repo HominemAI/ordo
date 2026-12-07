@@ -26,8 +26,9 @@
 #      `viewer`. It reads notes v2 only through notes v2's door
 #      (ORDO_PEER_NOTES_URL); its role is granted nothing in `notes`. Its
 #      people sign in through the same service. Its consumer key is
-#      registered, and its use recorded at notes v2, by the first test
-#      project (tests/door), as a deployment owner does.
+#      printed by `ordo peers key --direct` and registered by the identity
+#      service's admin, so its first `--direct` apply passes notes v2's
+#      grant check and records its use there.
 #   6. The two pages, built with Vite and served by `vite preview`.
 #
 # Playwright starts this script (playwright.config.ts, `webServer`) and stops
@@ -258,6 +259,16 @@ last=$!
 pids="$pids $last"
 printf '%s\n' "$last" >> "$state/host-pids"
 wait_for "note_viewer" "$viewer_door/health/live" "$last"
+# note_viewer has a `peer notes` block, so its first `--direct` apply checks
+# notes v2's grant, signed with its consumer key. `--direct` registers no
+# key: the deployment owner prints it (`ordo peers key --direct`) and the
+# identity service's admin registers it, as a first deployment does.
+(viewer_env "$ordo" peers key --direct) >"$state/viewer-key.log" 2>&1 ||
+  { cat "$state/viewer-key.log" >&2; echo "stack: ordo peers key --direct failed" >&2; exit 1; }
+viewer_key=$(awk '$1 == "public" && $2 == "key" { print $3 }' "$state/viewer-key.log")
+[ -n "$viewer_key" ] || { cat "$state/viewer-key.log" >&2; echo "stack: no consumer key printed" >&2; exit 1; }
+(id_env "$idsvc" deployment consumer-key viewer "$viewer_key") >>"$state/register.log" 2>&1 ||
+  { cat "$state/register.log" >&2; echo "stack: the identity service did not take the viewer's key" >&2; exit 1; }
 (viewer_env "$ordo" apply "$repo/examples/note-viewer" --as fed-e2e --direct) >"$state/viewer-apply.log" 2>&1 ||
   { cat "$state/viewer-apply.log" >&2; echo "stack: ordo apply of note_viewer failed" >&2; exit 1; }
 admit viewer viewer

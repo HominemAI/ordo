@@ -1,6 +1,6 @@
 {
- "date": "2026-12-06",
- "text": "2026-12-06 G8 is merged (PR 189). Two pull requests wait for a merge: PR 191 builds asks 29 to 31 of [[federation-build-5-choices-from-steps]] (a consumer follows its holder's grants live; the use record is gone), and PR 190 holds the evolution sweep's tests. 3 asks wait on you: 33 and 34 there, and 1 on [[a-backfill-function-cannot-fill-a]].",
+ "date": "2026-12-07",
+ "text": "2026-12-07 Correction: G8 (PR 189) is merged but not proven. The federation e2e does not run on a push to bleeding, and run by hand it fails at its first step: [[federation-e2e-cannot-start-since-g8]], fix building, 1 ask. PR 190 is merged. PR 191 (asks 29 to 31) and PR 192 (ask 35) wait on that fix. See [[federation-build-5-choices-from-steps]].",
  "tiles": [
   [
    "4,060",
@@ -55,16 +55,16 @@
  ],
  "look": [
   {
+   "id": "federation-e2e-cannot-start-since-g8",
+   "why": "broken since G8; 1 ask"
+  },
+  {
    "id": "federation-build-5-choices-from-steps",
-   "why": "asks 33, 34 open; PR 191 to merge"
+   "why": "PRs 191, 192 held"
   },
   {
-   "id": "a-backfill-function-cannot-fill-a",
-   "why": "1 ask: build or keep refused"
-  },
-  {
-   "id": "versions-remainders-the-build-left-with",
-   "why": "built; PR 190 adds 2 tests"
+   "id": "federation-ordo-deployments-share-data-through",
+   "why": "G8 unproven"
   }
  ]
 }

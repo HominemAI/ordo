@@ -50,7 +50,7 @@ function viewerWithoutTags(): string {
     ['domain noteviewer @ 0.2.0', 'domain noteviewer @ 0.2.2'],
     ['  tags: json <- tags\n', ''],
     ['entries[id, title, body, tags, created]', 'entries[id, title, body, created]'],
-    ['  myNotes\n  publicNotes\n}', '  myNotes\n}'],
+    ['  myNotes\n  publicNotes\n  std.person.tenants\n}', '  myNotes\n  std.person.tenants\n}'],
     [/\nexternal published from notes\.publicNotes shared \{[^}]*\}\n/, '\n'],
     [/\nop publicNotes public =\n(  .*\n)+/, '\n'],
   ];

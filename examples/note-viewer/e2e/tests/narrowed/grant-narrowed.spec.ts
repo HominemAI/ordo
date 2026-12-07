@@ -50,7 +50,10 @@ function narrowed(): string {
     ['domain notes @ 0.3.3', 'domain notes @ 0.3.5'],
     ['  body:  text = ""\n', '  body:  text sealed\n'],
     ['op createNote($title: text, $body: text, $created: datetime) =', 'op createNote($title: text, $body: text, $tags: json, $created: datetime) ='],
-    ['grant note_viewer as itself {\n  myNotes\n}\n', 'grant note_viewer as itself {\n  oneNote\n}\n'],
+    [
+      'grant note_viewer as itself {\n  myNotes\n  std.person.tenants\n}\n',
+      'grant note_viewer as itself {\n  oneNote\n  std.person.tenants\n}\n',
+    ],
   ]) {
     expect(source, `the fixture still holds ${from}`).toContain(from);
     source = source.replace(from, to);

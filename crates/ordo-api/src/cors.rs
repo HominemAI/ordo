@@ -113,7 +113,8 @@ use axum::Router;
 const ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 
 /// Request headers an Ordo call may carry.
-const ALLOW_HEADERS: &str = "Authorization, Content-Type, Idempotency-Key, X-Ordo-Space, \
+const ALLOW_HEADERS: &str =
+    "Authorization, Content-Type, Idempotency-Key, X-Ordo-Space, X-Ordo-Peer-Space, \
      X-Ordo-Page, X-Ordo-Resume, X-Ordo-Version, X-Ordo-Human, Last-Event-ID";
 
 /// Response headers a page is allowed to read.
@@ -536,6 +537,26 @@ mod tests {
         assert!(!p.allows("http://x.example.com"));
         assert!(CorsPolicy::parse_with("http://*.example.com", true).is_err());
         assert!(CorsPolicy::parse_with("https://*.com", true).is_err());
+    }
+
+    /// A header the door reads that a preflight does not allow is one no
+    /// page can send: the browser refuses the call before the door sees
+    /// it. Found with `X-Ordo-Peer-Space` (G11) in the note-viewer e2e.
+    #[test]
+    fn every_addressing_header_the_door_reads_is_allowed() {
+        let allowed: Vec<String> = ALLOW_HEADERS
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        for h in [
+            crate::router::SPACE_HEADER,
+            crate::router::PEER_SPACE_HEADER,
+        ] {
+            assert!(
+                allowed.iter().any(|a| a == h),
+                "{h} is not in ALLOW_HEADERS"
+            );
+        }
     }
 
     #[test]

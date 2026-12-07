@@ -66,9 +66,11 @@ domain notes @ 0.3.3
 # note_viewer (examples/note-viewer) reads these notes through this
 # deployment's door. Without `tags` there is no public list to give it, so
 # only `myNotes` is granted, and a consumer that reads `tags` from it is
-# refused, naming the field.
+# refused, naming the field. `std.person.tenants` stays granted: the
+# viewer lists the person's spaces here.
 grant note_viewer as itself {
   myNotes
+  std.person.tenants
 }
 
 entity notes {

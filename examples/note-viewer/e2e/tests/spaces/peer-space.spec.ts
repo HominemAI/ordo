@@ -75,11 +75,10 @@ test('a person picks one of their spaces at notes v2, sees its notes, and is ref
       `SELECT principal FROM notes.members WHERE "$space" = 'system' AND "displayName" = '${name}'`,
     );
     expect(adaAtNotes, 'Ada is a member of notes v2').not.toBe('');
-    const someoneElse = sqlAs(
-      'notes_app',
-      `SELECT principal FROM notes.members WHERE "$space" = 'system' AND principal IS NOT NULL AND principal <> '${adaAtNotes}' LIMIT 1`,
-    );
-    expect(someoneElse, 'another member of notes v2').not.toBe('');
+    // Gray's owner is someone who is not Ada. Who they are does not matter
+    // here, only that Ada holds no seat in it. An owner id is a member id,
+    // so letters, digits, `_` and `-`.
+    const someoneElse = `usr_gray_${randomUUID().replaceAll('-', '')}`;
 
     const red = tenant(dev, `Red ${name}`, adaAtNotes);
     const blue = tenant(dev, `Blue ${name}`, adaAtNotes);

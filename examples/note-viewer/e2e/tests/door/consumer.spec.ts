@@ -67,7 +67,8 @@ test('the viewer’s key is registered, and its apply is checked against notes v
 
     const applied = dev.ordo('viewer', ['apply', viewerDir, ...door('viewer')]);
     expect(applied.code, `${applied.out}\n${applied.err}`).toBe(0);
-    expect(applied.out).toContain('peer        notes: 2 op(s) granted');
+    expect(applied.out).toContain('peer        notes: 3 op(s) granted');
+    expect(applied.out).toContain('std.person.tenants (read, grant note_viewer');
     // The holder records nothing; the viewer keeps what it serves (G10).
     expect(applied.out).toContain('peer        notes serves 0.');
   } finally {

@@ -849,6 +849,8 @@ impl FakeExecutor {
 
 struct Harness {
     app: Router,
+    /// The state behind `app`, for a test that mounts more routes on it.
+    state: ApiState,
     registry: Arc<RegistryHandle>,
     exec: Arc<FakeExecutor>,
     bus: Arc<MemoryBus>,
@@ -948,7 +950,8 @@ fn harness_full(
         public: Default::default(),
     };
     Harness {
-        app: router(state),
+        app: router(state.clone()),
+        state,
         registry,
         exec,
         bus,
@@ -4217,4 +4220,68 @@ async fn a_replay_with_another_peer_space_is_not_served_the_stored_answer() {
     assert_eq!(error_code(&body), "idempotency_mismatch", "{body}");
     let (_, headers, _) = send(&h.app, request("spc_red")).await;
     assert_eq!(headers.get("x-ordo-idempotent-replay").unwrap(), "true");
+}
+
+/// A function whose body calls `vendorSpend` as the caller, as `ctx.op`
+/// does, through the door bound to the call.
+struct CallsVendorSpend;
+
+impl ordo_api::functions::FunctionRunner for CallsVendorSpend {
+    fn spec(&self, name: &str) -> Option<OpSpec> {
+        (name == "spend").then(|| {
+            let mut s = add_note_spec();
+            s.name = "spend".into();
+            s.params.clear();
+            s
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        call: ordo_api::functions::FnInvocation,
+    ) -> BoxFuture<'a, Result<Value, ExecError>> {
+        Box::pin(async move {
+            let door = call.door.expect("a door for the caller");
+            let args = json!({ "from": "2026-01-01" }).as_object().unwrap().clone();
+            door.run(&vendor_spend_spec("vs-v1"), &args, &call.name)
+                .await
+                .map_err(|e| ExecError::internal(format!("{e:?}")))?;
+            Ok(Value::Null)
+        })
+    }
+}
+
+/// The space at a peer that a function call names reaches every op the
+/// function calls as the caller, the same value through the same door. It
+/// was accepted and dropped before (review of PR 192, finding 3), so
+/// `ctx.op` read the default space while the page asked for another.
+#[tokio::test]
+async fn a_function_call_carries_the_peer_space_to_the_ops_it_calls() {
+    let h = harness();
+    let app = ordo_api::function_routes(h.state.clone(), Arc::new(CallsVendorSpend));
+    let fn_call = |peers: Option<&str>| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/fn/spend")
+            .header("authorization", "Bearer tok-ok")
+            .header("x-ordo-space", SPACE)
+            .header("content-type", "application/json");
+        if let Some(p) = peers {
+            req = req.header(ordo_api::PEER_SPACE_HEADER, p);
+        }
+        req.body(Body::from("{}")).unwrap()
+    };
+    let (status, _, body) = send(&app, fn_call(Some("notes=spc_red"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        *h.exec.last_peer_space.lock().unwrap(),
+        Some(json!({ "notes": "spc_red" }))
+    );
+    let (status, _, body) = send(&app, fn_call(None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(*h.exec.last_peer_space.lock().unwrap(), None);
+    // The door's checks hold on /fn as on /op.
+    let (status, _, body) = send(&app, fn_call(Some("Notes=spc_red"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "$peerSpace");
 }

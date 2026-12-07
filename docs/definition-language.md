@@ -2685,15 +2685,27 @@ and its tenant spaces, and every peer read is made in one of them (owner,
   holder's one answer for a stranger (`peer_refused`, 403
   `access_denied`). This deployment adds the space and peer named and the
   fix.
-- A call made as this deployment itself (nobody signed in) reaches only
-  the default. Naming another is refused here, before the holder is asked.
-- Only the shape is checked here: a peer name (lowercase letters and
-  digits), a space id (letters, digits, `_`, `-`, at most 128), at most 16
-  peers. A malformed value, or a header and `$peerSpace` that disagree, is
-  `invalid_param`. A peer the op never reads is ignored.
+- A call with nobody signed in names no space. It is refused at the door
+  (`invalid_param` on `$peerSpace`), before the public cache.
+- A delegated call (an agent acting for a person) names no space either.
+  It reaches each peer's default space only.
+- A call made as this deployment itself reaches only the default. Naming
+  another is refused here, before the holder is asked.
+- A backend function's call carries it to every op the function calls as
+  the caller (`ctx.op`).
+- Checked here:
+  - the shape: a peer name (lowercase letters and digits), a space id
+    (letters, digits, `_`, `-`, at most 128), at most 16 peers;
+  - a header and `$peerSpace` that agree;
+  - a peer the program declares. An unknown peer is refused, listing the
+    peers the program declares.
+  Each refusal is `invalid_param`. A declared peer the op never reads is
+  ignored.
 - A person's spaces at the holder are its `std.person.tenants`: list it
   in the `peer` block, and the holder grants it by exact name (a pattern,
-  `*` included, never opens it). Read it with an external:
+  `*` included, never opens it, and a `!` line naming it does not either).
+  No sort or take is sent for it: the consumer reads it whole and sorts
+  and takes here. Read it with an external:
 
 ```
 peer notes {

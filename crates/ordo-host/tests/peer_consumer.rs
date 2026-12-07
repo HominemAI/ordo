@@ -310,6 +310,44 @@ async fn a_call_through_the_client_runs_as_itself_and_on_behalf_of_a_person() {
     );
 }
 
+/// `std.person.tenants` granted in an `as itself` grant is still shown on
+/// behalf of a person in the consumer's plan: the holder refuses it as
+/// itself whatever the grant says (`peer_door`). The plan said "as itself
+/// or on behalf" before (review of PR 192).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_shows_a_platform_op_on_behalf_of_a_person_only() {
+    let ids = Ids::start("platformplan").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 83).await;
+    let source = HOLDER.replace(
+        "grant note_viewer as itself {\n  std.journal.list\n",
+        "grant note_viewer as itself {\n  std.journal.list\n  std.person.tenants\n",
+    );
+    assert_ne!(source, HOLDER, "the grant was found");
+    let holder = Holder::start_with("platformplan", &ids, &ada, &source).await;
+    let viewer = Consumer::start("platformplan", "viewer", &ids, &holder).await;
+    register(&ids, &viewer).await;
+    let report = viewer
+        .apply(&consumer_source(
+            "1.0.0",
+            &["std.journal.list", "std.person.tenants"],
+        ))
+        .await
+        .expect("both are granted");
+    let notes = report["notes"].to_string();
+    assert!(
+        notes.contains(
+            "std.person.tenants (read, grant note_viewer as itself (on behalf of a person))"
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(
+            "std.journal.list (read, grant note_viewer as itself (as itself or on behalf))"
+        ),
+        "{notes}"
+    );
+}
+
 /// `grant provider ids` (step G6): every deployment the identity service
 /// vouches for, on behalf of a person, and never as itself.
 fn holder_with_provider() -> String {

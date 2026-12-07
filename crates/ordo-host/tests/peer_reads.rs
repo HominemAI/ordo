@@ -501,6 +501,12 @@ impl Holder {
     /// (`bob`, `mem_bob`) are members. 120 memos: `m001` to `m120`, Ada's
     /// but each 5th, which is Bob's; `rank` is the number mod 7.
     async fn start(name: &str, ids: &Ids, ada: &str, bob: &str) -> Holder {
+        Holder::start_seated(name, ids, ada, bob, 0).await
+    }
+
+    /// [`Holder::start`], with Ada given `seats` more viewer seats, in
+    /// spaces `spc_seat001` and on, before the door reads its members.
+    async fn start_seated(name: &str, ids: &Ids, ada: &str, bob: &str, seats: usize) -> Holder {
         let source = format!("{FIXTURE}\n{HOLDER}");
         let f = Arc::new(Fixture::from_source(&source, SEED).expect("the holder compiles"));
         let pg = Pg::scoped(&format!("ordo_peerr_holder_{name}"));
@@ -571,6 +577,16 @@ impl Holder {
              '{ada_here}', 'Ada', 'principal', 1, NULL, 'active', '2026-11-26')"
         ))
         .expect("Ada's guest seat");
+        if seats > 0 {
+            pg.exec(&format!(
+                "INSERT INTO members (\"$space\", id, principal, \"displayName\", kind, \
+                 \"memberCount\", role, status, joined) SELECT \
+                 'spc_seat' || lpad(g::text, 3, '0'), 'mem_seat' || g, '{ada_here}', 'Ada', \
+                 'principal', 1, 'viewer', 'active', '2026-11-26' \
+                 FROM generate_series(1, {seats}) g"
+            ))
+            .expect("Ada's extra seats");
+        }
         let mut rows = Vec::new();
         for i in 1..=120 {
             let owner = if i % 5 == 0 { "mem_bob" } else { "mem_ada" };
@@ -1468,4 +1484,51 @@ async fn the_person_lists_their_spaces_at_the_holder() {
     want.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(listed, want, "{rows:?}");
     assert_eq!(holder.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
+}
+
+/// More spaces than one page of the holder's (50) and than the op's
+/// `take 50`: the 50 listed are the first 50 of all 64 by `tenant`, never
+/// the first 50 the holder happened to send. No sort or take is sent for
+/// `std.person.tenants`, so the consumer reads every page of it and sorts
+/// and takes here (review of PR 192, finding 7).
+#[tokio::test(flavor = "multi_thread")]
+async fn more_spaces_than_a_page_are_listed_in_the_right_top_n() {
+    let ids = Ids::start("many").await;
+    let ada = ids.sign_up("viewer", "Ada", 91).await;
+    let bob = ids.sign_up("notes", "Bob", 92).await;
+    let holder = Holder::start_seated("many", &ids, &ada, &bob, 60).await;
+    let viewer = Consumer::start("many", &ids, &holder.address, &ada, &[]).await;
+    let rows = viewer
+        .read("notesSpaces", "mem_ann")
+        .await
+        .expect("Ada's spaces at notes");
+    let mut all: Vec<String> = [BLUE, LENT, RED, DEFAULT_SPACE]
+        .iter()
+        .map(|s| s.to_string())
+        .chain((1..=60).map(|i| format!("spc_seat{i:03}")))
+        .collect();
+    all.sort();
+    all.truncate(50);
+    assert_eq!(titles(&rows, "tenant"), all);
+}
+
+/// No read of a peer is ever followed live, so no live stream or sync
+/// re-read carries a peer space at all, and 2 subscribers naming
+/// different spaces cannot share one. Both `?live=1` and `POST
+/// /live/{stream}` refuse an op that is not live-capable
+/// (`ordo_api` router, `live_checks`), and the catalog marks every read
+/// that reaches an external not live-capable (`op_catalog`). This pins
+/// it for each op of the consumer that reads `notes` (review of PR 192,
+/// finding 10).
+#[tokio::test(flavor = "multi_thread")]
+async fn no_read_of_a_peer_is_followed_live() {
+    let (_ids, _holder, viewer) = stage("notlive").await;
+    for op in ["allEntries", "notesSpaces"] {
+        let spec = viewer
+            .specs
+            .iter()
+            .find(|s| s.name == op)
+            .unwrap_or_else(|| panic!("no op {op}"));
+        assert!(!spec.live_capable, "{op} reads a peer and is not live");
+    }
 }

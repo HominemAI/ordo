@@ -1330,6 +1330,7 @@ dependencies = [
  "ordo-fault",
  "ordo-identity",
  "ordo-schema",
+ "ordo-syntax",
  "serde",
  "serde_json",
  "sha2 0.10.9",

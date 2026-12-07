@@ -226,6 +226,7 @@ export class DescriptorClient {
       {
         baseUrl: this.#baseUrl,
         space: this.space,
+        peerSpaces: this.peerSpaces,
         token: () => this.#currentToken(),
         transport: (url, init, onRetry) =>
           this.#send(url, init, busyOnly(this.#busyRetry), onRetry),

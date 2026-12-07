@@ -198,6 +198,46 @@ impl FixtureExecutor {
             .unwrap_or_default()
     }
 
+    /// Every peer a call names a space at must be one the serving program
+    /// declares (a `peer` block or an external from it). A misspelt name
+    /// would otherwise read that peer's default space as if the space had
+    /// been honoured. The refusal lists the peers it does declare.
+    fn declared_peers(
+        schema: &ordo_schema::Schema,
+        spaces: &ordo_exec::peer_reads::PeerSpaces,
+    ) -> Result<(), ExecError> {
+        if spaces.is_empty() {
+            return Ok(());
+        }
+        let declared: Vec<String> = crate::peer_ops::calls_of(schema)
+            .into_iter()
+            .map(|u| u.name)
+            .collect();
+        let unknown: Vec<&String> = spaces.keys().filter(|p| !declared.contains(p)).collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let names = |v: Vec<&String>| {
+            v.iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let known = if declared.is_empty() {
+            "it declares none".to_string()
+        } else {
+            format!("it declares {}", names(declared.iter().collect()))
+        };
+        Err(ExecError::new(
+            ordo_api::ErrorCode::InvalidParam,
+            format!(
+                "`$peerSpace` names a space at {}, and this program reads no such peer: {known}. \
+                 Fix: name a peer the program declares, or drop that pair",
+                names(unknown)
+            ),
+        ))
+    }
+
     fn call_source(op: &OpSpec, bound: &BoundParams) -> Result<String, ExecError> {
         let mut args = Vec::new();
         for p in &op.params {
@@ -412,6 +452,7 @@ impl OpExecutor for FixtureExecutor {
             }
             .map_err(space_refusal)?;
             let view = &bound_space.view;
+            Self::declared_peers(&view.fixture.schema, &peer_spaces)?;
             match op.kind {
                 OpKind::Read => {
                     // The cursor's keys are text on the way out and back;

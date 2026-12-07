@@ -12,6 +12,7 @@ ordo-fault = { path = "../ordo-fault" }
 ordo-env = { path = "../ordo-env" }
 ordo-identity = { path = "../ordo-identity" }
 ordo-schema = { path = "../ordo-schema" }
+ordo-syntax = { path = "../ordo-syntax" }
 async-trait = "0.1.92"
 axum = "0.8"
 base64 = "0.22"

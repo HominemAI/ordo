@@ -13,6 +13,7 @@
  * this their own transport, so the wire shape is written once.
  */
 
+import { PEER_SPACE_HEADER, peerSpaceHeader, type PeerSpaces } from './peer-space.js';
 import type { OnRetry } from './busy.js';
 import { readBody, refusalOf } from './door.js';
 import { isJsonValue } from './json.js';
@@ -42,6 +43,11 @@ export interface FunctionResponse<R = JsonValue> {
 export interface FunctionSite {
   readonly baseUrl: string;
   readonly space: string;
+  /**
+   * The space at each peer (`withPeerSpace`). The door passes it to every
+   * op the function calls as the caller, so `ctx.op` reads the same spaces.
+   */
+  readonly peerSpaces?: PeerSpaces | undefined;
   readonly token: () => Promise<string | undefined>;
   readonly transport: (url: string, init: RequestInit, onRetry?: OnRetry) => Promise<Response>;
 }
@@ -81,6 +87,8 @@ export async function callFunction<R = JsonValue>(
     Accept: 'application/json',
     'Content-Type': 'application/json',
   };
+  const peers = peerSpaceHeader(site.peerSpaces);
+  if (peers) headers[PEER_SPACE_HEADER] = peers;
   const token = await site.token();
   if (token) headers['Authorization'] = `Bearer ${token}`;
   if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey;

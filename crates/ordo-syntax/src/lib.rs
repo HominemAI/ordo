@@ -35,8 +35,8 @@ pub use decl::{
     SecretDecl, SortKey, Source, SourceArg, Step, TakeCount, WriteStmt, DIVISION_SCALE,
 };
 pub use declparse::{
-    bare_money_sites, parse_pipeline, parse_program, parse_whole, AggShape, AGGREGATE_NAMES,
-    AGGREGATE_SHAPES,
+    bare_money_sites, is_peer_name, parse_pipeline, parse_program, parse_whole, AggShape,
+    AGGREGATE_NAMES, AGGREGATE_SHAPES,
 };
 pub use lexer::{lex, LexError};
 pub use parser::{

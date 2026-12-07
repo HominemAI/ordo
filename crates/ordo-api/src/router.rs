@@ -379,6 +379,11 @@ async fn run_function(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    // The replay fingerprint covers the peer spaces too, so a retry naming
+    // another space is not served the first one's answer. The function's
+    // own arguments do not carry them.
+    let mut keyed = bound.clone();
+    gate.bind_peer_spaces(&mut keyed);
     let slot = idem_key.clone().map(|key| {
         let replay_key = ReplayKey {
             space: space.clone(),
@@ -387,12 +392,12 @@ async fn run_function(
             key,
         };
         let fingerprint =
-            RequestFingerprint::compute(&space, &spec.name, &spec.version_hash, &bound, None, None);
+            RequestFingerprint::compute(&space, &spec.name, &spec.version_hash, &keyed, None, None);
         (replay_key, fingerprint)
     });
     if let Some((replay_key, fingerprint)) = &slot {
         let prior = prior_hash(state, &space, spec)
-            .map(|h| RequestFingerprint::compute(&space, &spec.name, &h, &bound, None, None));
+            .map(|h| RequestFingerprint::compute(&space, &spec.name, &h, &keyed, None, None));
         if let Some(outcome) = reserve_or_replay(
             state,
             spec,
@@ -414,6 +419,7 @@ async fn run_function(
             space.clone(),
             gate.principal.clone(),
         )
+        .with_peer_spaces(gate.peer_spaces.clone())
     });
     let call = crate::functions::FnInvocation {
         name: spec.name.clone(),
@@ -1500,6 +1506,7 @@ fn gate(
     // Checked after the access check, so a caller the door refuses learns
     // nothing from its shape.
     let peer_spaces = bind_peer_spaces(op, headers, envelope.peer_space_raw)?;
+    peer_spaces_allowed(op, &principal, agent.as_deref(), &peer_spaces)?;
     // 17n M2: the quota gate, **after** access and never before — a quota
     // refusal handed to a caller with no membership in the space would
     // disclose that the space exists and is busy, which is exactly what
@@ -1751,6 +1758,39 @@ fn bind_peer_spaces(
     }
 }
 
+/// Who may name a space at a peer: a person signed in, acting as
+/// themselves.
+///
+/// - With nobody signed in, every peer read is made as this deployment
+///   itself, which reaches only each peer's default space. Naming one is
+///   refused here, before the public cache is consulted, so a visitor can
+///   neither make a cache entry per value nor learn anything from the
+///   answer.
+/// - A delegated call reaches each peer's default space only (chosen,
+///   2026-12-06; the owner decides whether a delegation may carry a
+///   space). The holder's token names the person and not the agent, so
+///   the holder could not bound the agent to the spaces it was given.
+fn peer_spaces_allowed(
+    op: &OpSpec,
+    principal: &str,
+    agent: Option<&str>,
+    peer_spaces: &std::collections::BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+    if peer_spaces.is_empty() {
+        return Ok(());
+    }
+    let why = if principal == ANONYMOUS {
+        "nobody is signed in, so this call is made as this deployment itself and reaches \
+         only each peer's default space. Fix: sign in, or name no space in `$peerSpace`"
+    } else if agent.is_some() {
+        "a delegated call reaches each peer's default space only. Fix: name no space in \
+         `$peerSpace`, or make the call as the person"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::for_op(ErrorCode::InvalidParam, op, why).with_param(PEER_SPACE_PARAM))
+}
+
 /// Read `<peer>=<space>,…`. `Err` says what is wrong with it.
 pub fn parse_peer_spaces(text: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
     let mut out = std::collections::BTreeMap::new();
@@ -1759,11 +1799,7 @@ pub fn parse_peer_spaces(text: &str) -> Result<std::collections::BTreeMap<String
             return Err(format!("`{pair}` is not `<peer>=<space>`"));
         };
         let (peer, space) = (peer.trim(), space.trim());
-        let named = peer.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-            && peer
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-        if !named {
+        if !ordo_syntax::is_peer_name(peer) {
             return Err(format!(
                 "`{peer}` is not a peer name: a `peer` block's name is a lowercase letter, then \
                  lowercase letters and digits"
@@ -1958,8 +1994,9 @@ async fn public_call(
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let cursor = parse_cursor(state, &space, op, ANONYMOUS, gate.page_raw.take())?;
-    let mut bound = bind::bind_params(op, &gate.params)?;
-    gate.bind_peer_spaces(&mut bound);
+    // No peer space: a call with nobody signed in may not name one
+    // ([`peer_spaces_allowed`]), so the key never varies by it.
+    let bound = bind::bind_params(op, &gate.params)?;
 
     let public = &state.public;
     let key =

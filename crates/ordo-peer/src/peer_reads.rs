@@ -250,6 +250,10 @@ impl PeerFetch for DoorReads {
         } else {
             json!({})
         };
+        // With no refinement sent, nothing bounds the holder's answer to
+        // what this read needs, so every page is read: one page would be
+        // the holder's first rows, not the read's.
+        let whole = f.whole || !crate::consumer_grants::takes_refinement(&op);
         let mut rows: Vec<Map<String, Value>> = Vec::new();
         loop {
             let answer = self
@@ -266,7 +270,7 @@ impl PeerFetch for DoorReads {
             );
             let next = answer["next"].as_str().map(str::to_string);
             match next {
-                Some(n) if f.whole => {
+                Some(n) if whole => {
                     if rows.len() >= max {
                         return Err(PeerReadFail::refused(format!(
                             "this read takes more than {max} rows from `{op}` of peer `{}`, and \

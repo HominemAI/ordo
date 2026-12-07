@@ -52,6 +52,14 @@ describe('OrdoClient.callFunction', () => {
     expect(JSON.parse(String(req?.init.body))).toEqual({ text: 'milk, eggs' });
   });
 
+  it('sends the space at each peer, so the ops the function calls read it too', async () => {
+    const d = door([json(200, { result: null }), json(200, { result: null })]);
+    await client(d).callFunction('f', {});
+    expect((d.seen[0]?.init.headers as Record<string, string>)['X-Ordo-Peer-Space']).toBeUndefined();
+    await client(d).withPeerSpace('notes', 'spc_red').callFunction('f', {});
+    expect((d.seen[1]?.init.headers as Record<string, string>)['X-Ordo-Peer-Space']).toBe('notes=spc_red');
+  });
+
   it('sends an idempotency key only when given one, and reports a replay', async () => {
     const d = door([json(200, { result: 1 }, { 'X-Ordo-Idempotent-Replay': 'true' })]);
     const out = await client(d).callFunction('f', {}, { idempotencyKey: 'k-1' });

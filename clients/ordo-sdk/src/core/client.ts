@@ -286,6 +286,7 @@ export class OrdoClient {
       {
         baseUrl: this.#baseUrl,
         space: this.space,
+        peerSpaces: this.peerSpaces,
         token: async () =>
           this.#token === undefined ? undefined : typeof this.#token === 'function' ? await this.#token() : this.#token,
         transport: (url, init, onRetry) => this.#send(url, init, 'busy', onRetry),

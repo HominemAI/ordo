@@ -147,14 +147,16 @@ pub struct Refusal {
 /// Expand one grant against `ops`, the program's own op names. Every
 /// problem is returned, not only the first.
 pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> {
-    // A grantable platform op is in reach of a line that names it exactly
-    // ([`GRANTABLE_PLATFORM_OPS`]), and of no pattern unless one does.
+    // A grantable platform op is in reach of a line that grants it by its
+    // exact name ([`GRANTABLE_PLATFORM_OPS`]), and of no pattern unless one
+    // does. A `!` line naming it does not bring it in reach: otherwise
+    // `!std.person.tenants` then `*` would grant it through the pattern.
     let mut reach: Vec<String> = ops.to_vec();
     for p in GRANTABLE_PLATFORM_OPS {
         let named = g
             .lines
             .iter()
-            .any(|l| matches!(&l.pattern, GrantPattern::Op(n) if n == p));
+            .any(|l| !l.negated && matches!(&l.pattern, GrantPattern::Op(n) if n == p));
         if named && !reach.iter().any(|o| o == p) {
             reach.push(p.to_string());
         }
@@ -616,6 +618,35 @@ mod tests {
         "std.notes.list",
         "std.notesAccess.get",
     ];
+
+    /// A platform op is granted by a line naming it, never by a pattern:
+    /// not by `*`, and not by `*` after a `!` line naming it, which once
+    /// brought it in reach of the pattern (security review, PR 192).
+    #[test]
+    fn a_platform_op_is_granted_only_by_a_line_naming_it() {
+        let granted = |src: &str| -> Result<Vec<String>, Vec<Refusal>> {
+            expand(&grants(src)[0], &ops(OPS)).map(|x| x.grant.ops)
+        };
+        assert!(!granted("grant v {\n  *\n}\n")
+            .expect("expands")
+            .contains(&PERSON_TENANTS.to_string()));
+        let refused = granted("grant v {\n  !std.person.tenants\n  *\n}\n")
+            .expect_err("the `!` line takes nothing away");
+        assert!(
+            refused
+                .iter()
+                .any(|r| r.class == MATCHES_NOTHING && r.text.contains("std.person.tenants")),
+            "{refused:?}"
+        );
+        assert!(granted("grant v {\n  std.person.tenants\n}\n")
+            .expect("expands")
+            .contains(&PERSON_TENANTS.to_string()));
+        assert!(
+            !granted("grant v {\n  std.person.tenants\n  addNote\n  !std.person.tenants\n}\n")
+                .expect("expands")
+                .contains(&PERSON_TENANTS.to_string())
+        );
+    }
 
     #[test]
     fn last_match_wins_and_no_match_is_not_granted() {

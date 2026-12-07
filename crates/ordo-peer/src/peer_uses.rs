@@ -709,7 +709,11 @@ pub async fn check_uses(client: Option<&PeerClient>, uses: &[ordo_schema::PeerUs
                 .grants_of(op)
                 .iter()
                 .map(|g| {
-                    if g.as_itself {
+                    if crate::consumer_grants::GRANTABLE_PLATFORM_OPS.contains(&op.as_str()) {
+                        // The holder answers it for a person only, whatever
+                        // the grant says (`peer_door::decide`).
+                        format!("{} (on behalf of a person only)", g.header())
+                    } else if g.as_itself {
                         format!("{} (as itself or on behalf)", g.header())
                     } else {
                         format!("{} (on behalf of a person)", g.header())

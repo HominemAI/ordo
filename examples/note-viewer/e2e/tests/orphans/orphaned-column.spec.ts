@@ -13,8 +13,8 @@
  * - The public list calls `publicNotes`, which notes no longer has: the
  *   refusal names the op.
  *
- * The viewer stops reading `tags` (0.2.2), and the person's list shows
- * again. A regression looks like the viewer listing notes with frozen
+ * The viewer stops reading `tags` and calling `publicNotes` (0.2.2), as
+ * its apply's grant check asks, and the person's list shows again. A regression looks like the viewer listing notes with frozen
  * tags, or a refusal that does not name the field or the op.
  *
  * It changes notes' program for the whole stack, so it runs after `rename`.
@@ -38,19 +38,28 @@ function withoutTags(): string {
   return dir;
 }
 
-/** note_viewer at 0.2.2: `tags` no longer read. */
+/**
+ * note_viewer at 0.2.2: `tags` no longer read, and `publicNotes` no longer
+ * called. Its apply checks the `peer notes` block against notes' grant,
+ * which no longer opens `publicNotes` (owner, 2026-11-30, ask 28).
+ */
 function viewerWithoutTags(): string {
   const dir = mkdtempSync(join(tmpdir(), 'viewer-no-tags-'));
   let source = readFileSync(fileURLToPath(new URL('../../../viewer.ordo', import.meta.url)), 'utf8');
-  const swaps: [string, string][] = [
+  const swaps: [RegExp | string, string][] = [
     ['domain noteviewer @ 0.2.0', 'domain noteviewer @ 0.2.2'],
     ['  tags: json <- tags\n', ''],
     ['entries[id, title, body, tags, created]', 'entries[id, title, body, created]'],
+    ['  myNotes\n  publicNotes\n}', '  myNotes\n}'],
+    [/\nexternal published from notes\.publicNotes shared \{[^}]*\}\n/, '\n'],
+    [/\nop publicNotes public =\n(  .*\n)+/, '\n'],
   ];
   for (const [from, to] of swaps) {
-    expect(source, `viewer.ordo still holds ${from}`).toContain(from);
+    if (typeof from === 'string') expect(source, `viewer.ordo still holds ${from}`).toContain(from);
+    else expect(source, `viewer.ordo still holds ${from}`).toMatch(from);
     source = source.replace(from, to);
   }
+  expect(source).not.toContain('publicNotes\n');
   writeFileSync(join(dir, 'viewer.ordo'), source);
   return dir;
 }

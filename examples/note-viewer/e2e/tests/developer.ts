@@ -48,6 +48,11 @@ export async function developer(browser: Browser): Promise<Developer> {
   return { ordo: d.ordo, token: d.token, close: d.close };
 }
 
+/** `ordo-identity-service <args>`, as the service's own admin runs it. */
+export function identityCommand(args: readonly string[]): string {
+  return kit.identityCommand(args);
+}
+
 /** The door flags of a deployment command on notes or note_viewer: its own space. */
 export function door(app: App): string[] {
   const s = stack();

@@ -2609,7 +2609,9 @@ peer notes {
   After the overlap a call signed with the old key is refused. Every node of
   the deployment takes the new version up from the control database within
   15 seconds. `ordo peers key` shows the version and whether it is
-  registered.
+  registered. `ordo peers key --direct` shows the key before any host is
+  up, with the identity service command that registers it, for a first
+  `ordo apply --direct`.
 - Rotating the home space's blind-index key rotates the consumer key too,
   because the key is derived from it. The command that rotates the index key
   holds both index keys: it derives the new consumer key and registers it

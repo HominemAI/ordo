@@ -597,11 +597,24 @@ pub(super) fn backfill_step(
         ));
     };
     // A function fills a sealed field (owner ruling 2026-11-30, ask 4):
-    // the fill seals its answer under the row's space key. Every other
-    // fill of a sealed field, and any fill of a blind-indexed one, is not
-    // built.
+    // the fill seals its answer under the row's space key. A fill of a
+    // blind-indexed field stays refused (owner, 2026-12-06: "Refuse, warn,
+    // offer alternatives"): the digest column is `NOT NULL` and the chunk
+    // writes no digest. The ways round are `evolve::fix_for`'s, each proved
+    // by a test in `ordo-evolution/tests/backfill.rs`.
+    if f.indexed {
+        return Err(refuse(
+            "sealed_backfill_not_built",
+            format!(
+                "`{}.{field}` has a blind index (`sealed indexed`). A backfill fill cannot \
+                 write its digest yet, so the fill is refused rather than leave an index \
+                 that finds nothing",
+                e.name
+            ),
+        ));
+    }
     let by_function = matches!(fill.mapping, FillMapping::Function { .. });
-    if f.indexed || (f.sealed && !by_function) {
+    if f.sealed && !by_function {
         return Err(refuse(
             "sealed_backfill_not_built",
             format!(

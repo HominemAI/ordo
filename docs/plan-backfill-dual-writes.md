@@ -494,8 +494,23 @@ asks 2 to 4):
 - A sealed field in the input is `{"$sealed": n}`, its value held by the
   host (`FnCall::held`), and `ctx.sealed` takes it as it takes an op's
   sealed field. A function may now fill a sealed field: the fill seals the
-  answer under the row's space key at its row. A blind-indexed field is
-  still refused.
+  answer under the row's space key at its row. A fill of a blind-indexed
+  field stays refused (owner, 2026-12-06, "Refuse, warn, offer
+  alternatives"): the digest column is `NOT NULL` and a chunk writes no
+  digest. `ordo evolve` shows the refusal at the plan, before any row is
+  touched: `sealed_backfill_not_built`, the cause, and `Fix:` with the ways
+  round. Two ways round are proved by test (`backfill.rs`):
+  1. Add the field `sealed` without `indexed`, fill it by function in that
+     version, then add `indexed` in the next. The next step computes every
+     digest (B8) and an equality lookup finds each row
+     (`a_blind_index_added_in_the_next_version_covers_the_function_filled_rows`).
+  2. Add it open, fill it, make it `sealed` in the next version, then add
+     `indexed` in the one after
+     (`a_field_filled_open_then_sealed_then_indexed_is_found_by_lookup`).
+
+  Adding the field `sealed indexed` with no fill is no way round: a table
+  that holds rows refuses it, `blind_index_backfill_required`
+  (`an_optional_blind_indexed_field_on_a_table_with_rows_is_refused`).
 - Fixed: a verify failure now starts the walk over for every kind, so a
   row added behind the cursor with no dual writes is filled by a run
   again.
@@ -575,7 +590,8 @@ package"):
   reverse is one way); `backfill.rs`, `field_maps.rs` updated. Example:
   notes e2e `fill-fn` now runs as a move: Gil writes a note mid-move, the
   catch-up fills it, and `--close-soak` ends it.
-- Not built: a function filling a blind-indexed field (out of scope); a
+- Not built: a function filling a blind-indexed field (refused by ruling,
+  2026-12-06; the ways round are in §6); a
   function move on the deployment's own database; a rollback that runs
   reverse functions itself.
 

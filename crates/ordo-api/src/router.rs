@@ -2333,7 +2333,6 @@ async fn run_call(
     // the access decision like every other attribution (SH-17). Row guards
     // bind their caller slot from it; without this the executor would have
     // to re-derive a principal from caller-controlled input.
-    let mut bound = bound;
     gate.bind_caller(&mut bound);
     // The lease travels with the call so the executor can record the key's
     // completion in the same transaction as the effect (AA-004's third

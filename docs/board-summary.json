@@ -1,6 +1,6 @@
 {
- "date": "2026-12-06",
- "text": "2026-12-06 G8 is merged (PR 189): peers are read through the door only, and the shared-database path is gone. Federation steps G1 to G9 and G5b are all built; every e2e suite is green on bleeding after the merge. See [[federation-ordo-deployments-share-data-through]]. Next: 4 open asks on [[federation-build-5-choices-from-steps]]. One flaky CLI test is filed: [[cli-identity-test-races-on-table-create]].",
+ "date": "2026-12-07",
+ "text": "2026-12-07 Correction: G8 (PR 189) is merged but not proven. The federation e2e does not run on a push to bleeding, and run by hand it fails at its first step: [[federation-e2e-cannot-start-since-g8]], fix building, 1 ask. PR 190 is merged. PR 191 (asks 29 to 31) and PR 192 (ask 35) wait on that fix. See [[federation-build-5-choices-from-steps]].",
  "tiles": [
   [
    "4,060",
@@ -55,16 +55,16 @@
  ],
  "look": [
   {
+   "id": "federation-e2e-cannot-start-since-g8",
+   "why": "broken since G8; 1 ask"
+  },
+  {
    "id": "federation-build-5-choices-from-steps",
-   "why": "asks 24, 29 to 31: next"
+   "why": "PRs 191, 192 held"
   },
   {
    "id": "federation-ordo-deployments-share-data-through",
-   "why": "G8 merged, all steps built"
-  },
-  {
-   "id": "rule-9-the-database-error-loses",
-   "why": "3 asks, after evolution and federation"
+   "why": "G8 unproven"
   }
  ]
 }

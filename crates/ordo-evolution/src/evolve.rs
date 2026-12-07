@@ -907,7 +907,7 @@ fn triage_step(
                     change: r.change.to_string(),
                     class: r.class.to_string(),
                     why: r.why.clone(),
-                    fix: fix_for(&r.change, r.class),
+                    fix: fix_for(&r.change, r.class, &r.why),
                 })
                 .collect(),
         });
@@ -1454,8 +1454,20 @@ fn function_of(
 }
 
 /// What a developer does about a change a step cannot make.
-fn fix_for(c: &Change, class: &str) -> String {
+fn fix_for(c: &Change, class: &str, why: &str) -> String {
     match (c, class) {
+        // A fill of a blind-indexed field (owner, 2026-12-06). Each way is
+        // proved by `tests/backfill.rs`.
+        (_, "sealed_backfill_not_built") if why.contains("blind index") => "do one of: \
+             (1) add the field `sealed` without `indexed`, fill it by function in that \
+             version, then add `indexed` in the next version, which computes every digest; \
+             (2) add the field open, fill it, make it `sealed` in the next version, then \
+             add `indexed` in the one after. Adding it `sealed indexed` with no fill is \
+             refused on a table that holds rows (`blind_index_backfill_required`)"
+            .into(),
+        (_, "sealed_backfill_not_built") => "fill the field by expression in a version \
+             before the one that seals it, or fill it by function"
+            .into(),
         (Change::ChangePlaces { entity, field, .. }, _) => format!(
             "state it: `--places {entity}.{field}=rescale` or `--places {entity}.{field}=keep`"
         ),

@@ -1583,3 +1583,275 @@ async fn a_function_fills_a_sealed_field_and_the_fill_seals_it() {
         );
     }
 }
+
+// ── a function fills a blind-indexed field ──────────────────────────────
+
+/// v1 with `heading` sealed and blind-indexed, filled by a function.
+fn indexed_out_v2() -> String {
+    "domain notes @ 1.1.0\n\nentity note {\n  title: text\n  body: text?\n  \
+     heading: text sealed indexed\n}\n\nop allNotes unbounded =\n  note[title]\n\n\
+     function headline in notes {\n  call() -> json\n  code \"fn/headline.js\"\n}\n"
+        .into()
+}
+
+/// **A function's answer for a `sealed indexed` field is sealed and
+/// indexed by the fill.** The blind index is the one ordinary writes
+/// compute (`KeyProvider::blind_index`), so an equality lookup of a
+/// filled value finds its row, in its own space only.
+///
+/// Ignored: today the plan refuses any fill of a blind-indexed field
+/// (`sealed_backfill_not_built`, `schema_apply/steps.rs` the `f.indexed`
+/// test). Lifting it takes a design choice: the digest column is always
+/// `NOT NULL` (`ordo-schema/src/ddl.rs`), so the add-field step needs it
+/// nullable until the fill ends, the function chunk
+/// (`backfill.rs` `write_function_chunk`) must write the digest beside
+/// the sealed value in the same UPDATE through `index_of`'s computation,
+/// and verify, reset and `unique` need the B8 treatment.
+#[ignore = "a fill of a blind-indexed field is refused at plan time; see doc"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_fills_a_blind_indexed_field_and_a_lookup_finds_the_row() {
+    use ordo_crypto::KeyProvider;
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_indexed_out", &indexed_out_v2(), &choices).await;
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::TestProvider::new());
+    let script = Script::new(|c, _| {
+        Ok(json!({ "values": titles(c).iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    });
+    let mut ctx = with(script, quick(100));
+    ctx.keys = Some(keys.clone());
+    let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
+        .await
+        .expect("runs");
+    assert!(matches!(ran, StepRun::Ran { .. }), "{ran:?}");
+    for (space, i) in [("acme", 7), ("beta", 42)] {
+        let want = keys
+            .blind_index(
+                &ordo_crypto::SpaceId(space.into()),
+                "note",
+                "heading",
+                Some(format!("{} {i}", space.to_uppercase()).as_str()).into(),
+            )
+            .unwrap();
+        let hexed: String = want.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            one(
+                &tpg,
+                &format!(
+                    "SELECT id FROM note WHERE \"$space\" = '{space}' \
+                     AND \"heading$bidx\" = '\\x{hexed}'::bytea"
+                )
+            ),
+            format!("n{i:03}"),
+            "a lookup of the filled value finds its row"
+        );
+    }
+}
+
+/// **Today a fill of a blind-indexed field is refused by name**, at the
+/// plan, before any row is touched: the digest column would stay empty and
+/// an equality lookup would find nothing. A regression looks like the
+/// refusal gone with no digest written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_of_a_blind_indexed_field_is_refused_at_the_plan() {
+    let (_pg, pool) = empty("ordo_backfill_indexed_refused").await;
+    store(&pool, &v1()).await;
+    store(&pool, &indexed_out_v2()).await;
+    let err = evolve::render(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &fills("note.heading=fn headline", ""),
+    )
+    .await
+    .expect_err("a fill of a blind-indexed field");
+    let said = err.to_string();
+    assert!(said.contains("sealed_backfill_not_built"), "{said}");
+    // The cause, then each way round the tests above prove.
+    assert!(said.contains("has a blind index"), "{said}");
+    assert!(said.contains("cannot write its digest yet"), "{said}");
+    assert!(
+        said.contains("add the field `sealed` without `indexed`, fill it by function"),
+        "{said}"
+    );
+    assert!(
+        said.contains("then add `indexed` in the next version"),
+        "{said}"
+    );
+    assert!(
+        said.contains("add the field open, fill it, make it `sealed` in the next version"),
+        "{said}"
+    );
+    assert!(said.contains("Fix: do one of"), "{said}");
+}
+
+// ── the ways round a refused fill of a blind-indexed field ──────────────
+//
+// Owner, 2026-12-06: the fill stays refused ("Refuse, warn, offer
+// alternatives"). The refusal names only the ways round proved below.
+
+/// 1.2.0 of both ways round: `heading` is `sealed indexed`.
+fn indexed_later_v3() -> String {
+    "domain notes @ 1.2.0\n\nentity note {\n  title: text\n  body: text?\n  \
+     heading: text sealed indexed\n}\n\nop allNotes unbounded =\n  note[title]\n\n\
+     function headline in notes {\n  call() -> json\n  code \"fn/headline.js\"\n}\n"
+        .into()
+}
+
+/// 1.1.0 of the open way: `heading` added open and filled by a function.
+fn open_out_v2() -> String {
+    "domain notes @ 1.1.0\n\nentity note {\n  title: text\n  body: text?\n  \
+     heading: text\n}\n\nop allNotes unbounded =\n  note[title]\n\n\
+     function headline in notes {\n  call() -> json\n  code \"fn/headline.js\"\n}\n"
+        .into()
+}
+
+/// 1.2.0 of the open way: `heading` becomes sealed.
+fn open_then_sealed_v3() -> String {
+    "domain notes @ 1.2.0\n\nentity note {\n  title: text\n  body: text?\n  \
+     heading: text sealed\n}\n\nop allNotes unbounded =\n  note[title]\n\n\
+     function headline in notes {\n  call() -> json\n  code \"fn/headline.js\"\n}\n"
+        .into()
+}
+
+/// Plan `from` to `to` on the registry and run it to its end.
+async fn advance(
+    registry: &Pool,
+    tenant: &Pool,
+    from: &str,
+    to: &str,
+    ctx: &StepContext,
+    choices: &Choices,
+) {
+    let done = evolve::evolve(registry, from, to, choices, None, OWNER, 2)
+        .await
+        .unwrap_or_else(|e| panic!("{from} to {to} plans: {e}"));
+    for _ in 0..20 {
+        let ran = evolve::run_step_with(registry, tenant, "db", &done.plan, OWNER, ctx)
+            .await
+            .unwrap_or_else(|e| panic!("{from} to {to} runs: {e}"));
+        if matches!(ran, StepRun::Ran { .. }) {
+            return;
+        }
+    }
+    panic!("{from} to {to} did not finish");
+}
+
+/// An equality lookup by the digest an ordinary write computes finds each
+/// filled row, in its own space only, and no row lacks a digest.
+fn assert_lookup_finds_filled_rows(tpg: &Pg, keys: &Arc<dyn ordo_crypto::KeyProvider>) {
+    for (space, i) in [("acme", 7), ("beta", 42)] {
+        let want = keys
+            .blind_index(
+                &ordo_crypto::SpaceId(space.into()),
+                "note",
+                "heading",
+                Some(format!("{} {i}", space.to_uppercase()).as_str()).into(),
+            )
+            .unwrap();
+        let hexed: String = want.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            one(
+                tpg,
+                &format!(
+                    "SELECT id FROM note WHERE \"$space\" = '{space}' \
+                     AND \"heading$bidx\" = '\\x{hexed}'::bytea"
+                )
+            ),
+            format!("n{i:03}"),
+            "a lookup of the filled value finds its row"
+        );
+    }
+    assert_eq!(
+        one(
+            tpg,
+            "SELECT count(*) FROM note WHERE \"heading$bidx\" IS NULL"
+        ),
+        "0"
+    );
+}
+
+fn upper_script() -> Arc<Script> {
+    Script::new(|c, _| {
+        Ok(json!({ "values": titles(c).iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    })
+}
+
+/// **Way round 1: seal and fill first, add `indexed` in the next version.**
+/// 1.1.0 adds `heading: text sealed`, filled by a function. 1.2.0 adds
+/// `indexed` to the same field: the step computes every row's digest from
+/// its sealed value (B8), and an equality lookup then finds each row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blind_index_added_in_the_next_version_covers_the_function_filled_rows() {
+    use ordo_crypto::KeyProvider;
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, _plan) =
+        setup("ordo_backfill_way_sealed_first", &sealed_out_v2(), &choices).await;
+    store(&registry, &indexed_later_v3()).await;
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::TestProvider::new());
+    let mut ctx = with(upper_script(), quick(100));
+    ctx.keys = Some(keys.clone());
+    advance(&registry, &tenant, "1.0.0", "1.1.0", &ctx, &choices).await;
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM information_schema.columns WHERE table_name = 'note' \
+             AND column_name = 'heading$bidx'"
+        ),
+        "0",
+        "1.1.0 has no digest column"
+    );
+    advance(
+        &registry,
+        &tenant,
+        "1.1.0",
+        "1.2.0",
+        &ctx,
+        &Choices::default(),
+    )
+    .await;
+    assert_eq!(recorded(&tpg), "1.2.0");
+    assert_lookup_finds_filled_rows(&tpg, &keys);
+}
+
+/// **Way round 2: fill it open, seal it, then add `indexed`.** 1.1.0 adds
+/// `heading` open, filled by a function. 1.2.0 seals it (B7). 1.3.0 adds
+/// `indexed` (B8). The lookup finds each row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_filled_open_then_sealed_then_indexed_is_found_by_lookup() {
+    use ordo_crypto::KeyProvider;
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, _plan) =
+        setup("ordo_backfill_way_open_first", &open_out_v2(), &choices).await;
+    store(&registry, &open_then_sealed_v3()).await;
+    store(&registry, &indexed_later_v3().replace("@ 1.2.0", "@ 1.3.0")).await;
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::TestProvider::new());
+    let mut ctx = with(upper_script(), quick(100));
+    ctx.keys = Some(keys.clone());
+    advance(&registry, &tenant, "1.0.0", "1.1.0", &ctx, &choices).await;
+    let none = Choices::default();
+    advance(&registry, &tenant, "1.1.0", "1.2.0", &ctx, &none).await;
+    advance(&registry, &tenant, "1.2.0", "1.3.0", &ctx, &none).await;
+    assert_eq!(recorded(&tpg), "1.3.0");
+    assert_lookup_finds_filled_rows(&tpg, &keys);
+}
+
+/// **Not a way round: a new optional `sealed indexed` field on a table
+/// that holds rows, with no fill.** Its digest column is `NOT NULL` with
+/// no default, so the step is refused by name
+/// (`blind_index_backfill_required`, `schema_apply/triaging.rs`).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_optional_blind_indexed_field_on_a_table_with_rows_is_refused() {
+    let next = "domain notes @ 1.1.0\n\nentity note {\n  title: text\n  body: text?\n  \
+                heading: text? sealed indexed\n}\n\nop allNotes unbounded =\n  note[title]\n";
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_way_optional", next, &Choices::default()).await;
+    let err = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &settings(100, None))
+        .await
+        .expect_err("a digest column cannot land on rows");
+    assert!(
+        err.to_string().contains("blind_index_backfill_required"),
+        "{err}"
+    );
+    assert_eq!(recorded(&tpg), "1.0.0", "nothing ran");
+}

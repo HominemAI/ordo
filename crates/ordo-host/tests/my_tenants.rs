@@ -744,7 +744,10 @@ fn a_members_delegated_token_is_refused() {
             },
         );
         assert!(
-            matches!(door.check(&delegated, space, MY_TENANTS), AccessDecision::Deny),
+            matches!(
+                door.check(&delegated, space, MY_TENANTS),
+                AccessDecision::Deny
+            ),
             "{space}"
         );
     }

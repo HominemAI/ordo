@@ -1961,3 +1961,4 @@
 {"seq": 1963, "item": "federation-build-5-choices-from-steps", "ask": 36, "at": "2026-12-07", "status": "decided", "text": "yes document", "source": "record", "read": true}
 {"seq": 1964, "item": "federation-e2e-cannot-start-since-g8", "ask": 1, "at": "2026-12-07", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 1965, "item": "host-boot-test-no-answer-once", "ask": 1, "at": "2026-12-07", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 1966, "item": "federation-build-5-choices-from-steps", "ask": 37, "at": "2026-12-08T01:42:15Z", "status": "open", "text": "an app can call and request ops that exists in the deployment space... How did we do these before federation specifically?", "source": "page", "read": true}

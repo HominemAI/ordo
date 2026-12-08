@@ -18,7 +18,17 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { developer, door } from '../developer.js';
-import { joinNotes, list, person, refusal, signInToViewer, sqlAs, stack, unique } from '../support.js';
+import {
+  joinNotes,
+  list,
+  makeAccount,
+  person,
+  refusal,
+  signInToViewer,
+  sqlAs,
+  stack,
+  unique,
+} from '../support.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -121,6 +131,67 @@ test('a person picks one of their spaces at notes v2, sees its notes, and is ref
     await expect(page.getByText(inBlue)).toHaveCount(0);
   } finally {
     await ada.context.close();
+    await dev.close();
+  }
+});
+
+/**
+ * Owner, 2026-12-08 (board ask 37): notes v2's own space answers any
+ * signed-in person's `std.person.tenants`, seat or none. Tia signs up at
+ * note_viewer and never at notes v2, so she holds no seat in notes v2's own
+ * space. notes v2's developer makes a tenant she owns. note_viewer's picker
+ * then lists it, and she reads it; the own space's notes stay refused to
+ * her. A regression looks like the picker answering `peer_refused` for her,
+ * or an empty picker.
+ */
+test('a person with no seat in notes v2’s own space sees their tenant spaces in the picker', async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  const name = unique('Tia');
+  const tia = await person(browser);
+  const dev = await developer(browser);
+  try {
+    const page = tia.page;
+    await page.goto(stack().viewerPage);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await makeAccount(page, name);
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible({ timeout: 30_000 });
+    const spaces = page.getByRole('group', { name: 'Read your notes in' });
+    // Her first page asked notes v2 for her spaces, which made her a
+    // person there with no seat: an empty list, not a refusal.
+    await expect(spaces).toBeVisible({ timeout: 30_000 });
+    await expect(spaces.getByRole('radio')).toHaveCount(0);
+    expect(
+      sqlAs('notes_app', `SELECT count(*) FROM notes.members WHERE "displayName" = '${name}'`),
+      'no seat at notes v2',
+    ).toBe('0');
+
+    // Her person at notes v2, found by the sign-in both deployments know.
+    const atViewer = sqlAs(
+      'viewer_app',
+      `SELECT a.authenticator FROM viewer."$authenticator" a JOIN viewer.members m ON m.principal = a.principal
+        WHERE m."$space" = 'system' AND m."displayName" = '${name}'`,
+    );
+    expect(atViewer, 'Tia signed in at note_viewer').toMatch(/^oidc:/);
+    const atNotes = sqlAs('notes_app', `SELECT principal FROM notes."$authenticator" WHERE authenticator = '${atViewer}'`);
+    expect(atNotes, 'notes v2 knows Tia from the call made for her').not.toBe('');
+    const teal = tenant(dev, `Teal ${name}`, atNotes);
+
+    await page.reload();
+    await expect(spaces.getByRole('radio')).toHaveCount(1, { timeout: 30_000 });
+    const mine = spaces.getByRole('radio', { name: new RegExp(`^Teal ${name} \\(owner\\)`) });
+    await expect(mine).toBeVisible();
+    await expect(page.getByRole('radio', { name: /notes v2’s own space/ })).toHaveCount(0);
+
+    // The own space's notes are still not hers.
+    await expect(refusal(page, 'Your notes')).toContainText('peer_refused');
+
+    await mine.check();
+    expect(new URL(page.url()).searchParams.get('notesSpace')).toBe(teal);
+    await expect(page.getByText('You have no notes in notes v2 yet.')).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await tia.context.close();
     await dev.close();
   }
 });

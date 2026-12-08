@@ -15,7 +15,9 @@ pub const CALLERS_OF: &str = "std.space.callersOf";
 /// route beside it would need its own copy of each, in `auth.rs` or
 /// `serve.rs`. The op takes no parameter, so nothing can name another
 /// person: the principal is the one the door proved. It runs in any tenant
-/// the caller belongs to and the answer is about none of them in particular;
+/// the caller belongs to, and in the deployment's own space for any
+/// signed-in person, seat or none (owner, 2026-12-08, ask 37). The answer
+/// is about none of them in particular;
 /// the tenant it ran in learns only that the person called an op, as it
 /// learns of any call, and never the other tenants named in the answer.
 /// Every role may call it and it asks for no presence: it is the person's

@@ -472,42 +472,35 @@ impl PlatformOps {
     /// is no parameter, so no other person can be asked about. Read from the
     /// engine the door decides with, so a suspended or removed membership is
     /// as fresh here as it is at the door.
+    ///
+    /// In the deployment's own space the door also lets in a person with no
+    /// seat there (ask 37). `caller` is then their principal id, and the
+    /// engine opened the call only if no member here holds that string as
+    /// a member id, so [`person`] cannot read it as somebody else.
     async fn my_tenants(&self, space: &str, caller: &str) -> Result<ExecResult, ExecError> {
         let engine = self.engine();
         let person = person(&engine, space, caller);
         let mut rows = Vec::new();
-        for (member_of, role, status) in engine.spaces_of(&person) {
-            // A tenant's name is the creator's label and lives in the
-            // control database. A deployment wired without it, and a space
-            // the deployment did not mint (its own home), answer null.
-            let tenant = match &self.tenants {
-                Some(t) => crate::tenants::lookup(&t.pool, &member_of.0)
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            let role = match role {
-                Some(ordo_identity::principal::Role::Owner) => Some("owner"),
-                Some(ordo_identity::principal::Role::Manager) => Some("manager"),
-                Some(ordo_identity::principal::Role::Editor) => Some("editor"),
-                Some(ordo_identity::principal::Role::Viewer) => Some("viewer"),
-                // A guest seat: no role (`plan-sharing.md` §3.1, G6).
-                None => None,
-            };
-            let status = match status {
+        // The seats and their roles are read where `GET /auth/spaces` reads
+        // them. A tenant's name is the creator's label in the control
+        // database; a deployment wired without it, and a space the
+        // deployment did not mint (its own home), answer null. A guest
+        // seat has a null role (`plan-sharing.md` §3.1, G6).
+        let pool = self.tenants.as_ref().map(|t| &t.pool);
+        for seat in crate::auth::tenant_lister::seats(&engine, pool, &person).await {
+            let status = match seat.status {
                 ordo_identity::principal::MembershipStatus::Active => "active",
                 ordo_identity::principal::MembershipStatus::Suspended => "suspended",
             };
             let mut row = json!({
-                "space": member_of.0,
-                "name": tenant.as_ref().map(|t| t.name.clone()),
-                "role": role,
+                "space": seat.space,
+                "name": seat.tenant.as_ref().map(|t| t.name.clone()),
+                "role": seat.role,
                 "status": status,
             });
             // 27ar: whether the tenant itself is paused, and how. The layer
             // outside a paused tenant is where a person learns it.
-            crate::pause::list_state(&mut row, tenant.as_ref());
+            crate::pause::list_state(&mut row, seat.tenant.as_ref());
             rows.push(row);
         }
         Ok(ExecResult {
@@ -604,8 +597,8 @@ impl PlatformOps {
 }
 
 /// The person behind `caller`, the member id the door proved in `space`. A
-/// caller with no membership there (a capability token) is the person as it
-/// arrived.
+/// caller with no membership there (a capability token, or a person the
+/// own space's opening let in) is the person as it arrived.
 fn person(engine: &AccessEngine, space: &str, caller: &str) -> PrincipalId {
     engine
         .principal_of_member(&SpaceId(space.to_string()), caller)

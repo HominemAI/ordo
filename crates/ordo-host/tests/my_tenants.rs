@@ -266,3 +266,365 @@ async fn a_guest_seat_is_listed_with_no_role_and_a_member_is_not_listed_as_a_gue
     assert_eq!(out.rows.len(), 1);
     assert_eq!(out.rows[0]["role"], "owner");
 }
+
+// ───── the deployment's own space answers any signed-in person (ask 37) ─────
+//
+// Owner, 2026-12-08: in the own space the op answers any signed-in person,
+// seat or none, with their own seats. A regression looks like a person
+// whose seats are all in tenants refused at home, a stranger answered in a
+// tenant, an agent or a window answered, or a caller read as somebody
+// else's member.
+
+/// The deployment's own space.
+const HOME: &str = "spc_home";
+
+/// Bo owns the home. Ty holds seats in A and B and none at home. Gus is a
+/// guest at home. Sue is suspended at home. Hal's member id at home is
+/// `usr_ty`, Ty's principal id: the collision the opening refuses.
+fn home_members() -> Vec<Vec<Option<String>>> {
+    vec![
+        row(HOME, "mem_home_bo", "owner", "active", "usr_bo"),
+        row("spc_a", "mem_a_ty", "editor", "active", "usr_ty"),
+        row("spc_b", "mem_b_ty", "viewer", "suspended", "usr_ty"),
+        vec![
+            Some(HOME.to_string()),
+            Some("mem_home_gus".to_string()),
+            None,
+            Some("active".to_string()),
+            Some("usr_gus".to_string()),
+        ],
+        row("spc_a", "mem_a_gus", "viewer", "active", "usr_gus"),
+        row(HOME, "mem_home_sue", "viewer", "suspended", "usr_sue"),
+        row("spc_c", "mem_c_sue", "owner", "active", "usr_sue"),
+    ]
+}
+
+fn home_engine(rows: &[Vec<Option<String>>]) -> ordo_identity::AccessEngine {
+    let f = Fixture::from_source(PROGRAM, "").expect("the program compiles");
+    ordo_host::engine_from_members(&f, rows).expect("the engine builds")
+}
+
+/// A door over `rows` that knows `HOME` is the deployment's own space,
+/// and the op over the same engine.
+fn home_door(rows: &[Vec<Option<String>>]) -> (Arc<IdentityAccess>, Arc<PlatformOps>) {
+    let engine = Arc::new(home_engine(rows));
+    let door = Arc::new(
+        IdentityAccess::sharing(
+            engine.clone(),
+            TokenKey::from_secret(SECRET),
+            Box::new(|| NOW),
+            Arc::new(ordo_host::metrics::Metrics::new()),
+        )
+        .with_console_home(HOME),
+    );
+    let ops = Arc::new(PlatformOps::new(
+        engine,
+        Arc::new(NoGrants),
+        Arc::new(|| NOW),
+    ));
+    (door, ops)
+}
+
+fn spec() -> ordo_api::OpSpec {
+    platform_ops::specs()
+        .into_iter()
+        .find(|s| s.name == MY_TENANTS)
+        .expect("the op is defined")
+}
+
+/// Through the door, then the op as the door named the caller: the rows'
+/// `(space, role, status)`, or `None` when the door refused.
+async fn listed_through(
+    door: &IdentityAccess,
+    ops: &PlatformOps,
+    token: &str,
+    space: &str,
+) -> Option<Vec<(String, Option<String>, String)>> {
+    let AccessDecision::Allow { principal, .. } = door.check(token, space, MY_TENANTS) else {
+        return None;
+    };
+    let out = ops
+        .execute(&spec(), space, &BoundParams::default(), &principal)
+        .await
+        .expect("it answers");
+    Some(
+        out.rows
+            .iter()
+            .map(|r| {
+                (
+                    r["space"].as_str().unwrap().to_string(),
+                    r["role"].as_str().map(str::to_string),
+                    r["status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Ty has no seat at home and lists her own seats there, the suspended
+/// one with its status, and only hers.
+#[tokio::test]
+async fn a_person_with_seats_only_in_tenants_lists_them_in_the_own_space() {
+    let (door, ops) = home_door(&home_members());
+    let rows = listed_through(&door, &ops, &token("usr_ty", false), HOME)
+        .await
+        .expect("answered at home");
+    assert_eq!(
+        rows,
+        vec![
+            ("spc_a".into(), Some("editor".into()), "active".into()),
+            ("spc_b".into(), Some("viewer".into()), "suspended".into()),
+        ]
+    );
+}
+
+/// The opening is the own space's alone: Ty is still refused in a tenant
+/// she is not in.
+#[test]
+fn a_person_is_still_refused_in_a_tenant_they_are_not_in() {
+    let (door, _) = home_door(&home_members());
+    assert!(!allowed(&door, "usr_ty", false, "spc_c", MY_TENANTS));
+    assert!(allowed(&door, "usr_ty", false, "spc_a", MY_TENANTS));
+    // Nor does the opening reach any other op at home.
+    assert!(!allowed(&door, "usr_ty", false, HOME, "listNotes"));
+}
+
+/// A guest seat at home is answered; a suspended home seat is refused, as
+/// it is for every op, because a suspension is somebody's act.
+#[tokio::test]
+async fn a_guest_at_home_is_answered_and_a_suspended_home_seat_is_refused() {
+    let (door, ops) = home_door(&home_members());
+    let gus = listed_through(&door, &ops, &token("usr_gus", false), HOME)
+        .await
+        .expect("a guest is answered");
+    assert_eq!(
+        gus,
+        vec![
+            ("spc_a".into(), Some("viewer".into()), "active".into()),
+            (HOME.into(), None, "active".into()),
+        ]
+    );
+    assert!(
+        listed_through(&door, &ops, &token("usr_sue", false), HOME)
+            .await
+            .is_none(),
+        "suspended at home"
+    );
+    assert!(allowed(&door, "usr_sue", false, "spc_c", MY_TENANTS));
+}
+
+/// Nobody's seats anywhere: an empty list, not a refusal.
+#[tokio::test]
+async fn a_person_with_no_seats_anywhere_gets_an_empty_list() {
+    let (door, ops) = home_door(&home_members());
+    let rows = listed_through(&door, &ops, &token("usr_nobody", false), HOME)
+        .await
+        .expect("answered");
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// A door that does not know its own space opens nothing.
+#[test]
+fn without_the_own_space_named_nothing_is_opened() {
+    let d = IdentityAccess::new(
+        home_engine(&home_members()),
+        TokenKey::from_secret(SECRET),
+        Box::new(|| NOW),
+        Arc::new(ordo_host::metrics::Metrics::new()),
+    );
+    assert!(!allowed(&d, "usr_ty", false, HOME, MY_TENANTS));
+}
+
+/// A capability token and a delegated token are not the person asking
+/// (owner, 2026-10-25): neither is answered through the opening. The
+/// grant here lists another op; a grant that lists this one is the grant's
+/// own reach, unchanged ([`a_members_capability_token_reaches_it_as_before`]).
+#[test]
+fn capability_and_delegated_tokens_are_not_answered_at_home() {
+    let (door, _) = home_door(&home_members());
+    let grant = door
+        .engine
+        .grant_for(
+            GrantId("gr_list".into()),
+            &SpaceId(HOME.into()),
+            ["listNotes".to_string()].into_iter().collect(),
+            Timestamp(NOW + 3_600),
+        )
+        .expect("the op is deployed");
+    let mint = |capability, delegation| {
+        ordo_identity::mint(
+            &TokenKey::from_secret(SECRET),
+            &TokenSpec {
+                principal: PrincipalId("usr_ty".into()),
+                expires: Timestamp(NOW + 3_600),
+                client: None,
+                user_presence_at: None,
+                capability,
+                delegation,
+                session: None,
+            },
+        )
+    };
+    let cap = mint(Some(grant), None);
+    assert!(matches!(
+        door.check(&cap, HOME, MY_TENANTS),
+        AccessDecision::Deny
+    ));
+    let delegated = mint(
+        None,
+        Some(ordo_identity::delegation::DelegationClaim {
+            id: ordo_identity::principal::DelegationId("dlg_1".into()),
+            space: SpaceId(HOME.into()),
+            delegator: PrincipalId("usr_bo".into()),
+            expires: Timestamp(NOW + 3_600),
+        }),
+    );
+    assert!(matches!(
+        door.check(&delegated, HOME, MY_TENANTS),
+        AccessDecision::Deny
+    ));
+}
+
+/// **What a capability token reaches, unchanged.** A grant that lists the
+/// op opens it in the grant's space, as before ask 37: the op is never
+/// closed to grants or delegations (`grant_person_scoped` skips the
+/// platform op guards), where `GET /auth/spaces` refuses both. Pinned so a
+/// change either way is a decision someone makes.
+#[test]
+fn a_members_capability_token_reaches_it_as_before() {
+    let (door, _) = home_door(&home_members());
+    let grant = door
+        .engine
+        .grant_for(
+            GrantId("gr_list".into()),
+            &SpaceId("spc_a".into()),
+            [MY_TENANTS.to_string()].into_iter().collect(),
+            Timestamp(NOW + 3_600),
+        )
+        .expect("the op is deployed");
+    let cap = ordo_identity::mint(
+        &TokenKey::from_secret(SECRET),
+        &TokenSpec {
+            principal: PrincipalId("usr_ty".into()),
+            expires: Timestamp(NOW + 3_600),
+            client: None,
+            user_presence_at: None,
+            capability: Some(grant),
+            delegation: None,
+            session: None,
+        },
+    );
+    assert!(matches!(
+        door.check(&cap, "spc_a", MY_TENANTS),
+        AccessDecision::Allow { .. }
+    ));
+}
+
+/// **Caller identity** (condition 5). The door hands the op a member id,
+/// or the principal id of a person with no seat. Hal's member id at home is
+/// `usr_ty`, so Ty's principal id would be read as Hal: the opening refuses
+/// that call rather than answer Hal's seats to Ty. Without the collision
+/// she is answered with her own seats and nothing of Hal's.
+#[tokio::test]
+async fn a_person_without_a_seat_is_never_read_as_another_member() {
+    let mut rows = home_members();
+    rows.push(row(HOME, "usr_ty", "viewer", "active", "usr_hal"));
+    rows.push(row("spc_d", "mem_d_hal", "owner", "active", "usr_hal"));
+    let (door, ops) = home_door(&rows);
+    assert!(
+        listed_through(&door, &ops, &token("usr_ty", false), HOME)
+            .await
+            .is_none(),
+        "refused, never answered with Hal's seats"
+    );
+    let (door, ops) = home_door(&home_members());
+    let ty = listed_through(&door, &ops, &token("usr_ty", false), HOME)
+        .await
+        .expect("answered");
+    assert!(ty.iter().all(|(s, _, _)| s != "spc_d"), "{ty:?}");
+}
+
+// ───────────────────────── the quota (ask 38) ─────────────────────────
+
+/// Every space over its quota.
+struct Exceeded;
+
+impl ordo_api::QuotaGate for Exceeded {
+    fn check(&self, _: &str, _: &ordo_api::OpSpec) -> ordo_api::QuotaDecision {
+        ordo_api::QuotaDecision::Exceeded {
+            quantity: "requests",
+            used: 10,
+            limit: 1,
+            grace: 0,
+        }
+    }
+}
+
+/// Runs nothing: every op here is a platform op.
+struct Nothing;
+
+impl ordo_api::OpExecutor for Nothing {
+    fn execute<'a>(
+        &'a self,
+        op: &'a ordo_api::OpSpec,
+        _: &'a str,
+        _: BoundParams,
+        _: Option<ordo_api::Refinement>,
+        _: Option<ordo_api::PageCursor>,
+        _: Option<ordo_api::ReplayLease>,
+    ) -> futures::future::BoxFuture<'a, Result<ordo_api::ExecOutcome, ordo_api::ExecError>> {
+        Box::pin(async move { Err(ordo_api::ExecError::internal(format!("{} ran", op.name))) })
+    }
+}
+
+/// `GET /op/std.person.tenants` through the router, bound to `space`.
+async fn call(door: Arc<IdentityAccess>, ops: Arc<PlatformOps>, who: &str, space: &str) -> u16 {
+    use tower::ServiceExt;
+    let state = ordo_api::ApiState {
+        registry: Arc::new(ordo_api::RegistryHandle::new(Arc::new(
+            ordo_api::MapRegistry::new(platform_ops::specs()).expect("the specs register"),
+        ))),
+        executor: Arc::new(platform_ops::PlatformExecutor::new(Arc::new(Nothing), ops)),
+        access: door,
+        quota: Arc::new(Exceeded),
+        bus: Arc::new(ordo_api::MemoryBus::new()),
+        replay: Arc::new(ordo_api::MemoryReplayCache::new()),
+        attest: Arc::new(ordo_api::attest::NoAttestation),
+        page_key: ordo_api::PageKey::from_secret(b"my-tenants"),
+        sync: Default::default(),
+        live_streams: Default::default(),
+        refine_limits: Default::default(),
+        public: Default::default(),
+    };
+    let res = ordo_api::router(state)
+        .oneshot(
+            axum::http::Request::get(format!("/op/{MY_TENANTS}"))
+                .header("x-ordo-space", space)
+                .header("authorization", format!("Bearer {}", token(who, false)))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    res.status().as_u16()
+}
+
+/// A call answered through the opening is spared the own space's quota
+/// gate (`OPENING_SPARES_QUOTA`, ask 38). A member of the home, answered
+/// by their role, still meets it, and so does a call in a tenant. With the
+/// switch off, the opening's call meets the gate like any other.
+#[tokio::test]
+async fn a_call_through_the_opening_is_spared_the_own_spaces_quota() {
+    let opened = if ordo_host::OPENING_SPARES_QUOTA {
+        200
+    } else {
+        429
+    };
+    let (door, ops) = home_door(&home_members());
+    assert_eq!(
+        call(door.clone(), ops.clone(), "usr_ty", HOME).await,
+        opened
+    );
+    assert_eq!(call(door.clone(), ops.clone(), "usr_bo", HOME).await, 429);
+    assert_eq!(call(door, ops, "usr_ty", "spc_a").await, 429);
+}

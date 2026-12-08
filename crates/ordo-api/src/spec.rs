@@ -1070,6 +1070,15 @@ pub trait AccessChecker: Send + Sync {
         Vec::new()
     }
 
+    /// Asked only after [`Self::check`] allowed the call: is it spared the
+    /// space's quota gate? A deployment answers yes for a call it answered
+    /// for a person with no seat in its own space, which is not that
+    /// space's traffic (board ask 38). The default is `false`: every call
+    /// meets the gate.
+    fn spares_quota(&self, _token: &str, _space: &str, _op: &str) -> bool {
+        false
+    }
+
     /// Asked only after [`Self::check`] allowed `principal` to call `op`:
     /// does the app developer require a verified email address for this
     /// op, and does this person lack one? The answer is the refusal's

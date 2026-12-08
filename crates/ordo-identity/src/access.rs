@@ -526,6 +526,12 @@ pub struct AccessEngine {
     /// The grants a move killed (`plan-versions.md` §2.5). Set once, as
     /// `tenant_versions` is. Unset, no grant is killed this way.
     killed_grants: std::sync::OnceLock<KilledGrants>,
+    /// Ops any signed-in person may call in the deployment's own space,
+    /// seat or no seat ([`AccessEngine::opened_to`]). Filled at build.
+    open_to_persons: BTreeSet<String>,
+    /// The deployment's own space (`ORDO_SPACE`). Set once, by the door
+    /// that knows it. Unset, nothing is open to a person without a seat.
+    own_space: std::sync::OnceLock<SpaceId>,
 }
 
 impl Default for AccessEngine {
@@ -545,6 +551,8 @@ impl Default for AccessEngine {
             not_delegable: BTreeSet::new(),
             no_capability: BTreeSet::new(),
             upstream: None,
+            open_to_persons: BTreeSet::new(),
+            own_space: std::sync::OnceLock::new(),
         }
     }
 }
@@ -871,6 +879,54 @@ impl AccessEngine {
         self.no_capability.insert(op.to_string());
     }
 
+    /// Open `op` to **any signed-in person in the deployment's own space**,
+    /// whether or not they hold a seat there (owner, 2026-12-08, board
+    /// `federation-build-5-choices-from-steps` ask 37). For an op that
+    /// answers about the caller and nobody else: `std.person.tenants`.
+    pub fn open_to_any_person(&mut self, op: &str) {
+        self.open_to_persons.insert(op.to_string());
+    }
+
+    /// Tell the engine the deployment's own space. Once: the engine may
+    /// already be shared. Until it is set, [`AccessEngine::opened_to`]
+    /// opens nothing.
+    pub fn set_own_space(&self, space: &SpaceId) {
+        let _ = self.own_space.set(space.clone());
+    }
+
+    /// Is this call answered **through the opening**
+    /// ([`AccessEngine::open_to_any_person`])? True only when all hold:
+    ///
+    /// - the token is a person's own: no capability and no delegation, so
+    ///   an app, an agent or a window never lists a person's spaces
+    ///   (owner, 2026-10-25, the rule `GET /auth/spaces` keeps);
+    /// - `space` is the deployment's own space, and `op` is open there;
+    /// - the person holds no seat with a role there: none, or a guest seat.
+    ///   A member with a role is answered by their profile as before. A
+    ///   **suspended** seat is not opened: [`AccessEngine::check`] refuses
+    ///   it first, because a suspension is somebody's act;
+    /// - no member of the space holds the person's principal id as its
+    ///   member id. The door hands an op the caller as a member id, or as
+    ///   the principal id for a person with no seat; a principal id equal
+    ///   to another person's member id would be read as that person.
+    pub fn opened_to(&self, claims: &TokenClaims, space: &SpaceId, op: &str) -> bool {
+        if claims.capability.is_some() || claims.delegation.is_some() {
+            return false;
+        }
+        if self.own_space.get() != Some(space) || !self.open_to_persons.contains(op) {
+            return false;
+        }
+        match self
+            .memberships
+            .get(&(space.clone(), claims.principal.clone()))
+        {
+            Some(m) => m.role.is_none() && m.status == MembershipStatus::Active,
+            None => !self
+                .member_ids
+                .contains_key(&(space.clone(), claims.principal.0.clone())),
+        }
+    }
+
     /// May a delegated token call `op` at all? The question a consent page
     /// asks to say "this agent may not ...".
     pub fn delegable(&self, op: &str) -> bool {
@@ -1140,6 +1196,12 @@ impl AccessEngine {
             if !grant.allows(op) {
                 return Decision::deny(op, DenyReason::OpNotInAllowlist);
             }
+        } else if self.opened_to(claims, space, op) {
+            // A person with no seat, or a guest seat, in the deployment's
+            // own space, calling an op open to every person there (ask
+            // 37). One place, so a direct sign-in and a call another
+            // deployment makes for a person are decided alike. Step-up
+            // below still applies.
         } else {
             // Human path: membership role + group memberships → per-space
             // profile → union of allowlists, then per-member overrides.

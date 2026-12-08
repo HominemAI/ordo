@@ -252,6 +252,9 @@ impl IdentityAccess {
     /// Tell the door the deployment's own space. Once.
     pub fn wire_console_home(&self, home: &str) {
         let _ = self.console_home.set(home.to_string());
+        // The engine's opening (ask 37) is for this space alone.
+        self.engine
+            .set_own_space(&ordo_identity::principal::SpaceId(home.to_string()));
     }
 
     /// The same, for a door being built.
@@ -626,14 +629,7 @@ impl IdentityAccess {
                 subject,
             } => {
                 use ordo_identity::access::Decision;
-                let claims = ordo_identity::TokenClaims {
-                    principal: person.clone(),
-                    capability: None,
-                    client: None,
-                    user_presence_at: None,
-                    delegation: None,
-                    session: None,
-                };
+                let claims = on_behalf_claims(&person);
                 let ispace = ordo_identity::principal::SpaceId(space.to_string());
                 match self
                     .engine
@@ -657,6 +653,55 @@ impl IdentityAccess {
                 }
             }
         }
+    }
+
+    /// The claims the engine decides a call with: a session's own, or,
+    /// for another deployment's call on behalf of a person, that person
+    /// as [`Self::check_peer`] hands them over. `None` for a token that
+    /// does not verify, a call as itself and a deployment token.
+    fn engine_claims(
+        &self,
+        token: &str,
+        space: &str,
+        op: &str,
+    ) -> Option<ordo_identity::TokenClaims> {
+        if ordo_identity::peer_token::is_peer_shape(token) {
+            return match self.peer.get()?.decide(
+                token,
+                space,
+                op,
+                self.console_home.get().map(String::as_str),
+            ) {
+                peer_door::PeerDecision::OnBehalf { person, .. } => Some(on_behalf_claims(&person)),
+                _ => None,
+            };
+        }
+        if ordo_identity::deployment_token::is_deployment_shape(token) {
+            return None;
+        }
+        let now = ordo_identity::Timestamp((self.now)());
+        ordo_identity::verify(&self.key, token, now).ok()
+    }
+}
+
+/// **Whether a call answered through the opening in the deployment's own
+/// space is spared that space's quota gate** (board ask 38, open). The
+/// call lists a person's own spaces, and a person with no seat there is
+/// not the space's traffic, so the recommendation is to spare it. Flip
+/// this one line if the owner rules otherwise. The call is still counted
+/// in the space's usage either way: the count is the executor's.
+pub const OPENING_SPARES_QUOTA: bool = true;
+
+/// A person another deployment calls for, as the engine is asked about
+/// them: no capability, no delegation, no session, no presence.
+fn on_behalf_claims(person: &ordo_identity::principal::PrincipalId) -> ordo_identity::TokenClaims {
+    ordo_identity::TokenClaims {
+        principal: person.clone(),
+        capability: None,
+        client: None,
+        user_presence_at: None,
+        delegation: None,
+        session: None,
     }
 }
 
@@ -790,6 +835,20 @@ impl AccessChecker for IdentityAccess {
             DELEGATION_GATE_OP,
         );
         ordo_api::TokenGate::DelegationNotLive
+    }
+
+    /// A call the engine answered through its opening in the own space
+    /// ([`ordo_identity::AccessEngine::opened_to`]), while
+    /// [`OPENING_SPARES_QUOTA`] says so (ask 38).
+    fn spares_quota(&self, token: &str, space: &str, op: &str) -> bool {
+        OPENING_SPARES_QUOTA
+            && self.engine_claims(token, space, op).is_some_and(|claims| {
+                self.engine.opened_to(
+                    &claims,
+                    &ordo_identity::principal::SpaceId(space.to_string()),
+                    op,
+                )
+            })
     }
 
     /// Whether the token verifies under this deployment's key, for the one

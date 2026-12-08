@@ -844,6 +844,11 @@ fn grant_person_scoped(
     for role in [Role::Viewer, Role::Editor, Role::Manager, Role::Owner] {
         profile = profile.allow(role, &spec.name);
     }
+    // In the deployment's own space, any signed-in person, seat or none
+    // (owner, 2026-12-08, ask 37). The door names the own space
+    // (`IdentityAccess::wire_console_home`); every other space keeps the
+    // role list above.
+    engine.open_to_any_person(&spec.name);
     engine.deploy_op(
         &spec.name,
         ordo_identity::OpPin {

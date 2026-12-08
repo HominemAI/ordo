@@ -439,7 +439,7 @@ fn without_the_own_space_named_nothing_is_opened() {
 /// A capability token and a delegated token are not the person asking
 /// (owner, 2026-10-25): neither is answered through the opening. The
 /// grant here lists another op; a grant that lists this one is the grant's
-/// own reach, unchanged ([`a_members_capability_token_reaches_it_as_before`]).
+/// own reach, now refused too ([`a_capability_grant_naming_the_op_is_refused_even_for_a_member`]).
 #[test]
 fn capability_and_delegated_tokens_are_not_answered_at_home() {
     let (door, _) = home_door(&home_members());
@@ -486,39 +486,41 @@ fn capability_and_delegated_tokens_are_not_answered_at_home() {
     ));
 }
 
-/// **What a capability token reaches, unchanged.** A grant that lists the
-/// op opens it in the grant's space, as before ask 37: the op is never
-/// closed to grants or delegations (`grant_person_scoped` skips the
-/// platform op guards), where `GET /auth/spaces` refuses both. Pinned so a
-/// change either way is a decision someone makes.
+/// **A capability grant naming the op is refused** (owner, 2026-12-08, ask
+/// 39), for a member, in a tenant and in the own space. The list leaks the
+/// person's memberships, as the route's does, so the op is closed to grants
+/// as `GET /auth/spaces` is (`grant_person_scoped` forbids capability and
+/// delegation).
 #[test]
-fn a_members_capability_token_reaches_it_as_before() {
+fn a_capability_grant_naming_the_op_is_refused_even_for_a_member() {
     let (door, _) = home_door(&home_members());
-    let grant = door
-        .engine
-        .grant_for(
-            GrantId("gr_list".into()),
-            &SpaceId("spc_a".into()),
-            [MY_TENANTS.to_string()].into_iter().collect(),
-            Timestamp(NOW + 3_600),
-        )
-        .expect("the op is deployed");
-    let cap = ordo_identity::mint(
-        &TokenKey::from_secret(SECRET),
-        &TokenSpec {
-            principal: PrincipalId("usr_ty".into()),
-            expires: Timestamp(NOW + 3_600),
-            client: None,
-            user_presence_at: None,
-            capability: Some(grant),
-            delegation: None,
-            session: None,
-        },
-    );
-    assert!(matches!(
-        door.check(&cap, "spc_a", MY_TENANTS),
-        AccessDecision::Allow { .. }
-    ));
+    for space in ["spc_a", HOME] {
+        let grant = door
+            .engine
+            .grant_for(
+                GrantId("gr_list".into()),
+                &SpaceId(space.into()),
+                [MY_TENANTS.to_string()].into_iter().collect(),
+                Timestamp(NOW + 3_600),
+            )
+            .expect("the op is deployed");
+        let cap = ordo_identity::mint(
+            &TokenKey::from_secret(SECRET),
+            &TokenSpec {
+                principal: PrincipalId("usr_bo".into()),
+                expires: Timestamp(NOW + 3_600),
+                client: None,
+                user_presence_at: None,
+                capability: Some(grant),
+                delegation: None,
+                session: None,
+            },
+        );
+        assert!(
+            matches!(door.check(&cap, space, MY_TENANTS), AccessDecision::Deny),
+            "{space}"
+        );
+    }
 }
 
 /// **Caller identity** (condition 5). The door hands the op a member id,
@@ -709,12 +711,11 @@ fn the_exemption_reads_the_space_and_the_op_only() {
     assert!(!e.covers(HOME, "listNotes"));
 }
 
-/// **A member's delegated token reaches the op, unchanged by ask 37**, and
-/// reads the delegator's seats: under a delegation `$caller` is the
-/// delegator. Pinned as it is; whether tokens may reach the op is a
-/// separate question for the owner.
-#[tokio::test]
-async fn a_members_delegated_token_reaches_it_and_reads_the_delegators_seats() {
+/// **A delegated token is refused** (owner, 2026-12-08, ask 39), for a
+/// member, in a tenant and in the own space: an agent acting for Ty never
+/// reads Ty's seats.
+#[test]
+fn a_members_delegated_token_is_refused() {
     let mut rows = home_members();
     rows.push(row(
         "spc_a",
@@ -723,35 +724,30 @@ async fn a_members_delegated_token_reaches_it_and_reads_the_delegators_seats() {
         "active",
         "agt_helper",
     ));
-    let (door, ops) = home_door(&rows);
-    let delegated = ordo_identity::mint(
-        &TokenKey::from_secret(SECRET),
-        &TokenSpec {
-            principal: PrincipalId("agt_helper".into()),
-            expires: Timestamp(NOW + 3_600),
-            client: None,
-            user_presence_at: None,
-            capability: None,
-            delegation: Some(ordo_identity::delegation::DelegationClaim {
-                id: ordo_identity::principal::DelegationId("dlg_ty".into()),
-                space: SpaceId("spc_a".into()),
-                delegator: PrincipalId("usr_ty".into()),
+    let (door, _) = home_door(&rows);
+    for space in ["spc_a", HOME] {
+        let delegated = ordo_identity::mint(
+            &TokenKey::from_secret(SECRET),
+            &TokenSpec {
+                principal: PrincipalId("agt_helper".into()),
                 expires: Timestamp(NOW + 3_600),
-            }),
-            session: None,
-        },
-    );
-    let rows = listed_through(&door, &ops, &delegated, "spc_a")
-        .await
-        .expect("a member's delegated token reaches it");
-    assert_eq!(
-        rows,
-        vec![
-            ("spc_a".into(), Some("editor".into()), "active".into()),
-            ("spc_b".into(), Some("viewer".into()), "suspended".into()),
-        ],
-        "Ty's seats, not the agent's"
-    );
+                client: None,
+                user_presence_at: None,
+                capability: None,
+                delegation: Some(ordo_identity::delegation::DelegationClaim {
+                    id: ordo_identity::principal::DelegationId("dlg_ty".into()),
+                    space: SpaceId(space.into()),
+                    delegator: PrincipalId("usr_ty".into()),
+                    expires: Timestamp(NOW + 3_600),
+                }),
+                session: None,
+            },
+        );
+        assert!(
+            matches!(door.check(&delegated, space, MY_TENANTS), AccessDecision::Deny),
+            "{space}"
+        );
+    }
 }
 
 /// A session token for `principal` that took no second step.

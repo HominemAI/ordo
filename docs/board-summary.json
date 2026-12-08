@@ -1,6 +1,6 @@
 {
- "date": "2026-12-07",
- "text": "2026-12-07 Correction: G8 (PR 189) is merged but not proven. The federation e2e does not run on a push to bleeding, and run by hand it fails at its first step: [[federation-e2e-cannot-start-since-g8]], fix building, 1 ask. PR 190 is merged. PR 191 (asks 29 to 31) and PR 192 (ask 35) wait on that fix. See [[federation-build-5-choices-from-steps]].",
+ "date": "2026-12-08",
+ "text": "PRs 191 to 193 are merged (1 merge, PR 192). The federation e2e ran on the merge: 16 passed. A push to bleeding that touches peers now runs it. Boot time measured: PR 191 did not slow it. Open with you: ask 37 on [[federation-build-5-choices-from-steps]]. 2 flaky tests are filed: [[host-boot-test-no-answer-once]], [[versions-shadow-lock-db-error-flake]].",
  "tiles": [
   [
    "4,060",
@@ -55,16 +55,8 @@
  ],
  "look": [
   {
-   "id": "federation-e2e-cannot-start-since-g8",
-   "why": "broken since G8; 1 ask"
-  },
-  {
    "id": "federation-build-5-choices-from-steps",
-   "why": "PRs 191, 192 held"
-  },
-  {
-   "id": "federation-ordo-deployments-share-data-through",
-   "why": "G8 unproven"
+   "why": "ask 37"
   }
  ]
 }

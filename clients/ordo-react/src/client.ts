@@ -23,6 +23,12 @@ import type { OrdoInterface } from './load.js';
 import { OrdoLocalRefusal, type RefusalClass } from '@hominemai/ordo-sdk/core/refusal.js';
 import { busyRetryOf, conflictRetryOf } from '@hominemai/ordo-sdk/core/busy.js';
 import { TenantVersions } from '@hominemai/ordo-sdk/core/versions.js';
+import {
+  PEER_SPACE_HEADER,
+  peerSpaceHeader,
+  withPeerSpace,
+  type PeerSpaces,
+} from '@hominemai/ordo-sdk/core/peer-space.js';
 import type {
   OnRetry,
   ResolvedBusyRetry,
@@ -104,6 +110,8 @@ export interface DescriptorCallOptions {
 export class DescriptorClient {
   readonly iface: OrdoInterface;
   readonly space: string;
+  /** The space named at each peer; empty reads every peer in its default. */
+  readonly peerSpaces: PeerSpaces;
 
   readonly #baseUrl: string;
   readonly #token: TokenSource | undefined;
@@ -119,6 +127,7 @@ export class DescriptorClient {
   constructor(options: DescriptorClientOptions) {
     this.iface = options.iface;
     this.space = options.space;
+    this.peerSpaces = options.peerSpaces ?? {};
     this.#options = options;
     this.#baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.#token = options.token;
@@ -164,9 +173,30 @@ export class DescriptorClient {
 
   /** A client bound to a different space; everything else is shared. */
   withSpace(space: string): DescriptorClient {
+    return this.#with(space, this.peerSpaces);
+  }
+
+  /**
+   * A client whose calls read the peer `peer` in `space`, one of that
+   * deployment's spaces; `null` reads it in its default again. The SDK's
+   * own rule (`OrdoClient.withPeerSpace`): the other deployment decides
+   * whether the signed-in person may read that space.
+   */
+  withPeerSpace(peer: string, space: string | null): DescriptorClient {
+    return this.#with(this.space, withPeerSpace(this.peerSpaces, peer, space));
+  }
+
+  /** Every header names the space at each peer, beside the space here. */
+  #peerHeader(headers: Record<string, string>): void {
+    const peers = peerSpaceHeader(this.peerSpaces);
+    if (peers) headers[PEER_SPACE_HEADER] = peers;
+  }
+
+  #with(space: string, peerSpaces: PeerSpaces): DescriptorClient {
     return new DescriptorClient({
       ...this.#options,
       space,
+      peerSpaces,
       fetch: this.#fetch,
       newIdempotencyKey: this.#newKey,
       busyRetry: this.#busyRetry,
@@ -196,6 +226,7 @@ export class DescriptorClient {
       {
         baseUrl: this.#baseUrl,
         space: this.space,
+        peerSpaces: this.peerSpaces,
         token: () => this.#currentToken(),
         transport: (url, init, onRetry) =>
           this.#send(url, init, busyOnly(this.#busyRetry), onRetry),
@@ -264,6 +295,7 @@ export class DescriptorClient {
       'X-Ordo-Version': op.version,
       Accept: 'text/event-stream',
     };
+    this.#peerHeader(headers);
     const token = await this.#currentToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
     const q = new URLSearchParams({ live: '1' });
@@ -324,6 +356,7 @@ export class DescriptorClient {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     };
+    this.#peerHeader(headers);
     const token = await this.#currentToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
     const params: Record<string, ParamValue> = {};
@@ -451,6 +484,7 @@ export class DescriptorClient {
     // ends up in proxy logs and `Referer` headers (§2), and on POST the
     // header form costs nothing.
     if (!anonymousPublic) headers['X-Ordo-Space'] = this.space;
+    this.#peerHeader(headers);
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
     // Cursors are data, not addressing: the header form keeps them out of

@@ -77,6 +77,7 @@ domain notes @ 0.3.1
 grant note_viewer as itself {
   myNotes
   publicNotes
+  std.person.tenants
 }
 
 entity notes {

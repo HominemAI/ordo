@@ -50,7 +50,10 @@ use crate::spec::{
     ANONYMOUS,
 };
 
-const HEARTBEAT: Duration = Duration::from_secs(15);
+/// How often a live stream sends a heartbeat comment, in seconds. A client
+/// that hears nothing for several of them takes the stream as lost.
+pub const HEARTBEAT_SECS: u64 = 15;
+const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_SECS);
 
 /// How long a caller that lost the idempotency-key race waits for the winner's
 /// outcome before giving up (Z-012). It must never fall through to execution:
@@ -69,6 +72,23 @@ const REPLAY_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Public so a client can send the same spelling the door reads rather
 /// than guessing at its case.
 pub const SPACE_HEADER: &str = "x-ordo-space";
+
+/// The header form of `$peerSpace`: the space at another deployment each of
+/// this call's peer reads is made in, one `<peer>=<space>` per peer,
+/// comma-separated (`notes=7f3a,billing=acme`). A peer the call names none
+/// for is read in its default, `ORDO_PEER_<NAME>_SPACE` (owner, 2026-12-06,
+/// `federation-build-5-choices-from-steps` asks 34 and 35).
+pub const PEER_SPACE_HEADER: &str = "x-ordo-peer-space";
+
+/// The envelope key of the same, and the reserved key under which it
+/// reaches the executor: an object of peer nickname to space id. Read only
+/// by the client to other deployments; no guard or op body can name it,
+/// and it decides nothing here. The holder decides whether the person may
+/// read that space, exactly as for a direct call.
+pub const PEER_SPACE_PARAM: &str = "$peerSpace";
+
+/// The most peers one call may name a space for.
+pub const MAX_PEER_SPACES: usize = 16;
 
 /// The program version serving the answer's tenant (`plan-versions.md`
 /// §1.9), on every answer past the door.
@@ -359,6 +379,11 @@ async fn run_function(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    // The replay fingerprint covers the peer spaces too, so a retry naming
+    // another space is not served the first one's answer. The function's
+    // own arguments do not carry them.
+    let mut keyed = bound.clone();
+    gate.bind_peer_spaces(&mut keyed);
     let slot = idem_key.clone().map(|key| {
         let replay_key = ReplayKey {
             space: space.clone(),
@@ -367,12 +392,12 @@ async fn run_function(
             key,
         };
         let fingerprint =
-            RequestFingerprint::compute(&space, &spec.name, &spec.version_hash, &bound, None, None);
+            RequestFingerprint::compute(&space, &spec.name, &spec.version_hash, &keyed, None, None);
         (replay_key, fingerprint)
     });
     if let Some((replay_key, fingerprint)) = &slot {
         let prior = prior_hash(state, &space, spec)
-            .map(|h| RequestFingerprint::compute(&space, &spec.name, &h, &bound, None, None));
+            .map(|h| RequestFingerprint::compute(&space, &spec.name, &h, &keyed, None, None));
         if let Some(outcome) = reserve_or_replay(
             state,
             spec,
@@ -394,6 +419,7 @@ async fn run_function(
             space.clone(),
             gate.principal.clone(),
         )
+        .with_peer_spaces(gate.peer_spaces.clone())
     });
     let call = crate::functions::FnInvocation {
         name: spec.name.clone(),
@@ -1307,12 +1333,34 @@ struct Gate {
     /// Another deployment's call: the deployments it passed through, the
     /// caller last ([`AccessChecker::peer_chain`]). Empty otherwise.
     chain: Vec<String>,
+    /// The space at each peer this call names ([`PEER_SPACE_PARAM`]),
+    /// checked for shape only. Empty when it names none.
+    peer_spaces: std::collections::BTreeMap<String, String>,
     params: Map<String, Value>,
     refine_raw: Option<Value>,
     page_raw: Option<Value>,
 }
 
 impl Gate {
+    /// Hand the peer spaces the call names to the executor under
+    /// [`PEER_SPACE_PARAM`]. Called before the replay fingerprint and the
+    /// public cache key are taken, so 2 calls that name 2 spaces at a peer
+    /// never share a stored answer.
+    fn bind_peer_spaces(&self, bound: &mut crate::BoundParams) {
+        if self.peer_spaces.is_empty() || bound.0.contains_key(PEER_SPACE_PARAM) {
+            return;
+        }
+        bound.0.insert(
+            PEER_SPACE_PARAM.into(),
+            Value::Object(
+                self.peer_spaces
+                    .iter()
+                    .map(|(p, s)| (p.clone(), Value::String(s.clone())))
+                    .collect(),
+            ),
+        );
+    }
+
     /// The space the executor may plan against: the one the door bound *and*
     /// the one the access check was made against, verified equal here (SH2-1
     /// / Y-015).
@@ -1342,6 +1390,7 @@ impl Gate {
     /// (SH-17). A client cannot send either: `$caller` is `caller_supplied`
     /// and every other `$`-key is `unknown_envelope_key`.
     fn bind_caller(&self, bound: &mut crate::BoundParams) {
+        self.bind_peer_spaces(bound);
         bound.0.insert(
             "$caller".into(),
             serde_json::Value::String(self.principal.clone()),
@@ -1454,6 +1503,10 @@ fn gate(
     let chain = bearer(headers)
         .map(|t| state.access.peer_chain(t))
         .unwrap_or_default();
+    // Checked after the access check, so a caller the door refuses learns
+    // nothing from its shape.
+    let peer_spaces = bind_peer_spaces(op, headers, envelope.peer_space_raw)?;
+    peer_spaces_allowed(op, &principal, agent.as_deref(), &peer_spaces)?;
     // 17n M2: the quota gate, **after** access and never before — a quota
     // refusal handed to a caller with no membership in the space would
     // disclose that the space exists and is busy, which is exactly what
@@ -1473,6 +1526,7 @@ fn gate(
         principal,
         agent,
         chain,
+        peer_spaces,
         params: envelope.params,
         refine_raw: envelope.refine_raw,
         page_raw: envelope.page_raw,
@@ -1646,6 +1700,129 @@ pub fn well_formed_space(space: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Bind the spaces at other deployments the request names
+/// ([`PEER_SPACE_HEADER`], [`PEER_SPACE_PARAM`]).
+///
+/// The header and the query take the text form, `<peer>=<space>` pairs
+/// joined by commas; a body takes that text or an object of peer to space.
+/// Both carriers naming different spaces is refused, as for `$space`. A
+/// peer name is the `peer` block's: a lowercase letter, then lowercase
+/// letters and digits. A space is shaped as [`well_formed_space`] says.
+/// Only the shape is checked: which space a person may read at a peer is
+/// that deployment's answer, never this one's.
+fn bind_peer_spaces(
+    op: &OpSpec,
+    headers: &HeaderMap,
+    envelope: Option<Value>,
+) -> Result<std::collections::BTreeMap<String, String>, ApiError> {
+    let refuse = |why: String| {
+        Err(ApiError::for_op(
+            ErrorCode::InvalidParam,
+            op,
+            format!(
+                "{why}. `$peerSpace` (header X-Ordo-Peer-Space) names the space at another \
+                 deployment, one `<peer>=<space>` per peer, such as `notes=7f3a`"
+            ),
+        )
+        .with_param(PEER_SPACE_PARAM))
+    };
+    let header = match headers.get(PEER_SPACE_HEADER) {
+        None => None,
+        Some(v) => match v.to_str() {
+            Ok(t) => Some(parse_peer_spaces(t)),
+            Err(_) => return refuse("X-Ordo-Peer-Space is not text".into()),
+        },
+    };
+    let from_envelope = match envelope {
+        None => None,
+        Some(Value::String(t)) => Some(parse_peer_spaces(&t)),
+        Some(Value::Object(map)) => Some(
+            map.iter()
+                .map(|(p, s)| match s.as_str() {
+                    Some(s) => Ok(format!("{p}={s}")),
+                    None => Err(format!("the space for peer `{p}` is not a string")),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|pairs| parse_peer_spaces(&pairs.join(","))),
+        ),
+        Some(_) => return refuse("$peerSpace is neither text nor an object".into()),
+    };
+    match (header, from_envelope) {
+        (None, None) => Ok(Default::default()),
+        (Some(Err(why)), _) | (_, Some(Err(why))) => refuse(why),
+        (Some(Ok(h)), Some(Ok(e))) if h != e => {
+            refuse("X-Ordo-Peer-Space and $peerSpace name different spaces".into())
+        }
+        (Some(Ok(h)), _) => Ok(h),
+        (None, Some(Ok(e))) => Ok(e),
+    }
+}
+
+/// Who may name a space at a peer: a person signed in, acting as
+/// themselves.
+///
+/// - With nobody signed in, every peer read is made as this deployment
+///   itself, which reaches only each peer's default space. Naming one is
+///   refused here, before the public cache is consulted, so a visitor can
+///   neither make a cache entry per value nor learn anything from the
+///   answer.
+/// - A delegated call reaches each peer's default space only (chosen,
+///   2026-12-06; the owner decides whether a delegation may carry a
+///   space). The holder's token names the person and not the agent, so
+///   the holder could not bound the agent to the spaces it was given.
+fn peer_spaces_allowed(
+    op: &OpSpec,
+    principal: &str,
+    agent: Option<&str>,
+    peer_spaces: &std::collections::BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+    if peer_spaces.is_empty() {
+        return Ok(());
+    }
+    let why = if principal == ANONYMOUS {
+        "nobody is signed in, so this call is made as this deployment itself and reaches \
+         only each peer's default space. Fix: sign in, or name no space in `$peerSpace`"
+    } else if agent.is_some() {
+        "a delegated call reaches each peer's default space only. Fix: name no space in \
+         `$peerSpace`, or make the call as the person"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::for_op(ErrorCode::InvalidParam, op, why).with_param(PEER_SPACE_PARAM))
+}
+
+/// Read `<peer>=<space>,…`. `Err` says what is wrong with it.
+pub fn parse_peer_spaces(text: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for pair in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let Some((peer, space)) = pair.split_once('=') else {
+            return Err(format!("`{pair}` is not `<peer>=<space>`"));
+        };
+        let (peer, space) = (peer.trim(), space.trim());
+        if !ordo_syntax::is_peer_name(peer) {
+            return Err(format!(
+                "`{peer}` is not a peer name: a `peer` block's name is a lowercase letter, then \
+                 lowercase letters and digits"
+            ));
+        }
+        if !well_formed_space(space) {
+            return Err(format!(
+                "`{space}` for peer `{peer}` is not a well-formed space id"
+            ));
+        }
+        if out.insert(peer.to_string(), space.to_string()).is_some() {
+            return Err(format!("peer `{peer}` is named twice"));
+        }
+    }
+    if out.len() > MAX_PEER_SPACES {
+        return Err(format!(
+            "it names {} peers, and a call names at most {MAX_PEER_SPACES}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
 /// Resolve the page token across its two carriers. `X-Ordo-Page` and `$page`
 /// naming different tokens is `invalid_cursor` — the same reasoning as
 /// `missing_space`: a request that says two things has said nothing, and
@@ -1817,6 +1994,8 @@ async fn public_call(
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let cursor = parse_cursor(state, &space, op, ANONYMOUS, gate.page_raw.take())?;
+    // No peer space: a call with nobody signed in may not name one
+    // ([`peer_spaces_allowed`]), so the key never varies by it.
     let bound = bind::bind_params(op, &gate.params)?;
 
     let public = &state.public;
@@ -2102,7 +2281,10 @@ async fn run_call(
         ));
     }
     let cursor = parse_cursor(state, &space, op, &keyed_as, gate.page_raw.take())?;
-    let bound = bind::bind_params(op, &gate.params)?;
+    let mut bound = bind::bind_params(op, &gate.params)?;
+    // Before the fingerprint: the same key with another peer space is
+    // another request.
+    gate.bind_peer_spaces(&mut bound);
 
     // Idempotent replay: same caller, same request, same response, executor
     // untouched. Honored on POST and DELETE (i.e. writes and deletes) — never
@@ -2188,7 +2370,6 @@ async fn run_call(
     // the access decision like every other attribution (SH-17). Row guards
     // bind their caller slot from it; without this the executor would have
     // to re-derive a principal from caller-controlled input.
-    let mut bound = bound;
     gate.bind_caller(&mut bound);
     // The lease travels with the call so the executor can record the key's
     // completion in the same transaction as the effect (AA-004's third
@@ -2409,10 +2590,11 @@ struct Envelope {
     refine_raw: Option<Value>,
     page_raw: Option<Value>,
     space_raw: Option<Value>,
+    peer_space_raw: Option<Value>,
 }
 
 /// Split the JSON body into bare-keyed params and the closed `$`-envelope
-/// set (`$refine`, `$page`, `$space`). Any other `$`-key is an unknown
+/// set (`$refine`, `$page`, `$space`, `$peerSpace`). Any other `$`-key is an unknown
 /// parameter.
 fn split_envelope(op: &OpSpec, body: &Bytes) -> Result<Envelope, ApiError> {
     let object: Map<String, Value> = if body.is_empty() {
@@ -2442,12 +2624,14 @@ fn split_envelope(op: &OpSpec, body: &Bytes) -> Result<Envelope, ApiError> {
         refine_raw: None,
         page_raw: None,
         space_raw: None,
+        peer_space_raw: None,
     };
     for (key, value) in object {
         match key.as_str() {
             "$refine" => envelope.refine_raw = Some(value),
             "$page" => envelope.page_raw = Some(value),
             "$space" => envelope.space_raw = Some(value),
+            PEER_SPACE_PARAM => envelope.peer_space_raw = Some(value),
             "$caller" => return Err(caller_supplied(op)),
             _ if key.starts_with('$') => {
                 return Err(unknown_envelope_key(op, &key));
@@ -2477,6 +2661,7 @@ fn split_query(op: &OpSpec, query: &HashMap<String, String>) -> Result<Envelope,
     let mut refine_raw = None;
     let mut page_raw = None;
     let mut space_raw = None;
+    let mut peer_space_raw = None;
     for (key, value) in query {
         match key.as_str() {
             "live" => {}
@@ -2492,6 +2677,7 @@ fn split_query(op: &OpSpec, query: &HashMap<String, String>) -> Result<Envelope,
             }
             "$page" => page_raw = Some(Value::String(value.clone())),
             "$space" => space_raw = Some(Value::String(value.clone())),
+            PEER_SPACE_PARAM => peer_space_raw = Some(Value::String(value.clone())),
             "$caller" => return Err(caller_supplied(op)),
             _ if key.starts_with('$') => {
                 return Err(unknown_envelope_key(op, key));
@@ -2506,6 +2692,7 @@ fn split_query(op: &OpSpec, query: &HashMap<String, String>) -> Result<Envelope,
         refine_raw,
         page_raw,
         space_raw,
+        peer_space_raw,
     })
 }
 
@@ -2540,7 +2727,9 @@ fn unknown_envelope_key(op: &OpSpec, key: &str) -> ApiError {
     ApiError::for_op(
         ErrorCode::UnknownParam,
         op,
-        format!("unknown envelope key `{key}` — envelope keys are $refine, $page, $space"),
+        format!(
+            "unknown envelope key `{key}` — envelope keys are $refine, $page, $space, $peerSpace"
+        ),
     )
     .with_param(key.to_string())
 }

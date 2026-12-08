@@ -480,6 +480,28 @@ section 4).
 What the person sees is the app developer's choice. In React,
 `@hominemai/ordo-react` has `useTenantStatus` and `TenantGate`.
 
+## The space at another deployment
+
+A program that reads another deployment through a `peer` block reads it in
+that deployment's default space, `ORDO_PEER_<NAME>_SPACE`. Spaces are not
+shared across deployments, so the app names the other one per peer
+(`docs/definition-language.md`, "Which space at the holder"):
+
+```ts
+const red = client.withPeerSpace('notes', 'spc_red'); // X-Ordo-Peer-Space: notes=spc_red
+const back = red.withPeerSpace('notes', null);        // the default again
+```
+
+- `withSpace` keeps the peer spaces; `peerSpaces` at construction sets them.
+- The other deployment decides whether the person may read that space. A
+  space they are not in is `peer_refused`, naming the space, the peer and
+  the fix.
+- With no token, a call reaches only the default; naming another is
+  refused by name.
+- A name or id the door would refuse throws `TypeError` before the wire.
+- The person's spaces there: list `std.person.tenants` in the `peer` block
+  and read it through an external. `examples/note-viewer` does.
+
 ## Delegation: an agent asks, the person decides
 
 An agent can ask a person for a narrow token that lasts hours. The person

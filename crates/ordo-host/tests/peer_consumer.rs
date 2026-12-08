@@ -14,11 +14,16 @@
 //!   consumer's own door op, with a token for its own admin; before that,
 //!   its apply is refused naming the op that registers it;
 //! - the consumer's apply passes when the holder grants every op its
-//!   `peer` block lists, and the holder records what it calls;
+//!   `peer` block lists, and keeps what the holder serves; the holder
+//!   records nothing about it (owner, 2026-11-30, ask 29);
 //! - an op the holder does not grant refuses the consumer's apply by name,
 //!   and nothing is stored; so does a deployment the holder grants nothing;
-//! - the holder's plan names the consumer a removal breaks ("note_viewer
-//!   calls addEntry"), and warns rather than refuses;
+//! - the holder's plan names, from its own grants, the op a change stops
+//!   granting and the consumer it was granted to, and warns rather than
+//!   refuses;
+//! - the consumer follows the holder's grant live: the holder's activation
+//!   reaches it with no call from the consumer, and what it breaks is kept;
+//!   a dropped stream opens again and reads again (step G10);
 //! - a call through the client succeeds end to end, as itself and on
 //!   behalf of a person; the holder still refuses what it does not grant,
 //!   and a chain passed on that loops back;
@@ -62,8 +67,7 @@ async fn the_consumer_registers_its_key_and_its_apply_is_checked_against_the_hol
     );
     register(&ids, &viewer).await;
 
-    // An op the holder does not grant: refused by name, nothing stored, and
-    // nothing recorded with the holder.
+    // An op the holder does not grant: refused by name, nothing stored.
     let e = viewer
         .apply(&consumer_source(
             "1.0.0",
@@ -78,10 +82,9 @@ async fn the_consumer_registers_its_key_and_its_apply_is_checked_against_the_hol
     );
     assert!(e.contains("remove the line `archiveEntry`"), "{e}");
     assert!(viewer.stored().await.is_empty());
-    assert!(peer_ops::recorded(&holder.pool).await.unwrap().is_empty());
 
-    // Granted: the apply passes, shows how each op is granted, and the
-    // holder records what this version calls.
+    // Granted: the apply passes, shows how each op is granted and what the
+    // holder serves, and keeps it here.
     let report = viewer
         .apply(&consumer_source("1.0.0", &["std.journal.list", "addEntry"]))
         .await
@@ -93,19 +96,18 @@ async fn the_consumer_registers_its_key_and_its_apply_is_checked_against_the_hol
     );
     assert!(notes.contains("addEntry (write"), "{notes}");
     assert_eq!(viewer.stored().await, ["1.0.0"]);
-    let uses = peer_ops::recorded(&holder.pool).await.unwrap();
-    assert_eq!(uses.len(), 1, "{uses:?}");
-    assert_eq!(
-        (uses[0].consumer.as_str(), uses[0].version.as_str()),
-        ("viewer", "1.0.0")
-    );
-    assert_eq!(uses[0].ops, ["std.journal.list", "addEntry"]);
-
-    // G8: each side keeps the Ordo release the other said through the
-    // door, and the release check names it there. The consumer sent its
-    // own with the use; the holder answered its own.
     use ordo_host::release_check;
-    assert_eq!(uses[0].release.as_deref(), Some(release_check::release()));
+    assert!(
+        notes.contains(&format!(
+            "peer        notes serves 1.0.0 (Ordo {})",
+            release_check::release()
+        )),
+        "{notes}"
+    );
+
+    // The consumer keeps the version and release the holder serves, and
+    // the release check names it. The holder keeps nothing about the
+    // consumer, so its release check names no consumer (ask 29).
     let holders = peer_ops::holders(&viewer.pool).await.unwrap();
     assert_eq!(holders.len(), 1, "{holders:?}");
     assert_eq!(
@@ -113,6 +115,8 @@ async fn the_consumer_registers_its_key_and_its_apply_is_checked_against_the_hol
         ("notes", "notes")
     );
     assert_eq!(holders[0].release, release_check::release());
+    assert_eq!(holders[0].version, "1.0.0");
+    assert!(holders[0].breaks.is_empty(), "{holders:?}");
     let mine = Program::compile(&consumer_source("1.0.0", &["std.journal.list", "addEntry"]))
         .expect("compiles");
     let seen = release_check::neighbours(&viewer.pool, &[mine.schema])
@@ -121,24 +125,49 @@ async fn the_consumer_registers_its_key_and_its_apply_is_checked_against_the_hol
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!((seen[0].kind, seen[0].name.as_str()), ("peer", "notes"));
     assert_eq!(seen[0].release.as_deref(), Some(release_check::release()));
+    assert_eq!(seen[0].version.as_deref(), Some("1.0.0"));
+    assert!(
+        seen[0]
+            .line(release_check::release())
+            .contains("serves 1.0.0, Ordo"),
+        "{}",
+        seen[0].line(release_check::release())
+    );
     let holder_program =
         Program::compile(&format!("{FIXTURE}\n{HOLDER}")).expect("the holder compiles");
     let seen = release_check::neighbours(&holder.pool, &[holder_program.schema])
         .await
         .expect("read");
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert_eq!((seen[0].kind, seen[0].at.as_str()), ("consumer", "viewer"));
-    assert_eq!(seen[0].release.as_deref(), Some(release_check::release()));
-    assert!(
-        seen[0]
-            .line(release_check::release())
-            .contains("this release"),
-        "{}",
-        seen[0].line(release_check::release())
-    );
+    assert!(seen.is_empty(), "the holder names no consumer: {seen:?}");
+
+    // A 0.5.x consumer's apply still calls `std.peer.recordUse`: kept for
+    // one release, it answers the shape it had and stores nothing.
+    let answer = viewer
+        .client
+        .call(
+            "notes",
+            peer_ops::RECORD_USE,
+            Method::Write,
+            &json!({ "version": "0.9.0", "ops": "[\"addEntry\"]", "release": "0.5.1" }),
+            Acting::AsItself,
+            &[],
+        )
+        .await
+        .expect("accepted");
+    let row = &answer["rows"][0];
+    assert_eq!(row["consumer"], "viewer", "{answer}");
+    assert_eq!(row["ops"], json!(["addEntry"]), "{answer}");
+    assert_eq!(row["holderVersion"], "1.0.0", "{answer}");
+    let kept = holder
+        .pool
+        .rows("SELECT to_regclass('\"$peeruses\"')::text")
+        .await
+        .expect("read");
+    assert_eq!(kept[0][0], None, "nothing is stored: {kept:?}");
 
     // The holder's plan of a version that stops granting `addEntry` names
-    // the consumer it breaks, and warns: nothing is refused.
+    // it and the consumer it was granted to, from its own grants, and
+    // warns: nothing is refused.
     let next = Program::compile(&format!("{FIXTURE}\n{HOLDER_NEXT}")).expect("compiles");
     let vars = holder_vars(&ids);
     let plan = cg::plan_with(&holder.pool, &next.schema, &next.doc, &|k| {
@@ -150,14 +179,15 @@ async fn the_consumer_registers_its_key_and_its_apply_is_checked_against_the_hol
     let warned: Vec<&String> = plan
         .notes
         .iter()
-        .filter(|n| n.starts_with("warning     breaks"))
+        .filter(|n| n.starts_with("warning     stops granting"))
         .collect();
     assert_eq!(warned.len(), 1, "{:?}", plan.notes);
     assert!(
-        warned[0].contains("note_viewer calls addEntry (consumer `viewer`, its version 1.0.0)"),
+        warned[0].contains("stops granting addEntry, granted to note_viewer (consumer `viewer`)"),
         "{}",
         warned[0]
     );
+    assert!(warned[0].contains("refused by name"), "{}", warned[0]);
     assert!(warned[0].contains("This apply goes on"), "{}", warned[0]);
     assert!(
         warned[0].contains("keep `addEntry` in `grant note_viewer as itself`"),
@@ -280,6 +310,44 @@ async fn a_call_through_the_client_runs_as_itself_and_on_behalf_of_a_person() {
     );
 }
 
+/// `std.person.tenants` granted in an `as itself` grant is still shown on
+/// behalf of a person in the consumer's plan: the holder refuses it as
+/// itself whatever the grant says (`peer_door`). The plan said "as itself
+/// or on behalf" before (review of PR 192).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_shows_a_platform_op_on_behalf_of_a_person_only() {
+    let ids = Ids::start("platformplan").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 83).await;
+    let source = HOLDER.replace(
+        "grant note_viewer as itself {\n  std.journal.list\n",
+        "grant note_viewer as itself {\n  std.journal.list\n  std.person.tenants\n",
+    );
+    assert_ne!(source, HOLDER, "the grant was found");
+    let holder = Holder::start_with("platformplan", &ids, &ada, &source).await;
+    let viewer = Consumer::start("platformplan", "viewer", &ids, &holder).await;
+    register(&ids, &viewer).await;
+    let report = viewer
+        .apply(&consumer_source(
+            "1.0.0",
+            &["std.journal.list", "std.person.tenants"],
+        ))
+        .await
+        .expect("both are granted");
+    let notes = report["notes"].to_string();
+    assert!(
+        notes.contains(
+            "std.person.tenants (read, grant note_viewer as itself (on behalf of a person))"
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(
+            "std.journal.list (read, grant note_viewer as itself (as itself or on behalf))"
+        ),
+        "{notes}"
+    );
+}
+
 /// `grant provider ids` (step G6): every deployment the identity service
 /// vouches for, on behalf of a person, and never as itself.
 fn holder_with_provider() -> String {
@@ -309,8 +377,7 @@ async fn a_provider_grant_covers_an_unnamed_consumer_for_a_person_and_never_as_i
     assert!(e.contains("(`stranger`)"), "{e}");
     assert!(stranger.stored().await.is_empty());
 
-    // What it grants passes, shown as the provider grant, and the holder
-    // records the use.
+    // What it grants passes, shown as the provider grant.
     let report = stranger
         .apply(&consumer_source("1.0.0", &["std.journal.list"]))
         .await
@@ -321,9 +388,6 @@ async fn a_provider_grant_covers_an_unnamed_consumer_for_a_person_and_never_as_i
         "{notes}"
     );
     assert_eq!(stranger.stored().await, ["1.0.0"]);
-    let uses = peer_ops::recorded(&holder.pool).await.unwrap();
-    assert_eq!(uses.len(), 1, "{uses:?}");
-    assert_eq!(uses[0].consumer, "stranger");
 
     // On behalf of Ada: the read runs under the holder's own rules for her.
     let c = &stranger.client;
@@ -376,7 +440,8 @@ async fn a_provider_grant_covers_an_unnamed_consumer_for_a_person_and_never_as_i
     );
 
     // The holder's plan shows the provider grant and whom it reaches; one
-    // that drops it names the consumer it breaks, and warns.
+    // that drops it names each op it took and whom it was granted to, and
+    // warns.
     let vars = holder_vars(&ids);
     let program = Program::compile(&format!("{FIXTURE}\n{source}")).expect("compiles");
     let plan = cg::plan_with(&holder.pool, &program.schema, &program.doc, &|k| {
@@ -409,11 +474,13 @@ async fn a_provider_grant_covers_an_unnamed_consumer_for_a_person_and_never_as_i
     let warned: Vec<&String> = plan
         .notes
         .iter()
-        .filter(|n| n.starts_with("warning     breaks"))
+        .filter(|n| n.starts_with("warning     stops granting"))
         .collect();
     assert_eq!(warned.len(), 1, "{:?}", plan.notes);
     assert!(
-        warned[0].contains("breaks stranger: stranger calls std.journal.list"),
+        warned[0].contains(
+            "stops granting std.journal.list, granted to every deployment `ids` vouches for"
+        ),
         "{}",
         warned[0]
     );
@@ -951,7 +1018,7 @@ async fn promote(
 
 /// A promoted version is held to the target's holders as an apply is: one
 /// calling an op the holder never granted is refused by name and nothing is
-/// stored; a granted one lands and its use is recorded with the holder.
+/// stored; a granted one lands, and what the holder serves is kept here.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_promotion_calling_an_op_the_holder_never_granted_is_refused_by_name() {
     std::env::set_var(ordo_host::step_door::PLAIN_HTTP_ENV, "on");
@@ -970,7 +1037,6 @@ async fn a_promotion_calling_an_op_the_holder_never_granted_is_refused_by_name()
         "{text}"
     );
     assert!(viewer.stored().await.is_empty());
-    assert!(peer_ops::recorded(&holder.pool).await.unwrap().is_empty());
     let promotions = viewer
         .pool
         .rows("SELECT 1 FROM \"$promotions\"")
@@ -979,7 +1045,7 @@ async fn a_promotion_calling_an_op_the_holder_never_granted_is_refused_by_name()
         .unwrap_or(0);
     assert_eq!(promotions, 0, "no promotion is recorded");
 
-    // Granted: it lands, and the holder records what it calls.
+    // Granted: it lands, and what the holder serves is kept here.
     let good = consumer_source("1.0.1", &["std.journal.list", "addEntry"]);
     let dev = dev_answering(&good).await;
     ordo_host::environments::Environments::on(&viewer.pool)
@@ -996,7 +1062,268 @@ async fn a_promotion_calling_an_op_the_holder_never_granted_is_refused_by_name()
         done.report.notes
     );
     assert_eq!(viewer.stored().await, ["1.0.1"]);
-    let uses = peer_ops::recorded(&holder.pool).await.unwrap();
-    assert_eq!(uses.len(), 1, "{uses:?}");
-    assert_eq!(uses[0].version, "1.0.1");
+    let seen = peer_ops::holders(&viewer.pool).await.unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].version, "1.0.0", "the holder's version");
+    drop(holder);
+}
+
+// ─────────────────── the holder's changes reach the consumer (G10) ───────────────────
+
+/// A loopback relay in front of the holder's door, whose connections a test
+/// can cut, as a network that drops them would.
+struct Relay {
+    address: String,
+    open: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Relay {
+    async fn to(holder: &str) -> Relay {
+        let target = holder.trim_start_matches("http://").to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = format!("http://{}", listener.local_addr().expect("addr"));
+        let open: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
+        let held = open.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let target = target.clone();
+                let task = tokio::spawn(async move {
+                    if let Ok(mut out) = tokio::net::TcpStream::connect(&target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    }
+                });
+                held.lock().unwrap().push(task.abort_handle());
+            }
+        });
+        Relay { address, open }
+    }
+
+    /// Drop every connection open through it now.
+    fn cut(&self) {
+        for task in self.open.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// Wait, at most 20 seconds, for the consumer's kept answer from `notes`
+/// to satisfy `done`.
+async fn heard_until(
+    pool: &Pool,
+    done: impl Fn(&peer_ops::HolderSeen) -> bool,
+) -> peer_ops::HolderSeen {
+    for _ in 0..200 {
+        if let Some(h) = peer_ops::holders(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|h| h.peer == "notes")
+        {
+            if done(&h) {
+                return h;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "the consumer never kept the expected answer: {:?}",
+        peer_ops::holders(pool).await
+    );
+}
+
+/// The holder's program with no grant tied to `viewer` any more.
+const HOLDER_NONE: &str = r#"
+entity journal {
+  title: text
+}
+
+op addEntry($title: text) =
+  set journal { title: $title }
+
+op archiveEntry($id: id) =
+  del journal { id: $id }
+"#;
+
+/// `viewer`, applied and its key registered, and a node of it following
+/// the holder through a relay the test can cut. Returns once the live read
+/// has answered: the clock is moved on first, so its answer is the newest.
+async fn following(
+    name: &str,
+) -> (
+    Ids,
+    Holder,
+    Consumer,
+    Relay,
+    Arc<ordo_host::peer_watch::PeerWatch>,
+) {
+    let (ids, holder, viewer, _cookie) = stage(name).await;
+    register(&ids, &viewer).await;
+    viewer
+        .apply(&consumer_source("1.0.0", &["std.journal.list", "addEntry"]))
+        .await
+        .expect("granted");
+    // The apply kept its answer at the wall clock's time; the shared clock
+    // moves past it, so the live read's answers are the later ones.
+    ids.clock.advance(60);
+    let relay = Relay::to(&holder.address).await;
+    let through = Holder {
+        address: relay.address.clone(),
+        pool: holder.pool.clone(),
+        bus: holder.bus.clone(),
+    };
+    let now: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let clock = ids.clock.clone();
+        Arc::new(move || clock.now())
+    };
+    let client = node(&ids, &through, "viewer", &viewer.pool, &now).await;
+    let watch = ordo_host::peer_watch::PeerWatch::new(client, viewer.pool.clone(), now);
+    watch.start();
+    let at = ids.clock.now();
+    heard_until(&viewer.pool, |h| h.checked_at == at).await;
+    assert_eq!(watch.following(), ["notes"]);
+    (ids, holder, viewer, relay, watch)
+}
+
+/// Owner, 2026-11-30, asks 29, 30 and 31: the holder keeps nothing about
+/// its consumers and sends its changes. The consumer follows its grant
+/// live. The holder's activation of a version that stops granting an op
+/// the consumer's served version calls reaches it with no call from the
+/// consumer and no signal from the test: the holder's door finds the new
+/// version at its next re-check of the open stream and signals the read
+/// (`PeerDoor::on_grants_changed`, as the runtime wires it). The break is
+/// kept, named by peer, op and version. A dropped stream opens again and
+/// reads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_holders_activation_reaches_the_consumer_and_a_dropped_stream_reads_again() {
+    let (_ids, holder, viewer, relay, watch) = following("live").await;
+
+    holder.activate("1.1.0", HOLDER_NEXT).await;
+    let seen = heard_until(&viewer.pool, |h| h.version == "1.1.0").await;
+    assert_eq!(
+        seen.breaks,
+        vec![peer_ops::Break {
+            op: "addEntry".into(),
+            versions: vec!["1.0.0".into()],
+        }]
+    );
+    assert_eq!(seen.granted, ["std.journal.list"]);
+    assert_eq!(seen.release, ordo_host::release_check::release());
+    assert_eq!(seen.refused, None);
+    // What the console and `ordo deploys` show.
+    let history = ordo_host::apply_op::history(&viewer.pool, 5)
+        .await
+        .expect("history");
+    let lines = history.linked.lines().join("\n");
+    assert!(
+        lines.contains("peer      notes serves 1.1.0 (Ordo"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("BREAKS addEntry: no longer granted, called by version(s) 1.0.0"),
+        "{lines}"
+    );
+    assert_eq!(
+        history.to_json()["linked"]["holders"][0]["breaks"][0]["op"],
+        "addEntry"
+    );
+
+    // The stream drops while the holder moves again, granting addEntry once
+    // more: the consumer opens it again and reads again.
+    holder.activate("1.2.0", HOLDER).await;
+    relay.cut();
+    let seen = heard_until(&viewer.pool, |h| h.version == "1.2.0").await;
+    assert!(seen.breaks.is_empty(), "{seen:?}");
+    assert_eq!(seen.granted, ["addEntry", "std.journal.list"]);
+    assert!(watch.lost_count() >= 1, "the cut stream was lost");
+}
+
+/// A holder whose new version ties no grant to `viewer` closes its stream
+/// with a refusal: the consumer reads that as nothing granted, so every op
+/// its served version calls breaks, and keeps the holder's words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_removed_by_the_holder_is_kept_as_nothing_granted() {
+    let (_ids, holder, viewer, _relay, _watch) = following("removed").await;
+
+    holder.activate("1.1.0", HOLDER_NONE).await;
+    let seen = heard_until(&viewer.pool, |h| h.refused.is_some()).await;
+    assert_eq!(
+        seen.breaks,
+        vec![
+            peer_ops::Break {
+                op: "addEntry".into(),
+                versions: vec!["1.0.0".into()],
+            },
+            peer_ops::Break {
+                op: "std.journal.list".into(),
+                versions: vec!["1.0.0".into()],
+            },
+        ]
+    );
+    assert!(seen.granted.is_empty(), "{seen:?}");
+    let why = seen.refused.clone().unwrap();
+    assert!(
+        why.contains("`viewer` is not a consumer of this deployment"),
+        "{why}"
+    );
+    // The version last heard stays: a refusal names none.
+    assert_eq!(seen.version, "1.0.0");
+    let lines = ordo_host::apply_op::history(&viewer.pool, 5)
+        .await
+        .expect("history")
+        .linked
+        .lines()
+        .join("\n");
+    assert!(lines.contains("REFUSED: grants nothing here"), "{lines}");
+
+    // Granted again: the consumer, still asking, hears it.
+    holder.activate("1.2.0", HOLDER).await;
+    let seen = heard_until(&viewer.pool, |h| h.refused.is_none()).await;
+    assert!(seen.breaks.is_empty(), "{seen:?}");
+}
+
+/// A stream outlives its peer token: the holder's re-check closes it once
+/// the token expired on its clock. The consumer reads again with a fresh
+/// token and opens it again, and counts nothing lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_token_reopens_the_stream_silently() {
+    let (ids, _holder, viewer, _relay, watch) = following("expiry").await;
+    let lost = watch.lost_count();
+
+    // Past the token's 300 s on every clock here.
+    ids.clock.advance(400);
+    let at = ids.clock.now();
+    let seen = heard_until(&viewer.pool, |h| h.checked_at == at).await;
+    assert!(seen.breaks.is_empty(), "{seen:?}");
+    assert_eq!((seen.refused, seen.trouble), (None, None));
+    assert_eq!(watch.lost_count(), lost, "an expiry is no failure");
+}
+
+/// A consumer version that calls no peer: once it is the only one served,
+/// the peer is no longer followed and its row is forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_no_served_version_calls_is_dropped_and_forgotten() {
+    let (_ids, _holder, viewer, _relay, watch) = following("dropped").await;
+
+    viewer
+        .apply(
+            "domain viewer @ 2.0.0\n\nentity bookmark {\n  title: text\n}\n\n\
+             op bookmarks unbounded =\n  bookmark[title]\n",
+        )
+        .await
+        .expect("applied");
+    watch.nudge();
+    for _ in 0..200 {
+        if watch.following().is_empty() && peer_ops::holders(&viewer.pool).await.unwrap().is_empty()
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "still followed: {:?}, kept: {:?}",
+        watch.following(),
+        peer_ops::holders(&viewer.pool).await
+    );
 }

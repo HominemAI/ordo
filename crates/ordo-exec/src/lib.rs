@@ -539,6 +539,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
             peer_reads::Peers {
                 fetch: &*peers.fetch,
                 chain: &peers.chain,
+                spaces: &peers.spaces,
             },
             pool,
             peers.caller.as_deref(),

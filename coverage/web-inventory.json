@@ -447,6 +447,7 @@
     "crates/ordo-peer/src/peer_reads.rs",
     "crates/ordo-peer/src/peer_settings.rs",
     "crates/ordo-peer/src/peer_uses.rs",
+    "crates/ordo-peer/src/peer_watch.rs",
     "crates/ordo-plan/src/artifact.rs",
     "crates/ordo-plan/src/blind.rs",
     "crates/ordo-plan/src/cost.rs",
@@ -3043,13 +3044,6 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/platform_ops/kit.rs",
-      "expression": "std.person.tenants",
-      "symbol": "MY_TENANTS",
-      "id": "crates/ordo-host/src/platform_ops/kit.rs:operation-candidate:std.person.tenants"
-    },
-    {
-      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/quotas.rs",
       "expression": "std.deployment.quotas",
       "symbol": "QUOTAS",
@@ -3851,17 +3845,17 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-peer/src/peer_uses.rs",
-      "expression": "std.peer.grant",
-      "symbol": "GRANT",
-      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.grant"
+      "file": "crates/ordo-peer/src/consumer_grants.rs",
+      "expression": "std.person.tenants",
+      "symbol": "PERSON_TENANTS",
+      "id": "crates/ordo-peer/src/consumer_grants.rs:operation-candidate:std.person.tenants"
     },
     {
       "kind": "operation-candidate",
       "file": "crates/ordo-peer/src/peer_uses.rs",
-      "expression": "std.peer.recordUse",
-      "symbol": "RECORD_USE",
-      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
+      "expression": "std.peer.grant",
+      "symbol": "GRANT",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.grant"
     },
     {
       "kind": "operation-candidate",
@@ -3883,6 +3877,13 @@
       "expression": "std.peer.keyStatus",
       "symbol": "KEY_STATUS",
       "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.keyStatus"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.recordUse",
+      "symbol": "RECORD_USE",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
     },
     {
       "kind": "route-candidate",

@@ -60,6 +60,11 @@ pub struct Fetch {
     /// Read every page the holder has: nothing bounds the read in one
     /// answer.
     pub whole: bool,
+    /// The space at the holder the call that made this read named for this
+    /// peer (`$peerSpace`). `None` is the holder's default space, the
+    /// setting `ORDO_PEER_<NAME>_SPACE`. The holder decides whether the
+    /// person may read it; nothing here trusts it.
+    pub space: Option<String>,
 }
 
 impl Fetch {
@@ -145,7 +150,16 @@ pub struct Peers<'a> {
     pub fetch: &'a dyn PeerFetch,
     /// The incoming chain, oldest first; empty for a call from a person.
     pub chain: &'a [String],
+    /// The space at each peer the call named (`$peerSpace`), by nickname.
+    /// A peer it names none for is read in its default space.
+    pub spaces: &'a PeerSpaces,
 }
+
+/// The space at each peer one call named, by the `peer` block's nickname.
+pub type PeerSpaces = BTreeMap<String, String>;
+
+/// No peer named: every peer is read in its default space.
+pub static NO_PEER_SPACES: PeerSpaces = BTreeMap::new();
 
 /// What a write needs to serve the peer reads its guards make (step G5b):
 /// the client, the member the write is made for, and the incoming chain.
@@ -156,6 +170,8 @@ pub struct PeerWrite {
     pub fetch: Arc<dyn PeerFetch>,
     pub caller: Option<String>,
     pub chain: Vec<String>,
+    /// The space at each peer the write's call named ([`Peers::spaces`]).
+    pub spaces: PeerSpaces,
 }
 
 /// How a read is paged, so a probe reads the same rows.
@@ -254,7 +270,7 @@ where
             served.insert(s.alias.clone(), Vec::new());
             continue;
         }
-        let mut f = base_fetch(s);
+        let mut f = base_fetch(s, peers.spaces);
         if s.place == Place::Root && !root_whole {
             if let Some((sort, limit)) = window.clone() {
                 f.sort = sort;
@@ -327,7 +343,7 @@ where
             let mut got = Vec::new();
             let size = peers.fetch.batch_keys().max(1);
             for chunk in keys.chunks(size) {
-                let mut f = base_fetch(s);
+                let mut f = base_fetch(s, peers.spaces);
                 f.conds.push(json!({
                     "field": s.read.key_column,
                     "op": "in",
@@ -822,7 +838,7 @@ fn set_served(
 
 /// The fetch every place starts from: the conditions the holder can be
 /// sent, and the fields this read maps.
-fn base_fetch(s: &Site) -> Fetch {
+fn base_fetch(s: &Site, spaces: &PeerSpaces) -> Fetch {
     let r = &s.read;
     let mut pick = vec![r.key_column.clone()];
     for c in &r.columns {
@@ -847,6 +863,7 @@ fn base_fetch(s: &Site) -> Fetch {
         sort: Vec::new(),
         limit: None,
         whole: true,
+        space: spaces.get(r.peer_name()).cloned(),
     }
 }
 
@@ -1136,6 +1153,7 @@ mod tests {
             sort: vec![("created".into(), true), ("id".into(), false)],
             limit: Some(10),
             whole: false,
+            space: None,
         };
         let r = f.refine();
         assert_eq!(r["limit"], 10);

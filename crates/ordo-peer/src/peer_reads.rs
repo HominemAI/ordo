@@ -16,6 +16,15 @@
 //!   the read is refused naming the connection.
 //! - **As itself**, the holder's grant must be marked `as itself`.
 //!
+//! **Which space at the holder.** The one the app named for this peer on
+//! the call being served (`$peerSpace`, [`Fetch::space`]), or else the
+//! default, `ORDO_PEER_<NAME>_SPACE` (owner, 2026-12-06, asks 34 and 35).
+//! Permission is never space to space: the holder checks the token, its
+//! grant, and that space's own rules for the person, as for a direct call.
+//! A call as itself reaches only the default, and naming another is
+//! refused by name. A person refused a named space hears the holder's
+//! answer for a stranger, with the fix.
+//!
 //! Failures keep their [`PeerClientError`] and answer by what a caller can
 //! do: a holder that is down, slow (`ORDO_PEER_TIMEOUT_SECS`) or busy is
 //! `peer_unavailable`; a refusal, or a setting to fix, is `peer_refused`,
@@ -165,6 +174,33 @@ fn fail(e: PeerClientError) -> PeerReadFail {
     }
 }
 
+/// A refusal of a read made in a space the app named at the holder: the
+/// holder's own answer, with what a caller can do. The holder answers a
+/// person who is not a member of that space as it answers a stranger, and
+/// so does this: whether the space exists is not said.
+fn in_named_space(
+    mut out: PeerReadFail,
+    e: &PeerClientError,
+    peer: &str,
+    named: Option<&str>,
+) -> PeerReadFail {
+    let denied = matches!(
+        e,
+        PeerClientError::HolderRefused { status: 403, code, .. }
+            if code == ordo_api::ErrorCode::AccessDenied.as_str()
+    );
+    if let (true, Some(space)) = (denied, named) {
+        out.message = format!(
+            "{}. This read was made in space `{space}` at peer `{peer}`, named in \
+             `$peerSpace`. Fix: name a space there this person is a member of \
+             (`std.person.tenants` through `peer {peer}` lists them), or name none for \
+             `{peer}` to read its default space",
+            out.message
+        );
+    }
+    out
+}
+
 #[async_trait::async_trait]
 impl PeerFetch for DoorReads {
     async fn fetch(
@@ -182,7 +218,24 @@ impl PeerFetch for DoorReads {
             Some(s) => Acting::ForPerson { subject: s },
             None => Acting::AsItself,
         };
-        let holder = self.client.holder(&f.peer).map_err(fail)?;
+        let mut holder = self.client.holder(&f.peer).map_err(fail)?;
+        // The space the app named at the holder (`$peerSpace`). The holder
+        // decides whether the person may read it; this only carries it.
+        let named = f.space.as_ref().filter(|s| **s != holder.space).cloned();
+        if let Some(space) = &named {
+            if subject.is_none() {
+                return Err(PeerReadFail::refused(format!(
+                    "this call names space `{space}` at peer `{}`, and nobody is signed in, so \
+                     it would be made as this deployment itself, which reaches only that \
+                     deployment's own space (the setting {}). Fix: sign in, so the read is \
+                     made on behalf of a person, or name no space for `{}` in `$peerSpace`",
+                    f.peer,
+                    crate::peer_client::space_env(&f.peer),
+                    f.peer
+                )));
+            }
+            holder.space = space.clone();
+        }
         let token = self
             .client
             .token(&holder.handle, acting, chain)
@@ -190,14 +243,24 @@ impl PeerFetch for DoorReads {
             .map_err(fail)?;
         let op = f.op.clone();
         let max = self.number(MAX_ROWS_ENV, DEFAULT_MAX_ROWS);
-        let mut params = json!({ "$refine": f.refine().to_string() });
+        // A grantable platform op takes no refinement: it is read whole, and
+        // the read here applies its conditions to the answer.
+        let mut params = if crate::consumer_grants::takes_refinement(&op) {
+            json!({ "$refine": f.refine().to_string() })
+        } else {
+            json!({})
+        };
+        // With no refinement sent, nothing bounds the holder's answer to
+        // what this read needs, so every page is read: one page would be
+        // the holder's first rows, not the read's.
+        let whole = f.whole || !crate::consumer_grants::takes_refinement(&op);
         let mut rows: Vec<Map<String, Value>> = Vec::new();
         loop {
             let answer = self
                 .client
                 .call_with(&holder, &token, &op, Method::Read, &params)
                 .await
-                .map_err(fail)?;
+                .map_err(|e| in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref()))?;
             rows.extend(
                 answer["rows"]
                     .as_array()
@@ -207,7 +270,7 @@ impl PeerFetch for DoorReads {
             );
             let next = answer["next"].as_str().map(str::to_string);
             match next {
-                Some(n) if f.whole => {
+                Some(n) if whole => {
                     if rows.len() >= max {
                         return Err(PeerReadFail::refused(format!(
                             "this read takes more than {max} rows from `{op}` of peer `{}`, and \

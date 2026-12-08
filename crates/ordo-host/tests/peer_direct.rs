@@ -13,8 +13,8 @@
 //! - a key the identity service does not hold refuses the apply, naming
 //!   how to register it; `--direct` does not register it;
 //! - an op the holder does not grant refuses the apply by name, and
-//!   nothing is stored or recorded;
-//! - a granted program is stored and its use recorded at the holder;
+//!   nothing is stored;
+//! - a granted program is stored, and what the holder serves is kept here;
 //! - a missing setting refuses the apply, naming the setting;
 //! - a rollback to a stored version with a `peer` block is activated with
 //!   no holder settings at all: an activation stores no version, so it
@@ -164,12 +164,17 @@ async fn a_direct_apply_is_checked_against_the_holder_as_through_the_door() {
         "{}",
         out.report
     );
+    assert!(
+        out.report
+            .contains("`ordo peers key --direct` when no host is up"),
+        "{}",
+        out.report
+    );
     assert!(stored(&pool).await.is_empty());
 
     register_custody_key(&ids, &pool).await;
 
-    // An op the holder does not grant: refused by name, nothing stored and
-    // nothing recorded with the holder.
+    // An op the holder does not grant: refused by name, nothing stored.
     let ungranted = program_file(
         "ungranted",
         &consumer_source("1.0.0", &["std.journal.list", "archiveEntry"]),
@@ -183,9 +188,9 @@ async fn a_direct_apply_is_checked_against_the_holder_as_through_the_door() {
         out.report
     );
     assert!(stored(&pool).await.is_empty());
-    assert!(peer_ops::recorded(&holder.pool).await.unwrap().is_empty());
 
-    // Granted: stored, and the holder records what this version calls.
+    // Granted: stored, and what the holder serves is kept here. The holder
+    // keeps nothing about this deployment (owner, 2026-11-30, ask 29).
     let out = ordo(&ids, "apply", vec![calls], &pg.db).await;
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(
@@ -195,13 +200,70 @@ async fn a_direct_apply_is_checked_against_the_holder_as_through_the_door() {
         out.report
     );
     assert_eq!(stored(&pool).await, ["1.0.0"]);
-    let uses = peer_ops::recorded(&holder.pool).await.unwrap();
-    assert_eq!(uses.len(), 1, "{uses:?}");
-    assert_eq!(
-        (uses[0].consumer.as_str(), uses[0].version.as_str()),
-        ("viewer", "1.0.0")
+    assert!(
+        out.report.contains("notes serves 1.0.0 (Ordo"),
+        "{}",
+        out.report
     );
-    assert_eq!(uses[0].ops, ["std.journal.list", "addEntry"]);
+    let seen = peer_ops::holders(&pool).await.unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        (seen[0].peer.as_str(), seen[0].version.as_str()),
+        ("notes", "1.0.0")
+    );
+    drop(holder);
+}
+
+/// A deployment with no program and no admin yet: `ordo peers key
+/// --direct` prints the key and the identity service's admin command, the
+/// admin runs that command, and the first `--direct` apply then passes.
+/// A regression looks like a printed key the direct apply does not sign
+/// with, or a first apply of a consumer that the refusal's own steps
+/// cannot bring through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_direct_apply_passes_once_the_admin_registers_the_printed_key() {
+    let _g = SETTINGS.lock().await;
+    let ids = Ids::start("direct_first").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 84).await;
+    let holder = Holder::start("direct_first", &ids, &ada).await;
+    let (pg, pool) = consumer_db("first").await;
+    set_consumer_settings(&ids, &holder);
+
+    let db = pg.db.clone();
+    // On a thread of its own: the command runs its own runtime.
+    let out = tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || {
+            let args = ["key", "--db", &db, "--direct"].map(String::from);
+            ordo_cli::operator::run("peers", &args)
+        })
+        .join()
+        .expect("the command ran")
+    })
+    .await
+    .expect("joined");
+    assert_eq!(out.code, 0, "{}", out.report);
+    let line = out
+        .report
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("ordo-identity-service deployment consumer-key viewer "))
+        .unwrap_or_else(|| panic!("no admin command: {}", out.report))
+        .to_string();
+    let args: Vec<String> = line.split_whitespace().skip(1).map(String::from).collect();
+    let (code, said) = ordo_identity_service::commands::run(&ids.svc, &args, "test").await;
+    assert_eq!(code, 0, "{said}");
+
+    let calls = program_file(
+        "first",
+        &consumer_source("1.0.0", &["std.journal.list", "addEntry"]),
+    );
+    let out = ordo(&ids, "apply", vec![calls], &pg.db).await;
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert_eq!(stored(&pool).await, ["1.0.0"]);
+    // The holder keeps nothing; the consumer keeps what it serves (G10).
+    let seen = peer_ops::holders(&pool).await.unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].version, "1.0.0");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -228,7 +290,7 @@ async fn a_direct_apply_with_a_setting_missing_is_refused_naming_it() {
         assert!(out.report.contains(named), "{setting}: {}", out.report);
         assert!(stored(&pool).await.is_empty(), "{setting}");
     }
-    assert!(peer_ops::recorded(&holder.pool).await.unwrap().is_empty());
+    assert!(peer_ops::holders(&pool).await.unwrap().is_empty());
 
     // A program that calls no other deployment reads none of them.
     for k in [
@@ -265,12 +327,8 @@ async fn a_direct_rollback_to_a_version_with_a_peer_block_needs_no_holder() {
         let out = ordo(&ids, "apply", vec![file], &pg.db).await;
         assert_eq!(out.code, 0, "{version}: {}", out.report);
     }
-    let last = |uses: Vec<peer_ops::RecordedUse>| {
-        assert_eq!(uses.len(), 1, "{uses:?}");
-        (uses[0].version.clone(), uses[0].ops.clone())
-    };
-    let before = last(peer_ops::recorded(&holder.pool).await.unwrap());
-    assert_eq!(before.0, "1.1.0");
+    let before = peer_ops::holders(&pool).await.unwrap();
+    assert_eq!(before.len(), 1, "{before:?}");
 
     // The recovery case ask 28 names: no host, and the holder's settings
     // gone. The rollback activates a version stored after its check, so it
@@ -297,9 +355,8 @@ async fn a_direct_rollback_to_a_version_with_a_peer_block_needs_no_holder() {
     );
     let active = Versions::on(&pool).active_version().await.unwrap();
     assert_eq!(active.as_deref(), Some("1.0.0"));
-    // Nothing is recorded with the holder: it still holds 1.1.0's use.
-    assert_eq!(
-        last(peer_ops::recorded(&holder.pool).await.unwrap()),
-        before
-    );
+    // The holder was not asked: what this deployment kept of it is as it
+    // was.
+    assert_eq!(peer_ops::holders(&pool).await.unwrap(), before);
+    drop(holder);
 }

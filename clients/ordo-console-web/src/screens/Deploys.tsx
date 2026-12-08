@@ -11,6 +11,8 @@ import {
   unrevoke,
   untilServed,
   type History,
+  type LinkedGrant,
+  type LinkedHolder,
   type Preview,
   type RevokedInUse,
   type StoredVersion,
@@ -519,6 +521,9 @@ export function Deploys(props: { onSignedOut: () => void }) {
             />
           )}
           {past && <TenantTouches atDeployment={atDeployment} onSignedOut={props.onSignedOut} />}
+          {past?.linked && (past.linked.holders.length > 0 || past.linked.grants.length > 0) && (
+            <Linked holders={past.linked.holders} grants={past.linked.grants} />
+          )}
           {past && past.activations.length > 0 && (
             <details className="logs">
               <summary>Activation history ({past.activations.length})</summary>
@@ -540,5 +545,59 @@ export function Deploys(props: { onSignedOut: () => void }) {
       )}
       {prompt}
     </section>
+  );
+}
+
+/**
+ * The deployments linked to this one (owner, 2026-11-30, ask 30): each
+ * holder it calls, with the version it serves and what that breaks here,
+ * and each grant the active version gives. A holder keeps nothing about a
+ * consumer, so a consumer is shown by its grant.
+ */
+function Linked(props: { holders: LinkedHolder[]; grants: LinkedGrant[] }) {
+  return (
+    <>
+      <h2>Linked deployments</h2>
+      {props.holders.length > 0 && (
+        <ul className="kv" aria-label="Deployments this one calls">
+          {props.holders.map((h) => (
+            <li key={h.peer}>
+              <strong className="mono">{h.peer}</strong> serves{' '}
+              <span className="mono">{h.version || 'no version yet'}</span>
+              {h.release && <span className="muted small"> (Ordo {h.release})</span>}{' '}
+              <span className="muted small">heard {when(h.heardAt)}</span>
+              {h.breaks.map((b) => (
+                <div key={b.op} className="small error">
+                  <span className="mono">{b.op}</span> is no longer granted. Version(s){' '}
+                  <span className="mono">{b.versions.join(', ')}</span> call it, so their calls are refused.
+                </div>
+              ))}
+              {h.refused && <div className="small error">It grants this deployment nothing: {h.refused}</div>}
+              {h.trouble && <div className="small error">Not followed: {h.trouble}</div>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {props.grants.length > 0 && (
+        <ul className="kv" aria-label="Grants this deployment gives">
+          {props.grants.map((g) => (
+            <li key={`${g.provider}:${g.grant}`}>
+              <strong className="mono">
+                grant {g.provider ? 'provider ' : ''}
+                {g.grant}
+              </strong>{' '}
+              <span className="muted small">
+                {g.provider
+                  ? 'every deployment it vouches for'
+                  : g.consumer
+                    ? `consumer ${g.consumer}`
+                    : 'no consumer tied to it'}
+              </span>
+              <div className="small mono">{g.ops.join(', ')}</div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
   );
 }

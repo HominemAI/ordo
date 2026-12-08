@@ -22,9 +22,21 @@ fn peers_refuses_what_it_cannot_do_and_names_the_fix() {
         out.report
     );
 
+    // `key` also has a direct path, so its refusal names both.
     let out = operator::run("peers", &["key".into()]);
     assert_ne!(out.code, 0, "{}", out.report);
-    assert!(out.report.contains("--host <h>"), "{}", out.report);
+    assert!(out.report.contains("--host <url>"), "{}", out.report);
+    assert!(out.report.contains("--direct"), "{}", out.report);
+
+    // `--direct` is offered for `key` alone.
+    let out = operator::run("peers", &["rotate-key".into(), "--direct".into()]);
+    assert_ne!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report
+            .contains("`--direct` is not offered for `ordo peers rotate-key`"),
+        "{}",
+        out.report
+    );
 
     let out = operator::run("peers", &["rotate-key".into()]);
     assert_ne!(out.code, 0, "{}", out.report);

@@ -336,6 +336,37 @@ async fn the_anonymous_door() {
     );
     assert_eq!(refined.json()["error"]["code"], "invalid_refinement");
 
+    // A visitor naming a space at a peer, by header or by query, is refused
+    // by name before the cache: each value would otherwise be a new key, a
+    // database miss and a draw on the miss quota (review of PR 192).
+    for i in 0..3 {
+        for a in [
+            call(
+                &app,
+                "GET",
+                "/op/pricing",
+                &[("x-ordo-peer-space", format!("zz=spc_{i}"))],
+                None,
+            )
+            .await,
+            visit(&app, &format!("/op/pricing?%24peerSpace=zz%3Dspc_{i}")).await,
+        ] {
+            assert_eq!(a.status, 400, "{}", String::from_utf8_lossy(&a.body));
+            let e = &a.json()["error"];
+            assert_eq!(e["code"], "invalid_param");
+            assert_eq!(e["param"], "$peerSpace");
+            assert!(
+                e["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("nobody is signed in"),
+                "{e}"
+            );
+            assert_eq!(a.header("x-ordo-cache"), "", "the cache was not consulted");
+        }
+    }
+    assert_eq!(visit(&app, "/op/pricing").await.status, 200);
+
     // A member calling the public op with a token takes the ordinary path.
     let member = call(
         &app,

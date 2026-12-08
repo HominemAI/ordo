@@ -38,10 +38,11 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   projects: [
-    // note_viewer's consumer key is registered at the identity service, and
-    // its apply through its door records its use at notes v2: what a
-    // deployment owner does once (plan-federation-grants.md §7). Every
-    // project after it reads through notes v2's door.
+    // note_viewer's consumer key, registered by stack.sh from `ordo peers
+    // key --direct`, is the one its door shows; its key is registered again
+    // with `std.peer.registerKey`, and its apply through its door is checked
+    // against notes v2's grant (plan-federation-grants.md §7). Every project
+    // after it reads through notes v2's door.
     {
       name: 'door',
       testMatch: /door\/.*\.spec\.ts/,
@@ -64,12 +65,24 @@ export default defineConfig({
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
       },
     },
+    // A call names the space at notes v2 (plan-federation-grants.md §8,
+    // G11): the person's spaces listed, one picked, one refused. It makes
+    // tenants at notes v2 and changes no program, so it runs before v3.
+    {
+      name: 'spaces',
+      testMatch: /spaces\/.*\.spec\.ts/,
+      dependencies: ['door'],
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
+      },
+    },
     // Notes v3 applied over the running notes v2 (plan-versions.md, increment
     // 7a). It changes notes' program for the whole stack, so it runs after.
     {
       name: 'v3',
       testMatch: /v3\/.*\.spec\.ts/,
-      dependencies: ['api', 'browser'],
+      dependencies: ['api', 'browser', 'spaces'],
       use: {
         ...devices['Desktop Chrome'],
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },

@@ -2557,15 +2557,30 @@ peer notes {
   op named twice is refused (`peer_block`).
 - The holder's address is the setting `ORDO_PEER_NOTES_URL`, its handle at
   the identity service `ORDO_PEER_NOTES_DEPLOYMENT` (default the nickname),
-  and the space each call is bound to `ORDO_PEER_NOTES_SPACE`. Never the file.
+  and its default space `ORDO_PEER_NOTES_SPACE`. Never the file. A call
+  may name another space there (below, "Which space at the holder").
 - At each apply, Ordo reads the holder's grant for this deployment
   (`std.peer.grant`, as itself) and refuses, by name, any listed op it does
   not grant (`peer_refused`, line `peer_op_not_granted`). Nothing is stored.
-- When nothing is refused, the holder records what this version calls
-  (`std.peer.recordUse`). The holder's plan and apply then name each consumer
-  a change would break: "note_viewer calls archiveNote". A warning; the
-  holder's apply goes on.
-- `ordo plan` (`std.deployment.plan`) checks the same, recording nothing.
+- The holder keeps nothing about this deployment. The apply shows what it
+  serves ("peer notes serves 0.2.1 (Ordo 0.5.1)") and keeps it here.
+- Between applies, each node reads the holder's grant live
+  (`std.peer.grant?live=1`). The holder's activation of a version pushes a
+  fresh answer. Each op it no longer grants that a version served here
+  calls is a break, named by peer, op and those versions, in the next
+  apply, in `ordo deploys` and in the console's Deploys screen. A holder
+  that no longer grants this deployment anything grants nothing: every op
+  called is a break, with the holder's words. A dropped stream opens
+  again; after a failure it waits `ORDO_PEER_RECONNECT_SECS` (5 s),
+  doubling up to `ORDO_PEER_RECONNECT_MAX_SECS` (300 s). A missing setting,
+  or a holder on a release that cannot send its grant live, is shown there
+  too.
+- The holder's own plan and apply name, from its own grants, each op a
+  change removes or stops granting and the consumer it was granted to:
+  "stops granting archiveNote, granted to note_viewer". A warning; the
+  holder's apply goes on, and from its activation this deployment's calls
+  to that op are refused by name.
+- `ordo plan` (`std.deployment.plan`) checks the same, keeping nothing.
 - A block needs no external.
 - **Removed in G8: the one-line `peer notes`.** It read another deployment's
   tables in a shared database. A file that still writes it is refused
@@ -2594,7 +2609,9 @@ peer notes {
   After the overlap a call signed with the old key is refused. Every node of
   the deployment takes the new version up from the control database within
   15 seconds. `ordo peers key` shows the version and whether it is
-  registered.
+  registered. `ordo peers key --direct` shows the key before any host is
+  up, with the identity service command that registers it, for a first
+  `ordo apply --direct`.
 - Rotating the home space's blind-index key rotates the consumer key too,
   because the key is derived from it. The command that rotates the index key
   holds both index keys: it derives the new consumer key and registers it
@@ -2647,6 +2664,68 @@ at `ORDO_PEER_<NAME>_URL`, never its tables (`plan-federation-grants.md`
   `peer_refused`, with its words. A read that would take more than
   `ORDO_PEER_READ_MAX_ROWS` rows from the holder with nothing to bound them
   there is `peer_refused`, naming the setting.
+
+#### Which space at the holder [ruled 2026-12-06, built G11]
+
+Spaces are not shared across deployments. The holder has its own space
+and its tenant spaces, and every peer read is made in one of them (owner,
+2026-12-06, `federation-build-5-choices-from-steps` asks 34 and 35).
+
+- By default it is `ORDO_PEER_<NAME>_SPACE`.
+- A call names another per peer, as it names its own space:
+  `X-Ordo-Peer-Space: notes=<space id>` (several peers comma-separated),
+  or `$peerSpace` in the envelope (`"notes=<id>"`, or `{"notes": "<id>"}`
+  in a body). The app provides it; the file never names a space.
+- Every peer read of the call uses it: an external read, a batched ref,
+  and a guard's read inside a write.
+- The holder decides. It checks the token, its grant, and the named
+  space's own rules for the person, as for a direct call. Permission is
+  never space to space.
+- A space the person is not in, and one that does not exist, get the
+  holder's one answer for a stranger (`peer_refused`, 403
+  `access_denied`). This deployment adds the space and peer named and the
+  fix.
+- A call with nobody signed in names no space. It is refused at the door
+  (`invalid_param` on `$peerSpace`), before the public cache.
+- A delegated call (an agent acting for a person) names no space either.
+  It reaches each peer's default space only.
+- A call made as this deployment itself reaches only the default. Naming
+  another is refused here, before the holder is asked.
+- A backend function's call carries it to every op the function calls as
+  the caller (`ctx.op`).
+- Checked here:
+  - the shape: a peer name (lowercase letters and digits), a space id
+    (letters, digits, `_`, `-`, at most 128), at most 16 peers;
+  - a header and `$peerSpace` that agree;
+  - a peer the program declares. An unknown peer is refused, listing the
+    peers the program declares.
+  Each refusal is `invalid_param`. A declared peer the op never reads is
+  ignored.
+- A person's spaces at the holder are its `std.person.tenants`: list it
+  in the `peer` block, and the holder grants it by exact name (a pattern,
+  `*` included, never opens it, and a `!` line naming it does not either).
+  No sort or take is sent for it: the consumer reads it whole and sorts
+  and takes here. Read it with an external:
+
+```
+peer notes {
+  std.person.tenants
+}
+
+external notesSpaces from notes."std.person.tenants" shared {
+  id: text <- space
+  tenant: text <- space
+  name: text? <- name
+  role: text? <- role
+  status: text <- status
+}
+```
+
+  It lists the holder's own space (no name), each tenant, guest seats
+  (no role) and suspended seats. It is asked for the person and refused
+  as itself. It takes no refinement: a condition on it runs here.
+- The SDK: `client.withPeerSpace('notes', id)`; `null` reads the default
+  again. `ordo-react`'s client has the same.
 
 ### `peer` alone and `reader`: the shared-database path [ruled 2026-11-17 and 2026-11-18, removed in G8]
 

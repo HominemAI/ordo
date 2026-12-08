@@ -1487,6 +1487,17 @@ fn spell_foreign(name: &str) -> String {
     }
 }
 
+/// Is `name` a peer name: a lowercase letter, then lowercase letters and
+/// digits? The one rule for it, here and at the door that reads
+/// `$peerSpace` (`ordo_api::parse_peer_spaces`), so the setting
+/// `ORDO_PEER_<NAME>_URL` never holds 2 names.
+pub fn is_peer_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
 /// `peer <name> { op … }` (`plan-federation-grants.md` §4): a local nickname
 /// for another Ordo deployment and the ops this one calls on it.
 ///
@@ -1499,16 +1510,7 @@ fn peer_decl(p: &mut Parser) -> Result<PeerDecl, ParseError> {
     let start = p.bump().span; // `peer`
     let name = ident(p, "a peer name")?;
     let span = start.to(name.span);
-    let ok = name
-        .name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase())
-        && name
-            .name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    if !ok {
+    if !is_peer_name(&name.name) {
         return Err(p.err_class_at(
             parser::PEER_NAME,
             name.span,

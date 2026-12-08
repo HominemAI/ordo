@@ -19,6 +19,12 @@ pub(super) async fn spawn_deploy_listener(
     rt: &Runtime,
     pin_every: std::time::Duration,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    // Step G10: follow each holder's grant this deployment's served
+    // versions call. Started before the channel, so a node that cannot
+    // hear deploys still follows its holders.
+    if let Some(watch) = &rt.peer_watch {
+        watch.start();
+    }
     let (listener, mut rx) = match deploy::listen_for_changes(&rt.pg).await {
         Ok(pair) => pair,
         Err(e) => {
@@ -121,6 +127,7 @@ struct Listening {
     spaces: Arc<crate::spaces::Spaces>,
     functions: Arc<crate::functions::HostFunctions>,
     live_streams: ordo_api::live::LiveStreams,
+    peer_watch: Option<Arc<crate::peer_watch::PeerWatch>>,
 }
 
 impl Listening {
@@ -145,6 +152,7 @@ impl Listening {
         let spaces = rt.spaces.clone();
         let functions = rt.functions.clone();
         let live_streams = rt.api.live_streams.clone();
+        let peer_watch = rt.peer_watch.clone();
         Listening {
             pool,
             pg,
@@ -166,6 +174,7 @@ impl Listening {
             spaces,
             functions,
             live_streams,
+            peer_watch,
         }
     }
 }
@@ -230,10 +239,17 @@ async fn apply_pin_read(l: &Listening, read: crate::pin_stream::Read) {
         routines,
         functions,
         live_streams,
+        peer_watch,
         ..
     } = l;
     for line in crate::pin_stream::log_lines(&read) {
         println!("{line}");
+    }
+    // A read of the pins may move the versions served here: what each
+    // holder's grant breaks is worked out again (step G10). A read that
+    // moved nothing changes nothing there, and writes nothing.
+    if let Some(watch) = peer_watch {
+        watch.nudge();
     }
     // A tenant whose pin moved: every live feed this node holds
     // asks its door again now, and a feed opened under the
@@ -518,6 +534,7 @@ async fn on_installed(l: &Listening, from: String, to: String) {
         routines,
         functions,
         live_streams,
+        peer_watch,
         ..
     } = l;
     println!("deploy: {from} -> {to}");
@@ -536,6 +553,15 @@ async fn on_installed(l: &Listening, from: String, to: String) {
     // opened under the old one closes with
     // `version_changed`.
     live_streams.recheck_now();
+    // A consumer following this deployment's grant reads it again (step
+    // G10): the re-check above reads the serving version at the door, and
+    // the door signals its grant read when its grants moved
+    // (`PeerDoor::on_grants_changed`, wired at assembly).
+    // This deployment's own served versions moved: what each holder it
+    // calls breaks here is worked out again.
+    if let Some(watch) = peer_watch {
+        watch.nudge();
+    }
     // Every tenant's database that has not followed is
     // closed as behind until it does. Asked for here, on
     // every replica, because an apply made straight against

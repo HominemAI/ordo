@@ -5,7 +5,8 @@ version.workspace = true
 license.workspace = true
 
 # Federation: calls between Ordo deployments, the consumer's client, its
-# key, the grants a holder gives and the uses a consumer records. It was
+# key, the grants a holder gives and what a consumer learns of each holder
+# (`peer_watch`). It was
 # `ordo_host::{peer_client, peer_key, peer_reads, consumer_grants}` and the
 # lower half of `peer_ops` until 2026-12-04, the fourth unit split out of
 # `ordo-host` (`docs/plan-host-split.md`, "Federation"). It must never
@@ -38,7 +39,8 @@ ordo-schema = { path = "../ordo-schema" }
 ordo-signin = { path = "../ordo-signin" }
 ordo-syntax = { path = "../ordo-syntax" }
 serde_json = "1"
-tokio = { version = "1", features = ["time"] }
+# The live subscription to each holder's grant (`peer_watch.rs`).
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

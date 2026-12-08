@@ -946,6 +946,71 @@ async fn delegated(h: &Harness, id: &str, delegator: &str, ops: &[&str]) -> Stri
     )
 }
 
+/// `call`, naming a space at a peer by `X-Ordo-Peer-Space`.
+async fn call_naming_peer(
+    state: &ApiState,
+    op: &str,
+    bearer: &str,
+    peers: &str,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/op/{op}"))
+        .header("x-ordo-space", DEFAULT_SPACE)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("x-ordo-peer-space", peers)
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(state.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A delegated call reaches each peer's default space only: the holder's
+/// token names the person, not the agent, so a named space would widen
+/// the delegation to every space the person holds there (review of PR
+/// 192). The person's own call with the same header passes the door and
+/// is refused by the executor instead, because this program declares no
+/// peer: an unknown name never reads a default space as if honoured.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_call_names_no_peer_space_and_an_unknown_peer_is_refused() {
+    let h = harness("ordo_del_peer_space", true).await;
+    let for_ana = delegated(&h, "dlg_peer", ADA, &["myProjects"]).await;
+
+    let (st, plain) = call(&h.state, "myProjects", &for_ana).await;
+    assert_eq!(st, StatusCode::OK, "{plain}");
+    let (st, body) = call_naming_peer(&h.state, "myProjects", &for_ana, "notes=spc_red").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code(&body), "invalid_param");
+    assert_eq!(body["error"]["param"], "$peerSpace");
+    let text = body["error"]["message"].as_str().unwrap();
+    assert!(
+        text.contains("delegated call reaches each peer's default space only"),
+        "{text}"
+    );
+
+    let (st, body) = call_naming_peer(
+        &h.state,
+        "myProjects",
+        &human_token(ADA, None),
+        "notes=spc_red",
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code(&body), "invalid_param");
+    let text = body["error"]["message"].as_str().unwrap();
+    assert!(
+        text.contains("`notes`") && text.contains("it declares none"),
+        "{text}"
+    );
+}
+
 fn sorted_rows(body: &Value) -> Vec<String> {
     let mut rows: Vec<String> = body["rows"]
         .as_array()

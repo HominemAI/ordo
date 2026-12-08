@@ -10,6 +10,13 @@
  *   deployment admits people (`VITE_ORDO_SPACE`, `system` by default).
  * - Signed in, `myNotes` lists every note the person may read in notes v2,
  *   read through notes v2's door for that person: notes v2's acl decides.
+ * - Signed in, `mySpaces` lists the person's spaces in notes v2: its own
+ *   space and each tenant they are in. Picking one reads "Your notes" in
+ *   that space (`withPeerSpace('notes', id)`, the header
+ *   `X-Ordo-Peer-Space`). The choice is kept in the address as
+ *   `?notesSpace=`, so a reload or a link keeps it. notes v2 decides
+ *   whether the person may read the space named, and refuses one they are
+ *   not in by name.
  * - A list notes v2 refuses shows the refusal in its own section.
  * - A reload resumes the sign-in through the door's renewal cookie.
  *
@@ -23,7 +30,14 @@ import { result } from '@hominemai/ordo-sdk/auth/second-step.js';
 import { resumeSession } from '@hominemai/ordo-sdk/auth/resume.js';
 import { signOut } from '@hominemai/ordo-sdk/auth/session.js';
 import { OrdoClient } from '@hominemai/ordo-sdk/core/client.js';
-import { myNotes, publicNotes, type MyNotesRow, type PublicNotesRow } from './generated/ops.js';
+import {
+  myNotes,
+  mySpaces,
+  publicNotes,
+  type MyNotesRow,
+  type MySpacesRow,
+  type PublicNotesRow,
+} from './generated/ops.js';
 import { CONNECTION, DOOR, SPACE } from './config.js';
 
 const BINDER_KEY = 'ordo-note-viewer.binder';
@@ -39,21 +53,38 @@ function keep(done: PasskeySession): Held {
   return { token: done.token, expiresAt: done.expiresAt };
 }
 
-function stored(): string | null {
+const SPACE_KEY = 'ordo-note-viewer.notesSpace';
+
+function stored(key = BINDER_KEY): string | null {
   try {
-    return sessionStorage.getItem(BINDER_KEY);
+    return sessionStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function store(binder: string | null): void {
+function store(value: string | null, key = BINDER_KEY): void {
   try {
-    if (binder === null) sessionStorage.removeItem(BINDER_KEY);
-    else sessionStorage.setItem(BINDER_KEY, binder);
+    if (value === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
   } catch {
     // Nothing kept: the person signs in again.
   }
+}
+
+/** The space in notes v2 the page reads "Your notes" in, from the address. */
+const NOTES_SPACE = 'notesSpace';
+
+function chosenSpace(): string | null {
+  return new URLSearchParams(window.location.search).get(NOTES_SPACE);
+}
+
+/** Keep the chosen space in the address, without a new history entry. */
+function keepSpace(space: string | null): void {
+  const url = new URL(window.location.href);
+  if (space === null) url.searchParams.delete(NOTES_SPACE);
+  else url.searchParams.set(NOTES_SPACE, space);
+  window.history.replaceState(null, '', url);
 }
 
 /** This page's address with no query, where the service sends people back. */
@@ -70,6 +101,8 @@ async function returned(): Promise<PasskeySession | null> {
   const binder = stored();
   store(null);
   window.history.replaceState(null, '', here());
+  keepSpace(stored(SPACE_KEY));
+  store(null, SPACE_KEY);
   if (error !== null) throw new Error(`Sign-in did not finish: ${error}.`);
   if (binder === null) throw new Error('Sign-in did not start in this tab. Press Sign in again.');
   const r = result(
@@ -93,6 +126,11 @@ export function App() {
   // list and answer the other (its grant, a field it no longer has).
   const [openError, setOpenError] = useState<string | null>(null);
   const [mineError, setMineError] = useState<string | null>(null);
+  const [spaces, setSpaces] = useState<readonly MySpacesRow[] | null>(null);
+  const [spacesError, setSpacesError] = useState<string | null>(null);
+  // The space in notes v2 "Your notes" is read in; null is notes v2's
+  // default space (the setting ORDO_PEER_NOTES_SPACE).
+  const [notesSpace, setNotesSpace] = useState<string | null>(chosenSpace);
 
   // The public list, with no token.
   useEffect(() => {
@@ -106,6 +144,8 @@ export function App() {
     let alive = true;
     (async () => {
       const done = (await returned()) ?? (await resumeSession(endpoint));
+      // A return from the service puts the chosen space back in the address.
+      if (alive) setNotesSpace(chosenSpace());
       if (alive && done) setHeld(keep(done));
     })()
       .catch((e: unknown) => alive && setError(e instanceof Error ? e.message : String(e)))
@@ -128,18 +168,44 @@ export function App() {
     return done.token;
   }
 
-  // Signed in: every note this person may read in notes v2. Read once per
-  // sign-in.
+  // Signed in: the person's spaces in notes v2, read once per sign-in.
   const signedIn = held !== null;
+  useEffect(() => {
+    if (!signedIn) {
+      setSpaces(null);
+      return;
+    }
+    mySpaces(new OrdoClient({ baseUrl: DOOR, space: SPACE, token }))
+      .rows()
+      .then(setSpaces, (e: unknown) => setSpacesError(String(e)));
+  }, [signedIn]);
+
+  // Signed in: every note this person may read in the chosen space of notes
+  // v2. Read again when the person picks another space.
   useEffect(() => {
     if (!signedIn) {
       setMine(null);
       return;
     }
-    myNotes(new OrdoClient({ baseUrl: DOOR, space: SPACE, token }))
+    let alive = true;
+    setMine(null);
+    setMineError(null);
+    const client = new OrdoClient({ baseUrl: DOOR, space: SPACE, token }).withPeerSpace('notes', notesSpace);
+    myNotes(client)
       .rows()
-      .then(setMine, (e: unknown) => setMineError(String(e)));
-  }, [signedIn]);
+      .then(
+        (rows) => alive && setMine(rows),
+        (e: unknown) => alive && setMineError(String(e)),
+      );
+    return () => {
+      alive = false;
+    };
+  }, [signedIn, notesSpace]);
+
+  function pick(space: string | null) {
+    keepSpace(space);
+    setNotesSpace(space);
+  }
 
   async function signIn() {
     setError(null);
@@ -149,6 +215,7 @@ export function App() {
       const binder = begun['binder'];
       if (typeof redirect !== 'string' || typeof binder !== 'string') throw new Error('The door gave no address to go to.');
       store(binder);
+      store(notesSpace, SPACE_KEY);
       window.location.assign(redirect);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -188,9 +255,25 @@ export function App() {
       </section>
 
       {held && (
+        <section aria-labelledby="spaces-heading">
+          <h2 id="spaces-heading">Your spaces in notes v2</h2>
+          {spacesError ? (
+            <p role="alert">{spacesError}</p>
+          ) : spaces === null ? (
+            <progress aria-label="Loading your spaces" />
+          ) : (
+            <Spaces rows={spaces} chosen={notesSpace} pick={pick} />
+          )}
+        </section>
+      )}
+
+      {held && (
         <section aria-labelledby="mine-heading">
           <h2 id="mine-heading">Your notes</h2>
-          <p>Every note you can read in notes v2: your own and the ones shared with you.</p>
+          <p>
+            Every note you can read in {notesSpace ? <>the space <code>{notesSpace}</code> of</> : 'the default space of'}{' '}
+            notes v2: your own and the ones shared with you.
+          </p>
           {mineError ? (
             <p role="alert">{mineError}</p>
           ) : (
@@ -218,5 +301,37 @@ function Notes(props: {
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * The person's spaces in notes v2, one choice at a time. notes v2's own
+ * space has no name; a guest seat has no role.
+ */
+function Spaces(props: {
+  rows: readonly MySpacesRow[];
+  chosen: string | null;
+  pick: (space: string | null) => void;
+}) {
+  const own = props.rows.find((r) => !r.name);
+  // The default is notes v2's own space; naming it is the same read.
+  const current = props.chosen ?? own?.tenant ?? null;
+  return (
+    <fieldset>
+      <legend>Read your notes in</legend>
+      {props.rows.map((r) => (
+        <label key={r.tenant}>
+          <input
+            type="radio"
+            name="notes-space"
+            value={r.tenant}
+            checked={current === r.tenant}
+            onChange={() => props.pick(r === own ? null : r.tenant)}
+          />
+          {r.name || 'notes v2’s own space'}
+          {r.role ? ` (${r.role})` : ' (guest)'}
+        </label>
+      ))}
+    </fieldset>
   );
 }

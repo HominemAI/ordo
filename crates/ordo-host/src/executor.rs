@@ -182,6 +182,62 @@ impl FixtureExecutor {
             .unwrap_or_default()
     }
 
+    /// The space at each peer the call named ([`ordo_api::PEER_SPACE_PARAM`]),
+    /// checked for shape at the door. Passed to every peer read the op
+    /// makes; never a guard input, and the holder decides what it opens.
+    fn peer_spaces_of(bound: &BoundParams) -> ordo_exec::peer_reads::PeerSpaces {
+        bound
+            .0
+            .get(ordo_api::PEER_SPACE_PARAM)
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(p, s)| s.as_str().map(|s| (p.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every peer a call names a space at must be one the serving program
+    /// declares (a `peer` block or an external from it). A misspelt name
+    /// would otherwise read that peer's default space as if the space had
+    /// been honoured. The refusal lists the peers it does declare.
+    fn declared_peers(
+        schema: &ordo_schema::Schema,
+        spaces: &ordo_exec::peer_reads::PeerSpaces,
+    ) -> Result<(), ExecError> {
+        if spaces.is_empty() {
+            return Ok(());
+        }
+        let declared: Vec<String> = crate::peer_ops::calls_of(schema)
+            .into_iter()
+            .map(|u| u.name)
+            .collect();
+        let unknown: Vec<&String> = spaces.keys().filter(|p| !declared.contains(p)).collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let names = |v: Vec<&String>| {
+            v.iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let known = if declared.is_empty() {
+            "it declares none".to_string()
+        } else {
+            format!("it declares {}", names(declared.iter().collect()))
+        };
+        Err(ExecError::new(
+            ordo_api::ErrorCode::InvalidParam,
+            format!(
+                "`$peerSpace` names a space at {}, and this program reads no such peer: {known}. \
+                 Fix: name a peer the program declares, or drop that pair",
+                names(unknown)
+            ),
+        ))
+    }
+
     fn call_source(op: &OpSpec, bound: &BoundParams) -> Result<String, ExecError> {
         let mut args = Vec::new();
         for p in &op.params {
@@ -368,6 +424,7 @@ impl OpExecutor for FixtureExecutor {
             let caller = Self::caller_of(&bound)?;
             let agent = Self::agent_of(&bound);
             let chain = Self::chain_of(&bound);
+            let peer_spaces = Self::peer_spaces_of(&bound);
             let call = Self::call_source(op, &bound)?;
             // One read of the live program AND of the space binding, held
             // for the whole call: a swap landing mid-request must not move
@@ -395,6 +452,7 @@ impl OpExecutor for FixtureExecutor {
             }
             .map_err(space_refusal)?;
             let view = &bound_space.view;
+            Self::declared_peers(&view.fixture.schema, &peer_spaces)?;
             match op.kind {
                 OpKind::Read => {
                     // The cursor's keys are text on the way out and back;
@@ -440,6 +498,7 @@ impl OpExecutor for FixtureExecutor {
                                 ordo_exec::peer_reads::Peers {
                                     fetch: &**f,
                                     chain: &chain,
+                                    spaces: &peer_spaces,
                                 }
                             }),
                         )
@@ -489,6 +548,7 @@ impl OpExecutor for FixtureExecutor {
                             fetch: f.clone(),
                             caller: Some(caller.clone()),
                             chain: chain.clone(),
+                            spaces: peer_spaces.clone(),
                         }
                     });
                     let first = view

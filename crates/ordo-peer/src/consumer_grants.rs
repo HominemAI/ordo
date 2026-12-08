@@ -72,6 +72,32 @@ pub fn client_env(name: &str) -> String {
     format!("ORDO_CONSUMER_{}_CLIENT", name.to_ascii_uppercase())
 }
 
+/// `std.person.tenants`: the spaces of the person a call is made for, a
+/// platform op every deployment serves (`ordo_host::platform_ops`).
+pub const PERSON_TENANTS: &str = "std.person.tenants";
+
+/// The platform ops a grant may name, besides the program's own: those a
+/// consumer needs to act for a person and that answer about that person
+/// alone (owner, 2026-12-06, `federation-build-5-choices-from-steps` ask
+/// 35: the app learns a person's spaces at the holder by asking the
+/// holder). Only a line that names one exactly grants it: a pattern, `*`
+/// included, matches the program's own ops only, so no grant written
+/// before gains one unasked.
+pub const GRANTABLE_PLATFORM_OPS: [&str; 1] = [PERSON_TENANTS];
+
+/// Each grantable platform op's shape, as `std.peer.grant` answers a
+/// granted op's: its name, its kind and its parameters.
+pub fn platform_op_shape(op: &str) -> Option<Value> {
+    (op == PERSON_TENANTS).then(|| serde_json::json!({ "op": op, "kind": "read", "params": [] }))
+}
+
+/// Does `op` take a refinement at the holder's door? A grantable platform
+/// op does not: its answer is one person's own and small, and it is read
+/// whole.
+pub fn takes_refinement(op: &str) -> bool {
+    !GRANTABLE_PLATFORM_OPS.contains(&op)
+}
+
 /// One grant, expanded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expanded {
@@ -121,6 +147,22 @@ pub struct Refusal {
 /// Expand one grant against `ops`, the program's own op names. Every
 /// problem is returned, not only the first.
 pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> {
+    // A grantable platform op is in reach of a line that grants it by its
+    // exact name ([`GRANTABLE_PLATFORM_OPS`]), and of no pattern unless one
+    // does. A `!` line naming it does not bring it in reach: otherwise
+    // `!std.person.tenants` then `*` would grant it through the pattern.
+    let mut reach: Vec<String> = ops.to_vec();
+    for p in GRANTABLE_PLATFORM_OPS {
+        let named = g
+            .lines
+            .iter()
+            .any(|l| !l.negated && matches!(&l.pattern, GrantPattern::Op(n) if n == p));
+        if named && !reach.iter().any(|o| o == p) {
+            reach.push(p.to_string());
+        }
+    }
+    reach.sort();
+    let ops = &reach[..];
     let header = g.header();
     let mut refusals = Vec::new();
     let at = |i: usize| format!("line {} `{}`", g.lines[i].span.line, g.lines[i].text());
@@ -534,18 +576,21 @@ pub async fn plan_with(
     let serving = serving(pool).await?;
     let ops = program_ops(doc);
     let mut report = check(&schema.grants, &ops, &serving, var);
-    // **The consumers this change would break** (`plan-federation-grants.md`
-    // §4, step G4): each op a consumer recorded it calls that these grants
-    // no longer open to it, named before the apply. Warned, not refused.
+    // **What this change takes from the consumers** (`plan-federation-grants.md`
+    // §4; owner, 2026-11-30, ask 32): each op the serving version grants
+    // that this one removes or stops granting, named with the grant and
+    // its consumer, from this deployment's own grants. Warned, not
+    // refused. The holder keeps no record of what a consumer calls (ask
+    // 29): the consumer works out what breaks there.
     if report.refusals.is_empty() {
-        let uses = crate::peer_uses::recorded(pool)
-            .await
-            .map_err(|e| format!("the consumers' recorded uses could not be read: {e}"))?;
-        report.notes.extend(crate::peer_uses::breaks(
+        // A platform op is never removed by a program: one a grant stops
+        // naming is no longer granted.
+        let mut kept = ops.clone();
+        kept.extend(GRANTABLE_PLATFORM_OPS.iter().map(|p| p.to_string()));
+        report.notes.extend(crate::peer_uses::losses(
             &report.expanded,
             &serving,
-            &ops,
-            &uses,
+            &kept,
             var,
         ));
     }
@@ -573,6 +618,35 @@ mod tests {
         "std.notes.list",
         "std.notesAccess.get",
     ];
+
+    /// A platform op is granted by a line naming it, never by a pattern:
+    /// not by `*`, and not by `*` after a `!` line naming it, which once
+    /// brought it in reach of the pattern (security review, PR 192).
+    #[test]
+    fn a_platform_op_is_granted_only_by_a_line_naming_it() {
+        let granted = |src: &str| -> Result<Vec<String>, Vec<Refusal>> {
+            expand(&grants(src)[0], &ops(OPS)).map(|x| x.grant.ops)
+        };
+        assert!(!granted("grant v {\n  *\n}\n")
+            .expect("expands")
+            .contains(&PERSON_TENANTS.to_string()));
+        let refused = granted("grant v {\n  !std.person.tenants\n  *\n}\n")
+            .expect_err("the `!` line takes nothing away");
+        assert!(
+            refused
+                .iter()
+                .any(|r| r.class == MATCHES_NOTHING && r.text.contains("std.person.tenants")),
+            "{refused:?}"
+        );
+        assert!(granted("grant v {\n  std.person.tenants\n}\n")
+            .expect("expands")
+            .contains(&PERSON_TENANTS.to_string()));
+        assert!(
+            !granted("grant v {\n  std.person.tenants\n  addNote\n  !std.person.tenants\n}\n")
+                .expect("expands")
+                .contains(&PERSON_TENANTS.to_string())
+        );
+    }
 
     #[test]
     fn last_match_wins_and_no_match_is_not_granted() {

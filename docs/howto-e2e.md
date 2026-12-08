@@ -509,7 +509,12 @@ The stack is `examples/note-viewer/e2e/stack.sh`. It starts, in order:
    `viewer`. It reads notes v2 only through notes v2's door
    (`ORDO_PEER_NOTES_URL`); its role is granted nothing in `notes`. People
    sign in through the same service. Each door is its own deployment at the
-   service (`ORDO_IDENTITY_DEPLOYMENT` `notes` and `viewer`).
+   service (`ORDO_IDENTITY_DEPLOYMENT` `notes` and `viewer`). Its first
+   apply is `--direct`, which checks its `peer notes` block against notes
+   v2's grant and registers no key. So the stack prints the viewer's
+   consumer key with `ordo peers key --direct` and registers it with
+   `ordo-identity-service deployment consumer-key viewer <key>` first, as
+   the service's admin does.
 6. **The two pages**: notes v2 on `http://localhost:5290`, built with
    `VITE_ORDO_SPACE=system`, and note_viewer on `http://localhost:5291`.
 
@@ -517,14 +522,15 @@ The Playwright projects:
 
 | Project | What it tests |
 |---|---|
-| `door` | The viewer's apply through its door is refused until its consumer key is registered; the developer registers it with `std.peer.registerKey`, and the apply then checks the `peer notes` block against notes' grant and records the use |
-| `api` | Postgres refuses `viewer_app` every `notes` table, and `notes_app` the viewer's schema. The viewer's door, with no token, answers only notes tagged `public` (notes' `publicNotes`, called as the viewer itself) and refuses `myNotes`. Each side's release check names the other and its release, as it came through the door |
+| `door` | The viewer's door shows the key `ordo peers key --direct` printed. The service's admin removes it, and a `--direct` apply is refused, naming `std.peer.registerKey` and `ordo peers key --direct`. The developer registers it with `std.peer.registerKey`, and an apply through the door then checks the `peer notes` block against notes' grant and shows the version notes serves |
+| `api` | Postgres refuses `viewer_app` every `notes` table, and `notes_app` the viewer's schema. The viewer's door, with no token, answers only notes tagged `public` (notes' `publicNotes`, called as the viewer itself) and refuses `myNotes`. The viewer's release check names notes and its release, as it came through the door; notes' check names no consumer (G10) |
 | `browser` | In order: Ada signs up openly from notes v2 and writes a public and a private note. Signed out, note_viewer shows the public one only. She signs in to note_viewer with the same passkey and sees both, and a reload keeps her signed in. Bo signs up from notes v2 and sees his own note and the public one, never Ada's private one. Cy signs up from note_viewer, holds nothing in notes v2, and sees no private note |
+| `spaces` | notes v2's developer makes 3 tenants (`ordo space create`): Ada owns red and blue, someone else gray. On note_viewer's page Ada sees her spaces listed (`std.person.tenants` through `peer notes`), picks red and sees red's note, picks blue and sees blue's, and a reload keeps the choice. A link naming gray shows notes v2's refusal by name, with the space, the peer and the fix (G11). Each tenant is a database of its own, so `stack.sh` gives notes v2's role `CREATEDB` and drops the last run's tenant databases |
 | `v3` | notes v3 applied over v2 with both pages open: the viewer reads every note through the move |
 | `rename` | notes renames `title` to `heading` (0.3.1). Both ops the viewer reads keep answering `title`, so both lists read through the rename with no change to the viewer |
-| `orphans` | notes stops declaring `tags` (0.3.3) and opens only `myNotes`. Each list shows its refusal by name, the field or the op; the viewer stops reading `tags` and the person's list shows again |
+| `orphans` | notes stops declaring `tags` (0.3.3) and opens only `myNotes`. Each list shows its refusal by name, the field or the op; the viewer stops reading `tags` and calling `publicNotes`, as its apply's grant check asks, and the person's list shows again |
 | `seal` | notes seals `body` (0.3.4, `std sealed`) through its door: the plan is not refused, the table holds no plaintext, and the viewer shows the body |
-| `narrowed` | notes takes `myNotes` off its grant (0.3.5): its apply names the consumer it breaks, and the viewer's page shows the door's refusal naming the op and the grant |
+| `narrowed` | notes takes `myNotes` off its grant (0.3.5): its apply names the consumer it breaks, and the viewer's page shows the door's refusal naming the op and the grant. With no apply of its own, the viewer's door (`std.deployment.versions`, `linked`) shows notes serving 0.3.5 and `myNotes` as a break, through its live read of notes' grant (G10) |
 
 Chromium refuses a passkey on a page with a certificate error. The
 `browser` project tells Chromium to trust the test leaf's key, by its SPKI

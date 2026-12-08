@@ -26,3 +26,10 @@ export type PublishedId = Branded<string, 'published'>;
  */
 export type EntriesId = Branded<string, 'entries'>;
 
+/**
+ * An id addressing `notesSpaces`.
+ *
+ * Typed-id prefix `note-spc`, so a value looks like `note-spc_…`. The brand is compile-time only; the wire sees the string.
+ */
+export type NotesSpacesId = Branded<string, 'notesSpaces'>;
+

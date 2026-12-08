@@ -27,6 +27,7 @@ import type {
 } from './busy.js';
 import { isJsonValue, type JsonValue } from './json.js';
 import { TenantVersions, type VersionChange } from './versions.js';
+import { PEER_SPACE_HEADER, peerSpaceHeader, withPeerSpace, type PeerSpaces } from './peer-space.js';
 import { callFunction, type FunctionCallOptions, type FunctionResponse } from './function.js';
 import type { FileDoor } from './files.js';
 import {
@@ -117,6 +118,13 @@ export interface OrdoClientOptions {
    * required, and it rides as `X-Ordo-Space` on every method.
    */
   readonly space: string;
+  /**
+   * The space at each other deployment this app reads through a `peer`
+   * block, by the block's name: `{ notes: '<space id>' }`. A peer not named
+   * is read in its default space (`ORDO_PEER_<NAME>_SPACE`). Rides as
+   * `X-Ordo-Peer-Space` on every op call. See {@link OrdoClient.withPeerSpace}.
+   */
+  readonly peerSpaces?: PeerSpaces | undefined;
   /**
    * The caller's token. Optional: a public op (`spec.public`) can be called
    * with none, and then the call sends no `Authorization` and no
@@ -213,6 +221,8 @@ export function renewedBy(renew: (() => Promise<boolean>) | undefined): Promise<
 
 export class OrdoClient {
   readonly space: string;
+  /** The space named at each peer; empty reads every peer in its default. */
+  readonly peerSpaces: PeerSpaces;
 
   readonly #baseUrl: string;
   readonly #token: TokenSource | undefined;
@@ -228,6 +238,7 @@ export class OrdoClient {
   constructor(options: OrdoClientOptions) {
     this.#versions = options.tenantVersions ?? new TenantVersions();
     this.space = options.space;
+    this.peerSpaces = options.peerSpaces ?? {};
     this.#baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.#token = options.token;
     this.#renew = options.renewToken;
@@ -275,6 +286,7 @@ export class OrdoClient {
       {
         baseUrl: this.#baseUrl,
         space: this.space,
+        peerSpaces: this.peerSpaces,
         token: async () =>
           this.#token === undefined ? undefined : typeof this.#token === 'function' ? await this.#token() : this.#token,
         transport: (url, init, onRetry) => this.#send(url, init, 'busy', onRetry),
@@ -287,9 +299,26 @@ export class OrdoClient {
 
   /** A client bound to a different space; everything else is shared. */
   withSpace(space: string): OrdoClient {
+    return this.#with(space, this.peerSpaces);
+  }
+
+  /**
+   * A client whose calls read the peer `peer` in `space`, one of that
+   * deployment's spaces; `null` reads it in its default again. Everything
+   * else is shared. The other deployment decides whether the signed-in
+   * person may read that space; its `std.person.tenants`, read through the
+   * `peer` block, lists the ones they are in. Throws `TypeError` for a name
+   * or id the door would refuse.
+   */
+  withPeerSpace(peer: string, space: string | null): OrdoClient {
+    return this.#with(this.space, withPeerSpace(this.peerSpaces, peer, space));
+  }
+
+  #with(space: string, peerSpaces: PeerSpaces): OrdoClient {
     return new OrdoClient({
       baseUrl: this.#baseUrl,
       space,
+      peerSpaces,
       token: this.#token,
       renewToken: this.#renew,
       fetch: this.#fetch,
@@ -420,6 +449,10 @@ export class OrdoClient {
     // Preferred over `$space` on every method: a space id in a query string
     // ends up in proxy logs and `Referer` headers (§2).
     if (!anonymousPublic) headers['X-Ordo-Space'] = this.space;
+    // The space at each peer, beside the space here. A call with no token
+    // reaches only a peer's default, and the door says so by name.
+    const peers = peerSpaceHeader(this.peerSpaces);
+    if (peers) headers[PEER_SPACE_HEADER] = peers;
     // The pin is per-op (§10). A registry-wide pin marks every call stale
     // after any unrelated deploy, and a signal that fires constantly is one
     // clients learn to ignore.

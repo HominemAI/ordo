@@ -64,6 +64,10 @@ pub struct CallerDoor {
     token: String,
     space: String,
     principal: String,
+    /// The space at each peer the function's own call named
+    /// (`$peerSpace`), passed to every op it calls as the caller, so
+    /// `ctx.op` reads the same spaces the page asked for.
+    peer_spaces: std::collections::BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for CallerDoor {
@@ -89,7 +93,15 @@ impl CallerDoor {
             token,
             space,
             principal,
+            peer_spaces: Default::default(),
         }
+    }
+
+    /// The same door, with the space at each peer the function's call
+    /// named. The door already checked them as it checks an op call's.
+    pub fn with_peer_spaces(mut self, spaces: std::collections::BTreeMap<String, String>) -> Self {
+        self.peer_spaces = spaces;
+        self
     }
 
     /// Op `name` as the caller's tenant's version declares it
@@ -163,6 +175,17 @@ impl CallerDoor {
             crate::router::AGENT_PARAM.into(),
             Value::String(acting.to_string()),
         );
+        if !self.peer_spaces.is_empty() {
+            bound.0.insert(
+                crate::router::PEER_SPACE_PARAM.into(),
+                Value::Object(
+                    self.peer_spaces
+                        .iter()
+                        .map(|(p, s)| (p.clone(), Value::String(s.clone())))
+                        .collect(),
+                ),
+            );
+        }
         match self
             .state
             .executor

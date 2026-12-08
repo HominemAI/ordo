@@ -449,13 +449,15 @@ async fn assemble_program(
         &space,
     );
 
-    let Quotas { quotas, quota_gate } = choose_quota_gate(&metrics);
+    // Ask 38: one predicate for the gate and the usage ledger.
+    let exempt = crate::quotas::QuotaExemption::at_home(&space.0);
+    let Quotas { quotas, quota_gate } = choose_quota_gate(&metrics, &exempt);
     let public_path = read_public_path(&metrics)?;
     let external_gate = watch_external(&boot)?;
     let external_for_health = external_gate.clone();
     let api = ApiState {
         registry: deployment.handle(),
-        executor: dispatch_executor(&boot, &pg, platform_ops, external_gate),
+        executor: dispatch_executor(&boot, &pg, platform_ops, external_gate, &exempt),
         access: access.clone(),
         quota: quota_gate,
         bus,
@@ -2552,7 +2554,7 @@ struct Quotas {
 }
 
 /// 17n M2: the quota gate.
-fn choose_quota_gate(metrics: &Arc<Metrics>) -> Quotas {
+fn choose_quota_gate(metrics: &Arc<Metrics>, exempt: &crate::quotas::QuotaExemption) -> Quotas {
     // 17n M2: `PgQuotas` when the ledger is on, `NoQuota` otherwise — a
     // deployment with no `$quotas` row is never refused either way, since
     // `PgQuotas::check` starts with nothing configured and only gates what
@@ -2561,7 +2563,10 @@ fn choose_quota_gate(metrics: &Arc<Metrics>) -> Quotas {
         .usage_enabled()
         .then(|| Arc::new(crate::quotas::PgQuotas::new(metrics.clone())));
     let quota_gate: Arc<dyn ordo_api::QuotaGate> = match &quotas {
-        Some(q) => q.clone(),
+        Some(q) => Arc::new(crate::quotas::ExemptingGate {
+            inner: q.clone(),
+            exempt: exempt.clone(),
+        }),
         None => Arc::new(ordo_api::NoQuota),
     };
     Quotas { quotas, quota_gate }
@@ -2675,6 +2680,7 @@ fn dispatch_executor(
     pg: &PoolConfig,
     platform_ops: Arc<crate::platform_ops::PlatformOps>,
     external_gate: Arc<crate::external_check::ExternalGate>,
+    exempt: &crate::quotas::QuotaExemption,
 ) -> Arc<crate::metrics::MeteredExecutor> {
     let Boot {
         metrics, spaces, ..
@@ -2683,28 +2689,31 @@ fn dispatch_executor(
     // is timed like any other op's. With the order reversed the
     // platform executor answers `std.space.*` before the meter is
     // reached, and those ops would never appear in the histograms.
-    Arc::new(crate::metrics::MeteredExecutor::new(
-        Arc::new(crate::external_check::ExternalGated::new(
-            Arc::new(crate::platform_ops::PlatformExecutor::new(
-                Arc::new(crate::FixtureExecutor {
-                    spaces: spaces.clone(),
-                    // The `Pg` handle `FixtureExecutor` still carries. It is
-                    // used by nothing on the dispatch path — see the note on
-                    // the field — and the door's access question goes
-                    // through `SwappableAccess`, never through
-                    // `MemberAccess`.
-                    pg: ordo_conformance::Pg {
-                        db: pg.db.clone(),
-                        ..ordo_conformance::Pg::default()
-                    },
-                    page_size: 50,
-                }),
-                platform_ops,
+    Arc::new(
+        crate::metrics::MeteredExecutor::new(
+            Arc::new(crate::external_check::ExternalGated::new(
+                Arc::new(crate::platform_ops::PlatformExecutor::new(
+                    Arc::new(crate::FixtureExecutor {
+                        spaces: spaces.clone(),
+                        // The `Pg` handle `FixtureExecutor` still carries. It is
+                        // used by nothing on the dispatch path — see the note on
+                        // the field — and the door's access question goes
+                        // through `SwappableAccess`, never through
+                        // `MemberAccess`.
+                        pg: ordo_conformance::Pg {
+                            db: pg.db.clone(),
+                            ..ordo_conformance::Pg::default()
+                        },
+                        page_size: 50,
+                    }),
+                    platform_ops,
+                )),
+                external_gate,
             )),
-            external_gate,
-        )),
-        metrics.clone(),
-    ))
+            metrics.clone(),
+        )
+        .exempting(exempt.as_usage()),
+    )
 }
 
 /// The platform routes' state.

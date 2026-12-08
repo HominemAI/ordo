@@ -252,6 +252,9 @@ impl IdentityAccess {
     /// Tell the door the deployment's own space. Once.
     pub fn wire_console_home(&self, home: &str) {
         let _ = self.console_home.set(home.to_string());
+        // The engine's opening (ask 37) is for this space alone.
+        self.engine
+            .set_own_space(&ordo_identity::principal::SpaceId(home.to_string()));
     }
 
     /// The same, for a door being built.

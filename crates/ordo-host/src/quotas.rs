@@ -354,6 +354,60 @@ impl QuotaGate for PgQuotas {
     }
 }
 
+// ── the ops exempt from the own space's quota (ask 38) ──────────────────
+
+/// **A person's own op is exempt from the deployment's own space's quota**
+/// (owner, 2026-12-08, board ask 38: "Should this 1 op be exempt from that
+/// quota?" "yes"). In the own space `std.person.tenants` answers any
+/// signed-in person (ask 37), so its calls are not that space's traffic.
+/// It is neither gated nor counted there, for anyone. In a tenant it is
+/// gated and counted as before. This line is the one switch.
+pub const PERSON_OPS_EXEMPT_AT_HOME: bool = true;
+
+/// The one predicate the quota gate ([`ExemptingGate`]) and the usage
+/// ledger (`MeteredExecutor::exempting`) both read: the space and the op
+/// name, no token.
+#[derive(Clone, Debug)]
+pub struct QuotaExemption {
+    home: String,
+}
+
+impl QuotaExemption {
+    /// The exemption for a deployment whose own space is `home`.
+    pub fn at_home(home: &str) -> QuotaExemption {
+        QuotaExemption {
+            home: home.to_string(),
+        }
+    }
+
+    /// Is a call of `op` in `space` exempt from that space's quota?
+    pub fn covers(&self, space: &str, op: &str) -> bool {
+        PERSON_OPS_EXEMPT_AT_HOME && space == self.home && crate::platform_ops::person_scoped(op)
+    }
+
+    /// The same, in the shape the usage ledger takes.
+    pub fn as_usage(&self) -> crate::metrics::UsageExempt {
+        let me = self.clone();
+        Arc::new(move |space: &str, op: &str| me.covers(space, op))
+    }
+}
+
+/// A quota gate that lets an exempt call through and asks `inner` about
+/// every other.
+pub struct ExemptingGate {
+    pub inner: Arc<dyn QuotaGate>,
+    pub exempt: QuotaExemption,
+}
+
+impl QuotaGate for ExemptingGate {
+    fn check(&self, space: &str, op: &OpSpec) -> QuotaDecision {
+        if self.exempt.covers(space, &op.name) {
+            return QuotaDecision::Within;
+        }
+        self.inner.check(space, op)
+    }
+}
+
 /// `Exceeded` beats `Warn` beats `Within` — the order [`PgQuotas::check`]
 /// folds a space's several quantities down to the one decision the door
 /// acts on.

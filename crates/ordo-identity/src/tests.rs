@@ -3595,3 +3595,101 @@ fn a_pins_v2_grant_is_re_recorded_from_its_version_and_compared_on_use() {
     move_to(&pins, &space(), "0.1.0");
     assert!(e.check(&holder(old), &space(), "txns.list", T0).is_allow());
 }
+
+// ───────────── the opening in the own space (ask 37, 2026-12-08) ─────────────
+
+/// The own space is `space()`, `me.list` is open to any person there, and
+/// the profile does not list it for any role.
+fn opened_engine() -> AccessEngine {
+    let mut e = engine_with_profile();
+    e.deploy_op("me.list", base_pin(b"me.list v1"));
+    e.deploy_op("txns.list", base_pin(b"txns.list v1"));
+    e.open_to_any_person("me.list");
+    e.set_own_space(&space());
+    e
+}
+
+/// A person with no seat in the own space is answered there, and refused
+/// in any other space and for any other op.
+#[test]
+fn the_opening_answers_a_person_without_a_seat_in_the_own_space_only() {
+    let e = opened_engine();
+    let cy = user("cy");
+    assert!(e
+        .check(&human_claims(&cy), &space(), "me.list", T0)
+        .is_allow());
+    assert_eq!(
+        e.check(&human_claims(&cy), &other_space(), "me.list", T0),
+        Decision::Deny {
+            op: "me.list".into(),
+            reason: DenyReason::NoMembership
+        }
+    );
+    assert!(!e
+        .check(&human_claims(&cy), &space(), "txns.list", T0)
+        .is_allow());
+}
+
+/// Unset, the own space opens nothing.
+#[test]
+fn the_opening_is_closed_until_the_own_space_is_known() {
+    let mut e = engine_with_profile();
+    e.open_to_any_person("me.list");
+    assert!(!e
+        .check(&human_claims(&user("cy")), &space(), "me.list", T0)
+        .is_allow());
+}
+
+/// A guest seat is answered; a suspended seat is refused, as today.
+#[test]
+fn the_opening_answers_a_guest_and_refuses_a_suspended_seat() {
+    let mut e = opened_engine();
+    let guest = user("guest");
+    e.set_member(&space(), &guest, "mem_guest", None);
+    assert!(e
+        .check(&human_claims(&guest), &space(), "me.list", T0)
+        .is_allow());
+    let gone = user("gone");
+    e.set_membership(&space(), &gone, Role::Viewer);
+    e.suspend(&space(), &gone);
+    assert_eq!(
+        e.check(&human_claims(&gone), &space(), "me.list", T0),
+        Decision::Deny {
+            op: "me.list".into(),
+            reason: DenyReason::PrincipalSuspended
+        }
+    );
+}
+
+/// A capability token and a delegated token are not the person: neither
+/// is answered through the opening.
+#[test]
+fn the_opening_refuses_capability_and_delegated_tokens() {
+    let mut e = opened_engine();
+    let grant = e
+        .grant_for(GrantId("gr_me".into()), &space(), ops(&["txns.list"]), T1)
+        .expect("deployed");
+    let cap = TokenClaims {
+        principal: PrincipalId("agt_x".into()),
+        capability: Some(grant),
+        ..human_claims(&user("cy"))
+    };
+    assert!(!e.check(&cap, &space(), "me.list", T0).is_allow());
+    e.set_membership(&space(), &user("ada"), Role::Viewer);
+    let delegated = TokenClaims {
+        principal: PrincipalId("agt_ellanor".into()),
+        delegation: Some(ada_delegation(T1)),
+        ..human_claims(&user("cy"))
+    };
+    assert!(!e.check(&delegated, &space(), "me.list", T0).is_allow());
+    assert!(!e.opened_to(&delegated, &space(), "me.list"));
+}
+
+/// A principal id that is another person's member id here is not opened:
+/// the op would read the caller as that member.
+#[test]
+fn the_opening_refuses_a_principal_id_another_member_holds_as_member_id() {
+    let mut e = opened_engine();
+    e.set_member(&space(), &user("bo"), "usr_cy", Some(Role::Viewer));
+    assert!(!e.opened_to(&human_claims(&user("cy")), &space(), "me.list"));
+}

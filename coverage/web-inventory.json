@@ -300,6 +300,7 @@
     "crates/ordo-host/src/pause.rs",
     "crates/ordo-host/src/peer_door.rs",
     "crates/ordo-host/src/peer_ops.rs",
+    "crates/ordo-host/src/person_seats.rs",
     "crates/ordo-host/src/platform_ops.rs",
     "crates/ordo-host/src/platform_ops/all_names.rs",
     "crates/ordo-host/src/platform_ops/dispatch.rs",

@@ -460,6 +460,20 @@ const GRAY: &str = "spc_gray";
 /// accept makes.
 const LENT: &str = "spc_lent";
 
+/// Every space over its quota.
+struct OverQuota;
+
+impl ordo_api::QuotaGate for OverQuota {
+    fn check(&self, _: &str, _: &OpSpec) -> ordo_api::QuotaDecision {
+        ordo_api::QuotaDecision::Exceeded {
+            quantity: "requests",
+            used: 10,
+            limit: 1,
+            grace: 0,
+        }
+    }
+}
+
 struct Holder {
     address: String,
     memo_calls: Seen,
@@ -507,6 +521,24 @@ impl Holder {
     /// [`Holder::start`], with Ada given `seats` more viewer seats, in
     /// spaces `spc_seat001` and on, before the door reads its members.
     async fn start_seated(name: &str, ids: &Ids, ada: &str, bob: &str, seats: usize) -> Holder {
+        Holder::start_with(name, ids, ada, bob, seats, true).await
+    }
+
+    /// [`Holder::start`], with Ada holding no seat in the default space,
+    /// only her tenants' and her guest seat, and every space over its quota
+    /// but for what the deployment exempts (ask 38).
+    async fn start_away(name: &str, ids: &Ids, ada: &str, bob: &str) -> Holder {
+        Holder::start_with(name, ids, ada, bob, 0, false).await
+    }
+
+    async fn start_with(
+        name: &str,
+        ids: &Ids,
+        ada: &str,
+        bob: &str,
+        seats: usize,
+        ada_at_home: bool,
+    ) -> Holder {
         let source = format!("{FIXTURE}\n{HOLDER}");
         let f = Arc::new(Fixture::from_source(&source, SEED).expect("the holder compiles"));
         let pg = Pg::scoped(&format!("ordo_peerr_holder_{name}"));
@@ -577,6 +609,12 @@ impl Holder {
              '{ada_here}', 'Ada', 'principal', 1, NULL, 'active', '2026-11-26')"
         ))
         .expect("Ada's guest seat");
+        if !ada_at_home {
+            pg.exec(&format!(
+                "DELETE FROM members WHERE \"$space\" = '{DEFAULT_SPACE}' AND id = 'mem_ada'"
+            ))
+            .expect("Ada leaves the default space");
+        }
         if seats > 0 {
             pg.exec(&format!(
                 "INSERT INTO members (\"$space\", id, principal, \"displayName\", kind, \
@@ -690,7 +728,14 @@ impl Holder {
             registry: deployment.handle(),
             executor: executor.clone(),
             access: door,
-            quota: Arc::new(ordo_api::NoQuota),
+            quota: if ada_at_home {
+                Arc::new(ordo_api::NoQuota)
+            } else {
+                Arc::new(ordo_host::quotas::ExemptingGate {
+                    inner: Arc::new(OverQuota),
+                    exempt: ordo_host::quotas::QuotaExemption::at_home(DEFAULT_SPACE),
+                })
+            },
             bus: Arc::new(MemoryBus::new()),
             replay: Arc::new(MemoryReplayCache::new()),
             attest: Arc::new(ordo_api::attest::NoAttestation),
@@ -1484,6 +1529,60 @@ async fn the_person_lists_their_spaces_at_the_holder() {
     want.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(listed, want, "{rows:?}");
     assert_eq!(holder.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
+}
+
+/// **Ask 37 (owner, 2026-12-08).** Ada holds no seat in notes' own space,
+/// only her tenants and a guest seat. Through the peer she still lists
+/// them: notes' own space answers any signed-in person with their own
+/// seats. Before the ruling the engine refused her there for want of a
+/// role. A call as the viewer itself is still refused: it is made for
+/// nobody.
+///
+/// **Ask 38 (owner, 2026-12-08).** Here notes' every space is over its
+/// quota, and the listing is answered anyway: the op is exempt from the
+/// own space's quota, through a peer as directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
+    let ids = Ids::start("away").await;
+    let ada = ids.sign_up("viewer", "Ada", 91).await;
+    let bob = ids.sign_up("notes", "Bob", 92).await;
+    let holder = Holder::start_away("away", &ids, &ada, &bob).await;
+    let viewer = Consumer::start("away", &ids, &holder.address, &ada, &[]).await;
+    let rows = viewer
+        .read("notesSpaces", "mem_ann")
+        .await
+        .expect("Ada's spaces at notes, with no seat in its own space");
+    let listed: Vec<(String, Value)> = rows
+        .iter()
+        .map(|r| (r["tenant"].as_str().unwrap().to_string(), r["role"].clone()))
+        .collect();
+    let mut want = vec![
+        (BLUE.to_string(), json!("owner")),
+        (LENT.to_string(), Value::Null),
+        (RED.to_string(), json!("owner")),
+    ];
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(listed, want, "{rows:?}");
+    assert_eq!(holder.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
+    // Her tenant data is still hers alone: the default space's memos are
+    // not opened to her by the ruling.
+    let e = viewer
+        .read("allEntries", "mem_ann")
+        .await
+        .expect_err("no seat in the default space");
+    assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
+    // In her own tenant the quota is met as before: the exemption is the
+    // listing's, in the own space.
+    let e = viewer
+        .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(RED))
+        .await
+        .expect_err("red is over its quota");
+    assert!(e.message.contains("quota_exceeded"), "{e:?}");
+    // As itself: refused, by the holder's door or before it.
+    viewer
+        .read("notesSpaces", "$anonymous")
+        .await
+        .expect_err("a call as itself lists nobody's spaces");
 }
 
 /// More spaces than one page of the holder's (50) and than the op's

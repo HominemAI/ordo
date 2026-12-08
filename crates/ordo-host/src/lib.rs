@@ -70,6 +70,7 @@ pub mod own_download;
 pub mod pause;
 pub mod peer_door;
 pub mod peer_ops;
+pub mod person_seats;
 pub mod platform_ops;
 pub mod presence;
 pub mod proxy;

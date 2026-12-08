@@ -360,7 +360,17 @@ export function prefixes(path) {
  * .config/ci-test-map.json. Without them every test of a reached crate
  * runs, as before.
  */
-export function affected({ files, packages, readersOf = () => [], io = { read: () => null, list: () => [] }, hostMap = null }) {
+export function affected(input) {
+  // Whether the change touches peers is said on every answer, a run of
+  // everything included: PR 192's merge changed Cargo.lock, was answered
+  // by `everything`, and lost the mark (2026-12-07).
+  const r = reach(input);
+  r.peers = touchesPeers(input.files);
+  if (r.peers) r.federationE2e = true;
+  return r;
+}
+
+function reach({ files, packages, readersOf = () => [], io = { read: () => null, list: () => [] }, hostMap = null }) {
   const code = new Set(); // crates whose code changed: they and their dependents
   const tests = new Set(); // crates whose tests run whole, unit and doc tests too
   const bins = new Map(); // crate -> Set of test binaries, or null for all of them
@@ -556,12 +566,10 @@ export function affected({ files, packages, readersOf = () => [], io = { read: (
   if (any(built, CONSOLE_E2E_BUILDS)) flags.consoleE2e = true;
   if (any(built, IDENTITY_E2E_BUILDS)) flags.identityE2e = true;
   if (any(built, FEDERATION_E2E_BUILDS)) flags.federationE2e = true;
-  // A peer path reaches it by itself, whatever the crate graph says.
-  if (touchesPeers(files)) flags.federationE2e = true;
   // ordo-gen writes the clients' generated halves.
   if (built.has('ordo-gen')) CLIENT_JOBS.forEach((c) => clients.add(c));
 
-  return { full: false, reason: `${files.length} changed paths`, crates, scope, clients, examples, ...flags, peers: touchesPeers(files) };
+  return { full: false, reason: `${files.length} changed paths`, crates, scope, clients, examples, ...flags };
 }
 
 /**

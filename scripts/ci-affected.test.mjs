@@ -492,6 +492,9 @@ console.log('ok   testFilter');
   }
   assert.equal(touchesPeers(['crates/ordo-peer/src/lib.rs']), true, 'the ordo-peer crate touches peers');
   assert.equal(touchesPeers(['crates/ordo-host/src/router.rs', 'docs/a.md']), false, 'a path without peer in it does not');
+  // PR 192's merge: Cargo.lock made it a run of everything and the mark was lost.
+  check('push to bleeding that touches peers and changes Cargo.lock runs the federation e2e', push('Cargo.lock', 'crates/ordo-host/src/peer_door.rs'), { federation_e2e: 'true', console_e2e: 'false', e2e: 'evolution' });
+  check('push to bleeding that changes Cargo.lock alone: no federation e2e', push('Cargo.lock'), { federation_e2e: 'false' });
   check('pull request into bleeding that touches peers: still no e2e', tiered('none', 'crates/ordo-host/src/peer_door.rs'), { federation_e2e: 'false', notes_e2e: 'false' });
   check('push to bleeding: no e2e when the notes e2e is not reached', push('crates/ordo-blob/src/lib.rs'), {
     notes_e2e: 'false', s3: 'true', ...off,

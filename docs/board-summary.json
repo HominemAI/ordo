@@ -1,6 +1,6 @@
 {
  "date": "2026-12-08",
- "text": "PRs 191 to 193 are merged (1 merge, PR 192). The federation e2e ran on the merge: 16 passed. A push to bleeding that touches peers now runs it. Boot time measured: PR 191 did not slow it. Open with you: ask 37 on [[federation-build-5-choices-from-steps]]. 2 flaky tests are filed: [[host-boot-test-no-answer-once]], [[versions-shadow-lock-db-error-flake]].",
+ "text": "PR 194 is merged: a person's spaces at another deployment list for any signed-in person, exempt from the own space's quota (asks 37, 38). The federation e2e ran on the merge by the new peers rule: 17 passed. CI is green. Open with you: ask 39 on [[federation-build-5-choices-from-steps]]. 2 flaky tests are filed: [[host-boot-test-no-answer-once]], [[versions-shadow-lock-db-error-flake]].",
  "tiles": [
   [
    "4,060",
@@ -56,7 +56,7 @@
  "look": [
   {
    "id": "federation-build-5-choices-from-steps",
-   "why": "ask 37"
+   "why": "ask 39"
   }
  ]
 }

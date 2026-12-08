@@ -1964,3 +1964,4 @@
 {"seq": 1966, "item": "federation-build-5-choices-from-steps", "ask": 37, "at": "2026-12-08T01:42:15Z", "status": "open", "text": "an app can call and request ops that exists in the deployment space... How did we do these before federation specifically?", "source": "page", "read": true}
 {"seq": 1967, "item": "federation-build-5-choices-from-steps", "ask": 37, "at": "2026-12-08T08:17:26Z", "status": "open", "text": "Proceed.", "source": "page", "read": true}
 {"seq": 1968, "item": "federation-build-5-choices-from-steps", "ask": 37, "at": "2026-12-08", "status": "decided", "text": "Proceed.", "source": "record", "read": true}
+{"seq": 1969, "item": "federation-build-5-choices-from-steps", "ask": 38, "at": "2026-12-08", "status": "decided", "text": "yes", "source": "record", "read": true}

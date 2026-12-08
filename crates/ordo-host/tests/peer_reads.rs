@@ -460,6 +460,20 @@ const GRAY: &str = "spc_gray";
 /// accept makes.
 const LENT: &str = "spc_lent";
 
+/// Every space over its quota.
+struct OverQuota;
+
+impl ordo_api::QuotaGate for OverQuota {
+    fn check(&self, _: &str, _: &OpSpec) -> ordo_api::QuotaDecision {
+        ordo_api::QuotaDecision::Exceeded {
+            quantity: "requests",
+            used: 10,
+            limit: 1,
+            grace: 0,
+        }
+    }
+}
+
 struct Holder {
     address: String,
     memo_calls: Seen,
@@ -511,7 +525,8 @@ impl Holder {
     }
 
     /// [`Holder::start`], with Ada holding no seat in the default space,
-    /// only her tenants' and her guest seat.
+    /// only her tenants' and her guest seat, and every space over its quota
+    /// but for what the deployment exempts (ask 38).
     async fn start_away(name: &str, ids: &Ids, ada: &str, bob: &str) -> Holder {
         Holder::start_with(name, ids, ada, bob, 0, false).await
     }
@@ -713,7 +728,14 @@ impl Holder {
             registry: deployment.handle(),
             executor: executor.clone(),
             access: door,
-            quota: Arc::new(ordo_api::NoQuota),
+            quota: if ada_at_home {
+                Arc::new(ordo_api::NoQuota)
+            } else {
+                Arc::new(ordo_host::quotas::ExemptingGate {
+                    inner: Arc::new(OverQuota),
+                    exempt: ordo_host::quotas::QuotaExemption::at_home(DEFAULT_SPACE),
+                })
+            },
             bus: Arc::new(MemoryBus::new()),
             replay: Arc::new(MemoryReplayCache::new()),
             attest: Arc::new(ordo_api::attest::NoAttestation),
@@ -1515,6 +1537,10 @@ async fn the_person_lists_their_spaces_at_the_holder() {
 /// seats. Before the ruling the engine refused her there for want of a
 /// role. A call as the viewer itself is still refused: it is made for
 /// nobody.
+///
+/// **Ask 38 (owner, 2026-12-08).** Here notes' every space is over its
+/// quota, and the listing is answered anyway: the op is exempt from the
+/// own space's quota, through a peer as directly.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
     let ids = Ids::start("away").await;
@@ -1545,6 +1571,13 @@ async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
         .await
         .expect_err("no seat in the default space");
     assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
+    // In her own tenant the quota is met as before: the exemption is the
+    // listing's, in the own space.
+    let e = viewer
+        .read_at("allEntries", DEFAULT_SPACE, "mem_ann", Some(RED))
+        .await
+        .expect_err("red is over its quota");
+    assert!(e.message.contains("quota_exceeded"), "{e:?}");
     // As itself: refused, by the holder's door or before it.
     viewer
         .read("notesSpaces", "$anonymous")

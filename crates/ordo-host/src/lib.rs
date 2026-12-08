@@ -70,6 +70,7 @@ pub mod own_download;
 pub mod pause;
 pub mod peer_door;
 pub mod peer_ops;
+pub mod person_seats;
 pub mod platform_ops;
 pub mod presence;
 pub mod proxy;
@@ -239,7 +240,7 @@ pub mod promotion {
 // catalogue live in their own files; their items keep their root paths.
 pub use access::{
     custody_gone, custody_probe, CustodyProbe, IdentityAccess, DELEGATION_GATE_OP, LIVE_GATE_OP,
-    OPENING_SPARES_QUOTA, SHARE_GATE_OP,
+    SHARE_GATE_OP,
 };
 pub use engine::{
     deployment_engine, deployment_engine_delegating, deployment_engine_pooled,

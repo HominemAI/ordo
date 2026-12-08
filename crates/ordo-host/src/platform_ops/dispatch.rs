@@ -487,7 +487,7 @@ impl PlatformOps {
         // deployment did not mint (its own home), answer null. A guest
         // seat has a null role (`plan-sharing.md` §3.1, G6).
         let pool = self.tenants.as_ref().map(|t| &t.pool);
-        for seat in crate::auth::tenant_lister::seats(&engine, pool, &person).await {
+        for seat in crate::person_seats::seats(&engine, pool, &person).await {
             let status = match seat.status {
                 ordo_identity::principal::MembershipStatus::Active => "active",
                 ordo_identity::principal::MembershipStatus::Suspended => "suspended",

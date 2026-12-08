@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use ordo_api::{AccessChecker, AccessDecision, BoundParams};
 use ordo_conformance::Fixture;
 use ordo_host::platform_ops::{self, PlatformOps, MY_TENANTS};
+use ordo_host::quotas::{ExemptingGate, QuotaExemption};
 use ordo_host::IdentityAccess;
 use ordo_identity::grants::{GrantError, GrantRecord, GrantRegistry, NewGrant};
 use ordo_identity::principal::{GrantId, PrincipalId, SpaceId, Timestamp};
@@ -577,16 +578,31 @@ impl ordo_api::OpExecutor for Nothing {
     }
 }
 
-/// `GET /op/std.person.tenants` through the router, bound to `space`.
-async fn call(door: Arc<IdentityAccess>, ops: Arc<PlatformOps>, who: &str, space: &str) -> u16 {
-    use tower::ServiceExt;
+/// The router over the home door, with the deployment's quota wiring: the
+/// gate is [`ExemptingGate`] over a gate that refuses every space, and the
+/// executor meters usage with the same exemption.
+fn routed(
+    door: Arc<IdentityAccess>,
+    ops: Arc<PlatformOps>,
+    metrics: Arc<ordo_host::metrics::Metrics>,
+) -> axum::Router {
+    let exempt = QuotaExemption::at_home(HOME);
     let state = ordo_api::ApiState {
         registry: Arc::new(ordo_api::RegistryHandle::new(Arc::new(
             ordo_api::MapRegistry::new(platform_ops::specs()).expect("the specs register"),
         ))),
-        executor: Arc::new(platform_ops::PlatformExecutor::new(Arc::new(Nothing), ops)),
+        executor: Arc::new(
+            ordo_host::metrics::MeteredExecutor::new(
+                Arc::new(platform_ops::PlatformExecutor::new(Arc::new(Nothing), ops)),
+                metrics,
+            )
+            .exempting(exempt.as_usage()),
+        ),
         access: door,
-        quota: Arc::new(Exceeded),
+        quota: Arc::new(ExemptingGate {
+            inner: Arc::new(Exceeded),
+            exempt,
+        }),
         bus: Arc::new(ordo_api::MemoryBus::new()),
         replay: Arc::new(ordo_api::MemoryReplayCache::new()),
         attest: Arc::new(ordo_api::attest::NoAttestation),
@@ -596,11 +612,18 @@ async fn call(door: Arc<IdentityAccess>, ops: Arc<PlatformOps>, who: &str, space
         refine_limits: Default::default(),
         public: Default::default(),
     };
-    let res = ordo_api::router(state)
+    ordo_api::router(state)
+}
+
+/// `GET /op/std.person.tenants` through `router` with `bearer`, bound to
+/// `space`: the status.
+async fn call_with(router: axum::Router, bearer: &str, space: &str) -> u16 {
+    use tower::ServiceExt;
+    let res = router
         .oneshot(
             axum::http::Request::get(format!("/op/{MY_TENANTS}"))
                 .header("x-ordo-space", space)
-                .header("authorization", format!("Bearer {}", token(who, false)))
+                .header("authorization", format!("Bearer {bearer}"))
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -609,22 +632,168 @@ async fn call(door: Arc<IdentityAccess>, ops: Arc<PlatformOps>, who: &str, space
     res.status().as_u16()
 }
 
-/// A call answered through the opening is spared the own space's quota
-/// gate (`OPENING_SPARES_QUOTA`, ask 38). A member of the home, answered
-/// by their role, still meets it, and so does a call in a tenant. With the
-/// switch off, the opening's call meets the gate like any other.
+fn usage_metrics() -> Arc<ordo_host::metrics::Metrics> {
+    Arc::new(ordo_host::metrics::Metrics::new().with_usage_ledger(true))
+}
+
+/// What the ledger holds for `space`: requests of every class, and rows.
+fn used(m: &ordo_host::metrics::Metrics, space: &str) -> (u64, u64) {
+    let u = m.usage_peek(space);
+    (u.requests.values().sum(), u.rows_returned)
+}
+
+/// **Ask 38, ruled 2026-12-08: the op is exempt from the own space's
+/// quota.** In the own space it is never refused for the quota, for a
+/// person with no seat and for a member alike. In a tenant it meets the
+/// gate as every op does. Turning `PERSON_OPS_EXEMPT_AT_HOME` off fails
+/// this test.
 #[tokio::test]
-async fn a_call_through_the_opening_is_spared_the_own_spaces_quota() {
-    let opened = if ordo_host::OPENING_SPARES_QUOTA {
-        200
-    } else {
-        429
-    };
+async fn the_op_is_exempt_from_the_own_spaces_quota_gate() {
     let (door, ops) = home_door(&home_members());
+    let m = usage_metrics();
+    let r = || routed(door.clone(), ops.clone(), m.clone());
     assert_eq!(
-        call(door.clone(), ops.clone(), "usr_ty", HOME).await,
-        opened
+        call_with(r(), &token("usr_ty", false), HOME).await,
+        200,
+        "no seat at home"
     );
-    assert_eq!(call(door.clone(), ops.clone(), "usr_bo", HOME).await, 429);
-    assert_eq!(call(door, ops, "usr_ty", "spc_a").await, 429);
+    assert_eq!(
+        call_with(r(), &token("usr_bo", false), HOME).await,
+        200,
+        "the home's owner"
+    );
+    assert_eq!(
+        call_with(r(), &token("usr_ty", false), "spc_a").await,
+        429,
+        "a tenant's quota"
+    );
+}
+
+/// **Nor is it counted** in the own space's usage: no request and no row,
+/// however often it is called. In a tenant it is counted as before.
+#[tokio::test]
+async fn the_op_is_not_counted_in_the_own_space_and_is_counted_in_a_tenant() {
+    let (door, ops) = home_door(&home_members());
+    let m = usage_metrics();
+    for _ in 0..3 {
+        let r = routed(door.clone(), ops.clone(), m.clone());
+        assert_eq!(call_with(r, &token("usr_ty", false), HOME).await, 200);
+    }
+    assert_eq!(used(&m, HOME), (0, 0), "nothing counted at home");
+    // In a tenant the gate refuses first, so the call is run through the
+    // metered executor directly, as the door runs it after a pass.
+    let metered = ordo_host::metrics::MeteredExecutor::new(
+        Arc::new(platform_ops::PlatformExecutor::new(Arc::new(Nothing), ops)),
+        m.clone(),
+    )
+    .exempting(QuotaExemption::at_home(HOME).as_usage());
+    let mut bound = BoundParams::default();
+    bound
+        .0
+        .insert("$caller".into(), serde_json::json!("mem_a_ty"));
+    ordo_api::OpExecutor::execute(&metered, &spec(), "spc_a", bound, None, None, None)
+        .await
+        .expect("it answers");
+    assert_eq!(used(&m, "spc_a"), (1, 2), "1 request, Ty's 2 seats");
+}
+
+/// The exemption reads the space and the op and nothing about the caller,
+/// so a call another deployment makes for a person is exempt in the own
+/// space as a direct one is (`peer_reads.rs` runs one through a holder
+/// whose quota refuses everything else).
+#[test]
+fn the_exemption_reads_the_space_and_the_op_only() {
+    let e = QuotaExemption::at_home(HOME);
+    assert!(e.covers(HOME, MY_TENANTS));
+    assert!(!e.covers("spc_a", MY_TENANTS));
+    assert!(!e.covers(HOME, "listNotes"));
+}
+
+/// **A member's delegated token reaches the op, unchanged by ask 37**, and
+/// reads the delegator's seats: under a delegation `$caller` is the
+/// delegator. Pinned as it is; whether tokens may reach the op is a
+/// separate question for the owner.
+#[tokio::test]
+async fn a_members_delegated_token_reaches_it_and_reads_the_delegators_seats() {
+    let mut rows = home_members();
+    rows.push(row(
+        "spc_a",
+        "mem_a_agent",
+        "viewer",
+        "active",
+        "agt_helper",
+    ));
+    let (door, ops) = home_door(&rows);
+    let delegated = ordo_identity::mint(
+        &TokenKey::from_secret(SECRET),
+        &TokenSpec {
+            principal: PrincipalId("agt_helper".into()),
+            expires: Timestamp(NOW + 3_600),
+            client: None,
+            user_presence_at: None,
+            capability: None,
+            delegation: Some(ordo_identity::delegation::DelegationClaim {
+                id: ordo_identity::principal::DelegationId("dlg_ty".into()),
+                space: SpaceId("spc_a".into()),
+                delegator: PrincipalId("usr_ty".into()),
+                expires: Timestamp(NOW + 3_600),
+            }),
+            session: None,
+        },
+    );
+    let rows = listed_through(&door, &ops, &delegated, "spc_a")
+        .await
+        .expect("a member's delegated token reaches it");
+    assert_eq!(
+        rows,
+        vec![
+            ("spc_a".into(), Some("editor".into()), "active".into()),
+            ("spc_b".into(), Some("viewer".into()), "suspended".into()),
+        ],
+        "Ty's seats, not the agent's"
+    );
+}
+
+/// A session token for `principal` that took no second step.
+fn session_token(principal: &str) -> String {
+    ordo_identity::mint(
+        &TokenKey::from_secret(SECRET),
+        &TokenSpec {
+            principal: PrincipalId(principal.into()),
+            expires: Timestamp(NOW + 3_600),
+            client: None,
+            user_presence_at: None,
+            capability: None,
+            delegation: None,
+            session: Some(ordo_identity::session::SessionClaim::starting_at(
+                Timestamp(NOW),
+            )),
+        },
+    )
+}
+
+/// **A second step required at home** refuses a person with no seat there
+/// exactly as it refuses a member: the requirement reads the session and
+/// the space, never the seat.
+#[test]
+fn a_second_step_required_at_home_treats_a_seatless_person_as_a_member() {
+    let (door, _) = home_door(&home_members());
+    let levels = Arc::new(ordo_host::second_factors::SecondStepLevels::new(
+        ordo_identity::second_step::DeploymentMode::Enabled,
+    ));
+    levels.set(HOME, ordo_identity::second_step::TenantMode::Required);
+    door.wire_second_step(levels);
+    for who in ["usr_ty", "usr_bo"] {
+        assert!(
+            matches!(
+                door.check(&session_token(who), HOME, MY_TENANTS),
+                AccessDecision::Deny
+            ),
+            "{who} took no second step"
+        );
+    }
+    assert!(matches!(
+        door.check(&session_token("usr_ty"), "spc_a", MY_TENANTS),
+        AccessDecision::Allow { .. }
+    ));
 }

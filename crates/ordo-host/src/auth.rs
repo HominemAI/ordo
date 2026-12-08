@@ -105,7 +105,7 @@ mod linking;
 mod reply;
 mod session_claims;
 mod state;
-pub(crate) mod tenant_lister;
+mod tenant_lister;
 
 pub use arrival::admission_answer;
 use arrival::arrive;

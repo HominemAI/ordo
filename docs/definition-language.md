@@ -2726,14 +2726,15 @@ external notesSpaces from notes."std.person.tenants" shared {
   seats (`status: suspended`). It is asked for the person and refused as
   itself. It takes no refinement: a condition on it runs here.
 - In the holder's own space (`ORDO_SPACE`) it answers **any signed-in
-  person**, seat or none, with their own seats (owner, 2026-12-08, ask
-  37). A person whose seats are all in tenants lists them through a peer,
-  as a direct app lists them with `GET /auth/spaces`. The grant must
-  still name it. A guest seat there is answered too. A suspended seat
+  person** with their own seats: one with no seat there, a guest seat,
+  or a member (owner, 2026-12-08, ask 37). A person whose seats are all
+  in tenants lists them through a peer, as a direct app lists them with
+  `GET /auth/spaces`. The grant must still name it. A suspended seat
   there is refused, as for every op: a suspension is somebody's act. A
   capability token and a delegated token are never answered this way. In
-  every other space it answers members only, as before. Such a call is
-  spared the own space's quota gate (ask 38, `OPENING_SPARES_QUOTA`).
+  every other space it answers members only, as before. In the own space
+  it is exempt from that space's quota: never refused for it and never
+  counted in its usage (owner, 2026-12-08, ask 38). In a tenant it counts.
 - The SDK: `client.withPeerSpace('notes', id)`; `null` reads the default
   again. `ordo-react`'s client has the same.
 

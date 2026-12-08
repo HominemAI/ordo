@@ -1154,11 +1154,30 @@ impl ordo_exec::metrics::AppendObserver for Metrics {
 pub struct MeteredExecutor {
     pub inner: Arc<dyn ordo_api::OpExecutor>,
     pub metrics: Arc<Metrics>,
+    /// `(space, op)` pairs whose requests and rows are not counted in the
+    /// space's usage: what the deployment exempts from that space's quota
+    /// ([`MeteredExecutor::exempting`]). `None` counts everything.
+    pub exempt: Option<UsageExempt>,
 }
+
+/// Whether a call of `op` in `space` is left out of the space's usage.
+pub type UsageExempt = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 impl MeteredExecutor {
     pub fn new(inner: Arc<dyn ordo_api::OpExecutor>, metrics: Arc<Metrics>) -> MeteredExecutor {
-        MeteredExecutor { inner, metrics }
+        MeteredExecutor {
+            inner,
+            metrics,
+            exempt: None,
+        }
+    }
+
+    /// Leave the calls `exempt` names out of the usage ledger. Their
+    /// duration and observed cost are still recorded: an exemption is about
+    /// what a space is charged, not about what the service did.
+    pub fn exempting(mut self, exempt: UsageExempt) -> MeteredExecutor {
+        self.exempt = Some(exempt);
+        self
     }
 }
 
@@ -1222,7 +1241,9 @@ impl ordo_api::OpExecutor for MeteredExecutor {
                 Ok(ordo_api::ExecOutcome::Ran(r)) => Some(r.rows.len()),
                 _ => None,
             };
-            self.metrics.usage_request(space, effective, rows);
+            if !self.exempt.as_ref().is_some_and(|f| f(space, &op.name)) {
+                self.metrics.usage_request(space, effective, rows);
+            }
             // Observed cost (`plan-tiers.md`): what this op cost, at the
             // class it really ran at.
             self.metrics.observed_cost().record(

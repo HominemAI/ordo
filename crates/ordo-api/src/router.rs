@@ -1517,11 +1517,7 @@ fn gate(
     // space, not a tenant's, and its load is bounded by the cache and by
     // `ORDO_PUBLIC_MISSES_PER_MINUTE` on its misses (`design-public-path.md`
     // §2; audit 2026-10-11, finding 27).
-    // Nor for a call the door answered for a person with no seat in the
-    // deployment's own space, when the deployment says so (ask 38).
-    let spared =
-        bearer(headers).is_some_and(|t| state.access.spares_quota(t, &checked_space, &op.name));
-    if principal != ANONYMOUS && !spared {
+    if principal != ANONYMOUS {
         quota_gate(state, op, &checked_space)?;
     }
     Ok(Gate {

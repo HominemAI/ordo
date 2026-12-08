@@ -453,10 +453,6 @@ impl AccessChecker for SwappableAccess {
         self.current().peer_refused(token, space, op)
     }
 
-    fn spares_quota(&self, token: &str, space: &str, op: &str) -> bool {
-        self.current().spares_quota(token, space, op)
-    }
-
     /// A tenant still being set up answers its own person `tenant_not_ready`
     /// (owner, 2026-10-21). Anyone else, a share grant and a delegation
     /// included, keeps the door's uniform denial.

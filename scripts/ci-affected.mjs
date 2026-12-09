@@ -105,7 +105,21 @@ const FEDERATION_E2E_BUILDS = ['ordo-host', 'ordo-cli', 'ordo-identity-service']
 // runs the federation e2e (owner, 2026-12-07,
 // `federation-e2e-cannot-start-since-g8`): PR 189 broke that suite and the
 // push after its merge passed without running it.
-const PEER_PATHS = [/^crates\/.*peer/i, /^examples\/note-viewer\//];
+// The named files hold what a peer call runs through without `peer` in
+// their path: the door's decision for a call made for a person, the ops a
+// person is granted, the seats list, and the identity service's exchange.
+// PR 195 changed `engine.rs` alone and its merge ran no federation e2e
+// (2026-12-08).
+const PEER_PATHS = [
+  /^crates\/.*peer/i,
+  /^crates\/.*federation/i,
+  /^crates\/.*consumer_grants/,
+  /^examples\/note-viewer\//,
+  /^crates\/ordo-host\/src\/(access|engine|person_seats)\.rs$/,
+  /^crates\/ordo-host\/tests\/my_tenants\.rs$/,
+  /^crates\/ordo-identity\/src\/access\.rs$/,
+  /^crates\/ordo-identity-service\/src\/exchange\.rs$/,
+];
 /** Whether these paths touch peers. */
 export const touchesPeers = (files) => files.some((f) => PEER_PATHS.some((r) => r.test(f)));
 // scripts/upgrade-continuity.sh builds these and runs an ordo-host test.

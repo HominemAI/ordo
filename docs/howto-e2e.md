@@ -166,8 +166,10 @@ Since 2026-12-02 (owner rulings, the tiers in `scripts/ci-affected.mjs`):
   v3) in the `notes e2e` job, on one stack.
 - A push to `bleeding` that touches peers also runs the federation e2e
   (owner, 2026-12-07). Touching peers means a changed path under
-  `crates/` with `peer` in it, or under `examples/note-viewer/`
-  (`PEER_PATHS` in `scripts/ci-affected.mjs`). A change elsewhere that
+  `crates/` with `peer`, `federation` or `consumer_grants` in it, a path
+  under `examples/note-viewer/`, or one of the named files a peer call
+  runs through, such as `crates/ordo-host/src/engine.rs` (`PEER_PATHS` in
+  `scripts/ci-affected.mjs`, widened 2026-12-08). A change elsewhere that
   breaks peers is still found on the release path.
 - The release path (pull request to `main`, nightly, by hand, `ci: full`)
   runs every group. `notes e2e (build)` builds the binaries once. Each

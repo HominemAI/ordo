@@ -47,7 +47,12 @@
 //!   consumer itself: `invalid_target`.
 //! - A subject token that is not an ID token this service issued to the
 //!   presenting consumer, live, for a person still a member of it:
-//!   `invalid_grant`.
+//!   `invalid_grant`. The same for a session statement.
+//! - A person who has not themselves signed in to the consumer since they
+//!   became a member of it (owner, 2026-12-09): `invalid_grant`. An admin
+//!   may add anyone to the consumer; only the person's own sign-in, the
+//!   OIDC token step, lets the consumer act for them. A membership ended
+//!   and made again needs a new sign-in.
 //!
 //! Once the consumer has proved itself, each try is an audit row:
 //! `oidc.exchange` on behalf of a person (actor the person, when known),
@@ -464,13 +469,8 @@ impl Service {
             .is_none_or(|e| e <= now)
         {
             "expired"
-        } else if deployments::role_of(self.store().pool(), self.handle(), client, &person)
-            .await?
-            .is_none()
-        {
-            "not a member"
         } else {
-            ""
+            self.acting_refused(client, &person).await?
         };
         if !why.is_empty() {
             return Ok(Err((person, why)));
@@ -485,7 +485,7 @@ impl Service {
     /// Signed with the presenting consumer's own registered key, `iss` that
     /// consumer, `aud` this service's issuer, live for at most
     /// `ORDO_IDENTITY_CLIENT_ASSERTION_SECS`, and the person still a member
-    /// of the consumer. The consumer says it holds a live session for them;
+    /// of the consumer who has signed in to it themselves. The consumer says it holds a live session for them;
     /// the holder still decides what the person may do.
     async fn session_subject(
         &self,
@@ -522,23 +522,36 @@ impl Service {
             .is_none_or(|e| e <= now || e > now + self.config().client_assertion_secs + leeway)
         {
             "expired, or living too long"
-        } else if deployments::role_of(
-            self.store().pool(),
-            self.handle(),
-            &consumer.handle,
-            &person,
-        )
-        .await?
-        .is_none()
-        {
-            "not a member"
         } else {
-            ""
+            self.acting_refused(&consumer.handle, &person).await?
         };
         if !why.is_empty() {
             return Ok(Err((person, why)));
         }
         Ok(Ok((person, exp.unwrap_or(now))))
+    }
+
+    /// Why `client` may not act for `person`, or empty when it may: they
+    /// hold a live membership of it, and they have themselves signed in to
+    /// it on that membership (owner, 2026-12-09). An admin may add anyone;
+    /// only the person's own sign-in lets the deployment act for them. Both
+    /// subject token kinds meet this one check.
+    async fn acting_refused(
+        &self,
+        client: &str,
+        person: &str,
+    ) -> Result<&'static str, IdentityError> {
+        Ok(
+            match deployments::membership(self.store().pool(), self.handle(), client, person)
+                .await?
+            {
+                None => "not a member",
+                Some(m) if m.signed_in_at.is_none() => {
+                    "never signed in to the consumer on this membership; they sign in to it once"
+                }
+                Some(_) => "",
+            },
+        )
     }
 
     /// Sign `claims` with the active token key under header `typ`.

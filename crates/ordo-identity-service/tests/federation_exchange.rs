@@ -19,6 +19,10 @@
 //!   ended consumer; an audience not registered or the consumer itself; a
 //!   subject token expired, foreign, not an ID token, issued to another
 //!   client, or for a person no longer a member;
+//! - a call for a person needs their own sign-in to the consumer (owner,
+//!   2026-12-09): an admin-added member, a sign-up that never completed a
+//!   sign-in, and a membership ended and made again are refused until the
+//!   person signs in, by either kind of subject token;
 //! - lifetimes are the settings', and a token on behalf of a person never
 //!   outlives the person's own;
 //! - the consumer key is set at registration, by the route, by the
@@ -1241,6 +1245,117 @@ async fn a_consumer_keeps_acting_for_a_person_with_its_own_session_statement() {
         assert_eq!(got.0, StatusCode::BAD_REQUEST, "{why}: {}", got.1);
         assert_eq!(got.1["error"], "invalid_grant", "{why}: {}", got.1);
     }
+}
+
+/// The audit reason when the person has not signed in to the consumer
+/// themselves on their live membership.
+const NOT_SIGNED_IN: &str = "never signed in to the consumer on this membership";
+
+/// `notes` asks for a token to call `viewer` for `person`, with its own
+/// session statement about them.
+async fn for_person(h: &H, person: &str, jti: &str) -> (StatusCode, Value) {
+    let now = h.now();
+    let notes = key_of("notes");
+    session_exchange(
+        h,
+        &assertion(h, "notes", &notes, jti),
+        &peer_token::session_subject("notes", ORIGIN, person, &notes, now, now + 60),
+        "viewer",
+    )
+    .await
+}
+
+/// Refused as `invalid_grant`, and audited for `person` as not signed in,
+/// naming the fix.
+async fn refused_not_signed_in(h: &H, got: (StatusCode, Value), person: &str) {
+    refused(got, StatusCode::BAD_REQUEST, "invalid_grant");
+    let rows = log(h).await;
+    // Newest first: this refusal's row.
+    let (_, _, _, outcome, detail) = rows
+        .iter()
+        .find(|(a, actor, _, _, _)| a == "oidc.exchange" && actor == person)
+        .expect("an exchange row");
+    assert_eq!(outcome, "refused", "{detail}");
+    assert!(detail.starts_with(NOT_SIGNED_IN), "{detail}");
+    assert!(
+        detail.contains("sign in to it once"),
+        "names the fix: {detail}"
+    );
+}
+
+/// Owner, 2026-12-09: an admin may add anyone to the consumer, and the
+/// consumer acts for them only once they have signed in to it themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_added_member_is_acted_for_only_after_signing_in_themselves() {
+    let h = three("fed-admin-added", &[]).await;
+    let (ola, s) = h.person("Ola").await;
+    h.svc.add_member(HOST, "notes", &ola).await.unwrap();
+
+    // Added, never signed in to `notes`: refused, naming why.
+    refused_not_signed_in(&h, for_person(&h, &ola, "a-1").await, &ola).await;
+
+    // She signs in to `notes` herself: both subject kinds now work.
+    let cookie = format!("ordo-identity={}", s.secret);
+    let t = id_token(&h, "notes", NOTES, &cookie).await;
+    let (st, v) = for_person(&h, &ola, "a-2").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let c = verified(&h, v["access_token"].as_str().unwrap()).await;
+    assert_eq!(c["sub"], ola.as_str());
+    let (st, v) = exchange(
+        &h,
+        &assertion(&h, "notes", &key_of("notes"), "a-3"),
+        &t,
+        "viewer",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+/// Open sign-up makes the membership; the sign-in completing after it
+/// marks it, by the same token step as any sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_sign_up_is_acted_for_once_the_sign_in_completes() {
+    let h = three("fed-self-sign-up", &[]).await;
+    let auth = authenticator(62, b"fed-eve");
+    let (cookie, eve) = sign_up(&h, "notes", "Eve", &auth).await;
+
+    // Signed up, the sign-in to `notes` not yet complete.
+    refused_not_signed_in(&h, for_person(&h, &eve, "u-1").await, &eve).await;
+
+    id_token(&h, "notes", NOTES, &cookie).await;
+    let (st, v) = for_person(&h, &eve, "u-2").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+/// A membership ended and made again by an admin starts unmarked: the
+/// earlier sign-in, and an ID token still live from it, do not carry over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_removed_and_added_again_is_refused_until_they_sign_in_again() {
+    let h = three("fed-readded", &[]).await;
+    let (cookie, dana, t) = dana(&h).await;
+    let (st, v) = for_person(&h, &dana, "r-1").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    h.svc.end_member(HOST, "notes", &dana).await.unwrap();
+    h.svc.add_member(HOST, "notes", &dana).await.unwrap();
+    refused_not_signed_in(&h, for_person(&h, &dana, "r-2").await, &dana).await;
+    refused_not_signed_in(
+        &h,
+        exchange(
+            &h,
+            &assertion(&h, "notes", &key_of("notes"), "r-3"),
+            &t,
+            "viewer",
+        )
+        .await,
+        &dana,
+    )
+    .await;
+
+    // Her own sign-in again.
+    id_token(&h, "notes", NOTES, &cookie).await;
+    let (st, v) = for_person(&h, &dana, "r-4").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }
 
 /// A consumer whose clock runs ahead of the service's still gets in, up to

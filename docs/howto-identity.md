@@ -456,6 +456,13 @@ ordo-identity-service people
 ordo-identity-service member add hal p_…
 ```
 
+`member add` puts a person on the deployment's sign-in list. It does not
+let the deployment call another deployment for them. That needs the
+person's own sign-in to the deployment, once per membership. Until then
+the identity service refuses such a call with `invalid_grant`, and the
+audit log says "never signed in to the consumer on this membership". The
+fix is for the person to sign in to the deployment.
+
 `--origin` is the console's origin; give it again for each console page
 that asks for tokens. A client origin is trusted: its page may call the
 service with the person's session cookie, and may run the reauth. List

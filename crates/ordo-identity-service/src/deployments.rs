@@ -946,18 +946,70 @@ pub async fn role_of(
     target: &str,
     person: &str,
 ) -> Result<Option<String>, IdentityError> {
+    Ok(membership(pool, home, target, person)
+        .await?
+        .map(|m| m.role))
+}
+
+/// A person's live membership of a registered deployment, as
+/// [`membership`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Membership {
+    /// [`ROLE_ADMIN`] or [`ROLE_MEMBER`].
+    pub role: String,
+    /// When the person themselves last completed a sign-in to `target` on
+    /// this membership ([`mark_signed_in`]), or `None` if they never have:
+    /// an admin added them and they have not signed in since. A call made
+    /// for a person needs it (owner, 2026-12-09).
+    pub signed_in_at: Option<u64>,
+}
+
+/// `person`'s live membership of the registered deployment `target`, or
+/// `None` with none. Never the home's: home access is `people.home`, and
+/// the home is never a registered deployment.
+pub async fn membership(
+    pool: &Pool,
+    home: &str,
+    target: &str,
+    person: &str,
+) -> Result<Option<Membership>, IdentityError> {
     Ok(pool
         .rows(&format!(
-            "SELECT m.role FROM deployment_members m JOIN people p ON p.id = m.person_id \
-             WHERE m.{} AND m.target = {} AND m.person_id = {} AND m.ended_at IS NULL \
-             AND p.ended_at IS NULL",
+            "SELECT m.role, m.signed_in_at FROM deployment_members m JOIN people p \
+             ON p.id = m.person_id WHERE m.{} AND m.target = {} AND m.person_id = {} \
+             AND m.ended_at IS NULL AND p.ended_at IS NULL",
             dep(home),
             sql_lit(target),
             sql_lit(person)
         ))
         .await?
         .first()
-        .map(|r| text(r, 0)))
+        .map(|r| Membership {
+            role: text(r, 0),
+            signed_in_at: num(r, 1),
+        }))
+}
+
+/// Mark, inside `tx`, that `person` has just completed a sign-in to
+/// `target` themselves: the OIDC token step, which spends a code their own
+/// browser session was given ([`crate::oidc`]). Only the live membership
+/// is marked, so one ended and made again starts unmarked.
+pub async fn mark_signed_in(
+    tx: &TxConn,
+    home: &str,
+    target: &str,
+    person: &str,
+    now: u64,
+) -> Result<(), IdentityError> {
+    tx.rows(&format!(
+        "UPDATE deployment_members SET signed_in_at = {now} WHERE {} AND target = {} \
+         AND person_id = {} AND ended_at IS NULL",
+        dep(home),
+        sql_lit(target),
+        sql_lit(person)
+    ))
+    .await?;
+    Ok(())
 }
 
 /// Make `person` a member of `target` with `role` ([`ROLE_ADMIN`] or

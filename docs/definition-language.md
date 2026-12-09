@@ -2582,6 +2582,11 @@ peer notes {
   to that op are refused by name.
 - `ordo plan` (`std.deployment.plan`) checks the same, keeping nothing.
 - A block needs no external.
+- **A call made for a person is refused in a space that requires a second
+  sign-in step** (owner, 2026-12-09). The call carries no proof that the
+  person took one. The holder records it as the second step required. A
+  space with no requirement is not affected. This holds until the token can
+  carry the person's second step. A deleted space refuses these calls too.
 - **Removed in G8: the one-line `peer notes`.** It read another deployment's
   tables in a shared database. A file that still writes it is refused
   (`peer_name`), naming the block to write and `ORDO_PEER_<NAME>_URL` in

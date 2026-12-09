@@ -367,12 +367,28 @@ impl SecondStepLevels {
         } else {
             self.tenant(space)
         };
+        self.demands(tenant, claims.user_presence_at.is_some())
+    }
+
+    /// Whether `space` requires a second step of a call that carries no
+    /// session. A call another deployment makes for a person is one: the
+    /// token names the person and proves no second step. It resolves the
+    /// level as [`SecondStepLevels::refuses`] does, so the two never
+    /// disagree about what a level asks. A provider's accepted claim cannot
+    /// count here, because the call carries none.
+    pub fn requires_of_a_call_without_a_session(&self, space: &str) -> bool {
+        self.deployment != DeploymentMode::Off && self.demands(self.tenant(space), false)
+    }
+
+    /// What the deployment's level and the tenant's, together, ask of a
+    /// sign-in that took no second step.
+    fn demands(&self, tenant: TenantMode, has_presence: bool) -> bool {
         if self.deployment == DeploymentMode::Required || tenant == TenantMode::Required {
             return true;
         }
         let non_passkey = self.deployment == DeploymentMode::RequiredForNonPasskey
             || tenant == TenantMode::RequiredForNonPasskey;
-        non_passkey && claims.user_presence_at.is_none()
+        non_passkey && !has_presence
     }
 }
 

@@ -5,6 +5,9 @@ G1 to G10 and G5b built. Board task `federation-ordo-deployments-share-data-thro
 G8 removed the shared-database peer path (`peer` alone, `reader`, Postgres
 grants); `definition-language.md` "`peer` alone and `reader`" lists what
 went and what to write instead.
+A call made for a person is refused in a space that requires a second sign-in
+step, and in a deleted space (owner, 2026-12-09), until the token can carry
+the person's second step.
 
 ## 1 · Words
 

@@ -231,6 +231,41 @@ impl IdentityAccess {
         let _ = self.second_step.set(levels);
     }
 
+    /// What an allowed call still meets, for the direct door and for another
+    /// deployment's call for a person alike (`plan-federation-grants.md`
+    /// 5). `None` lets it through.
+    ///
+    /// - **A deleted space is a space that does not exist** (PR 59
+    ///   finding). The engine still holds its profile until this door is
+    ///   rebuilt; its keys are already gone. Recorded as the engine records
+    ///   a space it has no profile for.
+    /// - **A space that requires a second step refuses a session that
+    ///   skipped it.** A person who signed in without naming the tenant met
+    ///   no requirement then, and meets it here, for every op. Recorded with
+    ///   its own decision so the tenant's owner can tell "sign in again
+    ///   naming us" from a permission problem.
+    /// - **A call made for a person carries no session**, so it carries no
+    ///   proof of a second step: `for_a_person` asks the same levels
+    ///   whether the space requires one at all (owner, 2026-12-09).
+    fn refused_after_allow(
+        &self,
+        claims: &ordo_identity::TokenClaims,
+        space: &str,
+        for_a_person: bool,
+    ) -> Option<ordo_secevent::RecordedDecision> {
+        use ordo_secevent::RecordedDecision;
+        if self.erased(space) {
+            return Some(RecordedDecision::NoProfileForSpace);
+        }
+        let levels = self.second_step.get()?;
+        let refused = if for_a_person {
+            levels.requires_of_a_call_without_a_session(space)
+        } else {
+            levels.refuses(claims, space)
+        };
+        refused.then_some(RecordedDecision::SecondStepRequired)
+    }
+
     /// Whether `space` was deleted: the custody probe, when wired, says its
     /// keys are gone.
     fn erased(&self, space: &str) -> bool {
@@ -643,6 +678,9 @@ impl IdentityAccess {
                     .check(&claims, &ispace, op, ordo_identity::Timestamp(at))
                 {
                     Decision::Allow => {
+                        if let Some(why) = self.refused_after_allow(&claims, space, true) {
+                            return deny(subject, why, &person.0);
+                        }
                         allowed(subject);
                         let member = self
                             .engine
@@ -1289,41 +1327,22 @@ impl AccessChecker for IdentityAccess {
             // stays the principal it always was, which no guard can match to
             // a members row.
             Decision::Allow => {
-                // **A deleted space is a space that does not exist** (PR 59
-                // finding). The engine still holds its profile until this
-                // door is rebuilt; its keys are already gone. Recorded as
-                // the engine records a space it has no profile for, and
-                // answered the same uniform denial.
-                if self.erased(space) {
+                // The checks every allowed call meets, shared with the
+                // door for another deployment's call for a person.
+                if let Some(why) = self.refused_after_allow(&claims, space, false) {
+                    let relationship = match why {
+                        RecordedDecision::SecondStepRequired => {
+                            ordo_secevent::relationship(&self.engine, &claims, &cspace)
+                        }
+                        _ => Relationship::None,
+                    };
                     self.stream.deny(
                         Some(&cspace),
                         Subject::member(&claims.principal.0),
                         op,
-                        RecordedDecision::NoProfileForSpace,
+                        why,
                         &stamp,
-                        Relationship::None,
-                    );
-                    self.metrics.deny(space, &claims.principal.0, "member", op);
-                    return AccessDecision::Deny;
-                }
-                // **A tenant that requires a second step refuses a session
-                // that skipped it.** A person who signed in without naming the
-                // tenant met no requirement then, and meets it here, beside
-                // the revocation check, for every op. Recorded with its own
-                // decision so the tenant's owner can tell "this person should
-                // sign in again naming us" from a permission problem.
-                if self
-                    .second_step
-                    .get()
-                    .is_some_and(|levels| levels.refuses(&claims, space))
-                {
-                    self.stream.deny(
-                        Some(&cspace),
-                        Subject::member(&claims.principal.0),
-                        op,
-                        RecordedDecision::SecondStepRequired,
-                        &stamp,
-                        ordo_secevent::relationship(&self.engine, &claims, &cspace),
+                        relationship,
                     );
                     self.metrics.deny(space, &claims.principal.0, "member", op);
                     return AccessDecision::Deny;

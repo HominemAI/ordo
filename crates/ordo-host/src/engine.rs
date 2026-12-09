@@ -849,6 +849,13 @@ fn grant_person_scoped(
     // (`IdentityAccess::wire_console_home`); every other space keeps the
     // role list above.
     engine.open_to_any_person(&spec.name);
+    // The list is the person's own memberships, so a capability grant or a
+    // delegated token (an agent acting for a person) never reaches it, in
+    // any space and for a member too (owner, 2026-12-08, ask 39). The same
+    // refusal `GET /auth/spaces` gives (`OpNotDelegable`). A peer call on
+    // behalf of a person carries neither, so it is unaffected.
+    engine.forbid_delegation(&spec.name);
+    engine.forbid_capability(&spec.name);
     engine.deploy_op(
         &spec.name,
         ordo_identity::OpPin {

@@ -2731,8 +2731,12 @@ external notesSpaces from notes."std.person.tenants" shared {
   in tenants lists them through a peer, as a direct app lists them with
   `GET /auth/spaces`. The grant must still name it. A suspended seat
   there is refused, as for every op: a suspension is somebody's act. A
-  capability token and a delegated token are never answered this way. In
-  every other space it answers members only, as before. In the own space
+  capability token and a delegated token are refused the op in every
+  space, members included (owner, 2026-12-08, ask 39): the list is the
+  person's memberships, and `GET /auth/spaces` refuses them too. The
+  refusal is `access_denied`. A call another deployment makes for a
+  signed-in person is not such a token and is answered. In every other
+  space it answers members only, as before. In the own space
   it is exempt from that space's quota: never refused for it and never
   counted in its usage (owner, 2026-12-08, ask 38). In a tenant it counts.
 - The SDK: `client.withPeerSpace('notes', id)`; `null` reads the default

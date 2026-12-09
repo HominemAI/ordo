@@ -1966,3 +1966,6 @@
 {"seq": 1968, "item": "federation-build-5-choices-from-steps", "ask": 37, "at": "2026-12-08", "status": "decided", "text": "Proceed.", "source": "record", "read": true}
 {"seq": 1969, "item": "federation-build-5-choices-from-steps", "ask": 38, "at": "2026-12-08", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 1970, "item": "federation-build-5-choices-from-steps", "ask": 39, "at": "2026-12-08", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 1971, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 1, "at": "2026-12-09T08:14:16Z", "status": "open", "text": "add any person as a member of what exactly?", "source": "page", "read": true}
+{"seq": 1972, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 2, "at": "2026-12-09T08:14:55Z", "status": "open", "text": "Agreed for now. Document it.", "source": "page", "read": true}
+{"seq": 1973, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 2, "at": "2026-12-09", "status": "decided", "text": "Agreed for now. Document it.", "source": "record", "read": true}

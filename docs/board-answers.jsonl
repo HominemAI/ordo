@@ -1971,3 +1971,6 @@
 {"seq": 1973, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 2, "at": "2026-12-09", "status": "decided", "text": "Agreed for now. Document it.", "source": "record", "read": true}
 {"seq": 1974, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 1, "at": "2026-12-09T09:13:57Z", "status": "open", "text": "ok agreed", "source": "page", "read": true}
 {"seq": 1975, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 1, "at": "2026-12-09", "status": "decided", "text": "ok agreed", "source": "record", "read": true}
+{"seq": 1976, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 3, "at": "2026-12-09T10:21:12Z", "status": "open", "text": "If a dev decides to integrate the applications, there should be no friction. Seamless is expected.", "source": "page", "read": true}
+{"seq": 1977, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 0, "at": "2026-12-09T10:21:16Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 1978, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 3, "at": "2026-12-09", "status": "decided", "text": "If a dev decides to integrate the applications, there should be no friction. Seamless is expected.", "source": "record", "read": true}

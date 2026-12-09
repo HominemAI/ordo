@@ -639,6 +639,70 @@ async fn stage_with(name: &str, sign_up: Provisioning) -> (Ids, Holder, String, 
     (ids, holder, cookie, ada)
 }
 
+/// **A call made for a person carries no second step** (owner, 2026-12-09:
+/// "Agreed for now. Document it."). A space that requires one refuses it,
+/// recorded as the direct door records the same refusal; a space with no
+/// requirement answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_for_a_person_is_refused_in_a_space_that_requires_a_second_step() {
+    use ordo_host::second_factors::SecondStepLevels;
+    use ordo_identity::second_step::{DeploymentMode, TenantMode};
+    let (ids, holder, cookie, _ada) = stage("behalf_second").await;
+    let levels = Arc::new(SecondStepLevels::new(DeploymentMode::Enabled));
+    holder.door.wire_second_step(levels.clone());
+    let id_token = ids.id_token("viewer", &cookie).await;
+    let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
+
+    // No requirement: answered.
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    holder.record();
+
+    // The space requires a second step: refused, and recorded.
+    levels.set(DEFAULT_SPACE, TenantMode::Required);
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
+    let record = holder.record();
+    assert!(
+        record
+            .iter()
+            .any(|r| r.2 == Some(RecordedDecision::SecondStepRequired)),
+        "{record:?}"
+    );
+
+    // Lifted again: answered.
+    levels.set(DEFAULT_SPACE, TenantMode::Inherit);
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+}
+
+/// A deleted space refuses a call for a person as it refuses a direct one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_for_a_person_is_refused_in_an_erased_space() {
+    let (ids, holder, cookie, _ada) = stage("behalf_erased").await;
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let g = gone.clone();
+    holder
+        .door
+        .wire_custody(Arc::new(move |_| !g.load(Ordering::SeqCst)));
+    let id_token = ids.id_token("viewer", &cookie).await;
+    let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    holder.record();
+
+    gone.store(true, Ordering::SeqCst);
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
+    let record = holder.record();
+    assert!(
+        record
+            .iter()
+            .any(|r| r.2 == Some(RecordedDecision::NoProfileForSpace)),
+        "{record:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further() {
     let (ids, holder, cookie, _ada) = stage("behalf").await;

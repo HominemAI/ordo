@@ -1667,6 +1667,8 @@ The claim must also be within `ORDO_AUTH_UPSTREAM_PRESENCE_SECS` when the op use
 
 ### The second step
 
+A call another deployment makes for a person carries no second step, so a space that requires one refuses it (see `definition-language.md`, `peer`).
+
 The same claim stands in for Ordo's second step (owner, 2026-10-09). It applies where the deployment (`ORDO_AUTH_SECOND_FACTOR`) or a tenant (`secondFactor`) requires one.
 
 - **`on`**: no second step from Ordo at sign-in, at any level. The door lets the session into every tenant.

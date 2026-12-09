@@ -1,6 +1,6 @@
 {
- "date": "2026-12-08",
- "text": "PR 194 is merged: a person's spaces at another deployment list for any signed-in person, exempt from the own space's quota (asks 37, 38). The federation e2e ran on the merge by the new peers rule: 17 passed. CI is green. Open with you: ask 39 on [[federation-build-5-choices-from-steps]]. 2 flaky tests are filed: [[host-boot-test-no-answer-once]], [[versions-shadow-lock-db-error-flake]].",
+ "date": "2026-12-09",
+ "text": "PR 195 (ask 39) is merged and proven: federation e2e 17 passed on bleeding. Every planned federation step is built. A read-only audit followed: [[federation-audit-2026-12-08-2-decisions-and]] has 2 security decisions for you and a list of queued fixes.",
  "tiles": [
   [
    "4,060",
@@ -55,8 +55,8 @@
  ],
  "look": [
   {
-   "id": "federation-build-5-choices-from-steps",
-   "why": "ask 39"
+   "id": "federation-audit-2026-12-08-2-decisions-and",
+   "why": "2 decisions"
   }
  ]
 }

@@ -122,13 +122,15 @@ async fn census(flags: &Flags, space: &str) -> Option<Result<BTreeSet<String>, S
         Ok(t) => t,
         Err(e) => return Some(Err(e.trim().to_string())),
     };
-    let (status, doc) = match crate::wire::get_json(&host, "/health/deep", &token).await {
+    let doc = match crate::wire::get_json(&host, "/health/deep", &token).await {
         Ok(v) => v,
-        Err(e) => return Some(Err(format!("/health/deep: {e}"))),
+        Err(e) => {
+            return Some(Err(match e.status() {
+                Some(status) if e.answered() => format!("/health/deep answered {status}"),
+                _ => format!("/health/deep: {e}"),
+            }))
+        }
     };
-    if status != 200 {
-        return Some(Err(format!("/health/deep answered {status}")));
-    }
     Some(orphans_in(&doc, space))
 }
 

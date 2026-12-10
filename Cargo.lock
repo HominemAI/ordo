@@ -1368,6 +1368,7 @@ dependencies = [
  "ordo-conformance",
  "ordo-console",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-env",
  "ordo-exec",
  "ordo-gen",

@@ -96,10 +96,9 @@ pub enum StepDoorError {
         error: Box<DoorError>,
     },
     /// The step before answered something this cannot read: no row, or
-    /// a row its caller cannot read.
+    /// a row its caller cannot read. Not the door client's: the answer
+    /// came whole and this is the reading of it.
     Answer { address: String, why: String },
-    /// The answer was longer than the most this reads, `max` bytes.
-    TooLarge { address: String, max: usize },
 }
 
 impl StepDoorError {
@@ -109,13 +108,20 @@ impl StepDoorError {
             StepDoorError::Address { .. } => Action::FixInput,
             StepDoorError::Door { error, .. } => error.action(),
             StepDoorError::Answer { .. } => Action::Refuse,
-            StepDoorError::TooLarge { .. } => Action::FixInput,
         }
     }
 
     /// Whether the same request could succeed later.
     pub fn retryable(&self) -> bool {
         self.action() == Action::Retry
+    }
+
+    /// The most it reads, when the answer ran past it: a limit to raise.
+    pub fn too_large(&self) -> Option<usize> {
+        match self.door_error() {
+            Some(DoorError::TooLarge { max, .. }) => Some(*max),
+            _ => None,
+        }
     }
 
     /// The door client's error, when the call itself failed.
@@ -143,11 +149,7 @@ impl fmt::Display for StepDoorError {
             StepDoorError::Answer { address, why } => {
                 write!(f, "the deployment at {address} answered {why}")
             }
-            StepDoorError::TooLarge { address, max } => write!(
-                f,
-                "the deployment at {address} answered more than {} MiB",
-                max / (1024 * 1024)
-            ),
+
             StepDoorError::Door { address, error } => match error.as_ref() {
                 DoorError::Refused {
                     status: status @ (401 | 403),
@@ -187,6 +189,11 @@ impl fmt::Display for StepDoorError {
                 DoorError::Unreadable { status, why, .. } => {
                     write!(f, "the deployment at {address} answered {status} {why}")
                 }
+                DoorError::TooLarge { max, .. } => write!(
+                    f,
+                    "the deployment at {address} answered more than {} MiB",
+                    max / (1024 * 1024)
+                ),
                 other => write!(f, "the deployment at {address}: {other}"),
             },
         }
@@ -309,15 +316,9 @@ impl StepDoor {
     }
 
     fn door(&self, error: DoorError) -> StepDoorError {
-        match error {
-            DoorError::TooLarge { max, .. } => StepDoorError::TooLarge {
-                address: self.address.clone(),
-                max,
-            },
-            error => StepDoorError::Door {
-                address: self.address.clone(),
-                error: Box::new(error),
-            },
+        StepDoorError::Door {
+            address: self.address.clone(),
+            error: Box::new(error),
         }
     }
 

@@ -33,6 +33,7 @@
 //! Needs the conformance cluster. Its own databases, prefixed `ordo_peerr_`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -133,6 +134,12 @@ op notesSpaces =
   theirSpaces[tenant, name, role, status]
   sort tenant
   take 50
+
+# An `or` goes to no holder, so the whole of `memo` is read, page by page.
+op orEntries =
+  entries(rank >= 6 or owner == "mem_bob")[id, title]
+  sort title
+  take 200
 
 op allEntries =
   entries[id, title]
@@ -484,6 +491,9 @@ impl ordo_api::QuotaGate for OverQuota {
 }
 
 struct Holder {
+    /// While set, the door answers every `std.memo.list` with an empty
+    /// page that carries a `next`.
+    empty_pages: Arc<AtomicBool>,
     address: String,
     memo_calls: Seen,
     addressed: Addressed,
@@ -515,6 +525,21 @@ async fn count_memo(
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
         seen.lock().unwrap().push(refine);
+    }
+    next.run(req).await
+}
+
+/// A holder gone wrong: empty pages, each with a `next`. Under
+/// [`count_memo`], so the call is counted.
+async fn answer_empty_pages(
+    axum::extract::State(on): axum::extract::State<Arc<AtomicBool>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if on.load(Ordering::SeqCst) && req.uri().path().ends_with("/op/std.memo.list") {
+        return axum::response::IntoResponse::into_response(axum::Json(
+            json!({ "op": "std.memo.list", "rows": [], "next": "more" }),
+        ));
     }
     next.run(req).await
 }
@@ -756,7 +781,12 @@ impl Holder {
         };
         let memo_calls: Seen = Arc::default();
         let addressed: Addressed = Arc::default();
+        let empty_pages: Arc<AtomicBool> = Arc::default();
         let app = router(state)
+            .layer(axum::middleware::from_fn_with_state(
+                empty_pages.clone(),
+                answer_empty_pages,
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 memo_calls.clone(),
                 count_memo,
@@ -773,6 +803,7 @@ impl Holder {
             let _ = axum::serve(listener, app).await;
         });
         Holder {
+            empty_pages,
             address: format!("http://{addr}"),
             memo_calls,
             addressed,
@@ -1041,11 +1072,16 @@ impl Consumer {
 }
 
 async fn stage(name: &str) -> (Ids, Holder, Consumer) {
+    stage_with(name, &[]).await
+}
+
+/// [`stage`], with `extra` settings on the consumer.
+async fn stage_with(name: &str, extra: &[(&str, &str)]) -> (Ids, Holder, Consumer) {
     let ids = Ids::start(name).await;
     let ada = ids.sign_up("viewer", "Ada", 91).await;
     let bob = ids.sign_up("notes", "Bob", 92).await;
     let holder = Holder::start(name, &ids, &ada, &bob).await;
-    let viewer = Consumer::start(name, &ids, &holder.address, &ada, &[]).await;
+    let viewer = Consumer::start(name, &ids, &holder.address, &ada, extra).await;
     (ids, holder, viewer)
 }
 
@@ -1119,6 +1155,95 @@ async fn a_join_of_100_native_rows_to_the_peer_is_one_call() {
     assert_eq!(holder.calls(), 2);
     let sent = &holder.refines()[1];
     assert_eq!(sent["where"].as_array().unwrap().len(), 1, "{sent}");
+}
+
+/// **`ORDO_PEER_BATCH_KEYS` splits a join into calls.** 100 refs with 30 to
+/// a call make 4 calls of 30, 30, 30 and 10 keys, and the read still joins
+/// every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_over_more_keys_than_the_batch_setting_is_split_into_calls() {
+    let (_ids, holder, viewer) = stage_with("batchkeys", &[("ORDO_PEER_BATCH_KEYS", "30")]).await;
+    let rows = viewer.read("marks", "mem_ann").await.expect("the marks");
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[99]["title"], "memo 100");
+    let keys: Vec<usize> = holder
+        .refines()
+        .iter()
+        .map(|r| r["where"][0]["value"].as_array().expect("an `in`").len())
+        .collect();
+    assert_eq!(keys, [30, 30, 30, 10]);
+}
+
+/// **`ORDO_PEER_READ_MAX_ROWS` bounds a whole read.** The holder has 120
+/// memos in pages of 50. With 60 set, the read is refused at the 2nd page
+/// (100 rows), naming the peer, the op and the setting; with the default
+/// the same read takes all 3 pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_read_past_the_row_cap_is_refused_naming_the_setting() {
+    let (_ids, holder, viewer) = stage_with("maxrows", &[("ORDO_PEER_READ_MAX_ROWS", "60")]).await;
+    let e = viewer
+        .read("orEntries", "mem_ann")
+        .await
+        .expect_err("120 rows are past 60");
+    assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
+    assert!(
+        e.message
+            .contains("this read takes more than 60 rows from `std.memo.list` of peer `notes`"),
+        "{}",
+        e.message
+    );
+    assert!(
+        e.message.contains("raise ORDO_PEER_READ_MAX_ROWS"),
+        "{}",
+        e.message
+    );
+    assert_eq!(holder.calls(), 2, "refused at the 2nd page, 100 rows");
+
+    let (_ids, holder, viewer) = stage("maxrows_default").await;
+    let rows = viewer.read("orEntries", "mem_ann").await.expect("all rows");
+    assert_eq!(holder.calls(), 3, "3 pages of 50, 50 and 20");
+    assert_eq!(rows.len(), 38, "rank 6, or Bob's, of the 120");
+}
+
+/// **A holder that pages for ever is refused.** Every page it answers is
+/// empty and carries a `next`; no row ever reaches the row cap. The read
+/// ends after 3 such pages in a row, naming the peer and the op.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_answering_empty_pages_with_a_next_is_refused() {
+    let (_ids, holder, viewer) = stage("emptypages").await;
+    holder.empty_pages.store(true, Ordering::SeqCst);
+    let e = viewer
+        .read("orEntries", "mem_ann")
+        .await
+        .expect_err("a read that cannot end");
+    assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
+    assert!(
+        e.message
+            .contains("peer `notes` answered 3 pages of `std.memo.list` in a row"),
+        "{}",
+        e.message
+    );
+    assert_eq!(holder.calls(), 3, "it stopped at the 3rd empty page");
+}
+
+/// **`ORDO_PEER_MAX_ANSWER_BYTES` bounds what one answer may carry.** A
+/// page of 50 memos is more than 2048 bytes, so with that set the read is
+/// refused as `peer_refused`, naming the setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_past_the_byte_cap_is_refused_naming_the_setting() {
+    let (_ids, _holder, viewer) =
+        stage_with("maxbytes", &[("ORDO_PEER_MAX_ANSWER_BYTES", "2048")]).await;
+    let e = viewer
+        .read("allEntries", "mem_ann")
+        .await
+        .expect_err("a page of 50 memos is past 2048 bytes");
+    assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
+    assert!(e.message.contains("more than 2048 bytes"), "{}", e.message);
+    assert!(
+        e.message.contains("raise ORDO_PEER_MAX_ANSWER_BYTES"),
+        "{}",
+        e.message
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

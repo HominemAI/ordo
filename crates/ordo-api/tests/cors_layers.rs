@@ -196,6 +196,31 @@ async fn a_public_preflight_is_answered_star_and_never_allows_a_token() {
     assert_eq!(acao(&h), "");
 }
 
+/// G11: the peer-space header is for a signed call. A public preflight that
+/// asks to send it is answered, but its allow list does not name it, so the
+/// browser refuses the real call.
+#[tokio::test]
+async fn a_public_preflight_does_not_allow_the_peer_space_header() {
+    let app = app(None, false);
+    let (_, h) = send(
+        &app,
+        preflight_to(
+            "/op/public",
+            "https://anyone.example",
+            "content-type, x-ordo-peer-space",
+        ),
+    )
+    .await;
+    let allowed = h
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(allowed.contains("content-type"), "{allowed}");
+    assert!(!allowed.contains("x-ordo-peer-space"), "{allowed}");
+    assert!(!allowed.contains("x-ordo-space"), "{allowed}");
+}
+
 /// ID-F1: a bare preflight (no request headers) to a members' op from an
 /// origin on no list is checked against the list, never answered `*`.
 #[tokio::test]

@@ -1167,4 +1167,87 @@ mod tests {
         assert!(plain.refine().get("sort").is_none());
         assert!(plain.refine().get("limit").is_none());
     }
+
+    /// A read of one door-served table `note` (alias `n`) with `filters`.
+    fn door_read(filters: Vec<BCond>) -> Query {
+        let read = ExternalRead {
+            schema: "peer".into(),
+            table: "note".into(),
+            key_column: "id".into(),
+            key_ty: ordo_syntax::ExternalKeyTy::Text,
+            prefix: "note".into(),
+            columns: Vec::new(),
+            door: Some(ordo_schema::PeerSource {
+                name: "notes".into(),
+                op: "std.notes.list".into(),
+            }),
+            served: None,
+        };
+        let externals: ordo_sema::ir::ExternalReads =
+            Arc::new(BTreeMap::from([("note".to_string(), read)]));
+        Query {
+            from: Src::Table {
+                entity: "note".into(),
+                alias: "n".into(),
+            },
+            joins: Vec::new(),
+            filters,
+            having: Vec::new(),
+            group: None,
+            outputs: Vec::new(),
+            host_open: Vec::new(),
+            ctes: Vec::new(),
+            source_joins: Vec::new(),
+            sort: Vec::new(),
+            sort_inherited: false,
+            limit: None,
+            distinct: false,
+            tiebreak: Vec::new(),
+            not_null: None,
+            externals: Some(externals),
+        }
+    }
+
+    fn owner_is_caller() -> BCond {
+        BCond::PeerCaller {
+            expr: BExpr::Col {
+                alias: "n".into(),
+                column: "owner".into(),
+                ty: ScalarTy::Text,
+            },
+            caller: BExpr::Param {
+                name: "caller".into(),
+                ty: ScalarTy::Text,
+            },
+            peer: "notes".into(),
+        }
+    }
+
+    fn callers_check(q: &Query) -> Result<(), ExecFail> {
+        let externals = q.externals.clone().unwrap();
+        let mut sites = Vec::new();
+        collect(q, &externals, true, &mut sites);
+        assert_eq!(sites.len(), 1);
+        check_callers(q, &sites)
+    }
+
+    /// G-callers: `$caller` is sent to the holder, so only a plain
+    /// condition of the read can carry it.
+    #[test]
+    fn a_caller_on_a_door_is_a_plain_condition_only() {
+        callers_check(&door_read(vec![owner_is_caller()])).unwrap();
+
+        for under in [
+            BCond::Or(vec![owner_is_caller(), owner_is_caller()]),
+            BCond::Not(Box::new(owner_is_caller())),
+        ] {
+            let e = callers_check(&door_read(vec![under])).unwrap_err();
+            let ExecFail::Peer { code, message } = e else {
+                panic!("not a peer refusal");
+            };
+            assert_eq!(code, PeerReadFail::REFUSED);
+            assert!(message.contains("plain condition of the read"), "{message}");
+            assert!(message.contains("`peer notes`"), "{message}");
+        }
+    }
 }

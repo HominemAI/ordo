@@ -94,7 +94,7 @@ impl ShadowHold {
             .connect_config()
             .connect(tokio_postgres::NoTls)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::described(&e))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -104,7 +104,7 @@ impl ShadowHold {
                 &[&GATE_SHADOW_LOCK_NS, &shadow],
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::described(&e))?;
         Ok(ShadowHold {
             client,
             shadow: shadow.to_string(),
@@ -123,7 +123,7 @@ impl ShadowHold {
                 &[],
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::described(&e))?;
         let mut dropped = Vec::new();
         for row in rows {
             let name: String = row.get(0);
@@ -137,7 +137,7 @@ impl ShadowHold {
                     &[&GATE_SHADOW_LOCK_NS, &name],
                 )
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| crate::described(&e))?
                 .get(0);
             if !free {
                 continue;
@@ -156,7 +156,7 @@ impl ShadowHold {
                     &[&GATE_SHADOW_LOCK_NS, &name],
                 )
                 .await;
-            gone.map_err(|e| e.to_string())?;
+            gone.map_err(|e| crate::described(&e))?;
             dropped.push(name);
         }
         Ok(dropped)

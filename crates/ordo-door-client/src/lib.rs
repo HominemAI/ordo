@@ -542,7 +542,10 @@ pub struct DoorRequest<'a> {
     pub bearer: Option<&'a str>,
     pub space: Option<&'a str>,
     pub body: Option<&'a Value>,
-    pub timeout: Duration,
+    /// How long the call may take, connect to last byte. `None`: no bound,
+    /// as a caller that sets its own (the CLI's `--door-timeout-secs`)
+    /// chooses when it sets none.
+    pub timeout: Option<Duration>,
     /// A 2xx answer is one JSON record a line (`/usage`), gathered into an
     /// array.
     pub lines: bool,
@@ -556,7 +559,7 @@ impl<'a> DoorRequest<'a> {
             bearer: None,
             space: None,
             body: None,
-            timeout: CALL_TIMEOUT,
+            timeout: Some(CALL_TIMEOUT),
             lines: false,
         }
     }
@@ -582,6 +585,12 @@ impl<'a> DoorRequest<'a> {
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// The bound given, or none at all.
+    pub fn timeout_or_none(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
         self
     }
@@ -784,16 +793,19 @@ impl DoorClient {
                 url: shown.clone(),
                 cause,
             })?;
-        let (status, retry_after, raw) =
-            match tokio::time::timeout(r.timeout, self.exchange(&shown, req)).await {
+        let exchange = self.exchange(&shown, req);
+        let (status, retry_after, raw) = match r.timeout {
+            None => exchange.await?,
+            Some(limit) => match tokio::time::timeout(limit, exchange).await {
                 Ok(answer) => answer?,
                 Err(_) => {
                     return Err(DoorError::TimedOut {
                         url: shown,
-                        secs: r.timeout.as_secs(),
+                        secs: limit.as_secs(),
                     })
                 }
-            };
+            },
+        };
         read_answer(&shown, status, retry_after, &raw, r.lines)
     }
 

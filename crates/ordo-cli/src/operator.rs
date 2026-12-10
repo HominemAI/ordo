@@ -211,8 +211,15 @@ impl Flags {
     }
 
     /// Refuse anything this command does not understand.
+    /// Refuse any flag not in `allowed`. A command that takes `--host`
+    /// talks to the door, so it takes the door's bound too
+    /// (`--door-timeout-secs`, [`crate::wire::DOOR_TIMEOUT_FLAG`]).
     pub(crate) fn only(&self, allowed: &[&str]) -> Result<(), String> {
+        let door = allowed.contains(&"--host");
         for k in self.named.keys().chain(self.switches.iter()) {
+            if door && k == crate::wire::DOOR_TIMEOUT_FLAG {
+                continue;
+            }
             if !allowed.contains(&k.as_str()) {
                 return Err(format!("unknown flag `{k}` for this command"));
             }

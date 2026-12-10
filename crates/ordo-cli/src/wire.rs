@@ -59,6 +59,12 @@
 //! person in one place here ([`door_failure`]). One connection per
 //! request, no redirects, no HTTP/2, no decompression, rustls for TLS.
 //!
+//! A call has **no time limit** unless one is set, as before the shared
+//! client: an apply or an import takes as long as it takes. `--door-timeout-secs
+//! <n>` ([`DOOR_TIMEOUT_FLAG`]), or `ORDO_DOOR_TIMEOUT_SECS`, bounds each
+//! call on any command that takes `--host`; a call past it says which
+//! setting moves it. The answer read is capped at 4 MiB.
+//!
 //! # The token
 //!
 //! Since identity step 5, `--token` and `ORDO_TOKEN` are the first two of
@@ -124,16 +130,43 @@ pub const TOKEN_ENV: &str = "ORDO_TOKEN";
 /// The space the op is bound to, when `--space` is not given.
 pub const SPACE_ENV: &str = "ORDO_SPACE";
 
-/// How long one call to the door may take, connect to last byte. Generous:
-/// an apply waits for another apply's lock and runs its schema changes, and
-/// an import loads a whole bundle. Before the shared client a call had no
-/// bound at all.
-pub const WIRE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The flag that bounds each call to the door, in whole seconds from 1.
+/// Unset, with [`DOOR_TIMEOUT_ENV`] unset too, a call has no bound: an
+/// apply waits for another apply's lock and runs its schema changes, and an
+/// import loads a whole bundle, and neither has a length this tool can know.
+pub const DOOR_TIMEOUT_FLAG: &str = "--door-timeout-secs";
+/// The environment form of [`DOOR_TIMEOUT_FLAG`].
+pub const DOOR_TIMEOUT_ENV: &str = "ORDO_DOOR_TIMEOUT_SECS";
 
-/// Where the deployment is.
+/// The bound on each door call: the flag, then the environment, else none.
+fn door_timeout_from(flag: Option<&str>, env: Option<String>) -> Result<Option<Duration>, String> {
+    let (raw, from) = match flag {
+        Some(v) => (v.to_string(), DOOR_TIMEOUT_FLAG),
+        None => match env.filter(|v| !v.trim().is_empty()) {
+            Some(v) => (v, DOOR_TIMEOUT_ENV),
+            None => return Ok(None),
+        },
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs >= 1 => Ok(Some(Duration::from_secs(secs))),
+        _ => Err(format!(
+            "{from} `{raw}` is not a whole number of seconds from 1; leave it and \
+             {} unset for no limit",
+            if from == DOOR_TIMEOUT_FLAG {
+                DOOR_TIMEOUT_ENV
+            } else {
+                DOOR_TIMEOUT_FLAG
+            }
+        )),
+    }
+}
+
+/// Where the deployment is, and how long a call to it may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
     pub url: DoorUrl,
+    /// [`DOOR_TIMEOUT_FLAG`]; `None` is no bound.
+    pub timeout: Option<Duration>,
 }
 
 impl Host {
@@ -154,7 +187,7 @@ impl Host {
                  alone, as the op path is the client's"
             ));
         }
-        Ok(Host { url })
+        Ok(Host { url, timeout: None })
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -165,6 +198,23 @@ impl Host {
     pub fn client(&self) -> DoorClient {
         DoorClient::new(self.url.clone())
     }
+
+    /// A request to this host, bounded by [`DOOR_TIMEOUT_FLAG`] or not.
+    fn request<'a>(&self, r: DoorRequest<'a>) -> DoorRequest<'a> {
+        r.timeout_or_none(self.timeout)
+    }
+}
+
+/// What kept a call from being answered, as a person reads it. A call that
+/// ran past its bound names the setting that moves the bound.
+pub(crate) fn not_answered(e: &DoorError) -> String {
+    match e {
+        DoorError::TimedOut { .. } => format!(
+            "{e}; wait longer with {DOOR_TIMEOUT_FLAG} <n> or {DOOR_TIMEOUT_ENV}, or unset \
+             both for no limit"
+        ),
+        _ => e.to_string(),
+    }
 }
 
 /// A failed door call, as a person reads it: the door's own refusal as its
@@ -172,7 +222,7 @@ impl Host {
 /// alone), or what kept the call from being answered.
 pub(crate) fn door_failure(e: &DoorError) -> Outcome {
     let Some(status) = e.status().filter(|_| e.answered()) else {
-        return Outcome::failed(format!("REFUSED  {e}\n"));
+        return Outcome::failed(format!("REFUSED  {}\n", not_answered(e)));
     };
     let message = e.door_message().unwrap_or("");
     Outcome::failed(match e.door_code() {
@@ -202,10 +252,18 @@ pub fn requested(flags: &Flags) -> Option<Result<Host, String>> {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
         })?;
-    if raw.trim().is_empty() {
-        return Some(Host::parse(DEFAULT_HOST));
-    }
-    Some(Host::parse(&raw))
+    let raw = if raw.trim().is_empty() {
+        DEFAULT_HOST.to_string()
+    } else {
+        raw
+    };
+    Some(Host::parse(&raw).and_then(|mut host| {
+        host.timeout = door_timeout_from(
+            flags.named_value(DOOR_TIMEOUT_FLAG),
+            std::env::var(DOOR_TIMEOUT_ENV).ok(),
+        )?;
+        Ok(host)
+    }))
 }
 
 /// The bearer token, or the refusal that says how to get one.
@@ -367,7 +425,7 @@ pub async fn apply_over_the_wire(
                                 Some(status) if e.answered() => {
                                     format!("{} answered {status}", host.url(&ask))
                                 }
-                                _ => e.to_string(),
+                                _ => not_answered(&e),
                             })?;
                             Ok(crate::deploy_wait::seen_from_status(&body))
                         }
@@ -388,7 +446,7 @@ pub async fn apply_over_the_wire(
 /// A plain GET with no credential, for `/health/deploy`.
 async fn get(host: &Host, path: &str) -> Result<Value, DoorError> {
     host.client()
-        .send(DoorRequest::get(path).timeout(WIRE_TIMEOUT))
+        .send(host.request(DoorRequest::get(path)))
         .await
 }
 
@@ -563,7 +621,7 @@ fn render_created(row: &Value) -> Outcome {
 /// `ordo triggers`, which asks a running deployment what it serves.
 pub(crate) async fn get_json(host: &Host, path: &str, token: &str) -> Result<Value, DoorError> {
     host.client()
-        .send(DoorRequest::get(path).bearer(token).timeout(WIRE_TIMEOUT))
+        .send(host.request(DoorRequest::get(path).bearer(token)))
         .await
 }
 
@@ -571,12 +629,7 @@ pub(crate) async fn get_json(host: &Host, path: &str, token: &str) -> Result<Val
 /// `GET`. A failure is rendered for a person ([`door_failure`]).
 async fn get_json_in(host: &Host, path: &str, token: &str, space: &str) -> Result<Value, Outcome> {
     host.client()
-        .send(
-            DoorRequest::get(path)
-                .bearer(token)
-                .space(space)
-                .timeout(WIRE_TIMEOUT),
-        )
+        .send(host.request(DoorRequest::get(path).bearer(token).space(space)))
         .await
         .map_err(|e| door_failure(&e))
 }
@@ -606,7 +659,10 @@ async fn post_touching(
         if e.answered() || unanswered.is_empty() {
             door_failure(&e)
         } else {
-            Outcome::failed(format!("REFUSED  {e}\n         {unanswered}\n"))
+            Outcome::failed(format!(
+                "REFUSED  {}\n         {unanswered}\n",
+                not_answered(&e)
+            ))
         }
     };
     let first: DoorError = match post(host, path, token, space, body, idempotency).await {
@@ -648,12 +704,7 @@ async fn post(
         None => host.client(),
     };
     client
-        .send(
-            DoorRequest::post(path, body)
-                .bearer(token)
-                .space(space)
-                .timeout(WIRE_TIMEOUT),
-        )
+        .send(host.request(DoorRequest::post(path, body).bearer(token).space(space)))
         .await
 }
 
@@ -1336,6 +1387,64 @@ mod tests {
     }
 
     #[test]
+    fn a_door_call_has_no_limit_unless_one_is_set() {
+        assert_eq!(door_timeout_from(None, None), Ok(None));
+        assert_eq!(door_timeout_from(None, Some("  ".into())), Ok(None));
+        assert_eq!(Host::parse("deploy.example.com").unwrap().timeout, None);
+        assert_eq!(
+            door_timeout_from(None, Some("90".into())),
+            Ok(Some(Duration::from_secs(90)))
+        );
+        // The flag wins over the environment.
+        assert_eq!(
+            door_timeout_from(Some("5"), Some("90".into())),
+            Ok(Some(Duration::from_secs(5)))
+        );
+        // Every command that takes `--host` takes the bound.
+        let mut flags = crate::operator::Flags::default();
+        flags
+            .named
+            .insert("--host".into(), "http://127.0.0.1:4000".into());
+        flags.named.insert(DOOR_TIMEOUT_FLAG.into(), "7".into());
+        assert_eq!(flags.only(&["--host"]), Ok(()));
+        assert!(flags.only(&["--db"]).is_err());
+        assert_eq!(
+            requested(&flags).unwrap().unwrap().timeout,
+            Some(Duration::from_secs(7))
+        );
+        for bad in ["0", "ten", "-1"] {
+            let e = door_timeout_from(Some(bad), None).unwrap_err();
+            assert!(
+                e.contains(DOOR_TIMEOUT_FLAG) && e.contains(DOOR_TIMEOUT_ENV),
+                "{e}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_limit_ends_a_silent_call_and_names_the_setting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts and never answers.
+        let held = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let mut host = Host::parse(&format!("http://{addr}")).unwrap();
+        host.timeout = Some(Duration::from_secs(1));
+        let e = get_json(&host, "/health/deep", "t").await.unwrap_err();
+        assert!(matches!(e, DoorError::TimedOut { secs: 1, .. }), "{e}");
+        let out = door_failure(&e);
+        assert!(
+            out.report.contains(DOOR_TIMEOUT_FLAG) && out.report.contains(DOOR_TIMEOUT_ENV),
+            "{}",
+            out.report
+        );
+        held.abort();
+    }
+
+    #[test]
     fn a_failure_the_door_did_not_answer_says_what_happened() {
         let out = door_failure(&DoorError::TimedOut {
             url: "https://h/op/x".into(),
@@ -1343,7 +1452,9 @@ mod tests {
         });
         assert_eq!(
             out.report,
-            "REFUSED  the deployment at https://h/op/x did not answer within 5 seconds\n"
+            "REFUSED  the deployment at https://h/op/x did not answer within 5 seconds; wait \
+             longer with --door-timeout-secs <n> or ORDO_DOOR_TIMEOUT_SECS, or unset both for \
+             no limit\n"
         );
         let out = door_failure(&DoorError::Failed {
             status: 502,

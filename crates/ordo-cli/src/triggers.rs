@@ -127,7 +127,7 @@ async fn census(flags: &Flags, space: &str) -> Option<Result<BTreeSet<String>, S
         Err(e) => {
             return Some(Err(match e.status() {
                 Some(status) if e.answered() => format!("/health/deep answered {status}"),
-                _ => format!("/health/deep: {e}"),
+                _ => format!("/health/deep: {}", crate::wire::not_answered(&e)),
             }))
         }
     };

@@ -102,6 +102,11 @@ grant provider hominem {
 - The tie from the name `note_viewer` to that consumer's id at the identity
   service is a setting on the holder, `ORDO_CONSUMER_<NAME>_CLIENT`, never in
   the file (ids differ per environment; owner ruling 2026-11-14).
+- A grant is a fact about the deployment, never about one tenant. The door
+  takes grants from the active version for every space (`peer_door.rs`,
+  `refresh_grants`). A space pinned to another version runs the op as its
+  own version declares it, and an op that version lacks is refused as
+  unknown. The same rule holds for `reader` lines (`plan-versions.md`).
 
 ## 4 · The consumer's file
 

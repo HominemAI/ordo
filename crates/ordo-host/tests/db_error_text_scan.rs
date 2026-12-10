@@ -47,6 +47,8 @@ fn needles() -> Vec<String> {
             "server_busy",
             "does not exist",
             "violates foreign key",
+            "foreign key",
+            "violates",
             "violates unique",
             "violates check",
             "lock timeout",
@@ -330,10 +332,7 @@ fn the_tenant_reads_keep_the_store_class() {
         (
             "ordo-host/src/tenant_ops/release_ops.rs",
             needle(&["out.map_err(", "unavailable)"]),
-            needle(&[
-                "ExecError::of_fault(e.class(), ",
-                "ErrorCode::SpaceUnavailable, text)",
-            ]),
+            needle(&["unavailable(ordo_exec::ExecFail::", "of_write(&e))"]),
         ),
     ];
     let mut wrong = Vec::new();
@@ -354,6 +353,100 @@ fn the_tenant_reads_keep_the_store_class() {
         wrong.is_empty(),
         "a store error flattened to text on its way to the answer; keep it and \
          answer by its class (`ExecError::of_fault(e.class(), ..)`):\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The write path keeps a store error typed from the database client to
+/// the edge (owner, 2026-12-05, `rule-9-the-database-error-loses` ask 1).
+/// A statement's failure is a `WriteFail::Store` holding the pool's own
+/// error, the executor takes it back out by type, and the door answers it
+/// through `ordo_exec::pool_refusal`. What this catches coming back: a
+/// connection that hands the protocol text, a closure whose error is text,
+/// the busy words rebuilt by hand, a release read that keeps the class in
+/// a side slot, and the door reading a database error's class from words.
+#[test]
+fn the_write_path_keeps_the_store_error_typed() {
+    let sources = sources();
+    let body = |f: &str| {
+        sources
+            .iter()
+            .find(|(p, _)| p == f)
+            .map(|(_, b)| b.as_str())
+            .unwrap_or_else(|| panic!("{f} is gone; move its check"))
+    };
+    let mut wrong = Vec::new();
+    // Anywhere: a connection the protocol writes through answers text, or
+    // the busy words built by hand.
+    let anywhere = [
+        needle(&[
+            "fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, ",
+            "String>",
+        ]),
+        needle(&["format!(\"server_", "busy: {"]),
+    ];
+    for (file, src) in &sources {
+        for line in code_lines(src) {
+            if anywhere.iter().any(|n| line.contains(n.as_str())) {
+                wrong.push(format!("{file}: {}", line.trim()));
+            }
+        }
+    }
+    // The file, and what must not appear in it.
+    let flattened = [
+        // The protocol's work, or its failure, as text.
+        (
+            "ordo-exec/src/lib.rs",
+            needle(&["-> Result<serde_json::Value, ", "String>"]),
+        ),
+        (
+            "ordo-exec/src/lib.rs",
+            needle(&["Err(ExecFail::Compile(", "e))"]),
+        ),
+        (
+            "ordo-host/src/signin_ops/profile_ops.rs",
+            needle(&[") -> Result<Value, ", "String>"]),
+        ),
+        // The class kept beside the words instead of in the error.
+        (
+            "ordo-host/src/tenant_ops/release_ops.rs",
+            needle(&["Cell<Option<", "PoolError>>"]),
+        ),
+        (
+            "ordo-host/src/tenant_ops/release_ops.rs",
+            needle(&["-> Result<Value, ", "String>"]),
+        ),
+        // The door reading a database failure's class from its words.
+        (
+            "ordo-host/src/executor.rs",
+            needle(&["classify(e.to_", "string())"]),
+        ),
+    ];
+    for (file, n) in &flattened {
+        if code_lines(body(file))
+            .iter()
+            .any(|l| l.contains(n.as_str()))
+        {
+            wrong.push(format!("{file}: `{n}`"));
+        }
+    }
+    // The door answers a database failure by its variant, on reads and
+    // on writes.
+    let typed = needle(&["ordo_exec::pool_", "refusal(p)"]);
+    let uses = code_lines(body("ordo-host/src/executor.rs"))
+        .iter()
+        .filter(|l| l.contains(typed.as_str()))
+        .count();
+    if uses < 2 {
+        wrong.push(format!(
+            "ordo-host/src/executor.rs: `{typed}` {uses} times; the read and the write answer by it"
+        ));
+    }
+    assert!(
+        wrong.is_empty(),
+        "a store error flattened to text on the write path; carry it as \
+         `WriteFail::Store(ordo_exec::store_fault(e))` and answer it with \
+         `ordo_exec::pool_refusal`:\n{}",
         wrong.join("\n")
     );
 }

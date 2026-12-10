@@ -38,6 +38,7 @@ pub mod webhook;
 pub mod witness;
 
 mod faulty;
+pub use faulty::pool_refusal;
 
 pub use ordo_pool::*;
 
@@ -122,6 +123,20 @@ impl ExecFail {
         }
     }
 
+    /// The write protocol's failure, as the executor's: a database failure
+    /// is the pool's own error again, taken back by type from the fault's
+    /// cause ([`pool_cause`]); a refusal keeps its `class: message`.
+    pub fn of_write(e: &ordo_conformance::write::WriteFail) -> ExecFail {
+        match e {
+            ordo_conformance::write::WriteFail::Store(f) => ExecFail::Pool(match pool_cause(f) {
+                Some(p) => p.clone(),
+                // A fault no pool made: unclassed, its words kept.
+                None => PoolError::Db(DbDetail::caused_by(f.reason(), f.clone())),
+            }),
+            ordo_conformance::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
+        }
+    }
+
     /// Was the pool full? Read from [`PoolError::is_busy`], never the text.
     pub fn is_busy(&self) -> bool {
         self.pool_error().is_some_and(PoolError::is_busy)
@@ -133,6 +148,18 @@ impl std::error::Error for ExecFail {
         self.pool_error()
             .map(|e| e as &(dyn std::error::Error + 'static))
     }
+}
+
+/// A pool error as a store fault: its class, its words for the owner's
+/// log, and the error itself kept as the cause.
+pub fn store_fault(e: PoolError) -> ordo_fault::StoreFault {
+    ordo_fault::StoreFault::caused_by(e.class(), e.to_string(), e)
+}
+
+/// The pool error a store fault was made from ([`store_fault`]), read by
+/// type from its cause.
+pub fn pool_cause(f: &ordo_fault::StoreFault) -> Option<&PoolError> {
+    std::error::Error::source(f)?.downcast_ref::<PoolError>()
 }
 
 impl std::fmt::Display for ExecFail {
@@ -492,7 +519,10 @@ pub struct BlockingTx {
 }
 
 impl ordo_conformance::write::WriteDb for BlockingTx {
-    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    fn rows(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
         let rewritten = self.row_capture.lock().expect("seal capture").rewrite(sql);
         if let Some((entity, with_returning)) = rewritten {
             // The statement answered no rows before its `RETURNING`; the
@@ -520,7 +550,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         &self,
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
-    ) -> Result<(), String> {
+    ) -> Result<(), ordo_conformance::write::WriteFail> {
         if !peer_reads::reads_a_door(q) {
             return Ok(());
         }
@@ -529,7 +559,8 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
                 "{}: this write's guard reads a peer through its door, and this write path \
                  serves no door reads. Fix: run the write through the deployment's door",
                 peer_reads::PeerReadFail::REFUSED
-            ));
+            )
+            .into());
         };
         let space = space.clone();
         let tx = &self.tx;
@@ -556,15 +587,22 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
                 })
             },
         ));
+        // A database failure keeps its class and cause; a peer's refusal
+        // is its `class: message`.
         served.map_err(|e| match e {
-            ExecFail::Pool(p) if p.is_busy() => format!("server_busy: {p}"),
-            other => other.to_string(),
+            ExecFail::Pool(p) => store_fault(p).into(),
+            other => other.to_string().into(),
         })
     }
 }
 
 impl BlockingTx {
-    fn run(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    /// One statement in the write's transaction. A failure is the pool's
+    /// typed error, kept whole as the fault's cause ([`store_fault`]).
+    fn run(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
         self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
             if e.is_retryable() {
                 self.conflict
@@ -574,7 +612,7 @@ impl BlockingTx {
                 self.constraint
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            e.to_string()
+            store_fault(e).into()
         })
     }
 }
@@ -715,7 +753,10 @@ impl Executor {
         work: W,
     ) -> Result<Option<serde_json::Value>, ExecFail>
     where
-        W: Fn(&BlockingTx, &mut ordo_conformance::WriteLog) -> Result<serde_json::Value, String>
+        W: Fn(
+                &BlockingTx,
+                &mut ordo_conformance::WriteLog,
+            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
             + Clone
             + Send
             + 'static,
@@ -899,7 +940,7 @@ impl Executor {
         W: FnOnce(
                 &BlockingTx,
                 &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, String>
+            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
             + Send
             + 'static,
     {
@@ -1097,11 +1138,21 @@ impl Executor {
         // Recovering the class at this seam rather than at the door is the
         // difference between a retryable conflict and a caller being told
         // their perfectly good write is malformed.
-        if result.is_err() && conflict_seen.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = tx.rollback().await;
-            return Err(ExecFail::Pool(PoolError::Serialization(
-                result.err().unwrap_or_default().into(),
-            )));
+        if let Err(e) = &result {
+            if conflict_seen.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = tx.rollback().await;
+                // The conflict itself, when it reached here whole; else a
+                // step turned it into a refusal of its own, and it is
+                // typed again from the flag.
+                return Err(match e {
+                    ordo_conformance::write::WriteFail::Store(f)
+                        if pool_cause(f).is_some_and(PoolError::is_retryable) =>
+                    {
+                        ExecFail::of_write(e)
+                    }
+                    other => ExecFail::Pool(PoolError::Serialization(other.to_string().into())),
+                });
+            }
         }
         match result {
             Ok(v) => {
@@ -1445,7 +1496,7 @@ impl Executor {
             // completion is recorded for a key whose work did not happen.
             Err(e) => {
                 let _ = tx.rollback().await;
-                Err(ExecFail::Compile(e))
+                Err(ExecFail::of_write(&e))
             }
         }
     }
@@ -1528,7 +1579,7 @@ impl Executor {
         W: FnOnce(
                 &dyn ordo_conformance::write::WriteDb,
                 &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, String>
+            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
             + Send
             + 'static,
     {

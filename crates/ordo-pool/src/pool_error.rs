@@ -143,7 +143,12 @@ impl From<DbDetail> for String {
 /// `#[non_exhaustive]`: a caller outside this crate decides by
 /// [`PoolError::class`] or one of the `is_*` methods, and a variant added
 /// later reaches its wildcard arm instead of failing to compile it.
-#[derive(Debug)]
+///
+/// `Clone` because a write keeps it whole across the protocol's error
+/// channel (`ordo_conformance::write::WriteFail::Store`, inside an
+/// `ordo_fault::StoreFault`) and the executor takes it back out by type;
+/// a clone shares the driver error ([`Cause`] is an `Arc`).
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum PoolError {
     /// The acquire timeout elapsed — the deployment is at its declared
@@ -472,38 +477,69 @@ impl std::error::Error for PoolError {
     }
 }
 
-impl fmt::Display for PoolError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl PoolError {
+    /// The word a log line leads with (`check_violation`). Several are also
+    /// wire classes, but a caller maps the variant to its answer by type
+    /// (`ordo_exec::pool_refusal`), never by this word.
+    pub fn word(&self) -> &'static str {
         match self {
-            PoolError::Saturated => f.write_str(SATURATED_MESSAGE),
-            PoolError::Arithmetic(m) => write!(f, "arithmetic_error: {m}"),
-            PoolError::CheckViolation(m) => write!(f, "check_violation: {m}"),
-            PoolError::Serialization(m) => write!(f, "serialization_conflict: {m}"),
-            PoolError::StatementTimeout(m) => write!(f, "statement_timeout: {m}"),
-            PoolError::LockTimeout(m) => write!(f, "lock_timeout: {m}"),
-            PoolError::InvalidInput(m) => write!(f, "invalid_param: {m}"),
-            PoolError::RetryExhausted { attempts, last } => write!(
-                f,
-                "serialization_conflict: other writes to the same rows won {attempts} times \
+            PoolError::Saturated => "server_busy",
+            PoolError::Arithmetic(_) => "arithmetic_error",
+            PoolError::CheckViolation(_) => "check_violation",
+            PoolError::Serialization(_) | PoolError::RetryExhausted { .. } => {
+                "serialization_conflict"
+            }
+            PoolError::StatementTimeout(_) => "statement_timeout",
+            PoolError::LockTimeout(_) => "lock_timeout",
+            PoolError::InvalidInput(_) => "invalid_param",
+            PoolError::DialWaitExceeded(_) => "dial_wait_exceeded",
+            PoolError::PinMoved { .. } => "pin_moved",
+            PoolError::Db(_) => "db",
+        }
+    }
+
+    /// What happened, without the leading [`PoolError::word`]: the message
+    /// a caller is answered with when the variant is theirs to act on.
+    pub fn sentence(&self) -> String {
+        match self {
+            PoolError::Saturated => SATURATED_MESSAGE
+                .strip_prefix("server_busy: ")
+                .unwrap_or(SATURATED_MESSAGE)
+                .to_string(),
+            PoolError::Arithmetic(m)
+            | PoolError::CheckViolation(m)
+            | PoolError::Serialization(m)
+            | PoolError::StatementTimeout(m)
+            | PoolError::LockTimeout(m)
+            | PoolError::InvalidInput(m)
+            | PoolError::Db(m) => m.to_string(),
+            PoolError::RetryExhausted { attempts, last } => format!(
+                "other writes to the same rows won {attempts} times \
                  in a row, so nothing was applied and the request can be sent again. The \
                  retries are {WRITE_RETRIES_ENV}={}; last: {last}",
                 attempts.saturating_sub(1)
             ),
-            PoolError::DialWaitExceeded(ms) => write!(
-                f,
-                "dial_wait_exceeded: waited {ms} ms for a free slot to dial this tenant's \
+            PoolError::DialWaitExceeded(ms) => format!(
+                "waited {ms} ms for a free slot to dial this tenant's \
                  database and none came, so nothing was done for it and it can be tried \
                  again. The wait is {}={ms}; the slots are {}",
                 dial_gate::TENANT_DIAL_WAIT_MS_ENV,
                 dial_gate::TENANT_DIAL_CONCURRENCY_ENV
             ),
-            PoolError::PinMoved { space, held, fence } => write!(
-                f,
-                "pin_moved: tenant `{space}` is pinned under epoch {fence} and this node \
+            PoolError::PinMoved { space, held, fence } => format!(
+                "tenant `{space}` is pinned under epoch {fence} and this node \
                  wrote under {held}, so nothing was written. The node reads the pin again \
                  and the request can be sent again"
             ),
-            PoolError::Db(m) => write!(f, "db: {m}"),
+        }
+    }
+}
+
+impl fmt::Display for PoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PoolError::Saturated => f.write_str(SATURATED_MESSAGE),
+            other => write!(f, "{}: {}", other.word(), other.sentence()),
         }
     }
 }

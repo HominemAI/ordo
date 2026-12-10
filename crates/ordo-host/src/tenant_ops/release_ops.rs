@@ -60,7 +60,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
-use ordo_conformance::write::{ReleaseStep, WriteDb};
+use ordo_conformance::write::{ReleaseStep, WriteDb, WriteFail};
 use ordo_conformance::Fixture;
 use ordo_exec::{sql_lit, PoolError, TxConn};
 use ordo_identity::grants::GrantRegistry;
@@ -240,9 +240,8 @@ enum Verdict {
     },
 }
 
-/// Why the closure stopped without writing. The protocol's error channel is
-/// a string, so the verdict travels in its own slot and this is what the
-/// string says.
+/// Why the closure stopped without writing. The verdict travels in its own
+/// slot and this is the refusal the protocol carries meanwhile.
 const STOPPED: &str = "release_stopped";
 
 /// Who is leaving which tenant, as the leave read it before the
@@ -273,7 +272,11 @@ struct Attempt {
 impl Attempt {
     /// Decide the leave against the locked seat and, when nothing stands in
     /// the way, write it through the protocol.
-    fn run(self, db: &dyn WriteDb, log: &mut ordo_conformance::WriteLog) -> Result<Value, String> {
+    fn run(
+        self,
+        db: &dyn WriteDb,
+        log: &mut ordo_conformance::WriteLog,
+    ) -> Result<Value, WriteFail> {
         let Attempt {
             f,
             slot,
@@ -286,7 +289,7 @@ impl Attempt {
         } = self;
         let stop = |v: Verdict| {
             *slot.lock().expect("verdict") = Some(v);
-            Err(STOPPED.to_string())
+            Err(WriteFail::from(STOPPED))
         };
         let Some(s) = seat(db, &space, &caller)? else {
             return stop(Verdict::NoSeat);
@@ -332,28 +335,22 @@ impl Attempt {
 
 /// An open transaction, for the reads `bar_for` makes. The same bridge the
 /// executor's `BlockingTx` is, read-only, and only ever built inside
-/// `spawn_blocking`.
+/// `spawn_blocking`. A failed read is the pool's typed error, kept whole.
 struct ReadTx {
     tx: TxConn,
     handle: tokio::runtime::Handle,
-    /// The store error a read failed on. The protocol's error channel is
-    /// text, so this is how the error's class survives it to the answer,
-    /// as `BlockingTx` keeps its conflict flag.
-    fault: std::cell::Cell<Option<PoolError>>,
 }
 
 impl WriteDb for ReadTx {
-    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
-        self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
-            let text = e.to_string();
-            self.fault.set(Some(e));
-            text
-        })
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, WriteFail> {
+        self.handle
+            .block_on(self.tx.rows(sql))
+            .map_err(|e| ordo_exec::store_fault(e).into())
     }
 }
 
 /// The seat `member` holds in `space`, locked for the transaction.
-fn seat(db: &dyn WriteDb, space: &str, member: &str) -> Result<Option<Seat>, String> {
+fn seat(db: &dyn WriteDb, space: &str, member: &str) -> Result<Option<Seat>, WriteFail> {
     if !ordo_api::well_formed_space(member) {
         return Ok(None);
     }
@@ -381,7 +378,7 @@ fn assess(
     member: &str,
     seat: &Seat,
     own: bool,
-) -> Result<Bar, String> {
+) -> Result<Bar, WriteFail> {
     let Some(role) = &seat.role else {
         return Ok(Bar::Guest);
     };
@@ -450,7 +447,7 @@ fn target(
     space: &str,
     seat: &str,
     t: &ReassignTarget,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, WriteFail> {
     let s = sql_lit(space);
     let m = sql_lit(seat);
     let rows = match t {
@@ -503,7 +500,7 @@ fn program_steps(
     f: &Fixture,
     space: &str,
     seat: &str,
-) -> Result<Result<Vec<ReleaseStep>, String>, String> {
+) -> Result<Result<Vec<ReleaseStep>, String>, WriteFail> {
     let mut out = Vec::new();
     let Some(rule) = &f.schema.release else {
         return Ok(Ok(out));
@@ -642,12 +639,8 @@ impl ReleaseOps {
         let tx = bound.view.exec.pool.begin().await.map_err(unavailable)?;
         let handle = tokio::runtime::Handle::current();
         let space = space.to_string();
-        let (out, tx, fault) = tokio::task::spawn_blocking(move || {
-            let db = ReadTx {
-                tx,
-                handle,
-                fault: std::cell::Cell::new(None),
-            };
+        let (out, tx) = tokio::task::spawn_blocking(move || {
+            let db = ReadTx { tx, handle };
             let out = match seat(&db, &space, &member) {
                 Ok(Some(s)) if !is_gone(&s.status) => {
                     assess(&db, &f, &space, &member, &s, own).map(Some)
@@ -655,17 +648,13 @@ impl ReleaseOps {
                 Ok(_) => Ok(None),
                 Err(e) => Err(e),
             };
-            (out, db.tx, db.fault.into_inner())
+            (out, db.tx)
         })
         .await
         .map_err(|e| ExecError::internal(format!("release read: {e}")))?;
         let _ = tx.rollback().await;
-        // A failed read aborts the transaction, so a store error recorded is
-        // the one the read stopped on: its class decides, the words stay.
-        out.map_err(|text| match fault {
-            Some(e) => ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, text),
-            None => unavailable(text),
-        })
+        // A store error's class decides, from its type; the words stay.
+        out.map_err(|e| unavailable(ordo_exec::ExecFail::of_write(&e)))
     }
 
     /// `std.space.leave`.
@@ -781,6 +770,14 @@ impl ReleaseOps {
                 // the protocol finished and the append or the commit did not.
                 (Err(ordo_exec::ExecFail::Pool(PoolError::Serialization(_))), _) if tries < 3 => {
                     continue;
+                }
+                // A foreign key or a unique constraint refused the release's
+                // writes: rows still stand in the way, read from the
+                // client's typed error, named by its word.
+                (Err(ordo_exec::ExecFail::Pool(p)), _)
+                    if held.load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    return Err(refusal_of(p.word(), true));
                 }
                 (Err(ordo_exec::ExecFail::Compile(m)), _) => {
                     let constraint = held.load(std::sync::atomic::Ordering::Relaxed);

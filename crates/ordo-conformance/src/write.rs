@@ -51,7 +51,10 @@ use ordo_syntax::{
 };
 use serde_json::{json, Value};
 
+use crate::refuse;
+pub use crate::write_fail::WriteFail;
 use crate::{Fixture, Pg};
+use ordo_fault::StoreFault;
 
 /// The platform's tree depth cap (§tree, settled: "enforces a depth cap").
 /// Deep enough for any hierarchy a human designs, shallow enough that a
@@ -105,31 +108,40 @@ fn not_found() -> String {
 /// whole protocol (preconditions, locks, mutations) runs under ONE
 /// snapshot instead of a sequence of independent statements (AA-004).
 pub trait WriteDb {
-    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String>;
+    /// One statement's rows. A database failure is a
+    /// [`WriteFail::Store`] carrying the client's class and its error as
+    /// the cause; a statement the connection refuses before sending it is
+    /// a [`WriteFail::Refused`].
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, WriteFail>;
 
     /// Whether a statement this connection ran was refused by a foreign key
-    /// or a unique constraint. The error channel above is text, so this is
-    /// how that class survives it: read from the database client's typed
-    /// error (`PoolError::is_foreign_key_violation`), never from the words.
-    /// A connection that cannot tell answers `false`.
+    /// or a unique constraint, read from the database client's typed error
+    /// (`PoolError::is_foreign_key_violation`), never from the words. Kept
+    /// because a protocol step may turn such a failure into a refusal of
+    /// its own before it reaches the caller. A connection that cannot tell
+    /// answers `false`.
     fn refused_by_constraint(&self) -> bool {
         false
     }
 
     /// Serve the rows of each peer `q` reads through the peer's door
     /// (`ordo_exec::peer_reads`, steps G5 and G5b), before it is planned:
-    /// a guard that reads one is decided on the holder's answer. Errors are
-    /// `class: message` (`peer_refused`, `peer_unavailable`). A connection
+    /// a guard that reads one is decided on the holder's answer. A refusal
+    /// is `class: message` (`peer_refused`, `peer_unavailable`); a database
+    /// failure while serving it is a [`WriteFail::Store`]. A connection
     /// with no client to other deployments serves none, and the default
     /// leaves `q` as it is.
-    fn serve_peers(&self, _q: &mut Query, _space: &ordo_plan::Space) -> Result<(), String> {
+    fn serve_peers(&self, _q: &mut Query, _space: &ordo_plan::Space) -> Result<(), WriteFail> {
         Ok(())
     }
 }
 
+/// The psql harness has no typed client error: its failure is the
+/// harness's text, unclassed (broken), and the words a test reads.
 impl WriteDb for Pg {
-    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, WriteFail> {
         self.query(sql)
+            .map_err(|e| WriteFail::Store(StoreFault::unavailable(e)))
     }
 }
 
@@ -219,7 +231,7 @@ pub(crate) struct SpaceAudit<'a> {
 }
 
 impl WriteDb for SpaceAudit<'_> {
-    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, WriteFail> {
         audit_scoped(sql, &self.space)?;
         self.inner.rows(sql)
     }
@@ -228,7 +240,7 @@ impl WriteDb for SpaceAudit<'_> {
         self.inner.refused_by_constraint()
     }
 
-    fn serve_peers(&self, q: &mut Query, space: &ordo_plan::Space) -> Result<(), String> {
+    fn serve_peers(&self, q: &mut Query, space: &ordo_plan::Space) -> Result<(), WriteFail> {
         self.inner.serve_peers(q, space)
     }
 }
@@ -523,14 +535,15 @@ impl WriteLog {
     /// attributing commands to a principal that did not issue them. That is
     /// a lie in the chain, and the chain's value is that a reader may take
     /// what it says literally.
-    pub(crate) fn stage_group(&mut self, group: CommandGroup) -> Result<(), String> {
+    pub(crate) fn stage_group(&mut self, group: CommandGroup) -> Result<(), WriteFail> {
         match self.pending.as_mut() {
             Some(open) if self.batch.is_some() => {
                 if open.actor != group.actor {
-                    return Err(format!(
+                    return Err(refuse!(
                         "batch_actor_changed: this batch's group is attributed to `{}`, \
                          this call to `{}` — one group carries one actor",
-                        open.actor, group.actor
+                        open.actor,
+                        group.actor
                     ));
                 }
                 if open.owner_administration != group.owner_administration {
@@ -723,7 +736,10 @@ impl Fixture {
         // proves it. This entry point exists so the harness can drive the
         // protocol without a runtime; a multi-statement op that fails
         // partway through it leaves earlier statements applied.
-        let out = self.run_write_on(pg, log, call, caller);
+        // The harness reads its answers as text, the class first.
+        let out = self
+            .run_write_on(pg, log, call, caller)
+            .map_err(|e| e.to_string());
         // This path is not transactional (see above), so the effect is
         // already applied by the time we get here and the group belongs in
         // the chain immediately.
@@ -766,7 +782,7 @@ impl Fixture {
         log: &mut WriteLog,
         call: &str,
         caller: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         match self.owner_admin_view(db, call, caller)? {
             // Guards not consulted, by not being there: the call runs
             // against a schema view whose acl link entities carry none.
@@ -810,9 +826,9 @@ impl Fixture {
         log: &mut WriteLog,
         call: &str,
         owner: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         if !self.is_space_owner(db, owner)? {
-            return Err(format!(
+            return Err(refuse!(
                 "access_guard: an import restores acl rows as the space's owner, and \
                  `{owner}` is not its owner"
             ));
@@ -833,7 +849,7 @@ impl Fixture {
         db: &dyn WriteDb,
         call: &str,
         caller: Option<&str>,
-    ) -> Result<Option<Fixture>, String> {
+    ) -> Result<Option<Fixture>, WriteFail> {
         let Some(caller) = caller else {
             return Ok(None);
         };
@@ -868,7 +884,7 @@ impl Fixture {
 
     /// The caller's role, read from `members` — the same column the door's
     /// access engine reads.
-    fn is_space_owner(&self, db: &dyn WriteDb, caller: &str) -> Result<bool, String> {
+    fn is_space_owner(&self, db: &dyn WriteDb, caller: &str) -> Result<bool, WriteFail> {
         let rows = db.rows(&format!(
             "SELECT \"role\" FROM \"members\" WHERE {sp} AND \"id\" = {}",
             sql_str(caller),
@@ -960,7 +976,7 @@ impl Fixture {
         call: &str,
         caller: Option<&str>,
         owner_administration: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         // Wrapped once, here, so every statement the protocol issues below
         // is audited on its way out (see `SpaceAudit`). Nothing further
         // down holds the unwrapped db.
@@ -986,7 +1002,7 @@ impl Fixture {
             .ok_or_else(|| format!("unknown_source: no op `{}`", src.name.name))?
             .clone();
         let OpBody::Write(stmts) = &op.body else {
-            return Err(format!(
+            return Err(refuse!(
                 "`{}` is a read op — run it, don't write it",
                 op.name.name
             ));
@@ -995,7 +1011,7 @@ impl Fixture {
         // *Which* refusal they get is R-G10's business, not this line's —
         // see `anonymous_refusal`.
         let Some(caller) = caller else {
-            return Err(self.anonymous_refusal(stmts));
+            return Err(self.anonymous_refusal(stmts).into());
         };
 
         // ── bind the op's parameters ────────────────────────────────────
@@ -1027,7 +1043,7 @@ impl Fixture {
             match &p.default {
                 Some(d) => params.push((p.name.name.clone(), d.clone())),
                 None => {
-                    return Err(format!(
+                    return Err(refuse!(
                         "unbound_required_param: `${}` has no value and no default",
                         p.name.name
                     ))
@@ -1087,7 +1103,7 @@ impl Fixture {
                     // refuses every non-creating binding at registration.
                     // Kept because "the descriptor is empty" would otherwise
                     // surface as a null id in somebody's foreign key.
-                    return Err(format!(
+                    return Err(refuse!(
                         "internal: `let {}` bound a statement that created no row",
                         name.name
                     ));
@@ -1118,7 +1134,7 @@ impl Fixture {
                     let found = self.row_by_key(db, entity, columns, literals, false)?;
                     match (found, expect) {
                         (None, _) => {
-                            return Err(format!(
+                            return Err(refuse!(
                                 "internal: the keyed write on `{entity}` left no row holding \
                                  its own addressing key"
                             ))
@@ -1128,7 +1144,7 @@ impl Fixture {
                         // that finds another row holding its key did not
                         // create, and must not report that it did.
                         (Some(other), Some(want)) if &other != want => {
-                            return Err(format!(
+                            return Err(refuse!(
                                 "expected_absent: `{entity}` row `{other}` already holds this \
                                  write's key — it was created while this create-once statement \
                                  ran, and nothing here was applied to it"
@@ -1139,7 +1155,7 @@ impl Fixture {
                 }
             };
             if !self.row_visible(db, &entity, &id, caller, true)? {
-                return Err(format!(
+                return Err(refuse!(
                     "access_guard: the change would move `{id}` ({entity}) outside your write view"
                 ));
             }
@@ -1258,7 +1274,7 @@ impl Fixture {
         log: &mut WriteLog,
         value: impl PlatformValue,
         caller: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         // Wrapped here for `run_write_body`'s reason, and it matters more
         // on this path: one of the two statements below is built in
         // `ordo-crypto`, which cannot see this audit. It passes because
@@ -1286,7 +1302,7 @@ impl Fixture {
         // could have written, which is the one thing this seam must not
         // become.
         if !e.field(field).is_some_and(|f| f.is_content()) {
-            return Err(format!(
+            return Err(refuse!(
                 "internal: `{entity}.{field}` is not a content field, and a platform value \
                  writes nothing else"
             ));
@@ -1299,10 +1315,10 @@ impl Fixture {
         // then the before-image under that lock.
         self.lock_row(db, entity, id)?;
         if !self.row_visible(db, entity, id, caller, false)? {
-            return Err(not_found());
+            return Err(not_found().into());
         }
         if !self.row_visible(db, entity, id, caller, true)? {
-            return Err(format!("access_guard: write `{id}` as {caller}"));
+            return Err(refuse!("access_guard: write `{id}` as {caller}"));
         }
         let before = self.row_image(db, log, entity, id)?.ok_or_else(not_found)?;
 
@@ -1337,7 +1353,7 @@ impl Fixture {
         // an upload that moved a row out of the caller's write view leaves
         // no column and no reference behind.
         if !self.row_visible(db, entity, id, caller, true)? {
-            return Err(format!(
+            return Err(refuse!(
                 "access_guard: the change would move `{id}` ({entity}) outside your write view"
             ));
         }
@@ -1351,7 +1367,7 @@ impl Fixture {
         // set something other than the object that was stored, and a group
         // asserting an upload that did not happen is worse than a refusal.
         if after.get(field) != Some(&value.image_value()) {
-            return Err(format!(
+            return Err(refuse!(
                 "internal: `{entity}.{field}` does not hold the object this upload stored"
             ));
         }
@@ -1449,7 +1465,7 @@ impl Fixture {
         seat: &str,
         steps: &[ReleaseStep],
         left_name: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let audited = SpaceAudit {
             inner: db,
             space: self.space().0.clone(),
@@ -1481,7 +1497,7 @@ impl Fixture {
         db: &dyn WriteDb,
         log: &mut WriteLog,
         seat: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let audited = SpaceAudit {
             inner: db,
             space: self.space().0.clone(),
@@ -1501,7 +1517,7 @@ impl Fixture {
         seat: &str,
         steps: &[ReleaseStep],
         left_name: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let mut summaries = Vec::new();
         let mut commands: Vec<PendingCommand> = Vec::new();
         for step in steps {
@@ -1511,7 +1527,7 @@ impl Fixture {
             };
             let e = self.entity_for_write(entity)?;
             if e.field(field).is_none() {
-                return Err(format!("internal: `{entity}` has no field `{field}`"));
+                return Err(refuse!("internal: `{entity}` has no field `{field}`"));
             }
             let ids = first_col(db.rows(&format!(
                 "SELECT {} FROM {} WHERE {sp} AND {} = {} ORDER BY {} FOR UPDATE",
@@ -1627,7 +1643,7 @@ impl Fixture {
         }
 
         if !self.release_seat(db, log, seat, left_name)? {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         }
         summaries.push(json!({ "entity": "members", "updated": 1, "released": seat }));
 
@@ -1721,7 +1737,7 @@ impl Fixture {
         params: &[(String, Expr)],
         caller: &str,
         group: &[(String, String)],
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         // Every verb passes through here, which is why the platform-entity
         // refusal lives at the dispatch rather than in each arm: a check the
         // next verb can forget is not a check.
@@ -1740,7 +1756,7 @@ impl Fixture {
         // such things at the time.
         if let Some(name) = stmt_entity(stmt) {
             if self.schema.entity(name).is_some_and(|e| e.platform) {
-                return Err(format!(
+                return Err(refuse!(
                     "reserved_derived_name: `{name}` is provided by the platform and is \
                      read-only to domain code — its rows are minted and changed by the \
                      platform's own paths, never by an op"
@@ -1797,7 +1813,7 @@ impl Fixture {
                 // brace form, so the anchor is an `id ==` by construction;
                 // the only way here is an anchor expression that did not
                 // evaluate to an id at all.
-                (None, true) => Err(format!(
+                (None, true) => Err(refuse!(
                     "invalid_binding_expr: `del {} … subtree` needs an anchor id",
                     entity.name
                 )),
@@ -1828,9 +1844,9 @@ impl Fixture {
         params: &[(String, Expr)],
         caller: &str,
         group: &[(String, String)],
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         match set_mode(&self.schema, entity, fields) {
-            SetMode::Ambiguous(keys) => Err(format!(
+            SetMode::Ambiguous(keys) => Err(refuse!(
                 "ambiguous_identity: `{entity}` braces cover {} unique keys ({}) — each of \
                  them addresses a row, and they can name different rows; address by one key \
                  and pass the others (if you mean them at all) on an id-addressed converge",
@@ -1856,7 +1872,7 @@ impl Fixture {
                         )
                     }
                     other => {
-                        return Err(format!("param_type_mismatch: `id` is an id, got {other:?}"))
+                        return Err(refuse!("param_type_mismatch: `id` is an id, got {other:?}"))
                     }
                 };
                 let rest: Vec<(ordo_syntax::Ident, Expr)> = fields
@@ -1865,7 +1881,7 @@ impl Fixture {
                     .cloned()
                     .collect();
                 if rest.iter().all(|(n, _)| n.name == "rev") {
-                    return Err(format!(
+                    return Err(refuse!(
                         "invalid_binding_expr: `set {entity} {{ id: … }}` describes no field \
                          — a converge makes described state true, and this describes none"
                     ));
@@ -1876,7 +1892,7 @@ impl Fixture {
                 // Rule 9's last line: `rev` states a belief about an
                 // addressed row, and this statement addresses none.
                 if fields.iter().any(|(n, _)| n.name == "rev") {
-                    return Err(format!(
+                    return Err(refuse!(
                         "invalid_binding_expr: `rev` states a belief about ONE addressed row, \
                          and `set {entity} {{ … }}` addresses none — add the unique key the \
                          belief is about, or drop the `rev`"
@@ -1944,7 +1960,7 @@ impl Fixture {
         params: &[(String, Expr)],
         caller: &str,
         group: &[(String, String)],
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
         // `rev` is a belief, never an assignment — split before anything
         // reads the braces as values (§6 rule 9). `addressed: false`: this
@@ -1972,7 +1988,7 @@ impl Fixture {
             // Postgres's default `NULLS DISTINCT` would quietly make it a
             // second row under the one blessed upsert.
             if matches!(key_val.gate, CreateVal::Null) {
-                return Err(format!(
+                return Err(refuse!(
                     "null_key_address: `{entity}.{k}` is null, which addresses no row — a \
                      create is spelled by leaving the key out"
                 ));
@@ -2032,7 +2048,7 @@ impl Fixture {
         // group is admitted. The check is unchanged for every write that
         // names a parent it did not just make.
         group: &[(String, String)],
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         let e = self
             .schema
             .entity(entity)
@@ -2050,7 +2066,7 @@ impl Fixture {
                 )
             })?;
             if f.implicit {
-                return Err(format!(
+                return Err(refuse!(
                     "reserved_derived_name: `{}` is written by the platform, never by an op",
                     name.name
                 ));
@@ -2099,7 +2115,7 @@ impl Fixture {
                     },
                 );
             } else {
-                return Err(format!(
+                return Err(refuse!(
                     "unbound_required_param: create `{entity}` is missing `{}` (no default)",
                     f.name
                 ));
@@ -2174,7 +2190,7 @@ impl Fixture {
                     continue;
                 }
                 other => {
-                    return Err(format!(
+                    return Err(refuse!(
                         "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
                         f.name
                     ))
@@ -2251,7 +2267,7 @@ impl Fixture {
                     if !group.iter().any(|(en, id)| en == target && id == p)
                         && !self.row_visible(db, target, p, caller, false)?
                     {
-                        return Err(NOT_FOUND.to_string());
+                        return Err(NOT_FOUND.into());
                     }
                 }
 
@@ -2270,7 +2286,7 @@ impl Fixture {
                             .map_err(|er| format!("plan: {er}"))?
                             .sql;
                         if db.rows(&sql)?.is_empty() {
-                            return Err(format!("access_guard: create `{entity}` as {caller}"));
+                            return Err(refuse!("access_guard: create `{entity}` as {caller}"));
                         }
                     }
                 }
@@ -2282,7 +2298,7 @@ impl Fixture {
                 // the one it always has: refetch.
                 if let Some(u) = &upsert {
                     if let Some(Some(want)) = u.belief {
-                        return Err(format!(
+                        return Err(refuse!(
                             "cas_miss: no `{entity}` holds `{}`, so it is not at rev {want}",
                             u.name()
                         ));
@@ -2300,7 +2316,7 @@ impl Fixture {
                 // absent, when the whole reason it cannot proceed is that
                 // the row is present.
                 if !self.row_visible(db, entity, id, caller, false)? {
-                    return Err(format!(
+                    return Err(refuse!(
                         "duplicate: `{entity}.{}` is already taken",
                         u.name()
                     ));
@@ -2308,7 +2324,7 @@ impl Fixture {
                 // Visible but unwritable is the addressed path's answer,
                 // for the addressed path's reason (G10).
                 if !self.row_visible(db, entity, id, caller, true)? {
-                    return Err(format!(
+                    return Err(refuse!(
                         "access_guard: converge `{id}` ({entity}) as {caller}"
                     ));
                 }
@@ -2322,7 +2338,7 @@ impl Fixture {
                     // is a constraint the caller did not anticipate;
                     // this one they stated and the data refused).
                     Some(None) => {
-                        return Err(format!(
+                        return Err(refuse!(
                             "expected_absent: `{entity}.{}` already names `{id}`, and this \
                              write asserted there was no such row",
                             u.name()
@@ -2639,7 +2655,7 @@ impl Fixture {
         fields: &[(ordo_syntax::Ident, Expr)],
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
         // Lock the addressed row BEFORE its guards are evaluated: under a
         // transaction this makes the precondition and the mutation one
@@ -2650,10 +2666,10 @@ impl Fixture {
         // G12 then G10 — the order IS the disclosure rule: a row outside
         // the read view must fail exactly like an absent row.
         if !self.row_visible(db, entity, id, caller, false)? {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         }
         if !self.row_visible(db, entity, id, caller, true)? {
-            return Err(format!("access_guard: write `{id}` as {caller}"));
+            return Err(refuse!("access_guard: write `{id}` as {caller}"));
         }
         // The stated belief is checked AFTER the guards and under the same
         // row lock: a caller who may not write the row learns that first,
@@ -2708,7 +2724,7 @@ impl Fixture {
         entity: &str,
         id: &str,
         caller: &str,
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
         self.lock_row(db, entity, id)?;
         // **Authorization first, and this order is load-bearing.** These
@@ -2725,10 +2741,10 @@ impl Fixture {
         // there. `plan_subtree_del` already had this right; the addressed
         // delete did not.
         if !self.row_visible(db, entity, id, caller, false)? {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         }
         if !self.row_visible(db, entity, id, caller, true)? {
-            return Err(format!("access_guard: delete `{id}` as {caller}"));
+            return Err(refuse!("access_guard: delete `{id}` as {caller}"));
         }
         self.refuse_tree_parent(db, &e, id)?;
         let roots = [(entity.to_string(), id.to_string())];
@@ -2776,7 +2792,7 @@ impl Fixture {
         entity: &str,
         anchor: &str,
         caller: &str,
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
         if self.tree_ref(&e).is_none() {
             // Static: `subtree` on a non-tree entity is a malformed op,
@@ -2784,7 +2800,7 @@ impl Fixture {
             // trips it. It carries no wire class deliberately — the closed
             // inventory (`writing-data.md` §7) names what a *deployed* op
             // can do to a caller, and this can never reach one.
-            return Err(format!(
+            return Err(refuse!(
                 "`subtree` is only spellable on a tree entity, and `{entity}` has no `tree` ref"
             ));
         }
@@ -2792,7 +2808,7 @@ impl Fixture {
         // the addressed delete does: a row outside your read view is a row
         // that is not there (G12).
         if !self.row_visible(db, entity, anchor, caller, false)? {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         }
         let (path, _) = self.node_path(db, entity, anchor)?.ok_or_else(not_found)?;
         // The subtree is exactly the rows whose `$path` has the anchor's
@@ -2869,11 +2885,11 @@ impl Fixture {
         anchor: &str,
         victims: &[String],
         caller: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         if !self.row_visible(db, entity, anchor, caller, true)? {
             // The anchor's own failure is the ordinary single-row refusal;
             // nothing about the subtree makes it a different answer.
-            return Err(format!("access_guard: delete `{anchor}` as {caller}"));
+            return Err(refuse!("access_guard: delete `{anchor}` as {caller}"));
         }
         let mut blocked = 0;
         for id in victims {
@@ -2882,7 +2898,7 @@ impl Fixture {
             }
         }
         if blocked > 0 {
-            return Err(format!(
+            return Err(refuse!(
                 "access_guard: the subtree under `{anchor}` ({entity}) holds {blocked} row{} \
                  you may not delete — a partial cascade would orphan the rest, so none of it \
                  is deleted",
@@ -2910,7 +2926,7 @@ impl Fixture {
         fields: Option<&[(ordo_syntax::Ident, Expr)]>,
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<PlannedStmt, String> {
+    ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
         // The range: read view ∩ condition, through the ordinary read
         // binder so the guard, `$caller`, and the params all mean exactly
@@ -2984,7 +3000,7 @@ impl Fixture {
             // one node, which is the shape the settled semantics describe.
             if let Some((tref, _)) = self.tree_ref(&e) {
                 if fs.iter().any(|(n, _)| n.name == tref) {
-                    return Err(format!(
+                    return Err(refuse!(
                         "tree_bulk_reparent: move `{}` nodes one at a time — a ranged \
                          reparent cannot keep overlapping subtrees consistent",
                         e.name
@@ -3132,7 +3148,7 @@ impl Fixture {
         )
     }
 
-    fn entity_for_write(&self, entity: &str) -> Result<Entity, String> {
+    fn entity_for_write(&self, entity: &str) -> Result<Entity, WriteFail> {
         let e = self
             .schema
             .entity(entity)
@@ -3146,7 +3162,7 @@ impl Fixture {
     /// materialized path and depth here (§tree, settled), and sealed
     /// fields have written since F4 — it is sealed READS that stay
     /// refused.
-    fn refuse_unwritable(&self, _e: &Entity) -> Result<(), String> {
+    fn refuse_unwritable(&self, _e: &Entity) -> Result<(), WriteFail> {
         Ok(())
     }
 
@@ -3166,7 +3182,7 @@ impl Fixture {
         db: &dyn WriteDb,
         entity: &str,
         id: &str,
-    ) -> Result<Option<(String, i64)>, String> {
+    ) -> Result<Option<(String, i64)>, WriteFail> {
         let rows = db.rows(&format!(
             "SELECT {}, {} FROM {} WHERE {sp} AND {} = {}",
             q_ident("$path"),
@@ -3195,13 +3211,13 @@ impl Fixture {
         entity: &str,
         parent: Option<&str>,
         id: &str,
-    ) -> Result<(String, i64), String> {
+    ) -> Result<(String, i64), WriteFail> {
         match parent {
             None => Ok((format!("{id}/"), 0)),
             Some(p) => {
                 let (pp, pd) = self.node_path(db, entity, p)?.ok_or_else(not_found)?;
                 if pd + 1 > TREE_DEPTH_CAP {
-                    return Err(format!(
+                    return Err(refuse!(
                         "tree_depth_exceeded: `{entity}` is capped at {TREE_DEPTH_CAP} levels"
                     ));
                 }
@@ -3226,7 +3242,7 @@ impl Fixture {
         fields: &[(ordo_syntax::Ident, Expr)],
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, WriteFail> {
         let Some((tref, _)) = self.tree_ref(e) else {
             return Ok(None);
         };
@@ -3237,7 +3253,7 @@ impl Fixture {
             CreateVal::Id(p) | CreateVal::Text(p) => Some(p),
             CreateVal::Null => None,
             other => {
-                return Err(format!(
+                return Err(refuse!(
                     "invalid_binding_expr: a tree ref takes an id, got {other:?}"
                 ))
             }
@@ -3245,11 +3261,11 @@ impl Fixture {
         let (old_path, old_depth) = self.node_path(db, &e.name, id)?.ok_or_else(not_found)?;
         if let Some(p) = &new_parent {
             if p == id {
-                return Err(format!("tree_cycle: `{id}` cannot be its own parent"));
+                return Err(refuse!("tree_cycle: `{id}` cannot be its own parent"));
             }
             let (pp, _) = self.node_path(db, &e.name, p)?.ok_or_else(not_found)?;
             if pp.starts_with(&old_path) {
-                return Err(format!("tree_cycle: `{p}` is inside `{id}`'s own subtree"));
+                return Err(refuse!("tree_cycle: `{p}` is inside `{id}`'s own subtree"));
             }
         }
         let (new_path, new_depth) = self.path_under(db, &e.name, new_parent.as_deref(), id)?;
@@ -3270,7 +3286,7 @@ impl Fixture {
             .and_then(|v| v.parse().ok())
             .unwrap_or(old_depth);
         if deepest - old_depth + new_depth > TREE_DEPTH_CAP {
-            return Err(format!(
+            return Err(refuse!(
                 "tree_depth_exceeded: the move would push `{}` past {TREE_DEPTH_CAP} levels",
                 e.name
             ));
@@ -3303,7 +3319,7 @@ impl Fixture {
         &self,
         db: &dyn WriteDb,
         roots: &[(String, String)],
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, WriteFail> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for (entity, id) in roots {
@@ -3319,7 +3335,7 @@ impl Fixture {
         id: &str,
         seen: &mut std::collections::HashSet<(String, String)>,
         out: &mut Vec<(String, String)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         if !seen.insert((entity.to_string(), id.to_string())) {
             return Ok(());
         }
@@ -3360,7 +3376,7 @@ impl Fixture {
         db: &dyn WriteDb,
         victims: &[(String, String)],
         roots: &[(String, String)],
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         for (entity, id) in victims {
             if !roots.iter().any(|r| r.0 == *entity && r.1 == *id) {
                 self.lock_row(db, entity, id)?;
@@ -3381,7 +3397,7 @@ impl Fixture {
         victims: &[(String, String)],
         roots: &[(String, String)],
         caller: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         let mut blocked = 0;
         for (entity, id) in victims {
             if roots.iter().any(|r| r.0 == *entity && r.1 == *id) {
@@ -3392,7 +3408,7 @@ impl Fixture {
             }
         }
         if blocked > 0 {
-            return Err(format!(
+            return Err(refuse!(
                 "access_guard: the rows owned by what you are deleting include {blocked} row{} \
                  you may not delete — an owner does not go without what it owns, so none of it \
                  is deleted",
@@ -3422,7 +3438,7 @@ impl Fixture {
         &self,
         db: &dyn WriteDb,
         victims: &[(String, String)],
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         for (entity, id) in victims {
             for other in &self.schema.entities {
                 for f in &other.fields {
@@ -3458,10 +3474,11 @@ impl Fixture {
                         sp = self.space_pred(),
                     ))?;
                     if let Some(r) = rows.first().and_then(|r| r.first().cloned().flatten()) {
-                        return Err(format!(
+                        return Err(refuse!(
                             "has_referrers: `{id}` is referenced by `{r}` ({}.{}) — remove or \
                              repoint the referrers first",
-                            other.name, f.name
+                            other.name,
+                            f.name
                         ));
                     }
                 }
@@ -3478,7 +3495,7 @@ impl Fixture {
         &self,
         db: &dyn WriteDb,
         victims: Vec<(String, String)>,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, WriteFail> {
         if victims.len() < 2 {
             return Ok(victims);
         }
@@ -3549,7 +3566,7 @@ impl Fixture {
             return Err(
                 "has_referrers: the rows this delete takes reference each other in a \
                  cycle — remove or repoint the referrers first"
-                    .to_string(),
+                    .into(),
             );
         }
         Ok(out)
@@ -3565,7 +3582,7 @@ impl Fixture {
         db: &dyn WriteDb,
         log: &mut WriteLog,
         victims: &[(String, String)],
-    ) -> Result<(Vec<PendingCommand>, Vec<String>), String> {
+    ) -> Result<(Vec<PendingCommand>, Vec<String>), WriteFail> {
         let mut commands = Vec::new();
         let mut sql = Vec::new();
         for (entity, id) in victims {
@@ -3594,7 +3611,7 @@ impl Fixture {
     /// states the count (§tree, settled). Subtree deletion is a separate,
     /// greppable spelling — deliberately not something a plain `del`
     /// slides into.
-    fn refuse_tree_parent(&self, db: &dyn WriteDb, e: &Entity, id: &str) -> Result<(), String> {
+    fn refuse_tree_parent(&self, db: &dyn WriteDb, e: &Entity, id: &str) -> Result<(), WriteFail> {
         let Some((tref, _)) = self.tree_ref(e) else {
             return Ok(());
         };
@@ -3611,7 +3628,7 @@ impl Fixture {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         if n > 0 {
-            return Err(format!(
+            return Err(refuse!(
                 "tree_has_children: `{id}` has {n} child{} — reparent them, or spell the                  subtree delete explicitly",
                 if n == 1 { "" } else { "ren" }
             ));
@@ -3641,7 +3658,7 @@ impl Fixture {
         fields: &[(ordo_syntax::Ident, Expr)],
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         for (name, expr) in fields {
             let Some(f) = e.field(&name.name) else {
                 continue;
@@ -3663,10 +3680,11 @@ impl Fixture {
                 id_c = q_ident("id"),
             ))?;
             if !rows.is_empty() {
-                return Err(format!(
+                return Err(refuse!(
                     "conflicting_identity: this write addresses `{id}` ({}) but `{}` already \
                      identifies another row — one write, two identities, nothing applied",
-                    e.name, f.name
+                    e.name,
+                    f.name
                 ));
             }
         }
@@ -3745,14 +3763,14 @@ impl Fixture {
             }
             let named = key.join(", ");
             return Err(if assigned == key.len() {
-                format!(
+                refuse!(
                     "conflicting_identity: this write addresses `{id}` ({}) but `{named}` \
                      already identifies another row — one write, two identities, nothing \
                      applied",
                     e.name
                 )
             } else {
-                format!(
+                refuse!(
                     "duplicate: `{}.({named})` is already taken by another row, so this \
                      write would make two — nothing applied",
                     e.name
@@ -3776,17 +3794,18 @@ impl Fixture {
         e: &Entity,
         f: &ordo_schema::Field,
         v: &EvaledVal,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String), WriteFail> {
         if !f.sealed {
             return Ok((f.column(), v.sql.clone()));
         }
         if !f.indexed {
             // Uniqueness over an unindexed sealed field has nothing to
             // compare against; the schema cannot even build the index.
-            return Err(format!(
+            return Err(refuse!(
                 "invalid_binding_expr: sealed `{}.{}` has no blind index, so it cannot address \
                  a row",
-                e.name, f.name
+                e.name,
+                f.name
             ));
         }
         let plain = match &v.gate {
@@ -3799,13 +3818,14 @@ impl Fixture {
             // `= NULL` literal reached the same place by accident and by
             // the worse route: it matched nothing and created a duplicate.
             CreateVal::Null => {
-                return Err(format!(
+                return Err(refuse!(
                     "null_key_address: `{}.{}` is null, which addresses no row",
-                    e.name, f.name
+                    e.name,
+                    f.name
                 ))
             }
             other => {
-                return Err(format!(
+                return Err(refuse!(
                     "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
                     f.name
                 ))
@@ -3840,7 +3860,7 @@ impl Fixture {
         columns: &[String],
         literals: &[String],
         lock: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, WriteFail> {
         let eqs: Vec<String> = columns
             .iter()
             .zip(literals)
@@ -3881,7 +3901,7 @@ impl Fixture {
         cond: &Condition,
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, WriteFail> {
         let Some(eqs) = flat_equalities(cond) else {
             return Ok(None);
         };
@@ -3918,7 +3938,7 @@ impl Fixture {
             let v = eval_expr(expr, params, caller)?;
             match &v.gate {
                 CreateVal::Null => {
-                    return Err(format!(
+                    return Err(refuse!(
                         "null_key_address: `{entity}.{name}` is null, which addresses no row"
                     ))
                 }
@@ -3937,7 +3957,7 @@ impl Fixture {
             // The same shape the id-addressed form answers with, for the
             // same reason: an address that names no row is `not_found`,
             // and the message echoes only what the caller supplied.
-            None => Err(format!("not_found: `{}` ({entity})", shown.join(", "))),
+            None => Err(refuse!("not_found: `{}` ({entity})", shown.join(", "))),
         }
     }
 
@@ -3959,7 +3979,7 @@ impl Fixture {
         &self,
         db: &dyn WriteDb,
         caller: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WriteFail> {
         if caller.is_empty() {
             return Ok(false);
         }
@@ -3977,7 +3997,7 @@ impl Fixture {
     /// `SELECT … FOR UPDATE` on one row. Outside a transaction this is a
     /// no-op lock released immediately — which is exactly why the psql
     /// path cannot claim the atomicity the transactional path has.
-    fn lock_row(&self, db: &dyn WriteDb, entity: &str, id: &str) -> Result<(), String> {
+    fn lock_row(&self, db: &dyn WriteDb, entity: &str, id: &str) -> Result<(), WriteFail> {
         db.rows(&format!(
             "SELECT {} FROM {} WHERE {sp} AND {} = {} FOR UPDATE",
             q_ident("id"),
@@ -3998,7 +4018,7 @@ impl Fixture {
         id: &str,
         caller: &str,
         write_verb: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WriteFail> {
         // An external entity's row is another system's, with no `$space`
         // and no base table of that name. The only write that reaches one
         // is a native ref naming it, and for that the write path checks the
@@ -4012,7 +4032,7 @@ impl Fixture {
         }
         let guard = guard_filter_query(&self.schema, entity, write_verb, Some(caller))
             .map_err(|er| format!("bind: {er}"))?
-            .map(|mut q| -> Result<Query, String> {
+            .map(|mut q| -> Result<Query, WriteFail> {
                 // A guard that reads a peer through its door asks the
                 // holder about this one row's refs only, so the row is
                 // pinned before the holder is asked (step G5b).
@@ -4114,7 +4134,7 @@ impl Fixture {
         db: &dyn WriteDb,
         e: &Entity,
         row: &[Option<String>],
-    ) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    ) -> Result<BTreeMap<String, Vec<u8>>, WriteFail> {
         let mut out = BTreeMap::new();
         for (f, cell) in ordo_schema::image::image_columns(e).iter().zip(row) {
             if !ordo_schema::image::is_external_blob(f) {
@@ -4161,7 +4181,7 @@ impl Fixture {
         log: &mut WriteLog,
         entity: &str,
         id: &str,
-    ) -> Result<Option<Image>, String> {
+    ) -> Result<Option<Image>, WriteFail> {
         let e = self.schema.entity(entity).ok_or("unknown entity")?;
         let rows = db.rows(&ordo_schema::image::image_select(e, id, &self.space().0))?;
         let Some(row) = rows.into_iter().next() else {
@@ -4171,7 +4191,7 @@ impl Fixture {
         let mut sink = ConformanceSealSink { fixture: self, log };
         ordo_schema::image::image_of_row(e, &row, &blob_digests, &mut sink)
             .map(Some)
-            .map_err(|err| err.to_string())
+            .map_err(|err| WriteFail::from(err.to_string()))
     }
 
     /// Every ref this assignment list re-points, with its new value. A
@@ -4184,7 +4204,7 @@ impl Fixture {
         fields: &[(ordo_syntax::Ident, Expr)],
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<Vec<(String, String, bool)>, String> {
+    ) -> Result<Vec<(String, String, bool)>, WriteFail> {
         let mut out = Vec::new();
         for (name, expr) in fields {
             let Some(f) = e.field(&name.name) else {
@@ -4223,7 +4243,7 @@ impl Fixture {
         params: &[(String, Expr)],
         caller: &str,
         addressed: bool,
-    ) -> Result<(RevBelief, Vec<(ordo_syntax::Ident, Expr)>), String> {
+    ) -> Result<(RevBelief, Vec<(ordo_syntax::Ident, Expr)>), WriteFail> {
         let mut belief = None;
         let mut rest = Vec::new();
         for (name, expr) in fields {
@@ -4245,7 +4265,7 @@ impl Fixture {
                 }
                 CreateVal::Int(n) => Some(n),
                 other => {
-                    return Err(format!(
+                    return Err(refuse!(
                         "param_type_mismatch: `rev` is a version number, got {other:?}"
                     ))
                 }
@@ -4255,7 +4275,13 @@ impl Fixture {
     }
 
     /// Check a stated `rev` against the row's actual version.
-    fn check_cas(&self, db: &dyn WriteDb, entity: &str, id: &str, want: i64) -> Result<(), String> {
+    fn check_cas(
+        &self,
+        db: &dyn WriteDb,
+        entity: &str,
+        id: &str,
+        want: i64,
+    ) -> Result<(), WriteFail> {
         let rows = db.rows(&format!(
             "SELECT {} FROM {} WHERE {sp} AND {} = {}",
             q_ident("rev"),
@@ -4272,7 +4298,7 @@ impl Fixture {
         if actual != want {
             // The message states both versions: a caller retrying needs to
             // know whether they are one write behind or many.
-            return Err(format!(
+            return Err(refuse!(
                 "cas_miss: `{id}` ({entity}) is at rev {actual}, the write expected {want}"
             ));
         }
@@ -4302,13 +4328,13 @@ impl Fixture {
         fields: &[(ordo_syntax::Ident, Expr)],
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         for (target, v, owned) in self.reassigned_refs(e, fields, params, caller)? {
             if !self.row_visible(db, &target, &v, caller, false)? {
-                return Err(NOT_FOUND.to_string());
+                return Err(NOT_FOUND.into());
             }
             if owned && !self.row_visible(db, &target, &v, caller, true)? {
-                return Err(format!(
+                return Err(refuse!(
                     "access_guard: `{v}` ({target}) is not yours to add to"
                 ));
             }
@@ -4332,7 +4358,7 @@ impl Fixture {
         params: &[(String, Expr)],
         caller: &str,
         label: &str,
-    ) -> Result<Rhs, String> {
+    ) -> Result<Rhs, WriteFail> {
         if is_held_value(expr, params, f.ty.value_ty()) {
             return Ok(Rhs::Held);
         }
@@ -4371,17 +4397,19 @@ impl Fixture {
         // with no default is refused here, as at registration.
         if label == "creates-or-converges" {
             if let Err((read, _)) = ordo_plan::writes::create_branch_reads(e, expr) {
-                return Err(format!(
+                return Err(refuse!(
                     "invalid_binding_expr: {}",
                     ordo_plan::writes::no_default_on_create(&e.name, &f.name, &read)
                 ));
             }
         } else if !matches!(label, "converges" | "bulk") {
-            return Err(format!(
+            return Err(refuse!(
                 "invalid_binding_expr: `{}.{}` reads the row this statement writes, and this \
                  statement `{label}` — a create has no current row to read. Address the row \
                  (`set {}(id == …) {{ … }}` or `{{ id: …, … }}`), or write the value out",
-                e.name, f.name, e.name,
+                e.name,
+                f.name,
+                e.name,
             ));
         }
         // The rest are fields whose value the platform must HOLD before the
@@ -4390,11 +4418,12 @@ impl Fixture {
         // and a value the database computes arrives too late for all of
         // them.
         let refusal = |why: &str| {
-            Err(format!(
+            Err(refuse!(
                 "invalid_binding_expr: `{}.{}` {why} — a computed right-hand side is evaluated \
                  by the statement itself, so the platform never holds the value. Compute it \
                  from parameters instead, or read the row and pass the value in",
-                e.name, f.name
+                e.name,
+                f.name
             ))
         };
         if f.sealed {
@@ -4440,7 +4469,7 @@ impl Fixture {
         &self,
         stmt: &WriteStmt,
         params: &[(String, Expr)],
-    ) -> Result<WriteStmt, String> {
+    ) -> Result<WriteStmt, WriteFail> {
         let WriteStmt::Set {
             binding,
             entity,
@@ -4480,7 +4509,7 @@ impl Fixture {
                 // the door (`invalid_param`, `ordo_api::bind`), so reaching
                 // here is a fault in whatever skipped both: internal, and
                 // still refused rather than rounded.
-                Err(m) => return Err(format!("internal: `{}.{}`: {m}", e.name, f.name)),
+                Err(m) => return Err(refuse!("internal: `{}.{}`: {m}", e.name, f.name)),
             }
         }
         Ok(WriteStmt::Set {
@@ -4508,7 +4537,7 @@ impl Fixture {
         sql: &str,
         span: Span,
         caller: &str,
-    ) -> Result<Expr, String> {
+    ) -> Result<Expr, WriteFail> {
         let mut defaults = Vec::new();
         for d in &e.fields {
             let (false, false, Some(v)) = (d.implicit, d.sealed, &d.default) else {
@@ -4532,7 +4561,12 @@ impl Fixture {
             .ok_or_else(|| {
                 "internal: a create value over the defaults returned no row".to_string()
             })?;
-        folded_literal(row.first().cloned().flatten(), &e.name, f, span)
+        Ok(folded_literal(
+            row.first().cloned().flatten(),
+            &e.name,
+            f,
+            span,
+        )?)
     }
 
     /// **Fold every row-free computed right-hand side, once, before the
@@ -4561,7 +4595,7 @@ impl Fixture {
         stmt: &WriteStmt,
         params: &[(String, Expr)],
         caller: &str,
-    ) -> Result<WriteStmt, String> {
+    ) -> Result<WriteStmt, WriteFail> {
         let WriteStmt::Set {
             binding,
             entity,
@@ -4642,7 +4676,7 @@ impl Fixture {
         caller: &str,
         label: &str,
         row: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, WriteFail> {
         let mut parts = Vec::new();
         for (name, expr) in fields {
             let f = e.field(&name.name).ok_or_else(|| {
@@ -4652,7 +4686,7 @@ impl Fixture {
                 )
             })?;
             if f.implicit {
-                return Err(format!(
+                return Err(refuse!(
                     "reserved_derived_name: `{}` is written by the platform, never by an op",
                     name.name
                 ));
@@ -4677,9 +4711,10 @@ impl Fixture {
                 // Answered rather than assumed, because the alternative to
                 // an answer here is a sealed field written in plaintext.
                 Rhs::RowFree(_) => {
-                    return Err(format!(
+                    return Err(refuse!(
                         "internal: `{}.{}` reached the assignment builder unfolded",
-                        e.name, f.name
+                        e.name,
+                        f.name
                     ))
                 }
             }
@@ -4689,7 +4724,7 @@ impl Fixture {
                     CreateVal::Text(t) | CreateVal::Id(t) => Some(t.clone()),
                     CreateVal::Null => None,
                     other => {
-                        return Err(format!(
+                        return Err(refuse!(
                             "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
                             f.name
                         ))

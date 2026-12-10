@@ -13133,6 +13133,10 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       `public-op-named-as-its-external-serves-every-row`.
       Tying a peer's spaces to the reader's is filed for later, board
       `peer-spaces-tied`.
+      **Note, 2026-12-09:** the shared-database path in the 2 notes above
+      (`ORDO_PEER_<NAME>_SCHEMA`, `ordo_exec::peer`, the `reader` grants,
+      `peer_entities.rs`, `reader_grants.rs`) was removed in G8 and replaced
+      by grants through the door (`docs/plan-federation-grants.md`).
 - [ ] **27l · Audit what the deployment's and each tenant's database hold,
       and who owns what.** §8. Board: `deploy-schema-audit`.
 - [ ] **27m · Who may delete a note's owned rows is the app developer's

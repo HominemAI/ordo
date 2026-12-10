@@ -2540,7 +2540,7 @@ Refusals, each naming the fix:
 | `external_no_key` | `ordo introspect --external`: no single-column unique, not null key |
 | `external_unsupported` | `unique`, `index`, `check`, `std sealed`, `tree`, `normalize`, `prev`, a default or a `blob` on an external; `public*` (an external owns nothing, write `public`); `public` on the `id` line; or `whole` anchored on one |
 
-### `peer { … }`: another Ordo deployment, through its door [ruled 2026-11-26, built G4 to G8]
+### `peer { … }`: another Ordo deployment, through its door [ruled 2026-11-26, built G4 to G11]
 
 A `peer` block lists the holder's ops this deployment calls through the
 holder's door (`plan-federation-grants.md` §4):
@@ -2773,7 +2773,7 @@ the refusals `seal_read_by_reader` and `peer_tenant_database`. A plain
 external of a system that is not Ordo keeps its schema and
 `ORDO_EXTERNAL_<SCHEMA>_SCHEMA`.
 
-### `grant`: what another deployment may call through this one's door [ruled 2026-11-26, built G1 to G7]
+### `grant`: what another deployment may call through this one's door [ruled 2026-11-26, built G1 to G11]
 
 `plan-federation-grants.md` §3. A grant replaces `reader` once the door
 path works (step G8). The apply expands it, stores it and shows it; the

@@ -927,6 +927,8 @@ every install of a version a node drops the whole public cache
 
 ### 1.15 Externals, peers and readers (review 2026-11-23)
 
+**The shared-database path in this section (`reader`, `ORDO_PEER_<NAME>_SCHEMA`) was removed in G8.** Peers now call through the door under grants (`plan-federation-grants.md`, G8 row).
+
 New section. External entities (PR 14), the `peer` line (PR 22) and the
 `reader` line (PR 24) landed after this plan was written. The full plan is
 `plan-evolution-federation.md`. What this plan relies on:

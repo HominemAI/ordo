@@ -70,6 +70,7 @@ set -euo pipefail
 NO_DATABASE="
 ordo-api::door_refusal_scan
 ordo-console::door_scan
+ordo-door-client::one_door_client
 ordo-host::auth_store_failure_scan
 ordo-host::blob_error_text_scan
 ordo-host::custody_error_text_scan

@@ -32,8 +32,8 @@
 //!
 //! `--host`, or `ORDO_HOST`. There is no default: with neither, a command
 //! that needs a host refuses and names both. A **bare host gets `https`**, and that is a deliberate
-//! departure from `ordo_blob::http::Endpoint::parse`, whose own doc refuses
-//! a schemeless endpoint rather than defaulting it. The two are answering
+//! departure from the blob store's endpoint parser and the shared door
+//! client's `DoorUrl::parse`, which refuse a schemeless endpoint rather than defaulting it. The two are answering
 //! different questions and the difference is who typed the string:
 //!
 //! - A blob endpoint is *configuration*, set once by whoever stood the

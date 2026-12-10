@@ -326,8 +326,10 @@ fn every_way_a_link_is_made_explains_it_and_an_onboarding_explains_one() {
 /// `--identity` is the deployment's, so a space is a usage error.
 #[test]
 fn identity_reconciliation_takes_no_space() {
-    // `--direct` records in the database it acts on, so that one exists.
-    let _pg = ordo_conformance::Pg::named("ordo_cli_identity");
+    // `--direct` records in the database it acts on, so that one exists. It
+    // is this test's own: sharing the first test's raced on creating the
+    // sealed-payload table (reported fix cli-identity-test-races-on-table-create).
+    let _pg = ordo_conformance::Pg::named("ordo_cli_identity_no_space");
     let out = operator::run(
         "verify",
         &args(&[
@@ -335,7 +337,7 @@ fn identity_reconciliation_takes_no_space() {
             "--space",
             "spc_1",
             "--db",
-            "ordo_cli_identity",
+            "ordo_cli_identity_no_space",
         ]),
     );
     assert_eq!(out.code, 2, "{}", out.report);

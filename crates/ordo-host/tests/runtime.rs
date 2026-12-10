@@ -280,12 +280,17 @@ fn request(
     req.push_str(body);
     s.write_all(req.as_bytes()).expect("write");
     let mut raw = String::new();
-    s.read_to_string(&mut raw).ok();
+    let read = s.read_to_string(&mut raw);
+    // A reply with no status line used to read as status 0 and hid why (seen
+    // once on CI, 2026-12-07, reported fix host-boot-test-no-answer-once).
+    // Name the read error, and what did arrive, instead.
     let status = raw
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            panic!("{method} {path} on port {port}: no status line in the reply (read: {read:?}, got {raw:?})")
+        });
     (status, raw)
 }
 

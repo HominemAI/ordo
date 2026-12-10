@@ -5697,8 +5697,10 @@ read-only one and it has landed.
       replaced by dual writes (`corpus-rulings.md`), so the barrier changes.
       **Unblocked 2026-09-08** by the backfill audit
       ruling (a summarised default, full images per creator;
-      `corpus-rulings.md`). Not built. (Corrected 2026-09-29 by the board
-      audit: this line said "Blocked on §9" after the ruling.)
+      `corpus-rulings.md`). Built with the backfill worker: a summary per
+      tenant by default, every row's images with `--audit-images`
+      (`ordo-evolution/src/backfill.rs`; corrected 2026-12-10, this line
+      still said "Not built").
 - [x] **13d · Increment 4 — sealed and blind-index backfills.** B7, B8,
       **Built 2026-11-24** under `plan-versions.md` §4 increment 13 parts 1 to 3 (sealed backfills).
       B10 through the worker, never SQL; per-space key lease under one
@@ -13017,7 +13019,7 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       a stored plan. Ruled 2026-10-01: a plan with errors is refused, and
       `ordo plan` writes a committable receipt beside the sources.
       `plan-evolution-plans.md` §3.1 to §3.3. Board: `evolution-plans`.
-      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Built:** one-way backfill function fills (`schema_apply.rs`, `functions.rs`). **Built:** a tenant move with a backfill function, its reverse, and the switch hold (PRs 133, 134, 136; `backfill.rs`, `backfill_moves.rs`, notes e2e `fill-fn`). **Not built:** a function filling a blind-indexed field, refused at the plan as `sealed_backfill_not_built` (board `a-backfill-function-cannot-fill-a`), and option expressions beyond `--places` (board `versions-remainders-the-build-left-with`).
+      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Built:** one-way backfill function fills (`schema_apply.rs`, `functions.rs`). **Built:** a tenant move with a backfill function, its reverse, and the switch hold (PRs 133, 134, 136; `backfill.rs`, `backfill_moves.rs`, notes e2e `fill-fn`). **Not built:** a function filling a blind-indexed field, refused at the plan as `sealed_backfill_not_built` (board `a-backfill-function-cannot-fill-a`). **Built since** (corrected 2026-12-10): fill and convert expressions as `--fill` and `--reverse` (B2, B3, B5; `ordo-cli/src/evolve.rs`).
 - [x] **27b · Keep every artifact and plan; the app developer may prune.**
       Ruled 2026-10-01. A pruning setting, off by default, and step-by-step
       replay for a lagging tenant. §3.4. Board: `evolution-plans`.

@@ -1,6 +1,6 @@
 {
- "date": "2026-12-09",
- "text": "PR 195 (ask 39) is merged and proven: federation e2e 17 passed on bleeding. Every planned federation step is built. A read-only audit followed: [[federation-audit-2026-12-08-2-decisions-and]] has 2 security decisions for you and a list of queued fixes.",
+ "date": "2026-12-10",
+ "text": "All 3 asks of the federation audit are ruled. PR 196 and PR 197 are merged and proven: federation e2e 17 passed on bleeding. [[federation-audit-2026-12-08-2-decisions-and]] keeps the queued fixes: the endless paged read, the missing limit tests and the stale documents.",
  "tiles": [
   [
    "4,060",
@@ -53,10 +53,5 @@
    "warn"
   ]
  ],
- "look": [
-  {
-   "id": "federation-audit-2026-12-08-2-decisions-and",
-   "why": "2 decisions"
-  }
- ]
+ "look": []
 }

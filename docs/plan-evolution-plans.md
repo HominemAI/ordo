@@ -10,6 +10,13 @@ Status: **ruled in part, 2026-10-01** (board `evolution-plans` asks 1, 2, 3, 4, 
 `plan-schema-evolution.md`, which this extends and does not replace.
 Board: `evolution-plans`. Checklist 27a to 27d.
 
+**Built** (corrected 2026-12-10). Asks 1 to 5 are built as `plan-versions.md` §4,
+increments 3 and 7 to 15e. §1 below describes the code of 2026-10-01, not
+today's: a plan is now rendered and stored before it runs (`$plans`,
+`ordo evolve`), each step carries its reverse, and dual writes replace
+the write freeze. The one remainder is on the checklist under 27a: a
+function filling a blind-indexed field, refused by name.
+
 ---
 
 ## 1 · How it works today
@@ -125,9 +132,9 @@ waits for a choice:
 | Change | Options offered |
 |---|---|
 | Rename a field (B4) | rename (copy, swap, drop) · treat as drop and add |
-| Change a type (B3) | cast · map with an expression · refuse |
-| Optional to required (B5) | fill nulls with a value · fill with an expression · refuse while nulls exist |
-| New required field, no default (B2) | constant · expression · refuse |
+| Change a type (B3) | cast · map with an expression · refuse. **Built** as `prev` with a cast, `--fill` and `--reverse` (corrected 2026-12-10) |
+| Optional to required (B5) | fill nulls with a value · fill with an expression · refuse while nulls exist. **Built** as `--fill` (corrected 2026-12-10) |
+| New required field, no default (B2) | constant · expression · refuse. **Built** as `--fill`, a constant, a field or `fn <name>` (corrected 2026-12-10) |
 | Add a unique (C1) with duplicates | refuse (default) · show me the duplicates |
 | Drop a field (D1) | drop now · keep the column, stop serving it (contract later) |
 | Change a money or decimal field's places (B11) | rescale · keep. **Built** (25aa) as `--places` on `ordo plan` and `ordo evolve`, which stores it with the plan |
@@ -263,11 +270,13 @@ Ruled 2026-10-01, in `corpus-rulings.md`. In short:
 > - An external entity never appears in a plan's steps. Its check runs in
 >   `plan_with` beside the plan, per database.
 > - A plan that changes a table a `reader` line names lists the readers
->   (`plan-evolution-federation.md` §3).
+>   (`plan-evolution-federation.md` §3). Since G8 it lists each `grant`
+>   that opens the table (corrected 2026-12-10).
 >
 > The build order is `plan-versions.md` §4, increments 8 and 9.
 >
-> Built 2026-11-23 (increment 8): `crates/ordo-host/src/evolve.rs`. The
+> Built 2026-11-23 (increment 8): `crates/ordo-evolution/src/evolve.rs`
+> (moved from `ordo-host` in the split, corrected 2026-12-10). The
 > plan is not run from stored SQL. Each run renders its step again on its
 > database with the stored options, and the digest checks it renders as
 > stored (D3).

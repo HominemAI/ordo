@@ -21,10 +21,12 @@ ed25519-dalek = "3"
 futures = "0.3"
 getrandom = "0.2"
 ordo-api = { path = "../ordo-api" }
-ordo-blob = { path = "../ordo-blob" }
 ordo-commandlog = { path = "../ordo-commandlog" }
 ordo-conformance = { path = "../ordo-conformance" }
 ordo-crypto = { path = "../ordo-crypto" }
+# The one door client (`step_door.rs`), shared with the console, the CLI
+# and the peer client.
+ordo-door-client = { path = "../ordo-door-client" }
 ordo-env = { path = "../ordo-env" }
 ordo-exec = { path = "../ordo-exec" }
 ordo-fault = { path = "../ordo-fault" }

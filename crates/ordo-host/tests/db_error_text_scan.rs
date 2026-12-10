@@ -285,6 +285,7 @@ fn the_apply_keeps_the_store_class() {
     let mut wrong = Vec::new();
     for file in [
         "ordo-host/src/evolution_ops/apply_op.rs",
+        "ordo-host/src/evolution_ops/promotion_ops.rs",
         "ordo-evolution/src/promotion.rs",
     ] {
         let body = sources
@@ -447,6 +448,39 @@ fn the_write_path_keeps_the_store_error_typed() {
         "a store error flattened to text on the write path; carry it as \
          `WriteFail::Store(ordo_exec::store_fault(e))` and answer it with \
          `ordo_exec::pool_refusal`:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The evolution's store refusals keep the class (owner, 2026-12-05,
+/// `rule-9-the-database-error-loses` ask 1): `EvolveRefusal::Store`,
+/// `NotHeld::Unread` and `NameRefusal::Registry` hold a `StoreFault`, built
+/// from the pool's error (`ordo_exec::store_fault`, `store_fault_in`), so a
+/// busy database is `server_busy` and not `space_unavailable` or
+/// `internal`. And no owned string passes for a fault: `ordo_fault` has no
+/// `impl Faulty for String`, which let a flattened error through as broken.
+#[test]
+fn the_evolution_keeps_the_store_class() {
+    let flattened = [
+        needle(&["EvolveRefusal::Store(", "e.to_string())"]),
+        needle(&["EvolveRefusal::Store(format!(\"reading", " the live schema"]),
+        needle(&["NotHeld::Unread(", "e.to_string())"]),
+        needle(&["NameRefusal::Registry(", "e.to_string())"]),
+        needle(&["impl Faulty for ", "String"]),
+        needle(&["impl ordo_fault::Faulty for ", "String"]),
+    ];
+    let mut wrong = Vec::new();
+    for (file, src) in sources() {
+        for line in code_lines(&src) {
+            if flattened.iter().any(|n| line.contains(n.as_str())) {
+                wrong.push(format!("{file}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a store error flattened to text in the evolution; keep it as a \
+         `StoreFault` (`ordo_exec::store_fault(e)`, `store_fault_in(\"what\", e)`):\n{}",
         wrong.join("\n")
     );
 }

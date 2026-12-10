@@ -101,7 +101,9 @@ pub async fn plan_with_external(
     // here and not Ordo's. One read of the catalog; it changes nothing.
     let external = match external {
         Some(e) => e,
-        None => crate::external_check::check(pool, &program.schema).await?,
+        None => crate::external_check::check(pool, &program.schema)
+            .await
+            .map_err(|e| e.to_string())?,
     };
     let mut refusals = external.refusals();
     // The `prev` marks against the version the data was written under

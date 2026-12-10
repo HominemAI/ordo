@@ -190,10 +190,13 @@ pub async fn forward_tenant(
             .into_iter()
             .find(|p| p.digest == m.step)
             .ok_or_else(|| {
-                EvolveRefusal::Store(format!(
-                    "the stored plan {} of tenant `{tenant}`'s move is gone",
-                    m.step
-                ))
+                EvolveRefusal::Store(
+                    format!(
+                        "the stored plan {} of tenant `{tenant}`'s move is gone",
+                        m.step
+                    )
+                    .into(),
+                )
             })?;
         return run_move(cx, ctx, tenant, &plan, soak, actor).await;
     }
@@ -546,7 +549,7 @@ async fn rollout_pinned(
             })
             .collect()),
         Err(e) if e.is_missing_table() || e.is_missing_column() => Ok(BTreeMap::new()),
-        Err(e) => Err(EvolveRefusal::Store(e.to_string())),
+        Err(e) => Err(EvolveRefusal::Store(ordo_exec::store_fault(e))),
     }
 }
 
@@ -572,7 +575,7 @@ async fn rollback_plan(
     let own: BTreeSet<String> = match ordo_exec::spacedb::all(control).await {
         Ok(a) => a.into_iter().map(|(s, _)| s.0).collect(),
         Err(e) if e.is_missing_table() => BTreeSet::new(),
-        Err(e) => return Err(EvolveRefusal::Store(e.to_string())),
+        Err(e) => return Err(EvolveRefusal::Store(ordo_exec::store_fault(e))),
     };
     let built: BTreeSet<String> = pairs(
         control,
@@ -824,6 +827,6 @@ async fn pairs(control: &Pool, sql: &str) -> Result<BTreeSet<(String, String)>, 
             })
             .collect()),
         Err(e) if e.is_missing_table() => Ok(BTreeSet::new()),
-        Err(e) => Err(EvolveRefusal::Store(e.to_string())),
+        Err(e) => Err(EvolveRefusal::Store(ordo_exec::store_fault(e))),
     }
 }

@@ -103,19 +103,23 @@ pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
 }
 
 /// Stores one code file by its hash. Idempotent: the same bytes under the
-/// same hash are already there.
-pub async fn store_code(pool: &Pool, code: &[u8]) -> Result<String, String> {
+/// same hash are already there. A database failure keeps its class and
+/// error (`ordo_exec::store_fault`).
+pub async fn store_code(pool: &Pool, code: &[u8]) -> Result<String, ordo_fault::StoreFault> {
     if code.len() > MAX_CODE_BYTES {
         return Err(format!(
             "a function's code is {} bytes, over the limit of {MAX_CODE_BYTES}",
             code.len()
-        ));
+        )
+        .into());
     }
     let text = std::str::from_utf8(code).map_err(|_| {
-        "a function's code is not UTF-8 text: bundle it as one ES module".to_string()
+        ordo_fault::StoreFault::from(
+            "a function's code is not UTF-8 text: bundle it as one ES module",
+        )
     })?;
     let hash = ordo_plan::artifact::code_hash(code);
-    ensure_tables(pool).await.map_err(|e| e.to_string())?;
+    ensure_tables(pool).await.map_err(ordo_exec::store_fault)?;
     pool.rows(&format!(
         "INSERT INTO \"$fncode\" (\"hash\", \"code\", \"size\", \"stored_at\") \
          VALUES ({}, {}, {}, {}) ON CONFLICT (\"hash\") DO NOTHING",
@@ -125,7 +129,7 @@ pub async fn store_code(pool: &Pool, code: &[u8]) -> Result<String, String> {
         now_secs()
     ))
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(ordo_exec::store_fault)?;
     Ok(hash)
 }
 

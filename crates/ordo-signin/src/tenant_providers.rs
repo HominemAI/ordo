@@ -832,9 +832,10 @@ impl TenantProviderResolver {
         };
         tokio::task::spawn_blocking(move || {
             for (member, principal) in owners {
+                // A store failure keeps its class (busy is `server_busy`).
                 let held = directory
                     .authenticators_of(&PrincipalId(principal.clone()))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.0)?;
                 let qualifies = held.iter().any(|a| {
                     let unlinked =
                         gone_p.as_deref() == Some(principal.as_str()) && gone_a.as_ref() == Some(a);
@@ -846,7 +847,7 @@ impl TenantProviderResolver {
                     return Ok(true);
                 }
             }
-            Ok::<bool, String>(false)
+            Ok::<bool, ordo_identity::StoreFault>(false)
         })
         .await
         .map_err(|_| unavailable("the directory could not be read"))?
@@ -900,9 +901,11 @@ impl TenantProviderResolver {
             }
             tokio::time::sleep(left.min(Duration::from_millis(LOCK_PAUSE_MS))).await;
         }
-        Err(unavailable(format!(
-            "another change to this tenant's owners is in progress; ask again. The wait is \
+        Err(unavailable(ordo_identity::StoreFault::unavailable(
+            format!(
+                "another change to this tenant's owners is in progress; ask again. The wait is \
              {LOCK_WAIT_ENV}={wait_ms}"
+            ),
         )))
     }
 

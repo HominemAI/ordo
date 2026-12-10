@@ -409,7 +409,7 @@ async fn land(
     } else {
         match crate::schema_apply::schema_state(&space_pool, &program.schema)
             .await
-            .map_err(CloneRefusal::Data)?
+            .map_err(|e| CloneRefusal::Store(ordo_exec::pool_of(&e)))?
         {
             crate::schema_apply::SchemaState::Matches { .. } => {}
             _ => {

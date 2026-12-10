@@ -70,7 +70,7 @@ impl FaultClass {
 ///
 /// Each failure type implements it where the type is defined:
 /// `ordo_exec::PoolError` in `ordo-pool`, `ordo_exec::ExecFail` in
-/// `ordo-exec`, [`StoreFault`] and the sentences here.
+/// `ordo-exec`, [`StoreFault`] and the fixed sentences here.
 pub trait Faulty: std::fmt::Display {
     fn fault_class(&self) -> FaultClass {
         FaultClass::Broken
@@ -83,7 +83,14 @@ impl Faulty for StoreFault {
     }
 }
 
-impl Faulty for String {}
+/// A sentence a call site wrote itself ("the directory could not be
+/// read") is broken: it has no client error under it to have a class.
+///
+/// There is no `impl Faulty for String` (removed 2026-12-10, owner ruling
+/// 2026-12-05 `rule-9-the-database-error-loses`): an owned string was
+/// almost always a store error flattened by `to_string()`, which passed
+/// here as broken and lost a busy pool's `server_busy`. Keep the error, or
+/// make a [`StoreFault`] with its class.
 impl Faulty for &str {}
 
 impl std::fmt::Display for FaultClass {

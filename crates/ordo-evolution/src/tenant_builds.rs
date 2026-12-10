@@ -575,7 +575,7 @@ impl<'a> TenantBuilds<'a> {
                 Err(why) => {
                     return Err(BuildRefusal::DeploymentBehind {
                         version: version.to_string(),
-                        why,
+                        why: why.to_string(),
                     })
                 }
             }

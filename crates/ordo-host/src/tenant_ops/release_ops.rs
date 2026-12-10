@@ -615,10 +615,7 @@ impl ReleaseOps {
     /// registry has no own tenants.
     async fn own_tenant(&self, space: &str, principal: &str) -> Result<bool, ExecError> {
         let control = &self.members.control;
-        if !crate::registrations::table_exists(control, "$spaces")
-            .await
-            .map_err(unavailable)?
-        {
+        if !control.table_exists("$spaces").await.map_err(unavailable)? {
             return Ok(false);
         }
         Ok(crate::tenants::own_of(control, principal)

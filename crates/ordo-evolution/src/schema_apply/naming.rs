@@ -60,7 +60,13 @@ pub(super) async fn name_version_with(
     rising: bool,
 ) -> Result<Naming, NameRefusal> {
     let versions = crate::versions::Versions::on(pool);
-    let registry_err = |e: crate::versions::VersionRefusal| NameRefusal::Registry(e.to_string());
+    let registry_err = |e: crate::versions::VersionRefusal| {
+        NameRefusal::Registry(ordo_fault::StoreFault::caused_by(
+            e.class(),
+            e.to_string(),
+            e,
+        ))
+    };
     let declared = program.declared.as_deref();
     let stored = versions.revisions(declared).await.map_err(registry_err)?;
     for r in &stored {
@@ -85,7 +91,7 @@ pub(super) async fn name_version_with(
     let own_name = declared.unwrap_or(&program.version);
     if ordo_exec::registry::is_removed(pool, own_name)
         .await
-        .map_err(|e| NameRefusal::Registry(e.to_string()))?
+        .map_err(|e| NameRefusal::Registry(ordo_exec::store_fault(e)))?
     {
         return Ok(Naming {
             version: own_name.to_string(),
@@ -139,7 +145,7 @@ pub(super) async fn name_version_with(
     let mains = if rising {
         crate::branches::main_declared_versions(pool)
             .await
-            .map_err(|e| NameRefusal::Registry(e.to_string()))?
+            .map_err(|e| NameRefusal::Registry(ordo_exec::store_fault(e)))?
     } else {
         Vec::new()
     };

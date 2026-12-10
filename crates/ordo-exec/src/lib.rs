@@ -128,11 +128,7 @@ impl ExecFail {
     /// cause ([`pool_cause`]); a refusal keeps its `class: message`.
     pub fn of_write(e: &ordo_conformance::write::WriteFail) -> ExecFail {
         match e {
-            ordo_conformance::write::WriteFail::Store(f) => ExecFail::Pool(match pool_cause(f) {
-                Some(p) => p.clone(),
-                // A fault no pool made: unclassed, its words kept.
-                None => PoolError::Db(DbDetail::caused_by(f.reason(), f.clone())),
-            }),
+            ordo_conformance::write::WriteFail::Store(f) => ExecFail::Pool(pool_of(f)),
             ordo_conformance::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
         }
     }
@@ -154,6 +150,20 @@ impl std::error::Error for ExecFail {
 /// log, and the error itself kept as the cause.
 pub fn store_fault(e: PoolError) -> ordo_fault::StoreFault {
     ordo_fault::StoreFault::caused_by(e.class(), e.to_string(), e)
+}
+
+/// [`store_fault`], with what was being done leading its words.
+pub fn store_fault_in(context: &str, e: PoolError) -> ordo_fault::StoreFault {
+    ordo_fault::StoreFault::caused_by(e.class(), format!("{context}: {e}"), e)
+}
+
+/// The pool error a store fault was made from ([`pool_cause`]), owned. A
+/// fault no pool made is unclassed, its words and itself kept as the cause.
+pub fn pool_of(f: &ordo_fault::StoreFault) -> PoolError {
+    match pool_cause(f) {
+        Some(p) => p.clone(),
+        None => PoolError::Db(DbDetail::caused_by(f.reason(), f.clone())),
+    }
 }
 
 /// The pool error a store fault was made from ([`store_fault`]), read by

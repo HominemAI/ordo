@@ -19,6 +19,11 @@ service, one retry policy, typed errors.
   an `ends_with` on the pool's words).
 - The executor's wire protocol is text: `"<class>: <message>"`, parsed back by
   `ordo_host::classify` (`crates/ordo-host/src/lib.rs:947`).
+  Since 2026-12-10 (`rule-9-the-database-error-loses` ask 1) a database
+  failure no longer travels as text: the write protocol's error is
+  `ordo_conformance::write::WriteFail`, a store failure inside it keeps the
+  pool's error, and the door answers it through `ordo_exec::pool_refusal`.
+  `classify` reads only the protocol's own refusals.
 - Workspace counts: 256 `map_err(|_| ...)`, 247 `map_err(|e| ... to_string())`,
   559 `Result<_, String>` signatures.
 - The sign-in store fix is the pattern to copy (see "The pattern").

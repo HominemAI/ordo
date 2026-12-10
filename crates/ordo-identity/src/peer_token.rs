@@ -43,6 +43,8 @@ pub const TOKEN_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:acce
 pub const TYP_ON_BEHALF: &str = "ordo-peer+jwt";
 /// The header `typ` of a token for a consumer acting as itself.
 pub const TYP_AS_ITSELF: &str = "ordo-client+jwt";
+/// The header `typ` of a consumer's client assertion.
+pub const TYP_CLIENT_ASSERTION: &str = "ordo-client-assertion+jwt";
 /// The `kind` claim of each.
 pub const KIND_PERSON: &str = "person";
 pub const KIND_CLIENT: &str = "client";
@@ -145,7 +147,8 @@ pub fn public_text(public: &VerifyingKey) -> String {
 
 /// A client assertion (RFC 7523 2.2): `iss` and `sub` the consumer's
 /// client id, `aud` the token endpoint, a fresh `jti`, issued at `iat`,
-/// expiring at `exp`. The service takes each `jti` once.
+/// expiring at `exp`, header `typ` [`TYP_CLIENT_ASSERTION`]. The service
+/// takes each `jti` once.
 pub fn client_assertion(
     client_id: &str,
     token_endpoint: &str,
@@ -162,7 +165,11 @@ pub fn client_assertion(
         "exp": exp,
         "jti": jti,
     });
-    sign_jwt(&json!({ "alg": "EdDSA", "typ": "JWT" }), &claims, key)
+    sign_jwt(
+        &json!({ "alg": "EdDSA", "typ": TYP_CLIENT_ASSERTION }),
+        &claims,
+        key,
+    )
 }
 
 /// A compact JWS of `claims` under `header`, signed with `key`.

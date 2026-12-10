@@ -521,7 +521,8 @@ impl fmt::Display for IdentityError {
             IdentityError::ClientAssertionRefused(client) => write!(
                 f,
                 "`{client}` did not prove itself: send a client assertion signed with its \
-                 consumer key, made just now, for this token endpoint, used once. If it has \
+                 consumer key with the header `typ` `ordo-client-assertion+jwt`, made just \
+                 now, for this token endpoint, used once. If it has \
                  no consumer key registered, or a different one, register its public half \
                  (`ordo-identity-service deployment consumer-key {client} <key>`)"
             ),

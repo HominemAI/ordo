@@ -290,7 +290,8 @@ impl Service {
         let leeway = self.config().clock_leeway_secs;
         let exp = c.get("exp").and_then(Value::as_u64);
         let jti = text("jti").filter(|j| j.len() <= MAX_JTI);
-        let ok = text("iss") == Some(d.handle.as_str())
+        let ok = header_typ(assertion).as_deref() == Some(peer_token::TYP_CLIENT_ASSERTION)
+            && text("iss") == Some(d.handle.as_str())
             && text("sub") == Some(d.handle.as_str())
             && aud_names(c.get("aud"), &[&endpoint, &issuer])
             && exp.is_some_and(|e| {

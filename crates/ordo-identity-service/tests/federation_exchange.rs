@@ -1431,3 +1431,67 @@ async fn a_key_rotation_statement_from_a_clock_a_little_ahead_is_taken_within_th
     let (st, v) = rotate(&h, "notes", json!({ "rotation": at(&v2, &v1, 10, "lr-1") })).await;
     assert_eq!(st, StatusCode::OK, "{v}");
 }
+
+/// A client assertion with the claims of a good one and the header `header`.
+fn assertion_with_header(h: &H, header: Value, key: &SigningKey, jti: &str) -> String {
+    let claims = json!({
+        "iss": "notes",
+        "sub": "notes",
+        "aud": ENDPOINT,
+        "iat": h.now(),
+        "exp": h.now() + 60,
+        "jti": jti,
+    });
+    peer_token::sign_jwt(&header, &claims, key)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_assertion_is_taken_only_with_its_own_header_type() {
+    let h = three("fed-assertion-typ", &[]).await;
+    let notes = key_of("notes");
+    let unauth = StatusCode::UNAUTHORIZED;
+
+    // Right type: taken.
+    let right = json!({ "alg": "EdDSA", "typ": peer_token::TYP_CLIENT_ASSERTION });
+    let (s, v) = as_itself(
+        &h,
+        &assertion_with_header(&h, right, &notes, "t-1"),
+        "viewer",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Wrong types: a plain JWT, and another statement's type.
+    for (jti, typ) in [
+        ("t-2", "JWT"),
+        ("t-3", peer_token::TYP_KEY_ROTATION),
+        ("t-4", peer_token::TYP_SESSION),
+    ] {
+        let header = json!({ "alg": "EdDSA", "typ": typ });
+        refused(
+            as_itself(
+                &h,
+                &assertion_with_header(&h, header, &notes, jti),
+                "viewer",
+            )
+            .await,
+            unauth,
+            "invalid_client",
+        );
+    }
+
+    // No type at all.
+    let bare = json!({ "alg": "EdDSA" });
+    let got = as_itself(
+        &h,
+        &assertion_with_header(&h, bare, &notes, "t-5"),
+        "viewer",
+    )
+    .await;
+    assert_eq!(got.0, unauth, "{}", got.1);
+    let why = got.1["error_description"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("ordo-client-assertion+jwt"),
+        "names the type: {why}"
+    );
+}

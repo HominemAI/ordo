@@ -567,6 +567,10 @@ pub struct PeerClient {
     synced: AtomicU64,
     var: Settings,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// How long a live stream may stay silent before it is taken as lost:
+    /// [`LIVE_SILENCE`] unless [`PeerClient::with_live_silence`] says
+    /// otherwise.
+    live_silence: Duration,
 }
 
 /// Derives the key of a label version.
@@ -619,7 +623,15 @@ impl PeerClient {
             synced: AtomicU64::new(0),
             var,
             now,
+            live_silence: LIVE_SILENCE,
         }
+    }
+
+    /// This client with `silence` as the wait for a silent live stream in
+    /// place of [`LIVE_SILENCE`]. For a test that cannot wait a minute.
+    pub fn with_live_silence(mut self, silence: Duration) -> PeerClient {
+        self.live_silence = silence;
+        self
     }
 
     fn service(&self) -> Result<&ServiceSettings, PeerClientError> {
@@ -1252,12 +1264,16 @@ impl PeerClient {
         }
         let mut buf: Vec<u8> = Vec::new();
         loop {
-            let chunk = match tokio::time::timeout(LIVE_SILENCE, body.next()).await {
+            let chunk = match tokio::time::timeout(self.live_silence, body.next()).await {
                 Err(_) => {
+                    let said = if self.live_silence.subsec_nanos() == 0 {
+                        format!("{} seconds", self.live_silence.as_secs())
+                    } else {
+                        format!("{} ms", self.live_silence.as_millis())
+                    };
                     return Err(unreachable(format!(
-                        "its live stream was silent for {} seconds",
-                        LIVE_SILENCE.as_secs()
-                    )))
+                        "its live stream was silent for {said}"
+                    )));
                 }
                 Ok(None) => return Ok(Ended::Again("it closed the stream".into())),
                 Ok(Some(Err(e))) => return Err(unreachable(e.to_string())),
@@ -1881,5 +1897,116 @@ mod tests {
             message: "m".into(),
         };
         assert!(key.to_string().contains("std.peer.registerKey"));
+    }
+
+    /// A door that gives a token to any request and opens every live read
+    /// with a 200 it never writes to. Counts the live reads.
+    async fn silent_holder() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if sock.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    if head.starts_with(b"POST") {
+                        // Read the form body, which nothing here uses.
+                        let text = String::from_utf8_lossy(&head).to_lowercase();
+                        let len = text
+                            .split("content-length: ")
+                            .nth(1)
+                            .and_then(|r| r.split("\r\n").next())
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let mut form = vec![0u8; len];
+                        let _ = sock.read_exact(&mut form).await;
+                        let body = br#"{"access_token":"t","expires_in":300}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                                  connection: close\r\n\r\n",
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+        (port, opened)
+    }
+
+    fn client_of_silent(port: u16, reconnect_secs: &str) -> PeerClient {
+        let url = format!("http://127.0.0.1:{port}");
+        client(&[
+            ("ORDO_IDENTITY_URL", &url),
+            ("ORDO_IDENTITY_ORIGIN", "https://id.example"),
+            ("ORDO_IDENTITY_DEPLOYMENT", "viewer"),
+            ("ORDO_PEER_NOTES_URL", &url),
+            ("ORDO_PEER_NOTES_SPACE", "notes"),
+            (RECONNECT_SECS_ENV, reconnect_secs),
+        ])
+        .with_live_silence(Duration::from_millis(200))
+    }
+
+    #[test]
+    fn the_wait_for_a_silent_stream_is_the_constant_unless_set() {
+        assert_eq!(client(&[]).live_silence, LIVE_SILENCE);
+        let short = client(&[]).with_live_silence(Duration::from_millis(5));
+        assert_eq!(short.live_silence, Duration::from_millis(5));
+    }
+
+    #[tokio::test]
+    async fn a_live_stream_that_goes_silent_is_lost() {
+        let (port, _) = silent_holder().await;
+        let started = std::time::Instant::now();
+        let e = client_of_silent(port, "1")
+            .follow_grant("notes", &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(matches!(e, PeerClientError::Unreachable { .. }), "{e}");
+        assert!(e.to_string().contains("silent for 200 ms"), "{e}");
+        assert!(e.retryable());
+    }
+
+    #[tokio::test]
+    async fn a_lost_stream_is_reported_and_opened_again_after_the_wait() {
+        let (port, opened) = silent_holder().await;
+        let c = client_of_silent(port, "1");
+        let lost: Arc<std::sync::Mutex<Vec<(String, Duration)>>> = Arc::default();
+        let heard = lost.clone();
+        let mut on_grant = |_| {};
+        let mut on_loss =
+            |e: &PeerClientError, wait| heard.lock().unwrap().push((e.to_string(), wait));
+        let watch = c.watch_grant("notes", &mut on_grant, &mut on_loss);
+        // Lost at about 200 ms, the wait 1 s, opened again.
+        let _ = tokio::time::timeout(Duration::from_millis(2500), watch).await;
+        let lost = lost.lock().unwrap();
+        assert!(!lost.is_empty(), "the loss was reported");
+        assert!(lost[0].0.contains("silent for 200 ms"), "{}", lost[0].0);
+        assert_eq!(lost[0].1, Duration::from_secs(1));
+        assert!(opened.load(Ordering::SeqCst) >= 2, "opened again");
     }
 }

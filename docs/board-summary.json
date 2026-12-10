@@ -1,6 +1,6 @@
 {
  "date": "2026-12-10",
- "text": "All 3 asks of the federation audit are ruled. PR 196 and PR 197 are merged and proven: federation e2e 17 passed on bleeding. [[federation-audit-2026-12-08-2-decisions-and]] keeps the queued fixes: the endless paged read, the missing limit tests and the stale documents.",
+ "text": "The federation audit's fixes are merged and proven: PR 196, PR 197 and PR 199, federation e2e 17 passed on bleeding. [[federation-audit-2026-12-08-2-decisions-and]] keeps 3 small queued items: the statement type check, a test for the silent stream, and grants for a pinned space.",
  "tiles": [
   [
    "4,060",

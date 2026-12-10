@@ -8,6 +8,11 @@ went and what to write instead.
 A call made for a person is refused in a space that requires a second sign-in
 step, and in a deleted space (owner, 2026-12-09), until the token can carry
 the person's second step.
+Peer call limits guarded (audit 2026-12-08, branch `peer-limits-guarded`): a
+whole read ends after 3 empty pages in a row that each carry `next`; the
+answer size, row cap, batch size, chain length and `iat` leeway each have a
+test (`peer_reads.rs`, `peer_door.rs`). The leeway covers `iat` only; a
+token's `exp` takes none.
 A call made for a person needs that person's own sign-in to the consumer
 (owner, 2026-12-09): the identity service refuses the token until they have
 signed in to it once on their current membership. Built on

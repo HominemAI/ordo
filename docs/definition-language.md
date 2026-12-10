@@ -2668,7 +2668,10 @@ at `ORDO_PEER_<NAME>_URL`, never its tables (`plan-federation-grants.md`
   refuses the op `peer_unavailable`. A read the holder refuses is
   `peer_refused`, with its words. A read that would take more than
   `ORDO_PEER_READ_MAX_ROWS` rows from the holder with nothing to bound them
-  there is `peer_refused`, naming the setting.
+  there is `peer_refused`, naming the setting. A holder that answers 3
+  pages of a whole read in a row with no rows and a next page each is
+  `peer_refused` too, naming the peer and the op. It is a fault in the
+  holder, so the fix is the holder's deployment owner's.
 
 #### Which space at the holder [ruled 2026-12-06, built G11]
 

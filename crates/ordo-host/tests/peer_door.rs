@@ -872,6 +872,97 @@ async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_
         .is_none());
 }
 
+/// **`ORDO_PEER_MAX_CHAIN` bounds the chain at the holder's door.** With 2
+/// set, a call that passed through 1 deployment before the consumer (2 in
+/// all) is taken, and one through 2 (3 in all) is refused, naming the
+/// setting. The refusal is recorded as a peer token refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_longer_than_the_setting_is_refused_at_the_door() {
+    let ids = Ids::start("chainmax").await;
+    let (cookie, ada) = ids.sign_up("viewer", "Ada", 73).await;
+    let holder = Holder::start_with(
+        "chainmax",
+        &ids,
+        &ada,
+        Provisioning::AutoOnboard,
+        &[("ORDO_PEER_MAX_CHAIN", "2")],
+    )
+    .await;
+    let id_token = ids.id_token("viewer", &cookie).await;
+
+    // `hal` then `viewer`: 2 deployments, at the setting.
+    let t = ids.on_behalf("viewer", &id_token, "notes", "hal").await;
+    let got = holder.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+
+    // `hal`, `mill`, then `viewer`: 3, one past it.
+    let t = ids
+        .on_behalf("viewer", &id_token, "notes", "hal mill")
+        .await;
+    let why = refused(&holder.call(&t, "std.journal.list").await);
+    assert!(
+        why.contains("the call passed through 3 deployments, and this deployment takes at most 2"),
+        "{why}"
+    );
+    assert!(why.contains("ORDO_PEER_MAX_CHAIN"), "{why}");
+    assert!(holder
+        .record()
+        .iter()
+        .any(|r| r.2 == Some(RecordedDecision::PeerTokenRefused)));
+}
+
+/// **`ORDO_PEER_DOOR_LEEWAY_SECS` is how far a token's `iat` may be ahead
+/// of the holder's clock, and nothing else.** With 10 set, a token issued
+/// 10 seconds ahead of the holder's clock is taken and one 11 ahead is
+/// refused, naming the setting. The leeway does not stretch a token's life:
+/// the call at `exp` is refused as expired though it is inside the leeway
+/// (`peer_token::verify` checks `now >= exp` alone, so the setting's name,
+/// a leeway, reads wider than what it does).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_issued_ahead_of_the_holders_clock_is_taken_inside_the_leeway_only() {
+    let ids = Ids::start("leeway").await;
+    let (cookie, ada) = ids.sign_up("viewer", "Ada", 74).await;
+    let holder = Holder::start_with(
+        "leeway",
+        &ids,
+        &ada,
+        Provisioning::AutoOnboard,
+        &[("ORDO_PEER_DOOR_LEEWAY_SECS", "10")],
+    )
+    .await;
+    let id_token = ids.id_token("viewer", &cookie).await;
+    // A token of its own for each probe: the door remembers what it
+    // decided for a token.
+    let inside = ids.on_behalf("viewer", &id_token, "notes", "a").await;
+    let outside = ids.on_behalf("viewer", &id_token, "notes", "b").await;
+    let lived = ids.on_behalf("viewer", &id_token, "notes", "c").await;
+    let claims = |t: &str| -> Value {
+        let payload = t.split('.').nth(1).expect("a JWT");
+        serde_json::from_slice(&ordo_identity::webauthn::b64url_decode(payload).unwrap()).unwrap()
+    };
+    let iat = claims(&inside)["iat"].as_u64().unwrap();
+    let exp = claims(&lived)["exp"].as_u64().unwrap();
+    assert!(iat <= exp - 2, "a token with a life: {iat} to {exp}");
+
+    holder.clock.store(iat - 10, Ordering::SeqCst);
+    let got = holder.call(&inside, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "10 ahead is inside: {}", got.1);
+
+    holder.clock.store(iat - 11, Ordering::SeqCst);
+    let why = refused(&holder.call(&outside, "std.journal.list").await);
+    assert!(why.contains("issued in the future"), "{why}");
+    assert!(why.contains("ORDO_PEER_DOOR_LEEWAY_SECS"), "{why}");
+    assert!(why.contains("(10 seconds)"), "{why}");
+
+    // The other end of the token's life takes no leeway.
+    holder.clock.store(exp - 1, Ordering::SeqCst);
+    let got = holder.call(&lived, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    holder.clock.store(exp, Ordering::SeqCst);
+    let why = refused(&holder.call(&lived, "std.journal.list").await);
+    assert!(why.contains("the token expired at"), "{why}");
+}
+
 /// The links in the holder's directory for `authenticator`.
 async fn linked(holder: &Holder, authenticator: &str) -> usize {
     holder

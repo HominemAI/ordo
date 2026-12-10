@@ -59,6 +59,13 @@ pub const DEFAULT_MAX_ROWS: usize = 1000;
 pub const BATCH_KEYS_ENV: &str = "ORDO_PEER_BATCH_KEYS";
 /// [`BATCH_KEYS_ENV`]'s default: the holder's defaults.
 pub const DEFAULT_BATCH_KEYS: usize = 200;
+/// The most pages in a row a whole read takes that add no row and still
+/// carry `next`. The holder's own pages carry `next` only when full, so a
+/// correct holder never reaches 1; 3 leaves room for a platform op that
+/// filters after it pages. Past it the read is refused: a holder that
+/// answered empty pages with a `next` each would keep this deployment
+/// reading for ever, since no row ever reaches [`MAX_ROWS_ENV`].
+pub const MAX_EMPTY_PAGES: usize = 3;
 
 /// [`PeerFetch`] over the one client.
 pub struct DoorReads {
@@ -255,12 +262,14 @@ impl PeerFetch for DoorReads {
         // the holder's first rows, not the read's.
         let whole = f.whole || !crate::consumer_grants::takes_refinement(&op);
         let mut rows: Vec<Map<String, Value>> = Vec::new();
+        let mut empty_pages = 0;
         loop {
             let answer = self
                 .client
                 .call_with(&holder, &token, &op, Method::Read, &params)
                 .await
                 .map_err(|e| in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref()))?;
+            let before = rows.len();
             rows.extend(
                 answer["rows"]
                     .as_array()
@@ -277,6 +286,20 @@ impl PeerFetch for DoorReads {
                              nothing in it can be sent to the holder to narrow them. Fix: add \
                              a condition on the peer's own fields or a `take`, or raise \
                              {MAX_ROWS_ENV} (default {DEFAULT_MAX_ROWS})",
+                            f.peer
+                        )));
+                    }
+                    empty_pages = if rows.len() == before {
+                        empty_pages + 1
+                    } else {
+                        0
+                    };
+                    if empty_pages >= MAX_EMPTY_PAGES {
+                        return Err(PeerReadFail::refused(format!(
+                            "peer `{}` answered {MAX_EMPTY_PAGES} pages of `{op}` in a row \
+                             with no rows and a next page each, so this read cannot end. Fix: \
+                             the holder's deployment owner must fix the paging of `{op}`; \
+                             retrying will not help",
                             f.peer
                         )));
                     }

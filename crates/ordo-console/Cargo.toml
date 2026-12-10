@@ -36,7 +36,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-# The one client to the deployment's door (`door.rs`): HTTP/1.1 over a plain
+# The one client to the deployment's door and its typed error, shared with
+# the CLI, the step door and the peer client (`door.rs`).
+ordo-door-client = { path = "../ordo-door-client" }
+# The client to the identity service (`identity.rs`): HTTP/1.1 over a plain
 # socket to loopback, or TLS (rustls, TLS 1.2 and up, the web PKI roots) to
 # anywhere else. All already in the tree: hyper through axum, rustls through
 # `ordo-egress`.

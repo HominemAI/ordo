@@ -21,6 +21,7 @@ members = [
   "crates/ordo-crypto",
   "crates/ordo-cli",
   "crates/ordo-console",
+  "crates/ordo-door-client",
   "crates/ordo-supervisor",
   "crates/ordo-pool",
   "crates/ordo-exec",

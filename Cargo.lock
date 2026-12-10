@@ -1419,6 +1419,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ordo-api",
+ "ordo-door-client",
  "ordo-env",
  "ordo-exec",
  "ordo-fault",
@@ -1479,6 +1480,22 @@ dependencies = [
  "ordo-syntax",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "ordo-door-client"
+version = "0.5.1"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ordo-api",
+ "ordo-fault",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

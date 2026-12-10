@@ -89,20 +89,23 @@ fn the_deployment_is_reached_only_through_the_door_client() {
 #[test]
 fn every_door_failure_is_the_one_typed_error() {
     // A second error type for the door would be a second way of handling
-    // its failures. `DoorError` is declared once, in door.rs.
+    // its failures. `DoorError` is declared once, in `ordo-door-client`,
+    // shared with the CLI, the step door and the peer client
+    // (`ordo-door-client/tests/one_door_client.rs` scans them all); the
+    // console declares none and door.rs re-exports it.
     let decl = needle(&["enum ", "DoorError"]);
     let places: Vec<String> = sources()
         .into_iter()
         .filter(|(_, t)| t.contains(&decl))
         .map(|(f, _)| f)
         .collect();
-    assert_eq!(places, vec!["door.rs".to_string()]);
+    assert!(places.is_empty(), "{places:?}");
     let (_, door) = sources()
         .into_iter()
         .find(|(f, _)| f == "door.rs")
         .expect("door.rs");
     assert!(
-        door.contains(&needle(&["#[non_", "exhaustive]\npub enum DoorError"])),
-        "DoorError is #[non_exhaustive]"
+        door.contains(&needle(&["pub use ordo_door_", "client::{"])),
+        "door.rs re-exports the shared client"
     );
 }

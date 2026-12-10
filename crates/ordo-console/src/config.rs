@@ -372,8 +372,8 @@ impl ConsoleConfig {
                 )
             })?;
         let door = match (&door_url, mode) {
-            (Some(u), _) => Some(crate::door::DoorUrl::parse(u, plain_ok)?),
-            (None, Mode::Supervise) => Some(crate::door::DoorUrl::parse(
+            (Some(u), _) => Some(crate::door::parse_door_url(u, plain_ok)?),
+            (None, Mode::Supervise) => Some(crate::door::parse_door_url(
                 DEFAULT_SUPERVISED_DOOR,
                 plain_ok,
             )?),

@@ -13009,7 +13009,7 @@ From the owner's notes on the board's Grief Remediation tab
 answers of the same day. Three specs: `plan-evolution-plans.md`,
 `plan-environments.md`, `plan-external-entities.md`.
 
-- [ ] **27a · Stored evolution plans.** **The command is `ordo evolve`**
+- [x] **27a · Stored evolution plans.** **The command is `ordo evolve`**
       (ruled 2026-10-04, `syntax-additions` ask 1), which also frees `ordo
       plan` for the compiler's artifact; below, read `ordo plan` as `ordo
       evolve`. `ordo apply` ends by offering to remove `prev` lines that have
@@ -13019,7 +13019,7 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       a stored plan. Ruled 2026-10-01: a plan with errors is refused, and
       `ordo plan` writes a committable receipt beside the sources.
       `plan-evolution-plans.md` §3.1 to §3.3. Board: `evolution-plans`.
-      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Built:** one-way backfill function fills (`schema_apply.rs`, `functions.rs`). **Built:** a tenant move with a backfill function, its reverse, and the switch hold (PRs 133, 134, 136; `backfill.rs`, `backfill_moves.rs`, notes e2e `fill-fn`). **Not built:** a function filling a blind-indexed field, refused at the plan as `sealed_backfill_not_built` (board `a-backfill-function-cannot-fill-a`). **Built since** (corrected 2026-12-10): fill and convert expressions as `--fill` and `--reverse` (B2, B3, B5; `ordo-cli/src/evolve.rs`).
+      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Built:** one-way backfill function fills (`schema_apply.rs`, `functions.rs`). **Built:** a tenant move with a backfill function, its reverse, and the switch hold (PRs 133, 134, 136; `backfill.rs`, `backfill_moves.rs`, notes e2e `fill-fn`). **Stays refused by ruling** (2026-12-06, PR 190; closed 2026-12-10): a function filling a blind-indexed field, refused at the plan as `sealed_backfill_not_built` with 2 proven ways round (board `a-backfill-function-cannot-fill-a`). Three other refusals await the owner: board `evolution-3-refusals-still-in-place`. **Built since** (corrected 2026-12-10): fill and convert expressions as `--fill` and `--reverse` (B2, B3, B5; `ordo-cli/src/evolve.rs`).
 - [x] **27b · Keep every artifact and plan; the app developer may prune.**
       Ruled 2026-10-01. A pruning setting, off by default, and step-by-step
       replay for a lagging tenant. §3.4. Board: `evolution-plans`.

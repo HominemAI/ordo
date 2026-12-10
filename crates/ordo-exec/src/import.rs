@@ -1974,7 +1974,11 @@ async fn restore_profile(
     match outcome {
         Ok(Some(_)) => Ok(rows),
         Ok(None) => Ok(0),
-        Err(ExecFail::Pool(e)) => Err(ImportError::Store(e)),
+        // The database, by its class: a value it refused is the bundle's
+        // (as before); busy, a conflict or an outage is the store's.
+        Err(ExecFail::Pool(e)) if e.class() != ordo_fault::FaultClass::Refused => {
+            Err(ImportError::Store(e))
+        }
         Err(e) => Err(refuse("profile_invalid", e.to_string())),
     }
 }
@@ -2079,7 +2083,11 @@ async fn run_batch(
         // The lease's effect had already committed. The batch is done and
         // re-running it is exactly what the key exists to prevent.
         Ok(None) => Ok(false),
-        Err(ExecFail::Pool(e)) => Err(ImportError::Store(e)),
+        // A value the database refused is the row's (as before); busy, a
+        // conflict or an outage is the store's, by its typed class.
+        Err(ExecFail::Pool(e)) if e.class() != ordo_fault::FaultClass::Refused => {
+            Err(ImportError::Store(e))
+        }
         Err(e) => Err(ImportError::RowRefused {
             entity: entity.to_string(),
             source_id: first_id,

@@ -68,6 +68,7 @@
     "crates/ordo-conformance/src/membership.rs",
     "crates/ordo-conformance/src/routine.rs",
     "crates/ordo-conformance/src/write.rs",
+    "crates/ordo-conformance/src/write_fail.rs",
     "crates/ordo-console/src/codes.rs",
     "crates/ordo-console/src/config.rs",
     "crates/ordo-console/src/door.rs",

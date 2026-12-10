@@ -331,8 +331,9 @@ pub async fn sign_in_removal(
         match registry.rows(&sql).await {
             Ok(rows) => Ok(rows),
             Err(e) if e.is_missing_table() => Ok(Vec::new()),
-            Err(e) => Err(EvolveRefusal::Store(format!(
-                "reading the sign-in tables for the removal check: {e}"
+            Err(e) => Err(EvolveRefusal::Store(ordo_exec::store_fault_in(
+                "reading the sign-in tables for the removal check",
+                e,
             ))),
         }
     };
@@ -922,10 +923,9 @@ pub async fn precheck(
         .await
         .map(|(on, _)| on)
         .unwrap_or(false);
-    let targets = resolver
-        .targets()
-        .await
-        .map_err(|e| EvolveRefusal::Store(format!("could not list the databases: {e}")))?;
+    let targets = resolver.targets().await.map_err(|e| {
+        EvolveRefusal::Store(ordo_exec::store_fault_in("could not list the databases", e))
+    })?;
     let mut answers: Vec<(String, Answer)> = futures::stream::iter(targets)
         .map(|t| check_one(t.label, t.pool, &x, &y, &options, plan, show))
         .buffer_unordered(resolver.walk_concurrency().max(1))

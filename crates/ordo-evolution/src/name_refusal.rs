@@ -21,8 +21,8 @@ pub enum NameRefusal {
         highest: String,
         next: Option<String>,
     },
-    /// Reading the registry failed.
-    Registry(String),
+    /// Reading the registry failed. The store's class and cause are kept.
+    Registry(ordo_fault::StoreFault),
 }
 
 impl std::fmt::Display for NameRefusal {

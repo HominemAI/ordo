@@ -32,7 +32,7 @@ mod gc_support;
 use gc_support::{
     class_of, db, fixture, schema_with, seeded_reads, ANA, ANON, BRAM, CLEO, DOV, GIL,
 };
-use ordo_conformance::write::WriteDb;
+use ordo_conformance::write::{WriteDb, WriteFail};
 use ordo_conformance::{Fixture, Pg, WriteLog};
 use ordo_schema::{GuardBody, GuardSource};
 use serde_json::{json, Value};
@@ -73,9 +73,9 @@ struct Recording<'a> {
 }
 
 impl WriteDb for Recording<'_> {
-    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, WriteFail> {
         self.seen.borrow_mut().push(sql.to_string());
-        self.inner.query(sql)
+        self.inner.rows(sql)
     }
 }
 
@@ -91,7 +91,9 @@ fn record_write(
         inner: pg,
         seen: std::cell::RefCell::new(Vec::new()),
     };
-    let out = f.run_write_on(&rec, log, call, as_);
+    let out = f
+        .run_write_on(&rec, log, call, as_)
+        .map_err(|e| e.to_string());
     let seen = rec.seen.into_inner();
     (out, seen)
 }

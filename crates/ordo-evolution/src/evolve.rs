@@ -202,8 +202,10 @@ pub enum EvolveRefusal {
     },
     /// Another apply holds the deployment.
     Busy,
-    /// A database fault outside the version store.
-    Store(String),
+    /// A database fault outside the version store. Its class and the
+    /// pool's error as its cause are kept (`ordo_exec::store_fault_in`); a
+    /// stored row that does not read is unclassed (`StoreFault::from`).
+    Store(ordo_fault::StoreFault),
     /// Staging comes before this deployment, and it accepted no rehearsal
     /// of this step with this digest (§3.2, increment 12b). Rehearse it on
     /// staging and accept it here.
@@ -275,11 +277,9 @@ impl EvolveRefusal {
             }
             EvolveRefusal::NoPath { .. } => ExecError::new(ErrorCode::NotFound, message),
             EvolveRefusal::Busy => ExecError::new(ErrorCode::ApplyRefused, message),
-            EvolveRefusal::Store(_) => ExecError::of_fault(
-                ordo_fault::FaultClass::Broken,
-                ErrorCode::SpaceUnavailable,
-                message,
-            ),
+            EvolveRefusal::Store(f) => {
+                ExecError::of_fault(f.class(), ErrorCode::SpaceUnavailable, message)
+            }
             EvolveRefusal::Run {
                 transient: true, ..
             } => ExecError::of_fault(
@@ -1218,7 +1218,8 @@ where
     Fut: std::future::Future<Output = Result<T, PoolError>>,
 {
     let mut nonce = [0u8; 8];
-    getrandom::getrandom(&mut nonce).map_err(|e| EvolveRefusal::Store(format!("random: {e}")))?;
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| EvolveRefusal::Store(format!("random: {e}").into()))?;
     let ns = format!(
         "{}_{}",
         ordo_exec::shape::DIFF_SHADOW,
@@ -4043,10 +4044,13 @@ async fn dual_move_step(
                 .into_iter()
                 .find(|p| p.digest == m.step)
                 .ok_or_else(|| {
-                    EvolveRefusal::Store(format!(
-                        "the stored plan {} of tenant `{tenant}`'s move is gone",
-                        m.step
-                    ))
+                    EvolveRefusal::Store(
+                        format!(
+                            "the stored plan {} of tenant `{tenant}`'s move is gone",
+                            m.step
+                        )
+                        .into(),
+                    )
                     .to_exec_error(WHAT)
                 })?,
         ),

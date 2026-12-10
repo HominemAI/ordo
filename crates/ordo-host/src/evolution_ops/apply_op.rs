@@ -351,7 +351,9 @@ fn refused(e: sa::NameRefusal) -> ApplyRefused {
             highest,
             next,
         },
-        sa::NameRefusal::Registry(e) => ApplyRefused::Internal(format!("registry: {e}")),
+        sa::NameRefusal::Registry(e) => {
+            ApplyRefused::from_fault(e.class(), format!("registry: {e}"))
+        }
     }
 }
 
@@ -405,7 +407,9 @@ pub async fn run_with(
     for bytes in store.values() {
         crate::functions::store_code(pool, bytes)
             .await
-            .map_err(|e| ApplyRefused::Internal(format!("storing function code: {e}")))?;
+            .map_err(|e| {
+                ApplyRefused::from_fault(e.class(), format!("storing function code: {e}"))
+            })?;
     }
     run_program_with(
         pool, pools, &program, notes, actor, op, activate, provenance, peers,
@@ -585,7 +589,7 @@ async fn sequence(
     // as notes.
     let external = crate::external_check::check(pool, &program.schema)
         .await
-        .map_err(ApplyRefused::Internal)?;
+        .map_err(|e| ApplyRefused::from_fault(e.class(), e))?;
     if !external.problems.is_empty() {
         return Err(ApplyRefused::External(external.refusals()));
     }
@@ -631,7 +635,7 @@ async fn sequence(
         Some(
             sa::schema_state(pool, &program.schema)
                 .await
-                .map_err(ApplyRefused::Internal)?,
+                .map_err(|e| ApplyRefused::from_fault(e.class(), e))?,
         )
     };
     let schema = match state {
@@ -1250,7 +1254,7 @@ async fn gate(pool: &Pool, version: &str) -> Result<(), ApplyRefused> {
                 "none of this version's tables exist; apply the program to create them".to_string(),
             )],
         },
-        sa::NotHeld::Unread(e) => ApplyRefused::Internal(e),
+        sa::NotHeld::Unread(e) => ApplyRefused::from_fault(e.class(), e),
     })
 }
 
@@ -1534,7 +1538,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
     } else {
         match sa::schema_state(pool, &program.schema)
             .await
-            .map_err(ApplyRefused::Internal)?
+            .map_err(|e| ApplyRefused::from_fault(e.class(), e))?
         {
             SchemaState::Ghost { serving } => Would::Refuse(ApplyRefused::Ghost { serving }),
             SchemaState::Empty => Would::Create {

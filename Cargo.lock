@@ -1401,6 +1401,7 @@ version = "0.5.1"
 dependencies = [
  "ordo-commandlog",
  "ordo-crypto",
+ "ordo-fault",
  "ordo-plan",
  "ordo-schema",
  "ordo-sema",

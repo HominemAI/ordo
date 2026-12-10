@@ -981,7 +981,7 @@ pub fn reachable(
     entity: &str,
     ids: &[String],
     wanted: &[String],
-) -> Result<ordo_sema::TriggerRows, String> {
+) -> Result<ordo_sema::TriggerRows, ordo_conformance::write::WriteFail> {
     let mut rows = ordo_sema::TriggerRows::default();
     if ids.is_empty() {
         // Every wanted entity resolves to nothing, which lowers to `false`.
@@ -1096,7 +1096,7 @@ pub fn bound_for(
     woken: &Woken,
     ctx: &TriggerContext,
     wanted: &[String],
-) -> Result<ordo_sema::Provenance, String> {
+) -> Result<ordo_sema::Provenance, ordo_conformance::write::WriteFail> {
     match woken {
         Woken::Clock => Ok(ordo_sema::Provenance::Clock),
         Woken::Listener { entity } => Ok(ordo_sema::Provenance::Listener(reachable(

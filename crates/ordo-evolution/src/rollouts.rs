@@ -1889,7 +1889,7 @@ impl<'a> Rollouts<'a> {
                     why: format!("{other:?}"),
                 })
             }
-            Err(e) => return Err(RolloutRefusal::Store(PoolError::db(e))),
+            Err(e) => return Err(RolloutRefusal::Store(ordo_exec::pool_of(&e))),
         }
         Ok((settings, active, off_target, program))
     }
@@ -2470,7 +2470,9 @@ impl<'a> Rollouts<'a> {
     async fn end_check(&self, r: &Rollout) -> Result<Option<String>, RolloutRefusal> {
         let why = match sa::holds(self.pool, self.pool, &r.target).await {
             Ok(()) => return Ok(None),
-            Err(sa::NotHeld::Unread(e)) => return Err(RolloutRefusal::Store(PoolError::db(e))),
+            Err(sa::NotHeld::Unread(e)) => {
+                return Err(RolloutRefusal::Store(ordo_exec::pool_of(&e)))
+            }
             Err(sa::NotHeld::Behind(_))
                 if crate::every_tenant::copied_there(self.pool, &r.target).await =>
             {

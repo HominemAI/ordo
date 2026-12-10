@@ -1,6 +1,6 @@
 {
  "date": "2026-12-10",
- "text": "The federation audit's fixes are merged and proven: PR 196, PR 197 and PR 199, federation e2e 17 passed on bleeding. [[federation-audit-2026-12-08-2-decisions-and]] keeps 3 small queued items: the statement type check, a test for the silent stream, and grants for a pinned space.",
+ "text": "Federation is built and its audit is closed: PR 200 merged, federation e2e 17 passed on bleeding ([[federation-audit-2026-12-08-2-decisions-and]]). Board entries for federation and evolution were brought in line with the code. Started 2026-12-10: rule 9 typed write-path error ([[rule-9-the-database-error-loses]]), a review of the evolution plans, and a plan for service calls past the deployment's own space.",
  "tiles": [
   [
    "4,060",
@@ -53,5 +53,14 @@
    "warn"
   ]
  ],
- "look": []
+ "look": [
+  {
+   "id": "rule-9-the-database-error-loses",
+   "why": "building"
+  },
+  {
+   "id": "federation-audit-2026-12-08-2-decisions-and",
+   "why": "closed"
+  }
+ ]
 }

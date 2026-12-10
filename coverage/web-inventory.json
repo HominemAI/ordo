@@ -111,6 +111,7 @@
     "crates/ordo-deployment-core/src/pause_state.rs",
     "crates/ordo-deployment-core/src/shape.rs",
     "crates/ordo-deployment-core/src/spaces.rs",
+    "crates/ordo-door-client/src/lib.rs",
     "crates/ordo-egress/src/client.rs",
     "crates/ordo-egress/src/deny.rs",
     "crates/ordo-egress/src/dest.rs",

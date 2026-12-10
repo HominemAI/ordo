@@ -540,15 +540,15 @@ async fn the_gate_reads_the_step_before_itself_and_refuses_what_is_wrong_there()
         matches!(
             &e,
             PromotionRefusal::Source {
-                error: ordo_host::step_door::StepDoorError::Door {
-                    error: ordo_door_client::DoorError::Refused {
-                        status: 401 | 403,
-                        ..
-                    },
-                    ..
-                },
+                error: ordo_host::step_door::StepDoorError::Door { error, .. },
                 ..
-            }
+            } if matches!(
+                **error,
+                ordo_door_client::DoorError::Refused {
+                    status: 401 | 403,
+                    ..
+                }
+            )
         ),
         "{e}"
     );

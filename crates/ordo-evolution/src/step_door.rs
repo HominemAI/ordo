@@ -90,7 +90,11 @@ pub enum StepDoorError {
     /// The call failed: the door client's own error, whole. Its case says
     /// what it was (not reached, refused, no such version, an answer that
     /// cannot be read) and whether a retry can help.
-    Door { address: String, error: DoorError },
+    /// Boxed: the refusals that carry it stay small.
+    Door {
+        address: String,
+        error: Box<DoorError>,
+    },
     /// The step before answered something this cannot read: no row, or
     /// a row its caller cannot read.
     Answer { address: String, why: String },
@@ -117,7 +121,7 @@ impl StepDoorError {
     /// The door client's error, when the call itself failed.
     pub fn door_error(&self) -> Option<&DoorError> {
         match self {
-            StepDoorError::Door { error, .. } => Some(error),
+            StepDoorError::Door { error, .. } => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -144,7 +148,7 @@ impl fmt::Display for StepDoorError {
                 "the deployment at {address} answered more than {} MiB",
                 max / (1024 * 1024)
             ),
-            StepDoorError::Door { address, error } => match error {
+            StepDoorError::Door { address, error } => match error.as_ref() {
                 DoorError::Refused {
                     status: status @ (401 | 403),
                     message,
@@ -192,7 +196,7 @@ impl fmt::Display for StepDoorError {
 impl std::error::Error for StepDoorError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            StepDoorError::Door { error, .. } => Some(error),
+            StepDoorError::Door { error, .. } => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -312,7 +316,7 @@ impl StepDoor {
             },
             error => StepDoorError::Door {
                 address: self.address.clone(),
-                error,
+                error: Box::new(error),
             },
         }
     }

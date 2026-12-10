@@ -2800,6 +2800,12 @@ grant provider hominem {
   (`grant_block`).
 - Without `as itself`, the grant is used only on behalf of a person. With
   it, calls carrying no person are allowed too.
+- A consumer calls for a person only after that person has signed in to
+  the consumer themselves (owner, 2026-12-09). Being on its sign-in list is
+  not enough: an admin may add anyone there. Until the person signs in, the
+  identity service refuses the token and records "never signed in to the
+  consumer on this membership". A membership that was ended and made again
+  needs a new sign-in.
 - `grant provider <name>` covers every deployment registered at that
   identity service, on behalf of a person only. `as itself` is refused on
   it (`grant_block`). It needs no `ORDO_CONSUMER_<NAME>_CLIENT`: a

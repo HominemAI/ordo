@@ -174,7 +174,8 @@ pub enum IdentityError {
     KeyRotationRefused { handle: String, why: &'static str },
     /// Federation: the person's token is not one this consumer may
     /// exchange: unknown, expired, foreign, not an ID token, issued to
-    /// another client, or its person is no longer a member. One answer.
+    /// another client, or its person is no longer a member, or has not
+    /// signed in to the consumer themselves. One answer.
     SubjectRefused,
     /// Federation: `audience` is not a live deployment registered here
     /// that the consumer may call. RFC 8693's `invalid_target`.
@@ -544,7 +545,8 @@ impl fmt::Display for IdentityError {
             IdentityError::SubjectRefused => f.write_str(
                 "this subject token does not work: send the person's ID token this service \
                  issued to the calling deployment, before it expires; a person who is no longer \
-                 a member of it signs in again",
+                 a member of it, or who has not signed in to it since becoming one, signs in \
+                 to it again",
             ),
             IdentityError::TargetRefused(why) => write!(f, "this audience is refused: {why}"),
             IdentityError::BadRequest(why) => write!(f, "bad request: {why}"),

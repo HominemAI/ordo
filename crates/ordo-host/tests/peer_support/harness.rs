@@ -29,7 +29,6 @@ use ordo_host::versions::Versions;
 use ordo_host::{FixtureExecutor, IdentityAccess, DEFAULT_SPACE};
 use ordo_identity::clock::Clock;
 use ordo_identity::directory::{Directory, Provisioning};
-use ordo_identity::federation::form_encode;
 use ordo_identity::peer_token;
 use ordo_identity::software_authenticator::{TestAuthenticator, TestKey};
 use ordo_identity::webauthn::b64url_encode;
@@ -43,8 +42,9 @@ use ordo_identity_service::people::{self, Actor};
 use ordo_identity_service::sessions::{self, NewSession, SessionKind};
 use ordo_identity_service::{BootOptions, IdentityConfig, Service};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tower::ServiceExt;
+
+include!("sign_in.rs");
 
 /// When the service's clock starts: the wall clock at the first call, so a
 /// command that reads the real time (`ordo apply --direct`) agrees with the
@@ -59,7 +59,6 @@ fn now0() -> u64 {
     })
 }
 const MASTER: [u8; 32] = [33; 32];
-const VERIFIER: &str = "a-verifier-of-at-least-forty-three-characters-0123456789";
 const HOST: Actor<'static> = Actor {
     id: "unix:test",
     client: "host",
@@ -117,16 +116,6 @@ fn consumer_source(version: &str, ops: &[&str]) -> String {
 
 fn key_of(handle: &str) -> SigningKey {
     peer_token::consumer_key(&MASTER, handle)
-}
-
-fn param(url: &str, name: &str) -> Option<String> {
-    let query = url.split_once('?')?.1;
-    query.split('&').find_map(|kv| {
-        let (k, v) = kv.split_once('=')?;
-        (k == name)
-            .then(|| ordo_identity::federation::percent_decode(v))
-            .flatten()
-    })
 }
 
 // ───────────────────────── the identity service ─────────────────────────
@@ -295,48 +284,9 @@ impl Ids {
     }
 
     /// The ID token `client` holds for the browser `cookie`, through the
-    /// authorization code flow.
+    /// authorization code flow: the person's own sign-in to `client`.
     async fn id_token(&self, client: &str, cookie: &str) -> String {
-        let challenge = b64url_encode(&Sha256::digest(VERIFIER.as_bytes()));
-        let redirect = callback(&self.issuer, client);
-        let query = form_encode(&[
-            ("response_type", "code"),
-            ("client_id", client),
-            ("redirect_uri", &redirect),
-            ("scope", "openid"),
-            ("nonce", "n-1"),
-            ("code_challenge", &challenge),
-            ("code_challenge_method", "S256"),
-        ]);
-        let (_, location, _, _) = self
-            .browser(
-                "GET",
-                &format!("/oidc/authorize?{query}"),
-                Some(cookie),
-                None,
-            )
-            .await;
-        let location = location.expect("a redirect");
-        let code = param(&location, "code").unwrap_or_else(|| panic!("a code: {location}"));
-        let req = Request::builder()
-            .method("POST")
-            .uri("/oidc/token")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(form_encode(&[
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("redirect_uri", &redirect),
-                ("client_id", client),
-                ("code_verifier", VERIFIER),
-            ])))
-            .unwrap();
-        let res = self.svc.router().oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
-        v["id_token"].as_str().unwrap().to_string()
+        sign_in_to(&self.svc, client, &callback(&self.issuer, client), cookie).await
     }
 
     /// The person signed in at `cookie` joins `deployment`.

@@ -8,6 +8,10 @@ went and what to write instead.
 A call made for a person is refused in a space that requires a second sign-in
 step, and in a deleted space (owner, 2026-12-09), until the token can carry
 the person's second step.
+A call made for a person needs that person's own sign-in to the consumer
+(owner, 2026-12-09): the identity service refuses the token until they have
+signed in to it once on their current membership. Built on
+`on-behalf-needs-own-sign-in`.
 
 ## 1 · Words
 

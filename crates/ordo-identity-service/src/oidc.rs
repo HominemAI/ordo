@@ -438,6 +438,11 @@ impl Service {
             tx.commit().await?;
             return Err(IdentityError::GrantRefused);
         }
+        // The person's own sign-in to `client` completes here: the code was
+        // given to their browser session and is spent by the client with
+        // its PKCE verifier. Only this lets `client` later act for them
+        // (`exchange`, owner 2026-12-09); an admin adding them does not.
+        deployments::mark_signed_in(&tx, self.handle(), client, &person, now).await?;
         let scope = text(r, 6);
         let mut claims = json!({
             "iss": self.oidc_issuer(),

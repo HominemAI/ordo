@@ -74,6 +74,8 @@ use ordo_identity_service::{BootOptions, IdentityConfig, Service};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+include!("peer_support/sign_in.rs");
+
 const NOW: u64 = 1_800_000_000;
 const MASTER: [u8; 32] = [44; 32];
 
@@ -333,7 +335,8 @@ impl Ids {
         )
     }
 
-    /// Open sign-up into `deployment`: the person's id at the service.
+    /// Open sign-up into `deployment`, then the person's own sign-in to it:
+    /// their id at the service.
     async fn sign_up(&self, deployment: &str, name: &str, seed: u8) -> String {
         let (s, opts, _) = self
             .browser("/sign-up/begin", json!({ "deployment": deployment }))
@@ -355,7 +358,7 @@ impl Ids {
         else {
             unreachable!()
         };
-        let (s, done, _) = self
+        let (s, done, cookie) = self
             .browser(
                 "/sign-up/finish",
                 json!({
@@ -368,6 +371,12 @@ impl Ids {
             )
             .await;
         assert_eq!(s, StatusCode::OK, "{done}");
+        // Then the sign-in completes, as in a browser: only the person's own
+        // sign-in lets `deployment` act for them.
+        let cookie = cookie.expect("a session cookie");
+        let cookie = cookie.split(';').next().unwrap();
+        let back = format!("{}/{deployment}/auth/callback/ids", self.issuer);
+        sign_in_to(&self.svc, deployment, &back, cookie).await;
         done["person"].as_str().unwrap().to_string()
     }
 }

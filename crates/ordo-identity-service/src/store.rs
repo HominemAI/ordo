@@ -26,6 +26,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (6, MIGRATION_6),
     (7, MIGRATION_7),
     (8, MIGRATION_8),
+    (9, MIGRATION_9),
 ];
 
 /// Open sign-up, per deployment (owner, 2026-11-17). Every deployment
@@ -83,6 +84,15 @@ CREATE TABLE client_assertions (
 const MIGRATION_8: &str = r#"
 ALTER TABLE deployments ADD COLUMN prev_consumer_key text;
 ALTER TABLE deployments ADD COLUMN prev_consumer_key_until bigint;
+"#;
+
+/// When the person themselves last completed a sign-in to the deployment
+/// on this membership ([`crate::oidc`]'s token step). A call made for a
+/// person needs it (owner, 2026-12-09): an admin may add anyone, and only
+/// the person's own sign-in lets the deployment act for them. No backfill:
+/// every membership before this starts unset, and its person signs in once.
+const MIGRATION_9: &str = r#"
+ALTER TABLE deployment_members ADD COLUMN signed_in_at bigint;
 "#;
 
 /// The advisory lock migrations run under, so two services booting at once

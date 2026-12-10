@@ -63,6 +63,8 @@ use ordo_identity_service::{BootOptions, IdentityConfig, Service};
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 
+include!("peer_support/sign_in.rs");
+
 const NOW: u64 = 1_800_000_000;
 const MASTER: [u8; 32] = [45; 32];
 
@@ -206,7 +208,12 @@ impl Ids {
         }
     }
 
-    async fn browser(&self, path: &str, body: Value) -> (axum::http::StatusCode, Value) {
+    /// The status, the body, and the session cookie it sets, if any.
+    async fn browser(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value, Option<String>) {
         let mut req = axum::http::Request::builder()
             .method("POST")
             .uri(path)
@@ -221,19 +228,26 @@ impl Ids {
             ))));
         let res = self.svc.router().oneshot(req).await.unwrap();
         let status = res.status();
+        let cookie = res
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(str::to_string);
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
             .await
             .unwrap();
         (
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            cookie,
         )
     }
 
-    /// Ada signs up through `north` and is made a member of `south`: her id
-    /// at the service.
+    /// Ada signs up through `north`, is made a member of `south`, and signs
+    /// in to both: her id at the service.
     async fn ada(&self) -> String {
-        let (s, opts) = self
+        let (s, opts, _) = self
             .browser("/sign-up/begin", json!({ "deployment": "north" }))
             .await;
         assert_eq!(s, axum::http::StatusCode::OK, "{opts}");
@@ -253,7 +267,7 @@ impl Ids {
         else {
             unreachable!()
         };
-        let (s, done) = self
+        let (s, done, cookie) = self
             .browser(
                 "/sign-up/finish",
                 json!({
@@ -278,6 +292,12 @@ impl Ids {
             )
             .await
             .expect("a member of south");
+        // She signs in to each herself: only that lets it act for her.
+        let cookie = cookie.expect("a session cookie");
+        for handle in ["north", "south"] {
+            let back = format!("{}/{handle}/auth/callback/ids", self.issuer);
+            sign_in_to(&self.svc, handle, &back, &cookie).await;
+        }
         ada
     }
 }

@@ -114,7 +114,7 @@ Start notes v2 and apply it first. Then, once, a deployment owner of
 note_viewer registers its consumer key at the identity service with the door
 op `std.peer.registerKey`, passing their own token for `viewer`
 (`e2e/tests/door`). note_viewer's apply through its door then checks its
-`peer notes` block against notes v2's grant and records its use there.
+`peer notes` block against notes v2's grant. Notes v2 keeps no record of the use.
 
 The pages:
 

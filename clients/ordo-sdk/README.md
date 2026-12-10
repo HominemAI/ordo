@@ -497,7 +497,8 @@ const back = red.withPeerSpace('notes', null);        // the default again
   space they are not in is `peer_refused`, naming the space, the peer and
   the fix.
 - With no token, a call reaches only the default; naming another is
-  refused by name.
+  refused by name. A delegated call (an agent acting for a person) is
+  refused a named space the same way.
 - A name or id the door would refuse throws `TypeError` before the wire.
 - The person's spaces there: list `std.person.tenants` in the `peer` block
   and read it through an external. `examples/note-viewer` does.

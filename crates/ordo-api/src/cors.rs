@@ -559,6 +559,31 @@ mod tests {
         }
     }
 
+    /// A public preflight is made with no credential and no space: a page
+    /// that asks to send `X-Ordo-Peer-Space` (G11), `X-Ordo-Space` or a
+    /// token is not making a public call, so none is allowed on it.
+    #[test]
+    fn the_public_preflight_allows_no_addressing_header_and_no_token() {
+        let allowed: Vec<String> = PUBLIC_HEADERS
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        for h in [
+            crate::router::PEER_SPACE_HEADER,
+            crate::router::SPACE_HEADER,
+            "authorization",
+        ] {
+            assert!(
+                !allowed.iter().any(|a| a == h),
+                "{h} is in PUBLIC_HEADERS"
+            );
+        }
+        // The authenticated list does allow it, so the two lists differ on it.
+        assert!(ALLOW_HEADERS
+            .to_ascii_lowercase()
+            .contains(crate::router::PEER_SPACE_HEADER));
+    }
+
     #[test]
     fn a_non_origin_is_refused() {
         for bad in [

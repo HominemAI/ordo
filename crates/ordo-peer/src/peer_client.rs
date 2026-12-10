@@ -1759,6 +1759,40 @@ mod tests {
         );
     }
 
+    /// Plain `http://` carries the peer token in the clear: refused for a
+    /// host that is not loopback unless `ORDO_PEER_PLAIN_HTTP` is on
+    /// (the refusal itself is first checked in `each_missing_setting_is_named`).
+    #[test]
+    fn plain_http_to_a_peer_that_is_not_loopback_needs_the_setting() {
+        let holder = |url: &str, plain: Option<&str>| {
+            let mut pairs = SERVICE.to_vec();
+            pairs.push(("ORDO_PEER_NOTES_URL", url));
+            pairs.push(("ORDO_PEER_NOTES_SPACE", "notes_home"));
+            if let Some(v) = plain {
+                pairs.push((PLAIN_HTTP_ENV, v));
+            }
+            client(&pairs).holder("notes").map(|h| h.address())
+        };
+        for url in ["http://10.0.0.5:8080", "http://notes.internal:8080"] {
+            let e = holder(url, None).unwrap_err();
+            assert!(e.to_string().starts_with("ORDO_PEER_NOTES_URL is"), "{e}");
+            assert!(e.to_string().contains("in the clear"), "{e}");
+            assert!(e.to_string().contains(PLAIN_HTTP_ENV), "{e}");
+            assert_eq!(e.action(), Action::FixInput);
+            // Only an on switch lifts it.
+            assert!(holder(url, Some("off")).is_err(), "{url}");
+            assert!(holder(url, Some("on")).is_ok(), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "https://notes.example",
+        ] {
+            assert!(holder(url, None).is_ok(), "{url}");
+        }
+    }
+
     #[test]
     fn a_live_stream_is_read_frame_by_frame() {
         let wire = b": hb\n\ndata: {\"rows\":[]}\n\nevent: invalidate\ndata: {}\n\nevent: ver";

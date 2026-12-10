@@ -573,10 +573,7 @@ mod tests {
             crate::router::SPACE_HEADER,
             "authorization",
         ] {
-            assert!(
-                !allowed.iter().any(|a| a == h),
-                "{h} is in PUBLIC_HEADERS"
-            );
+            assert!(!allowed.iter().any(|a| a == h), "{h} is in PUBLIC_HEADERS");
         }
         // The authenticated list does allow it, so the two lists differ on it.
         assert!(ALLOW_HEADERS

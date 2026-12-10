@@ -42,5 +42,9 @@ serde_json = "1"
 # The live subscription to each holder's grant (`peer_watch.rs`).
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
+[dev-dependencies]
+# The silent holder the stream-loss tests dial (`peer_client.rs`).
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
 [lints]
 workspace = true

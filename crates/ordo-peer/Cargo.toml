@@ -26,6 +26,9 @@ ordo-api = { path = "../ordo-api" }
 ordo-blob = { path = "../ordo-blob" }
 ordo-crypto = { path = "../ordo-crypto" }
 ordo-env = { path = "../ordo-env" }
+# The one door client: a holder's door is called through it
+# (`peer_client.rs`), shared with the console, the CLI and the step door.
+ordo-door-client = { path = "../ordo-door-client" }
 # The serving version (`versions`) and the deployment ops' client slot
 # (`deployment_ops`).
 ordo-evolution = { path = "../ordo-evolution" }

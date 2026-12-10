@@ -1111,60 +1111,29 @@ impl PeerClient {
         method: Method,
         params: &Value,
     ) -> Result<Value, PeerClientError> {
-        let mut headers = vec![
-            ("authorization".into(), format!("Bearer {token}")),
-            ("accept".into(), "application/json".into()),
-            (ordo_api::router::SPACE_HEADER.into(), holder.space.clone()),
-        ];
-        let (verb, path, body) = match method {
+        let limits = self.limits()?;
+        let what = format!("peer `{}` at {}", holder.peer, holder.address());
+        let request = match method {
             Method::Read => {
-                let query: Vec<(String, String)> = params
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            match v {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            },
-                        )
-                    })
-                    .collect();
-                let pairs: Vec<(&str, &str)> = query
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                let q = form_encode(&pairs);
-                let path = if q.is_empty() {
-                    format!("{}/op/{op}", holder.url.prefix)
-                } else {
-                    format!("{}/op/{op}?{q}", holder.url.prefix)
-                };
-                ("GET", path, None)
+                ordo_door_client::DoorRequest::get(ordo_door_client::op_path(op, params))
             }
             Method::Write | Method::Delete => {
-                headers.push(("content-type".into(), "application/json".into()));
-                (
+                let mut r = ordo_door_client::DoorRequest::new(
                     ordo_api::router::method_for(method).1,
-                    format!("{}/op/{op}", holder.url.prefix),
-                    Some(params.to_string().into_bytes()),
-                )
+                    format!("/op/{op}"),
+                );
+                r.body = Some(params);
+                r
             }
         };
-        let what = format!("peer `{}` at {}", holder.peer, holder.address());
-        let (status, answer) = send(
-            self.limits(),
-            &holder.url,
-            verb,
-            &path,
-            headers,
-            body,
-            &what,
-        )
-        .await?;
-        answer_of(holder, op, &what, status, &answer)
+        let request = request
+            .bearer(token)
+            .space(&holder.space)
+            .timeout(limits.timeout);
+        door_client(&holder.url, &limits)
+            .send(request)
+            .await
+            .map_err(|e| holder_error(holder, op, &what, &limits, e))
     }
 
     /// What the holder `peer` grants this deployment, and the shape of
@@ -1243,6 +1212,7 @@ impl PeerClient {
             ))
         })?
         .map_err(|e| unreachable(e.to_string()))?;
+        let retry_after = opened.retry_after();
         let mut body = opened.body;
         if opened.status != 200 {
             let mut answer = Vec::new();
@@ -1253,7 +1223,9 @@ impl PeerClient {
                 }
                 answer.extend_from_slice(&chunk);
             }
-            let e = match answer_of(&holder, op, &what, opened.status, &answer) {
+            let read = ordo_door_client::answer(&what, opened.status, retry_after, &answer)
+                .map_err(|e| holder_error(&holder, op, &what, &limits, e));
+            let e = match read {
                 Ok(_) => PeerClientError::Answer {
                     what,
                     why: format!("{} to a live read", opened.status),
@@ -1555,37 +1527,79 @@ fn timeout_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Duration, PeerCl
     }
 }
 
-/// The answer of a call to a holder's door, from its status: the JSON on
-/// 200, else the one error that says what a caller can do.
-fn answer_of(
+/// A holder door's failure, from the one door client's typed error, in the
+/// words and with the action this client has always given it: not reached
+/// or failing (retry), refused (the holder's code and message, kept), or
+/// an answer it cannot read.
+fn holder_error(
     holder: &Holder,
     op: &str,
     what: &str,
-    status: u16,
-    answer: &[u8],
-) -> Result<Value, PeerClientError> {
-    let v: Value = serde_json::from_slice(answer).map_err(|_| PeerClientError::Answer {
-        what: what.to_string(),
-        why: format!("{status} with something that is not JSON"),
-    })?;
-    match status {
-        200 => Ok(v),
-        s if s >= 500 && s != 503 => Err(PeerClientError::Unreachable {
-            what: what.to_string(),
-            cause: format!("it answered {s}: {}", message_of(answer)),
-        }),
-        503 => Err(PeerClientError::Unreachable {
-            what: what.to_string(),
-            cause: format!("it is busy: {}", message_of(answer)),
-        }),
-        s => Err(PeerClientError::HolderRefused {
+    limits: &Limits,
+    e: ordo_door_client::DoorError,
+) -> PeerClientError {
+    use ordo_door_client::DoorError;
+    let unreachable = |cause: String| PeerClientError::Unreachable {
+        what: format!("{what} at {}", holder.url.display()),
+        cause,
+    };
+    match e {
+        DoorError::Refused {
+            status,
+            code,
+            message,
+        }
+        | DoorError::Busy {
+            status: status @ 429,
+            code,
+            message,
+            ..
+        } => PeerClientError::HolderRefused {
             peer: holder.peer.clone(),
             op: op.to_string(),
-            status: s,
-            code: v["error"]["code"].as_str().unwrap_or_default().to_string(),
-            message: message_of(answer),
-        }),
+            status,
+            code,
+            message,
+        },
+        DoorError::Busy { message, .. } => PeerClientError::Unreachable {
+            what: what.to_string(),
+            cause: format!("it is busy: {message}"),
+        },
+        DoorError::Failed {
+            status, message, ..
+        } => PeerClientError::Unreachable {
+            what: what.to_string(),
+            cause: format!("it answered {status}: {message}"),
+        },
+        DoorError::Unreadable { status, .. } => PeerClientError::Answer {
+            what: what.to_string(),
+            why: format!("{status} with something that is not JSON"),
+        },
+        DoorError::TooLarge { .. } => PeerClientError::Answer {
+            what: format!("{what} at {}", holder.url.display()),
+            why: format!(
+                "more than {} bytes. Fix: raise {MAX_ANSWER_BYTES_ENV} on this deployment",
+                limits.max_answer_bytes
+            ),
+        },
+        DoorError::TimedOut { .. } => unreachable(format!(
+            "no answer in {} seconds, the setting {TIMEOUT_ENV}",
+            limits.timeout.as_secs()
+        )),
+        other => unreachable(other.to_string()),
     }
+}
+
+/// The one door client to a holder, reading at most
+/// [`MAX_ANSWER_BYTES_ENV`].
+fn door_client(url: &ServiceUrl, limits: &Limits) -> ordo_door_client::DoorClient {
+    ordo_door_client::DoorClient::new(ordo_door_client::DoorUrl {
+        https: url.https,
+        host: url.host.clone(),
+        port: url.port,
+        prefix: url.prefix.clone(),
+    })
+    .with_max_answer(limits.max_answer_bytes)
 }
 
 /// The end of the first whole server-sent event in `buf`: the frame's

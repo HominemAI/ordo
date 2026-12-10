@@ -1733,6 +1733,7 @@ dependencies = [
  "ordo-api",
  "ordo-blob",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-env",
  "ordo-evolution",
  "ordo-exec",

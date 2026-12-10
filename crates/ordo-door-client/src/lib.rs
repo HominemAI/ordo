@@ -887,6 +887,19 @@ fn shown_text(raw: &[u8]) -> String {
     text.trim().to_string()
 }
 
+/// A door's answer that was read some other way (a live stream that
+/// opened with an error), read as [`DoorClient::send`] reads one: a 2xx
+/// answer's JSON, or the one error its status and envelope say. `url` is
+/// for messages.
+pub fn answer(
+    url: &str,
+    status: u16,
+    retry_after: Option<Duration>,
+    raw: &[u8],
+) -> Result<Value, DoorError> {
+    read_answer(url, status, retry_after, raw, false)
+}
+
 /// A door's answer, read: a 2xx answer's JSON, or the error its status and
 /// its envelope say.
 fn read_answer(

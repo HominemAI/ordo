@@ -1,6 +1,6 @@
 {
  "date": "2026-12-11",
- "text": "PR 202 is merged and proven on bleeding ([[rule-9-the-database-error-loses]]). PR 204, the 'holder' to 'granter' rename, waits for your go. The service-calls plan was decided after 3 Fable passes: 1 list at the granter, seamless pairing by page code at sign-up, 5 asks ([[federation-service-calls-past-own-space]]). 3 evolution refusals wait on you ([[evolution-3-refusals-still-in-place]]).",
+ "text": "PR 204 is merged and proven on bleeding: 'holder' is now 'granter' in code, docs and the glossary ([[federation-ordo-deployments-share-data-through]]). No pull request is open. Evolution ask 2 is put again at size L; the build stopped before any change ([[evolution-3-refusals-still-in-place]]). I recommend keeping the service-calls plan parked ([[federation-service-calls-past-own-space]]).",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,12 @@
  ],
  "look": [
   {
-   "id": "federation-service-calls-past-own-space",
-   "why": "5 asks, plan decided"
-  },
-  {
    "id": "evolution-3-refusals-still-in-place",
    "why": "3 asks"
+  },
+  {
+   "id": "federation-service-calls-past-own-space",
+   "why": "asks 1 and 3"
   }
  ]
 }

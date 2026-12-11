@@ -49,7 +49,7 @@
 {"file": "plan-export.md", "kind": "plan", "what": "Full space export and space deletion."}
 {"file": "plan-external-entities.md", "kind": "plan", "what": "External entities: Ordo apps reading tables another system owns in the same database; ruled 2026-10-01 and 2026-11-15"}
 {"file": "plan-federation-grants.md", "kind": "plan", "what": "Federation through the door: grants between Ordo deployments, design agreed 2026-11-26, build steps G1 to G8"}
-{"file": "plan-federation-service-spaces.md", "kind": "plan", "what": "Plan for service calls (no person) reaching a holder tenant's space: consumers let in per tenant, a stored space link, audit; parked asks 24, 33, 34; nothing built"}
+{"file": "plan-federation-service-spaces.md", "kind": "plan", "what": "Plan, nothing built: how a call with no person reaches a tenant's space at the granter. 1 list at the granter, opt-in grant line, 8 increments"}
 {"file": "plan-first-program.md", "kind": "plan", "what": "The first program: a notes app signed in to with a passkey, its program, page, deployment and measurements (17ae)."}
 {"file": "plan-host-split.md", "kind": "plan", "what": "How ordo-host is split into crates behind interfaces: the mail split's steps, traps, numbers, and the checklist for evolution and auth"}
 {"file": "plan-idempotency.md", "kind": "plan", "what": "Durable idempotency's last window (8q)."}

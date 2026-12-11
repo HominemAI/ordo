@@ -1974,3 +1974,4 @@
 {"seq": 1976, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 3, "at": "2026-12-09T10:21:12Z", "status": "open", "text": "If a dev decides to integrate the applications, there should be no friction. Seamless is expected.", "source": "page", "read": true}
 {"seq": 1977, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 0, "at": "2026-12-09T10:21:16Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 1978, "item": "federation-audit-2026-12-08-2-decisions-and", "ask": 3, "at": "2026-12-09", "status": "decided", "text": "If a dev decides to integrate the applications, there should be no friction. Seamless is expected.", "source": "record", "read": true}
+{"seq": 1979, "item": "federation-ordo-deployments-share-data-through", "ask": 0, "at": "2026-12-10", "status": "decided", "text": "purge this term of \"holder\". [...] Granter and Consumer or Grantee", "source": "record", "read": true}

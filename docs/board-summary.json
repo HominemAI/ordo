@@ -1,6 +1,6 @@
 {
  "date": "2026-12-11",
- "text": "PR 202 is merged: the write path keeps a typed database error, one shared door client serves console, CLI and peer calls, and 3 test fixes landed ([[rule-9-the-database-error-loses]]). PR 204, the 'holder' to 'granter' rename, is green and waits for your go. The service-calls plan is reworked after your answers and has 4 asks ([[federation-service-calls-past-own-space]]). 3 evolution refusals wait on you ([[evolution-3-refusals-still-in-place]]).",
+ "text": "PR 202 is merged and proven on bleeding ([[rule-9-the-database-error-loses]]). PR 204, the 'holder' to 'granter' rename, waits for your go. The service-calls plan was decided after 3 Fable passes: 1 list at the granter, seamless pairing by page code at sign-up, 5 asks ([[federation-service-calls-past-own-space]]). 3 evolution refusals wait on you ([[evolution-3-refusals-still-in-place]]).",
  "tiles": [
   [
    "4,060",
@@ -56,7 +56,7 @@
  "look": [
   {
    "id": "federation-service-calls-past-own-space",
-   "why": "4 asks, reworked"
+   "why": "5 asks, plan decided"
   },
   {
    "id": "evolution-3-refusals-still-in-place",

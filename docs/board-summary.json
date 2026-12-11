@@ -1,6 +1,6 @@
 {
- "date": "2026-12-10",
- "text": "Federation is built and its audit is closed: PR 200 merged, federation e2e 17 passed on bleeding ([[federation-audit-2026-12-08-2-decisions-and]]). Board entries for federation and evolution were brought in line with the code. Started 2026-12-10: rule 9 typed write-path error ([[rule-9-the-database-error-loses]]), a review of the evolution plans, and a plan for service calls past the deployment's own space.",
+ "date": "2026-12-11",
+ "text": "PR 202 is merged: the write path keeps a typed database error, one shared door client serves console, CLI and peer calls, and 3 test fixes landed ([[rule-9-the-database-error-loses]]). PR 204, the 'holder' to 'granter' rename, is green and waits for your go. The service-calls plan is reworked after your answers and has 4 asks ([[federation-service-calls-past-own-space]]). 3 evolution refusals wait on you ([[evolution-3-refusals-still-in-place]]).",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,12 @@
  ],
  "look": [
   {
-   "id": "rule-9-the-database-error-loses",
-   "why": "building"
+   "id": "federation-service-calls-past-own-space",
+   "why": "4 asks, reworked"
   },
   {
-   "id": "federation-audit-2026-12-08-2-decisions-and",
-   "why": "closed"
+   "id": "evolution-3-refusals-still-in-place",
+   "why": "3 asks"
   }
  ]
 }

@@ -13133,8 +13133,8 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       2026-11-19 (PR 28, commit e7266ecd)**. Before `main`: 2 defects,
       board `identity-app-origins-trusted-as-clients` and
       `public-op-named-as-its-external-serves-every-row`.
-      Tying a peer's spaces to the reader's is filed for later, board
-      `peer-spaces-tied`.
+      Tying a peer's spaces to the reader's was closed 2026-12-11 as
+      replaced by G11 (owner, board `peer-spaces-tied`).
       **Note, 2026-12-09:** the shared-database path in the 2 notes above
       (`ORDO_PEER_<NAME>_SCHEMA`, `ordo_exec::peer`, the `reader` grants,
       `peer_entities.rs`, `reader_grants.rs`) was removed in G8 and replaced

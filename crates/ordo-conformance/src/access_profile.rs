@@ -39,7 +39,8 @@ use ordo_commandlog::{
 };
 use serde_json::{json, Value};
 
-use crate::write::{q_ident, sql_str, SpaceAudit, WriteDb, WriteLog, NOT_FOUND};
+use crate::refuse;
+use crate::write::{q_ident, sql_str, SpaceAudit, WriteDb, WriteFail, WriteLog, NOT_FOUND};
 use crate::Fixture;
 
 /// The tenant's own op lines. Created where the tenant's chain is, before
@@ -119,7 +120,7 @@ impl Fixture {
         log: &mut WriteLog,
         cmd: ProfileCommand<'_>,
         actor: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let audited = SpaceAudit {
             inner: db,
             space: self.space().0.clone(),
@@ -139,7 +140,7 @@ impl Fixture {
             ProfileCommand::SetOp { op, roles, groups } => {
                 for g in groups {
                     if self.kind_of(db, g)?.as_deref() != Some("group") {
-                        return Err(format!(
+                        return Err(refuse!(
                             "not_found: `{g}` is not a group in this space. Make one with \
                              std.space.createGroup, or list them with std.space.groups"
                         ));
@@ -150,14 +151,14 @@ impl Fixture {
             ProfileCommand::ResetOp { op } => self.reset_op(db, log, actor, op),
             ProfileCommand::SetMember { member, op, effect } => {
                 if self.kind_of(db, member)?.as_deref() != Some("principal") {
-                    return Err(NOT_FOUND.to_string());
+                    return Err(NOT_FOUND.into());
                 }
                 self.set_member_access(db, log, actor, member, op, effect)
             }
         }
     }
 
-    fn kind_of(&self, db: &dyn WriteDb, id: &str) -> Result<Option<String>, String> {
+    fn kind_of(&self, db: &dyn WriteDb, id: &str) -> Result<Option<String>, WriteFail> {
         let rows = db.rows(&format!(
             "SELECT {k} FROM {} WHERE {sp} AND {} = {} AND {} NOT IN ('left', 'deleted') \
              AND ({k} = 'group' OR {} IS NOT NULL);",
@@ -172,7 +173,11 @@ impl Fixture {
         Ok(rows.first().and_then(|r| r.first().cloned()).flatten())
     }
 
-    fn op_line(&self, db: &dyn WriteDb, op: &str) -> Result<Option<(String, String, i64)>, String> {
+    fn op_line(
+        &self,
+        db: &dyn WriteDb,
+        op: &str,
+    ) -> Result<Option<(String, String, i64)>, WriteFail> {
         let rows = db.rows(&format!(
             "SELECT \"roles\", \"groups\", \"rev\" FROM \"$opaccess\" WHERE {sp} AND \"op\" = {} \
              FOR UPDATE;",
@@ -193,7 +198,7 @@ impl Fixture {
         op: &str,
         roles: &str,
         groups: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let before = self.op_line(db, op)?;
         let rev = before.as_ref().map(|b| b.2 + 1).unwrap_or(1);
         db.rows(&format!(
@@ -220,7 +225,7 @@ impl Fixture {
         log: &mut WriteLog,
         actor: &str,
         op: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let Some((roles, groups, rev)) = self.op_line(db, op)? else {
             // Nothing to reset: the op already follows the template. A
             // no-op records nothing.
@@ -251,7 +256,7 @@ impl Fixture {
         member: &str,
         op: &str,
         effect: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let rows = db.rows(&format!(
             "SELECT \"effect\" FROM \"$memberaccess\" WHERE {sp} AND \"member\" = {} \
              AND \"op\" = {} FOR UPDATE;",
@@ -320,7 +325,7 @@ impl Fixture {
         kind: CommandKind,
         before: Option<Image>,
         after: Option<Image>,
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteFail> {
         let command = Command {
             id: CommandId(format!("cmd_{}", log.mint())),
             space: SpaceId(self.space().0.clone()),

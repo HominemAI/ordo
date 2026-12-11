@@ -1050,7 +1050,7 @@ fn holders(
     entity: &str,
     ids: &[String],
     level: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, ordo_conformance::write::WriteFail> {
     let Some(home) = ordo_schema::routine::acl_home(schema, entity) else {
         return Ok(Vec::new());
     };
@@ -1353,7 +1353,7 @@ impl RunHandler for RoutineRunner {
                         out.get("rows").and_then(|n| n.as_u64());
                 }
                 let Some(group) = log.pending() else {
-                    return Err(NOTHING_CHANGED.to_string());
+                    return Err(ordo_conformance::write::WriteFail::from(NOTHING_CHANGED));
                 };
                 if let Some(n) = &routine.notify {
                     let mut written: Vec<(String, Vec<String>)> = Vec::new();

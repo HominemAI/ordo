@@ -178,12 +178,12 @@ pub async fn clone_in(
         Some(n) if !n.trim().is_empty() => Some(check_tenant_name(n)?),
         _ => None,
     };
-    let source = |error| match error {
-        StepDoorError::TooLarge { max, .. } if max >= 1024 * 1024 => CloneRefusal::TooLarge {
+    let source = |error: StepDoorError| match error.too_large() {
+        Some(max) if max >= 1024 * 1024 => CloneRefusal::TooLarge {
             env: from.name.clone(),
             max_mib: (max / (1024 * 1024)) as u64,
         },
-        error => CloneRefusal::Source {
+        _ => CloneRefusal::Source {
             env: from.name.clone(),
             error,
         },
@@ -409,7 +409,7 @@ async fn land(
     } else {
         match crate::schema_apply::schema_state(&space_pool, &program.schema)
             .await
-            .map_err(CloneRefusal::Data)?
+            .map_err(|e| CloneRefusal::Store(ordo_exec::pool_of(&e)))?
         {
             crate::schema_apply::SchemaState::Matches { .. } => {}
             _ => {

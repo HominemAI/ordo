@@ -408,7 +408,7 @@ impl ProfileOps {
                 &ordo_conformance::Fixture,
                 &dyn WriteDb,
                 &mut ordo_conformance::WriteLog,
-            ) -> Result<Value, String>
+            ) -> Result<Value, ordo_conformance::write::WriteFail>
             + Clone
             + Send
             + 'static,

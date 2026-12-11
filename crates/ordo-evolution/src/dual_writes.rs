@@ -766,7 +766,9 @@ pub async fn read_all(control: &Pool) -> Result<HashMap<String, MoveOverlays>, E
 async fn expanded(target: &Pool, overlay: &Value) -> Result<bool, EvolveRefusal> {
     let live = ordo_exec::migrate::live_shape(target, target.schema())
         .await
-        .map_err(|e| EvolveRefusal::Store(format!("reading the live schema: {e}")))?;
+        .map_err(|e| {
+            EvolveRefusal::Store(ordo_exec::store_fault_in("reading the live schema", e))
+        })?;
     // A move or a merge has expanded once `$renames` records it: its
     // columns alone may be an earlier step's orphans.
     for (entity, from, _) in merges_of(overlay) {
@@ -782,7 +784,11 @@ async fn expanded(target: &Pool, overlay: &Value) -> Result<bool, EvolveRefusal>
         {
             Ok(r) => !r.is_empty(),
             Err(e) if e.is_missing_table() => false,
-            Err(e) => return Err(EvolveRefusal::Store(format!("$renames: {e}"))),
+            Err(e) => {
+                return Err(EvolveRefusal::Store(ordo_exec::store_fault_in(
+                    "$renames", e,
+                )))
+            }
         };
         if !recorded {
             return Ok(false);
@@ -811,7 +817,7 @@ pub async fn raise_fence(target: &Pool, space: &str, epoch: i64) -> Result<(), E
     target
         .rows(ordo_exec::PIN_FENCE_DDL)
         .await
-        .map_err(|e| EvolveRefusal::Store(e.to_string()))?;
+        .map_err(|e| EvolveRefusal::Store(ordo_exec::store_fault(e)))?;
     target
         .rows(&format!(
             "INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {epoch}) \
@@ -820,7 +826,7 @@ pub async fn raise_fence(target: &Pool, space: &str, epoch: i64) -> Result<(), E
             sql_lit(space)
         ))
         .await
-        .map_err(|e| EvolveRefusal::Store(e.to_string()))?;
+        .map_err(|e| EvolveRefusal::Store(ordo_exec::store_fault(e)))?;
     Ok(())
 }
 
@@ -975,7 +981,7 @@ pub async fn run(
         None => rm.open().await?,
     };
     let overlay: Value = serde_json::from_str(&m.overlay)
-        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}")))?;
+        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
     let mut reports = Vec::new();
     if shared && matches!(m.phase, MovePhase::Expanding | MovePhase::Backfilling) {
         // Every space there keeps a fill's column current, whatever version
@@ -1082,7 +1088,7 @@ impl RunMove<'_> {
         };
         let (x, y) = (crate::evolve::compiled(&a)?, crate::evolve::compiled(&b)?);
         let receipt: Value = serde_json::from_str(&plan.receipt)
-            .map_err(|e| EvolveRefusal::Store(format!("the stored receipt: {e}")))?;
+            .map_err(|e| EvolveRefusal::Store(format!("the stored receipt: {e}").into()))?;
         let backfills: Vec<BackfillStep> = receipt["backfills"]
             .as_array()
             .into_iter()
@@ -1643,16 +1649,16 @@ impl RunMove<'_> {
         // the new pin reads them too.
         crate::grant_kills::record_at_switch(cx.control, tenant, &m.from, &m.to, at)
             .await
-            .map_err(EvolveRefusal::Store)?;
+            .map_err(|e| EvolveRefusal::Store(e.into()))?;
         let change = v.switch_dual_move(tenant, actor, at, until).await?;
         raise_fence(target, tenant, change.epoch).await?;
         // Released once the fence names the new pin: a write held under
         // the version before is refused by the fence, and its node writes
         // it again under the new version.
         if let Some(held) = hold {
-            held.commit()
-                .await
-                .map_err(|e| EvolveRefusal::Store(format!("releasing the held writes: {e}")))?;
+            held.commit().await.map_err(|e| {
+                EvolveRefusal::Store(ordo_exec::store_fault_in("releasing the held writes", e))
+            })?;
         }
         cx.take(tenant).await;
         m.phase = MovePhase::Soaking;
@@ -1790,7 +1796,7 @@ pub async fn revert_with(
     }
     let (target, _) = cx.target(tenant, &m.from, &m.to).await?;
     let overlay: Value = serde_json::from_str(&m.overlay)
-        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}")))?;
+        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
     let (fx, fy) = programs(cx.control, &m.from, &m.to).await?;
     let reverses = reverse_fills(&fx, &fy, &overlay);
     let fills = function_fills(&fx, &fy, &overlay);
@@ -1931,7 +1937,7 @@ pub async fn close_with(
         target: &target,
     };
     let overlay: Value = serde_json::from_str(&m.overlay)
-        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}")))?;
+        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
     let (Some(a), Some(b)) = (v.get(&m.from).await?, v.get(&m.to).await?) else {
         return Err(crate::versions::VersionRefusal::UnknownVersion(m.to.clone()).into());
     };
@@ -2697,7 +2703,7 @@ pub(crate) async fn shared_spaces(control: &Pool) -> Result<Vec<(String, String)
     let own: std::collections::BTreeSet<String> = match ordo_exec::spacedb::all(control).await {
         Ok(a) => a.into_iter().map(|(s, _)| s.0).collect(),
         Err(e) if e.is_missing_table() => Default::default(),
-        Err(e) => return Err(EvolveRefusal::Store(e.to_string())),
+        Err(e) => return Err(EvolveRefusal::Store(ordo_exec::store_fault(e))),
     };
     let (pins, _) = Versions::on(control).all_pins().await?;
     Ok(pins

@@ -1368,6 +1368,7 @@ dependencies = [
  "ordo-conformance",
  "ordo-console",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-env",
  "ordo-exec",
  "ordo-gen",
@@ -1400,6 +1401,7 @@ version = "0.5.1"
 dependencies = [
  "ordo-commandlog",
  "ordo-crypto",
+ "ordo-fault",
  "ordo-plan",
  "ordo-schema",
  "ordo-sema",
@@ -1419,6 +1421,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ordo-api",
+ "ordo-door-client",
  "ordo-env",
  "ordo-exec",
  "ordo-fault",
@@ -1482,6 +1485,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordo-door-client"
+version = "0.5.1"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ordo-api",
+ "ordo-fault",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "ordo-egress"
 version = "0.5.1"
 dependencies = [
@@ -1511,10 +1530,10 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "ordo-api",
- "ordo-blob",
  "ordo-commandlog",
  "ordo-conformance",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-env",
  "ordo-exec",
  "ordo-fault",
@@ -1604,6 +1623,7 @@ dependencies = [
  "ordo-conformance",
  "ordo-crypto",
  "ordo-deployment-core",
+ "ordo-door-client",
  "ordo-egress",
  "ordo-env",
  "ordo-evolution",
@@ -1714,6 +1734,7 @@ dependencies = [
  "ordo-api",
  "ordo-blob",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-env",
  "ordo-evolution",
  "ordo-exec",

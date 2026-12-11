@@ -60,6 +60,9 @@ ordo-conformance = { path = "../ordo-conformance" }
 ordo-blob = { path = "../ordo-blob" }
 # `ordo console recover`, the console's lockout failsafe.
 ordo-console = { path = "../ordo-console" }
+# The one door client and its typed error (`src/wire.rs`), shared with the
+# console, the step door and the peer client.
+ordo-door-client = { path = "../ordo-door-client" }
 # `ordo_blob::ByteStream` is a `futures::Stream`, so reading one response
 # body needs the trait. Already in the workspace's tree via `ordo-host`.
 futures = "0.3"

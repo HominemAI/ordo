@@ -278,9 +278,16 @@ impl FixtureExecutor {
     }
 }
 
-/// The tiers below the transport answer with a class-prefixed string
-/// (`"tree_cycle: …"`); the wire inventory is a closed enum. This is the
-/// one place the two meet.
+/// The write protocol's refusals, and the compile and venue failures of a
+/// read, are class-prefixed strings (`"tree_cycle: …"`); the wire inventory
+/// is a closed enum. This is the one place the two meet.
+///
+/// A **database** failure never comes here. It reaches the door as the
+/// pool's typed error, whether a read or a write met it
+/// (`ordo_conformance::write::WriteFail::Store` carries it through the
+/// protocol), and [`exec_failure`] answers it by its variant through
+/// `ordo_exec::pool_refusal` (AGENTS.md rule 9; owner 2026-12-05,
+/// `rule-9-the-database-error-loses`).
 ///
 /// A prefix that names no class — `parse:`, `bind:`, `plan:`, and every
 /// unprefixed message — is `internal` (500) and should be: a *registered*
@@ -299,11 +306,11 @@ impl FixtureExecutor {
 /// spell it the way the inventory spells it. A typo (`tree_cyle:`) or a
 /// missing prefix is a silent demotion to 500, and no compiler will say so.
 ///
-/// The seam is not closed here because closing it means changing the write
-/// protocol's error type from `String` to a typed refusal across ~2,300
-/// lines of `write.rs` — the right fix, and a change that wants the write
-/// path to itself, not a drive-by from the transport crate. Two things
-/// stand in for it in the meantime:
+/// The protocol's error type is `WriteFail` now, so a store error can no
+/// longer be mistaken for a refusal; a refusal's class is still its prefix.
+/// Typing each refusal's class too needs the wire inventory below
+/// `ordo-api`, where the protocol (`ordo-conformance`, the language layer)
+/// can name it. Two things stand in for it meanwhile:
 ///
 /// 1. this function no longer enumerates classes by hand — it asks the
 ///    inventory ([`ordo_api::ErrorCode::from_class`]), so adding a code is
@@ -339,17 +346,24 @@ fn declares_alike(other: Option<&OpSpec>, checked: &OpSpec) -> bool {
     })
 }
 
-/// The executor's failure, in the executor's vocabulary. The database's own
-/// class is read from its type first (`ExecFail::is_busy`, owner ruling
-/// 2026-10-23: one typed error per service); what remains is the write
-/// protocol's `class: message` text, read by [`classify`].
+/// The executor's failure, in the executor's vocabulary. A database
+/// failure is answered by its type (`ordo_exec::pool_refusal`, owner ruling
+/// 2026-10-23: one typed error per service): busy and a moved pin are
+/// `server_busy`. A peer's refusal by its code. What remains is the write
+/// protocol's `class: message` refusal, read by [`classify`].
 pub fn exec_failure(e: ordo_exec::ExecFail) -> ExecError {
-    // A pin that moved twice in one request: nothing was written, and the
-    // same request lands once this node has the newest pin.
-    if e.is_busy() || matches!(e.pool_error(), Some(ordo_exec::PoolError::PinMoved { .. })) {
-        return ExecError::server_busy();
+    if let Some(p) = e.pool_error() {
+        return ordo_exec::pool_refusal(p);
     }
-    classify(e.to_string())
+    match e {
+        ordo_exec::ExecFail::Peer { code, message } => {
+            match ordo_api::ErrorCode::from_class(code).filter(|c| c.executor_raisable()) {
+                Some(c) => ExecError::new(c, message.trim()),
+                None => ExecError::internal(format!("{code}: {message}")),
+            }
+        }
+        other => classify(other.to_string()),
+    }
 }
 
 /// A bind failure of a read that carried a `$refine` with conditions is the
@@ -504,8 +518,8 @@ impl OpExecutor for FixtureExecutor {
                         )
                         .await
                         .map_err(|e| {
-                            if e.is_busy() {
-                                return ExecError::server_busy();
+                            if let Some(p) = e.pool_error() {
+                                return ordo_exec::pool_refusal(p);
                             }
                             let text = e.to_string();
                             refine_bind_refusal(&text, refine.as_ref())

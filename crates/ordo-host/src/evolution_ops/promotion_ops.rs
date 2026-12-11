@@ -338,7 +338,7 @@ pub async fn land(
     }
     let external = crate::external_check::check(pool, &program.schema)
         .await
-        .map_err(|e| PromotionRefusal::Apply(ApplyRefused::Internal(e)))?;
+        .map_err(|e| PromotionRefusal::Apply(ApplyRefused::from_fault(e.class(), e)))?;
     if !external.problems.is_empty() {
         return Err(PromotionRefusal::External(external.refusals()));
     }
@@ -348,19 +348,26 @@ pub async fn land(
     for bytes in to_store.values() {
         crate::functions::store_code(pool, bytes)
             .await
-            .map_err(|e| PromotionRefusal::Apply(ApplyRefused::Internal(e)))?;
+            .map_err(|e| PromotionRefusal::Apply(ApplyRefused::from_fault(e.class(), e)))?;
     }
     crate::versions::Versions::on(pool)
         .ensure()
         .await
-        .map_err(|e| PromotionRefusal::Apply(ApplyRefused::Internal(e.to_string())))?;
+        .map_err(|e| PromotionRefusal::Apply(ApplyRefused::from_fault(e.class(), e)))?;
     // The version's name here, so its record is written before the
     // activation that reads it, and taken back when the apply fails.
     let named = match via {
         Via::Promotion => crate::schema_apply::name_version(pool, &program).await,
         Via::Clone => crate::schema_apply::name_arrival(pool, &program).await,
     }
-    .map_err(|e| PromotionRefusal::Apply(ApplyRefused::Internal(format!("{e:?}"))))?;
+    .map_err(|e| {
+        PromotionRefusal::Apply(match e {
+            crate::schema_apply::NameRefusal::Registry(f) => {
+                ApplyRefused::from_fault(f.class(), format!("Registry({:?})", f.reason()))
+            }
+            other => ApplyRefused::Internal(format!("{other:?}")),
+        })
+    })?;
     pool.rows(DDL).await?;
     let seq = record(
         pool,

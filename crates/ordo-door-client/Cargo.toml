@@ -1,0 +1,36 @@
+[package]
+name = "ordo-door-client"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The one client to an Ordo deployment's door, and its one typed error
+# (AGENTS.md rule 9; owner 2026-12-05, `rule-9-the-database-error-loses`
+# ask 3). The console, the CLI, a deployment's step before (promotion,
+# clones, rehearsals) and a peer holder are all reached through it.
+#
+# Service layer: it speaks the door's wire words from `ordo-api` (the space
+# header). HTTP/1.1 over a plain socket to loopback, or TLS (rustls, TLS 1.2
+# and up, the web PKI roots) anywhere else. All already in the tree: hyper
+# through axum, rustls through `ordo-egress`.
+
+[package.metadata.ordo]
+layer = "service"
+
+[dependencies]
+ordo-api = { path = "../ordo-api" }
+ordo-fault = { path = "../ordo-fault" }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "rt", "time"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+
+[lints]
+workspace = true

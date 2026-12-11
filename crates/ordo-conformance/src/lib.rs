@@ -38,6 +38,7 @@ pub mod golden;
 pub mod membership;
 pub mod routine;
 pub mod write;
+mod write_fail;
 pub use golden::assert_golden;
 pub use membership::{GrantPath, GroupCommand};
 use write::sql_str;

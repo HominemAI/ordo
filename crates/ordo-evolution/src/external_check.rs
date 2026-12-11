@@ -228,7 +228,7 @@ async fn check_one(
     e: &Entity,
     schema: &Schema,
     report: &mut ExternalReport,
-) -> Result<(), String> {
+) -> Result<(), ordo_fault::StoreFault> {
     let Some(src) = &e.external else {
         return Ok(());
     };
@@ -245,7 +245,9 @@ async fn check_one(
     let regenerate = format!(
         "Regenerate it with `ordo introspect --external {table}`, review the change and apply it"
     );
-    let db = |what: &str, err: ordo_exec::PoolError| format!("reading {what} of {table}: {err}");
+    let db = |what: &str, err: ordo_exec::PoolError| {
+        ordo_exec::store_fault_in(&format!("reading {what} of {table}"), err)
+    };
     let Some(live) = migrate::table_columns(pool, &pg, &src.table)
         .await
         .map_err(|err| db("the columns", err))?
@@ -363,8 +365,9 @@ async fn check_one(
 }
 
 /// Compare every external of `schema` with the database `pool` reads, and
-/// list what that database holds that is not Ordo's. Read-only.
-pub async fn check(pool: &Pool, schema: &Schema) -> Result<ExternalReport, String> {
+/// list what that database holds that is not Ordo's. Read-only. A failed
+/// read keeps the pool's class and error.
+pub async fn check(pool: &Pool, schema: &Schema) -> Result<ExternalReport, ordo_fault::StoreFault> {
     let mut report = ExternalReport::default();
     for e in &schema.externals {
         check_one(pool, e, schema, &mut report).await?;
@@ -379,10 +382,13 @@ pub async fn check(pool: &Pool, schema: &Schema) -> Result<ExternalReport, Strin
 /// `public` unless `ORDO_PG_SCHEMA` names another). Another deployment's
 /// schema in the same database is listed: its tables are not this
 /// program's.
-pub async fn present_not_ordos(pool: &Pool, schema: &Schema) -> Result<Vec<String>, String> {
+pub async fn present_not_ordos(
+    pool: &Pool,
+    schema: &Schema,
+) -> Result<Vec<String>, ordo_fault::StoreFault> {
     let (schemas, tables) = migrate::schemas_and_tables(pool)
         .await
-        .map_err(|e| format!("reading what the database holds: {e}"))?;
+        .map_err(|e| ordo_exec::store_fault_in("reading what the database holds", e))?;
     let declared = |s: &str, t: &str| {
         schema.externals.iter().any(|e| {
             e.external
@@ -661,7 +667,7 @@ impl ExternalGate {
     /// each version's hold to what is wrong with them. Returns the lines
     /// now held, each version's once, naming the version when more than
     /// one is served.
-    pub async fn watch_once(&self, pool: &Pool) -> Result<Vec<String>, String> {
+    pub async fn watch_once(&self, pool: &Pool) -> Result<Vec<String>, ordo_fault::StoreFault> {
         let served = (self.served)();
         let many = served.len() > 1;
         let mut holds: HashMap<usize, BTreeMap<String, String>> = HashMap::new();

@@ -28,11 +28,15 @@ pub enum SchemaState {
     Behind(Vec<Change>),
 }
 
-/// Read the state. Read-only.
-pub async fn schema_state(pool: &Pool, schema: &Schema) -> Result<SchemaState, String> {
+/// Read the state. Read-only. A failed read keeps the pool's class and
+/// error (`ordo_exec::store_fault_in`).
+pub async fn schema_state(
+    pool: &Pool,
+    schema: &Schema,
+) -> Result<SchemaState, ordo_fault::StoreFault> {
     let live = migrate::live_shape(pool, pool.schema())
         .await
-        .map_err(|e| format!("reading the live schema: {e}"))?;
+        .map_err(|e| ordo_exec::store_fault_in("reading the live schema", e))?;
     let deployed = deployed_artifact(pool).await;
     let present = schema
         .entities
@@ -72,8 +76,8 @@ pub enum NotHeld {
     /// The database lacks something the version declares.
     Behind(Vec<Change>),
     /// The registry or the database could not be read. Asking again may
-    /// succeed.
-    Unread(String),
+    /// succeed. The store's class and cause are kept.
+    Unread(ordo_fault::StoreFault),
 }
 
 impl std::fmt::Display for NotHeld {
@@ -116,7 +120,13 @@ pub async fn holds(pool: &Pool, registry: &Pool, version: &str) -> Result<(), No
     let stored = crate::versions::Versions::on(registry)
         .get(version)
         .await
-        .map_err(|e| NotHeld::Unread(e.to_string()))?
+        .map_err(|e| {
+            NotHeld::Unread(ordo_fault::StoreFault::caused_by(
+                e.class(),
+                e.to_string(),
+                e,
+            ))
+        })?
         .ok_or_else(|| NotHeld::Unknown(version.to_string()))?;
     let schema = ordo_conformance::Fixture::from_source(&stored.source, "")
         .map_err(|e| NotHeld::Uncompilable(e.to_string()))?

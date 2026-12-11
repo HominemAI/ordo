@@ -35,12 +35,17 @@
 //!
 //! # One error
 //!
-//! Every failure is a [`StepDoorError`], which keeps its cause and says
-//! whether a retry can help and what to do.
+//! Every call goes through the one door client
+//! ([`ordo_door_client::DoorClient`], shared with the console, the CLI
+//! and the peer client; owner 2026-12-05). Every failure is a
+//! [`StepDoorError`]: a bad recorded address, or the door client's typed
+//! [`DoorError`] kept whole with the address, which says whether a retry
+//! can help and what to do.
 
 use std::fmt;
+use std::time::Duration;
 
-use ordo_blob::http::{self, Endpoint, Request};
+use ordo_door_client::{Action, DoorClient, DoorError, DoorRequest, DoorUrl};
 use serde_json::Value;
 
 /// `on` lets a step before's door be plain `http://` to a host that is not
@@ -82,86 +87,133 @@ pub fn plain_http_allowed() -> bool {
 pub enum StepDoorError {
     /// The recorded address is not usable. Record it again.
     Address { address: String, why: String },
-    /// The step before could not be reached, or did not answer in time.
-    /// A retry can help.
-    Unreachable { address: String, cause: String },
-    /// The step before refused the person's token: not signed in there,
-    /// not an admin there, or a token for another deployment.
-    Refused {
+    /// The call failed: the door client's own error, whole. Its case says
+    /// what it was (not reached, refused, no such version, an answer that
+    /// cannot be read) and whether a retry can help.
+    /// Boxed: the refusals that carry it stay small.
+    Door {
         address: String,
-        status: u16,
-        message: String,
+        error: Box<DoorError>,
     },
-    /// The step before has no such version.
-    NoVersion { address: String, message: String },
-    /// The step before answered something this cannot read.
+    /// The step before answered something this cannot read: no row, or
+    /// a row its caller cannot read. Not the door client's: the answer
+    /// came whole and this is the reading of it.
     Answer { address: String, why: String },
-    /// The answer was longer than the most this reads, `max` bytes.
-    TooLarge { address: String, max: usize },
 }
 
 impl StepDoorError {
+    /// What a caller can do: retry, refuse, or fix the address.
+    pub fn action(&self) -> Action {
+        match self {
+            StepDoorError::Address { .. } => Action::FixInput,
+            StepDoorError::Door { error, .. } => error.action(),
+            StepDoorError::Answer { .. } => Action::Refuse,
+        }
+    }
+
     /// Whether the same request could succeed later.
     pub fn retryable(&self) -> bool {
-        matches!(self, StepDoorError::Unreachable { .. })
+        self.action() == Action::Retry
+    }
+
+    /// The most it reads, when the answer ran past it: a limit to raise.
+    pub fn too_large(&self) -> Option<usize> {
+        match self.door_error() {
+            Some(DoorError::TooLarge { max, .. }) => Some(*max),
+            _ => None,
+        }
+    }
+
+    /// The door client's error, when the call itself failed.
+    pub fn door_error(&self) -> Option<&DoorError> {
+        match self {
+            StepDoorError::Door { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
     }
 }
 
 impl fmt::Display for StepDoorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unreachable = |f: &mut fmt::Formatter<'_>, address: &str, cause: &dyn fmt::Display| {
+            write!(
+                f,
+                "the deployment at {address} could not be reached ({cause}). Check it is \
+                 running, then try again"
+            )
+        };
         match self {
             StepDoorError::Address { address, why } => {
                 write!(f, "the address `{address}` {why}")
             }
-            StepDoorError::Unreachable { address, cause } => write!(
-                f,
-                "the deployment at {address} could not be reached ({cause}). Check it is \
-                 running, then try again"
-            ),
-            StepDoorError::Refused {
-                address,
-                status,
-                message,
-            } => write!(
-                f,
-                "the deployment at {address} refused your sign-in ({status}: {message}). \
-                 This reads there as you: sign in to it through the same identity service as \
-                 this deployment (`ordo login`), as an admin of both"
-            ),
-            StepDoorError::NoVersion { address, message } => {
-                write!(
-                    f,
-                    "the deployment at {address} has no such version: {message}"
-                )
-            }
             StepDoorError::Answer { address, why } => {
                 write!(f, "the deployment at {address} answered {why}")
             }
-            StepDoorError::TooLarge { address, max } => write!(
-                f,
-                "the deployment at {address} answered more than {} MiB",
-                max / (1024 * 1024)
-            ),
+
+            StepDoorError::Door { address, error } => match error.as_ref() {
+                DoorError::Refused {
+                    status: status @ (401 | 403),
+                    message,
+                    ..
+                } => write!(
+                    f,
+                    "the deployment at {address} refused your sign-in ({status}: {message}). \
+                     This reads there as you: sign in to it through the same identity service \
+                     as this deployment (`ordo login`), as an admin of both"
+                ),
+                DoorError::Refused {
+                    status: 404,
+                    message,
+                    ..
+                } => write!(
+                    f,
+                    "the deployment at {address} has no such version: {message}"
+                ),
+                DoorError::Refused {
+                    status, message, ..
+                } => write!(
+                    f,
+                    "the deployment at {address} answered {status}: {message}"
+                ),
+                DoorError::Busy {
+                    status, message, ..
+                }
+                | DoorError::Failed {
+                    status, message, ..
+                } => unreachable(f, address, &format!("{status}: {message}")),
+                DoorError::TimedOut { secs, .. } => {
+                    unreachable(f, address, &format!("no answer in {secs} seconds"))
+                }
+                DoorError::Unreachable { cause, .. } => unreachable(f, address, cause),
+                DoorError::Protocol { cause, .. } => unreachable(f, address, cause),
+                DoorError::Unreadable { status, why, .. } => {
+                    write!(f, "the deployment at {address} answered {status} {why}")
+                }
+                DoorError::TooLarge { max, .. } => write!(
+                    f,
+                    "the deployment at {address} answered more than {} MiB",
+                    max / (1024 * 1024)
+                ),
+                other => write!(f, "the deployment at {address}: {other}"),
+            },
         }
     }
 }
 
-impl std::error::Error for StepDoorError {}
+impl std::error::Error for StepDoorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StepDoorError::Door { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// The step before's door, parsed.
 #[derive(Debug, Clone)]
 pub struct StepDoor {
-    endpoint: Endpoint,
+    client: DoorClient,
     address: String,
-}
-
-fn is_loopback(host: &str) -> bool {
-    host == "localhost"
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl StepDoor {
@@ -169,14 +221,15 @@ impl StepDoor {
     /// elsewhere only when `plain_ok` (`ORDO_PROMOTION_PLAIN_HTTP=on`).
     pub fn parse(address: &str, plain_ok: bool) -> Result<StepDoor, StepDoorError> {
         let address = address.trim().trim_end_matches('/').to_string();
-        let endpoint = Endpoint::parse(&address).map_err(|e| StepDoorError::Address {
+        let url = DoorUrl::parse(&address).map_err(|e| StepDoorError::Address {
             address: address.clone(),
             why: format!(
-                "is not usable ({e}). Give it as https://host[:port], where that \
-                 deployment's door answers"
+                "is not usable (it {}). Give it as https://host[:port], where that \
+                 deployment's door answers",
+                e.why()
             ),
         })?;
-        if !endpoint.tls && !plain_ok && !is_loopback(&endpoint.host) {
+        if url.plain_to_remote() && !plain_ok {
             return Err(StepDoorError::Address {
                 address,
                 why: format!(
@@ -186,7 +239,10 @@ impl StepDoor {
                 ),
             });
         }
-        Ok(StepDoor { endpoint, address })
+        Ok(StepDoor {
+            client: DoorClient::new(url),
+            address,
+        })
     }
 
     /// **Read one stored version as the person promoting**:
@@ -198,9 +254,10 @@ impl StepDoor {
         bearer: &str,
         version: &str,
     ) -> Result<Value, StepDoorError> {
-        let path = format!("/op/{}?version={}", VERSION_SOURCE, query_escape(version));
-        let read = self.send("GET", &path, space, bearer, None, MAX_ANSWER_BYTES);
-        self.first_row(read, READ_SECS).await
+        let path =
+            ordo_door_client::op_path(VERSION_SOURCE, &serde_json::json!({ "version": version }));
+        let r = DoorRequest::get(path).bearer(bearer).space(space);
+        self.first_row(r, READ_SECS, MAX_ANSWER_BYTES).await
     }
 
     /// **Ask production for a masked, sealed clone of one tenant**, as the
@@ -215,16 +272,10 @@ impl StepDoor {
         max: usize,
     ) -> Result<Value, StepDoorError> {
         let body = serde_json::json!({ "$space": space, "tenant": tenant, "env": env });
-        let path = format!("/op/{}", CLONE_OUT);
-        let read = self.send(
-            "POST",
-            &path,
-            space,
-            bearer,
-            Some(body.to_string().into_bytes()),
-            max,
-        );
-        self.first_row(read, CLONE_SECS).await
+        let r = DoorRequest::post(format!("/op/{CLONE_OUT}"), &body)
+            .bearer(bearer)
+            .space(space);
+        self.first_row(r, CLONE_SECS, max).await
     }
 
     /// **Read staging's signed rehearsals of one step** as the person
@@ -237,39 +288,26 @@ impl StepDoor {
         from: &str,
         to: &str,
     ) -> Result<Value, StepDoorError> {
-        let path = format!(
-            "/op/{}?from={}&to={}",
-            REHEARSALS,
-            query_escape(from),
-            query_escape(to)
-        );
-        let read = self.send("GET", &path, space, bearer, None, MAX_ANSWER_BYTES);
-        self.first_row(read, READ_SECS).await
+        let path =
+            ordo_door_client::op_path(REHEARSALS, &serde_json::json!({ "from": from, "to": to }));
+        let r = DoorRequest::get(path).bearer(bearer).space(space);
+        self.first_row(r, READ_SECS, MAX_ANSWER_BYTES).await
     }
 
     /// **Whether the step before answers at all**: `GET /health/live`, no
-    /// sign-in. The status when it answers below 500. `Unreachable` when it
-    /// cannot be reached in [`READ_SECS`], or answers 500 or more. Break-glass
-    /// (`crate::rehearsals`, §3.2 item 6) runs only when staging is down.
+    /// sign-in. The status when it answers below 500. An error when it
+    /// cannot be reached in [`READ_SECS`], or answers 500 or more.
+    /// Break-glass (`crate::rehearsals`, §3.2 item 6) runs only when staging
+    /// is down.
     pub async fn live(&self) -> Result<u16, StepDoorError> {
-        let read = self.send("GET", "/health/live", "", "", None, MAX_ANSWER_BYTES);
-        let (status, _) =
-            match tokio::time::timeout(std::time::Duration::from_secs(READ_SECS), read).await {
-                Ok(r) => r?,
-                Err(_) => {
-                    return Err(StepDoorError::Unreachable {
-                        address: self.address.clone(),
-                        cause: format!("no answer in {READ_SECS} seconds"),
-                    })
-                }
-            };
-        if status >= 500 {
-            return Err(StepDoorError::Unreachable {
-                address: self.address.clone(),
-                cause: format!("it answered {status}"),
-            });
+        let r = DoorRequest::get("/health/live").timeout(Duration::from_secs(READ_SECS));
+        match self.client.send(r).await {
+            Ok(_) => Ok(200),
+            Err(e) => match e.status() {
+                Some(status) if status < 500 => Ok(status),
+                _ => Err(self.door(e)),
+            },
         }
-        Ok(status)
     }
 
     /// The address as recorded.
@@ -277,125 +315,35 @@ impl StepDoor {
         &self.address
     }
 
+    fn door(&self, error: DoorError) -> StepDoorError {
+        StepDoorError::Door {
+            address: self.address.clone(),
+            error: Box::new(error),
+        }
+    }
+
     async fn first_row(
         &self,
-        read: impl std::future::Future<Output = Result<(u16, Vec<u8>), StepDoorError>>,
+        r: DoorRequest<'_>,
         secs: u64,
-    ) -> Result<Value, StepDoorError> {
-        let (status, body) =
-            match tokio::time::timeout(std::time::Duration::from_secs(secs), read).await {
-                Ok(r) => r?,
-                Err(_) => {
-                    return Err(StepDoorError::Unreachable {
-                        address: self.address.clone(),
-                        cause: format!("no answer in {secs} seconds"),
-                    })
-                }
-            };
-        let value: Value = serde_json::from_slice(&body).map_err(|_| StepDoorError::Answer {
-            address: self.address.clone(),
-            why: format!("{status} with something that is not JSON"),
-        })?;
-        let message = || {
-            value["error"]["message"]
-                .as_str()
-                .or_else(|| value["message"].as_str())
-                .unwrap_or("no message")
-                .to_string()
-        };
-        match status {
-            200 => value["rows"]
-                .as_array()
-                .and_then(|r| r.first())
-                .cloned()
-                .ok_or_else(|| StepDoorError::Answer {
-                    address: self.address.clone(),
-                    why: "no row".to_string(),
-                }),
-            401 | 403 => Err(StepDoorError::Refused {
-                address: self.address.clone(),
-                status,
-                message: message(),
-            }),
-            404 => Err(StepDoorError::NoVersion {
-                address: self.address.clone(),
-                message: message(),
-            }),
-            s if s >= 500 => Err(StepDoorError::Unreachable {
-                address: self.address.clone(),
-                cause: format!("{s}: {}", message()),
-            }),
-            s => Err(StepDoorError::Answer {
-                address: self.address.clone(),
-                why: format!("{s}: {}", message()),
-            }),
-        }
-    }
-
-    async fn send(
-        &self,
-        method: &'static str,
-        path: &str,
-        space: &str,
-        bearer: &str,
-        body: Option<Vec<u8>>,
         max: usize,
-    ) -> Result<(u16, Vec<u8>), StepDoorError> {
-        use futures::StreamExt;
-        let unreachable = |cause: String| StepDoorError::Unreachable {
-            address: self.address.clone(),
-            cause,
-        };
-        let mut headers = vec![
-            ("authorization".into(), format!("Bearer {bearer}")),
-            ("accept".into(), "application/json".into()),
-            (ordo_api::router::SPACE_HEADER.into(), space.to_string()),
-        ];
-        let body = body.map(|bytes| {
-            headers.push(("content-type".into(), "application/json".into()));
-            let len = bytes.len() as u64;
-            let stream: ordo_blob::ByteStream =
-                Box::pin(futures::stream::once(async move { Ok(bytes) }));
-            (len, stream)
-        });
-        let response = http::send(
-            &self.endpoint,
-            Request {
-                method,
-                path: path.to_string(),
-                headers,
-                body,
-            },
-        )
-        .await
-        .map_err(|e| unreachable(e.to_string()))?;
-        let status = response.status;
-        let mut out = Vec::new();
-        let mut stream = response.body;
-        while let Some(chunk) = stream.next().await {
-            out.extend_from_slice(&chunk.map_err(|e| unreachable(e.to_string()))?);
-            if out.len() > max {
-                return Err(StepDoorError::TooLarge {
-                    address: self.address.clone(),
-                    max,
-                });
-            }
-        }
-        Ok((status, out))
+    ) -> Result<Value, StepDoorError> {
+        let answer = self
+            .client
+            .clone()
+            .with_max_answer(max)
+            .send(r.timeout(Duration::from_secs(secs)))
+            .await
+            .map_err(|e| self.door(e))?;
+        answer["rows"]
+            .as_array()
+            .and_then(|r| r.first())
+            .cloned()
+            .ok_or_else(|| StepDoorError::Answer {
+                address: self.address.clone(),
+                why: "no row".to_string(),
+            })
     }
-}
-
-/// Percent-encode a query value: everything but unreserved characters.
-fn query_escape(v: &str) -> String {
-    let mut out = String::new();
-    for b in v.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -416,8 +364,37 @@ mod tests {
     }
 
     #[test]
-    fn a_query_value_is_escaped() {
-        assert_eq!(query_escape("#4"), "%234");
-        assert_eq!(query_escape("0.1.0"), "0.1.0");
+    fn a_failure_keeps_the_door_error_and_says_what_to_do() {
+        let door = StepDoor::parse("https://staging.example.com", false).unwrap();
+        let e = door.door(DoorError::Refused {
+            status: 403,
+            code: "access_denied".into(),
+            message: "not an admin".into(),
+        });
+        assert!(!e.retryable());
+        assert_eq!(
+            e.door_error().and_then(|d| d.door_code()),
+            Some("access_denied")
+        );
+        assert!(
+            e.to_string()
+                .contains("refused your sign-in (403: not an admin)"),
+            "{e}"
+        );
+        let e = door.door(DoorError::Busy {
+            status: 503,
+            retry_after: Some(Duration::from_secs(3)),
+            code: "server_busy".into(),
+            message: "busy".into(),
+        });
+        assert!(e.retryable());
+        assert_eq!(
+            e.door_error().and_then(DoorError::retry_after),
+            Some(Duration::from_secs(3))
+        );
+        assert!(
+            e.to_string().contains("could not be reached (503: busy)"),
+            "{e}"
+        );
     }
 }

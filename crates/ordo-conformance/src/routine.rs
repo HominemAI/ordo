@@ -37,7 +37,8 @@ use ordo_syntax::ast::{Condition, Expr, Ident};
 use ordo_syntax::decl::{OpBody, OpDecl, OpFlags, RoutineDecl, ScalarTy, WriteStmt};
 use serde_json::{json, Value};
 
-use crate::write::{WriteDb, WriteLog};
+use crate::refuse;
+use crate::write::{WriteDb, WriteFail, WriteLog};
 use crate::Fixture;
 
 /// The rows a change-woken run may touch, per entity. `None` is "guards
@@ -64,7 +65,7 @@ impl Fixture {
         rows: &RoutineRows,
         now: u64,
         each_max: usize,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         if routine.each.is_some() {
             return self.run_each_on(db, log, routine, actor, rows, now, each_max);
         }
@@ -109,7 +110,7 @@ impl Fixture {
         rows: &RoutineRows,
         now: u64,
         each_max: usize,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let pl = routine.each.as_ref().expect("an each routine");
         let (y, m, d, _, _, _) = civil(now);
         let params = routine_params(routine, now);
@@ -136,9 +137,10 @@ impl Fixture {
         }
         let plan = ordo_plan::plan(&q, &self.plan_space()).map_err(|e| format!("plan: {e}"))?;
         if !plan.params.is_empty() {
-            return Err(format!(
+            return Err(refuse!(
                 "routine `{}`: unbound parameters remain: {:?}",
-                routine.name.name, plan.params
+                routine.name.name,
+                plan.params
             ));
         }
         let mut cells = db.rows(&plan.sql)?;
@@ -206,7 +208,7 @@ impl Fixture {
         scope: &std::collections::BTreeMap<String, String>,
         outputs: &[(String, ScalarTy)],
         row: &[Option<String>],
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Value>, WriteFail> {
         let names: Vec<String> = outputs.iter().map(|(n, _)| n.clone()).collect();
         let name = routine.name.name.clone();
         let stmts = ordo_schema::routine::rewrite_emission(routine, &mut |rn| {

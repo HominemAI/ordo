@@ -762,7 +762,7 @@ pub async fn rehearse(
     let lock = match crate::change_lock::ChangeLock::take(pool).await {
         Ok(Some(l)) => l,
         Ok(None) => return Err(EvolveRefusal::Busy.into()),
-        Err(e) => return Err(EvolveRefusal::Store(e.to_string()).into()),
+        Err(e) => return Err(EvolveRefusal::Store(ordo_exec::store_fault(e)).into()),
     };
     let mut ran = Vec::new();
     for space in &spaces {
@@ -1414,7 +1414,7 @@ pub async fn broken_glass(pool: &Pool, now: u64) -> Result<Vec<Value>, PoolError
 pub async fn require_rehearsed(pool: &Pool, plan: &StoredPlan) -> Result<(), EvolveRefusal> {
     let required = staging_before(pool).await.map_err(|e| match e {
         RehearsalRefusal::Store(e) => EvolveRefusal::from(e),
-        other => EvolveRefusal::Store(other.to_string()),
+        other => EvolveRefusal::Store(other.to_string().into()),
     })?;
     if required.is_none() {
         return Ok(());

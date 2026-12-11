@@ -169,6 +169,7 @@ pub fn sign_challenge(key: &SigningKey, challenge: &str) -> Result<String, Conso
     let bytes = b64url_decode(challenge).map_err(|_| {
         ConsoleError::Door(DoorError::Failed {
             status: 200,
+            code: String::new(),
             message: "the door's challenge is not base64url".into(),
         })
     })?;
@@ -184,6 +185,7 @@ fn text(v: &Value, field: &str) -> Result<String, ConsoleError> {
         .ok_or_else(|| {
             ConsoleError::Door(DoorError::Failed {
                 status: 200,
+                code: String::new(),
                 message: format!("the door's answer has no `{field}`"),
             })
         })
@@ -636,6 +638,7 @@ impl DoorLink {
             .ok_or_else(|| {
                 ConsoleError::Door(DoorError::Failed {
                     status: 200,
+                    code: String::new(),
                     message: format!("{ADD} answered no key id"),
                 })
             })?

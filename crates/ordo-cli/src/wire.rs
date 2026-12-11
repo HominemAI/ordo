@@ -32,8 +32,8 @@
 //!
 //! `--host`, or `ORDO_HOST`. There is no default: with neither, a command
 //! that needs a host refuses and names both. A **bare host gets `https`**, and that is a deliberate
-//! departure from `ordo_blob::http::Endpoint::parse`, whose own doc refuses
-//! a schemeless endpoint rather than defaulting it. The two are answering
+//! departure from the blob store's endpoint parser and the shared door
+//! client's `DoorUrl::parse`, which refuse a schemeless endpoint rather than defaulting it. The two are answering
 //! different questions and the difference is who typed the string:
 //!
 //! - A blob endpoint is *configuration*, set once by whoever stood the
@@ -51,21 +51,19 @@
 //! serves plaintext on `ORDO_DEV_ADDR` (default `127.0.0.1:4000`) and has
 //! no certificate, so there is nothing to default to.
 //!
-//! # The HTTP client, and why there is no new dependency
+//! # The HTTP client
 //!
-//! None was added. The workspace already owns a minimal HTTP/1.1 client
-//! over `tokio-rustls` — `ordo_blob::http`, hand-rolled for the S3 surface
-//! — and this is its second caller. The alternatives were all worse in the
-//! same direction: `reqwest` brings connection pooling, redirect following,
-//! cookie jars, proxy discovery and a middleware stack into the `ordo`
-//! binary and into three Docker images, for one POST; `hyper` plus
-//! `hyper-util`, `http-body-util` and `hyper-rustls` is three new manifest
-//! entries to send one request on a connection that is closed immediately
-//! afterwards. `plan-ci-images.md` §1.5 asks that any TLS added be rustls,
-//! and this is rustls because `ordo_blob::http` already is.
+//! The one door client, `ordo_door_client::DoorClient`, shared with the
+//! console, the step door and the peer client (AGENTS.md rule 9; owner
+//! 2026-12-05). Every failure is its typed `DoorError`, rendered for a
+//! person in one place here ([`door_failure`]). One connection per
+//! request, no redirects, no HTTP/2, no decompression, rustls for TLS.
 //!
-//! What it does not do is stated there rather than here: one connection per
-//! request, no redirects, no HTTP/2, no decompression.
+//! A call has **no time limit** unless one is set, as before the shared
+//! client: an apply or an import takes as long as it takes. `--door-timeout-secs
+//! <n>` ([`DOOR_TIMEOUT_FLAG`]), or `ORDO_DOOR_TIMEOUT_SECS`, bounds each
+//! call on any command that takes `--host`; a call past it says which
+//! setting moves it. The answer read is capped at 4 MiB.
 //!
 //! # The token
 //!
@@ -112,7 +110,9 @@
 //! put a string in a command line that does not reach the audit record it
 //! looks like it is writing.
 
-use ordo_blob::http::{self, Endpoint, Request};
+use std::time::Duration;
+
+use ordo_door_client::{DoorClient, DoorError, DoorRequest, DoorUrl};
 use serde_json::{json, Value};
 
 use crate::operator::{Flags, Outcome};
@@ -130,16 +130,49 @@ pub const TOKEN_ENV: &str = "ORDO_TOKEN";
 /// The space the op is bound to, when `--space` is not given.
 pub const SPACE_ENV: &str = "ORDO_SPACE";
 
-/// Where the deployment is.
+/// The flag that bounds each call to the door, in whole seconds from 1.
+/// Unset, with [`DOOR_TIMEOUT_ENV`] unset too, a call has no bound: an
+/// apply waits for another apply's lock and runs its schema changes, and an
+/// import loads a whole bundle, and neither has a length this tool can know.
+pub const DOOR_TIMEOUT_FLAG: &str = "--door-timeout-secs";
+/// The environment form of [`DOOR_TIMEOUT_FLAG`].
+pub const DOOR_TIMEOUT_ENV: &str = "ORDO_DOOR_TIMEOUT_SECS";
+
+/// The bound on each door call: the flag, then the environment, else none.
+fn door_timeout_from(flag: Option<&str>, env: Option<String>) -> Result<Option<Duration>, String> {
+    let (raw, from) = match flag {
+        Some(v) => (v.to_string(), DOOR_TIMEOUT_FLAG),
+        None => match env.filter(|v| !v.trim().is_empty()) {
+            Some(v) => (v, DOOR_TIMEOUT_ENV),
+            None => return Ok(None),
+        },
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs >= 1 => Ok(Some(Duration::from_secs(secs))),
+        _ => Err(format!(
+            "{from} `{raw}` is not a whole number of seconds from 1; leave it and \
+             {} unset for no limit",
+            if from == DOOR_TIMEOUT_FLAG {
+                DOOR_TIMEOUT_ENV
+            } else {
+                DOOR_TIMEOUT_FLAG
+            }
+        )),
+    }
+}
+
+/// Where the deployment is, and how long a call to it may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
-    pub endpoint: Endpoint,
+    pub url: DoorUrl,
+    /// [`DOOR_TIMEOUT_FLAG`]; `None` is no bound.
+    pub timeout: Option<Duration>,
 }
 
 impl Host {
     /// `https://h[:p]`, `http://h[:p]`, or a bare `h[:p]`, which gets
-    /// `https`. See the module doc for why a bare host defaults here and is
-    /// refused in `ordo_blob`.
+    /// `https`. See the module doc for why a bare host defaults here. A
+    /// path is refused: the op path is the client's.
     pub fn parse(s: &str) -> Result<Host, String> {
         let s = s.trim();
         let with_scheme = if s.contains("://") {
@@ -147,15 +180,61 @@ impl Host {
         } else {
             format!("https://{s}")
         };
-        Endpoint::parse(&with_scheme)
-            .map(|endpoint| Host { endpoint })
-            .map_err(|e| format!("--host: {e}"))
+        let url = DoorUrl::parse(&with_scheme).map_err(|e| format!("--host: {e}"))?;
+        if !url.prefix.is_empty() {
+            return Err(format!(
+                "--host: `{with_scheme}` has a path; give the host and an optional port \
+                 alone, as the op path is the client's"
+            ));
+        }
+        Ok(Host { url, timeout: None })
     }
 
     pub fn url(&self, path: &str) -> String {
-        let scheme = if self.endpoint.tls { "https" } else { "http" };
-        format!("{scheme}://{}{path}", self.endpoint.authority())
+        self.url.url(path)
     }
+
+    /// The one door client, to this host.
+    pub fn client(&self) -> DoorClient {
+        DoorClient::new(self.url.clone())
+    }
+
+    /// A request to this host, bounded by [`DOOR_TIMEOUT_FLAG`] or not.
+    fn request<'a>(&self, r: DoorRequest<'a>) -> DoorRequest<'a> {
+        r.timeout_or_none(self.timeout)
+    }
+}
+
+/// What kept a call from being answered, as a person reads it. A call that
+/// ran past its bound names the setting that moves the bound.
+pub(crate) fn not_answered(e: &DoorError) -> String {
+    match e {
+        DoorError::TimedOut { .. } => format!(
+            "{e}; wait longer with {DOOR_TIMEOUT_FLAG} <n> or {DOOR_TIMEOUT_ENV}, or unset \
+             both for no limit"
+        ),
+        _ => e.to_string(),
+    }
+}
+
+/// A failed door call, as a person reads it: the door's own refusal as its
+/// class and message (with what to run next, when a person fixes it
+/// alone), or what kept the call from being answered.
+pub(crate) fn door_failure(e: &DoorError) -> Outcome {
+    let Some(status) = e.status().filter(|_| e.answered()) else {
+        return Outcome::failed(format!("REFUSED  {}\n", not_answered(e)));
+    };
+    let message = e.door_message().unwrap_or("");
+    Outcome::failed(match e.door_code() {
+        Some(code) => {
+            let mut out = format!("REFUSED  [{code}] {message}\n");
+            if let Some(next) = door_next(code) {
+                out.push_str(&format!("         next: {next}\n"));
+            }
+            out
+        }
+        None => format!("REFUSED  {status}: {message}\n"),
+    })
 }
 
 /// Did this invocation ask for the door?
@@ -173,10 +252,18 @@ pub fn requested(flags: &Flags) -> Option<Result<Host, String>> {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
         })?;
-    if raw.trim().is_empty() {
-        return Some(Host::parse(DEFAULT_HOST));
-    }
-    Some(Host::parse(&raw))
+    let raw = if raw.trim().is_empty() {
+        DEFAULT_HOST.to_string()
+    } else {
+        raw
+    };
+    Some(Host::parse(&raw).and_then(|mut host| {
+        host.timeout = door_timeout_from(
+            flags.named_value(DOOR_TIMEOUT_FLAG),
+            std::env::var(DOOR_TIMEOUT_ENV).ok(),
+        )?;
+        Ok(host)
+    }))
 }
 
 /// The bearer token, or the refusal that says how to get one.
@@ -283,42 +370,33 @@ pub async fn apply_over_the_wire(
     if let Some(commit) = &provenance.git_commit {
         body["gitCommit"] = Value::String(commit.clone());
     }
-    let body = body.to_string();
 
-    let (status, value) = match post_touching(
+    let value = match post_touching(
         host,
         &format!("/op/{}", ordo_host::apply_op::APPLY),
         flags,
         &token,
         &space,
-        body,
+        &body,
         // `std.deployment.apply` does not require the header, and this does
         // not start sending one: an apply is idempotent by its own content
         // (the artifact is stored under its version hash and activation is
         // a re-point), so a key would add a replay cache to a path that
         // already converges, and changing that is not this increment's.
         None,
+        "",
     )
     .await
     {
         Ok(v) => v,
-        Err(e) => {
-            return Outcome::failed(format!(
-                "REFUSED  {}: {e}\n",
-                host.url(&format!("/op/{}", ordo_host::apply_op::APPLY))
-            ))
-        }
+        Err(o) => return o,
     };
-
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
 
     let row = match value["rows"].as_array().and_then(|r| r.first()) {
         Some(row) => row,
         None => {
             return Outcome::failed(format!(
-                "REFUSED  the deployment answered {status} with no result row: {value}\n"
+                "REFUSED  the deployment answered with no result row: {value}\n"
             ))
         }
     };
@@ -333,18 +411,22 @@ pub async fn apply_over_the_wire(
                     // A door that has no `/health/deploy` (one built before it,
                     // or a test door without it) cannot say when it serves the
                     // version, so there is nothing to wait on.
-                    if let Ok((404, _)) = get(host, &ask).await {
-                        return Outcome::ok(
+                    if let Err(e) = get(host, &ask).await {
+                        if e.status() == Some(404) {
+                            return Outcome::ok(
                             out + "waited   not at all: this door has no /health/deploy, so it cannot say when it serves the version\n",
                         );
+                        }
                     }
                     match crate::deploy_wait::until_served(&version, limit, || {
                         let ask = ask.clone();
                         async move {
-                            let (status, body) = get(host, &ask).await?;
-                            if status >= 400 {
-                                return Err(format!("{} answered {status}", host.url(&ask)));
-                            }
+                            let body = get(host, &ask).await.map_err(|e| match e.status() {
+                                Some(status) if e.answered() => {
+                                    format!("{} answered {status}", host.url(&ask))
+                                }
+                                _ => not_answered(&e),
+                            })?;
                             Ok(crate::deploy_wait::seen_from_status(&body))
                         }
                     })
@@ -362,55 +444,10 @@ pub async fn apply_over_the_wire(
 }
 
 /// A plain GET with no credential, for `/health/deploy`.
-async fn get(host: &Host, path: &str) -> Result<(u16, Value), String> {
-    use futures::StreamExt;
-
-    let response = http::send(
-        &host.endpoint,
-        Request {
-            method: "GET",
-            path: path.to_string(),
-            headers: vec![("accept".into(), "application/json".into())],
-            body: None,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let status = response.status;
-    let mut out = Vec::new();
-    let mut stream = response.body;
-    while let Some(chunk) = stream.next().await {
-        out.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-    }
-    let value = serde_json::from_slice(&out).unwrap_or(Value::Null);
-    Ok((status, value))
-}
-
-/// The door's uniform refusal envelope, rendered as the class and the
-/// message it carries.
-///
-/// Shared by every op this module calls over the wire, because the
-/// envelope is the router's, not the op's: `{error: {code, message}}` for
-/// whichever op refused. The class is the SAME word the op's own error
-/// type prints on the direct path where one exists (`ApplyRefused`'s
-/// `Display`/`code()` for `apply`; `tenant_ops::refusal_to_error`'s message
-/// for `space create`, which has no direct path to agree with, only its
-/// own words). A refusal the client cannot read is printed whole rather
-/// than summarised, because a summary of something unrecognised is a
-/// guess.
-fn door_refusal(status: u16, value: &Value) -> Outcome {
-    let code = value["error"]["code"].as_str();
-    let message = value["error"]["message"].as_str();
-    Outcome::failed(match (code, message) {
-        (Some(code), Some(message)) => {
-            let mut out = format!("REFUSED  [{code}] {message}\n");
-            if let Some(next) = door_next(code) {
-                out.push_str(&format!("         next: {next}\n"));
-            }
-            out
-        }
-        _ => format!("REFUSED  {status}: {value}\n"),
-    })
+async fn get(host: &Host, path: &str) -> Result<Value, DoorError> {
+    host.client()
+        .send(host.request(DoorRequest::get(path)))
+        .await
 }
 
 /// What to do about a door refusal, for the classes a person signed in
@@ -487,8 +524,7 @@ pub async fn create_space_over_the_wire(flags: &Flags) -> Outcome {
         "$space": space,
         "name": name,
         "owner": owner,
-    })
-    .to_string();
+    });
 
     // **`std.space.create` requires an `Idempotency-Key`** (`bootstrap.md`
     // §2 item 44), because its effect reaches outside the database it writes
@@ -515,32 +551,36 @@ pub async fn create_space_over_the_wire(flags: &Flags) -> Outcome {
     };
 
     let op_path = format!("/op/{}", ordo_host::tenant_ops::CREATE);
-    let (status, value) =
-        match post_touching(&host, &op_path, flags, &token, &space, body, Some(&key)).await {
-            Ok(v) => v,
-            // **The key is printed on the failure**, which is the case it is for.
-            // A transport error leaves an operator unable to tell "the door never
-            // saw it" from "the door built a tenant and the answer was lost", and
-            // those need opposite next steps. Re-running with this key settles it
-            // without risking a second tenant.
-            Err(e) => {
-                return Outcome::failed(format!(
-                    "REFUSED  {}: {e}\n         re-run with --idempotency-key {key} to \
-                 learn whether this one landed, rather than building a second tenant\n",
-                    host.url(&op_path)
-                ))
-            }
-        };
-
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
+    // **The key is printed on the failure**, which is the case it is for.
+    // A transport error leaves an operator unable to tell "the door never
+    // saw it" from "the door built a tenant and the answer was lost", and
+    // those need opposite next steps. Re-running with this key settles it
+    // without risking a second tenant.
+    let unanswered = format!(
+        "re-run with --idempotency-key {key} to learn whether this one landed, rather \
+         than building a second tenant"
+    );
+    let value = match post_touching(
+        &host,
+        &op_path,
+        flags,
+        &token,
+        &space,
+        &body,
+        Some(&key),
+        &unanswered,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
 
     let row = match value["rows"].as_array().and_then(|r| r.first()) {
         Some(row) => row,
         None => {
             return Outcome::failed(format!(
-                "REFUSED  the deployment answered {status} with no result row: {value}\n"
+                "REFUSED  the deployment answered with no result row: {value}\n"
             ))
         }
     };
@@ -577,72 +617,33 @@ fn render_created(row: &Value) -> Outcome {
     Outcome::ok(out)
 }
 
-/// One POST, one connection, the body read whole.
-///
-/// The body is collected rather than streamed because it is one result row.
-/// **Bounded**, at a megabyte: a deployment that answers an apply with more
-/// than that is not answering this call, and reading an unbounded body into
-/// memory on an operator's laptop because the far end is confused is how a
-/// CLI becomes the incident.
-/// `idempotency` is `Some` for an op that requires the header
-/// (`OpSpec::requires_idempotency_key` — `std.space.create` is the only one)
-/// and for any caller that wants a retry to replay rather than repeat.
 /// `GET path` with the bearer token, the answer read as JSON. Used by
 /// `ordo triggers`, which asks a running deployment what it serves.
-pub(crate) async fn get_json(host: &Host, path: &str, token: &str) -> Result<(u16, Value), String> {
-    get_json_in(host, path, token, None).await
+pub(crate) async fn get_json(host: &Host, path: &str, token: &str) -> Result<Value, DoorError> {
+    host.client()
+        .send(host.request(DoorRequest::get(path).bearer(token)))
+        .await
 }
 
-/// [`get_json`], bound to `space` when one is given: a read op through the
-/// door, which a read answers only as a `GET`.
-async fn get_json_in(
-    host: &Host,
-    path: &str,
-    token: &str,
-    space: Option<&str>,
-) -> Result<(u16, Value), String> {
-    use futures::StreamExt;
-
-    let mut headers = vec![
-        ("authorization".into(), format!("Bearer {token}")),
-        ("accept".into(), "application/json".into()),
-    ];
-    if let Some(space) = space {
-        headers.push((ordo_api::router::SPACE_HEADER.into(), space.to_string()));
-    }
-    let response = http::send(
-        &host.endpoint,
-        Request {
-            method: "GET",
-            path: path.to_string(),
-            headers,
-            body: None,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let status = response.status;
-    let mut out = Vec::new();
-    let mut stream = response.body;
-    while let Some(chunk) = stream.next().await {
-        out.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-        if out.len() > 1024 * 1024 {
-            return Err("the deployment's answer ran past a megabyte".into());
-        }
-    }
-    let value: Value = serde_json::from_slice(&out).map_err(|e| {
-        format!(
-            "the deployment answered {status} with something that is not JSON ({e}): {}",
-            String::from_utf8_lossy(&out[..out.len().min(512)])
-        )
-    })?;
-    Ok((status, value))
+/// A read op through the door, bound to `space`: a read answers only as a
+/// `GET`. A failure is rendered for a person ([`door_failure`]).
+async fn get_json_in(host: &Host, path: &str, token: &str, space: &str) -> Result<Value, Outcome> {
+    host.client()
+        .send(host.request(DoorRequest::get(path).bearer(token).space(space)))
+        .await
+        .map_err(|e| door_failure(&e))
 }
 
-/// [`post`], and on `presence_required` at a terminal with a session
-/// token, the `--touch` flow and the same call once more
+/// One `POST` through the door, and on `presence_required` at a terminal
+/// with a session token, the `--touch` flow and the same call once more
 /// ([`crate::signin::touch_if_interactive`]). Anywhere else the refusal is
 /// returned as it came, and its hint says what to run.
+///
+/// `idempotency` is `Some` for an op that requires the header
+/// (`OpSpec::requires_idempotency_key`: `std.space.create` is the only one)
+/// and for any caller that wants a retry to replay rather than repeat.
+/// `unanswered` is a line added when the door gave no answer at all, so a
+/// person knows whether running it again is safe; empty for none.
 #[allow(clippy::too_many_arguments)]
 async fn post_touching(
     host: &Host,
@@ -650,76 +651,61 @@ async fn post_touching(
     flags: &Flags,
     token: &str,
     space: &str,
-    body: String,
+    body: &Value,
     idempotency: Option<&str>,
-) -> Result<(u16, Value), String> {
-    let first = post(host, path, token, space, body.clone(), idempotency).await?;
-    if first.0 != 403 || first.1["error"]["code"].as_str() != Some("presence_required") {
-        return Ok(first);
+    unanswered: &str,
+) -> Result<Value, Outcome> {
+    let failed = |e: DoorError| {
+        if e.answered() || unanswered.is_empty() {
+            door_failure(&e)
+        } else {
+            Outcome::failed(format!(
+                "REFUSED  {}\n         {unanswered}\n",
+                not_answered(&e)
+            ))
+        }
+    };
+    let first: DoorError = match post(host, path, token, space, body, idempotency).await {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    if first.status() != Some(403) || first.door_code() != Some("presence_required") {
+        return Err(failed(first));
     }
     let ctx = crate::signin::Ctx::from_process();
     match crate::signin::touch_if_interactive(&ctx, flags.named_value("--token"), None).await {
         Ok(true) => {
-            let token = self::token(flags).await?;
-            post(host, path, &token, space, body, idempotency).await
+            let token = self::token(flags).await.map_err(Outcome::usage)?;
+            post(host, path, &token, space, body, idempotency)
+                .await
+                .map_err(failed)
         }
-        Ok(false) => Ok(first),
-        Err(e) => Err(e.render()),
+        Ok(false) => Err(failed(first)),
+        Err(e) => Err(Outcome::failed(format!(
+            "REFUSED  {}\n",
+            e.render().trim_end()
+        ))),
     }
 }
 
+/// One `POST`: the space is sent as a header as well as carried in the
+/// body. The door refuses the two disagreeing (`missing_space`), which is
+/// the check that catches a client that built one of them wrong.
 async fn post(
     host: &Host,
     path: &str,
     token: &str,
     space: &str,
-    body: String,
+    body: &Value,
     idempotency: Option<&str>,
-) -> Result<(u16, Value), String> {
-    use futures::StreamExt;
-
-    let len = body.len() as u64;
-    let bytes = body.into_bytes();
-    let stream: ordo_blob::ByteStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
-    let response = http::send(
-        &host.endpoint,
-        Request {
-            method: "POST",
-            path: path.to_string(),
-            headers: vec![
-                ("content-type".into(), "application/json".into()),
-                ("authorization".into(), format!("Bearer {token}")),
-                // Sent as well as carried in the envelope. The door refuses
-                // the two disagreeing (`missing_space`), which is the check
-                // that catches a client that built one of them wrong.
-                (ordo_api::router::SPACE_HEADER.into(), space.to_string()),
-                ("accept".into(), "application/json".into()),
-            ]
-            .into_iter()
-            .chain(idempotency.map(|k| ("idempotency-key".to_string(), k.to_string())))
-            .collect(),
-            body: Some((len, stream)),
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let status = response.status;
-    let mut out = Vec::new();
-    let mut stream = response.body;
-    while let Some(chunk) = stream.next().await {
-        out.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-        if out.len() > 1024 * 1024 {
-            return Err("the deployment's answer ran past a megabyte".into());
-        }
-    }
-    let value: Value = serde_json::from_slice(&out).map_err(|e| {
-        format!(
-            "the deployment answered {status} with something that is not JSON ({e}): {}",
-            String::from_utf8_lossy(&out[..out.len().min(512)])
-        )
-    })?;
-    Ok((status, value))
+) -> Result<Value, DoorError> {
+    let client = match idempotency {
+        Some(key) => host.client().with_idempotency_key(key),
+        None => host.client(),
+    };
+    client
+        .send(host.request(DoorRequest::post(path, body).bearer(token).space(space)))
+        .await
 }
 
 /// `ordo import --bundle <b> --name <n> --host <h> --token <t> --space <s>`:
@@ -774,8 +760,7 @@ pub async fn import_over_the_wire(flags: &Flags) -> Outcome {
         "$space": space,
         "bundle": bundle,
         "name": name,
-    })
-    .to_string();
+    });
 
     let op_path = format!("/op/{}", ordo_host::exit_ops::IMPORT);
     // **No `Idempotency-Key`, and the import's name is why.** The op does not
@@ -785,30 +770,30 @@ pub async fn import_over_the_wire(flags: &Flags) -> Outcome {
     // resumes. It does NOT refuse a changed bundle whose ids are unchanged:
     // the fingerprint covers source ids only (security-review-6.md S6-006). A header would
     // add a second, weaker answer to a question the parameter already settles.
-    let (status, value) =
-        match post_touching(&host, &op_path, flags, &token, &space, body, None).await {
-            Ok(v) => v,
-            // Re-running is the right move and is safe, which is the opposite of
-            // `space create`'s advice and for the opposite reason: the name makes
-            // the retry a resume rather than a second act.
-            Err(e) => {
-                return Outcome::failed(format!(
-                    "REFUSED  {}: {e}\n         re-run with the same --name to resume \
-                 whatever landed; it will not import twice\n",
-                    host.url(&op_path)
-                ))
-            }
-        };
-
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
+    // Re-running is the right move and is safe, which is the opposite of
+    // `space create`'s advice and for the opposite reason: the name makes
+    // the retry a resume rather than a second act.
+    let value = match post_touching(
+        &host,
+        &op_path,
+        flags,
+        &token,
+        &space,
+        &body,
+        None,
+        "re-run with the same --name to resume whatever landed; it will not import twice",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
 
     let row = match value["rows"].as_array().and_then(|r| r.first()) {
         Some(row) => row,
         None => {
             return Outcome::failed(format!(
-                "REFUSED  the deployment answered {status} with no result row: {value}\n"
+                "REFUSED  the deployment answered with no result row: {value}\n"
             ))
         }
     };
@@ -889,15 +874,11 @@ pub async fn revoke_console_key_over_the_wire(flags: &Flags) -> Outcome {
         Err(e) => return Outcome::usage(e),
     };
     let op_path = format!("/op/{}", ordo_host::console_keys::REVOKE);
-    let body = json!({"$space": space, "id": id}).to_string();
-    let (status, value) =
-        match post_touching(&host, &op_path, flags, &token, &space, body, None).await {
-            Ok(v) => v,
-            Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
-        };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
+    let body = json!({"$space": space, "id": id});
+    let value = match post_touching(&host, &op_path, flags, &token, &space, &body, None, "").await {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
     let row = &value["rows"][0];
     Outcome::ok(format!(
         "REVOKED  console key {} ({}); {} open session(s) ended\n",
@@ -967,16 +948,12 @@ pub async fn set_secret_over_the_wire(flags: &Flags, name: &str, mut value: Vec<
         Err(o) => return o,
     };
     let op_path = format!("/op/{}", ordo_host::secrets::SET);
-    let body = json!({"$space": space, "name": name, "value": text}).to_string();
+    let body = json!({"$space": space, "name": name, "value": text});
     drop(text);
-    let (status, value) =
-        match post_touching(&host, &op_path, flags, &token, &space, body, None).await {
-            Ok(v) => v,
-            Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
-        };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
+    let value = match post_touching(&host, &op_path, flags, &token, &space, &body, None, "").await {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
     let row = &value["rows"][0];
     Outcome::ok(format!(
         "SET      secret {} version {}; {}\n",
@@ -994,13 +971,10 @@ pub async fn list_secrets_over_the_wire(flags: &Flags) -> Outcome {
         Err(o) => return o,
     };
     let op_path = format!("/op/{}", ordo_host::secrets::LIST);
-    let (status, value) = match get_json_in(&host, &op_path, &token, Some(&space)).await {
+    let value = match get_json_in(&host, &op_path, &token, &space).await {
         Ok(v) => v,
-        Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
+        Err(o) => return o,
     };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
     let rows = value["rows"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
         return Outcome::ok(
@@ -1030,15 +1004,11 @@ pub async fn remove_secret_over_the_wire(flags: &Flags, name: &str) -> Outcome {
         Err(o) => return o,
     };
     let op_path = format!("/op/{}", ordo_host::secrets::REMOVE);
-    let body = json!({"$space": space, "name": name}).to_string();
-    let (status, value) =
-        match post_touching(&host, &op_path, flags, &token, &space, body, None).await {
-            Ok(v) => v,
-            Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
-        };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
+    let body = json!({"$space": space, "name": name});
+    let value = match post_touching(&host, &op_path, flags, &token, &space, &body, None, "").await {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
     let row = &value["rows"][0];
     Outcome::ok(format!(
         "REMOVED  secret {} (it was version {})\n",
@@ -1069,13 +1039,10 @@ pub async fn list_fn_runs_over_the_wire(
     if !query.is_empty() {
         op_path = format!("{op_path}?{}", query.join("&"));
     }
-    let (status, value) = match get_json_in(&host, &op_path, &token, Some(&space)).await {
+    let value = match get_json_in(&host, &op_path, &token, &space).await {
         Ok(v) => v,
-        Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
+        Err(o) => return o,
     };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
     let rows = value["rows"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
         return Outcome::ok(match function {
@@ -1109,13 +1076,10 @@ pub async fn show_fn_run_over_the_wire(flags: &Flags, seq: u64) -> Outcome {
         Err(o) => return o,
     };
     let op_path = format!("/op/{}?seq={seq}", ordo_host::fn_runs::RUN);
-    let (status, value) = match get_json_in(&host, &op_path, &token, Some(&space)).await {
+    let value = match get_json_in(&host, &op_path, &token, &space).await {
         Ok(v) => v,
-        Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
+        Err(o) => return o,
     };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
     let r = &value["rows"][0];
     let n = |k: &str| r[k].as_u64().unwrap_or(0);
     let t = |k: &str| r[k].as_str().unwrap_or("").to_string();
@@ -1191,23 +1155,10 @@ pub async fn label_over_the_wire(
     if let Some(l) = label {
         body["label"] = Value::String(l.to_string());
     }
-    let (status, value) = match post_touching(
-        host,
-        &op_path,
-        flags,
-        &token,
-        &space,
-        body.to_string(),
-        None,
-    )
-    .await
-    {
+    let value = match post_touching(host, &op_path, flags, &token, &space, &body, None, "").await {
         Ok(v) => v,
-        Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
+        Err(o) => return o,
     };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
     let row = &value["rows"][0];
     Outcome::ok(crate::operator::labelled(
         row["ordinal"].as_u64(),
@@ -1241,13 +1192,10 @@ pub async fn diff_over_the_wire(
         query_escape(a),
         query_escape(b),
     );
-    let (status, value) = match get_json_in(host, &op_path, &token, Some(&space)).await {
+    let value = match get_json_in(host, &op_path, &token, &space).await {
         Ok(v) => v,
-        Err(e) => return Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&op_path))),
+        Err(o) => return o,
     };
-    if status >= 400 {
-        return door_refusal(status, &value);
-    }
     match ordo_host::versions_diff::VersionDiff::from_json(&value["rows"][0]) {
         Ok(d) => Outcome::ok(d.render()),
         Err(e) => Outcome::failed(format!("REFUSED  {e}\n")),
@@ -1293,42 +1241,15 @@ pub(crate) async fn door_rows_in(
 ) -> Result<Vec<Value>, Outcome> {
     let token = token(flags).await.map_err(Outcome::usage)?;
     let space = space.to_string();
-    let (path, result) = if write {
+    let value = if write {
         let path = format!("/op/{op}");
         let mut body = params;
         body["$space"] = Value::String(space.clone());
-        let r = post_touching(host, &path, flags, &token, &space, body.to_string(), None).await;
-        (path, r)
+        post_touching(host, &path, flags, &token, &space, &body, None, "").await?
     } else {
-        let query = params
-            .as_object()
-            .map(|o| {
-                o.iter()
-                    .filter_map(|(k, v)| {
-                        let v = match v {
-                            Value::String(s) => s.clone(),
-                            Value::Null => return None,
-                            other => other.to_string(),
-                        };
-                        Some(format!("{k}={}", query_escape(&v)))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("&")
-            })
-            .unwrap_or_default();
-        let path = if query.is_empty() {
-            format!("/op/{op}")
-        } else {
-            format!("/op/{op}?{query}")
-        };
-        let r = get_json_in(host, &path, &token, Some(&space)).await;
-        (path, r)
+        let path = ordo_door_client::op_path(op, &params);
+        get_json_in(host, &path, &token, &space).await?
     };
-    let (status, value) =
-        result.map_err(|e| Outcome::failed(format!("REFUSED  {}: {e}\n", host.url(&path))))?;
-    if status >= 400 {
-        return Err(door_refusal(status, &value));
-    }
     Ok(value["rows"].as_array().cloned().unwrap_or_default())
 }
 
@@ -1418,17 +1339,7 @@ fn short_version(v: &str) -> &str {
     &v[..v.char_indices().nth(12).map_or(v.len(), |(i, _)| i)]
 }
 
-/// Percent-encodes everything but unreserved characters.
-fn query_escape(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
+use ordo_door_client::encode as query_escape;
 
 #[cfg(test)]
 mod tests {
@@ -1444,51 +1355,119 @@ mod tests {
                 "`{code}` has a hint here and is in no wire inventory"
             );
         }
-        let out = door_refusal(
-            403,
-            &json!({"error": {"code": "presence_required", "message": "m"}}),
-        );
+        let out = door_failure(&DoorError::Refused {
+            status: 403,
+            code: "presence_required".into(),
+            message: "m".into(),
+        });
         assert!(out.report.contains("ordo login --touch"), "{}", out.report);
     }
 
     #[test]
     fn a_bare_host_gets_https_and_a_spelled_scheme_is_kept() {
+        let parts = |s: &str| {
+            let u = Host::parse(s).unwrap().url;
+            (u.host, u.port, u.https)
+        };
         assert_eq!(
-            Host::parse("deploy.example.com").unwrap().endpoint,
-            Endpoint {
-                host: "deploy.example.com".into(),
-                port: 443,
-                tls: true
-            }
+            parts("deploy.example.com"),
+            ("deploy.example.com".into(), 443, true)
         );
         // The local `ordo dev` case: plaintext, spelled, and not upgraded.
         assert_eq!(
-            Host::parse("http://127.0.0.1:4000").unwrap().endpoint,
-            Endpoint {
-                host: "127.0.0.1".into(),
-                port: 4000,
-                tls: false
-            }
+            parts("http://127.0.0.1:4000"),
+            ("127.0.0.1".into(), 4000, false)
         );
         assert_eq!(
-            Host::parse("https://ordo.example.com:8443")
-                .unwrap()
-                .endpoint,
-            Endpoint {
-                host: "ordo.example.com".into(),
-                port: 8443,
-                tls: true
-            }
+            parts("https://ordo.example.com:8443"),
+            ("ordo.example.com".into(), 8443, true)
         );
         // A bare host with a port is still https.
-        assert!(Host::parse("ordo.example.com:8443").unwrap().endpoint.tls);
+        assert!(parts("ordo.example.com:8443").2);
+    }
+
+    #[test]
+    fn a_door_call_has_no_limit_unless_one_is_set() {
+        assert_eq!(door_timeout_from(None, None), Ok(None));
+        assert_eq!(door_timeout_from(None, Some("  ".into())), Ok(None));
+        assert_eq!(Host::parse("deploy.example.com").unwrap().timeout, None);
+        assert_eq!(
+            door_timeout_from(None, Some("90".into())),
+            Ok(Some(Duration::from_secs(90)))
+        );
+        // The flag wins over the environment.
+        assert_eq!(
+            door_timeout_from(Some("5"), Some("90".into())),
+            Ok(Some(Duration::from_secs(5)))
+        );
+        // Every command that takes `--host` takes the bound.
+        let mut flags = crate::operator::Flags::default();
+        flags
+            .named
+            .insert("--host".into(), "http://127.0.0.1:4000".into());
+        flags.named.insert(DOOR_TIMEOUT_FLAG.into(), "7".into());
+        assert_eq!(flags.only(&["--host"]), Ok(()));
+        assert!(flags.only(&["--db"]).is_err());
+        assert_eq!(
+            requested(&flags).unwrap().unwrap().timeout,
+            Some(Duration::from_secs(7))
+        );
+        for bad in ["0", "ten", "-1"] {
+            let e = door_timeout_from(Some(bad), None).unwrap_err();
+            assert!(
+                e.contains(DOOR_TIMEOUT_FLAG) && e.contains(DOOR_TIMEOUT_ENV),
+                "{e}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_limit_ends_a_silent_call_and_names_the_setting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts and never answers.
+        let held = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let mut host = Host::parse(&format!("http://{addr}")).unwrap();
+        host.timeout = Some(Duration::from_secs(1));
+        let e = get_json(&host, "/health/deep", "t").await.unwrap_err();
+        assert!(matches!(e, DoorError::TimedOut { secs: 1, .. }), "{e}");
+        let out = door_failure(&e);
+        assert!(
+            out.report.contains(DOOR_TIMEOUT_FLAG) && out.report.contains(DOOR_TIMEOUT_ENV),
+            "{}",
+            out.report
+        );
+        held.abort();
+    }
+
+    #[test]
+    fn a_failure_the_door_did_not_answer_says_what_happened() {
+        let out = door_failure(&DoorError::TimedOut {
+            url: "https://h/op/x".into(),
+            secs: 5,
+        });
+        assert_eq!(
+            out.report,
+            "REFUSED  the deployment at https://h/op/x did not answer within 5 seconds; wait \
+             longer with --door-timeout-secs <n> or ORDO_DOOR_TIMEOUT_SECS, or unset both for \
+             no limit\n"
+        );
+        let out = door_failure(&DoorError::Failed {
+            status: 502,
+            code: String::new(),
+            message: "bad gateway".into(),
+        });
+        assert_eq!(out.report, "REFUSED  502: bad gateway\n");
     }
 
     #[test]
     fn a_host_with_a_path_is_refused_rather_than_truncated() {
-        // `ordo_blob`'s parser's rule, inherited: the op path is the
-        // client's, so a host that carries one is a mistake rather than a
-        // prefix to honour.
+        // The op path is the client's, so a host that carries one is a
+        // mistake rather than a prefix to honour.
         assert!(Host::parse("https://ordo.example.com/api").is_err());
         assert!(Host::parse("https://").is_err());
         assert!(Host::parse("https://h:not-a-port").is_err());

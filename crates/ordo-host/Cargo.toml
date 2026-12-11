@@ -67,6 +67,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "0.26"
 
 [dev-dependencies]
+# `tests/promotion.rs` matches the step door's failure on the shared door
+# client's typed error.
+ordo-door-client = { path = "../ordo-door-client" }
 # `tests/dev_loop.rs` drives `ordo dev`'s own journal
 # (`plan-dev-loop.md`) to assert its budget. A dev-only cycle back to a
 # crate this one does not depend on normally — `ordo-cli` has no dependency

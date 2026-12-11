@@ -214,7 +214,7 @@ pub async fn bring_forward_from(
                 transient: false,
             })
         }
-        Err(e) => return Err(internal(e)),
+        Err(e) => return Err(internal(e.to_string())),
     }
     match ordo_exec::spacedb::recorded_version(pool).await {
         Ok(ordo_exec::spacedb::TargetVersion::At(v)) if v == program.version => {}

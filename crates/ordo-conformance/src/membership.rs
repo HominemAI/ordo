@@ -77,7 +77,8 @@ use ordo_commandlog::{
 };
 use serde_json::{json, Value};
 
-use crate::write::{q_ident, sql_str, SpaceAudit, WriteDb, WriteLog, NOT_FOUND};
+use crate::refuse;
+use crate::write::{q_ident, sql_str, SpaceAudit, WriteDb, WriteFail, WriteLog, NOT_FOUND};
 use crate::{Fixture, Pg};
 
 /// The date a group row records as `joined`.
@@ -147,7 +148,10 @@ impl Fixture {
         cmd: GroupCommand<'_>,
         actor: Option<&str>,
     ) -> Result<Value, String> {
-        let out = self.group_command_on(pg, log, cmd, actor);
+        // The harness reads its answers as text, the class first.
+        let out = self
+            .group_command_on(pg, log, cmd, actor)
+            .map_err(|e| e.to_string());
         match &out {
             Ok(_) => log.commit_pending()?,
             Err(_) => log.drop_pending(),
@@ -167,7 +171,7 @@ impl Fixture {
         log: &mut WriteLog,
         cmd: GroupCommand<'_>,
         actor: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let audited = SpaceAudit {
             inner: db,
             space: self.space().0.clone(),
@@ -233,13 +237,13 @@ impl Fixture {
         root: &str,
         row: &str,
         member: &str,
-    ) -> Result<Vec<GrantPath>, String> {
+    ) -> Result<Vec<GrantPath>, WriteFail> {
         let e = self
             .schema
             .entity(root)
             .ok_or_else(|| format!("unknown_source: no entity `{root}`"))?;
         if e.acl_levels.is_none() {
-            return Err(format!(
+            return Err(refuse!(
                 "unknown_source: `{root}` carries no `acl`, so there are no grant paths to report"
             ));
         }
@@ -295,7 +299,7 @@ impl Fixture {
     }
 
     /// `kind` of a `members` row in this space, or `None` if there is none.
-    fn member_kind(&self, db: &dyn WriteDb, id: &str) -> Result<Option<String>, String> {
+    fn member_kind(&self, db: &dyn WriteDb, id: &str) -> Result<Option<String>, WriteFail> {
         let rows = db.rows(&format!(
             "SELECT {} FROM {} WHERE {sp} AND {} = {};",
             q_ident("kind"),
@@ -316,7 +320,7 @@ impl Fixture {
         db: &dyn WriteDb,
         group: &str,
         member: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, WriteFail> {
         let rows = db.rows(&format!(
             "SELECT {} FROM {} WHERE {sp} AND {} = {} AND {} = {};",
             q_ident("id"),
@@ -343,7 +347,7 @@ impl Fixture {
         log: &mut WriteLog,
         actor: &str,
         display_name: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let key = self
             .schema
             .entity("members")
@@ -402,15 +406,15 @@ impl Fixture {
         actor: &str,
         group: &str,
         member: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         // A group is a `members` row with `kind: group`; anything else — a
         // person's row, an id that names nothing — is not a group, and both
         // answer alike.
         if self.member_kind(db, group)?.as_deref() != Some("group") {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         }
         let Some(member_kind) = self.member_kind(db, member)? else {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         };
         if member_kind == "group" {
             // The one refusal DL names by class and nothing produced. Not a
@@ -420,14 +424,14 @@ impl Fixture {
             // `callersOf` enumerates one level — so a nested group would not
             // break anything loudly. It would silently stop conferring what
             // the acl row says it confers.
-            return Err(format!(
+            return Err(refuse!(
                 "group_nesting: `{member}` is a group, and groups may not contain groups — \
                  depth 1 is what makes a single membership expansion sufficient in every \
                  guard walk and headcount in the space"
             ));
         }
         if self.link_row(db, group, member)?.is_some() {
-            return Err(format!(
+            return Err(refuse!(
                 "duplicate: `{member}` is already in `{group}` — one row per (group, member), \
                  so that a removal removes all of it"
             ));
@@ -506,9 +510,9 @@ impl Fixture {
         log: &mut WriteLog,
         actor: &str,
         group: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         if self.member_kind(db, group)?.as_deref() != Some("group") {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         }
         let mut touched: Vec<Touched> = Vec::new();
         let links = db.rows(&format!(
@@ -581,7 +585,7 @@ impl Fixture {
                         .filter_map(|r| r.first().cloned().flatten()),
                 )
                 .collect();
-            return Err(format!(
+            return Err(refuse!(
                 "group_in_use: `{group}` still grants access through this tenant's profile, on {}. \
                  Take it out of those lines first (std.space.setOpAccess, or \
                  std.space.resetOpAccess to go back to the default), then delete the group",
@@ -600,8 +604,10 @@ impl Fixture {
             sp = self.space_pred(),
         ))
         .map_err(|e| {
-            if e.contains("foreign key") || e.contains("violates") {
-                format!(
+            // A foreign key refused the delete, read from the client's
+            // typed error (`refused_by_constraint`), never from its words.
+            if e.store().is_some() && db.refused_by_constraint() {
+                refuse!(
                     "group_in_use: `{group}` is still named by a row in this space, such as \
                      an access grant on a record. Remove those grants first, then delete the group"
                 )
@@ -627,9 +633,9 @@ impl Fixture {
         actor: &str,
         group: &str,
         member: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, WriteFail> {
         let Some(link) = self.link_row(db, group, member)? else {
-            return Err(NOT_FOUND.to_string());
+            return Err(NOT_FOUND.into());
         };
         let link_before = self
             .row_image(db, log, "groupMembers", &link)?
@@ -679,7 +685,7 @@ impl Fixture {
     /// The two statements are one statement on purpose: a read-then-write
     /// would be a lost update under concurrency, and this path's whole reason
     /// for existing is that these rows are the door's input.
-    fn recount(&self, db: &dyn WriteDb, group: &str) -> Result<(), String> {
+    fn recount(&self, db: &dyn WriteDb, group: &str) -> Result<(), WriteFail> {
         db.rows(&format!(
             "UPDATE {m} SET {mc} = (SELECT count(*) FROM {gm} WHERE {sp} AND {g} = {gid}), \
              {rev} = {rev} + 1 WHERE {sp} AND {id} = {gid};",
@@ -722,7 +728,7 @@ impl Fixture {
         log: &mut WriteLog,
         seat: &str,
         left_name: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WriteFail> {
         db.rows(&format!(
             "SELECT {} FROM {} WHERE {sp} AND {} = {} AND {} = 'principal' FOR UPDATE",
             q_ident("id"),
@@ -783,7 +789,7 @@ impl Fixture {
         db: &dyn WriteDb,
         log: &mut WriteLog,
         seat: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WriteFail> {
         let locked = db.rows(&format!(
             "SELECT {} FROM {} WHERE {sp} AND {} = {} AND {} = 'principal' AND {} = 'left' \
              FOR UPDATE",
@@ -832,7 +838,12 @@ impl Fixture {
     /// One command group per membership command — *"three commands, three log
     /// entries"* — staged rather than appended, so a transaction that never
     /// commits leaves no entry claiming it did.
-    fn append(&self, log: &mut WriteLog, actor: &str, touched: Vec<Touched>) -> Result<(), String> {
+    fn append(
+        &self,
+        log: &mut WriteLog,
+        actor: &str,
+        touched: Vec<Touched>,
+    ) -> Result<(), WriteFail> {
         let commands = touched
             .into_iter()
             .map(|t| Command {

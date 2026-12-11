@@ -338,7 +338,7 @@ pub async fn record_step(
     match schema_state(pool, schema).await {
         Ok(SchemaState::Matches { .. }) => {}
         Ok(other) => return Err(NotRecorded::StillBehind(other)),
-        Err(e) => return Err(NotRecorded::Internal(e)),
+        Err(e) => return Err(NotRecorded::Internal(e.to_string())),
     }
     match ordo_exec::spacedb::recorded_version(pool).await {
         Ok(ordo_exec::spacedb::TargetVersion::At(v)) if v == to => return Ok(()),

@@ -598,7 +598,7 @@ and `runtime/` name `peer_client`; that edge now points down.
     recorded uses (`record`, `recorded`, `breaks`) and the consumer's
     `check_uses`.
 - **Stayed up**, as operations and wiring:
-  - `peer_door`: the holder's HTTP door. It holds `auth::AuthState` and
+  - `peer_door`: the granter's HTTP door. It holds `auth::AuthState` and
     admits through `self_serve`. It re-exports `peer_settings`.
   - `peer_ops`: the op specs, the `PeerOps` state (holds the door) and
     its `execute`. It re-exports `peer_uses`, so every `peer_ops::` path

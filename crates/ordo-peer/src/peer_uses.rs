@@ -1,7 +1,7 @@
 //! What one Ordo deployment uses of another's ops, and what each side
 //! keeps about the other (`plan-federation-grants.md` 4, steps G4 and G10).
 //!
-//! The consumer's file lists the holder's ops it calls:
+//! The consumer's file lists the granter's ops it calls:
 //!
 //! ```text
 //! peer notes {
@@ -10,34 +10,34 @@
 //! }
 //! ```
 //!
-//! # The holder keeps nothing about a consumer
+//! # The granter keeps nothing about a consumer
 //!
 //! Owner, 2026-11-30, `federation-build-5-choices-from-steps` ask 29: *"A
 //! should send its changes, and B can do the logic of knowing if something
 //! is broken."* Deployments evolve and roll back on their own, so the
-//! holder records no use. What it has is its own grants:
+//! granter records no use. What it has is its own grants:
 //!
 //! - [`GRANT`] answers the calling consumer its expanded grants for the
 //!   serving version, each granted op's `op`, `kind` and `params`, the
-//!   holder's version and its Ordo release. It is live-capable: a consumer
-//!   follows it with `?live=1`, and the holder's activation of a version
+//!   granter's version and its Ordo release. It is live-capable: a consumer
+//!   follows it with `?live=1`, and the granter's activation of a version
 //!   pushes a fresh answer (`peer_watch`).
-//! - At the holder's plan and apply, [`losses`] names each op the new
+//! - At the granter's plan and apply, [`losses`] names each op the new
 //!   version removes or stops granting that the serving version granted to
 //!   a consumer ("removes addEntry, granted to note_viewer"). A warning:
-//!   the holder's own apply goes on (owner question, G4 report).
+//!   the granter's own apply goes on (owner question, G4 report).
 //!
 //! # The consumer does the logic
 //!
 //! - At its apply ([`check_uses`]): for each `peer` block, read the
-//!   holder's grant ([`GRANT`], as itself, through [`crate::peer_client`])
-//!   and refuse, naming the peer and the op, each listed op the holder does
+//!   granter's grant ([`GRANT`], as itself, through [`crate::peer_client`])
+//!   and refuse, naming the peer and the op, each listed op the granter does
 //!   not grant.
 //! - Between applies (`crate::peer_watch`): one live subscription per peer
 //!   a served version names. Each answer is compared with the peer ops of
 //!   every version a tenant is served ([`breaks`]) and kept in
-//!   [`HOLDERS_TABLE`] ([`keep_holder`]), where the apply, the console and
-//!   the release check read it ([`holders`]).
+//!   [`GRANTERS_TABLE`] ([`keep_granter`]), where the apply, the console and
+//!   the release check read it ([`granters`]).
 //!
 //! [`REGISTER_KEY`] is the consumer's: it registers this deployment's
 //! consumer key at the identity service with a token for its own admin.
@@ -52,7 +52,7 @@
 //! operations: they stay in the host (`peer_ops`), which re-exports this
 //! module.
 //!
-//! An upgraded holder may still have the table `$peeruses` from the use
+//! An upgraded granter may still have the table `$peeruses` from the use
 //! record this replaced. Nothing reads or writes it; it is left in place,
 //! so no data is dropped by an upgrade.
 
@@ -61,9 +61,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ordo_exec::{sql_lit, Pool, PoolError};
 
 use crate::consumer_grants::{client_env, Expanded};
-use crate::peer_client::{HolderGrant, PeerClient};
+use crate::peer_client::{GranterGrant, PeerClient};
 
-/// The holder's grant for the calling consumer, and each granted op's
+/// The granter's grant for the calling consumer, and each granted op's
 /// shape. A read, live-capable.
 pub const GRANT: &str = "std.peer.grant";
 /// Register this deployment's consumer key at the identity service, with a
@@ -81,7 +81,7 @@ pub const KEY_STATUS: &str = "std.peer.keyStatus";
 
 /// The use record's op, from before G10: a consumer on Ordo 0.5.x calls it
 /// at its apply and refuses the apply when it fails. Kept for one release
-/// so such a consumer still applies against this holder: it is accepted,
+/// so such a consumer still applies against this granter: it is accepted,
 /// stores nothing, and answers the shape it had. The release after the one
 /// that removed the use record drops it.
 pub const RECORD_USE: &str = "std.peer.recordUse";
@@ -91,11 +91,11 @@ pub const OPS: [&str; 5] = [GRANT, RECORD_USE, REGISTER_KEY, ROTATE_KEY, KEY_STA
 /// The ops another deployment calls, as itself.
 pub const CONSUMER_OPS: [&str; 2] = [GRANT, RECORD_USE];
 
-/// On the consumer: what each holder answered last, and what that breaks
+/// On the consumer: what each granter answered last, and what that breaks
 /// here, one row per peer.
-pub const HOLDERS_TABLE: &str = "$peerholders";
+pub const GRANTERS_TABLE: &str = "$peergranters";
 
-const HOLDERS_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$peerholders" (
+const GRANTERS_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$peergranters" (
   "peer"        text   PRIMARY KEY,
   "handle"      text   NOT NULL,
   "version"     text   NOT NULL,
@@ -104,42 +104,60 @@ const HOLDERS_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$peerholders" (
 )"#;
 
 /// The columns the live subscription added (G10): the ops granted, what
-/// they break here, when a node last heard the holder, and what keeps it
+/// they break here, when a node last heard the granter, and what keeps it
 /// from being heard.
-const HOLDERS_COLUMNS: &str = r#"ALTER TABLE "$peerholders"
+const GRANTERS_COLUMNS: &str = r#"ALTER TABLE "$peergranters"
   ADD COLUMN IF NOT EXISTS "granted" text NOT NULL DEFAULT '[]',
   ADD COLUMN IF NOT EXISTS "breaks" text NOT NULL DEFAULT '[]',
   ADD COLUMN IF NOT EXISTS "checked_at" bigint NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS "refused" text,
   ADD COLUMN IF NOT EXISTS "trouble" text"#;
 
-/// Make [`HOLDERS_TABLE`] and its columns. Run when a write finds either
-/// missing, so a steady write runs no DDL.
-async fn ensure_holders(pool: &Pool) -> Result<(), PoolError> {
-    pool.rows(HOLDERS_DDL).await?;
-    pool.rows(HOLDERS_COLUMNS).await?;
+/// The name [`GRANTERS_TABLE`] had before the word "holder" was retired
+/// (owner, 2026-12-10). A deployment on an older `bleeding` kept its rows
+/// there.
+pub const OLD_GRANTERS_TABLE: &str = "$peerholders";
+
+/// Carry a table under [`OLD_GRANTERS_TABLE`] over to [`GRANTERS_TABLE`],
+/// rows and all, when only the old one exists. Idempotent: with the new
+/// table there, or no old one, it does nothing. Ruled 2026-12-10; dropped
+/// once no deployment can hold the old name.
+const GRANTERS_CARRY_OVER: &str = r#"DO $do$ BEGIN
+  IF to_regclass('"$peerholders"') IS NOT NULL
+     AND to_regclass('"$peergranters"') IS NULL THEN
+    ALTER TABLE "$peerholders" RENAME TO "$peergranters";
+  END IF;
+END $do$"#;
+
+/// Make [`GRANTERS_TABLE`] and its columns, carrying over a table under
+/// its old name first. Run when a write finds either missing, so a steady
+/// write runs no DDL.
+pub async fn ensure_granters(pool: &Pool) -> Result<(), PoolError> {
+    pool.rows(GRANTERS_CARRY_OVER).await?;
+    pool.rows(GRANTERS_DDL).await?;
+    pool.rows(GRANTERS_COLUMNS).await?;
     Ok(())
 }
 
 /// Run `sql`, making the table first when it is missing or older.
-async fn write_holders(pool: &Pool, sql: &str) -> Result<(), PoolError> {
+async fn write_granters(pool: &Pool, sql: &str) -> Result<(), PoolError> {
     match pool.rows(sql).await {
         Err(e) if e.is_missing_table() || e.is_missing_column() => {
-            ensure_holders(pool).await?;
+            ensure_granters(pool).await?;
             pool.rows(sql).await.map(|_| ())
         }
         other => other.map(|_| ()),
     }
 }
 
-/// The apply's refusal class for a `peer` block the holder does not back.
+/// The apply's refusal class for a `peer` block the granter does not back.
 pub const NOT_GRANTED: &str = "peer_op_not_granted";
-/// The apply's refusal class for a holder that could not be asked.
+/// The apply's refusal class for a granter that could not be asked.
 pub const UNREACHABLE: &str = "peer_unreachable";
 
-// ── what the consumer keeps about each holder ─────────────────────────────
+// ── what the consumer keeps about each granter ─────────────────────────────
 
-/// One op a holder no longer grants that versions served here call.
+/// One op a granter no longer grants that versions served here call.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Break {
     pub op: String,
@@ -147,37 +165,37 @@ pub struct Break {
     pub versions: Vec<String>,
 }
 
-/// What one holder answered last, and what it breaks here.
+/// What one granter answered last, and what it breaks here.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HolderSeen {
+pub struct GranterSeen {
     /// The `peer` block's nickname.
     pub peer: String,
-    /// The holder's handle at the identity service.
+    /// The granter's handle at the identity service.
     pub handle: String,
-    /// The version the holder serves.
+    /// The version the granter serves.
     pub version: String,
-    /// The Ordo release the holder runs.
+    /// The Ordo release the granter runs.
     pub release: String,
-    /// Every op the holder grants this deployment, sorted.
+    /// Every op the granter grants this deployment, sorted.
     pub granted: Vec<String>,
     /// What that breaks in the versions served here, by op.
     pub breaks: Vec<Break>,
     /// When the answer last changed, unix seconds.
     pub recorded_at: u64,
-    /// When a node of this deployment last heard the holder, unix seconds.
+    /// When a node of this deployment last heard the granter, unix seconds.
     pub checked_at: u64,
-    /// The holder refused this deployment its grant, in its words: nothing
+    /// The granter refused this deployment its grant, in its words: nothing
     /// is granted, so every op called breaks. Part of its answer.
     pub refused: Option<String>,
-    /// What keeps this deployment from following the holder that waiting
-    /// does not fix: a missing setting, a holder whose release cannot send
+    /// What keeps this deployment from following the granter that waiting
+    /// does not fix: a missing setting, a granter whose release cannot send
     /// its grant live. Kept by the live subscription alone
-    /// ([`keep_trouble`]), and cleared when it hears the holder again.
+    /// ([`keep_trouble`]), and cleared when it hears the granter again.
     pub trouble: Option<String>,
 }
 
-impl HolderSeen {
-    /// What a holder's answer says, compared with `served`: each served
+impl GranterSeen {
+    /// What a granter's answer says, compared with `served`: each served
     /// version and the peer ops it calls ([`calls_of`]). `heard_at` is when
     /// the answer came. The same answer and the same served set make the
     /// same value on every node. A refusal grants nothing, so every op
@@ -185,12 +203,12 @@ impl HolderSeen {
     pub fn from_answer(
         peer: &str,
         handle: &str,
-        answer: &HolderGrant,
+        answer: &GranterGrant,
         served: &[(String, Vec<ordo_schema::PeerUses>)],
         heard_at: u64,
-    ) -> HolderSeen {
+    ) -> GranterSeen {
         let granted: BTreeSet<&str> = answer.granted();
-        HolderSeen {
+        GranterSeen {
             peer: peer.to_string(),
             handle: handle.to_string(),
             version: answer.version.clone().unwrap_or_default(),
@@ -257,7 +275,7 @@ impl HolderSeen {
     }
 }
 
-/// **What a holder's grants break here**: each op a served version calls on
+/// **What a granter's grants break here**: each op a served version calls on
 /// `peer` that `granted` does not hold, with the versions that call it.
 /// Sorted by op, then version, so every node computes the same list.
 pub fn breaks(
@@ -314,16 +332,16 @@ fn breaks_from(text: &str) -> Vec<Break> {
 
 /// Keep what `seen` says, replacing the peer's row, unless the row holds
 /// an answer heard later (`checked_at`): 2 nodes, or a node and an apply,
-/// that heard the holder at different times leave the later answer
+/// that heard the granter at different times leave the later answer
 /// whichever writes last. The answer's time moves only when what it says
 /// changed, so 2 nodes writing the same answer leave the same row.
-pub async fn keep_holder(pool: &Pool, seen: &HolderSeen) -> Result<(), PoolError> {
+pub async fn keep_granter(pool: &Pool, seen: &GranterSeen) -> Result<(), PoolError> {
     let granted = serde_json::to_string(&seen.granted).unwrap_or_else(|_| "[]".into());
     let refused = seen.refused.as_deref().map(sql_lit);
-    write_holders(
+    write_granters(
         pool,
         &format!(
-            r#"INSERT INTO "$peerholders" AS h ("peer", "handle", "version", "release",
+            r#"INSERT INTO "$peergranters" AS h ("peer", "handle", "version", "release",
              "granted", "breaks", "recorded_at", "checked_at", "refused")
            VALUES ({p}, {h}, {v}, {r}, {g}, {b}, {at}, {checked}, {t})
            ON CONFLICT ("peer") DO UPDATE SET "handle" = EXCLUDED."handle",
@@ -351,7 +369,7 @@ pub async fn keep_holder(pool: &Pool, seen: &HolderSeen) -> Result<(), PoolError
     .await
 }
 
-/// Keep what keeps `peer` from being heard (a missing setting, a holder
+/// Keep what keeps `peer` from being heard (a missing setting, a granter
 /// whose release cannot send its grant live), or clear it with `None`.
 /// The rest of its row stays as last heard; a peer never heard gets a row
 /// with nothing known but this.
@@ -363,10 +381,10 @@ pub async fn keep_trouble(
     at: u64,
 ) -> Result<(), PoolError> {
     let t = trouble.map(sql_lit).unwrap_or_else(|| "NULL".into());
-    write_holders(
+    write_granters(
         pool,
         &format!(
-            r#"INSERT INTO "$peerholders" AS h ("peer", "handle", "version", "release",
+            r#"INSERT INTO "$peergranters" AS h ("peer", "handle", "version", "release",
              "recorded_at", "trouble")
            VALUES ({p}, {h}, '', '', {at}, {t})
            ON CONFLICT ("peer") DO UPDATE SET "trouble" = EXCLUDED."trouble",
@@ -379,15 +397,15 @@ pub async fn keep_trouble(
     .await
 }
 
-/// Forget every holder but `kept`: a peer no served version names any more
+/// Forget every granter but `kept`: a peer no served version names any more
 /// is no longer linked, and its row would show a stale break.
-pub async fn forget_holders_but(pool: &Pool, kept: &BTreeSet<String>) -> Result<(), PoolError> {
+pub async fn forget_granters_but(pool: &Pool, kept: &BTreeSet<String>) -> Result<(), PoolError> {
     let sql = if kept.is_empty() {
-        r#"DELETE FROM "$peerholders""#.to_string()
+        r#"DELETE FROM "$peergranters""#.to_string()
     } else {
         let list: Vec<String> = kept.iter().map(|p| sql_lit(p)).collect();
         format!(
-            r#"DELETE FROM "$peerholders" WHERE "peer" NOT IN ({})"#,
+            r#"DELETE FROM "$peergranters" WHERE "peer" NOT IN ({})"#,
             list.join(", ")
         )
     };
@@ -397,14 +415,14 @@ pub async fn forget_holders_but(pool: &Pool, kept: &BTreeSet<String>) -> Result<
     }
 }
 
-/// Every holder this consumer has heard, by peer. None before the first.
+/// Every granter this consumer has heard, by peer. None before the first.
 /// A table from before the live subscription reads with no grants and no
 /// breaks.
-pub async fn holders(pool: &Pool) -> Result<Vec<HolderSeen>, PoolError> {
+pub async fn granters(pool: &Pool) -> Result<Vec<GranterSeen>, PoolError> {
     let read = |extra: &str| {
         format!(
             r#"SELECT "peer", "handle", "version", "release", "recorded_at"::text, {extra}
-               FROM "$peerholders" ORDER BY "peer""#
+               FROM "$peergranters" ORDER BY "peer""#
         )
     };
     let rows = match pool
@@ -437,7 +455,7 @@ pub async fn holders(pool: &Pool) -> Result<Vec<HolderSeen>, PoolError> {
                 .unwrap_or(0);
             let refused = it.next().flatten();
             let trouble = it.next().flatten();
-            Some(HolderSeen {
+            Some(GranterSeen {
                 peer,
                 handle,
                 version,
@@ -456,20 +474,20 @@ pub async fn holders(pool: &Pool) -> Result<Vec<HolderSeen>, PoolError> {
 // ── the linked deployments, for a person ──────────────────────────────────
 
 /// **The deployments linked to this one** (owner, 2026-11-30, ask 30):
-/// each holder it calls, with the version it serves and what that breaks
+/// each granter it calls, with the version it serves and what that breaks
 /// here, and each grant the serving version gives, with the consumer tied
-/// to it. A holder learns nothing of a consumer's version, so a consumer
+/// to it. A granter learns nothing of a consumer's version, so a consumer
 /// is shown by its grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Linked {
-    pub holders: Vec<HolderSeen>,
+    pub granters: Vec<GranterSeen>,
     /// Each grant of the serving version, and the consumer's handle when
     /// `ORDO_CONSUMER_<NAME>_CLIENT` ties one.
     pub grants: Vec<(Expanded, Option<String>)>,
 }
 
 impl Linked {
-    /// Read both from the control database: the holders as last heard,
+    /// Read both from the control database: the granters as last heard,
     /// the grants of the version `active` names.
     pub async fn read(
         pool: &Pool,
@@ -481,7 +499,7 @@ impl Linked {
             None => Vec::new(),
         };
         Ok(Linked {
-            holders: holders(pool).await?,
+            granters: granters(pool).await?,
             grants: grants
                 .into_iter()
                 .map(|g| {
@@ -499,7 +517,7 @@ impl Linked {
     /// The lines `ordo deploys` prints. Empty when nothing is linked.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for h in &self.holders {
+        for h in &self.granters {
             out.push(format!("  peer      {}", h.serves_line()));
             for b in &h.breaks {
                 out.push(format!(
@@ -533,7 +551,7 @@ impl Linked {
     /// The field `std.deployment.versions` answers.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "holders": self.holders.iter().map(|h| serde_json::json!({
+            "granters": self.granters.iter().map(|h| serde_json::json!({
                 "peer": h.peer,
                 "handle": h.handle,
                 "version": h.version,
@@ -561,7 +579,7 @@ impl Linked {
 
 // ── the ops a version calls ───────────────────────────────────────────────
 
-/// **The holders' ops a version calls**, by peer: each `peer` block's ops,
+/// **The granters' ops a version calls**, by peer: each `peer` block's ops,
 /// and for each external from a peer the op it reads (`std.<table>.list`,
 /// or the op its `peer` block names like the table), as if the block
 /// listed it. What the apply checks and what the live subscription
@@ -584,7 +602,7 @@ pub fn calls_of(schema: &ordo_schema::Schema) -> Vec<ordo_schema::PeerUses> {
     uses
 }
 
-// ── the holder's own warnings ─────────────────────────────────────────────
+// ── the granter's own warnings ─────────────────────────────────────────────
 
 /// Is the grant named `grant` tied to `consumer`, a handle at the identity
 /// service, by `ORDO_CONSUMER_<NAME>_CLIENT`? The one reading of that
@@ -593,7 +611,7 @@ pub fn tied_to(grant: &str, consumer: &str, var: &dyn Fn(&str) -> Option<String>
     var(&client_env(grant)).is_some_and(|id| id.trim() == consumer)
 }
 
-/// **What a holder's change takes from its consumers**, from its own
+/// **What a granter's change takes from its consumers**, from its own
 /// grants alone (owner, 2026-11-30, ask 32): each op a grant of the serving
 /// version opens that the new version removes, or keeps and no longer
 /// grants under that grant. Named with the grant and, when
@@ -655,14 +673,14 @@ pub struct UsesCheck {
     /// One line per refusal, leading with its class and ending with the
     /// fix.
     pub refusals: Vec<String>,
-    /// What the plan shows: each holder's ops and how each is granted.
+    /// What the plan shows: each granter's ops and how each is granted.
     pub notes: Vec<String>,
-    /// What each holder answered, by peer, with its handle: the apply
-    /// keeps it ([`keep_holder`]) and shows what it serves.
-    pub answers: Vec<(String, String, HolderGrant)>,
+    /// What each granter answered, by peer, with its handle: the apply
+    /// keeps it ([`keep_granter`]) and shows what it serves.
+    pub answers: Vec<(String, String, GranterGrant)>,
 }
 
-/// Check each `peer` block of a program against its holder. With no
+/// Check each `peer` block of a program against its granter. With no
 /// client, every block is refused, naming the settings.
 pub async fn check_uses(client: Option<&PeerClient>, uses: &[ordo_schema::PeerUses]) -> UsesCheck {
     let mut out = UsesCheck::default();
@@ -673,7 +691,7 @@ pub async fn check_uses(client: Option<&PeerClient>, uses: &[ordo_schema::PeerUs
         for u in uses {
             out.refusals.push(format!(
                 "{UNREACHABLE} in `peer {}`: this deployment has no client for another \
-                 deployment's door, so the holder's grant cannot be checked and the version \
+                 deployment's door, so the granter's grant cannot be checked and the version \
                  is not stored. Fix: set ORDO_IDENTITY_URL and ORDO_IDENTITY_ORIGIN, so it \
                  can ask the identity service for a token, and restart",
                 u.name
@@ -710,7 +728,7 @@ pub async fn check_uses(client: Option<&PeerClient>, uses: &[ordo_schema::PeerUs
                 .iter()
                 .map(|g| {
                     if crate::consumer_grants::GRANTABLE_PLATFORM_OPS.contains(&op.as_str()) {
-                        // The holder answers it for a person only, whatever
+                        // The granter answers it for a person only, whatever
                         // the grant says (`peer_door::decide`).
                         format!("{} (on behalf of a person)", g.header())
                     } else if g.as_itself {
@@ -735,7 +753,7 @@ pub async fn check_uses(client: Option<&PeerClient>, uses: &[ordo_schema::PeerUs
             ));
         }
         let handle = client
-            .holder(&u.name)
+            .granter(&u.name)
             .map(|h| h.handle)
             .unwrap_or_else(|_| u.name.clone());
         out.answers.push((u.name.clone(), handle, grant));
@@ -764,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn a_removal_is_named_from_the_holders_own_grants() {
+    fn a_removal_is_named_from_the_granters_own_grants() {
         let var = |k: &str| (k == client_env("note_viewer")).then(|| "viewer".to_string());
         let serving = [grant(
             "note_viewer",
@@ -866,8 +884,8 @@ mod tests {
     }
 
     #[test]
-    fn a_holders_answer_reads_the_same_on_every_node() {
-        let answer = HolderGrant {
+    fn a_granters_answer_reads_the_same_on_every_node() {
+        let answer = GranterGrant {
             refused: None,
             consumer: "viewer".into(),
             version: Some("0.2.1".into()),
@@ -879,8 +897,8 @@ mod tests {
             "0.2.0".to_string(),
             vec![uses("notes", &["myNotes", "publicNotes"])],
         )];
-        let a = HolderSeen::from_answer("notes", "notes", &answer, &served, 10);
-        let b = HolderSeen::from_answer("notes", "notes", &answer, &served, 10);
+        let a = GranterSeen::from_answer("notes", "notes", &answer, &served, 10);
+        let b = GranterSeen::from_answer("notes", "notes", &answer, &served, 10);
         assert_eq!(a, b);
         assert_eq!(a.serves_line(), "notes serves 0.2.1 (Ordo 0.5.1)");
         assert_eq!(a.granted, vec!["publicNotes".to_string()]);

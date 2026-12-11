@@ -1,6 +1,6 @@
 //! Where this deployment stands with Ordo's identity service, for calls
 //! between deployments (`plan-federation-grants.md` 3, step G3): the
-//! settings the holder's door (`peer_door` in the host), the client and
+//! settings the granter's door (`peer_door` in the host), the client and
 //! the peer reads all read. Pure: it reads settings, and a refusal names
 //! the ones that fix it.
 
@@ -22,7 +22,7 @@ pub const DEFAULT_MAX_TOKENS: u64 = 4096;
 /// How a setting is read: the process environment, or a test's map.
 pub type Settings = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// How far a holder's clock may sit behind the service's, for `iat`, in
+/// How far a granter's clock may sit behind the service's, for `iat`, in
 /// seconds: `ORDO_PEER_DOOR_LEEWAY_SECS`.
 pub const LEEWAY_SECS_ENV: &str = "ORDO_PEER_DOOR_LEEWAY_SECS";
 /// [`LEEWAY_SECS_ENV`]'s default.

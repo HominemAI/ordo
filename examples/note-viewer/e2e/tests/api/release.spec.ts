@@ -11,7 +11,7 @@
  * and neither app reads the other's database for it.
  *
  * A regression looks like a viewer's check that leaves out the peer or
- * names no release for it, or a holder that keeps a consumer's release.
+ * names no release for it, or a granter that keeps a consumer's release.
  */
 
 import { expect, test } from '@playwright/test';
@@ -41,7 +41,7 @@ test('the viewer’s release check names its peer notes and the release it answe
   expect(peer?.otherRelease).toBe(false);
 });
 
-test('notes v2’s release check names no consumer: the holder keeps nothing about one', () => {
+test('notes v2’s release check names no consumer: the granter keeps nothing about one', () => {
   const report = neighbours('notes');
   const consumers = report.neighbours.filter((n) => n.kind === 'consumer');
   expect(consumers, JSON.stringify(report.neighbours)).toEqual([]);

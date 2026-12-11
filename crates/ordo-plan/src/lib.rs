@@ -1349,7 +1349,7 @@ pub const EXTERNAL_KEY: &str = "$key";
 // the program is applied, before any op reading the entity is served.
 pub fn external_source(r: &ExternalRead, alias: &str) -> String {
     let inner = q("$ext");
-    // A peer read through its door (step G5): the rows the holder answered
+    // A peer read through its door (step G5): the rows the granter answered
     // for this alias, as a list of typed literals, never its table. A
     // statement nobody served names why it cannot run.
     let from = match &r.door {
@@ -1384,7 +1384,7 @@ pub fn external_source(r: &ExternalRead, alias: &str) -> String {
 }
 
 /// The Postgres type a door-served value is cast to: the column type the
-/// holder stores it as.
+/// granter stores it as.
 fn served_type(ty: ScalarTy) -> String {
     match ty {
         ScalarTy::Int | ScalarTy::Money(_) | ScalarTy::Duration(_) => "bigint".into(),
@@ -1397,10 +1397,10 @@ fn served_type(ty: ScalarTy) -> String {
     }
 }
 
-/// The rows a holder answered, as a sub-select of typed literals with the
+/// The rows a granter answered, as a sub-select of typed literals with the
 /// table's column names: `(SELECT CAST('a' AS text) AS "id", … UNION ALL
 /// …)`. No rows is the same columns with `WHERE false`. Every value is a
-/// quoted literal, so nothing the holder sent is read as SQL.
+/// quoted literal, so nothing the granter sent is read as SQL.
 fn served_rows(r: &ExternalRead, rows: &[Vec<Option<String>>]) -> String {
     let key_ty = match r.key_ty {
         ExternalKeyTy::Int => "bigint".to_string(),
@@ -1807,9 +1807,9 @@ impl Planner {
         }))
     }
 
-    /// `field == $caller` on a peer's table. The holder decides it: the
-    /// executor sends it as a `caller` condition, and every row the holder
-    /// answers already meets it, so here it reads "the holder found one",
+    /// `field == $caller` on a peer's table. The granter decides it: the
+    /// executor sends it as a `caller` condition, and every row the granter
+    /// answers already meets it, so here it reads "the granter found one",
     /// `field IS NOT NULL`. The one rendering of it: the executor serves
     /// the rows and leaves the condition for here (`ordo_exec::peer_reads`).
     /// A statement nobody served reads no table:

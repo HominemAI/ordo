@@ -184,7 +184,7 @@ impl FixtureExecutor {
 
     /// The space at each peer the call named ([`ordo_api::PEER_SPACE_PARAM`]),
     /// checked for shape at the door. Passed to every peer read the op
-    /// makes; never a guard input, and the holder decides what it opens.
+    /// makes; never a guard input, and the granter decides what it opens.
     fn peer_spaces_of(bound: &BoundParams) -> ordo_exec::peer_reads::PeerSpaces {
         bound
             .0
@@ -556,7 +556,7 @@ impl OpExecutor for FixtureExecutor {
                     // and the chain names both.
                     let lease = lease.map(|l| (l.key, l.fingerprint));
                     // A guard that reads a peer through its door asks the
-                    // holder while the write runs (step G5b).
+                    // granter while the write runs (step G5b).
                     let peers = self.spaces.deployment().peer_reads().map(|f| {
                         ordo_exec::peer_reads::PeerWrite {
                             fetch: f.clone(),

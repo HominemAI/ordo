@@ -19,9 +19,9 @@ pub(super) async fn spawn_deploy_listener(
     rt: &Runtime,
     pin_every: std::time::Duration,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    // Step G10: follow each holder's grant this deployment's served
+    // Step G10: follow each granter's grant this deployment's served
     // versions call. Started before the channel, so a node that cannot
-    // hear deploys still follows its holders.
+    // hear deploys still follows its granters.
     if let Some(watch) = &rt.peer_watch {
         watch.start();
     }
@@ -246,7 +246,7 @@ async fn apply_pin_read(l: &Listening, read: crate::pin_stream::Read) {
         println!("{line}");
     }
     // A read of the pins may move the versions served here: what each
-    // holder's grant breaks is worked out again (step G10). A read that
+    // granter's grant breaks is worked out again (step G10). A read that
     // moved nothing changes nothing there, and writes nothing.
     if let Some(watch) = peer_watch {
         watch.nudge();
@@ -557,7 +557,7 @@ async fn on_installed(l: &Listening, from: String, to: String) {
     // G10): the re-check above reads the serving version at the door, and
     // the door signals its grant read when its grants moved
     // (`PeerDoor::on_grants_changed`, wired at assembly).
-    // This deployment's own served versions moved: what each holder it
+    // This deployment's own served versions moved: what each granter it
     // calls breaks here is worked out again.
     if let Some(watch) = peer_watch {
         watch.nudge();

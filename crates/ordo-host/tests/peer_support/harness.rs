@@ -1,5 +1,5 @@
 // The harness `peer_consumer.rs` and `peer_direct.rs` share: a real
-// identity service, the holder `notes` on a loopback door, and the
+// identity service, the granter `notes` on a loopback door, and the
 // consumer `viewer`. Included with `include!`, so each file keeps its
 // own items.
 
@@ -48,7 +48,7 @@ include!("sign_in.rs");
 
 /// When the service's clock starts: the wall clock at the first call, so a
 /// command that reads the real time (`ordo apply --direct`) agrees with the
-/// service, the holder and the consumer.
+/// service, the granter and the consumer.
 fn now0() -> u64 {
     static T: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
@@ -66,9 +66,9 @@ const HOST: Actor<'static> = Actor {
 /// The consumer's own space.
 const HOME: &str = "home";
 
-/// The holder's program: the conformance fixture, one entity and its ops,
+/// The granter's program: the conformance fixture, one entity and its ops,
 /// and the grant `viewer` is tied to.
-const HOLDER: &str = r#"
+const GRANTER: &str = r#"
 entity journal {
   title: text
 }
@@ -86,7 +86,7 @@ grant note_viewer as itself {
 "#;
 
 /// The same, at its next version, no longer granting `addEntry`.
-const HOLDER_NEXT: &str = r#"
+const GRANTER_NEXT: &str = r#"
 entity journal {
   title: text
 }
@@ -124,7 +124,7 @@ struct Ids {
     svc: Service,
     issuer: String,
     url: String,
-    /// The one clock of the service, the holder and the consumer.
+    /// The one clock of the service, the granter and the consumer.
     clock: Clock,
 }
 
@@ -346,9 +346,9 @@ impl Ids {
     }
 }
 
-// ─────────────────────────────── the holder ───────────────────────────────
+// ─────────────────────────────── the granter ───────────────────────────────
 
-struct Holder {
+struct Granter {
     address: String,
     pool: Pool,
     /// The door's bus: what a change of the door's grants signals
@@ -356,18 +356,18 @@ struct Holder {
     bus: Arc<MemoryBus>,
 }
 
-impl Holder {
+impl Granter {
     /// `notes`'s door on a loopback socket, over its own database, with
     /// `ada` (the service's person id) a member of its own space.
-    async fn start(name: &str, ids: &Ids, ada: &str) -> Holder {
-        Holder::start_with(name, ids, ada, HOLDER).await
+    async fn start(name: &str, ids: &Ids, ada: &str) -> Granter {
+        Granter::start_with(name, ids, ada, GRANTER).await
     }
 
-    /// [`Holder::start`], with `holder` as its program after the fixture.
-    async fn start_with(name: &str, ids: &Ids, ada: &str, holder: &str) -> Holder {
-        let source = format!("{FIXTURE}\n{holder}");
-        let f = Arc::new(Fixture::from_source(&source, SEED).expect("the holder compiles"));
-        let pg = Pg::scoped(&format!("ordo_peerc_holder_{name}"));
+    /// [`Granter::start`], with `granter` as its program after the fixture.
+    async fn start_with(name: &str, ids: &Ids, ada: &str, granter: &str) -> Granter {
+        let source = format!("{FIXTURE}\n{granter}");
+        let f = Arc::new(Fixture::from_source(&source, SEED).expect("the granter compiles"));
+        let pg = Pg::scoped(&format!("ordo_peerc_granter_{name}"));
         f.reset(&pg).expect("seeded");
         let pool = Pool::connect(PoolConfig {
             db: pg.db.clone(),
@@ -417,7 +417,7 @@ impl Holder {
         let auth = Arc::new(AuthState::new(
             ProviderRegistry::new(),
             Directory::with_store(Provisioning::AutoOnboard, store),
-            TokenKey::from_secret(b"peer-consumer-holder"),
+            TokenKey::from_secret(b"peer-consumer-granter"),
         ));
         let principal = {
             let mut dir = auth.lock_directory();
@@ -456,7 +456,7 @@ impl Holder {
             now.clone(),
         ));
         keys.boot().await.expect("the service's keys");
-        let vars = holder_vars(ids);
+        let vars = granter_vars(ids);
         let peer = Arc::new(PeerDoor::new(
             keys.clone(),
             Some(auth),
@@ -478,7 +478,7 @@ impl Holder {
         let door = Arc::new(
             IdentityAccess::new(
                 engine,
-                TokenKey::from_secret(b"peer-consumer-holder"),
+                TokenKey::from_secret(b"peer-consumer-granter"),
                 Box::new(now0),
                 Arc::new(Metrics::new()),
             )
@@ -501,7 +501,7 @@ impl Holder {
             .with_peer(peer_ops),
         );
         let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
-            "peer-holder",
+            "peer-granter",
             f.clone(),
             ordo_exec::Executor {
                 pool: pool.clone(),
@@ -548,20 +548,20 @@ impl Holder {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
         });
-        Holder {
+        Granter {
             address: format!("http://{addr}"),
             pool,
             bus,
         }
     }
 
-    /// Store `holder` as `version`, with its expanded grants, and make it
+    /// Store `granter` as `version`, with its expanded grants, and make it
     /// the active version, as an apply and its activation leave them in the
     /// database. Nothing is signalled: the door finds the new version at
     /// its next re-check of an open stream.
     #[allow(dead_code)]
-    async fn activate(&self, version: &str, holder: &str) {
-        let source = format!("{FIXTURE}\n{holder}");
+    async fn activate(&self, version: &str, granter: &str) {
+        let source = format!("{FIXTURE}\n{granter}");
         let program = Program::compile(&source).expect("compiles");
         let ops: Vec<String> = cg::program_ops(&program.doc);
         let grants: Vec<cg::Expanded> = program
@@ -586,7 +586,7 @@ impl Holder {
     }
 }
 
-fn holder_vars(ids: &Ids) -> HashMap<String, String> {
+fn granter_vars(ids: &Ids) -> HashMap<String, String> {
     HashMap::from([
         ("ORDO_AUTH_METHODS".into(), "passkey,ids".into()),
         ("ORDO_AUTH_IDS_KIND".into(), "oidc".into()),
@@ -600,14 +600,14 @@ fn holder_vars(ids: &Ids) -> HashMap<String, String> {
 // ─────────────────────────────── the consumer ───────────────────────────────
 
 /// The settings a consumer node reads.
-fn consumer_vars(ids: &Ids, holder: &Holder, handle: &str) -> HashMap<String, String> {
+fn consumer_vars(ids: &Ids, granter: &Granter, handle: &str) -> HashMap<String, String> {
     HashMap::from([
         ("ORDO_IDENTITY_URL".into(), ids.url.clone()),
         ("ORDO_IDENTITY_ORIGIN".into(), ids.issuer.clone()),
         ("ORDO_IDENTITY_DEPLOYMENT".into(), handle.into()),
-        ("ORDO_PEER_NOTES_URL".into(), holder.address.clone()),
+        ("ORDO_PEER_NOTES_URL".into(), granter.address.clone()),
         ("ORDO_PEER_NOTES_SPACE".into(), DEFAULT_SPACE.into()),
-        // A dropped live read of the holder's grant opens again soon.
+        // A dropped live read of the granter's grant opens again soon.
         ("ORDO_PEER_RECONNECT_SECS".into(), "1".into()),
     ])
 }
@@ -624,12 +624,12 @@ fn key_version_of(handle: &str, version: u32) -> SigningKey {
 /// several nodes of one deployment.
 async fn node(
     ids: &Ids,
-    holder: &Holder,
+    granter: &Granter,
     handle: &str,
     pool: &Pool,
     now: &Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> Arc<PeerClient> {
-    let vars = consumer_vars(ids, holder, handle);
+    let vars = consumer_vars(ids, granter, handle);
     let client = Arc::new(PeerClient::new(
         key_of(handle),
         Arc::new(move |k: &str| vars.get(k).cloned()),
@@ -655,8 +655,8 @@ struct Consumer {
 
 impl Consumer {
     /// The deployment `handle` over its own database, its client reaching
-    /// the holder at `holder` through `ids`.
-    async fn start(name: &str, handle: &str, ids: &Ids, holder: &Holder) -> Consumer {
+    /// the granter at `granter` through `ids`.
+    async fn start(name: &str, handle: &str, ids: &Ids, granter: &Granter) -> Consumer {
         let pg = Pg::scoped(&format!("ordo_peerc_{handle}_{name}"));
         let pool = Pool::connect(PoolConfig {
             db: pg.db.clone(),
@@ -676,7 +676,7 @@ impl Consumer {
             let clock = ids.clock.clone();
             Arc::new(move || clock.now())
         };
-        let client = node(ids, holder, handle, &pool, &now).await;
+        let client = node(ids, granter, handle, &pool, &now).await;
         let apply = DeploymentOps::new(pool.clone(), Arc::new(SinglePool::new(pool.clone())), HOME);
         let peer = PeerOps::new(pool.clone(), HOME, now);
         let _ = peer.client.set(client.clone());
@@ -703,12 +703,12 @@ impl Consumer {
     }
 }
 
-async fn stage(name: &str) -> (Ids, Holder, Consumer, String) {
+async fn stage(name: &str) -> (Ids, Granter, Consumer, String) {
     let ids = Ids::start(name).await;
     let (cookie, ada) = ids.sign_up("viewer", "Ada", 81).await;
-    let holder = Holder::start(name, &ids, &ada).await;
-    let viewer = Consumer::start(name, "viewer", &ids, &holder).await;
-    (ids, holder, viewer, cookie)
+    let granter = Granter::start(name, &ids, &ada).await;
+    let viewer = Consumer::start(name, "viewer", &ids, &granter).await;
+    (ids, granter, viewer, cookie)
 }
 
 /// Register `viewer`'s key through its own door op, with its admin's token.

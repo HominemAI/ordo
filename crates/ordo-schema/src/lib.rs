@@ -310,13 +310,13 @@ pub struct ExternalSource {
 pub struct PeerSource {
     /// The nickname of the `peer` block.
     pub name: String,
-    /// The holder's op the read calls: the op of the `peer` block named
+    /// The granter's op the read calls: the op of the `peer` block named
     /// like the table (`external published from notes.publicNotes` with
     /// `publicNotes` in the block), else `std.<table>.list`.
     pub op: String,
 }
 
-/// A `peer` block: the holder's nickname and the holder's ops this
+/// A `peer` block: the granter's nickname and the granter's ops this
 /// deployment calls through its door, in the order written
 /// (`plan-federation-grants.md` §4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,8 +448,8 @@ pub struct Schema {
     /// the deployment's settings decide sign-in, as before the block.
     pub auth: Option<ordo_syntax::AuthDecl>,
     /// The program's `peer` blocks (`plan-federation-grants.md` §4, step
-    /// G4): each holder this deployment calls through its door, and the
-    /// holder's ops it calls. Checked against the holder's grant at apply
+    /// G4): each granter this deployment calls through its door, and the
+    /// granter's ops it calls. Checked against the granter's grant at apply
     /// (`ordo_host::peer_check`).
     pub peer_uses: Vec<PeerUses>,
     /// The program's `grant` blocks (`plan-federation-grants.md` §3), as

@@ -1,7 +1,7 @@
-//! The holder's door for other Ordo deployments
+//! The granter's door for other Ordo deployments
 //! (`plan-federation-grants.md` 2, 3, 5 and 7, step G3).
 //!
-//! A **consumer** deployment calls this one, the **holder**, with a token
+//! A **consumer** deployment calls this one, the **granter**, with a token
 //! the identity service signed (`ordo_identity::peer_token`, step G2):
 //!
 //! - `typ` `ordo-peer+jwt`: on behalf of a person, `sub` the person,
@@ -111,7 +111,7 @@ enum PersonRefusal {
     Busy,
 }
 
-/// The holder's door for other deployments. One per deployment, shared by
+/// The granter's door for other deployments. One per deployment, shared by
 /// every door the runtime installs, so a token the gate admitted is known
 /// to the door that checks it.
 pub struct PeerDoor {

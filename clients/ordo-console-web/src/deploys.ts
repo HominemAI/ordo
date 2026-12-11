@@ -35,8 +35,8 @@ export interface ActivationRow {
   actor: string;
 }
 
-/** A holder this deployment calls, as its live grant last said. */
-export interface LinkedHolder {
+/** A granter this deployment calls, as its live grant last said. */
+export interface LinkedGranter {
   peer: string;
   handle: string;
   version: string;
@@ -46,7 +46,7 @@ export interface LinkedHolder {
   breaks: { op: string; versions: string[] }[];
   changedAt: number;
   heardAt: number;
-  /** The holder refused this deployment its grant, in its words: nothing is granted. */
+  /** The granter refused this deployment its grant, in its words: nothing is granted. */
   refused?: string | null;
   /** What keeps this deployment from following it that waiting does not fix. */
   trouble?: string | null;
@@ -67,7 +67,7 @@ export interface History {
   stored: StoredVersion[];
   activations: ActivationRow[];
   /** Absent from a host older than the live grant (federation G10). */
-  linked?: { holders: LinkedHolder[]; grants: LinkedGrant[] };
+  linked?: { granters: LinkedGranter[]; grants: LinkedGrant[] };
 }
 
 export interface PlannedChange {

@@ -1,8 +1,8 @@
-//! The holder's door for other Ordo deployments
+//! The granter's door for other Ordo deployments
 //! (`plan-federation-grants.md` 2, 3, 5, 7, step G3), against a real
 //! identity service and a real door over Postgres.
 //!
-//! `notes` is the holder: its file grants `note_viewer` (on behalf of a
+//! `notes` is the granter: its file grants `note_viewer` (on behalf of a
 //! person), `billing as itself`, and `provider ids` (every deployment the
 //! service vouches for, on behalf of a person). `viewer` and `billing` are
 //! consumers tied to those grants by `ORDO_CONSUMER_<NAME>_CLIENT`;
@@ -81,9 +81,9 @@ const HOST: Actor<'static> = Actor {
     client: "host",
 };
 
-/// The holder's program: the conformance fixture, one entity and its ops,
+/// The granter's program: the conformance fixture, one entity and its ops,
 /// and the grants.
-const HOLDER: &str = r#"
+const GRANTER: &str = r#"
 entity journal {
   title: text
 }
@@ -398,9 +398,9 @@ impl Ids {
     }
 }
 
-// ─────────────────────────────── the holder ───────────────────────────────
+// ─────────────────────────────── the granter ───────────────────────────────
 
-struct Holder {
+struct Granter {
     state: ordo_api::ApiState,
     door: Arc<IdentityAccess>,
     clock: Arc<AtomicU64>,
@@ -413,28 +413,28 @@ struct Holder {
     peer: Arc<PeerDoor>,
 }
 
-fn holder_fixture() -> Fixture {
-    Fixture::from_source(&format!("{FIXTURE}\n{HOLDER}"), SEED).expect("the holder compiles")
+fn granter_fixture() -> Fixture {
+    Fixture::from_source(&format!("{FIXTURE}\n{GRANTER}"), SEED).expect("the granter compiles")
 }
 
-impl Holder {
+impl Granter {
     /// `notes`'s door over its own database, signing people in through
     /// the connection `ids` to the service, with `ada` (the service's
     /// person id) a member here as `mem_ada`.
-    async fn start(name: &str, ids: &Ids, ada: &str, sign_up: Provisioning) -> Holder {
-        Holder::start_with(name, ids, ada, sign_up, &[]).await
+    async fn start(name: &str, ids: &Ids, ada: &str, sign_up: Provisioning) -> Granter {
+        Granter::start_with(name, ids, ada, sign_up, &[]).await
     }
 
-    /// [`Holder::start`], with `extra` settings beside the usual ones.
+    /// [`Granter::start`], with `extra` settings beside the usual ones.
     async fn start_with(
         name: &str,
         ids: &Ids,
         ada: &str,
         sign_up: Provisioning,
         extra: &[(&str, &str)],
-    ) -> Holder {
-        let db = format!("ordo_peer_holder_{name}");
-        let f = Arc::new(holder_fixture());
+    ) -> Granter {
+        let db = format!("ordo_peer_granter_{name}");
+        let f = Arc::new(granter_fixture());
         let (state, f, pool) = door_over(f, &db, 50, PoolConfig::from_env(), |k| k).await;
         let pg = Pg::named(&db);
         ordo_host::principal_directory::ensure_table(&pool)
@@ -479,7 +479,7 @@ impl Holder {
         let auth = Arc::new(AuthState::new(
             ProviderRegistry::new(),
             Directory::with_store(sign_up, store),
-            TokenKey::from_secret(b"peer-door-holder"),
+            TokenKey::from_secret(b"peer-door-granter"),
         ));
         let principal = {
             let mut dir = auth.lock_directory();
@@ -535,10 +535,10 @@ impl Holder {
             now.clone(),
         );
         assert!(peer.settings().is_ok(), "{:?}", peer.settings());
-        let mut holder = Holder {
+        let mut granter = Granter {
             door: Arc::new(IdentityAccess::new(
                 ordo_host::deployment_engine(&f, &pg).expect("an engine"),
-                TokenKey::from_secret(b"peer-door-holder"),
+                TokenKey::from_secret(b"peer-door-granter"),
                 Box::new(|| NOW),
                 Arc::new(Metrics::new()),
             )),
@@ -550,19 +550,19 @@ impl Holder {
             keys,
             peer: Arc::new(peer),
         };
-        holder.door = Arc::new(holder.fresh_door());
-        holder.state.access = holder.door.clone();
-        holder
+        granter.door = Arc::new(granter.fresh_door());
+        granter.state.access = granter.door.clone();
+        granter
     }
 
-    /// A door over this database as it is now, with this holder's peer
+    /// A door over this database as it is now, with this granter's peer
     /// door, so what the peer door remembers carries over.
     fn fresh_door(&self) -> IdentityAccess {
         let engine = ordo_host::deployment_engine(&self.fixture, &self.pg).expect("an engine");
         let read = self.clock.clone();
         IdentityAccess::new(
             engine,
-            TokenKey::from_secret(b"peer-door-holder"),
+            TokenKey::from_secret(b"peer-door-granter"),
             Box::new(move || read.load(Ordering::SeqCst)),
             Arc::new(Metrics::new()),
         )
@@ -626,17 +626,17 @@ fn refused(got: &(StatusCode, Value)) -> String {
 }
 
 /// A service with Ada signed up to `viewer` and joined to `stranger`, and
-/// the holder.
-async fn stage(name: &str) -> (Ids, Holder, String, String) {
+/// the granter.
+async fn stage(name: &str) -> (Ids, Granter, String, String) {
     stage_with(name, Provisioning::AutoOnboard).await
 }
 
-async fn stage_with(name: &str, sign_up: Provisioning) -> (Ids, Holder, String, String) {
+async fn stage_with(name: &str, sign_up: Provisioning) -> (Ids, Granter, String, String) {
     let ids = Ids::start(name).await;
     let (cookie, ada) = ids.sign_up("viewer", "Ada", 71).await;
     ids.join(&cookie, "stranger").await;
-    let holder = Holder::start(name, &ids, &ada, sign_up).await;
-    (ids, holder, cookie, ada)
+    let granter = Granter::start(name, &ids, &ada, sign_up).await;
+    (ids, granter, cookie, ada)
 }
 
 /// **A call made for a person carries no second step** (owner, 2026-12-09:
@@ -647,22 +647,22 @@ async fn stage_with(name: &str, sign_up: Provisioning) -> (Ids, Holder, String, 
 async fn a_call_for_a_person_is_refused_in_a_space_that_requires_a_second_step() {
     use ordo_host::second_factors::SecondStepLevels;
     use ordo_identity::second_step::{DeploymentMode, TenantMode};
-    let (ids, holder, cookie, _ada) = stage("behalf_second").await;
+    let (ids, granter, cookie, _ada) = stage("behalf_second").await;
     let levels = Arc::new(SecondStepLevels::new(DeploymentMode::Enabled));
-    holder.door.wire_second_step(levels.clone());
+    granter.door.wire_second_step(levels.clone());
     let id_token = ids.id_token("viewer", &cookie).await;
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
 
     // No requirement: answered.
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
-    holder.record();
+    granter.record();
 
     // The space requires a second step: refused, and recorded.
     levels.set(DEFAULT_SPACE, TenantMode::Required);
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
-    let record = holder.record();
+    let record = granter.record();
     assert!(
         record
             .iter()
@@ -672,29 +672,29 @@ async fn a_call_for_a_person_is_refused_in_a_space_that_requires_a_second_step()
 
     // Lifted again: answered.
     levels.set(DEFAULT_SPACE, TenantMode::Inherit);
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 }
 
 /// A deleted space refuses a call for a person as it refuses a direct one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_for_a_person_is_refused_in_an_erased_space() {
-    let (ids, holder, cookie, _ada) = stage("behalf_erased").await;
+    let (ids, granter, cookie, _ada) = stage("behalf_erased").await;
     let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gone.clone();
-    holder
+    granter
         .door
         .wire_custody(Arc::new(move |_| !g.load(Ordering::SeqCst)));
     let id_token = ids.id_token("viewer", &cookie).await;
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
-    holder.record();
+    granter.record();
 
     gone.store(true, Ordering::SeqCst);
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
-    let record = holder.record();
+    let record = granter.record();
     assert!(
         record
             .iter()
@@ -705,19 +705,19 @@ async fn a_call_for_a_person_is_refused_in_an_erased_space() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further() {
-    let (ids, holder, cookie, _ada) = stage("behalf").await;
+    let (ids, granter, cookie, _ada) = stage("behalf").await;
     let id_token = ids.id_token("viewer", &cookie).await;
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
 
-    // In the grant: runs as Ada's member here, under the holder's rules.
-    let got = holder.call(&t, "std.journal.list").await;
+    // In the grant: runs as Ada's member here, under the granter's rules.
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
     assert_eq!(got.1["rows"][0]["title"], "first", "{}", got.1);
-    let got = holder.call(&t, "addEntry").await;
+    let got = granter.call(&t, "addEntry").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 
     // Outside the grant: named, with the line to add.
-    let why = refused(&holder.call(&t, "archiveEntry").await);
+    let why = refused(&granter.call(&t, "archiveEntry").await);
     assert!(
         why.contains("consumer `viewer`, op `archiveEntry`"),
         "{why}"
@@ -728,7 +728,7 @@ async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further(
     );
 
     // Recorded with the person and the consumer.
-    let record = holder.record();
+    let record = granter.record();
     let allowed: Vec<_> = record.iter().filter(|r| r.2.is_none()).collect();
     assert_eq!(allowed.len(), 2, "{record:?}");
     assert!(
@@ -747,9 +747,9 @@ async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further(
     // behalf of a person, for its own ops.
     let id_token = ids.id_token("stranger", &cookie).await;
     let t = ids.on_behalf("stranger", &id_token, "notes", "").await;
-    let got = holder.call(&t, "std.journal.get?id=j_1").await;
+    let got = granter.call(&t, "std.journal.get?id=j_1").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(
         why.contains("`grant provider ids` does not grant it"),
         "{why}"
@@ -758,7 +758,7 @@ async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further(
     // As itself, `stranger` is nobody's consumer here: named, with the
     // setting.
     let t = ids.as_itself("stranger", "notes").await;
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(
         why.contains("`stranger` is not a consumer of this deployment"),
         "{why}"
@@ -771,13 +771,13 @@ async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_consumer_calls_as_itself_only_under_a_grant_marked_as_itself() {
-    let (ids, holder, _cookie, _ada) = stage("itself").await;
+    let (ids, granter, _cookie, _ada) = stage("itself").await;
 
     let t = ids.as_itself("billing", "notes").await;
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
     assert!(
-        holder
+        granter
             .record()
             .iter()
             .any(|r| r.0.contains("consumer:billing") && r.1 == "peer-client billing"),
@@ -785,10 +785,10 @@ async fn a_consumer_calls_as_itself_only_under_a_grant_marked_as_itself() {
     );
     // As itself it reaches the deployment's own space only.
     assert!(matches!(
-        holder.door.check(&t, "elsewhere", "std.journal.list"),
+        granter.door.check(&t, "elsewhere", "std.journal.list"),
         ordo_api::AccessDecision::Deny
     ));
-    let why = holder
+    let why = granter
         .door
         .peer_refused(&t, "elsewhere", "std.journal.list")
         .expect("named");
@@ -797,12 +797,12 @@ async fn a_consumer_calls_as_itself_only_under_a_grant_marked_as_itself() {
         "{why}"
     );
     // Not in its grant.
-    let why = refused(&holder.call(&t, "addEntry").await);
+    let why = refused(&granter.call(&t, "addEntry").await);
     assert!(why.contains("consumer `billing`, op `addEntry`"), "{why}");
 
     // `viewer`'s grant has no `as itself`.
     let t = ids.as_itself("viewer", "notes").await;
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(
         why.contains("`grant note_viewer` allows calls on behalf of a person only"),
         "{why}"
@@ -815,37 +815,37 @@ async fn a_consumer_calls_as_itself_only_under_a_grant_marked_as_itself() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_refused() {
-    let (ids, holder, cookie, _ada) = stage("refusals").await;
+    let (ids, granter, cookie, _ada) = stage("refusals").await;
     let id_token = ids.id_token("viewer", &cookie).await;
 
     // For another deployment.
     let t = ids.on_behalf("viewer", &id_token, "hal", "").await;
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(why.contains("the token is for `ordo-peer:hal`"), "{why}");
     assert!(why.contains("audience `notes`"), "{why}");
 
     // A loop: the call already came through `notes`.
     let t = ids.on_behalf("viewer", &id_token, "notes", "notes").await;
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(
         why.contains("already passed through `notes` (chain notes → viewer → notes)"),
         "{why}"
     );
-    assert!(holder
+    assert!(granter
         .record()
         .iter()
         .any(|r| r.2 == Some(RecordedDecision::PeerLoop)));
 
     // A chain that does not reach `notes` passes.
     let t = ids.on_behalf("viewer", &id_token, "notes", "hal").await;
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 
     // Expired: the same token, once its life is over.
-    holder.clock.store(NOW + 3_600, Ordering::SeqCst);
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    granter.clock.store(NOW + 3_600, Ordering::SeqCst);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(why.contains("the token expired at"), "{why}");
-    holder.clock.store(NOW, Ordering::SeqCst);
+    granter.clock.store(NOW, Ordering::SeqCst);
 
     // A forgery: the right shape, signed by somebody else. The uniform
     // denial, naming nothing.
@@ -856,7 +856,7 @@ async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_
                  "iat": NOW, "exp": NOW + 60, "jti": "f" }),
         &SigningKey::from_bytes(&[9; 32]),
     );
-    let got = holder.call(&forged, "std.journal.list").await;
+    let got = granter.call(&forged, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
     assert!(
         !got.1["error"]["message"]
@@ -866,13 +866,13 @@ async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_
         "{}",
         got.1
     );
-    assert!(holder
+    assert!(granter
         .door
         .peer_refused(&forged, DEFAULT_SPACE, "std.journal.list")
         .is_none());
 }
 
-/// **`ORDO_PEER_MAX_CHAIN` bounds the chain at the holder's door.** With 2
+/// **`ORDO_PEER_MAX_CHAIN` bounds the chain at the granter's door.** With 2
 /// set, a call that passed through 1 deployment before the consumer (2 in
 /// all) is taken, and one through 2 (3 in all) is refused, naming the
 /// setting. The refusal is recorded as a peer token refusal.
@@ -880,7 +880,7 @@ async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_
 async fn a_chain_longer_than_the_setting_is_refused_at_the_door() {
     let ids = Ids::start("chainmax").await;
     let (cookie, ada) = ids.sign_up("viewer", "Ada", 73).await;
-    let holder = Holder::start_with(
+    let granter = Granter::start_with(
         "chainmax",
         &ids,
         &ada,
@@ -892,37 +892,37 @@ async fn a_chain_longer_than_the_setting_is_refused_at_the_door() {
 
     // `hal` then `viewer`: 2 deployments, at the setting.
     let t = ids.on_behalf("viewer", &id_token, "notes", "hal").await;
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 
     // `hal`, `mill`, then `viewer`: 3, one past it.
     let t = ids
         .on_behalf("viewer", &id_token, "notes", "hal mill")
         .await;
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(
         why.contains("the call passed through 3 deployments, and this deployment takes at most 2"),
         "{why}"
     );
     assert!(why.contains("ORDO_PEER_MAX_CHAIN"), "{why}");
-    assert!(holder
+    assert!(granter
         .record()
         .iter()
         .any(|r| r.2 == Some(RecordedDecision::PeerTokenRefused)));
 }
 
 /// **`ORDO_PEER_DOOR_LEEWAY_SECS` is how far a token's `iat` may be ahead
-/// of the holder's clock, and nothing else.** With 10 set, a token issued
-/// 10 seconds ahead of the holder's clock is taken and one 11 ahead is
+/// of the granter's clock, and nothing else.** With 10 set, a token issued
+/// 10 seconds ahead of the granter's clock is taken and one 11 ahead is
 /// refused, naming the setting. The leeway does not stretch a token's life:
 /// the call at `exp` is refused as expired though it is inside the leeway
 /// (`peer_token::verify` checks `now >= exp` alone, so the setting's name,
 /// a leeway, reads wider than what it does).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_token_issued_ahead_of_the_holders_clock_is_taken_inside_the_leeway_only() {
+async fn a_token_issued_ahead_of_the_granters_clock_is_taken_inside_the_leeway_only() {
     let ids = Ids::start("leeway").await;
     let (cookie, ada) = ids.sign_up("viewer", "Ada", 74).await;
-    let holder = Holder::start_with(
+    let granter = Granter::start_with(
         "leeway",
         &ids,
         &ada,
@@ -944,28 +944,28 @@ async fn a_token_issued_ahead_of_the_holders_clock_is_taken_inside_the_leeway_on
     let exp = claims(&lived)["exp"].as_u64().unwrap();
     assert!(iat <= exp - 2, "a token with a life: {iat} to {exp}");
 
-    holder.clock.store(iat - 10, Ordering::SeqCst);
-    let got = holder.call(&inside, "std.journal.list").await;
+    granter.clock.store(iat - 10, Ordering::SeqCst);
+    let got = granter.call(&inside, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "10 ahead is inside: {}", got.1);
 
-    holder.clock.store(iat - 11, Ordering::SeqCst);
-    let why = refused(&holder.call(&outside, "std.journal.list").await);
+    granter.clock.store(iat - 11, Ordering::SeqCst);
+    let why = refused(&granter.call(&outside, "std.journal.list").await);
     assert!(why.contains("issued in the future"), "{why}");
     assert!(why.contains("ORDO_PEER_DOOR_LEEWAY_SECS"), "{why}");
     assert!(why.contains("(10 seconds)"), "{why}");
 
     // The other end of the token's life takes no leeway.
-    holder.clock.store(exp - 1, Ordering::SeqCst);
-    let got = holder.call(&lived, "std.journal.list").await;
+    granter.clock.store(exp - 1, Ordering::SeqCst);
+    let got = granter.call(&lived, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
-    holder.clock.store(exp, Ordering::SeqCst);
-    let why = refused(&holder.call(&lived, "std.journal.list").await);
+    granter.clock.store(exp, Ordering::SeqCst);
+    let why = refused(&granter.call(&lived, "std.journal.list").await);
     assert!(why.contains("the token expired at"), "{why}");
 }
 
-/// The links in the holder's directory for `authenticator`.
-async fn linked(holder: &Holder, authenticator: &str) -> usize {
-    holder
+/// The links in the granter's directory for `authenticator`.
+async fn linked(granter: &Granter, authenticator: &str) -> usize {
+    granter
         .pool
         .rows(&format!(
             "SELECT principal FROM \"$authenticator\" WHERE authenticator = {}",
@@ -977,31 +977,31 @@ async fn linked(holder: &Holder, authenticator: &str) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_person_new_to_the_holder_follows_its_sign_up_rules() {
+async fn a_person_new_to_the_granter_follows_its_sign_up_rules() {
     // Invite-only: Bo, unknown here, is refused by name, and nothing is
     // made for him.
-    let (ids, holder, _cookie, _ada) = stage_with("invite", Provisioning::InviteOnly).await;
+    let (ids, granter, _cookie, _ada) = stage_with("invite", Provisioning::InviteOnly).await;
     let (bo_cookie, bo) = ids.sign_up("viewer", "Bo", 72).await;
     let id_token = ids.id_token("viewer", &bo_cookie).await;
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
-    let why = refused(&holder.call(&t, "std.journal.list").await);
+    let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(why.contains("sign-up is invite-only"), "{why}");
-    assert_eq!(linked(&holder, &format!("oidc:ids:{bo}")).await, 0);
+    assert_eq!(linked(&granter, &format!("oidc:ids:{bo}")).await, 0);
 
     // Open sign-up: Bo is made a person here, through the same link a
     // direct sign-in makes, with no membership and so no data: the
-    // holder's own rules give him the uniform denial.
-    let (ids, holder, _cookie, _ada) = stage_with("open", Provisioning::AutoOnboard).await;
+    // granter's own rules give him the uniform denial.
+    let (ids, granter, _cookie, _ada) = stage_with("open", Provisioning::AutoOnboard).await;
     let (bo_cookie, bo) = ids.sign_up("viewer", "Bo", 73).await;
     let id_token = ids.id_token("viewer", &bo_cookie).await;
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
-    assert!(holder
+    assert!(granter
         .door
         .peer_refused(&t, DEFAULT_SPACE, "std.journal.list")
         .is_none());
-    assert_eq!(linked(&holder, &format!("oidc:ids:{bo}")).await, 1);
+    assert_eq!(linked(&granter, &format!("oidc:ids:{bo}")).await, 1);
 }
 
 /// The grant is checked before a person new here is made (owner,
@@ -1010,7 +1010,7 @@ async fn a_person_new_to_the_holder_follows_its_sign_up_rules() {
 /// is counted in the same step); a covered op makes the record once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_person_is_made_here_only_for_an_op_the_grant_covers() {
-    let (ids, holder, _cookie, _ada) = stage_with("order", Provisioning::AutoOnboard).await;
+    let (ids, granter, _cookie, _ada) = stage_with("order", Provisioning::AutoOnboard).await;
     let (bo_cookie, bo) = ids.sign_up("viewer", "Bo", 74).await;
     ids.join(&bo_cookie, "stranger").await;
     let bo_link = format!("oidc:ids:{bo}");
@@ -1018,16 +1018,16 @@ async fn a_new_person_is_made_here_only_for_an_op_the_grant_covers() {
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
 
     // Not in `grant note_viewer`: refused by name, nothing made.
-    let why = refused(&holder.call(&t, "archiveEntry").await);
+    let why = refused(&granter.call(&t, "archiveEntry").await);
     assert!(why.contains("does not grant it"), "{why}");
-    assert_eq!(linked(&holder, &bo_link).await, 0);
+    assert_eq!(linked(&granter, &bo_link).await, 0);
 
     // In it: the same token makes Bo a person here, once.
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
-    assert_eq!(linked(&holder, &bo_link).await, 1);
-    let _ = holder.call(&t, "std.journal.list").await;
-    assert_eq!(linked(&holder, &bo_link).await, 1);
+    assert_eq!(linked(&granter, &bo_link).await, 1);
+    let _ = granter.call(&t, "std.journal.list").await;
+    assert_eq!(linked(&granter, &bo_link).await, 1);
 
     // Through `grant provider ids`: an op outside it makes nothing for a
     // consumer no grant names.
@@ -1036,10 +1036,10 @@ async fn a_new_person_is_made_here_only_for_an_op_the_grant_covers() {
     let id_token = ids.id_token("stranger", &cy_cookie).await;
     let t = ids.on_behalf("stranger", &id_token, "notes", "").await;
     let cy_link = format!("oidc:ids:{cy}");
-    let _ = refused(&holder.call(&t, "std.journal.list").await);
-    assert_eq!(linked(&holder, &cy_link).await, 0);
-    let _ = holder.call(&t, "std.journal.get").await;
-    assert_eq!(linked(&holder, &cy_link).await, 1);
+    let _ = refused(&granter.call(&t, "std.journal.list").await);
+    assert_eq!(linked(&granter, &cy_link).await, 0);
+    let _ = granter.call(&t, "std.journal.get").await;
+    assert_eq!(linked(&granter, &cy_link).await, 1);
 }
 
 /// `GET /op/{op}?live=1` as `token`: the status, and the first frame when
@@ -1083,8 +1083,8 @@ async fn subscribe(state: &ordo_api::ApiState, token: &str, op: &str) -> (Status
 /// gate without the op, so no on-behalf call through it made a record.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_read_on_behalf_of_a_new_person_is_gated_with_its_op() {
-    let (ids, mut holder, _cookie, _ada) = stage_with("live", Provisioning::AutoOnboard).await;
-    holder.served_through_the_swappable_door();
+    let (ids, mut granter, _cookie, _ada) = stage_with("live", Provisioning::AutoOnboard).await;
+    granter.served_through_the_swappable_door();
     let (bo_cookie, bo) = ids.sign_up("viewer", "Bo", 76).await;
     ids.join(&bo_cookie, "stranger").await;
     let bo_link = format!("oidc:ids:{bo}");
@@ -1093,22 +1093,22 @@ async fn a_live_read_on_behalf_of_a_new_person_is_gated_with_its_op() {
     // only: its live read of the list makes nothing.
     let id_token = ids.id_token("stranger", &bo_cookie).await;
     let t = ids.on_behalf("stranger", &id_token, "notes", "").await;
-    let (status, body) = subscribe(&holder.state, &t, "std.journal.list").await;
+    let (status, body) = subscribe(&granter.state, &t, "std.journal.list").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("does not grant it"), "{body}");
-    assert_eq!(linked(&holder, &bo_link).await, 0);
+    assert_eq!(linked(&granter, &bo_link).await, 0);
 
     // `grant note_viewer` covers it: the live read makes Bo a person here.
-    // Not a member yet, so the holder's own rules refuse the read.
+    // Not a member yet, so the granter's own rules refuse the read.
     let id_token = ids.id_token("viewer", &bo_cookie).await;
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
-    let (status, body) = subscribe(&holder.state, &t, "std.journal.list").await;
+    let (status, body) = subscribe(&granter.state, &t, "std.journal.list").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(linked(&holder, &bo_link).await, 1);
+    assert_eq!(linked(&granter, &bo_link).await, 1);
 
     // Made a member, and the door rebuilt as a membership change rebuilds
     // it: the same token's live read streams the rows.
-    let principal = holder
+    let principal = granter
         .pool
         .rows(&format!(
             "SELECT principal FROM \"$authenticator\" WHERE authenticator = {}",
@@ -1120,7 +1120,7 @@ async fn a_live_read_on_behalf_of_a_new_person_is_gated_with_its_op() {
         .next()
         .and_then(|r| r.into_iter().next().flatten())
         .expect("Bo's principal");
-    holder
+    granter
         .pg
         .exec(&format!(
             "INSERT INTO members (\"$space\", id, principal, \"displayName\", kind, \
@@ -1128,11 +1128,11 @@ async fn a_live_read_on_behalf_of_a_new_person_is_gated_with_its_op() {
              '{principal}', 'Bo', 'principal', 1, 'manager', 'active', '2026-11-30')"
         ))
         .expect("Bo a member");
-    holder.served_through_the_swappable_door();
-    let (status, frame) = subscribe(&holder.state, &t, "std.journal.list").await;
+    granter.served_through_the_swappable_door();
+    let (status, frame) = subscribe(&granter.state, &t, "std.journal.list").await;
     assert_eq!(status, StatusCode::OK, "{frame}");
     assert!(frame.contains("first"), "the rows stream: {frame}");
-    assert_eq!(linked(&holder, &bo_link).await, 1, "made once");
+    assert_eq!(linked(&granter, &bo_link).await, 1, "made once");
 }
 
 /// A flood of tokens does not cost a caller its admission: tokens the
@@ -1143,7 +1143,7 @@ async fn a_live_read_on_behalf_of_a_new_person_is_gated_with_its_op() {
 async fn a_flood_of_bad_tokens_does_not_cost_a_caller_its_admission() {
     let ids = Ids::start("flood").await;
     let (cookie, ada) = ids.sign_up("viewer", "Ada", 72).await;
-    let holder = Holder::start_with(
+    let granter = Granter::start_with(
         "flood",
         &ids,
         &ada,
@@ -1153,7 +1153,7 @@ async fn a_flood_of_bad_tokens_does_not_cost_a_caller_its_admission() {
     .await;
 
     let t = ids.as_itself("billing", "notes").await;
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 
     // 200 forgeries, each a token of its own, all past the cap.
@@ -1165,7 +1165,7 @@ async fn a_flood_of_bad_tokens_does_not_cost_a_caller_its_admission() {
                      "iat": NOW, "exp": NOW + 60, "jti": format!("f{i}") }),
             &SigningKey::from_bytes(&[9; 32]),
         );
-        let got = holder.call(&forged, "std.journal.list").await;
+        let got = granter.call(&forged, "std.journal.list").await;
         assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
     }
     // 20 signed tokens the door refuses, for another deployment: past the
@@ -1175,18 +1175,18 @@ async fn a_flood_of_bad_tokens_does_not_cost_a_caller_its_admission() {
         // A chain of its own makes each assertion and token new.
         let chain = format!("c{i}");
         let other = ids.on_behalf("viewer", &id_token, "hal", &chain).await;
-        let why = refused(&holder.call(&other, "std.journal.list").await);
+        let why = refused(&granter.call(&other, "std.journal.list").await);
         assert!(why.contains("the token is for `ordo-peer:hal`"), "{why}");
     }
 
     // The admission still stands: decided without asking the gate again.
     assert!(
         !matches!(
-            holder.door.check(&t, DEFAULT_SPACE, "std.journal.list"),
+            granter.door.check(&t, DEFAULT_SPACE, "std.journal.list"),
             ordo_api::AccessDecision::Deny
         ),
         "the caller lost its admission"
     );
-    let got = holder.call(&t, "std.journal.list").await;
+    let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 }

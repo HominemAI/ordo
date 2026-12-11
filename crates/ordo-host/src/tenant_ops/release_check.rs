@@ -62,12 +62,12 @@
 //! marked `soon` when the window ends within 3 months of this release.
 //!
 //! **Peers** ([`neighbours`], `plan-evolution-federation.md` §5, owner
-//! ruling 2026-11-23, Q16). Each holder a checked version's `peer` block
+//! ruling 2026-11-23, Q16). Each granter a checked version's `peer` block
 //! names is listed with the version and Ordo release it serves, as its
-//! live grant last said (`peer_ops::HOLDERS_TABLE`). It came through the
+//! live grant last said (`peer_ops::GRANTERS_TABLE`). It came through the
 //! door and does not fail the check. Deployments on 2 releases talk only
 //! through the door, whose ops are the contract. A consumer's release is
-//! not known here: a holder keeps nothing about its consumers (owner,
+//! not known here: a granter keeps nothing about its consumers (owner,
 //! 2026-11-30, `federation-build-5-choices-from-steps` ask 29).
 //!
 //! Function code is checked as the host loads it, by hash and table; the
@@ -147,7 +147,7 @@ pub struct Report {
     pub neighbours: Vec<Neighbour>,
 }
 
-/// A holder this deployment calls (`plan-evolution-federation.md` §5).
+/// A granter this deployment calls (`plan-evolution-federation.md` §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Neighbour {
     /// `peer`.
@@ -350,12 +350,12 @@ pub fn neighbour_lines(neighbours: &[Neighbour], this: &str) -> Vec<String> {
     out
 }
 
-/// **Each holder** this deployment calls, and the version and release each
+/// **Each granter** this deployment calls, and the version and release each
 /// serves (`plan-evolution-federation.md` §5, Q16).
 ///
-/// Holders come from `schemas`, the checked versions' compiled programs:
-/// each `peer` block, with what its holder last answered (its live grant,
-/// or this deployment's last apply). Consumers are not listed: a holder
+/// Granters come from `schemas`, the checked versions' compiled programs:
+/// each `peer` block, with what its granter last answered (its live grant,
+/// or this deployment's last apply). Consumers are not listed: a granter
 /// keeps nothing about them (owner, 2026-11-30, ask 29).
 pub async fn neighbours(
     pool: &Pool,
@@ -365,7 +365,7 @@ pub async fn neighbours(
         .iter()
         .flat_map(|s| crate::peer_uses::calls_of(s).into_iter().map(|p| p.name))
         .collect();
-    let seen = crate::peer_uses::holders(pool).await?;
+    let seen = crate::peer_uses::granters(pool).await?;
     Ok(peers
         .iter()
         .map(|name| match seen.iter().find(|h| &h.peer == name) {
@@ -878,7 +878,7 @@ pub async fn run(pool: &Pool, cfg: &PoolConfig) -> Result<Report, PoolError> {
             }
         }
     }
-    // The holders every checked version that compiles calls, and the
+    // The granters every checked version that compiles calls, and the
     // consumers that call this deployment.
     let schemas: Vec<ordo_schema::Schema> = artifacts
         .values()

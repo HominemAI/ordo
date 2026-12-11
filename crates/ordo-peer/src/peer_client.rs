@@ -2,7 +2,7 @@
 //! (`plan-federation-grants.md` 4, 5 and 7, step G4).
 //!
 //! This deployment is the **consumer**; the deployment it calls is the
-//! **holder**. Every call to a holder, and every request to the identity
+//! **granter**. Every call to a granter, and every request to the identity
 //! service that makes one possible, goes through [`PeerClient`] and fails as
 //! one [`PeerClientError`] (AGENTS.md rule 9).
 //!
@@ -18,27 +18,27 @@
 //!   no token (G9).
 //! - Signs a fresh client assertion (RFC 7523) for each token it asks for,
 //!   and asks the service's token endpoint for a token addressed to the
-//!   holder: as itself (`client_credentials`) or on behalf of a person (RFC
+//!   granter: as itself (`client_credentials`) or on behalf of a person (RFC
 //!   8693 token exchange, with the person's ID token this deployment holds).
 //! - Passes the call chain on: the chain of the call this deployment is
 //!   serving goes to the service as `ordo_chain`, which writes it into the
 //!   token under its signature (rule 9, the loop check).
-//! - Calls the holder's door: `GET /op/<read>` or `POST /op/<write>`, in
-//!   one of the holder's spaces, with that token.
+//! - Calls the granter's door: `GET /op/<read>` or `POST /op/<write>`, in
+//!   a space in the granter deployment, with that token.
 //!
 //! # Where it reaches
 //!
 //! The identity service at `ORDO_IDENTITY_URL`, under the rules
-//! [`ordo_signin::identity_keys`] keeps. A holder at `ORDO_PEER_<NAME>_URL`,
+//! [`ordo_signin::identity_keys`] keeps. A granter at `ORDO_PEER_<NAME>_URL`,
 //! where `<NAME>` is the `peer` block's nickname upper-cased; its handle at
 //! the identity service is `ORDO_PEER_<NAME>_DEPLOYMENT` (default the
-//! nickname). A call is made in the space the app named at that holder
+//! nickname). A call is made in the space the app named at that granter
 //! (`$peerSpace`, owner 2026-12-06), or else in `ORDO_PEER_<NAME>_SPACE`,
 //! the default. A call as itself reaches only the default.
 //! The address is a setting, never the file, so one file works in every
 //! environment. Plain `http://` reaches loopback only, unless
 //! `ORDO_PEER_PLAIN_HTTP=on`: the token would cross the wire in the clear.
-//! A holder is the deployment owner's own sibling, reached directly and not
+//! A granter is the deployment owner's own sibling, reached directly and not
 //! through the egress kernel, as the identity service is.
 //!
 //! # One error
@@ -66,17 +66,17 @@ use ordo_signin::identity_keys::{
     URL_ENV as IDS_URL_ENV,
 };
 
-/// `on` lets a holder's door be plain `http://` to a host that is not
+/// `on` lets a granter's door be plain `http://` to a host that is not
 /// loopback.
 pub const PLAIN_HTTP_ENV: &str = "ORDO_PEER_PLAIN_HTTP";
-/// How long one request to a holder or the identity service may take,
+/// How long one request to a granter or the identity service may take,
 /// connect to last byte: `ORDO_PEER_TIMEOUT_SECS`, a whole number of
-/// seconds from 1. A holder slower than this refuses the op touching it
+/// seconds from 1. A granter slower than this refuses the op touching it
 /// (step G5).
 pub const TIMEOUT_ENV: &str = "ORDO_PEER_TIMEOUT_SECS";
 /// [`TIMEOUT_ENV`]'s default.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
-/// The largest answer read from a holder or the identity service, in
+/// The largest answer read from a granter or the identity service, in
 /// bytes: `ORDO_PEER_MAX_ANSWER_BYTES`.
 pub const MAX_ANSWER_BYTES_ENV: &str = "ORDO_PEER_MAX_ANSWER_BYTES";
 /// [`MAX_ANSWER_BYTES_ENV`]'s default, 4 MiB.
@@ -93,7 +93,7 @@ pub const DEFAULT_ASSERTION_SECS: u64 = 60;
 pub const KEY_SYNC_SECS_ENV: &str = "ORDO_PEER_KEY_SYNC_SECS";
 /// [`KEY_SYNC_SECS_ENV`]'s default.
 pub const DEFAULT_KEY_SYNC_SECS: u64 = 15;
-/// How long the live subscription to a holder's grant waits before it
+/// How long the live subscription to a granter's grant waits before it
 /// opens again after its first failure: `ORDO_PEER_RECONNECT_SECS`, 1 to
 /// 3600. Each failure in a row doubles it, up to
 /// [`RECONNECT_MAX_SECS_ENV`]. A stream that ended in order after it had
@@ -101,8 +101,8 @@ pub const DEFAULT_KEY_SYNC_SECS: u64 = 15;
 pub const RECONNECT_SECS_ENV: &str = "ORDO_PEER_RECONNECT_SECS";
 /// [`RECONNECT_SECS_ENV`]'s default.
 pub const DEFAULT_RECONNECT_SECS: u64 = 5;
-/// The longest wait between tries, however long a holder stays down, and
-/// the wait after a failure no retry fixes (a setting, a holder whose
+/// The longest wait between tries, however long a granter stays down, and
+/// the wait after a failure no retry fixes (a setting, a granter whose
 /// release cannot send its grant live): `ORDO_PEER_RECONNECT_MAX_SECS`, 1
 /// to 86400.
 pub const RECONNECT_MAX_SECS_ENV: &str = "ORDO_PEER_RECONNECT_MAX_SECS";
@@ -110,7 +110,7 @@ pub const RECONNECT_MAX_SECS_ENV: &str = "ORDO_PEER_RECONNECT_MAX_SECS";
 pub const DEFAULT_RECONNECT_MAX_SECS: u64 = 300;
 /// How long before its token's `exp` a live stream is closed and opened
 /// again with a fresh token: 2 of the door's heartbeats, so a heartbeat
-/// always falls inside the window. The holder re-checks a stream's token
+/// always falls inside the window. The granter re-checks a stream's token
 /// on its own tick, and closes it with an error once the token expired.
 pub const RENEW_BEFORE_SECS: u64 = 2 * ordo_api::router::HEARTBEAT_SECS;
 
@@ -120,7 +120,7 @@ pub fn reconnect_wait(first: u64, cap: u64, failures: u32) -> Duration {
     let doubled = first.saturating_mul(1u64 << failures.saturating_sub(1).min(20));
     Duration::from_secs(doubled.min(cap.max(first)))
 }
-/// How long a live stream from a holder may stay silent before it is taken
+/// How long a live stream from a granter may stay silent before it is taken
 /// as lost: 4 of the door's heartbeats.
 pub const LIVE_SILENCE: Duration = Duration::from_secs(4 * ordo_api::router::HEARTBEAT_SECS);
 
@@ -202,17 +202,17 @@ pub const TOKEN_PATH: &str = "/oidc/token";
 /// How a setting is read: the process environment, or a test's map.
 pub type Settings = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// `ORDO_PEER_<NAME>_URL`: where the holder's door answers. Named once,
+/// `ORDO_PEER_<NAME>_URL`: where the granter's door answers. Named once,
 /// where the program's externals are resolved.
 pub use ordo_exec::peer::door_url_env as url_env;
 
-/// `ORDO_PEER_<NAME>_DEPLOYMENT`: the holder's handle at the identity
+/// `ORDO_PEER_<NAME>_DEPLOYMENT`: the granter's handle at the identity
 /// service.
 pub fn deployment_env(peer: &str) -> String {
     format!("ORDO_PEER_{}_DEPLOYMENT", peer.to_ascii_uppercase())
 }
 
-/// `ORDO_PEER_<NAME>_SPACE`: the holder's space a call is made in when the
+/// `ORDO_PEER_<NAME>_SPACE`: the space in the granter deployment a call is made in when the
 /// app names none (`$peerSpace`), and the only one a call as itself reaches.
 pub fn space_env(peer: &str) -> String {
     format!("ORDO_PEER_{}_SPACE", peer.to_ascii_uppercase())
@@ -293,21 +293,21 @@ pub fn consumer_key_version(
 pub enum Action {
     /// The same call can succeed later with nothing changed here.
     Retry,
-    /// The holder or the service refused it; it will not succeed as asked.
+    /// The granter or the service refused it; it will not succeed as asked.
     Refuse,
     /// A setting or a registration is missing or wrong; the message names
     /// it.
     FixInput,
 }
 
-/// Why a call to a holder, or a request to the identity service for one,
+/// Why a call to a granter, or a request to the identity service for one,
 /// failed. Each variant names the address or the setting and keeps its
 /// cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerClientError {
     /// A setting is missing or not usable. `setting` is its name.
     Setting { setting: String, why: String },
-    /// The service or the holder could not be reached, or did not answer
+    /// The service or the granter could not be reached, or did not answer
     /// in time, or answered 5xx.
     Unreachable { what: String, cause: String },
     /// The identity service did not take this deployment's client
@@ -316,9 +316,9 @@ pub enum PeerClientError {
     /// The identity service refused the token asked for: an audience that
     /// is not a registered deployment, a person's token it does not take.
     TokenRefused { code: String, message: String },
-    /// The holder refused the call: the message says which grant line or
+    /// The granter refused the call: the message says which grant line or
     /// setting would allow it.
-    HolderRefused {
+    GranterRefused {
         peer: String,
         op: String,
         status: u16,
@@ -348,13 +348,13 @@ impl PeerClientError {
     pub fn action(&self) -> Action {
         match self {
             PeerClientError::Unreachable { .. } => Action::Retry,
-            PeerClientError::HolderRefused { status, .. } if *status == 429 => Action::Retry,
+            PeerClientError::GranterRefused { status, .. } if *status == 429 => Action::Retry,
             PeerClientError::Setting { .. }
             | PeerClientError::KeyNotRegistered { .. }
             | PeerClientError::KeyLost { .. }
             | PeerClientError::Custody(_) => Action::FixInput,
             PeerClientError::TokenRefused { .. }
-            | PeerClientError::HolderRefused { .. }
+            | PeerClientError::GranterRefused { .. }
             | PeerClientError::RegistrationRefused { .. }
             | PeerClientError::Answer { .. } => Action::Refuse,
         }
@@ -366,12 +366,12 @@ impl PeerClientError {
     }
 
     /// Does it wait for a person, so trying again soon changes nothing? A
-    /// setting to fix ([`Action::FixInput`]), or a holder whose release
+    /// setting to fix ([`Action::FixInput`]), or a granter whose release
     /// cannot serve its grant live (`not_live`): it is upgraded by its
     /// owner, not by a retry.
     pub fn waits_for_a_person(&self) -> bool {
         self.action() == Action::FixInput
-            || matches!(self, PeerClientError::HolderRefused { code, .. } if code == ordo_api::ErrorCode::NotLive.as_str())
+            || matches!(self, PeerClientError::GranterRefused { code, .. } if code == ordo_api::ErrorCode::NotLive.as_str())
     }
 
     /// The door's answer for it, at the one edge a door op has.
@@ -406,7 +406,7 @@ impl fmt::Display for PeerClientError {
                     "the identity service refused the token: {code}: {message}"
                 )
             }
-            PeerClientError::HolderRefused {
+            PeerClientError::GranterRefused {
                 peer,
                 op,
                 status,
@@ -505,12 +505,12 @@ impl ServiceSettings {
     }
 }
 
-/// One holder, as the settings place it.
+/// One granter, as the settings place it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Holder {
+pub struct Granter {
     /// The `peer` block's nickname.
     pub peer: String,
-    /// The holder's handle at the identity service.
+    /// The granter's handle at the identity service.
     pub handle: String,
     /// The space a call is made in: the default, `ORDO_PEER_<NAME>_SPACE`,
     /// until a read for a person sets the one the app named.
@@ -518,7 +518,7 @@ pub struct Holder {
     url: ServiceUrl,
 }
 
-impl Holder {
+impl Granter {
     /// The door's address, for messages.
     pub fn address(&self) -> String {
         self.url.display()
@@ -535,10 +535,10 @@ fn loopback(host: &str) -> bool {
 /// Who a call speaks for.
 #[derive(Debug, Clone, Copy)]
 pub enum Acting<'a> {
-    /// The consumer alone: the holder needs a grant marked `as itself`.
+    /// The consumer alone: the granter needs a grant marked `as itself`.
     AsItself,
     /// A person, by the ID token the identity service issued this
-    /// deployment for them: the holder applies its own rules for them.
+    /// deployment for them: the granter applies its own rules for them.
     OnBehalf { id_token: &'a str },
     /// A person, by their id at the identity service (`sub`), on the
     /// strength of this deployment's own session for them: a session
@@ -548,8 +548,8 @@ pub enum Acting<'a> {
 }
 
 /// An op's kind decides the method the door takes: `GET`, `POST` or
-/// `DELETE` (`ordo_api::router::method_for`). A holder's grant answer
-/// carries each granted op's kind ([`HolderGrant::kind`]).
+/// `DELETE` (`ordo_api::router::method_for`). A granter's grant answer
+/// carries each granted op's kind ([`GranterGrant::kind`]).
 pub use ordo_api::OpKind as Method;
 
 // ── the client ────────────────────────────────────────────────────────────
@@ -733,8 +733,8 @@ impl PeerClient {
         })
     }
 
-    /// The holder the nickname `peer` names, from its settings.
-    pub fn holder(&self, peer: &str) -> Result<Holder, PeerClientError> {
+    /// The granter the nickname `peer` names, from its settings.
+    pub fn granter(&self, peer: &str) -> Result<Granter, PeerClientError> {
         let set = |k: &str| {
             (self.var)(k)
                 .map(|v| v.trim().to_string())
@@ -791,7 +791,7 @@ impl PeerClient {
                  to that deployment's own space (its ORDO_SPACE)"
             ),
         })?;
-        Ok(Holder {
+        Ok(Granter {
             peer: peer.to_string(),
             handle,
             space,
@@ -974,17 +974,17 @@ impl PeerClient {
         }
     }
 
-    /// A token for `holder` (its handle at the service): as this deployment
+    /// A token for `granter` (its handle at the service): as this deployment
     /// itself, or on behalf of the person whose ID token is given. `chain`
     /// is the chain of the call being served, oldest first; empty for a
     /// call that starts here.
     pub async fn token(
         &self,
-        holder: &str,
+        granter: &str,
         acting: Acting<'_>,
         chain: &[String],
     ) -> Result<String, PeerClientError> {
-        self.token_until(holder, acting, chain)
+        self.token_until(granter, acting, chain)
             .await
             .map(|(token, _)| token)
     }
@@ -993,7 +993,7 @@ impl PeerClient {
     /// deployment's clock: when the service said how long it lasts.
     async fn token_until(
         &self,
-        holder: &str,
+        granter: &str,
         acting: Acting<'_>,
         chain: &[String],
     ) -> Result<(String, Option<u64>), PeerClientError> {
@@ -1016,7 +1016,7 @@ impl PeerClient {
         let mut form: Vec<(&str, &str)> = vec![
             ("client_assertion_type", ASSERTION_TYPE),
             ("client_assertion", &assertion),
-            ("audience", holder),
+            ("audience", granter),
         ];
         match acting {
             Acting::AsItself => form.push(("grant_type", GRANT_CLIENT_CREDENTIALS)),
@@ -1083,9 +1083,9 @@ impl PeerClient {
         }
     }
 
-    // ── the holder's door ─────────────────────────────────────────────────
+    // ── the granter's door ─────────────────────────────────────────────────
 
-    /// Call `op` on the holder `peer` names. A read is `GET` with `params`
+    /// Call `op` on the granter `peer` names. A read is `GET` with `params`
     /// as the query; a write is `POST` with `params` as the body. The whole
     /// answer on success.
     pub async fn call(
@@ -1097,22 +1097,22 @@ impl PeerClient {
         acting: Acting<'_>,
         chain: &[String],
     ) -> Result<Value, PeerClientError> {
-        let holder = self.holder(peer)?;
-        let token = self.token(&holder.handle, acting, chain).await?;
-        self.call_with(&holder, &token, op, method, params).await
+        let granter = self.granter(peer)?;
+        let token = self.token(&granter.handle, acting, chain).await?;
+        self.call_with(&granter, &token, op, method, params).await
     }
 
     /// [`Self::call`] with a token already in hand.
     pub async fn call_with(
         &self,
-        holder: &Holder,
+        granter: &Granter,
         token: &str,
         op: &str,
         method: Method,
         params: &Value,
     ) -> Result<Value, PeerClientError> {
         let limits = self.limits()?;
-        let what = format!("peer `{}` at {}", holder.peer, holder.address());
+        let what = format!("peer `{}` at {}", granter.peer, granter.address());
         let request = match method {
             Method::Read => {
                 ordo_door_client::DoorRequest::get(ordo_door_client::op_path(op, params))
@@ -1128,17 +1128,17 @@ impl PeerClient {
         };
         let request = request
             .bearer(token)
-            .space(&holder.space)
+            .space(&granter.space)
             .timeout(limits.timeout);
-        door_client(&holder.url, &limits)
+        door_client(&granter.url, &limits)
             .send(request)
             .await
-            .map_err(|e| holder_error(holder, op, &what, &limits, e))
+            .map_err(|e| granter_error(granter, op, &what, &limits, e))
     }
 
-    /// What the holder `peer` grants this deployment, and the shape of
+    /// What the granter `peer` grants this deployment, and the shape of
     /// each op it grants: `std.peer.grant`, as itself.
-    pub async fn grant(&self, peer: &str) -> Result<HolderGrant, PeerClientError> {
+    pub async fn grant(&self, peer: &str) -> Result<GranterGrant, PeerClientError> {
         let v = self
             .call(
                 peer,
@@ -1149,60 +1149,60 @@ impl PeerClient {
                 &[],
             )
             .await?;
-        HolderGrant::from_answer(peer, &v)
+        GranterGrant::from_answer(peer, &v)
     }
 
-    // ── the holder's grant, followed live ─────────────────────────────────
+    // ── the granter's grant, followed live ─────────────────────────────────
 
-    /// **Follow the holder `peer`'s grant for this deployment over one
+    /// **Follow the granter `peer`'s grant for this deployment over one
     /// stream**: a live read of [`crate::peer_uses::GRANT`]
     /// (`GET /op/std.peer.grant?live=1`, as itself). Each answer goes to
     /// `heard`: the stream's first frame, and a fresh read at each
-    /// `invalidate` the holder sends, which a change of its grants does.
+    /// `invalidate` the granter sends, which a change of its grants does.
     ///
-    /// - The holder closes the stream in order (its version moved, it
+    /// - The granter closes the stream in order (its version moved, it
     ///   ended), or the token nears its `exp` ([`RENEW_BEFORE_SECS`]):
     ///   [`Ended::Again`], opened again at once.
-    /// - The holder refuses the stream: one read with a fresh token says
+    /// - The granter refuses the stream: one read with a fresh token says
     ///   why. Answered, the refusal was the token's (it expired on the
-    ///   holder's clock): [`Ended::Again`]. Refused again (the grant tying
+    ///   granter's clock): [`Ended::Again`]. Refused again (the grant tying
     ///   this deployment is gone, the space is wrong): `heard` gets
-    ///   [`HolderGrant::refused`], nothing granted, in the holder's words,
+    ///   [`GranterGrant::refused`], nothing granted, in the granter's words,
     ///   and [`Ended::Refused`].
-    /// - A holder whose release cannot serve the grant live (`not_live`):
+    /// - A granter whose release cannot serve the grant live (`not_live`):
     ///   `Err`, which [`PeerClientError::waits_for_a_person`] names.
     /// - `Err` when it could not be opened or went silent for
     ///   [`LIVE_SILENCE`].
     pub async fn follow_grant(
         &self,
         peer: &str,
-        heard: &mut (dyn FnMut(HolderGrant) + Send),
+        heard: &mut (dyn FnMut(GranterGrant) + Send),
     ) -> Result<Ended, PeerClientError> {
         use futures::StreamExt;
         let op = crate::peer_uses::GRANT;
-        let holder = self.holder(peer)?;
+        let granter = self.granter(peer)?;
         let (token, until) = self
-            .token_until(&holder.handle, Acting::AsItself, &[])
+            .token_until(&granter.handle, Acting::AsItself, &[])
             .await?;
         let limits = self.limits()?;
-        let what = format!("peer `{}` at {}", holder.peer, holder.address());
+        let what = format!("peer `{}` at {}", granter.peer, granter.address());
         let unreachable = |cause: String| PeerClientError::Unreachable {
             what: what.clone(),
             cause,
         };
         let request = ordo_blob::http::Request {
             method: "GET",
-            path: format!("{}/op/{op}?live=1", holder.url.prefix),
+            path: format!("{}/op/{op}?live=1", granter.url.prefix),
             headers: vec![
                 ("authorization".into(), format!("Bearer {token}")),
                 ("accept".into(), "text/event-stream".into()),
-                (ordo_api::router::SPACE_HEADER.into(), holder.space.clone()),
+                (ordo_api::router::SPACE_HEADER.into(), granter.space.clone()),
             ],
             body: None,
         };
         let opened = tokio::time::timeout(
             limits.timeout,
-            ordo_blob::http::send(&endpoint_of(&holder.url), request),
+            ordo_blob::http::send(&endpoint_of(&granter.url), request),
         )
         .await
         .map_err(|_| {
@@ -1224,7 +1224,7 @@ impl PeerClient {
                 answer.extend_from_slice(&chunk);
             }
             let read = ordo_door_client::answer(&what, opened.status, retry_after, &answer)
-                .map_err(|e| holder_error(&holder, op, &what, &limits, e));
+                .map_err(|e| granter_error(&granter, op, &what, &limits, e));
             let e = match read {
                 Ok(_) => PeerClientError::Answer {
                     what,
@@ -1272,7 +1272,7 @@ impl PeerClient {
                                 what: what.clone(),
                                 why: "a live frame that is not JSON".into(),
                             })?;
-                        heard(HolderGrant::from_answer(peer, &v)?);
+                        heard(GranterGrant::from_answer(peer, &v)?);
                     }
                     Some("invalidate") => heard(self.grant(peer).await?),
                     Some(ordo_api::error::VERSION_CHANGED_EVENT) => {
@@ -1280,8 +1280,8 @@ impl PeerClient {
                     }
                     Some("error") => {
                         let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-                        let e = PeerClientError::HolderRefused {
-                            peer: holder.peer.clone(),
+                        let e = PeerClientError::GranterRefused {
+                            peer: granter.peer.clone(),
                             op: op.to_string(),
                             status: 0,
                             code: v["error"]["code"].as_str().unwrap_or_default().to_string(),
@@ -1289,7 +1289,7 @@ impl PeerClient {
                         };
                         return self.after_refusal(peer, e, heard).await;
                     }
-                    // The holder's own space was paused: it comes back.
+                    // The granter's own space was paused: it comes back.
                     Some("space_paused") => {
                         return Err(unreachable(format!(
                             "its own space is paused: {}",
@@ -1307,17 +1307,17 @@ impl PeerClient {
         }
     }
 
-    /// The holder refused the live read with `e`. One plain read with a
+    /// The granter refused the live read with `e`. One plain read with a
     /// fresh token says what holds now ([`Self::follow_grant`]).
     async fn after_refusal(
         &self,
         peer: &str,
         e: PeerClientError,
-        heard: &mut (dyn FnMut(HolderGrant) + Send),
+        heard: &mut (dyn FnMut(GranterGrant) + Send),
     ) -> Result<Ended, PeerClientError> {
-        // An older holder (`not_live`) waits for its owner's upgrade; the
+        // An older granter (`not_live`) waits for its owner's upgrade; the
         // apply still reads its grant.
-        if !matches!(e, PeerClientError::HolderRefused { .. }) || e.waits_for_a_person() {
+        if !matches!(e, PeerClientError::GranterRefused { .. }) || e.waits_for_a_person() {
             return Err(e);
         }
         match self.grant(peer).await {
@@ -1325,10 +1325,10 @@ impl PeerClient {
                 heard(answer);
                 Ok(Ended::Again(format!("it refused the stream ({e})")))
             }
-            Err(again @ PeerClientError::HolderRefused { status, .. })
+            Err(again @ PeerClientError::GranterRefused { status, .. })
                 if status == 401 || status == 403 =>
             {
-                heard(HolderGrant::refused(&again));
+                heard(GranterGrant::refused(&again));
                 Ok(Ended::Refused)
             }
             Err(other) => Err(other),
@@ -1338,7 +1338,7 @@ impl PeerClient {
     /// **Follow `peer`'s grant for as long as the caller runs this**,
     /// opening the stream again whenever it ends ([`Self::follow_grant`]).
     /// A stream that ended in order after staying open at least
-    /// [`RECONNECT_SECS_ENV`] opens again at once, so the holder's next
+    /// [`RECONNECT_SECS_ENV`] opens again at once, so the granter's next
     /// answer is read with no gap. Otherwise each end in a row waits
     /// longer ([`reconnect_wait`]), up to [`RECONNECT_MAX_SECS_ENV`]; one
     /// that waits for a person ([`PeerClientError::waits_for_a_person`])
@@ -1347,7 +1347,7 @@ impl PeerClient {
     pub async fn watch_grant(
         &self,
         peer: &str,
-        heard: &mut (dyn FnMut(HolderGrant) + Send),
+        heard: &mut (dyn FnMut(GranterGrant) + Send),
         lost: &mut (dyn FnMut(&PeerClientError, Duration) + Send),
     ) {
         let mut failures: u32 = 0;
@@ -1380,40 +1380,40 @@ impl PeerClient {
     }
 }
 
-/// How one live read of a holder's grant ended without an error.
+/// How one live read of a granter's grant ended without an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     /// In order: open it again. Why, for a log.
     Again(String),
-    /// The holder refuses this deployment its grant: heard as
-    /// [`HolderGrant::refused`]. Tried again after a wait, since its owner
+    /// The granter refuses this deployment its grant: heard as
+    /// [`GranterGrant::refused`]. Tried again after a wait, since its owner
     /// may grant it again.
     Refused,
 }
 
-/// What a holder answers to `std.peer.grant`.
+/// What a granter answers to `std.peer.grant`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HolderGrant {
-    /// The calling deployment, as the holder names it.
+pub struct GranterGrant {
+    /// The calling deployment, as the granter names it.
     pub consumer: String,
-    /// The version the holder serves.
+    /// The version the granter serves.
     pub version: Option<String>,
-    /// The Ordo release the holder runs.
+    /// The Ordo release the granter runs.
     pub release: Option<String>,
     /// Each grant that covers the consumer.
     pub grants: Vec<crate::consumer_grants::Expanded>,
     /// Each granted op's shape: `op`, `kind` (`read` or `write`) and
-    /// `params`, as the holder's compiled program states them.
+    /// `params`, as the granter's compiled program states them.
     pub ops: Vec<Value>,
-    /// The holder refused this deployment its grant, in its words: no
+    /// The granter refused this deployment its grant, in its words: no
     /// grant ties it any more, or a setting here is wrong. Nothing is
     /// granted then.
     pub refused: Option<String>,
 }
 
-impl HolderGrant {
+impl GranterGrant {
     /// The answer of a read of [`crate::peer_uses::GRANT`]: its first row.
-    fn from_answer(peer: &str, v: &Value) -> Result<HolderGrant, PeerClientError> {
+    fn from_answer(peer: &str, v: &Value) -> Result<GranterGrant, PeerClientError> {
         let row = v["rows"]
             .as_array()
             .and_then(|r| r.first())
@@ -1421,13 +1421,13 @@ impl HolderGrant {
                 what: format!("peer `{peer}`"),
                 why: "no row for its grant".into(),
             })?;
-        HolderGrant::from_row(row).map_err(|why| PeerClientError::Answer {
+        GranterGrant::from_row(row).map_err(|why| PeerClientError::Answer {
             what: format!("peer `{peer}`"),
             why,
         })
     }
 
-    fn from_row(row: &Value) -> Result<HolderGrant, String> {
+    fn from_row(row: &Value) -> Result<GranterGrant, String> {
         let grants = row["grants"]
             .as_array()
             .ok_or("no `grants` list")?
@@ -1446,7 +1446,7 @@ impl HolderGrant {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("a grant without its name, kind or ops")?;
-        Ok(HolderGrant {
+        Ok(GranterGrant {
             consumer: row["consumer"].as_str().unwrap_or_default().to_string(),
             version: row["version"].as_str().map(str::to_string),
             release: row["release"].as_str().map(str::to_string),
@@ -1457,9 +1457,9 @@ impl HolderGrant {
     }
 
     /// What a refusal of `std.peer.grant` says: nothing granted, with the
-    /// holder's words.
-    pub fn refused(e: &PeerClientError) -> HolderGrant {
-        HolderGrant {
+    /// granter's words.
+    pub fn refused(e: &PeerClientError) -> GranterGrant {
+        GranterGrant {
             consumer: String::new(),
             version: None,
             release: None,
@@ -1527,12 +1527,12 @@ fn timeout_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Duration, PeerCl
     }
 }
 
-/// A holder door's failure, from the one door client's typed error, in the
+/// A granter door's failure, from the one door client's typed error, in the
 /// words and with the action this client has always given it: not reached
-/// or failing (retry), refused (the holder's code and message, kept), or
+/// or failing (retry), refused (the granter's code and message, kept), or
 /// an answer it cannot read.
-fn holder_error(
-    holder: &Holder,
+fn granter_error(
+    granter: &Granter,
     op: &str,
     what: &str,
     limits: &Limits,
@@ -1540,7 +1540,7 @@ fn holder_error(
 ) -> PeerClientError {
     use ordo_door_client::DoorError;
     let unreachable = |cause: String| PeerClientError::Unreachable {
-        what: format!("{what} at {}", holder.url.display()),
+        what: format!("{what} at {}", granter.url.display()),
         cause,
     };
     match e {
@@ -1554,8 +1554,8 @@ fn holder_error(
             code,
             message,
             ..
-        } => PeerClientError::HolderRefused {
-            peer: holder.peer.clone(),
+        } => PeerClientError::GranterRefused {
+            peer: granter.peer.clone(),
             op: op.to_string(),
             status,
             code,
@@ -1576,7 +1576,7 @@ fn holder_error(
             why: format!("{status} with something that is not JSON"),
         },
         DoorError::TooLarge { .. } => PeerClientError::Answer {
-            what: format!("{what} at {}", holder.url.display()),
+            what: format!("{what} at {}", granter.url.display()),
             why: format!(
                 "more than {} bytes. Fix: raise {MAX_ANSWER_BYTES_ENV} on this deployment",
                 limits.max_answer_bytes
@@ -1590,7 +1590,7 @@ fn holder_error(
     }
 }
 
-/// The one door client to a holder, reading at most
+/// The one door client to a granter, reading at most
 /// [`MAX_ANSWER_BYTES_ENV`].
 fn door_client(url: &ServiceUrl, limits: &Limits) -> ordo_door_client::DoorClient {
     ordo_door_client::DoorClient::new(ordo_door_client::DoorUrl {
@@ -1637,7 +1637,7 @@ fn frame_parts(frame: &[u8]) -> (Option<String>, String) {
     (event, data.join("\n"))
 }
 
-/// Where a service or holder answers, for the one HTTP client.
+/// Where a service or granter answers, for the one HTTP client.
 fn endpoint_of(url: &ServiceUrl) -> ordo_blob::http::Endpoint {
     ordo_blob::http::Endpoint {
         host: url.host.clone(),
@@ -1758,7 +1758,7 @@ mod tests {
 
         let c = client(SERVICE);
         assert_eq!(c.handle(), Some("viewer"));
-        let e = c.holder("notes").unwrap_err();
+        let e = c.granter("notes").unwrap_err();
         assert!(
             e.to_string().starts_with("ORDO_PEER_NOTES_URL is unset"),
             "{e}"
@@ -1766,25 +1766,25 @@ mod tests {
 
         let mut with_url = SERVICE.to_vec();
         with_url.push(("ORDO_PEER_NOTES_URL", "http://10.0.0.5:8080"));
-        let e = client(&with_url).holder("notes").unwrap_err();
+        let e = client(&with_url).granter("notes").unwrap_err();
         assert!(e.to_string().contains(PLAIN_HTTP_ENV), "{e}");
 
         with_url[3] = ("ORDO_PEER_NOTES_URL", "https://notes.example");
-        let e = client(&with_url).holder("notes").unwrap_err();
+        let e = client(&with_url).granter("notes").unwrap_err();
         assert!(
             e.to_string().starts_with("ORDO_PEER_NOTES_SPACE is unset"),
             "{e}"
         );
 
         with_url.push(("ORDO_PEER_NOTES_SPACE", "notes_home"));
-        let h = client(&with_url).holder("notes").unwrap();
+        let h = client(&with_url).granter("notes").unwrap();
         assert_eq!(
             (h.handle.as_str(), h.space.as_str()),
             ("notes", "notes_home")
         );
         with_url.push(("ORDO_PEER_NOTES_DEPLOYMENT", "notes-prod"));
         assert_eq!(
-            client(&with_url).holder("notes").unwrap().handle,
+            client(&with_url).granter("notes").unwrap().handle,
             "notes-prod"
         );
     }
@@ -1794,24 +1794,24 @@ mod tests {
     /// (the refusal itself is first checked in `each_missing_setting_is_named`).
     #[test]
     fn plain_http_to_a_peer_that_is_not_loopback_needs_the_setting() {
-        let holder = |url: &str, plain: Option<&str>| {
+        let granter = |url: &str, plain: Option<&str>| {
             let mut pairs = SERVICE.to_vec();
             pairs.push(("ORDO_PEER_NOTES_URL", url));
             pairs.push(("ORDO_PEER_NOTES_SPACE", "notes_home"));
             if let Some(v) = plain {
                 pairs.push((PLAIN_HTTP_ENV, v));
             }
-            client(&pairs).holder("notes").map(|h| h.address())
+            client(&pairs).granter("notes").map(|h| h.address())
         };
         for url in ["http://10.0.0.5:8080", "http://notes.internal:8080"] {
-            let e = holder(url, None).unwrap_err();
+            let e = granter(url, None).unwrap_err();
             assert!(e.to_string().starts_with("ORDO_PEER_NOTES_URL is"), "{e}");
             assert!(e.to_string().contains("in the clear"), "{e}");
             assert!(e.to_string().contains(PLAIN_HTTP_ENV), "{e}");
             assert_eq!(e.action(), Action::FixInput);
             // Only an on switch lifts it.
-            assert!(holder(url, Some("off")).is_err(), "{url}");
-            assert!(holder(url, Some("on")).is_ok(), "{url}");
+            assert!(granter(url, Some("off")).is_err(), "{url}");
+            assert!(granter(url, Some("on")).is_ok(), "{url}");
         }
         for url in [
             "http://127.0.0.1:8080",
@@ -1819,7 +1819,7 @@ mod tests {
             "http://[::1]:8080",
             "https://notes.example",
         ] {
-            assert!(holder(url, None).is_ok(), "{url}");
+            assert!(granter(url, None).is_ok(), "{url}");
         }
     }
 
@@ -1895,7 +1895,7 @@ mod tests {
             cause: "y".into(),
         };
         assert!(busy.retryable());
-        let refused = PeerClientError::HolderRefused {
+        let refused = PeerClientError::GranterRefused {
             peer: "notes".into(),
             op: "archiveNote".into(),
             status: 403,
@@ -1915,7 +1915,7 @@ mod tests {
 
     /// A door that gives a token to any request and opens every live read
     /// with a 200 it never writes to. Counts the live reads.
-    async fn silent_holder() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    async fn silent_granter() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1993,7 +1993,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_live_stream_that_goes_silent_is_lost() {
-        let (port, _) = silent_holder().await;
+        let (port, _) = silent_granter().await;
         let started = std::time::Instant::now();
         let e = client_of_silent(port, "1")
             .follow_grant("notes", &mut |_| {})
@@ -2007,7 +2007,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lost_stream_is_reported_and_opened_again_after_the_wait() {
-        let (port, opened) = silent_holder().await;
+        let (port, opened) = silent_granter().await;
         let c = client_of_silent(port, "1");
         let lost: Arc<std::sync::Mutex<Vec<(String, Duration)>>> = Arc::default();
         let heard = lost.clone();

@@ -104,7 +104,7 @@ pub struct PlatformOps {
     /// caller reaches on a correct one.
     pub apply: Option<Arc<crate::apply_op::DeploymentOps>>,
     /// The ops between Ordo deployments (`plan-federation-grants.md` §4,
-    /// step G4): a holder's grant and recorded uses, and registering this
+    /// step G4): a granter's grant and recorded uses, and registering this
     /// deployment's consumer key.
     pub peer: Option<Arc<crate::peer_ops::PeerOps>>,
     /// The clone ops' state (`plan-versions.md` §3.4): the deploy door's,

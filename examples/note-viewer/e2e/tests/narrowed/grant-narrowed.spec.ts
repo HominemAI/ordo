@@ -31,8 +31,8 @@ import { expect, test } from '@playwright/test';
 import { developer } from '../developer.js';
 import { addNote, applyNotes, joinNotes, person, refusal, shows, signInToViewer, stack, unique } from '../support.js';
 
-/** A holder as the viewer's `std.deployment.versions` lists it under `linked`. */
-interface Holder {
+/** A granter as the viewer's `std.deployment.versions` lists it under `linked`. */
+interface Granter {
   peer: string;
   version: string;
   granted: string[];
@@ -78,7 +78,7 @@ test('notes takes `myNotes` off its grant: the viewer’s page shows the refusal
 
     const applied = applyNotes(narrowed());
     expect(applied).toContain('0.3.5');
-    // A warning, never a refusal: the holder names the op and whom it was granted to.
+    // A warning, never a refusal: the granter names the op and whom it was granted to.
     expect(applied).toContain('stops granting myNotes, granted to note_viewer (consumer `viewer`)');
 
     await expect(async () => {
@@ -102,8 +102,8 @@ test('notes takes `myNotes` off its grant: the viewer’s page shows the refusal
         });
         const text = await res.text();
         expect(res.status, text).toBe(200);
-        const row = (JSON.parse(text) as { rows: { linked?: { holders: Holder[] } }[] }).rows[0];
-        const notes = row.linked?.holders.find((h) => h.peer === 'notes');
+        const row = (JSON.parse(text) as { rows: { linked?: { granters: Granter[] } }[] }).rows[0];
+        const notes = row.linked?.granters.find((h) => h.peer === 'notes');
         expect(notes, text).toBeDefined();
         expect(notes?.version).toBe('0.3.5');
         expect(notes?.granted).not.toContain('myNotes');

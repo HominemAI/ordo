@@ -12,7 +12,7 @@ import {
   untilServed,
   type History,
   type LinkedGrant,
-  type LinkedHolder,
+  type LinkedGranter,
   type Preview,
   type RevokedInUse,
   type StoredVersion,
@@ -521,8 +521,8 @@ export function Deploys(props: { onSignedOut: () => void }) {
             />
           )}
           {past && <TenantTouches atDeployment={atDeployment} onSignedOut={props.onSignedOut} />}
-          {past?.linked && (past.linked.holders.length > 0 || past.linked.grants.length > 0) && (
-            <Linked holders={past.linked.holders} grants={past.linked.grants} />
+          {past?.linked && (past.linked.granters.length > 0 || past.linked.grants.length > 0) && (
+            <Linked granters={past.linked.granters} grants={past.linked.grants} />
           )}
           {past && past.activations.length > 0 && (
             <details className="logs">
@@ -550,17 +550,17 @@ export function Deploys(props: { onSignedOut: () => void }) {
 
 /**
  * The deployments linked to this one (owner, 2026-11-30, ask 30): each
- * holder it calls, with the version it serves and what that breaks here,
- * and each grant the active version gives. A holder keeps nothing about a
+ * granter it calls, with the version it serves and what that breaks here,
+ * and each grant the active version gives. A granter keeps nothing about a
  * consumer, so a consumer is shown by its grant.
  */
-function Linked(props: { holders: LinkedHolder[]; grants: LinkedGrant[] }) {
+function Linked(props: { granters: LinkedGranter[]; grants: LinkedGrant[] }) {
   return (
     <>
       <h2>Linked deployments</h2>
-      {props.holders.length > 0 && (
+      {props.granters.length > 0 && (
         <ul className="kv" aria-label="Deployments this one calls">
-          {props.holders.map((h) => (
+          {props.granters.map((h) => (
             <li key={h.peer}>
               <strong className="mono">{h.peer}</strong> serves{' '}
               <span className="mono">{h.version || 'no version yet'}</span>

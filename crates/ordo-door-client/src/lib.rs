@@ -5,7 +5,7 @@
 //! Every Rust caller of a door goes through [`DoorClient`]: the console
 //! (`ordo-console`), the CLI's `--host` commands (`ordo-cli`), a
 //! deployment reading its step before (`ordo-evolution`'s `step_door`) and
-//! a consumer calling a peer holder (`ordo-peer`). It began as the
+//! a consumer calling a peer granter (`ordo-peer`). It began as the
 //! console's client, which already held the rule, and moved here so the
 //! other three stop carrying their own.
 //!

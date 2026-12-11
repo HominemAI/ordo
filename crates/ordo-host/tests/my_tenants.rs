@@ -701,7 +701,7 @@ async fn the_op_is_not_counted_in_the_own_space_and_is_counted_in_a_tenant() {
 
 /// The exemption reads the space and the op and nothing about the caller,
 /// so a call another deployment makes for a person is exempt in the own
-/// space as a direct one is (`peer_reads.rs` runs one through a holder
+/// space as a direct one is (`peer_reads.rs` runs one through a granter
 /// whose quota refuses everything else).
 #[test]
 fn the_exemption_reads_the_space_and_the_op_only() {

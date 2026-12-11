@@ -391,7 +391,7 @@ async fn a_branch_is_refused_past_dev_and_without_tenant_databases() {
     assert!(e.to_string().contains("`dev`"), "{e}");
 }
 
-/// **A branch's version meets the holders' check** (owner, 2026-11-30,
+/// **A branch's version meets the granters' check** (owner, 2026-11-30,
 /// ask 26): the check sits in the one sequence that stores a version, and
 /// a branch apply never ran it before. With no client for another
 /// deployment's door, a branch whose program calls one is refused naming

@@ -448,13 +448,13 @@ pub enum ErrorCode {
     /// Another Ordo deployment this op reads through its door did not
     /// answer: unreachable, slower than `ORDO_PEER_TIMEOUT_SECS`, or busy
     /// (`plan-federation-grants.md` §4, step G5). **503**: nothing ran here,
-    /// and the identical call lands once the holder answers. The message
+    /// and the identical call lands once the granter answers. The message
     /// names the peer, its address and the setting.
     PeerUnavailable,
     /// Another Ordo deployment this op reads through its door refused the
     /// read, or the read cannot be sent to it as written (step G5).
-    /// **403**: the holder decides what this deployment and the person may
-    /// read. The message names the peer, the holder's op and the line or
+    /// **403**: the granter decides what this deployment and the person may
+    /// read. The message names the peer, the granter's op and the line or
     /// setting that would allow it.
     PeerRefused,
     /// An irreversible act was refused because the space still owes
@@ -1032,7 +1032,7 @@ impl ErrorCode {
             | ErrorCode::SchemaDrift
             | ErrorCode::ExternalChanged
             // A read through another deployment's door (step G5): only the
-            // executor's call to the holder knows how it went.
+            // executor's call to the granter knows how it went.
             | ErrorCode::PeerUnavailable
             | ErrorCode::PeerRefused
             | ErrorCode::SpacePinned

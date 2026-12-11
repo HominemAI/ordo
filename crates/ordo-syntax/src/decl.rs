@@ -55,10 +55,10 @@ pub struct Program {
     /// keeps these apart so DDL, diff, dev reset and erase never see one.
     pub externals: Vec<ExternalDecl>,
     /// `peer notes { std.notes.list  addComment }`: a local nickname for
-    /// another Ordo deployment, the holder, and the holder's ops this
-    /// deployment calls through the holder's door
+    /// another Ordo deployment, the granter, and the granter's ops this
+    /// deployment calls through the granter's door
     /// (`plan-federation-grants.md` §4). An external `from notes.<table>`
-    /// reads the holder's table through that door.
+    /// reads the granter's table through that door.
     pub peers: Vec<PeerDecl>,
     /// `grant note_viewer { std.notes.get  /add.*/  !addAdmin }`: the ops
     /// another Ordo deployment may call through this one's door
@@ -136,9 +136,9 @@ impl GrantDecl {
 }
 
 /// `peer notes { std.notes.list  addComment }`: a local nickname for another
-/// Ordo deployment, and the holder's ops this deployment calls through the
-/// holder's door (`plan-federation-grants.md` §4). It does not name or
-/// change that deployment. The holder's address comes from the setting
+/// Ordo deployment, and the granter's ops this deployment calls through the
+/// granter's door (`plan-federation-grants.md` §4). It does not name or
+/// change that deployment. The granter's address comes from the setting
 /// `ORDO_PEER_<NAME>_URL`, never the file, so one file works in every
 /// environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +149,7 @@ pub struct PeerDecl {
     pub span: Span,
 }
 
-/// One line of a `peer` block: an exact op name of the holder.
+/// One line of a `peer` block: an exact op name of the granter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerUse {
     pub op: String,

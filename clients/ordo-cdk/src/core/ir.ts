@@ -392,8 +392,8 @@ export interface AuthNode {
 
 /**
  * `peer notes { std.notes.list }`: a local nickname for another Ordo
- * deployment, and the holder's ops this deployment calls through the
- * holder's door.
+ * deployment, and the granter's ops this deployment calls through the
+ * granter's door.
  */
 export interface PeerNode {
   readonly kind: 'peer';

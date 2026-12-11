@@ -198,10 +198,10 @@ pub enum BCond {
         negated: bool,
     },
     /// `field == $caller` where the field belongs to an external from a
-    /// peer: the holder decides who `$caller` is there, for the person the
-    /// call is made for. Sent to the holder as a `caller` condition
-    /// (`ordo_exec::peer_reads`). Every row the holder answers already
-    /// meets it, so the planner reads it as "the holder found one"
+    /// peer: the granter decides who `$caller` is there, for the person the
+    /// call is made for. Sent to the granter as a `caller` condition
+    /// (`ordo_exec::peer_reads`). Every row the granter answers already
+    /// meets it, so the planner reads it as "the granter found one"
     /// (`ordo_plan`, `peer_caller`).
     PeerCaller {
         expr: BExpr,
@@ -457,10 +457,10 @@ pub struct ExternalRead {
     pub columns: Vec<ExternalColumn>,
     /// `Some` when the table belongs to a peer, which is read through its
     /// door (`plan-federation-grants.md` §4): the peer's nickname and the
-    /// holder's op a read calls. The table is never read, and each read is
-    /// served the rows the holder answered ([`Self::served`]).
+    /// granter's op a read calls. The table is never read, and each read is
+    /// served the rows the granter answered ([`Self::served`]).
     pub door: Option<ordo_schema::PeerSource>,
-    /// The rows the holder answered for this call, by the alias that reads
+    /// The rows the granter answered for this call, by the alias that reads
     /// them. Set by the executor for one statement and dropped with it: no
     /// copy outlives the call (`plan-federation-grants.md` §2, rule 1).
     pub served: Option<ServedRows>,

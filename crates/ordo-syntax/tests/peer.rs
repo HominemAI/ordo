@@ -1,5 +1,5 @@
 //! `peer <name> { op … }` (`plan-federation-grants.md` §4): a local nickname
-//! for another Ordo deployment and the holder's ops this one calls through
+//! for another Ordo deployment and the granter's ops this one calls through
 //! its door, and the refusals the parser can decide on its own.
 //!
 //! The one-line `peer <name>` and the `reader` line were the shared-database
@@ -74,7 +74,7 @@ fn a_peer_name_is_lowercase_letters_and_digits() {
 }
 
 #[test]
-fn a_peer_block_lists_the_holder_ops_it_calls() {
+fn a_peer_block_lists_the_granter_ops_it_calls() {
     let p = parse_program("peer notes {\n  std.notes.list\n  addComment\n}\n").expect("parses");
     let ops: Vec<&str> = p.peers[0].uses.iter().map(|u| u.op.as_str()).collect();
     assert_eq!(ops, ["std.notes.list", "addComment"]);

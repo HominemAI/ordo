@@ -1,8 +1,8 @@
 //! Tokens one Ordo deployment uses to call another
 //! (`plan-federation-grants.md` 5, step G2).
 //!
-//! The words: the **holder** holds the data, the **consumer** calls the
-//! holder's door. Both are deployments registered at one Ordo identity
+//! The words: the **granter** holds the data, the **consumer** calls the
+//! granter's door. Both are deployments registered at one Ordo identity
 //! service.
 //!
 //! - The consumer proves itself at the service's token endpoint with a
@@ -13,10 +13,10 @@
 //!   is registered at the service.
 //! - **On behalf of a person** (RFC 8693 token exchange): the consumer
 //!   sends the person's ID token it holds and gets a token whose `sub` is
-//!   the person, `aud` is the holder ([`audience`]) and `act.sub` is the
+//!   the person, `aud` is the granter ([`audience`]) and `act.sub` is the
 //!   consumer. Its header `typ` is [`TYP_ON_BEHALF`].
 //! - **As itself** (`client_credentials`): `sub` is the consumer, `aud` the
-//!   holder, no `act`. Its header `typ` is [`TYP_AS_ITSELF`] and its `kind`
+//!   granter, no `act`. Its header `typ` is [`TYP_AS_ITSELF`] and its `kind`
 //!   claim is `client`, so a verifier that wants a person never reads it as
 //!   one.
 //!
@@ -121,11 +121,11 @@ pub fn key_rotation(
     )
 }
 
-/// The `aud` a holder's tokens carry: `ordo-peer:<handle>`. Distinct from
+/// The `aud` a granter's tokens carry: `ordo-peer:<handle>`. Distinct from
 /// a deployment token's and an ID token's, so neither is ever taken for
 /// the other.
-pub fn audience(holder: &str) -> String {
-    format!("ordo-peer:{holder}")
+pub fn audience(granter: &str) -> String {
+    format!("ordo-peer:{granter}")
 }
 
 /// The consumer key of the deployment `handle`, derived from its master
@@ -195,7 +195,7 @@ pub const CHAIN_CLAIM: &str = "chain";
 pub const CHAIN_PARAM: &str = "ordo_chain";
 /// The longest chain a token may carry, the consumer included, when the
 /// reader's setting is unset: the service's `ORDO_IDENTITY_PEER_MAX_CHAIN`,
-/// the holder's `ORDO_PEER_MAX_CHAIN`.
+/// the granter's `ORDO_PEER_MAX_CHAIN`.
 pub const DEFAULT_MAX_CHAIN: usize = 8;
 
 /// A deployment handle: lowercase letters, digits and dashes, at most 63.
@@ -230,7 +230,7 @@ pub fn parse_chain(text: &str, max: usize, setting: &str) -> Result<Vec<String>,
     Ok(chain)
 }
 
-// ── verifying, at the holder (step G3) ───────────────────────────────────
+// ── verifying, at the granter (step G3) ───────────────────────────────────
 
 /// The header `typ` of a compact JWS, unverified. Used only to tell the
 /// token kinds apart before the right verifier runs.
@@ -282,11 +282,11 @@ pub struct PeerClaims {
     pub jti: String,
 }
 
-/// What a holder expects of a token.
+/// What a granter expects of a token.
 pub struct Expect<'a> {
-    /// The issuer of the holder's connection to the identity service.
+    /// The issuer of the granter's connection to the identity service.
     pub issuer: &'a str,
-    /// [`audience`] of the holder's handle.
+    /// [`audience`] of the granter's handle.
     pub audience: &'a str,
     pub now: u64,
     /// How far ahead `iat` may be.
@@ -479,7 +479,7 @@ mod tests {
             verify(&t, &jwks, &expect),
             Err(PeerTokenError::Malformed("chain"))
         );
-        // A chain longer than the holder takes is refused by its length.
+        // A chain longer than the granter takes is refused by its length.
         let mut long = person.clone();
         long["chain"] = json!(["a", "b", "viewer"]);
         let t = sign(TYP_ON_BEHALF, long);

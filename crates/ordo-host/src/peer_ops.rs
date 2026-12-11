@@ -69,7 +69,14 @@ pub fn specs() -> Vec<OpSpec> {
                     ..text("release", 64)
                 },
             ],
-            &["consumer", "version", "ops", "release", "holderVersion"],
+            &[
+                "consumer",
+                "version",
+                "ops",
+                "release",
+                "granterVersion",
+                "holderVersion",
+            ],
         ),
         spec(
             REGISTER_KEY,
@@ -191,7 +198,7 @@ impl PeerOps {
 
     /// [`RECORD_USE`]: what a 0.5.x consumer's apply asks, answered in the
     /// shape it had, with nothing stored (owner, 2026-11-30, ask 29: the
-    /// holder keeps no record of a consumer). Dropped the release after.
+    /// granter keeps no record of a consumer). Dropped the release after.
     async fn record_use(&self, consumer: &str, bound: &BoundParams) -> Value {
         let text = |k: &str| {
             bound
@@ -209,7 +216,11 @@ impl PeerOps {
             .unwrap_or_default();
         json!({
             "consumer": consumer, "version": text("version"), "ops": ops,
-            "release": ordo_plan::artifact::ORDO_RELEASE, "holderVersion": serving,
+            "release": ordo_plan::artifact::ORDO_RELEASE, "granterVersion": serving,
+            // The same value under its name before "holder" was retired
+            // (owner, 2026-12-10): the consumer this op answers reads
+            // only that. Dropped with the op.
+            "holderVersion": serving,
         })
     }
 

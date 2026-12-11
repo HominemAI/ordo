@@ -83,7 +83,7 @@ pub const PEER_SPACE_HEADER: &str = "x-ordo-peer-space";
 /// The envelope key of the same, and the reserved key under which it
 /// reaches the executor: an object of peer nickname to space id. Read only
 /// by the client to other deployments; no guard or op body can name it,
-/// and it decides nothing here. The holder decides whether the person may
+/// and it decides nothing here. The granter decides whether the person may
 /// read that space, exactly as for a direct call.
 pub const PEER_SPACE_PARAM: &str = "$peerSpace";
 
@@ -570,7 +570,7 @@ async fn blob_gate(
 /// a tenant not ready, a store behind, a presence touch owed, or the
 /// door's one denial.
 fn access_refusal(state: &ApiState, token: &str, space: &str, op: &str) -> ApiError {
-    // Another deployment's call the holder refused by name (G3).
+    // Another deployment's call the granter refused by name (G3).
     if let Some(why) = state.access.peer_refused(token, space, op) {
         return ApiError::new(ErrorCode::AccessDenied, why).with_op(op);
     }
@@ -1768,8 +1768,8 @@ fn bind_peer_spaces(
 ///   answer.
 /// - A delegated call reaches each peer's default space only (chosen,
 ///   2026-12-06; the owner decides whether a delegation may carry a
-///   space). The holder's token names the person and not the agent, so
-///   the holder could not bound the agent to the spaces it was given.
+///   space). The granter's token names the person and not the agent, so
+///   the granter could not bound the agent to the spaces it was given.
 fn peer_spaces_allowed(
     op: &OpSpec,
     principal: &str,
@@ -1897,7 +1897,7 @@ pub(crate) fn check_access(
             AccessDecision::Allow { principal, agent } => Ok((principal, agent, space.to_string())),
             AccessDecision::Deny => {
                 match state.access.peer_refused(token, space, &op.name) {
-                    // Another deployment's call the holder refused by name: which
+                    // Another deployment's call the granter refused by name: which
                     // consumer, which op, the grant line to add (G3).
                     Some(why) => Err(ApiError::new(ErrorCode::AccessDenied, why).with_op(&op.name)),
                     None => match state.access.not_ready(token, space) {

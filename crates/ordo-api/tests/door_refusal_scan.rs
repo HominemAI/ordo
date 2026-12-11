@@ -44,7 +44,7 @@ const RECORDED_ELSEWHERE: &[(&str, &str)] = &[
     // `check` denied it, and `check` records that denial as
     // `GrantKilledByMove`.
     ("ordo-api/src/router.rs", "state.access.grant_killed("),
-    // Another deployment's call the holder refused by name (G3): asked only
+    // Another deployment's call the granter refused by name (G3): asked only
     // after `check` denied it, and `check` records that denial as
     // `PeerTokenRefused`, `ConsumerNotGranted` or `PeerLoop`.
     ("ordo-api/src/router.rs", "state.access.peer_refused("),

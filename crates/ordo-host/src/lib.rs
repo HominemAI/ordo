@@ -142,7 +142,7 @@ pub use ordo_evolution::{
 pub use ordo_metrics::{decrypt_seen, metrics, node_status, observed_cost};
 
 // Federation is the crate `ordo-peer` (plan-host-split.md, "Federation");
-// the old paths stay so no caller changes. The holder's door
+// the old paths stay so no caller changes. The granter's door
 // (`peer_door`) and the peer ops (`peer_ops`) stay here.
 pub use ordo_peer::{
     consumer_grants, peer_client, peer_key, peer_reads, peer_settings, peer_uses, peer_watch,

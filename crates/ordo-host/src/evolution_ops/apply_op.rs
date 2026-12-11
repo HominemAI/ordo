@@ -469,7 +469,7 @@ pub async fn run_program(
 /// [`run_program`], storing a label and a git commit with the version.
 ///
 /// `peers` is the deployment's client to other deployments' doors. The
-/// program's `peer` blocks are checked against each holder through it here,
+/// program's `peer` blocks are checked against each granter through it here,
 /// in the one sequence that stores a version, so no way a version arrives
 /// skips the check (owner, 2026-11-30, ask 26). With no client, a program
 /// with a `peer` block is refused naming the settings; one with none is
@@ -607,18 +607,18 @@ async fn sequence(
     }
     notes.extend(grants.notes.iter().cloned());
 
-    // **The holders this program calls, before anything is written**
+    // **The granters this program calls, before anything is written**
     // (`plan-federation-grants.md` §4, step G4): each `peer` block's ops
-    // checked against the holder's grant and refused by name. Here, in the
+    // checked against the granter's grant and refused by name. Here, in the
     // one sequence every stored version passes through (an apply,
     // `--direct`, a branch, a promotion, a staging clone, a removed version
     // applied again), so no way a version arrives skips it (owner,
-    // 2026-11-30, ask 26). The holder records nothing (ask 29); what each
+    // 2026-11-30, ask 26). The granter records nothing (ask 29); what each
     // answered is kept here, with what it breaks in the versions served
     // now (ask 30).
-    let holders = check_peer_blocks(peers, program).await?;
-    notes.extend(holders.notes.iter().cloned());
-    notes.extend(holder_notes(pool, &holders, true).await);
+    let granters = check_peer_blocks(peers, program).await?;
+    notes.extend(granters.notes.iter().cloned());
+    notes.extend(granter_notes(pool, &granters, true).await);
 
     // The schema, before the artifact: a first apply creates it, a match
     // proceeds, and a database that is behind stores but does not activate.
@@ -1369,7 +1369,7 @@ pub struct History {
     /// absent.
     pub revoked: std::collections::BTreeMap<String, versions::Revocation>,
     /// The deployments linked to this one (owner, 2026-11-30, ask 30): each
-    /// holder it calls, with the version it serves and what that breaks
+    /// granter it calls, with the version it serves and what that breaks
     /// here, and each grant the active version gives.
     pub linked: crate::peer_ops::Linked,
 }
@@ -1827,7 +1827,7 @@ pub use crate::deployment_ops::DeploymentOps;
 
 /// What the plan says of the consumer key when the program calls
 /// another deployment: whether the identity service has it. Shown
-/// whether or not the holders then answer (G9).
+/// whether or not the granters then answer (G9).
 pub async fn peer_key_note(
     peers: Option<&crate::peer_client::PeerClient>,
     source: &str,
@@ -1845,9 +1845,9 @@ pub async fn peer_key_note(
     })
 }
 
-/// Check the `peer` blocks of `source` against each holder
+/// Check the `peer` blocks of `source` against each granter
 /// (`crate::peer_ops::check_uses`), keeping nothing: the plan's notes,
-/// with what each holder serves and what it breaks in the versions served
+/// with what each granter serves and what it breaks in the versions served
 /// here. A program that does not compile, or has no block, passes here:
 /// the apply refuses the first itself.
 pub async fn check_peers(
@@ -1860,17 +1860,17 @@ pub async fn check_peers(
     };
     let found = check_peer_blocks(peers, &program).await?;
     let mut notes = found.notes.clone();
-    notes.extend(holder_notes(pool, &found, false).await);
+    notes.extend(granter_notes(pool, &found, false).await);
     Ok(notes)
 }
 
-/// **What each holder serves, and what that breaks here** (owner,
-/// 2026-11-30, asks 29 and 30): for each holder `found` asked, a line
+/// **What each granter serves, and what that breaks here** (owner,
+/// 2026-11-30, asks 29 and 30): for each granter `found` asked, a line
 /// naming its version and Ordo release, and a warning for each op it no
 /// longer grants that a version served here calls, with those versions.
-/// Kept in `$peerholders` when `keep` is set, as the live subscription
+/// Kept in `$peergranters` when `keep` is set, as the live subscription
 /// keeps it (`crate::peer_watch`).
-pub async fn holder_notes(
+pub async fn granter_notes(
     pool: &Pool,
     found: &crate::peer_ops::UsesCheck,
     keep: bool,
@@ -1884,13 +1884,13 @@ pub async fn holder_notes(
         Err(e) => {
             notes.push(format!(
                 "peer        the versions served here could not be read ({e}); what the \
-                 holders' grants break in them is worked out by the live read of each grant"
+                 granters' grants break in them is worked out by the live read of each grant"
             ));
             Vec::new()
         }
     };
     for (peer, handle, answer) in &found.answers {
-        let seen = crate::peer_ops::HolderSeen::from_answer(
+        let seen = crate::peer_ops::GranterSeen::from_answer(
             peer,
             handle,
             answer,
@@ -1899,7 +1899,7 @@ pub async fn holder_notes(
         );
         notes.extend(seen.notes());
         if keep {
-            if let Err(e) = crate::peer_ops::keep_holder(pool, &seen).await {
+            if let Err(e) = crate::peer_ops::keep_granter(pool, &seen).await {
                 notes.push(format!(
                     "peer        {peer}: what it serves was not kept here ({e}); the live read \
                      of its grant keeps it at its next answer"
@@ -1952,7 +1952,7 @@ pub async fn apply(
         git_commit: text("gitCommit"),
     };
 
-    // The holders this program calls are checked in the store sequence
+    // The granters this program calls are checked in the store sequence
     // itself (`run_program_with`), with this deployment's client.
     match run_with(
         &ops.pool,
@@ -1998,15 +1998,15 @@ pub async fn apply(
     }
 }
 
-/// Check the `peer` blocks of `program` against each holder through
+/// Check the `peer` blocks of `program` against each granter through
 /// `client` (`crate::peer_ops::check_uses`). What the store sequence and
 /// the plan call, so every version stored is held to the same grants.
-/// Answers the plan's notes and what each holder answered.
+/// Answers the plan's notes and what each granter answered.
 pub async fn check_peer_blocks(
     client: Option<&crate::peer_client::PeerClient>,
     program: &Program,
 ) -> Result<crate::peer_ops::UsesCheck, ApplyRefused> {
-    // An external from a peer calls the holder's `std.<table>.list`, or
+    // An external from a peer calls the granter's `std.<table>.list`, or
     // the op its `peer` block names like the table, so that op is checked
     // as if the block listed it (`calls_of`, which the live read of each
     // grant compares too).

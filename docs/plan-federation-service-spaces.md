@@ -6,9 +6,11 @@ Status: **plan only, nothing built** (2026-12-10). Parked work from board task
 **Summary.**
 1. Today a call as itself (no person) reaches only the granter's own space.
 2. This plan lets a tenant in the granter deployment let a consumer in, as runtime data, never in the file.
-3. A tenant of the consumer stores which space in the granter deployment its service calls go to.
+3. A tenant in the consumer deployment stores which space in the granter deployment its service calls go to.
 4. With nothing stored, every call behaves exactly as today.
 5. Four increments (S, M, M, M), about 3 to 4 agent sessions and 5 CI rounds, proved by a note_viewer e2e.
+
+**Words.** The granter and the consumer are deployments (glossary). Neither word names a tenant. "A tenant in the granter deployment" is one tenant among the spaces that deployment serves; "a tenant in the consumer deployment" likewise. "The calling tenant" is the tenant in the consumer deployment that a service call is made for.
 
 ## 1 · What the owner ruled, and what is proposal
 
@@ -43,7 +45,7 @@ No member row and no role are made. A service call stays a service call.
   (`crates/ordo-peer/src/peer_reads.rs`). With no person, a `$peerSpace` other
   than `ORDO_PEER_<NAME>_SPACE` is refused before the call (G11).
 - The token (`PeerClaims`, `crates/ordo-identity/src/peer_token.rs`) names the
-  consumer handle and the chain. It does not name the consumer's tenant.
+  consumer handle and the chain. It does not name the calling tenant.
 - note_viewer's public list already calls notes v2's `publicNotes` as itself,
   in notes v2's own space (`examples/note-viewer/README.md`).
 
@@ -53,7 +55,7 @@ No member row and no role are made. A service call stays a service call.
 
 - A new platform table in each space's own database, proposed
   `$consumeradmission`: `space`, `consumer` (the handle), `from` (the
-  consumer's tenant, section 3.3), `on`, `by`, `at`.
+  calling tenant, section 3.3), `on`, `by`, `at`.
 - Changed only by platform ops, so every change is a command:
   - `std.space.setConsumer($consumer, $from, $on)`: tenant owner only
     (proposal; question Q3).
@@ -70,7 +72,7 @@ No member row and no role are made. A service call stays a service call.
 
 ### 3.2 The consumer: which space in the granter deployment a service call goes to
 
-- A new platform table in the consumer tenant's own database, proposed
+- A new platform table in the calling tenant's own database, proposed
   `$peerspacelink`: `space`, `peer`, `granter_space`, `by`, `at`.
   The name `$peerlink` is not reused: G8 removed a table of that name.
 - Ops: `std.space.setPeerSpace($peer, $space)` (empty clears it) and
@@ -82,11 +84,11 @@ No member row and no role are made. A service call stays a service call.
 - The granter still decides. A link to a space that has not let this consumer
   in is refused there, by name.
 
-### 3.3 Why the admission names the consumer's tenant
+### 3.3 Why the admission names the calling tenant
 
 A space id is public (glossary, **tenant**). If a tenant in the granter deployment let in the
 handle alone, any tenant of that consumer could store a link to it and read
-its data. So the granter's row names the consumer's tenant too (`from`).
+its data. So the granter's row names the calling tenant too (`from`).
 
 - The token carries it. The consumer sends its tenant as `ordo_space` at the
   token endpoint; the identity service writes it as a claim under its
@@ -102,10 +104,10 @@ its data. So the granter's row names the consumer's tenant too (`from`).
 
 | Act | Where it is recorded | Through |
 |---|---|---|
-| A tenant lets a consumer in, or turns it off | The stream of the tenant in the granter deployment, and the deployment's | `ordo_signin::enrolment::record`, acts `consumer-let-in`, `consumer-turned-off` |
-| A consumer tenant stores or clears a link | The consumer tenant's stream | the same writer, act `peer-space-linked` |
-| Each admitted service call | The stream of the tenant in the granter deployment | `check_peer`'s existing `allowed`, its subject gaining `from` |
-| Each refused service call | The stream of the tenant in the granter deployment | `check_peer`'s existing `deny`, a new `RecordedDecision::ConsumerNotLetIn` |
+| A tenant lets a consumer in, or turns it off | The stream of that tenant in the granter deployment and the deployment's | `ordo_signin::enrolment::record`, acts `consumer-let-in`, `consumer-turned-off` |
+| A tenant in the consumer deployment stores or clears a link | The calling tenant's stream | the same writer, act `peer-space-linked` |
+| Each admitted service call | The stream of that tenant in the granter deployment | `check_peer`'s existing `allowed`, its subject gaining `from` |
+| Each refused service call | The stream of that tenant in the granter deployment | `check_peer`'s existing `deny`, a new `RecordedDecision::ConsumerNotLetIn` |
 
 The new decision is a new fact, not a copy: a tenant owner can count calls
 refused for want of their consent apart from calls the file never granted.
@@ -118,8 +120,8 @@ refused for want of their consent apart from calls the file never granted.
 - Granter, turned off: the same, saying it was turned off, by whom and when.
 - Consumer, link to a space that refused: the granter's message, with the
   peer, the linked space and "Fix: this tenant's owner changes
-  `std.space.setPeerSpace`, or the tenant in the granter deployment lets this consumer in".
-- Granter, old token: "the token names no consumer tenant. Fix: upgrade the
+  `std.space.setPeerSpace`, or a tenant in the granter deployment lets this consumer in".
+- Granter, old token: "the token names no calling tenant. Fix: upgrade the
   consumer to Ordo <release>".
 
 ### 3.6 Secure by default
@@ -187,7 +189,7 @@ run), the e2e rounds on `bleeding`, and the owner's answers to section 7.
 
 | # | Builds | Crates (layer) | Tests that guard it | A regression looks like | Size |
 |---|---|---|---|---|---|
-| S1 | The token names the consumer's tenant: `ordo_space` at the token endpoint, the `from` claim, `PeerClaims.from`, the token cache keyed by it. Nothing reads it yet. | `ordo-peer` (service), `ordo-identity` (service), `ordo-identity-service` (host) | `federation_exchange.rs`: the claim is written, a malformed one refused, absent stays absent; `peer_token` unit tests | A token for tenant A reused for tenant B; an old consumer's call refused before S2 | S |
+| S1 | The token names the calling tenant: `ordo_space` at the token endpoint, the `from` claim, `PeerClaims.from`, the token cache keyed by it. Nothing reads it yet. | `ordo-peer` (service), `ordo-identity` (service), `ordo-identity-service` (host) | `federation_exchange.rs`: the claim is written, a malformed one refused, absent stays absent; `peer_token` unit tests | A token for tenant A reused for tenant B; an old consumer's call refused before S2 | S |
 | S2 | The granter's admission list: table, `std.space.setConsumer`, `std.space.consumers`, the engine set, `ServiceReach`, `ConsumerNotLetIn`, the audit acts, `callersOf`. | `ordo-identity`, `ordo-secevent` (service), `ordo-host` (host) | `peer_door.rs`: home unchanged; tenant refused with no row; let in, then allowed; tenant A's row does not admit tenant B; off refuses at once on a second replica; a paused tenant refuses; audit rows for let in, off, allowed, refused. `ordo-identity` unit tests for the set | A service call reaches a tenant with no row; `from` ignored; a removal waits for a restart; the own space starts needing a row | M |
 | S3 | The consumer's link: table, `std.space.setPeerSpace`, `std.space.peerSpaces`, `Fetch.from_space`, the space choice in `DoorReads::fetch`, its audit act. | `ordo-exec`, `ordo-peer` (service), `ordo-host` (host) | `peer_reads.rs` (real service, 2 deployments): no link reads the default; a link reads the linked space once let in; refused naming both fixes before; `$peerSpace` with no person still refused; 2 consumer tenants never share an answer | A tenant's call follows another tenant's link; `$peerSpace` steers a service call; a missing link refuses instead of using the default | M |
 | S4 | The example and its e2e (section 8), the docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md` §4, the console's Consumers screen. | `examples/note-viewer`, `examples/notes-v2`, `ordo-console` (tool) | note-viewer e2e project `board` | The e2e passes without reaching the steps ("not reached"); the console shows a consumer as a member | M |
@@ -200,7 +202,7 @@ Each goes on the board as one ask, with its recommendation.
   consumer, not the consumer as a whole? Recommendation: **yes.** Space ids
   are public, so letting in a handle alone lets every tenant of that
   consumer link to the space and read it.
-- **Q2.** For a service call, should the consumer tenant's owner store which
+- **Q2.** For a service call, should the calling tenant's owner store which
   space in the granter deployment it calls (ask 34's suggestion), rather than the app naming it
   in `$peerSpace`? Recommendation: **yes.** A routine or a visitor has no
   request to carry it, and the public cache stays keyed by the tenant alone.
@@ -243,6 +245,6 @@ e2e project `board`, click and expect:
 Filed 2026-11-18 for the shared-database `$caller` match ("a peer row
 matches the person's member in any of the peer's spaces"). G8 removed that
 path, and G11 made a person's call name its space. What is left of its aim,
-a consumer tenant tied to a space in the granter deployment, is this plan's S3 for service
+a tenant in the consumer deployment tied to a space in the granter deployment, is this plan's S3 for service
 calls. Recommended: close it as superseded once Q5 is answered, pointing
 here.

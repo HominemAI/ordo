@@ -1,10 +1,10 @@
-//! **The consumer follows each holder's grant** (`plan-federation-grants.md`
+//! **The consumer follows each granter's grant** (`plan-federation-grants.md`
 //! 4, step G10; owner, 2026-11-30, `federation-build-5-choices-from-steps`
 //! asks 29 and 31).
 //!
-//! The holder keeps nothing about its consumers. It sends its changes: a
+//! The granter keeps nothing about its consumers. It sends its changes: a
 //! consumer reads `std.peer.grant` live (`?live=1`), and a change of the
-//! holder's grants pushes a fresh answer. The consumer does the logic of
+//! granter's grants pushes a fresh answer. The consumer does the logic of
 //! knowing what broke.
 //!
 //! # What runs, on each node
@@ -15,10 +15,10 @@
 //!   name, through the one client ([`PeerClient::watch_grant`]). A peer no
 //!   served version names any more is dropped, and its row forgotten.
 //! - Each answer is compared with every served version's ops for that
-//!   peer ([`HolderSeen::from_answer`]) and kept in `$peerholders`
-//!   ([`keep_holder`]): the holder's version and release, what it grants,
+//!   peer ([`GranterSeen::from_answer`]) and kept in `$peergranters`
+//!   ([`keep_granter`]): the granter's version and release, what it grants,
 //!   and each op it no longer grants with the versions that call it. A
-//!   holder that refuses this deployment its grant grants nothing: every op
+//!   granter that refuses this deployment its grant grants nothing: every op
 //!   called breaks, and its words are kept.
 //! - The host nudges the supervisor ([`PeerWatch::nudge`]) when this
 //!   deployment's served versions may have moved: an activation, a pin
@@ -28,10 +28,10 @@
 //! # More than one node
 //!
 //! Every node follows every peer. What is kept is worked out from the
-//! holder's answer and the served versions read from the control database
+//! granter's answer and the served versions read from the control database
 //! alone, sorted, so 2 nodes that heard the same answer write the same row.
 //! A row holds the time its answer was heard, and an answer heard earlier
-//! never replaces it ([`keep_holder`]).
+//! never replaces it ([`keep_granter`]).
 //!
 //! # A dropped stream
 //!
@@ -40,9 +40,9 @@
 //! again at once. After a failure it waits `ORDO_PEER_RECONNECT_SECS` (5 s
 //! by default), doubling up to `ORDO_PEER_RECONNECT_MAX_SECS` (300 s),
 //! logged naming the setting. A failure no retry fixes (a missing setting,
-//! a holder whose release cannot send its grant live) is kept on the row
+//! a granter whose release cannot send its grant live) is kept on the row
 //! as `trouble`, where the breaks are shown. Nothing a consumer's tenants
-//! call waits on this: their calls go to the holder's door as before, and
+//! call waits on this: their calls go to the granter's door as before, and
 //! a removed op is refused there by name.
 
 use std::collections::{BTreeSet, HashMap};
@@ -52,10 +52,10 @@ use ordo_exec::Pool;
 use ordo_schema::PeerUses;
 
 use crate::peer_client::{
-    reconnect_wait, HolderGrant, PeerClient, PeerClientError, DEFAULT_RECONNECT_MAX_SECS,
+    reconnect_wait, GranterGrant, PeerClient, PeerClientError, DEFAULT_RECONNECT_MAX_SECS,
     DEFAULT_RECONNECT_SECS, RECONNECT_MAX_SECS_ENV, RECONNECT_SECS_ENV,
 };
-use crate::peer_uses::{calls_of, forget_holders_but, keep_holder, keep_trouble, HolderSeen};
+use crate::peer_uses::{calls_of, forget_granters_but, keep_granter, keep_trouble, GranterSeen};
 
 /// Each served version and the peer ops it calls.
 pub type Served = Vec<(String, Vec<PeerUses>)>;
@@ -96,7 +96,7 @@ pub async fn served_calls(pool: &Pool) -> Result<Served, String> {
                     Err(e) => {
                         // Said once: the same source fails the same way.
                         eprintln!(
-                            "peers: version {v} does not compile here ({e}); the holders' \
+                            "peers: version {v} does not compile here ({e}); the granters' \
                              grants are not compared with it"
                         );
                         Vec::new()
@@ -126,29 +126,29 @@ pub fn peers_of(served: &[(String, Vec<PeerUses>)]) -> BTreeSet<String> {
 
 /// What a follower tells the supervisor.
 enum Event {
-    /// A holder answered, at this time.
-    Answer(String, HolderGrant, u64),
+    /// A granter answered, at this time.
+    Answer(String, GranterGrant, u64),
     /// A follow failed in a way no retry fixes (`Some`), with the wait
     /// before the next try, or failed for a while (`None`, logged only).
     Lost(String, Option<String>),
 }
 
-/// What one node holds while it follows its holders.
+/// What one node holds while it follows its granters.
 #[derive(Default)]
 struct Held {
     /// The task following each peer.
     following: HashMap<String, tokio::task::AbortHandle>,
     /// The last answer each peer gave this node, with its handle and when
     /// it was heard.
-    last: HashMap<String, (String, HolderGrant, u64)>,
+    last: HashMap<String, (String, GranterGrant, u64)>,
     /// What this node last kept for each peer, so a nudge that changes
     /// nothing writes nothing.
-    kept: HashMap<String, HolderSeen>,
+    kept: HashMap<String, GranterSeen>,
     /// What this node last kept as each peer's trouble.
     trouble: HashMap<String, String>,
 }
 
-/// **The consumer's subscriptions to its holders**, one per node.
+/// **The consumer's subscriptions to its granters**, one per node.
 pub struct PeerWatch {
     client: Arc<PeerClient>,
     pool: Pool,
@@ -199,9 +199,9 @@ impl PeerWatch {
         out
     }
 
-    /// How many live reads of a holder's grant ended in an error on this
+    /// How many live reads of a granter's grant ended in an error on this
     /// node since it started: a stream that closes for its token's renewal,
-    /// or that the holder closed in order, is not one. For tests and
+    /// or that the granter closed in order, is not one. For tests and
     /// health.
     pub fn lost_count(&self) -> u64 {
         self.lost.load(std::sync::atomic::Ordering::Relaxed)
@@ -268,7 +268,7 @@ impl PeerWatch {
             }
         };
         let wanted = peers_of(&served);
-        let last: Vec<(String, String, HolderGrant, u64)> = {
+        let last: Vec<(String, String, GranterGrant, u64)> = {
             let mut held = self.held();
             held.following.retain(|peer, task| {
                 let keep = wanted.contains(peer);
@@ -299,8 +299,8 @@ impl PeerWatch {
                 .collect()
         };
         // A peer no served version names is not linked any more.
-        if let Err(e) = forget_holders_but(&self.pool, &wanted).await {
-            eprintln!("peers: the holders no version calls were not forgotten ({e})");
+        if let Err(e) = forget_granters_but(&self.pool, &wanted).await {
+            eprintln!("peers: the granters no version calls were not forgotten ({e})");
         }
         for (peer, handle, answer, at) in last {
             self.keep(&peer, &handle, &answer, at, &served).await;
@@ -310,13 +310,13 @@ impl PeerWatch {
 
     fn handle_of(&self, peer: &str) -> String {
         self.client
-            .holder(peer)
+            .granter(peer)
             .map(|h| h.handle)
             .unwrap_or_else(|_| peer.to_string())
     }
 
-    /// A holder answered: compare it with the served versions and keep it.
-    async fn heard(&self, peer: &str, mut answer: HolderGrant, at: u64) {
+    /// A granter answered: compare it with the served versions and keep it.
+    async fn heard(&self, peer: &str, mut answer: GranterGrant, at: u64) {
         let handle = self.handle_of(peer);
         let cleared = {
             let mut held = self.held();
@@ -371,8 +371,15 @@ impl PeerWatch {
     }
 
     /// Keep what `answer`, heard at `at`, breaks in `served`.
-    async fn keep(&self, peer: &str, handle: &str, answer: &HolderGrant, at: u64, served: &Served) {
-        let seen = HolderSeen::from_answer(peer, handle, answer, served, at);
+    async fn keep(
+        &self,
+        peer: &str,
+        handle: &str,
+        answer: &GranterGrant,
+        at: u64,
+        served: &Served,
+    ) {
+        let seen = GranterSeen::from_answer(peer, handle, answer, served, at);
         let (same, changed) = {
             let held = self.held();
             match held.kept.get(peer) {
@@ -386,7 +393,7 @@ impl PeerWatch {
         if same {
             return;
         }
-        if let Err(e) = keep_holder(&self.pool, &seen).await {
+        if let Err(e) = keep_granter(&self.pool, &seen).await {
             eprintln!("peer {peer}: what it serves was not kept ({e}); kept at its next answer");
             return;
         }
@@ -400,7 +407,7 @@ impl PeerWatch {
 }
 
 /// The same answer and the same breaks, whenever each was heard.
-fn same_content(a: &HolderSeen, b: &HolderSeen) -> bool {
+fn same_content(a: &GranterSeen, b: &GranterSeen) -> bool {
     (
         &a.handle, &a.version, &a.release, &a.granted, &a.breaks, &a.refused,
     ) == (
@@ -411,7 +418,7 @@ fn same_content(a: &HolderSeen, b: &HolderSeen) -> bool {
 /// What a failure no retry fixes reads as on the peer's row.
 fn trouble_of(e: &PeerClientError, wait: std::time::Duration) -> Option<String> {
     e.waits_for_a_person().then(|| match e {
-        PeerClientError::HolderRefused { .. } => format!(
+        PeerClientError::GranterRefused { .. } => format!(
             "its Ordo release cannot send its grant live ({e}), so a change there shows here \
              only at this deployment's next apply. Fix: its owner upgrades it. Tried again \
              every {} s ({RECONNECT_MAX_SECS_ENV})",
@@ -488,7 +495,7 @@ mod tests {
         let line = trouble_of(&unset, wait).expect("kept");
         assert!(line.starts_with("ORDO_PEER_NOTES_URL is unset"), "{line}");
         assert!(line.contains("every 300 s"), "{line}");
-        let old = PeerClientError::HolderRefused {
+        let old = PeerClientError::GranterRefused {
             peer: "notes".into(),
             op: "std.peer.grant".into(),
             status: 400,

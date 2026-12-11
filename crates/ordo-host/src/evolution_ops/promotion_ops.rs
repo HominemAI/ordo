@@ -27,7 +27,7 @@ pub struct PromoteRequest<'a> {
     pub reason: &'a str,
     pub activate: bool,
     /// This deployment's client for other deployments' doors, when it has
-    /// one: the version's `peer` blocks are checked against each holder
+    /// one: the version's `peer` blocks are checked against each granter
     /// through it before anything is stored, as an apply checks them.
     pub peers: Option<&'a crate::peer_client::PeerClient>,
 }
@@ -342,7 +342,7 @@ pub async fn land(
     if !external.problems.is_empty() {
         return Err(PromotionRefusal::External(external.refusals()));
     }
-    // The holders this version calls are checked by the store sequence
+    // The granters this version calls are checked by the store sequence
     // (`apply_op::run_program_with`), through `peers`, as for an apply.
 
     for bytes in to_store.values() {

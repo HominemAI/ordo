@@ -5,7 +5,7 @@
 //! `north` and `south` run one program: a native `widget` whose `link` refs
 //! the other deployment's `widget` through the external `mate`, with read
 //! and write guards that walk into it (Ada's own rows,
-//! and `listed or link.shown`, `link.unlocked`). Each is both a holder (a door on a
+//! and `listed or link.shown`, `link.unlocked`). Each is both a granter (a door on a
 //! loopback socket, granting the other `std.widget.list` on behalf of a
 //! person) and a consumer (`peer other`, `ORDO_PEER_OTHER_URL` set to the
 //! other's door). Ada is a member of both.
@@ -14,10 +14,10 @@
 //!
 //! - 2 deployments whose guards read each other are refused as a loop by
 //!   name at once, far under `ORDO_PEER_TIMEOUT_SECS`: every peer call
-//!   passes on the chain of the call it serves, and the holder already on
+//!   passes on the chain of the call it serves, and the granter already on
 //!   the chain refuses it;
 //! - a write whose guard reads a peer through its door runs, the guard
-//!   decided on the holder's answer: a create and an update the guard
+//!   decided on the granter's answer: a create and an update the guard
 //!   allows are written, and the ones it refuses are refused by name, never
 //!   a 500.
 //!
@@ -108,8 +108,8 @@ op renameItem($item: id, $title: text) =
   set widget(id == $item) { title: $title }
 "#;
 
-/// A holder only: its guards read nobody.
-const HOLDER: &str = r#"
+/// A granter only: its guards read nobody.
+const GRANTER: &str = r#"
 entity widget {
   title: text
   owner: text
@@ -497,7 +497,7 @@ impl Node {
             Arc::new(move |k: &str| vars.get(k).cloned())
         };
 
-        // The holder's half: the door for the other deployment.
+        // The granter's half: the door for the other deployment.
         let keys = Arc::new(IdentityKeys::new(
             IdentitySettings {
                 url: ServiceUrl::parse(&ids.url, false).unwrap(),
@@ -699,15 +699,15 @@ async fn guards_that_read_each_other_are_refused_as_a_loop_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_whose_guard_reads_a_peer_is_decided_on_the_holders_answer() {
-    // south's guards read nobody: it is a holder only.
+async fn a_write_whose_guard_reads_a_peer_is_decided_on_the_granters_answer() {
+    // south's guards read nobody: it is a granter only.
     let (_ids, north, _south) = stage(
         "write",
         &[
             public("a_open", "linked open", true, Some("s_open")),
             public("a_locked", "linked locked", true, Some("s_locked")),
         ],
-        HOLDER,
+        GRANTER,
         &[
             public("s_open", "open", true, None),
             public("s_locked", "locked", false, None),
@@ -723,7 +723,7 @@ async fn a_write_whose_guard_reads_a_peer_is_decided_on_the_holders_answer() {
             json!({ "title": "new open", "link": format!("{mate}_s_open") }),
         )
         .await
-        .expect("allowed: the holder's row is not locked");
+        .expect("allowed: the granter's row is not locked");
     // A create it refuses: south says s_locked is not.
     let e = north
         .call(
@@ -731,7 +731,7 @@ async fn a_write_whose_guard_reads_a_peer_is_decided_on_the_holders_answer() {
             json!({ "title": "new locked", "link": format!("{mate}_s_locked") }),
         )
         .await
-        .expect_err("refused: the holder's row is locked");
+        .expect_err("refused: the granter's row is locked");
     assert_eq!(e.code, ErrorCode::AccessGuard, "{e:?}");
 
     // An update the guard allows, and one it refuses.

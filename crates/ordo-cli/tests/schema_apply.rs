@@ -219,9 +219,9 @@ fn tables(pg: &Pg) -> Vec<String> {
 }
 
 // `ordo apply --direct` of a program with a `peer` block is checked against
-// the holder as through the door (owner, 2026-11-30, ask 28): the tests are
+// the granter as through the door (owner, 2026-11-30, ask 28): the tests are
 // in `ordo-host/tests/peer_direct.rs`, against a real identity service and
-// holder door.
+// granter door.
 
 // ── the case this increment exists for ───────────────────────────────────
 

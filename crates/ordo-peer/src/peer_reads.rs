@@ -1,8 +1,8 @@
-//! The consumer's peer reads through the holder's door
+//! The consumer's peer reads through the granter's door
 //! (`plan-federation-grants.md` §4, step G5): [`ordo_exec::peer_reads`]'s
 //! [`PeerFetch`] over the one client, [`crate::peer_client`].
 //!
-//! Each fetch is one call to the holder's `std.<entity>.list` with a
+//! Each fetch is one call to the granter's `std.<entity>.list` with a
 //! `$refine`, made for the person this read is for, or as this deployment
 //! itself when nobody is signed in:
 //!
@@ -10,29 +10,29 @@
 //!   exchanged for this deployment's own session statement about them
 //!   ([`Acting::ForPerson`]): their `sub` at the service, from their
 //!   sign-in link here (`oidc:<connection>:<sub>`, the connection whose
-//!   issuer is the service). The holder applies its own rules for them.
+//!   issuer is the service). The granter applies its own rules for them.
 //!   It holds as long as they are a member here, past their 10-minute ID
 //!   token. A person signed in here some other way has no `sub` there, and
 //!   the read is refused naming the connection.
-//! - **As itself**, the holder's grant must be marked `as itself`.
+//! - **As itself**, the granter's grant must be marked `as itself`.
 //!
-//! **Which space at the holder.** The one the app named for this peer on
+//! **Which space at the granter.** The one the app named for this peer on
 //! the call being served (`$peerSpace`, [`Fetch::space`]), or else the
 //! default, `ORDO_PEER_<NAME>_SPACE` (owner, 2026-12-06, asks 34 and 35).
-//! Permission is never space to space: the holder checks the token, its
+//! Permission is never space to space: the granter checks the token, its
 //! grant, and that space's own rules for the person, as for a direct call.
 //! A call as itself reaches only the default, and naming another is
-//! refused by name. A person refused a named space hears the holder's
+//! refused by name. A person refused a named space hears the granter's
 //! answer for a stranger, with the fix.
 //!
 //! Failures keep their [`PeerClientError`] and answer by what a caller can
-//! do: a holder that is down, slow (`ORDO_PEER_TIMEOUT_SECS`) or busy is
+//! do: a granter that is down, slow (`ORDO_PEER_TIMEOUT_SECS`) or busy is
 //! `peer_unavailable`; a refusal, or a setting to fix, is `peer_refused`,
-//! with the holder's own words.
+//! with the granter's own words.
 //!
 //! Every call passes on the chain of the call being served (step G5b):
 //! the service writes it into the token with this deployment last, and a
-//! holder already on it refuses the call by name at once. Without it 2
+//! granter already on it refuses the call by name at once. Without it 2
 //! deployments whose guards read each other would call each other until
 //! `ORDO_PEER_TIMEOUT_SECS`.
 //!
@@ -47,22 +47,22 @@ use serde_json::{json, Map, Value};
 
 use crate::peer_client::{Acting, Action, Method, PeerClient, PeerClientError, Settings};
 
-/// `ORDO_PEER_READ_MAX_ROWS`: the most rows one read takes from a holder
+/// `ORDO_PEER_READ_MAX_ROWS`: the most rows one read takes from a granter
 /// when nothing bounds it in one answer. Past it the read is refused,
 /// naming the setting.
 pub const MAX_ROWS_ENV: &str = "ORDO_PEER_READ_MAX_ROWS";
 /// [`MAX_ROWS_ENV`]'s default.
 pub const DEFAULT_MAX_ROWS: usize = 1000;
 /// `ORDO_PEER_BATCH_KEYS`: the most refs one batched join call carries.
-/// The holder's `ORDO_REFINE_MAX_IN_VALUES` and `ORDO_REFINE_MAX_LIMIT`
+/// The granter's `ORDO_REFINE_MAX_IN_VALUES` and `ORDO_REFINE_MAX_LIMIT`
 /// must be at least this.
 pub const BATCH_KEYS_ENV: &str = "ORDO_PEER_BATCH_KEYS";
-/// [`BATCH_KEYS_ENV`]'s default: the holder's defaults.
+/// [`BATCH_KEYS_ENV`]'s default: the granter's defaults.
 pub const DEFAULT_BATCH_KEYS: usize = 200;
 /// The most pages in a row a whole read takes that add no row and still
-/// carry `next`. The holder's own pages carry `next` only when full, so a
-/// correct holder never reaches 1; 3 leaves room for a platform op that
-/// filters after it pages. Past it the read is refused: a holder that
+/// carry `next`. The granter's own pages carry `next` only when full, so a
+/// correct granter never reaches 1; 3 leaves room for a platform op that
+/// filters after it pages. Past it the read is refused: a granter that
 /// answered empty pages with a `next` each would keep this deployment
 /// reading for ever, since no row ever reaches [`MAX_ROWS_ENV`].
 pub const MAX_EMPTY_PAGES: usize = 3;
@@ -181,8 +181,8 @@ fn fail(e: PeerClientError) -> PeerReadFail {
     }
 }
 
-/// A refusal of a read made in a space the app named at the holder: the
-/// holder's own answer, with what a caller can do. The holder answers a
+/// A refusal of a read made in a space the app named at the granter: the
+/// granter's own answer, with what a caller can do. The granter answers a
 /// person who is not a member of that space as it answers a stranger, and
 /// so does this: whether the space exists is not said.
 fn in_named_space(
@@ -193,7 +193,7 @@ fn in_named_space(
 ) -> PeerReadFail {
     let denied = matches!(
         e,
-        PeerClientError::HolderRefused { status: 403, code, .. }
+        PeerClientError::GranterRefused { status: 403, code, .. }
             if code == ordo_api::ErrorCode::AccessDenied.as_str()
     );
     if let (true, Some(space)) = (denied, named) {
@@ -225,10 +225,10 @@ impl PeerFetch for DoorReads {
             Some(s) => Acting::ForPerson { subject: s },
             None => Acting::AsItself,
         };
-        let mut holder = self.client.holder(&f.peer).map_err(fail)?;
-        // The space the app named at the holder (`$peerSpace`). The holder
+        let mut granter = self.client.granter(&f.peer).map_err(fail)?;
+        // The space the app named at the granter (`$peerSpace`). The granter
         // decides whether the person may read it; this only carries it.
-        let named = f.space.as_ref().filter(|s| **s != holder.space).cloned();
+        let named = f.space.as_ref().filter(|s| **s != granter.space).cloned();
         if let Some(space) = &named {
             if subject.is_none() {
                 return Err(PeerReadFail::refused(format!(
@@ -241,11 +241,11 @@ impl PeerFetch for DoorReads {
                     f.peer
                 )));
             }
-            holder.space = space.clone();
+            granter.space = space.clone();
         }
         let token = self
             .client
-            .token(&holder.handle, acting, chain)
+            .token(&granter.handle, acting, chain)
             .await
             .map_err(fail)?;
         let op = f.op.clone();
@@ -257,16 +257,16 @@ impl PeerFetch for DoorReads {
         } else {
             json!({})
         };
-        // With no refinement sent, nothing bounds the holder's answer to
+        // With no refinement sent, nothing bounds the granter's answer to
         // what this read needs, so every page is read: one page would be
-        // the holder's first rows, not the read's.
+        // the granter's first rows, not the read's.
         let whole = f.whole || !crate::consumer_grants::takes_refinement(&op);
         let mut rows: Vec<Map<String, Value>> = Vec::new();
         let mut empty_pages = 0;
         loop {
             let answer = self
                 .client
-                .call_with(&holder, &token, &op, Method::Read, &params)
+                .call_with(&granter, &token, &op, Method::Read, &params)
                 .await
                 .map_err(|e| in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref()))?;
             let before = rows.len();
@@ -283,7 +283,7 @@ impl PeerFetch for DoorReads {
                     if rows.len() >= max {
                         return Err(PeerReadFail::refused(format!(
                             "this read takes more than {max} rows from `{op}` of peer `{}`, and \
-                             nothing in it can be sent to the holder to narrow them. Fix: add \
+                             nothing in it can be sent to the granter to narrow them. Fix: add \
                              a condition on the peer's own fields or a `take`, or raise \
                              {MAX_ROWS_ENV} (default {DEFAULT_MAX_ROWS})",
                             f.peer
@@ -298,7 +298,7 @@ impl PeerFetch for DoorReads {
                         return Err(PeerReadFail::refused(format!(
                             "peer `{}` answered {MAX_EMPTY_PAGES} pages of `{op}` in a row \
                              with no rows and a next page each, so this read cannot end. Fix: \
-                             the holder's deployment owner must fix the paging of `{op}`; \
+                             the granter's deployment owner must fix the paging of `{op}`; \
                              retrying will not help",
                             f.peer
                         )));

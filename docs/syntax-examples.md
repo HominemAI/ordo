@@ -1051,7 +1051,7 @@ routine thirstCheck in plantcare {
 
 ```
 peer journal {                               # a nickname for another Ordo deployment
-  std.notes.list                             # the holder's ops this one calls
+  std.notes.list                             # the granter's ops this one calls
   addComment
 }
 
@@ -1085,7 +1085,7 @@ op myEntries =
 ## 11. Grants: what another deployment may call through this one's door
 
 ```
-# In the file of the holder.
+# In the file of the granter.
 grant note_viewer {
   std.notes.list
   /add.*/                                    # every op whose name matches

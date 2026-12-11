@@ -126,7 +126,7 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
     // Peers print before the externals that read them, as `synth` requires.
     for p in &program.peers {
         let bind = e.bind(&p.name.name);
-        // A block lists the holder's ops this deployment calls (step G4).
+        // A block lists the granter's ops this deployment calls (step G4).
         let uses = p
             .uses
             .iter()

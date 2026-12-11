@@ -485,7 +485,7 @@ What the person sees is the app developer's choice. In React,
 A program that reads another deployment through a `peer` block reads it in
 that deployment's default space, `ORDO_PEER_<NAME>_SPACE`. Spaces are not
 shared across deployments, so the app names the other one per peer
-(`docs/definition-language.md`, "Which space at the holder"):
+(`docs/definition-language.md`, "Which space at the granter"):
 
 ```ts
 const red = client.withPeerSpace('notes', 'spc_red'); // X-Ordo-Peer-Space: notes=spc_red

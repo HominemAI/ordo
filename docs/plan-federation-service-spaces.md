@@ -12,8 +12,7 @@ and 34. Pass 2's review is not kept in the repo; its findings are folded in.
 4. Seamless is met: the app developer's page code lets space X in to space C as the signed-in owner, with no screen. 2 pieces are missing today and are in the build (section 2.4).
 5. 8 increments, about 7 agent sessions and 9 CI rounds. 5 owner questions.
 
-**Words.** The granter and the consumer are deployments. Code and older docs
-say "holder" for the granter; identifiers are quoted as they are. "The
+**Words.** The granter and the consumer are deployments. "The
 calling space" is the space in the consumer deployment a call is made from.
 "Let in" is ask 33's own phrase. Op names here are working names.
 
@@ -190,7 +189,7 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 | I4 | The `as itself` mark on a `peer` line. A marked op may name a space with a person signed in. The apply checks the granter opens it `as itself` (`std.peer.grant`). | `ordo-syntax/tests/peer.rs`, `peer_consumer.rs`, `peer_reads.rs`, the corpus | A marked op called for the person; an unmarked op changing; a visitor naming a space | M |
 | I5 | The consumer's `std.peer.setConsumer`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
 | I6 | M1: the first call for a new person runs `on_sign_in`. | `peer_door.rs`: `on-signup` gives a tenant; `off` gives none; the hourly limit holds | A tenant made with self-serve `off`; 2 tenants for 1 person | S |
-| I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). Docs: `definition-language.md` "Which space at the holder", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
+| I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). Docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
 | I8 | The console's Consumers screen for a tenant: the list, on and off. | console tests | An owner cannot turn a row off | S |
 
 About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.

@@ -235,7 +235,7 @@ pub fn situation_of(op: &str) -> Option<Situation> {
         // (`NO_PRESENCE`).
         ("std.deployment.rollout", _) => Deploying,
         // Between Ordo deployments (`plan-federation-grants.md` §4):
-        // registering this deployment's consumer key, and a holder keeping
+        // registering this deployment's consumer key, and a granter keeping
         // what a consumer calls. The second is reached only through the door
         // for other deployments, which asks no person to touch.
         ("std.peer", _) => Deploying,

@@ -1076,7 +1076,7 @@ async fn plan(
     let mut preview = apply_op::preview(&ops.pool, source)
         .await
         .map_err(|refusal| ExecError::new(refusal.code(), refusal.to_string()))?;
-    // The holders this program calls, checked as the apply checks
+    // The granters this program calls, checked as the apply checks
     // them, keeping nothing (step G4).
     preview
         .notes

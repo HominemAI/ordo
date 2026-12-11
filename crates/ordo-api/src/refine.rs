@@ -103,7 +103,7 @@ pub enum RefineOp {
     IsNull,
     /// `field == $caller`, decided by the deployment answering: the field
     /// holds the member id of the person the call is made for. It takes no
-    /// value. Another deployment sends it, so the holder alone says who
+    /// value. Another deployment sends it, so the granter alone says who
     /// `$caller` is (`plan-federation-grants.md` §4, step G5).
     Caller,
 }

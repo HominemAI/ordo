@@ -187,7 +187,7 @@ impl Executor {
     ///
     /// This path has no client to other deployments' doors: a read of a
     /// peer is refused by name (`peer_refused`), never run without the
-    /// holder's rows. [`Executor::read_page_served`] serves one.
+    /// granter's rows. [`Executor::read_page_served`] serves one.
     pub async fn read_as(
         &self,
         call: &str,
@@ -551,10 +551,10 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         self.constraint.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// A guard's read of a peer through its door (step G5b): the holder is
+    /// A guard's read of a peer through its door (step G5b): the granter is
     /// asked as a read of it is ([`peer_reads::serve`]), its refs from a
     /// probe run in this transaction, and the guard runs here over the
-    /// holder's answer. The calls are made while the write runs and are
+    /// granter's answer. The calls are made while the write runs and are
     /// not part of its transaction: there is none across deployments.
     fn serve_peers(
         &self,
@@ -708,7 +708,7 @@ impl Executor {
     /// peer reads its guards make through their doors (step G5b,
     /// [`peer_reads::PeerWrite`]). Each is a door call made while the
     /// write runs, outside its transaction; the guard is decided on the
-    /// holder's answer. `None` serves none: a guard that reads a peer
+    /// granter's answer. `None` serves none: a guard that reads a peer
     /// through its door is refused by name.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_chained_served(
@@ -1837,7 +1837,7 @@ impl Executor {
         // many-side join) gets nothing, which is the same answer
         // `syncability` gives the door.
         let _ = ordo_plan::artifact::project_row_key(&mut q);
-        // A peer read through its door: the holder's rows for this call,
+        // A peer read through its door: the granter's rows for this call,
         // asked before the plan and served to it (step G5). With no client,
         // refused by name.
         if peers.is_none() {

@@ -28,11 +28,11 @@ names that database; without it, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER and
 ORDO_PG_DB do. Set those first.
 
 A program with a `peer` block calls another deployment. `--direct` checks it
-against each holder's grant as the door does: an op the holder does not grant
+against each granter's grant as the door does: an op the granter does not grant
 is refused by name and nothing is stored; a granted program is stored and the
-holder keeps no record of it. For that it reads the settings the host reads:
+granter keeps no record of it. For that it reads the settings the host reads:
 `ORDO_SPACE`, `ORDO_KEY_PROVIDER` and its master settings, `ORDO_IDENTITY_URL`,
-`ORDO_IDENTITY_ORIGIN`, `ORDO_IDENTITY_DEPLOYMENT`, and each holder's
+`ORDO_IDENTITY_ORIGIN`, `ORDO_IDENTITY_DEPLOYMENT`, and each granter's
 `ORDO_PEER_<NAME>_URL` and `ORDO_PEER_<NAME>_SPACE`. A missing one is refused by
 name. `--direct` does not register the consumer key; `ordo peers register-key`
 does, through the door. The first program of a consumer has no door to go

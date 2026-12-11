@@ -126,7 +126,7 @@ pub trait WriteDb {
 
     /// Serve the rows of each peer `q` reads through the peer's door
     /// (`ordo_exec::peer_reads`, steps G5 and G5b), before it is planned:
-    /// a guard that reads one is decided on the holder's answer. A refusal
+    /// a guard that reads one is decided on the granter's answer. A refusal
     /// is `class: message` (`peer_refused`, `peer_unavailable`); a database
     /// failure while serving it is a [`WriteFail::Store`]. A connection
     /// with no client to other deployments serves none, and the default
@@ -4034,8 +4034,8 @@ impl Fixture {
             .map_err(|er| format!("bind: {er}"))?
             .map(|mut q| -> Result<Query, WriteFail> {
                 // A guard that reads a peer through its door asks the
-                // holder about this one row's refs only, so the row is
-                // pinned before the holder is asked (step G5b).
+                // granter about this one row's refs only, so the row is
+                // pinned before the granter is asked (step G5b).
                 if reads_a_door_peer(&q) {
                     pin_row(&mut q, id);
                     db.serve_peers(&mut q, &self.plan_space())?;
@@ -5535,7 +5535,7 @@ fn stmt_entity(stmt: &WriteStmt) -> Option<&str> {
 }
 
 /// Does the program `q` was bound against read a peer through its door
-/// (step G5)? Only then is a guard pinned to one row before the holder is
+/// (step G5)? Only then is a guard pinned to one row before the granter is
 /// asked: every other plan stays as it was.
 fn reads_a_door_peer(q: &Query) -> bool {
     q.externals

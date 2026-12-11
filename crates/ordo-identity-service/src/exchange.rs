@@ -1,7 +1,7 @@
 //! Tokens for one Ordo deployment to call another
 //! (`plan-federation-grants.md` 5 and 7, step G2).
 //!
-//! The **consumer** calls the **holder**'s door. Both are deployments
+//! The **consumer** calls the **granter**'s door. Both are deployments
 //! registered here. The token endpoint, `POST /oidc/token`, serves 2 more
 //! grants beside `authorization_code`:
 //!
@@ -10,11 +10,11 @@
 //! | `urn:ietf:params:oauth:grant-type:token-exchange` (RFC 8693) | on behalf of a person: `sub` the person, `act.sub` the consumer, `typ` `ordo-peer+jwt` |
 //! | `client_credentials` | as itself: `sub` the consumer, `kind` `client`, `typ` `ordo-client+jwt` |
 //!
-//! Both carry `aud` `ordo-peer:<holder>`, `client_id` the consumer, `chain`
+//! Both carry `aud` `ordo-peer:<granter>`, `client_id` the consumer, `chain`
 //! (the consumer's `ordo_chain` with the consumer added last), `iss`
 //! the OIDC issuer, a fresh `jti`, and live
 //! `ORDO_IDENTITY_PEER_TOKEN_SECS`. A token on behalf of a person never
-//! outlives the person's own token it was exchanged for. The holder decides
+//! outlives the person's own token it was exchanged for. The granter decides
 //! what either may do (G3); this service only says who is calling.
 //!
 //! # How the consumer proves itself
@@ -146,7 +146,7 @@ impl Service {
         no_extras(f)?;
         let chain = chain_of(f, client, self.config().peer_max_chain)?;
         let now = self.now();
-        let holder = match self.holder(client, audience).await {
+        let granter = match self.granter(client, audience).await {
             Ok(h) => h,
             Err(e) => {
                 self.record(
@@ -173,7 +173,7 @@ impl Service {
                     &person,
                     client,
                     "refused",
-                    &format!("{why} aud={holder}"),
+                    &format!("{why} aud={granter}"),
                 )
                 .await?;
                 return Err(IdentityError::SubjectRefused);
@@ -190,7 +190,7 @@ impl Service {
         let claims = json!({
             "iss": self.oidc_issuer(),
             "sub": person,
-            "aud": peer_token::audience(&holder),
+            "aud": peer_token::audience(&granter),
             "act": { "sub": client },
             "client_id": client,
             "kind": KIND_PERSON,
@@ -205,7 +205,7 @@ impl Service {
             &person,
             client,
             "ok",
-            &format!("aud={holder}"),
+            &format!("aud={granter}"),
         )
         .await?;
         Ok(issued(token, exp - now))
@@ -221,7 +221,7 @@ impl Service {
         let audience = need(f, "audience")?;
         no_extras(f)?;
         let chain = chain_of(f, client, self.config().peer_max_chain)?;
-        let holder = match self.holder(client, audience).await {
+        let granter = match self.granter(client, audience).await {
             Ok(h) => h,
             Err(e) => {
                 self.record(
@@ -240,7 +240,7 @@ impl Service {
         let claims = json!({
             "iss": self.oidc_issuer(),
             "sub": client,
-            "aud": peer_token::audience(&holder),
+            "aud": peer_token::audience(&granter),
             "client_id": client,
             "kind": KIND_CLIENT,
             "iat": now,
@@ -254,7 +254,7 @@ impl Service {
             client,
             client,
             "ok",
-            &format!("aud={holder}"),
+            &format!("aud={granter}"),
         )
         .await?;
         Ok(issued(token, exp - now))
@@ -417,9 +417,9 @@ impl Service {
         })
     }
 
-    /// The holder `audience` names: a live registered deployment that is
+    /// The granter `audience` names: a live registered deployment that is
     /// not the consumer.
-    async fn holder(&self, client: &str, audience: &str) -> Result<String, IdentityError> {
+    async fn granter(&self, client: &str, audience: &str) -> Result<String, IdentityError> {
         if audience == client {
             return Err(IdentityError::TargetRefused(format!(
                 "`{audience}` is the calling deployment; a deployment calls its own data \
@@ -430,7 +430,7 @@ impl Service {
             Some(d) => Ok(d.handle),
             None => Err(IdentityError::TargetRefused(format!(
                 "`{audience}` is not a deployment registered with this identity service; name \
-                 the holder by its handle (`ordo-identity-service deployment list`)"
+                 the granter by its handle (`ordo-identity-service deployment list`)"
             ))),
         }
     }
@@ -487,7 +487,7 @@ impl Service {
     /// consumer, `aud` this service's issuer, live for at most
     /// `ORDO_IDENTITY_CLIENT_ASSERTION_SECS`, and the person still a member
     /// of the consumer who has signed in to it themselves. The consumer says it holds a live session for them;
-    /// the holder still decides what the person may do.
+    /// the granter still decides what the person may do.
     async fn session_subject(
         &self,
         consumer: &Registered,
@@ -606,14 +606,14 @@ pub(crate) struct Rotation {
 
 /// Parameters this service does not serve, refused by name rather than
 /// ignored: an actor token (the consumer is the actor, proved by its
-/// assertion) and `resource` (name the holder in `audience`).
+/// assertion) and `resource` (name the granter in `audience`).
 fn no_extras(f: &HashMap<String, String>) -> Result<(), IdentityError> {
     for (k, why) in [
         (
             "actor_token",
             "the calling deployment is the actor; its client assertion proves it",
         ),
-        ("resource", "name the holder deployment in `audience`"),
+        ("resource", "name the granter in `audience`"),
     ] {
         if f.contains_key(k) {
             return Err(IdentityError::BadRequest(format!(
@@ -632,7 +632,7 @@ fn no_extras(f: &HashMap<String, String>) -> Result<(), IdentityError> {
 
 /// The chain the token carries: the consumer's incoming chain
 /// ([`CHAIN_PARAM`], when it sends one) with the consumer added last. The
-/// holder refuses a call whose chain already names it (G3), so a loop of
+/// granter refuses a call whose chain already names it (G3), so a loop of
 /// grants between deployments ends at the first deployment it returns to.
 fn chain_of(
     f: &HashMap<String, String>,

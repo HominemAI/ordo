@@ -85,7 +85,7 @@ fn a_door_op_is_sent_only_through_the_door_client() {
     // File, and why it may.
     let allowed: &[(&str, &str)] = &[
         (HOME, "the one client"),
-        // A holder's live grant feed is a stream, not a call; its error
+        // A granter's live grant feed is a stream, not a call; its error
         // answer is read by `ordo_door_client::answer`.
         ("ordo-peer/src/peer_client.rs", "the live stream"),
     ];

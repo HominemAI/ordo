@@ -4,14 +4,14 @@ Status: **the shared-database parts are replaced (G8 of `plan-federation-grants.
 
 | Here | Now |
 |---|---|
-| §1, §3.1 to §3.5: the `reader` line, grants by column, the renamed-column comment, `changing` notes, `/health/ready` `external.changing` | **Replaced.** A holder opens ops with `grant`; a consumer reads through `peer notes { … }`. A field a consumer reads that the holder renames or stops declaring is refused by name at the consumer's read (`peer_refused`) |
+| §1, §3.1 to §3.5: the `reader` line, grants by column, the renamed-column comment, `changing` notes, `/health/ready` `external.changing` | **Replaced.** A granter opens ops with `grant`; a consumer reads through `peer notes { … }`. A field a consumer reads that the granter renames or stops declaring is refused by name at the consumer's read (`peer_refused`) |
 | F1: the plan lists the readers of a changed table | **Kept, on grants.** The plan lists each `grant` that opens the table (`ordo_schema::grant_reach::tables_read`, called by `ordo-evolution/src/evolve.rs`; corrected 2026-12-10), outside the digest. No grant end date: there is no column grant |
 | §4: plain externals | **Unchanged** |
-| §5, F6: the release check names peers and readers by reading their `$ordorelease` | **Replaced.** The consumer keeps the version and release its holder serves (`$peerholders`), from the holder's live `std.peer.grant` and each apply. Since G10 the holder keeps nothing about its consumers (`plan-federation-grants.md` §8) |
-| F4: a rollback is checked against the external tables | **Kept for plain externals.** A peer is checked by its holder at each read |
+| §5, F6: the release check names peers and readers by reading their `$ordorelease` | **Replaced.** The consumer keeps the version and release its granter serves (`$peergranters`), from the granter's live `std.peer.grant` and each apply. Since G10 the granter keeps nothing about its consumers (`plan-federation-grants.md` §8) |
+| F4: a rollback is checked against the external tables | **Kept for plain externals.** A peer is checked by its granter at each read |
 | `seal_read_by_reader`, `peer_tenant_database` | **Removed** with the path they guarded |
 
-Checked against the code 2026-12-10: none of `$readergrant`, `$ordorelease`, `sign_in_contract`, `Renamed`, `ORDO_PEER_<NAME>_SCHEMA`, `$peeruses` on the holder or `ORDO_PEER_USES_MAX_OPS` is left in `crates/`. Grants are read from the active version for every space, and the space at the holder travels in `X-Ordo-Peer-Space` (G11). Nothing in this plan is left to build.
+Checked against the code 2026-12-10: none of `$readergrant`, `$ordorelease`, `sign_in_contract`, `Renamed`, `ORDO_PEER_<NAME>_SCHEMA`, `$peeruses` on the granter or `ORDO_PEER_USES_MAX_OPS` is left in `crates/`. Grants are read from the active version for every space, and the space at the granter travels in `X-Ordo-Peer-Space` (G11). Nothing in this plan is left to build.
 
 The rest of this file is the plan as it was built, kept for its reasoning. Its "built" notes name code that G8 removed.
 

@@ -7,7 +7,7 @@
 //! cause: the command assembled the program without
 //! `ordo_exec::peer::resolve`, which `Program::compile` (the door's path)
 //! calls. The fix calls it in the same place, after the artifact and the
-//! DDL are taken. Since G8 the setting is the holder's door,
+//! DDL are taken. Since G8 the setting is the granter's door,
 //! `ORDO_PEER_<NAME>_URL`: a peer is never read from a schema.
 //!
 //! A regression looks like a peer's table refused as missing, or an unset

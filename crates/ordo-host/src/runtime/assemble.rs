@@ -99,7 +99,7 @@ pub struct Runtime {
     /// The invalidation bus, kept concrete so that a tenant created after
     /// boot can be listened to (`PgInvalidationBus::refresh`).
     pub(super) pg_bus: Arc<crate::invalidation::PgInvalidationBus>,
-    /// The live reads of each holder's grant (step G10), when this
+    /// The live reads of each granter's grant (step G10), when this
     /// deployment has a client for other deployments' doors. Started with
     /// the deploy listener, which nudges it when the served versions move.
     pub(super) peer_watch: Option<Arc<crate::peer_watch::PeerWatch>>,
@@ -2434,7 +2434,7 @@ fn split_platform_ops(
 }
 
 /// Step G4: the door and the client for other deployments. Answers the
-/// live reads of each holder's grant (step G10), not yet started, when
+/// live reads of each granter's grant (step G10), not yet started, when
 /// there is a client.
 async fn wire_peer_ops(
     platform_ops: &crate::platform_ops::PlatformOps,
@@ -2445,7 +2445,7 @@ async fn wire_peer_ops(
     let Boot {
         keys, deployment, ..
     } = *boot;
-    // Step G4 of `plan-federation-grants.md`: the holder's ops get the door
+    // Step G4 of `plan-federation-grants.md`: the granter's ops get the door
     // for other deployments; the key registration gets the client, signing
     // with a key derived from this deployment's custody. The deploy ops
     // are handed it from the platform ops (`PlatformOps::peers`).
@@ -2481,7 +2481,7 @@ async fn wire_peer_ops(
                     )
                     .with_directory(peer_ops.pool.clone()),
                 ));
-                // Step G10: the same client follows each holder's grant.
+                // Step G10: the same client follows each granter's grant.
                 return Some(crate::peer_watch::PeerWatch::new(
                     client,
                     peer_ops.pool.clone(),

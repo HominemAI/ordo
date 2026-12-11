@@ -2,7 +2,7 @@
 //! external's schema swap.
 //!
 //! A program writes `peer notes { std.notes.list }`, and an external `from
-//! notes.notes` reads the holder's `notes` through the holder's door
+//! notes.notes` reads the granter's `notes` through the granter's door
 //! (`plan-federation-grants.md` §4, [`crate::peer_reads`]). The file never
 //! names the door: the setting `ORDO_PEER_NOTES_URL` does. One Ordo
 //! deployment never reads another's tables (owner, board

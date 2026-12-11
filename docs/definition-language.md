@@ -2542,8 +2542,8 @@ Refusals, each naming the fix:
 
 ### `peer { … }`: another Ordo deployment, through its door [ruled 2026-11-26, built G4 to G11]
 
-A `peer` block lists the holder's ops this deployment calls through the
-holder's door (`plan-federation-grants.md` §4):
+A `peer` block lists the granter's ops this deployment calls through the
+granter's door (`plan-federation-grants.md` §4):
 
 ```
 peer notes {
@@ -2552,39 +2552,39 @@ peer notes {
 }
 ```
 
-- Each line is one exact op name of the holder. Patterns and `!` belong in
-  the holder's `grant` block, never here. No line, two ops on one line, or an
+- Each line is one exact op name of the granter. Patterns and `!` belong in
+  the granter's `grant` block, never here. No line, two ops on one line, or an
   op named twice is refused (`peer_block`).
-- The holder's address is the setting `ORDO_PEER_NOTES_URL`, its handle at
+- The granter's address is the setting `ORDO_PEER_NOTES_URL`, its handle at
   the identity service `ORDO_PEER_NOTES_DEPLOYMENT` (default the nickname),
   and its default space `ORDO_PEER_NOTES_SPACE`. Never the file. A call
-  may name another space there (below, "Which space at the holder").
-- At each apply, Ordo reads the holder's grant for this deployment
+  may name another space there (below, "Which space at the granter").
+- At each apply, Ordo reads the granter's grant for this deployment
   (`std.peer.grant`, as itself) and refuses, by name, any listed op it does
   not grant (`peer_refused`, line `peer_op_not_granted`). Nothing is stored.
-- The holder keeps nothing about this deployment. The apply shows what it
+- The granter keeps nothing about this deployment. The apply shows what it
   serves ("peer notes serves 0.2.1 (Ordo 0.5.1)") and keeps it here.
-- Between applies, each node reads the holder's grant live
-  (`std.peer.grant?live=1`). The holder's activation of a version pushes a
+- Between applies, each node reads the granter's grant live
+  (`std.peer.grant?live=1`). The granter's activation of a version pushes a
   fresh answer. Each op it no longer grants that a version served here
   calls is a break, named by peer, op and those versions, in the next
-  apply, in `ordo deploys` and in the console's Deploys screen. A holder
+  apply, in `ordo deploys` and in the console's Deploys screen. A granter
   that no longer grants this deployment anything grants nothing: every op
-  called is a break, with the holder's words. A dropped stream opens
+  called is a break, with the granter's words. A dropped stream opens
   again; after a failure it waits `ORDO_PEER_RECONNECT_SECS` (5 s),
   doubling up to `ORDO_PEER_RECONNECT_MAX_SECS` (300 s). A missing setting,
-  or a holder on a release that cannot send its grant live, is shown there
+  or a granter on a release that cannot send its grant live, is shown there
   too.
-- The holder's own plan and apply name, from its own grants, each op a
+- The granter's own plan and apply name, from its own grants, each op a
   change removes or stops granting and the consumer it was granted to:
   "stops granting archiveNote, granted to note_viewer". A warning; the
-  holder's apply goes on, and from its activation this deployment's calls
+  granter's apply goes on, and from its activation this deployment's calls
   to that op are refused by name.
 - `ordo plan` (`std.deployment.plan`) checks the same, keeping nothing.
 - A block needs no external.
 - **A call made for a person is refused in a space that requires a second
   sign-in step** (owner, 2026-12-09). The call carries no proof that the
-  person took one. The holder records it as the second step required. A
+  person took one. The granter records it as the second step required. A
   space with no requirement is not affected. This holds until the token can
   carry the person's second step. A deleted space refuses these calls too.
 - **Removed in G8: the one-line `peer notes`.** It read another deployment's
@@ -2634,48 +2634,48 @@ An `external … from <name>.<table>` is read through that deployment's door
 at `ORDO_PEER_<NAME>_URL`, never its tables (`plan-federation-grants.md`
 §4). The setting is required: unset refuses the boot, naming it.
 
-- Each read of the entity is one call to the holder's `std.<table>.list`,
+- Each read of the entity is one call to the granter's `std.<table>.list`,
   or, when the `peer` block lists an op named like the table, to that op:
   `external published from notes.publicNotes` with `publicNotes` in the
-  block reads `publicNotes`. An op is the holder's own read, under its own
-  conditions, and keeps its output names across the holder's renames.
+  block reads `publicNotes`. An op is the granter's own read, under its own
+  conditions, and keeps its output names across the granter's renames.
   Its conditions on the entity's own fields (`==`, `!=`, `<`, `<=`, `>`,
   `>=`, `in`, `is null`, on text, ids, ints, bools, dates and datetimes),
   its fields, and, for a read whose rows are the peer's, its sort and its
-  `take`, are sent whole. The holder runs them as its own SQL. Anything
-  else runs here over what the holder answered.
+  `take`, are sent whole. The granter runs them as its own SQL. Anything
+  else runs here over what the granter answered.
 - A native entity's ref to it (`note.title`, a guard that walks into it)
   is one call with the refs of the rows read, never one call per row.
-- `field == $caller` on it is the holder's `$caller`: the holder decides it
+- `field == $caller` on it is the granter's `$caller`: the granter decides it
   for the person the call is made for. Only `==` and `!=` compare a peer's
   field with `$caller` (`peer_caller_compare`, at compile). Under `or` or
-  `not` it is refused (`peer_refused`). With nobody signed in it matches nothing, and the holder
+  `not` it is refused (`peer_refused`). With nobody signed in it matches nothing, and the granter
   is not asked.
-- Each call is made for the person signed in here, under the holder's rules
-  for them, or as this deployment itself when nobody is. The holder's grant
+- Each call is made for the person signed in here, under the granter's rules
+  for them, or as this deployment itself when nobody is. The granter's grant
   must open the op to this deployment; the apply checks it as if the
   `peer` block listed it.
 - A path with no client to another deployment's door (`ordo_exec::
   Executor::read_as`) refuses a read of a peer by name (`peer_refused`),
   never runs it.
-- Nothing the holder answered outlives the read.
+- Nothing the granter answered outlives the read.
 - **Consistency.** There is no transaction across deployments. 2 reads of
-  the holder in one op are 2 calls, not one snapshot.
+  the granter in one op are 2 calls, not one snapshot.
 - A tenant kept in a database of its own reaches the peer as the
   deployment's own space does. Its people's sign-in links are read from
   the deployment's database.
-- A holder that does not answer in `ORDO_PEER_TIMEOUT_SECS` (10 seconds)
-  refuses the op `peer_unavailable`. A read the holder refuses is
+- A granter that does not answer in `ORDO_PEER_TIMEOUT_SECS` (10 seconds)
+  refuses the op `peer_unavailable`. A read the granter refuses is
   `peer_refused`, with its words. A read that would take more than
-  `ORDO_PEER_READ_MAX_ROWS` rows from the holder with nothing to bound them
-  there is `peer_refused`, naming the setting. A holder that answers 3
+  `ORDO_PEER_READ_MAX_ROWS` rows from the granter with nothing to bound them
+  there is `peer_refused`, naming the setting. A granter that answers 3
   pages of a whole read in a row with no rows and a next page each is
   `peer_refused` too, naming the peer and the op. It is a fault in the
-  holder, so the fix is the holder's deployment owner's.
+  granter, so the fix is the granter's deployment owner's.
 
-#### Which space at the holder [ruled 2026-12-06, built G11]
+#### Which space at the granter [ruled 2026-12-06, built G11]
 
-Spaces are not shared across deployments. The holder has its own space
+Spaces are not shared across deployments. The granter has its own space
 and its tenant spaces, and every peer read is made in one of them (owner,
 2026-12-06, `federation-build-5-choices-from-steps` asks 34 and 35).
 
@@ -2686,11 +2686,11 @@ and its tenant spaces, and every peer read is made in one of them (owner,
   in a body). The app provides it; the file never names a space.
 - Every peer read of the call uses it: an external read, a batched ref,
   and a guard's read inside a write.
-- The holder decides. It checks the token, its grant, and the named
+- The granter decides. It checks the token, its grant, and the named
   space's own rules for the person, as for a direct call. Permission is
   never space to space.
 - A space the person is not in, and one that does not exist, get the
-  holder's one answer for a stranger (`peer_refused`, 403
+  granter's one answer for a stranger (`peer_refused`, 403
   `access_denied`). This deployment adds the space and peer named and the
   fix.
 - A call with nobody signed in names no space. It is refused at the door
@@ -2698,7 +2698,7 @@ and its tenant spaces, and every peer read is made in one of them (owner,
 - A delegated call (an agent acting for a person) names no space either.
   It reaches each peer's default space only.
 - A call made as this deployment itself reaches only the default. Naming
-  another is refused here, before the holder is asked.
+  another is refused here, before the granter is asked.
 - A backend function's call carries it to every op the function calls as
   the caller (`ctx.op`).
 - Checked here:
@@ -2709,8 +2709,8 @@ and its tenant spaces, and every peer read is made in one of them (owner,
     peers the program declares.
   Each refusal is `invalid_param`. A declared peer the op never reads is
   ignored.
-- A person's spaces at the holder are its `std.person.tenants`: list it
-  in the `peer` block, and the holder grants it by exact name (a pattern,
+- A person's spaces at the granter are its `std.person.tenants`: list it
+  in the `peer` block, and the granter grants it by exact name (a pattern,
   `*` included, never opens it, and a `!` line naming it does not either).
   No sort or take is sent for it: the consumer reads it whole and sorts
   and takes here. Read it with an external:
@@ -2729,11 +2729,11 @@ external notesSpaces from notes."std.person.tenants" shared {
 }
 ```
 
-  Each row is `space`, `name`, `role` and `status`. It lists the holder's
+  Each row is `space`, `name`, `role` and `status`. It lists the granter's
   own space (no name), each tenant, guest seats (no role) and suspended
   seats (`status: suspended`). It is asked for the person and refused as
   itself. It takes no refinement: a condition on it runs here.
-- In the holder's own space (`ORDO_SPACE`) it answers **any signed-in
+- In the granter's own space (`ORDO_SPACE`) it answers **any signed-in
   person** with their own seats: one with no seat there, a guest seat,
   or a member (owner, 2026-12-08, ask 37). A person whose seats are all
   in tenants lists them through a peer, as a direct app lists them with

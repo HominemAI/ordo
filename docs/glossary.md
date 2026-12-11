@@ -246,32 +246,35 @@ file, which the platform exists to prevent. Human access flows role → profile.
 Synthetic callers get capability tokens (below). All permission changes are
 commands, so permission history is auditable, and "who can call X" is one
 exhaustive query (`std.space.callersOf`). **This entry is the access
-concept.** The `grant <name> { … }` block is a different thing: what a holder
+concept.** The `grant <name> { … }` block is a different thing: what a granter
 lets another deployment call (see **federation**). Row-level
 access is granted by writing the derived link entity,
 `set <entity>Access { … }`, and by the `acl`-derived `grant…`/`revoke…` **ops**
 gated at the highest level. Owned by: `definition-language.md` §8 (Access model)
 and §9 (the IaC boundary).
 
-## federation, holder, consumer, peer, grant block
+## federation, granter, consumer, peer, grant block
 
 Federation is how separate deployments use each other's data. They do not
-share a database. The holder deployment declares what another may call, and
-the consumer deployment calls it through the holder's door.
+share a database. The granter declares what another deployment may call,
+and the consumer calls it through the granter's door.
 
-The **holder** is the deployment that holds the data. In its file, a
-`grant <name> { … }` block lists the ops one consumer may call, as itself or
-on behalf of a signed-in person. The holder checks every call against it and
-applies its own access rules for that person
+The **granter** is the deployment whose file has the `grant` block; it has
+the data and checks every call. A `grant <name> { … }` block lists the ops
+one consumer may call, as itself or on behalf of a signed-in person. The
+granter applies its own access rules for that person
 (`plan-federation-grants.md` §3).
 
 The **consumer** is the deployment that calls. In its file, a
-`peer <name> { … }` block lists the holder's ops it uses. The name is the
+`peer <name> { … }` block lists the granter's ops it uses. The name is the
 **peer**, and the address is a setting (`ORDO_PEER_<NAME>_URL`), never the
-file. The apply checks each op against the holder's grant. A call is made in
-the holder's default space (`ORDO_PEER_<NAME>_SPACE`) unless the app names
-another for a signed-in person. Owned by: `definition-language.md` ("`peer`"
-and "`grant`") and `plan-federation-grants.md`.
+file. The apply checks each op against the granter's grant. A call is made
+in the default space of the granter deployment (`ORDO_PEER_<NAME>_SPACE`)
+unless the app names another for a signed-in person. Owned by:
+`definition-language.md` ("`peer`" and "`grant`") and
+`plan-federation-grants.md`.
+
+Before 2026-12-10 this was written 'holder'; the word is retired.
 
 ## capability token
 

@@ -1,5 +1,5 @@
 peer journal {                               # a nickname for another Ordo deployment
-  std.notes.list                             # the holder's ops this one calls
+  std.notes.list                             # the granter's ops this one calls
   addComment
 }
 

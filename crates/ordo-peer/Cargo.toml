@@ -5,12 +5,12 @@ version.workspace = true
 license.workspace = true
 
 # Federation: calls between Ordo deployments, the consumer's client, its
-# key, the grants a holder gives and what a consumer learns of each holder
+# key, the grants a granter gives and what a consumer learns of each granter
 # (`peer_watch`). It was
 # `ordo_host::{peer_client, peer_key, peer_reads, consumer_grants}` and the
 # lower half of `peer_ops` until 2026-12-04, the fourth unit split out of
 # `ordo-host` (`docs/plan-host-split.md`, "Federation"). It must never
-# depend on `ordo-host`; the holder's door (`peer_door`) and the peer ops
+# depend on `ordo-host`; the granter's door (`peer_door`) and the peer ops
 # stay there.
 
 [package.metadata.ordo]
@@ -26,7 +26,7 @@ ordo-api = { path = "../ordo-api" }
 ordo-blob = { path = "../ordo-blob" }
 ordo-crypto = { path = "../ordo-crypto" }
 ordo-env = { path = "../ordo-env" }
-# The one door client: a holder's door is called through it
+# The one door client: a granter's door is called through it
 # (`peer_client.rs`), shared with the console, the CLI and the step door.
 ordo-door-client = { path = "../ordo-door-client" }
 # The serving version (`versions`) and the deployment ops' client slot
@@ -42,11 +42,11 @@ ordo-schema = { path = "../ordo-schema" }
 ordo-signin = { path = "../ordo-signin" }
 ordo-syntax = { path = "../ordo-syntax" }
 serde_json = "1"
-# The live subscription to each holder's grant (`peer_watch.rs`).
+# The live subscription to each granter's grant (`peer_watch.rs`).
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-# The silent holder the stream-loss tests dial (`peer_client.rs`).
+# The silent granter the stream-loss tests dial (`peer_client.rs`).
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [lints]

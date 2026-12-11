@@ -2292,7 +2292,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
         Err(o) => return o,
     };
     // A program that calls another deployment is checked against each
-    // holder's grant here as through the door, with the client the host
+    // granter's grant here as through the door, with the client the host
     // would build (owner, 2026-11-30, ask 28). One that calls none needs
     // no client, so no custody or identity setting is read for it.
     let peers = if calls_peers {
@@ -2382,7 +2382,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
 /// checks a `peer` block through: the one the host builds at boot
 /// (`ordo_host::peer_client::for_deployment`), from the same settings. The
 /// home space is `ORDO_SPACE`, custody is `ORDO_KEY_PROVIDER` and what it
-/// reads, and the identity service and each holder are their `ORDO_IDENTITY_*`
+/// reads, and the identity service and each granter are their `ORDO_IDENTITY_*`
 /// and `ORDO_PEER_<NAME>_*` settings. A missing one is refused by name.
 ///
 /// It does not register the consumer key: that takes a token for the
@@ -2908,7 +2908,7 @@ async fn deploys(flags: Flags) -> Outcome {
     let linked = linked.lines();
     if !linked.is_empty() {
         out.push_str(
-            "\nLINKED DEPLOYMENTS (each holder as last heard, each grant of the active version)\n",
+            "\nLINKED DEPLOYMENTS (each granter as last heard, each grant of the active version)\n",
         );
         for line in linked {
             out.push_str(&line);

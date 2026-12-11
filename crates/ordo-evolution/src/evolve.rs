@@ -1837,7 +1837,7 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
 }
 
 /// F1: each grant that opens a table the step retypes, renames, seals or
-/// removes a field of, or removes whole. The holder cannot see the
+/// removes a field of, or removes whole. The granter cannot see the
 /// consumer's file, so every grant that opens the table is listed, whether
 /// or not its consumer maps the field.
 fn reader_notices(x: &Program, y: &Program, changes: &[Change]) -> Vec<ReaderNotice> {

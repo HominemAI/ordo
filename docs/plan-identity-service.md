@@ -878,8 +878,8 @@ A read-only review of PRs 26 and 27 found 4 faults. Tests:
 ### 11.5 Tokens between deployments, built 2026-11-26
 
 Step G2 of `plan-federation-grants.md`: one Ordo deployment (the
-consumer) calls another's door (the holder). This service says who is
-calling. The holder decides what they may do (G3). Code:
+consumer) calls another's door (the granter). This service says who is
+calling. The granter decides what they may do (G3). Code:
 `src/exchange.rs`, `ordo-identity/src/peer_token.rs`; tests:
 `tests/federation_exchange.rs`; how to: `howto-identity.md` section 14,
 "Let one deployment call another".
@@ -901,8 +901,8 @@ calling. The holder decides what they may do (G3). Code:
 - **On behalf of a person.** RFC 8693 token exchange at
   `/oidc/token`: the person's ID token this service issued to the
   consumer (`subject_token_type` `id_token`), the assertion, and
-  `audience`, the holder's handle. The token: `sub` the person, `aud`
-  `ordo-peer:<holder>`, `act.sub` the consumer, `client_id`, `kind`
+  `audience`, the granter's handle. The token: `sub` the person, `aud`
+  `ordo-peer:<granter>`, `act.sub` the consumer, `client_id`, `kind`
   `person`, header `typ` `ordo-peer+jwt`.
 - **As itself.** `client_credentials` with the same assertion and
   `audience`. The token: `sub` the consumer, `kind` `client`, no `act`,
@@ -924,10 +924,10 @@ calling. The holder decides what they may do (G3). Code:
   consumer: `invalid_grant`.
 - **Audit.** `oidc.exchange` (actor the person) and `oidc.client-token`
   (actor the consumer), `ok` or `refused` with the reason and the
-  holder.
+  granter.
 - **Not built.** The host side: deriving the key from the master key in
   `ordo-host`, registering it, and signing assertions (G4, G5). The
-  holder's check (G3). A subject token lives as long as the ID token, so
+  granter's check (G3). A subject token lives as long as the ID token, so
   a consumer acts on behalf of a person only shortly after they signed
   in; how a consumer keeps acting later is open (owner question, G2
   report).

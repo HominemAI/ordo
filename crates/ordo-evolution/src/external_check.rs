@@ -37,7 +37,7 @@
 //! checked there as well.
 //!
 //! A peer's tables are never checked here: a peer is read through its door,
-//! and the holder answers for its own tables on every call.
+//! and the granter answers for its own tables on every call.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -233,7 +233,7 @@ async fn check_one(
         return Ok(());
     };
     // A peer is read through its door (`plan-federation-grants.md` §4):
-    // its tables are its own, and the holder answers for them on every
+    // its tables are its own, and the granter answers for them on every
     // call.
     if src.peer.is_some() {
         return Ok(());

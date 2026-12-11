@@ -842,11 +842,11 @@ export function entity(
 
 /**
  * `peer('notes', ['std.notes.list', 'addComment'])`: a local nickname for
- * another Ordo deployment, and the holder's ops this deployment calls
- * through the holder's door (`plan-federation-grants.md` §4). An external
- * with `{ peer: notes, table: 'notes' }` reads the holder's `std.notes.list`,
+ * another Ordo deployment, and the granter's ops this deployment calls
+ * through the granter's door (`plan-federation-grants.md` §4). An external
+ * with `{ peer: notes, table: 'notes' }` reads the granter's `std.notes.list`,
  * or the op of `uses` named like the table, and `$caller` on it is decided
- * by the holder. The holder's address is the setting `ORDO_PEER_<NAME>_URL`,
+ * by the granter. The granter's address is the setting `ORDO_PEER_<NAME>_URL`,
  * never the file. Pass the peer to `synth` before the externals that read it.
  */
 export class Peer {
@@ -864,7 +864,7 @@ export class Peer {
     this.name = name;
     if (uses === undefined || uses.length === 0) {
       throw new Error(
-        `peer_block: \`peer ${name} { }\` names no op. List the holder's ops this ` +
+        `peer_block: \`peer ${name} { }\` names no op. List the granter's ops this ` +
           `deployment calls: peer('${name}', ['std.notes.list'])`,
       );
     }
@@ -873,7 +873,7 @@ export class Peer {
       if (!/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(op)) {
         throw new Error(
           `peer_block: \`peer ${name}\`: \`${op}\` is not an op name. A line is one exact ` +
-            "op name of the holder; patterns belong in the holder's grant",
+            "op name of the granter; patterns belong in the granter's grant",
         );
       }
       if (seen.has(op)) {

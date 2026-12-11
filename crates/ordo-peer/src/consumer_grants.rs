@@ -1,6 +1,6 @@
 //! Grants to other Ordo deployments (`plan-federation-grants.md` §3, step G1).
 //!
-//! The holder's file writes what each consumer may call through its door:
+//! The granter's file writes what each consumer may call through its door:
 //!
 //! ```text
 //! grant note_viewer {
@@ -79,8 +79,8 @@ pub const PERSON_TENANTS: &str = "std.person.tenants";
 /// The platform ops a grant may name, besides the program's own: those a
 /// consumer needs to act for a person and that answer about that person
 /// alone (owner, 2026-12-06, `federation-build-5-choices-from-steps` ask
-/// 35: the app learns a person's spaces at the holder by asking the
-/// holder). Only a line that names one exactly grants it: a pattern, `*`
+/// 35: the app learns a person's spaces at the granter by asking the
+/// granter). Only a line that names one exactly grants it: a pattern, `*`
 /// included, matches the program's own ops only, so no grant written
 /// before gains one unasked.
 pub const GRANTABLE_PLATFORM_OPS: [&str; 1] = [PERSON_TENANTS];
@@ -91,7 +91,7 @@ pub fn platform_op_shape(op: &str) -> Option<Value> {
     (op == PERSON_TENANTS).then(|| serde_json::json!({ "op": op, "kind": "read", "params": [] }))
 }
 
-/// Does `op` take a refinement at the holder's door? A grantable platform
+/// Does `op` take a refinement at the granter's door? A grantable platform
 /// op does not: its answer is one person's own and small, and it is read
 /// whole.
 pub fn takes_refinement(op: &str) -> bool {
@@ -580,7 +580,7 @@ pub async fn plan_with(
     // §4; owner, 2026-11-30, ask 32): each op the serving version grants
     // that this one removes or stops granting, named with the grant and
     // its consumer, from this deployment's own grants. Warned, not
-    // refused. The holder keeps no record of what a consumer calls (ask
+    // refused. The granter keeps no record of what a consumer calls (ask
     // 29): the consumer works out what breaks there.
     if report.refusals.is_empty() {
         // A platform op is never removed by a program: one a grant stops

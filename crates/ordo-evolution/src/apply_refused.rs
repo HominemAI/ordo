@@ -93,9 +93,9 @@ pub enum ApplyRefused {
     /// Ordo's identity service. One line each,
     /// leading with its class and ending with the fix. Nothing was applied.
     Grant(Vec<String>),
-    /// A `peer` block the holder does not back (`plan-federation-grants.md`
+    /// A `peer` block the granter does not back (`plan-federation-grants.md`
     /// §4, step G4): an op its grant does not open to this deployment, or a
-    /// holder that could not be asked or could not record the use. One line
+    /// granter that could not be asked or could not record the use. One line
     /// each, leading with its class and ending with the fix. Nothing was
     /// applied.
     Peer(Vec<String>),

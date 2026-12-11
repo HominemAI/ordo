@@ -972,7 +972,7 @@ async fn call_naming_peer(
     )
 }
 
-/// A delegated call reaches each peer's default space only: the holder's
+/// A delegated call reaches each peer's default space only: the granter's
 /// token names the person, not the agent, so a named space would widen
 /// the delegation to every space the person holds there (review of PR
 /// 192). The person's own call with the same header passes the door and

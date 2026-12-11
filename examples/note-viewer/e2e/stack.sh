@@ -28,7 +28,7 @@
 #      people sign in through the same service. Its consumer key is
 #      printed by `ordo peers key --direct` and registered by the identity
 #      service's admin, so its first `--direct` apply passes notes v2's
-#      grant check. The holder keeps no record of the use.
+#      grant check. The granter keeps no record of the use.
 #   6. The two pages, built with Vite and served by `vite preview`.
 #
 # Playwright starts this script (playwright.config.ts, `webServer`) and stops

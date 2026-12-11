@@ -1,16 +1,16 @@
-//! Peer entities served through the holder's door
+//! Peer entities served through the granter's door
 //! (`plan-federation-grants.md` §4, step G5).
 //!
 //! An external entity declared from a peer is never read from the peer's
-//! tables: the holder's door at `ORDO_PEER_<NAME>_URL` answers it. Each
+//! tables: the granter's door at `ORDO_PEER_<NAME>_URL` answers it. Each
 //! read that touches one is answered in three moves, inside one call:
 //!
-//! 1. **Ask the holder.** Each alias of a peer entity in the bound query is
-//!    one call to the holder's `std.<entity>.list`, or to the holder's op
+//! 1. **Ask the granter.** Each alias of a peer entity in the bound query is
+//!    one call to the granter's `std.<entity>.list`, or to the granter's op
 //!    the `peer` block names like the table, with what the read says
 //!    about it: its conditions as `$refine.where`, its fields as `pick`,
 //!    and, for a read whose rows are the peer's rows, its order and
-//!    `take` as `sort` and `limit`. The holder runs that as its own SQL,
+//!    `take` as `sort` and `limit`. The granter runs that as its own SQL,
 //!    under its own rules for the person.
 //! 2. **Join in one batch.** A peer entity reached through a native ref
 //!    (`comment.note.title`, a guard that walks into it) is one call with
@@ -19,18 +19,18 @@
 //!    (the probe), which a left join of a ref leaves unchanged.
 //! 3. **Run the read here** over those rows, served to the statement as
 //!    typed literals (`ordo_plan::external_source`). They live for that
-//!    statement only: no copy of the holder's data outlives the call
+//!    statement only: no copy of the granter's data outlives the call
 //!    (owner: "no copy. data lives within its deployment end of story").
 //!
-//! `$caller` on a peer entity is the holder's: `field == $caller` goes to
-//! the holder as a `caller` condition, decided against its own member for
-//! the person the call is made for. Here it then reads "the holder found
-//! one", which every served row satisfies. A `$caller` the holder cannot be
+//! `$caller` on a peer entity is the granter's: `field == $caller` goes to
+//! the granter as a `caller` condition, decided against its own member for
+//! the person the call is made for. Here it then reads "the granter found
+//! one", which every served row satisfies. A `$caller` the granter cannot be
 //! sent (under `or` or `not`) is refused, naming the fix.
 //!
 //! **Consistency.** There is no transaction across deployments. 2 reads of
-//! the holder in one op are 2 calls and not one snapshot, and the rows
-//! read here are not of the same instant as the holder's.
+//! the granter in one op are 2 calls and not one snapshot, and the rows
+//! read here are not of the same instant as the granter's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -41,28 +41,28 @@ use serde_json::{json, Map, Value};
 
 use crate::{ExecFail, Pool};
 
-/// One call to a holder: `std.<entity>.list`, or the op the `peer` block
+/// One call to a granter: `std.<entity>.list`, or the op the `peer` block
 /// names like the table, with a refinement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fetch {
     /// The `peer` nickname.
     pub peer: String,
-    /// The holder's op: `std.<entity>.list`, or a read op of the holder.
+    /// The granter's op: `std.<entity>.list`, or a read op of the granter.
     pub op: String,
     /// The `$refine.where` conditions, in the door's shape.
     pub conds: Vec<Value>,
-    /// The holder's fields this read needs.
+    /// The granter's fields this read needs.
     pub pick: Vec<String>,
     /// `(field, desc)`, when the read's order is sent.
     pub sort: Vec<(String, bool)>,
     /// The rows of the one answer, when the read's `take` is sent.
     pub limit: Option<usize>,
-    /// Read every page the holder has: nothing bounds the read in one
+    /// Read every page the granter has: nothing bounds the read in one
     /// answer.
     pub whole: bool,
-    /// The space at the holder the call that made this read named for this
-    /// peer (`$peerSpace`). `None` is the holder's default space, the
-    /// setting `ORDO_PEER_<NAME>_SPACE`. The holder decides whether the
+    /// The space at the granter the call that made this read named for this
+    /// peer (`$peerSpace`). `None` is the granter's default space, the
+    /// setting `ORDO_PEER_<NAME>_SPACE`. The granter decides whether the
     /// person may read it; nothing here trusts it.
     pub space: Option<String>,
 }
@@ -91,8 +91,8 @@ impl Fetch {
     }
 }
 
-/// Why a holder was not read. Its code is the door's class:
-/// `peer_unavailable` (retry) or `peer_refused` (the holder or this
+/// Why a granter was not read. Its code is the door's class:
+/// `peer_unavailable` (retry) or `peer_refused` (the granter or this
 /// deployment refused it as written; the message names the fix).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerReadFail {
@@ -164,7 +164,7 @@ pub static NO_PEER_SPACES: PeerSpaces = BTreeMap::new();
 /// What a write needs to serve the peer reads its guards make (step G5b):
 /// the client, the member the write is made for, and the incoming chain.
 /// The reads are door calls made while the write runs, never part of its
-/// transaction: the guard is decided on the holder's answer.
+/// transaction: the guard is decided on the granter's answer.
 #[derive(Clone)]
 pub struct PeerWrite {
     pub fetch: Arc<dyn PeerFetch>,
@@ -238,14 +238,14 @@ where
     if sites.is_empty() {
         return Ok(());
     }
-    // Every `$caller` on a door alias must be one the holder can be sent.
+    // Every `$caller` on a door alias must be one the granter can be sent.
     check_callers(q, &sites)?;
 
     let person = caller.filter(|c| *c != ANONYMOUS);
     let mut served: BTreeMap<String, Vec<Vec<Option<String>>>> = BTreeMap::new();
 
     // The outermost read's own rows, when they are the peer's: its order
-    // and `take` are sent too, so the holder answers exactly the page.
+    // and `take` are sent too, so the granter answers exactly the page.
     let (level, wrapped) = root_level(q);
     // Past a wrapper, the level's own `take` settles its rows whatever
     // page the wrapper reads; with none, the page and the cursor do.
@@ -362,7 +362,7 @@ where
 }
 
 /// Does `q` read a peer through its door? What [`serve`] would ask a
-/// holder for; `false` costs nothing to the many reads that do not.
+/// granter for; `false` costs nothing to the many reads that do not.
 pub fn reads_a_door(q: &Query) -> bool {
     !doors_read(q).is_empty()
 }
@@ -386,7 +386,7 @@ pub fn doors_read(q: &Query) -> Vec<String> {
 
 /// Refuse, by name, a read of a peer that a path with no client to other
 /// deployments' doors was asked to run (`None` from [`doors_read`]'s
-/// caller): without the holder's rows the statement cannot run, and it
+/// caller): without the granter's rows the statement cannot run, and it
 /// would fail on the database as an internal error.
 pub fn refuse_unserved(q: &Query, what: &str) -> Result<(), PeerReadFail> {
     let doors = doors_read(q);
@@ -443,7 +443,7 @@ fn collect(
     let level = conjuncts(&q.filters);
     // A joined alias is null where its row was not served, so of the
     // level's conditions on it only those false on null may narrow what the
-    // holder sends: `note.title != "x"` holds for a row it did not send.
+    // granter sends: `note.title != "x"` holds for a row it did not send.
     // Its join guard is in the `ON`, and narrows like any guard.
     let site = |alias: &str, read: ExternalRead, place: Place, guard: Option<&BCond>| {
         let joined = !is_level_source(q, alias);
@@ -528,7 +528,7 @@ fn is_level_source(q: &Query, alias: &str) -> bool {
 }
 
 /// Is `c` false whenever the field it reads is null? `!=` and `is null`
-/// are not; neither is anything not sent to the holder.
+/// are not; neither is anything not sent to the granter.
 fn false_on_null(c: &BCond) -> bool {
     match c {
         BCond::Cmp { op, .. } => *op != CmpOp::Ne,
@@ -721,7 +721,7 @@ fn caller_on(c: &BCond, alias: &str) -> Option<String> {
     }
 }
 
-/// Refuse a `$caller` on a door alias in a place the holder cannot be sent
+/// Refuse a `$caller` on a door alias in a place the granter cannot be sent
 /// it: under `or` or `not`, or on a field that is not one of its columns.
 fn check_callers(q: &Query, sites: &[Site]) -> Result<(), ExecFail> {
     fn walk(c: &BCond, sites: &[Site], plain: bool) -> Result<(), PeerReadFail> {
@@ -736,7 +736,7 @@ fn check_callers(q: &Query, sites: &[Site]) -> Result<(), ExecFail> {
                 if !plain || !s.callers.contains(column) {
                     return Err(PeerReadFail::refused(format!(
                         "`{column} == $caller` on a peer read through its door (`peer {}`) \
-                         is sent to the holder, which decides who `$caller` is there; it must \
+                         is sent to the granter, which decides who `$caller` is there; it must \
                          be a plain condition of the read, not under `or` or `not`. Fix: move \
                          it out of the `or`, or read the peer's own guarded op",
                         s.read.peer_name()
@@ -836,7 +836,7 @@ fn set_served(
     walk(q, &map);
 }
 
-/// The fetch every place starts from: the conditions the holder can be
+/// The fetch every place starts from: the conditions the granter can be
 /// sent, and the fields this read maps.
 fn base_fetch(s: &Site, spaces: &PeerSpaces) -> Fetch {
     let r = &s.read;
@@ -848,7 +848,7 @@ fn base_fetch(s: &Site, spaces: &PeerSpaces) -> Fetch {
     }
     let mut conds: Vec<Value> = s.own.iter().filter_map(|c| pushed(c, r)).collect();
     for field in &s.callers {
-        if let Some(col) = holder_column(r, field) {
+        if let Some(col) = granter_column(r, field) {
             let c = json!({ "field": col, "op": "caller" });
             if !conds.contains(&c) {
                 conds.push(c);
@@ -867,8 +867,8 @@ fn base_fetch(s: &Site, spaces: &PeerSpaces) -> Fetch {
     }
 }
 
-/// The holder's field for this read's field `field`.
-fn holder_column(r: &ExternalRead, field: &str) -> Option<String> {
+/// The granter's field for this read's field `field`.
+fn granter_column(r: &ExternalRead, field: &str) -> Option<String> {
     if field == "id" {
         return Some(r.key_column.clone());
     }
@@ -878,7 +878,7 @@ fn holder_column(r: &ExternalRead, field: &str) -> Option<String> {
         .map(|c| c.column.clone())
 }
 
-/// One condition in the door's shape, when the holder can run it as
+/// One condition in the door's shape, when the granter can run it as
 /// written: a comparison of one of this alias's fields with a literal.
 fn pushed(c: &BCond, r: &ExternalRead) -> Option<Value> {
     let op_name = |op: CmpOp| match op {
@@ -903,7 +903,7 @@ fn pushed(c: &BCond, r: &ExternalRead) -> Option<Value> {
                 (BExpr::Lit { value, .. }, BExpr::Col { column, .. }) => (column, value, flip(*op)),
                 _ => return None,
             };
-            let field = holder_column(r, col)?;
+            let field = granter_column(r, col)?;
             let value = literal(r, col, lit)?;
             Some(json!({ "field": field, "op": op_name(op), "value": value }))
         }
@@ -911,7 +911,7 @@ fn pushed(c: &BCond, r: &ExternalRead) -> Option<Value> {
             expr: BExpr::Col { column, .. },
             list,
         } => {
-            let field = holder_column(r, column)?;
+            let field = granter_column(r, column)?;
             let values = list
                 .iter()
                 .map(|e| match e {
@@ -925,14 +925,14 @@ fn pushed(c: &BCond, r: &ExternalRead) -> Option<Value> {
             expr: BExpr::Col { column, .. },
             negated: false,
         } => {
-            let field = holder_column(r, column)?;
+            let field = granter_column(r, column)?;
             Some(json!({ "field": field, "op": "is_null" }))
         }
         _ => None,
     }
 }
 
-/// A literal as the holder's door takes it for `field`. Only the types
+/// A literal as the granter's door takes it for `field`. Only the types
 /// whose wire shape is their literal's are sent; a money, decimal or
 /// duration comparison stays here.
 fn literal(r: &ExternalRead, field: &str, lit: &Expr) -> Option<Value> {
@@ -980,7 +980,7 @@ fn literal(r: &ExternalRead, field: &str, lit: &Expr) -> Option<Value> {
     }
 }
 
-/// A raw key as the holder's door takes it.
+/// A raw key as the granter's door takes it.
 fn key_value(r: &ExternalRead, raw: &str) -> Value {
     match r.key_ty {
         ordo_syntax::ExternalKeyTy::Int => raw
@@ -993,7 +993,7 @@ fn key_value(r: &ExternalRead, raw: &str) -> Value {
 
 /// Is the outermost read's own window unknowable from one answer? True
 /// when the read pages past its first page, or something narrows the
-/// peer's rows here that the holder was not sent.
+/// peer's rows here that the granter was not sent.
 fn root_is_whole(q: &Query, sites: &[Site], paging: Option<Paging<'_>>) -> bool {
     let Some(root) = sites.iter().find(|s| s.place == Place::Root) else {
         return true;
@@ -1004,7 +1004,7 @@ fn root_is_whole(q: &Query, sites: &[Site], paging: Option<Paging<'_>>) -> bool 
     if q.group.is_some() || q.distinct || !q.having.is_empty() || !q.source_joins.is_empty() {
         return true;
     }
-    // Every condition of the read must have gone to the holder.
+    // Every condition of the read must have gone to the granter.
     conjuncts(&q.filters).iter().any(|c| {
         let sent = caller_on(c, &root.alias).is_some()
             || (only_reads(c, &root.alias) && pushed(c, &root.read).is_some());
@@ -1027,7 +1027,7 @@ fn root_window(
         if alias != &s.alias {
             return None;
         }
-        let col = holder_column(&s.read, column)?;
+        let col = granter_column(&s.read, column)?;
         let ty = if column == "id" {
             None
         } else {
@@ -1060,9 +1060,9 @@ fn root_window(
     Some((sort, n.max(1)))
 }
 
-/// The holder's rows, in the order the planner reads them: the key, then
-/// each declared column. A field the holder did not answer is refused by
-/// name: the external maps a field the holder's list does not have.
+/// The granter's rows, in the order the planner reads them: the key, then
+/// each declared column. A field the granter did not answer is refused by
+/// name: the external maps a field the granter's list does not have.
 fn to_rows(
     r: &ExternalRead,
     rows: &[Map<String, Value>],
@@ -1075,8 +1075,8 @@ fn to_rows(
             row.get(col).ok_or_else(|| {
                 ExecFail::from(PeerReadFail::refused(format!(
                     "peer `{peer}` answered `std.{}.list` without the field `{col}`, which this \
-                     deployment's external maps. Fix: map a field the holder's list has \
-                     (`ordo introspect` on the holder), or add it to the holder's entity",
+                     deployment's external maps. Fix: map a field the granter's list has \
+                     (`ordo introspect` on the granter), or add it to the granter's entity",
                     r.table
                 )))
             })
@@ -1231,7 +1231,7 @@ mod tests {
         check_callers(q, &sites)
     }
 
-    /// G-callers: `$caller` is sent to the holder, so only a plain
+    /// G-callers: `$caller` is sent to the granter, so only a plain
     /// condition of the read can carry it.
     #[test]
     fn a_caller_on_a_door_is_a_plain_condition_only() {

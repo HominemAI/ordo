@@ -65,7 +65,7 @@ describe('peer', () => {
     ).toThrow(/schema/);
   });
 
-  it('prints a block of the holder ops it calls, read by no external', () => {
+  it('prints a block of the granter ops it calls, read by no external', () => {
     expect(synth(peer('notes', ['std.notes.list', 'addComment']))).toBe(
       ['peer notes {', '  std.notes.list', '  addComment', '}', ''].join('\n'),
     );

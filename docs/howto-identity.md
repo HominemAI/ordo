@@ -665,9 +665,9 @@ door, the console and the service's admin routes refuse it.
 
 ### Let one deployment call another
 
-One Ordo deployment, the consumer, may call another's door, the holder
+One Ordo deployment, the consumer, may call another's door, the granter
 (`plan-federation-grants.md`). The service says who is calling. The
-holder's own grant decides what they may do. Today the service side is
+granter's own grant decides what they may do. Today the service side is
 built; the door's check and the host's side come next.
 
 The consumer proves itself with its **consumer key**. It is Ed25519,
@@ -717,8 +717,8 @@ an EdDSA JWT with `iss` and `sub` the handle, `aud` the token endpoint, a
   `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the
   person's ID token the service issued to the consumer as
   `subject_token`, `subject_token_type=urn:ietf:params:oauth:token-type:id_token`,
-  and `audience=<holder handle>`. The token says `sub` the person, `aud`
-  `ordo-peer:<holder>`, `act.sub` the consumer.
+  and `audience=<granter handle>`. The token says `sub` the person, `aud`
+  `ordo-peer:<granter>`, `act.sub` the consumer.
 - **As itself.** `grant_type=client_credentials` and `audience`. The
   token says `sub` the consumer and `kind` `client`. Its `typ`,
   `ordo-client+jwt`, is not a person's.
@@ -731,7 +731,7 @@ consumer that proved itself is in the audit log, `oidc.exchange` or
 | Refusal | Means | Fix |
 |---|---|---|
 | `invalid_client` | no assertion, or not signed by the registered key, expired, used before, for another endpoint, or no key registered | register the key; sign a fresh assertion for each request |
-| `invalid_target` | `audience` is not a live registered deployment, or is the consumer | name the holder by its handle (`deployment list`) |
+| `invalid_target` | `audience` is not a live registered deployment, or is the consumer | name the granter by its handle (`deployment list`) |
 | `invalid_grant` | the person's token is expired, foreign, not an ID token, issued to another app, or the person left the consumer | sign the person in again |
 
 ## What it does not do

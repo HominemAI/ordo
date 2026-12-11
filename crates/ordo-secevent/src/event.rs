@@ -411,7 +411,7 @@ pub enum RecordedDecision {
     PeerTokenRefused,
     /// A verified consumer reached for an op its grant does not open: an
     /// unknown consumer, an op outside the grant, a call as itself under a
-    /// grant on behalf of a person only, or a person the holder refused.
+    /// grant on behalf of a person only, or a person the granter refused.
     ConsumerNotGranted,
     /// A call whose chain already passed through this deployment.
     PeerLoop,

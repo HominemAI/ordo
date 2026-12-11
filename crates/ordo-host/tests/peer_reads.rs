@@ -1,8 +1,8 @@
-//! Peer entities served through the holder's door
+//! Peer entities served through the granter's door
 //! (`plan-federation-grants.md` §4, step G5), against a real identity
 //! service and 2 real deployments.
 //!
-//! `notes` is the holder: a door on a loopback socket over its own
+//! `notes` is the granter: a door on a loopback socket over its own
 //! database, holding `memo` and `secret`, granting `note_viewer`
 //! `std.memo.list` on behalf of a person, tied to the consumer `viewer`.
 //! Every call to its door that reads `memo` is counted.
@@ -14,21 +14,21 @@
 //!
 //! What it proves:
 //!
-//! - a read of a peer entity is one call to the holder's `std.memo.list`,
-//!   with the filter, sort, `take` and fields sent whole, and the holder's
+//! - a read of a peer entity is one call to the granter's `std.memo.list`,
+//!   with the filter, sort, `take` and fields sent whole, and the granter's
 //!   answer is the read's answer;
 //! - 100 native rows joined to the peer through a ref make 1 call;
-//! - `$caller` on a peer entity is the holder's: a guard `owner ==
-//!   $caller` is decided by the holder for the person, and the call is
+//! - `$caller` on a peer entity is the granter's: a guard `owner ==
+//!   $caller` is decided by the granter for the person, and the call is
 //!   made for that person past their 10-minute ID token;
-//! - a holder that does not answer in `ORDO_PEER_TIMEOUT_SECS` refuses the
+//! - a granter that does not answer in `ORDO_PEER_TIMEOUT_SECS` refuses the
 //!   op with `peer_unavailable`, naming the setting;
-//! - a read the holder does not grant is refused with `peer_refused`,
+//! - a read the granter does not grant is refused with `peer_refused`,
 //!   naming the grant line;
 //!
 //! A regression looks like one call per row, a filter run here over every
-//! holder row, a `$caller` read through the peer's system tables, or a
-//! holder outage that hangs or answers 500.
+//! granter row, a `$caller` read through the peer's system tables, or a
+//! granter outage that hangs or answers 500.
 //!
 //! Needs the conformance cluster. Its own databases, prefixed `ordo_peerr_`.
 
@@ -80,8 +80,8 @@ include!("peer_support/sign_in.rs");
 const NOW: u64 = 1_800_000_000;
 const MASTER: [u8; 32] = [44; 32];
 
-/// The holder's program: 2 entities, one granted on behalf of a person.
-const HOLDER: &str = r#"
+/// The granter's program: 2 entities, one granted on behalf of a person.
+const GRANTER: &str = r#"
 entity memo {
   title: text
   owner: text
@@ -135,7 +135,7 @@ op notesSpaces =
   sort tenant
   take 50
 
-# An `or` goes to no holder, so the whole of `memo` is read, page by page.
+# An `or` goes to no granter, so the whole of `memo` is read, page by page.
 op orEntries =
   entries(rank >= 6 or owner == "mem_bob")[id, title]
   sort title
@@ -442,12 +442,12 @@ fn executor_for(f: &Arc<Fixture>, pool: &Pool) -> ordo_exec::Executor {
     }
 }
 
-// ─────────────────────────────── the holder ───────────────────────────────
+// ─────────────────────────────── the granter ───────────────────────────────
 
-/// The `$refine` of each call to the holder's door that reads `memo`.
+/// The `$refine` of each call to the granter's door that reads `memo`.
 type Seen = Arc<Mutex<Vec<Value>>>;
 
-/// Each call to the holder's door: the op and the space it named.
+/// Each call to the granter's door: the op and the space it named.
 type Addressed = Arc<Mutex<Vec<(String, String)>>>;
 
 async fn note_space(
@@ -467,7 +467,7 @@ async fn note_space(
     next.run(req).await
 }
 
-/// The holder's tenants: Ada owns red and blue, Bob owns gray. Each holds
+/// The tenants in the granter deployment: Ada owns red and blue, Bob owns gray. Each holds
 /// memos of its own, named for it.
 const RED: &str = "spc_red";
 const BLUE: &str = "spc_blue";
@@ -490,7 +490,7 @@ impl ordo_api::QuotaGate for OverQuota {
     }
 }
 
-struct Holder {
+struct Granter {
     /// While set, the door answers every `std.memo.list` with an empty
     /// page that carries a `next`.
     empty_pages: Arc<AtomicBool>,
@@ -529,7 +529,7 @@ async fn count_memo(
     next.run(req).await
 }
 
-/// A holder gone wrong: empty pages, each with a `next`. Under
+/// A granter gone wrong: empty pages, each with a `next`. Under
 /// [`count_memo`], so the call is counted.
 async fn answer_empty_pages(
     axum::extract::State(on): axum::extract::State<Arc<AtomicBool>>,
@@ -544,25 +544,25 @@ async fn answer_empty_pages(
     next.run(req).await
 }
 
-impl Holder {
+impl Granter {
     /// `notes`'s door over its own database. Ada (`ada`, `mem_ada`) and Bob
     /// (`bob`, `mem_bob`) are members. 120 memos: `m001` to `m120`, Ada's
     /// but each 5th, which is Bob's; `rank` is the number mod 7.
-    async fn start(name: &str, ids: &Ids, ada: &str, bob: &str) -> Holder {
-        Holder::start_seated(name, ids, ada, bob, 0).await
+    async fn start(name: &str, ids: &Ids, ada: &str, bob: &str) -> Granter {
+        Granter::start_seated(name, ids, ada, bob, 0).await
     }
 
-    /// [`Holder::start`], with Ada given `seats` more viewer seats, in
+    /// [`Granter::start`], with Ada given `seats` more viewer seats, in
     /// spaces `spc_seat001` and on, before the door reads its members.
-    async fn start_seated(name: &str, ids: &Ids, ada: &str, bob: &str, seats: usize) -> Holder {
-        Holder::start_with(name, ids, ada, bob, seats, true).await
+    async fn start_seated(name: &str, ids: &Ids, ada: &str, bob: &str, seats: usize) -> Granter {
+        Granter::start_with(name, ids, ada, bob, seats, true).await
     }
 
-    /// [`Holder::start`], with Ada holding no seat in the default space,
+    /// [`Granter::start`], with Ada holding no seat in the default space,
     /// only her tenants' and her guest seat, and every space over its quota
     /// but for what the deployment exempts (ask 38).
-    async fn start_away(name: &str, ids: &Ids, ada: &str, bob: &str) -> Holder {
-        Holder::start_with(name, ids, ada, bob, 0, false).await
+    async fn start_away(name: &str, ids: &Ids, ada: &str, bob: &str) -> Granter {
+        Granter::start_with(name, ids, ada, bob, 0, false).await
     }
 
     async fn start_with(
@@ -572,10 +572,10 @@ impl Holder {
         bob: &str,
         seats: usize,
         ada_at_home: bool,
-    ) -> Holder {
-        let source = format!("{FIXTURE}\n{HOLDER}");
-        let f = Arc::new(Fixture::from_source(&source, SEED).expect("the holder compiles"));
-        let pg = Pg::scoped(&format!("ordo_peerr_holder_{name}"));
+    ) -> Granter {
+        let source = format!("{FIXTURE}\n{GRANTER}");
+        let f = Arc::new(Fixture::from_source(&source, SEED).expect("the granter compiles"));
+        let pg = Pg::scoped(&format!("ordo_peerr_granter_{name}"));
         f.reset(&pg).expect("seeded");
         let pool = Pool::connect(PoolConfig {
             db: pg.db.clone(),
@@ -707,7 +707,7 @@ impl Holder {
         let auth = Arc::new(AuthState::new(
             ProviderRegistry::new(),
             Directory::with_store(Provisioning::AutoOnboard, store),
-            TokenKey::from_secret(b"peer-reads-holder"),
+            TokenKey::from_secret(b"peer-reads-granter"),
         ));
         let peer = Arc::new(PeerDoor::new(
             keys.clone(),
@@ -721,7 +721,7 @@ impl Holder {
         let door = Arc::new(
             IdentityAccess::new(
                 engine,
-                TokenKey::from_secret(b"peer-reads-holder"),
+                TokenKey::from_secret(b"peer-reads-granter"),
                 Box::new(|| NOW),
                 Arc::new(Metrics::new()),
             )
@@ -744,7 +744,7 @@ impl Holder {
             .with_peer(peer_ops),
         );
         let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
-            "peer-holder",
+            "peer-granter",
             f.clone(),
             executor_for(&f, &pool),
             platform_ops::specs(),
@@ -802,7 +802,7 @@ impl Holder {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Holder {
+        Granter {
             empty_pages,
             address: format!("http://{addr}"),
             memo_calls,
@@ -813,7 +813,7 @@ impl Holder {
         }
     }
 
-    /// Run the holder's own write `op` as Ada, in its own space.
+    /// Run the granter's own write `op` as Ada, in its own space.
     async fn write(&self, op: &str, params: Value) {
         let spec = self
             .specs
@@ -847,7 +847,7 @@ impl Holder {
             .collect()
     }
 
-    /// The `$refine` the holder was sent, call by call.
+    /// The `$refine` the granter was sent, call by call.
     fn refines(&self) -> Vec<Value> {
         self.memo_calls.lock().unwrap().clone()
     }
@@ -1071,18 +1071,18 @@ impl Consumer {
     }
 }
 
-async fn stage(name: &str) -> (Ids, Holder, Consumer) {
+async fn stage(name: &str) -> (Ids, Granter, Consumer) {
     stage_with(name, &[]).await
 }
 
 /// [`stage`], with `extra` settings on the consumer.
-async fn stage_with(name: &str, extra: &[(&str, &str)]) -> (Ids, Holder, Consumer) {
+async fn stage_with(name: &str, extra: &[(&str, &str)]) -> (Ids, Granter, Consumer) {
     let ids = Ids::start(name).await;
     let ada = ids.sign_up("viewer", "Ada", 91).await;
     let bob = ids.sign_up("notes", "Bob", 92).await;
-    let holder = Holder::start(name, &ids, &ada, &bob).await;
-    let viewer = Consumer::start(name, &ids, &holder.address, &ada, extra).await;
-    (ids, holder, viewer)
+    let granter = Granter::start(name, &ids, &ada, &bob).await;
+    let viewer = Consumer::start(name, &ids, &granter.address, &ada, extra).await;
+    (ids, granter, viewer)
 }
 
 fn titles(rows: &[Value], field: &str) -> Vec<String> {
@@ -1093,11 +1093,11 @@ fn titles(rows: &[Value], field: &str) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_read_sends_its_filter_sort_and_take_whole_in_one_call() {
-    let (_ids, holder, viewer) = stage("pushdown").await;
+    let (_ids, granter, viewer) = stage("pushdown").await;
     let rows = viewer
         .read("topEntries", "mem_ann")
         .await
-        .expect("read through the holder's door");
+        .expect("read through the granter's door");
     // rank >= 2 and Ada's, highest rank first, then the id: rank 6 is
     // m006, m013, m027 … (m020 and m034 are Bob's).
     assert_eq!(
@@ -1107,10 +1107,10 @@ async fn a_peer_read_sends_its_filter_sort_and_take_whole_in_one_call() {
     );
     assert_eq!(rows[0]["rank"], 6);
     assert_eq!(rows[0]["id"], "entr_m006");
-    assert_eq!(holder.calls(), 1, "one call for the whole read");
+    assert_eq!(granter.calls(), 1, "one call for the whole read");
     // Sent whole: the filter, the order with the id after it, the `take`,
-    // the fields. The holder ran it as its own SQL.
-    let sent = &holder.refines()[0];
+    // the fields. The granter ran it as its own SQL.
+    let sent = &granter.refines()[0];
     assert_eq!(sent["limit"], 3, "{sent}");
     assert_eq!(
         sent["sort"],
@@ -1131,29 +1131,29 @@ async fn a_peer_read_sends_its_filter_sort_and_take_whole_in_one_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_of_100_native_rows_to_the_peer_is_one_call() {
-    let (_ids, holder, viewer) = stage("join").await;
+    let (_ids, granter, viewer) = stage("join").await;
     let rows = viewer.read("marks", "mem_ann").await.expect("the marks");
     assert_eq!(rows.len(), 100);
     assert_eq!(rows[0]["label"], "mark 001");
     assert_eq!(rows[0]["title"], "memo 001");
     assert_eq!(rows[99]["title"], "memo 100");
-    assert_eq!(holder.calls(), 1, "one batched call for 100 refs");
-    let sent = &holder.refines()[0];
+    assert_eq!(granter.calls(), 1, "one batched call for 100 refs");
+    let sent = &granter.refines()[0];
     let refs = sent["where"][0]["value"].as_array().expect("an `in`");
     assert_eq!(sent["where"][0]["op"], "in", "{sent}");
     assert_eq!(refs.len(), 100);
     assert_eq!(sent["limit"], 100);
 
     // A condition through the ref that holds on null (`!=`) stays here:
-    // sent to the holder, the row it left out would join as null and pass.
+    // sent to the granter, the row it left out would join as null and pass.
     let rows = viewer
         .read("marksNotFirst", "mem_ann")
         .await
         .expect("the marks");
     assert_eq!(rows.len(), 99, "{rows:?}");
     assert_eq!(rows[0]["label"], "mark 002");
-    assert_eq!(holder.calls(), 2);
-    let sent = &holder.refines()[1];
+    assert_eq!(granter.calls(), 2);
+    let sent = &granter.refines()[1];
     assert_eq!(sent["where"].as_array().unwrap().len(), 1, "{sent}");
 }
 
@@ -1162,11 +1162,11 @@ async fn a_join_of_100_native_rows_to_the_peer_is_one_call() {
 /// every row.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_over_more_keys_than_the_batch_setting_is_split_into_calls() {
-    let (_ids, holder, viewer) = stage_with("batchkeys", &[("ORDO_PEER_BATCH_KEYS", "30")]).await;
+    let (_ids, granter, viewer) = stage_with("batchkeys", &[("ORDO_PEER_BATCH_KEYS", "30")]).await;
     let rows = viewer.read("marks", "mem_ann").await.expect("the marks");
     assert_eq!(rows.len(), 100);
     assert_eq!(rows[99]["title"], "memo 100");
-    let keys: Vec<usize> = holder
+    let keys: Vec<usize> = granter
         .refines()
         .iter()
         .map(|r| r["where"][0]["value"].as_array().expect("an `in`").len())
@@ -1174,13 +1174,13 @@ async fn a_join_over_more_keys_than_the_batch_setting_is_split_into_calls() {
     assert_eq!(keys, [30, 30, 30, 10]);
 }
 
-/// **`ORDO_PEER_READ_MAX_ROWS` bounds a whole read.** The holder has 120
+/// **`ORDO_PEER_READ_MAX_ROWS` bounds a whole read.** The granter has 120
 /// memos in pages of 50. With 60 set, the read is refused at the 2nd page
 /// (100 rows), naming the peer, the op and the setting; with the default
 /// the same read takes all 3 pages.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_whole_read_past_the_row_cap_is_refused_naming_the_setting() {
-    let (_ids, holder, viewer) = stage_with("maxrows", &[("ORDO_PEER_READ_MAX_ROWS", "60")]).await;
+    let (_ids, granter, viewer) = stage_with("maxrows", &[("ORDO_PEER_READ_MAX_ROWS", "60")]).await;
     let e = viewer
         .read("orEntries", "mem_ann")
         .await
@@ -1197,21 +1197,21 @@ async fn a_whole_read_past_the_row_cap_is_refused_naming_the_setting() {
         "{}",
         e.message
     );
-    assert_eq!(holder.calls(), 2, "refused at the 2nd page, 100 rows");
+    assert_eq!(granter.calls(), 2, "refused at the 2nd page, 100 rows");
 
-    let (_ids, holder, viewer) = stage("maxrows_default").await;
+    let (_ids, granter, viewer) = stage("maxrows_default").await;
     let rows = viewer.read("orEntries", "mem_ann").await.expect("all rows");
-    assert_eq!(holder.calls(), 3, "3 pages of 50, 50 and 20");
+    assert_eq!(granter.calls(), 3, "3 pages of 50, 50 and 20");
     assert_eq!(rows.len(), 38, "rank 6, or Bob's, of the 120");
 }
 
-/// **A holder that pages for ever is refused.** Every page it answers is
+/// **A granter that pages for ever is refused.** Every page it answers is
 /// empty and carries a `next`; no row ever reaches the row cap. The read
 /// ends after 3 such pages in a row, naming the peer and the op.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_holder_answering_empty_pages_with_a_next_is_refused() {
-    let (_ids, holder, viewer) = stage("emptypages").await;
-    holder.empty_pages.store(true, Ordering::SeqCst);
+async fn a_granter_answering_empty_pages_with_a_next_is_refused() {
+    let (_ids, granter, viewer) = stage("emptypages").await;
+    granter.empty_pages.store(true, Ordering::SeqCst);
     let e = viewer
         .read("orEntries", "mem_ann")
         .await
@@ -1223,7 +1223,7 @@ async fn a_holder_answering_empty_pages_with_a_next_is_refused() {
         "{}",
         e.message
     );
-    assert_eq!(holder.calls(), 3, "it stopped at the 3rd empty page");
+    assert_eq!(granter.calls(), 3, "it stopped at the 3rd empty page");
 }
 
 /// **`ORDO_PEER_MAX_ANSWER_BYTES` bounds what one answer may carry.** A
@@ -1231,7 +1231,7 @@ async fn a_holder_answering_empty_pages_with_a_next_is_refused() {
 /// refused as `peer_refused`, naming the setting.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_past_the_byte_cap_is_refused_naming_the_setting() {
-    let (_ids, _holder, viewer) =
+    let (_ids, _granter, viewer) =
         stage_with("maxbytes", &[("ORDO_PEER_MAX_ANSWER_BYTES", "2048")]).await;
     let e = viewer
         .read("allEntries", "mem_ann")
@@ -1247,10 +1247,10 @@ async fn an_answer_past_the_byte_cap_is_refused_naming_the_setting() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn caller_on_a_peer_entity_is_the_holders_and_holds_past_the_id_token() {
-    let (ids, holder, viewer) = stage("caller").await;
+async fn caller_on_a_peer_entity_is_the_granters_and_holds_past_the_id_token() {
+    let (ids, granter, viewer) = stage("caller").await;
     let rows = viewer.read("myEntries", "mem_ann").await.expect("Ada's");
-    // Ada is `mem_ada` in the holder: 96 of the 120 are hers; the read
+    // Ada is `mem_ada` in the granter: 96 of the 120 are hers; the read
     // takes 50, sorted by title.
     assert_eq!(rows.len(), 50, "{rows:?}");
     assert_eq!(rows[0]["title"], "memo 001");
@@ -1258,10 +1258,10 @@ async fn caller_on_a_peer_entity_is_the_holders_and_holds_past_the_id_token() {
         !titles(&rows, "title").contains(&"memo 005".to_string()),
         "memo 005 is Bob's"
     );
-    assert_eq!(holder.calls(), 1);
-    // `$caller` went to the holder as a condition it decides; this
-    // deployment never read the holder's members.
-    let sent = &holder.refines()[0];
+    assert_eq!(granter.calls(), 1);
+    // `$caller` went to the granter as a condition it decides; this
+    // deployment never read the granter's members.
+    let sent = &granter.refines()[0];
     assert!(
         sent["where"]
             .as_array()
@@ -1280,18 +1280,18 @@ async fn caller_on_a_peer_entity_is_the_holders_and_holds_past_the_id_token() {
         .expect("still Ada's");
     assert_eq!(again.len(), 50);
 
-    // Anonymous: `$caller` matches nothing, and the holder is not asked.
+    // Anonymous: `$caller` matches nothing, and the granter is not asked.
     let none = viewer
         .read("myEntries", ordo_api::ANONYMOUS)
         .await
         .expect("nothing");
     assert!(none.is_empty(), "{none:?}");
-    assert_eq!(holder.calls(), 2);
+    assert_eq!(granter.calls(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_read_the_holder_does_not_grant_is_refused_by_name() {
-    let (_ids, _holder, viewer) = stage("ungranted").await;
+async fn a_read_the_granter_does_not_grant_is_refused_by_name() {
+    let (_ids, _granter, viewer) = stage("ungranted").await;
     let e = viewer
         .read("allSecrets", "mem_ann")
         .await
@@ -1306,7 +1306,7 @@ async fn a_read_the_holder_does_not_grant_is_refused_by_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_holder_that_does_not_answer_refuses_the_op_after_the_timeout() {
+async fn a_granter_that_does_not_answer_refuses_the_op_after_the_timeout() {
     let ids = Ids::start("timeout").await;
     let ada = ids.sign_up("viewer", "Ada", 93).await;
     // A door that takes the connection and never answers.
@@ -1332,7 +1332,7 @@ async fn a_holder_that_does_not_answer_refuses_the_op_after_the_timeout() {
     let e = viewer
         .read("topEntries", "mem_ann")
         .await
-        .expect_err("the holder is silent");
+        .expect_err("the granter is silent");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(e.code, ErrorCode::PeerUnavailable, "{e:?}");
     assert!(
@@ -1346,16 +1346,16 @@ async fn a_holder_that_does_not_answer_refuses_the_op_after_the_timeout() {
 /// G8 (G5 left it): `Executor::read_as` has no client to another
 /// deployment's door. A read of a peer there is refused by name,
 /// `peer_refused`, naming the op, the peer and the fix. Before, the
-/// statement ran without the holder's rows and failed on the database as a
+/// statement ran without the granter's rows and failed on the database as a
 /// 500 that named a relation.
 #[tokio::test(flavor = "multi_thread")]
 async fn read_as_refuses_a_peer_read_by_name_and_never_runs_it() {
-    let (_ids, holder, viewer) = stage("readas").await;
+    let (_ids, granter, viewer) = stage("readas").await;
     let e = viewer
         .plain
         .read_as("topEntries", Some("mem_ann"))
         .await
-        .expect_err("no client to the holder's door");
+        .expect_err("no client to the granter's door");
     let ordo_exec::ExecFail::Peer { code, message } = &e else {
         panic!("not a named refusal: {e:?}");
     };
@@ -1367,7 +1367,7 @@ async fn read_as_refuses_a_peer_read_by_name_and_never_runs_it() {
         assert!(message.contains(want), "{want}: {message}");
     }
     assert!(!message.contains("relation"), "{message}");
-    assert_eq!(holder.calls(), 0, "the holder was never asked");
+    assert_eq!(granter.calls(), 0, "the granter was never asked");
     // A read of this deployment's own rows on the same path still answers.
     let own = viewer
         .plain
@@ -1381,16 +1381,16 @@ async fn read_as_refuses_a_peer_read_by_name_and_never_runs_it() {
 }
 
 /// G8: an external named like an op of the `peer` block reads that op, not
-/// `std.<table>.list`: the holder's own read, under its own conditions,
+/// `std.<table>.list`: the granter's own read, under its own conditions,
 /// refined and sorted there. What note_viewer's public list reads
 /// (`publicNotes`, examples/notes-v2).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_named_like_an_op_of_the_block_reads_that_op() {
-    let (_ids, holder, viewer) = stage("namedop").await;
+    let (_ids, granter, viewer) = stage("namedop").await;
     let rows = viewer
         .read("topRanked", "mem_ann")
         .await
-        .expect("read through the holder's op");
+        .expect("read through the granter's op");
     assert_eq!(
         titles(&rows, "title"),
         ["memo 005", "memo 006", "memo 012", "memo 013", "memo 019"],
@@ -1400,8 +1400,8 @@ async fn an_external_named_like_an_op_of_the_block_reads_that_op() {
         rows.iter().all(|r| r["rank"].as_i64() >= Some(5)),
         "{rows:?}"
     );
-    assert_eq!(holder.calls(), 1, "one call to the op");
-    let sent = &holder.refines()[0];
+    assert_eq!(granter.calls(), 1, "one call to the op");
+    let sent = &granter.refines()[0];
     assert_eq!(sent["limit"], 5, "the take was sent: {sent}");
     assert_eq!(
         sent["sort"][0]["field"], "title",
@@ -1410,35 +1410,35 @@ async fn an_external_named_like_an_op_of_the_block_reads_that_op() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sealed_field_is_opened_by_the_holder_and_never_stored_plain() {
-    let (_ids, holder, viewer) = stage("sealed").await;
-    holder
+async fn a_sealed_field_is_opened_by_the_granter_and_never_stored_plain() {
+    let (_ids, granter, viewer) = stage("sealed").await;
+    granter
         .write("addDiary", json!({ "body": "plain words" }))
         .await;
 
-    // The consumer reads the plain value through the door: the holder
+    // The consumer reads the plain value through the door: the granter
     // opened it in its own answer, under its own rules for Ada.
     let rows = viewer
         .read("allDiaries", "mem_ann")
         .await
-        .expect("read through the holder's door");
+        .expect("read through the granter's door");
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["body"], "plain words", "{rows:?}");
 
-    // The holder's table holds no plaintext, and no key left it: the
+    // The granter's table holds no plaintext, and no key left it: the
     // consumer was handed text, never a seal.
-    let stored = holder
+    let stored = granter
         .pg
         .query("SELECT body::text FROM diary")
-        .expect("the holder's table");
+        .expect("the granter's table");
     assert_eq!(stored.len(), 1, "{stored:?}");
     let cell = stored[0][0].clone().unwrap_or_default();
     assert!(!cell.is_empty(), "a sealed value is stored");
     assert!(!cell.contains("plain words"), "plaintext stored: {cell}");
-    let anywhere = holder
+    let anywhere = granter
         .pg
         .query("SELECT count(*) FROM diary WHERE diary::text LIKE '%plain words%'")
-        .expect("the holder's row");
+        .expect("the granter's row");
     assert_eq!(anywhere[0][0].as_deref(), Some("0"), "plaintext in the row");
 }
 
@@ -1447,10 +1447,10 @@ async fn a_tenant_in_its_own_database_reaches_the_peer_through_the_door() {
     let ids = Ids::start("tenantdb").await;
     let ada = ids.sign_up("viewer", "Ada", 94).await;
     let bob = ids.sign_up("notes", "Bob", 95).await;
-    let holder = Holder::start("tenantdb", &ids, &ada, &bob).await;
-    let viewer = Consumer::start_with("tenantdb", &ids, &holder.address, &ada, &[], true).await;
+    let granter = Granter::start("tenantdb", &ids, &ada, &bob).await;
+    let viewer = Consumer::start_with("tenantdb", &ids, &granter.address, &ada, &[], true).await;
 
-    // From the tenant's own database: the holder decides `$caller` for
+    // From the tenant's own database: the granter decides `$caller` for
     // Ada, whose sign-in link is in the deployment's database.
     let rows = viewer
         .read_in("myEntries", TWIN, "mem_twin")
@@ -1465,21 +1465,21 @@ async fn a_tenant_in_its_own_database_reaches_the_peer_through_the_door() {
         .await
         .expect("the own space reads");
     assert_eq!(rows.len(), 3, "{rows:?}");
-    assert_eq!(holder.calls(), 2);
+    assert_eq!(granter.calls(), 2);
 }
 
-// ───────────────────── the space at the holder (`$peerSpace`) ─────────────────────
+// ───────────────────── the space at the granter (`$peerSpace`) ─────────────────────
 //
 // Owner, 2026-12-06 (`federation-build-5-choices-from-steps` asks 34 and
 // 35): a call names the space at the other deployment, provided by the
 // app; the setting stays the default. Permission is never space to space:
-// the holder decides for the person in the named space.
+// the granter decides for the person in the named space.
 
 /// Ada's own memos in a tenant of notes are read in that tenant, each time
 /// the app names it; with none named, in notes' default space as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_named_peer_space_reaches_that_tenant_and_the_default_still_works() {
-    let (_ids, holder, viewer) = stage("named").await;
+    let (_ids, granter, viewer) = stage("named").await;
     let rows = viewer
         .read("allEntries", "mem_ann")
         .await
@@ -1503,18 +1503,18 @@ async fn a_named_peer_space_reaches_that_tenant_and_the_default_still_works() {
         .expect("the default, named");
     assert_eq!(named_default, rows);
     assert_eq!(
-        holder.spaces_of("std.memo.list"),
+        granter.spaces_of("std.memo.list"),
         [DEFAULT_SPACE, RED, BLUE, DEFAULT_SPACE]
     );
 }
 
 /// A space Ada is not a member of, and one that does not exist, are both
-/// refused with the holder's one answer for a stranger, naming the peer
+/// refused with the granter's one answer for a stranger, naming the peer
 /// and the fix. The 2 refusals differ only in the space named, so the
 /// caller learns nothing about whether it exists.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_space_the_person_is_not_in_is_refused_by_name_as_a_stranger_is() {
-    let (_ids, holder, viewer) = stage("stranger").await;
+    let (_ids, granter, viewer) = stage("stranger").await;
     let mut said = Vec::new();
     for space in [GRAY, "spc_nowhere"] {
         let e = viewer
@@ -1532,15 +1532,15 @@ async fn a_space_the_person_is_not_in_is_refused_by_name_as_a_stranger_is() {
         said.push(e.message.replace(space, "<space>"));
     }
     assert_eq!(said[0], said[1], "the 2 refusals tell nothing apart");
-    assert_eq!(holder.calls(), 2, "the holder decided both");
+    assert_eq!(granter.calls(), 2, "the granter decided both");
 }
 
 /// With nobody signed in, the call would be made as the consumer itself,
-/// which reaches only the holder's default space: naming another is
-/// refused here, by name, before the holder is asked.
+/// which reaches only the granter's default space: naming another is
+/// refused here, by name, before the granter is asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_as_itself_may_not_name_another_space() {
-    let (_ids, holder, viewer) = stage("asitself").await;
+    let (_ids, granter, viewer) = stage("asitself").await;
     let e = viewer
         .read_at("allEntries", DEFAULT_SPACE, "$anonymous", Some(RED))
         .await
@@ -1554,16 +1554,16 @@ async fn a_call_as_itself_may_not_name_another_space() {
     ] {
         assert!(e.message.contains(part), "{part}: {}", e.message);
     }
-    assert!(holder.spaces_of("std.memo.list").is_empty());
+    assert!(granter.spaces_of("std.memo.list").is_empty());
 }
 
 /// 2 spaces never share an answer: reads of red and blue interleaved and
 /// at once each see their own tenant, and a batched join (100 bookmarks to
 /// the peer, one call) is made in the named space too. Nothing caches a
-/// holder's answer; a batch is one call's.
+/// granter's answer; a batch is one call's.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_spaces_never_share_an_answer() {
-    let (_ids, holder, viewer) = stage("isolated").await;
+    let (_ids, granter, viewer) = stage("isolated").await;
     let viewer = Arc::new(viewer);
     let mut tasks = Vec::new();
     for i in 0..8 {
@@ -1587,7 +1587,7 @@ async fn two_spaces_never_share_an_answer() {
     }
     // The join: bookmarks here point at m001 to m100 of the default space.
     // In red those refs find nothing; in the default, all 100.
-    let before = holder.calls();
+    let before = granter.calls();
     let marks = viewer
         .read_at("marks", DEFAULT_SPACE, "mem_ann", Some(RED))
         .await
@@ -1596,8 +1596,8 @@ async fn two_spaces_never_share_an_answer() {
     assert!(marks.iter().all(|r| r["title"].is_null()), "{:?}", marks[0]);
     let marks = viewer.read("marks", "mem_ann").await.expect("marks");
     assert_eq!(marks[0]["title"], "memo 001");
-    assert_eq!(holder.calls(), before + 2, "one batched call each");
-    let spaces = holder.spaces_of("std.memo.list");
+    assert_eq!(granter.calls(), before + 2, "one batched call each");
+    let spaces = granter.spaces_of("std.memo.list");
     assert_eq!(spaces[spaces.len() - 2..], [RED, DEFAULT_SPACE]);
 }
 
@@ -1606,7 +1606,7 @@ async fn two_spaces_never_share_an_answer() {
 /// the default space, where that memo is not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guard_in_a_write_reads_the_named_space() {
-    let (_ids, holder, viewer) = stage("guarded").await;
+    let (_ids, granter, viewer) = stage("guarded").await;
     let spec = viewer
         .specs
         .iter()
@@ -1634,7 +1634,7 @@ async fn a_guard_in_a_write_reads_the_named_space() {
         .execute(&spec, DEFAULT_SPACE, write(Some(RED)), None, None, None)
         .await
         .expect("the guard read red");
-    let spaces = holder.spaces_of("std.memo.list");
+    let spaces = granter.spaces_of("std.memo.list");
     assert_eq!(spaces.last().map(String::as_str), Some(RED), "{spaces:?}");
 }
 
@@ -1644,8 +1644,8 @@ async fn a_guard_in_a_write_reads_the_named_space() {
 /// call is made in the default space, as a direct call is made in any
 /// space the person is in.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_person_lists_their_spaces_at_the_holder() {
-    let (_ids, holder, viewer) = stage("listed").await;
+async fn the_person_lists_their_spaces_at_the_granter() {
+    let (_ids, granter, viewer) = stage("listed").await;
     let rows = viewer
         .read("notesSpaces", "mem_ann")
         .await
@@ -1662,7 +1662,7 @@ async fn the_person_lists_their_spaces_at_the_holder() {
     ];
     want.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(listed, want, "{rows:?}");
-    assert_eq!(holder.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
+    assert_eq!(granter.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
 }
 
 /// **Ask 37 (owner, 2026-12-08).** Ada holds no seat in notes' own space,
@@ -1680,8 +1680,8 @@ async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
     let ids = Ids::start("away").await;
     let ada = ids.sign_up("viewer", "Ada", 91).await;
     let bob = ids.sign_up("notes", "Bob", 92).await;
-    let holder = Holder::start_away("away", &ids, &ada, &bob).await;
-    let viewer = Consumer::start("away", &ids, &holder.address, &ada, &[]).await;
+    let granter = Granter::start_away("away", &ids, &ada, &bob).await;
+    let viewer = Consumer::start("away", &ids, &granter.address, &ada, &[]).await;
     let rows = viewer
         .read("notesSpaces", "mem_ann")
         .await
@@ -1697,7 +1697,7 @@ async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
     ];
     want.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(listed, want, "{rows:?}");
-    assert_eq!(holder.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
+    assert_eq!(granter.spaces_of("std.person.tenants"), [DEFAULT_SPACE]);
     // Her tenant data is still hers alone: the default space's memos are
     // not opened to her by the ruling.
     let e = viewer
@@ -1712,16 +1712,16 @@ async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
         .await
         .expect_err("red is over its quota");
     assert!(e.message.contains("quota_exceeded"), "{e:?}");
-    // As itself: refused, by the holder's door or before it.
+    // As itself: refused, by the granter's door or before it.
     viewer
         .read("notesSpaces", "$anonymous")
         .await
         .expect_err("a call as itself lists nobody's spaces");
 }
 
-/// More spaces than one page of the holder's (50) and than the op's
+/// More spaces than one page of the granter's (50) and than the op's
 /// `take 50`: the 50 listed are the first 50 of all 64 by `tenant`, never
-/// the first 50 the holder happened to send. No sort or take is sent for
+/// the first 50 the granter happened to send. No sort or take is sent for
 /// `std.person.tenants`, so the consumer reads every page of it and sorts
 /// and takes here (review of PR 192, finding 7).
 #[tokio::test(flavor = "multi_thread")]
@@ -1729,8 +1729,8 @@ async fn more_spaces_than_a_page_are_listed_in_the_right_top_n() {
     let ids = Ids::start("many").await;
     let ada = ids.sign_up("viewer", "Ada", 91).await;
     let bob = ids.sign_up("notes", "Bob", 92).await;
-    let holder = Holder::start_seated("many", &ids, &ada, &bob, 60).await;
-    let viewer = Consumer::start("many", &ids, &holder.address, &ada, &[]).await;
+    let granter = Granter::start_seated("many", &ids, &ada, &bob, 60).await;
+    let viewer = Consumer::start("many", &ids, &granter.address, &ada, &[]).await;
     let rows = viewer
         .read("notesSpaces", "mem_ann")
         .await
@@ -1755,7 +1755,7 @@ async fn more_spaces_than_a_page_are_listed_in_the_right_top_n() {
 /// finding 10).
 #[tokio::test(flavor = "multi_thread")]
 async fn no_read_of_a_peer_is_followed_live() {
-    let (_ids, _holder, viewer) = stage("notlive").await;
+    let (_ids, _granter, viewer) = stage("notlive").await;
     for op in ["allEntries", "notesSpaces"] {
         let spec = viewer
             .specs

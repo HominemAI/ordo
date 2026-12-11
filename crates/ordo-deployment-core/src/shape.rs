@@ -100,7 +100,7 @@ pub struct ShapeReport {
     pub undescribable: Vec<Undescribable>,
     /// Read ops over another deployment's rows, which arrive through its
     /// door at each call (`plan-federation-grants.md` §4): nothing here to
-    /// describe, and the holder's door checks its own shape.
+    /// describe, and the granter's door checks its own shape.
     pub peer_reads: Vec<String>,
     /// Ways the **live** schema is not the shape this DDL asserts.
     ///
@@ -496,9 +496,9 @@ async fn verify_on(
         // set than the descriptor declares, and the gate would go on passing
         // while the two disagreed.
         let _ = ordo_plan::artifact::project_row_key(&mut q);
-        // A read of a peer runs over the rows its holder answers at each
+        // A read of a peer runs over the rows its granter answers at each
         // call, never a table here: there is nothing to describe until the
-        // holder is asked. The holder's door checks its own shape.
+        // granter is asked. The granter's door checks its own shape.
         if ordo_exec::peer_reads::reads_a_door(&q) {
             report.peer_reads.push(spec.name.clone());
             continue;

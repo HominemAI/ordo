@@ -7,7 +7,7 @@ license.workspace = true
 # The one client to an Ordo deployment's door, and its one typed error
 # (AGENTS.md rule 9; owner 2026-12-05, `rule-9-the-database-error-loses`
 # ask 3). The console, the CLI, a deployment's step before (promotion,
-# clones, rehearsals) and a peer holder are all reached through it.
+# clones, rehearsals) and a peer granter are all reached through it.
 #
 # Service layer: it speaks the door's wire words from `ordo-api` (the space
 # header). HTTP/1.1 over a plain socket to loopback, or TLS (rustls, TLS 1.2

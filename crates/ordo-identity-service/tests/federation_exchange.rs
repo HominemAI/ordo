@@ -2,14 +2,14 @@
 //! (`plan-federation-grants.md` 5, step G2; `crate::exchange`).
 //!
 //! `notes` is the consumer: its consumer key is derived from a master key
-//! and its public half registered. `viewer` is the holder. `hal` is
+//! and its public half registered. `viewer` is the granter. `hal` is
 //! registered with no consumer key.
 //!
 //! What it proves, against a real service and database:
 //!
 //! - on behalf of a person (RFC 8693): `notes` trades the person's ID
 //!   token and its client assertion for a token with `sub` the person,
-//!   `aud` the holder, `act.sub` `notes`; it is audited;
+//!   `aud` the granter, `act.sub` `notes`; it is audited;
 //! - as itself (`client_credentials`): `sub` `notes`, `kind` `client`, a
 //!   `typ` of its own;
 //! - neither is ever a deployment token, an ID token, or a bearer the
@@ -33,7 +33,7 @@
 //!
 //! A regression looks like a token for a consumer that did not sign, an
 //! assertion that works twice, a token that names a person the consumer
-//! never signed in, or a client token a holder could read as a person.
+//! never signed in, or a client token a granter could read as a person.
 //!
 //! Needs the conformance cluster.
 
@@ -275,7 +275,7 @@ async fn dana(h: &H) -> (String, String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_consumer_gets_a_token_for_the_holder_on_behalf_of_a_person() {
+async fn a_consumer_gets_a_token_for_the_granter_on_behalf_of_a_person() {
     let h = three("fed-on-behalf", &[]).await;
     let (_, dana, subject) = dana(&h).await;
     let (s, v) = exchange(
@@ -300,7 +300,7 @@ async fn a_consumer_gets_a_token_for_the_holder_on_behalf_of_a_person() {
     let c = verified(&h, t).await;
     assert_eq!(c["iss"], ORIGIN);
     assert_eq!(c["sub"], dana.as_str(), "the person");
-    assert_eq!(c["aud"], "ordo-peer:viewer", "the holder");
+    assert_eq!(c["aud"], "ordo-peer:viewer", "the granter");
     assert_eq!(
         c["act"],
         json!({ "sub": "notes" }),
@@ -311,7 +311,7 @@ async fn a_consumer_gets_a_token_for_the_holder_on_behalf_of_a_person() {
     assert_eq!(c["exp"], h.now() + 300);
     assert!(c["jti"].is_string());
 
-    // Audited, with the person as actor and the holder named.
+    // Audited, with the person as actor and the granter named.
     assert!(log(&h)
         .await
         .iter()
@@ -531,7 +531,7 @@ async fn an_audience_that_is_not_a_registered_deployment_is_refused() {
         bad,
         "invalid_target",
     );
-    // An ended holder is no longer an audience.
+    // An ended granter is no longer an audience.
     h.svc.end_deployment(HOST, "viewer").await.unwrap();
     refused(
         as_itself(&h, &assertion(&h, "notes", &notes, "t-5"), "viewer").await,
@@ -1096,7 +1096,7 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
 
 /// The call chain (`plan-federation-grants.md` 7, step G3): the service
 /// writes the consumer's incoming `ordo_chain` with the consumer added last
-/// into the token, under its signature, so a holder can refuse a loop.
+/// into the token, under its signature, so a granter can refuse a loop.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_call_chain_is_carried_in_the_token_with_the_consumer_last() {
     let h = three("fed-chain", &[]).await;

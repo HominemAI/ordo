@@ -1502,7 +1502,7 @@ pub fn is_peer_name(name: &str) -> bool {
 /// for another Ordo deployment and the ops this one calls on it.
 ///
 /// The name is lowercase letters and digits, so the setting that names the
-/// holder's door, `ORDO_PEER_<NAME>_URL`, is the name upper-cased with no
+/// granter's door, `ORDO_PEER_<NAME>_URL`, is the name upper-cased with no
 /// two names sharing one variable. The one-line form, `peer notes`, was
 /// the shared-database path, removed in G8: it is refused, naming the
 /// block to write.
@@ -1533,9 +1533,9 @@ fn peer_decl(p: &mut Parser) -> Result<PeerDecl, ParseError> {
             format!(
                 "`peer {n}` alone read another deployment's tables in a shared database, and \
                  that path was removed: one Ordo deployment reaches another only through its \
-                 door. Fix: list the holder's ops this deployment calls, one per line, such \
+                 door. Fix: list the granter's ops this deployment calls, one per line, such \
                  as `peer {n} {{ std.notes.list }}` (an external `from {n}.notes` reads \
-                 `std.notes.list`), and set ORDO_PEER_{upper}_URL to the holder's door in \
+                 `std.notes.list`), and set ORDO_PEER_{upper}_URL to the granter's door in \
                  place of ORDO_PEER_{upper}_SCHEMA",
                 n = name.name
             ),
@@ -1549,9 +1549,9 @@ fn peer_decl(p: &mut Parser) -> Result<PeerDecl, ParseError> {
 }
 
 /// `peer <name> { op  op … }` (`plan-federation-grants.md` §4, step G4): the
-/// holder's ops this deployment calls through the holder's door, one exact
-/// name per line. The holder grants by pattern; the consumer names what it
-/// uses, so the holder can tell it which change would break it.
+/// granter's ops this deployment calls through the granter's door, one exact
+/// name per line. The granter grants by pattern; the consumer names what it
+/// uses, so the granter can tell it which change would break it.
 fn peer_block(p: &mut Parser, name: Ident, start: Span) -> Result<PeerDecl, ParseError> {
     p.bump(); // `{`
     let header = format!("peer {}", name.name);
@@ -1595,8 +1595,8 @@ fn peer_block(p: &mut Parser, name: Ident, start: Span) -> Result<PeerDecl, Pars
                     line_start,
                     format!(
                         "expected an op name in `{header}`, found {}. A line is one exact op \
-                         name of the holder (`std.notes.list`, `addComment`); patterns and \
-                         `!` belong in the holder's `grant` block",
+                         name of the granter (`std.notes.list`, `addComment`); patterns and \
+                         `!` belong in the granter's `grant` block",
                         describe(&other)
                     ),
                 ))
@@ -1618,7 +1618,7 @@ fn peer_block(p: &mut Parser, name: Ident, start: Span) -> Result<PeerDecl, Pars
             parser::PEER_BLOCK,
             start.to(end),
             format!(
-                "`{header} {{ }}` names no op. List the holder's ops this deployment calls, \
+                "`{header} {{ }}` names no op. List the granter's ops this deployment calls, \
                  one per line"
             ),
         ));

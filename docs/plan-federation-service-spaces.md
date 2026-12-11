@@ -55,7 +55,7 @@ No member row and no role are made. A service call stays a service call.
 
 - A new platform table in each space's own database, proposed
   `$consumeradmission`: `space`, `consumer` (the handle), `from` (the
-  consumer's tenant, section 3.3), `on`, `by`, `at`.
+  calling tenant, section 3.3), `on`, `by`, `at`.
 - Changed only by platform ops, so every change is a command:
   - `std.space.setConsumer($consumer, $from, $on)`: tenant owner only
     (proposal; question Q3).

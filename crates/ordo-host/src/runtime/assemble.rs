@@ -313,7 +313,7 @@ async fn assemble_program(
         build_access(&cfg, &boot, &delegations, &revocations, &auth).await?;
     let peer_door = wire_identity_service(&boot, &access, &auth).await?;
     let pg_bus = connect_bus(&boot, &live).await?;
-    // A consumer's live read of `std.peer.grant` on this node reads again
+    // A grantee's live read of `std.peer.grant` on this node reads again
     // whenever the door's grants change (step G10), on every path that
     // changes them (`PeerDoor::on_grants_changed`).
     if let Some(door) = &peer_door {
@@ -2466,7 +2466,7 @@ async fn wire_peer_ops(
         {
             Ok(crate::peer_client::ForDeployment { client, warning }) => {
                 if let Some(e) = warning {
-                    eprintln!("  the consumer key's version could not be read ({e})");
+                    eprintln!("  the grantee key's version could not be read ({e})");
                 }
                 let _ = peer_ops.client.set(client.clone());
                 // Step G5: a peer with `ORDO_PEER_<NAME>_URL` is read
@@ -2489,7 +2489,7 @@ async fn wire_peer_ops(
                 ));
             }
             Err(e) => eprintln!(
-                "  the consumer key could not be derived ({e}); this deployment cannot call \
+                "  the grantee key could not be derived ({e}); this deployment cannot call \
                  another deployment's door"
             ),
         }

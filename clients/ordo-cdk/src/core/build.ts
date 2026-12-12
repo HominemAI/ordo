@@ -932,7 +932,7 @@ function grantNode(
   if (!/^[a-z][a-z0-9_]*$/.test(name)) {
     throw new Error(
       `grant_block: \`${header}\`: a grant name is lowercase letters, digits and underscores, ` +
-        'starting with a letter. It is upper-cased into ORDO_CONSUMER_<NAME>_CLIENT',
+        'starting with a letter. It is upper-cased into ORDO_GRANTEE_<NAME>_CLIENT',
     );
   }
   if (lines.length === 0) {
@@ -944,10 +944,10 @@ function grantNode(
 }
 
 /**
- * `grant note_viewer { … }`: the ops the consumer `note_viewer` may call
+ * `grant note_viewer { … }`: the ops the grantee `note_viewer` may call
  * through this deployment's door, on behalf of a person (or as itself with
- * `{ asItself: true }`). The consumer's id is the setting
- * `ORDO_CONSUMER_NOTE_VIEWER_CLIENT`, never the file. Each line is an op (or
+ * `{ asItself: true }`). The grantee's id is the setting
+ * `ORDO_GRANTEE_NOTE_VIEWER_CLIENT`, never the file. Each line is an op (or
  * its name), `'/regex/'`, or `'*'`, optionally after `'!'`; the last line
  * that matches an op decides. Expanded against the ops at apply, and
  * checked by the door on every call from another deployment.

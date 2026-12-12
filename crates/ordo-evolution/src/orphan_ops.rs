@@ -9,7 +9,7 @@
 //! cannot be undone. So (owner, 2026-10-03, `syntax-additions` ask 11):
 //!
 //! 1. `--prune <name>` alone prunes nothing. It answers what would go: the
-//!    databases holding it, how many rows hold a value, the consumers whose
+//!    databases holding it, how many rows hold a value, the grantees whose
 //!    grant opens its table (`ordo_schema::grant_reach::readers_of`), and the
 //!    confirmation to type.
 //! 2. `--prune <name> --confirm <name>` prunes. In production the

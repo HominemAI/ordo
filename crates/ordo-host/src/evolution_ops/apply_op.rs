@@ -599,7 +599,7 @@ async fn sequence(
     // (`plan-federation-grants.md` §3): each block expanded against this
     // program's ops, refused by name when a line is wrong, and its list and
     // its changes against the serving version shown.
-    let grants = crate::consumer_grants::plan(pool, &program.schema, &program.doc)
+    let grants = crate::grantee_grants::plan(pool, &program.schema, &program.doc)
         .await
         .map_err(ApplyRefused::Internal)?;
     if !grants.refusals.is_empty() {
@@ -763,7 +763,7 @@ async fn sequence(
     };
     // The expanded grants, with the version they were expanded for. The door
     // reads the active version's (step G3).
-    crate::consumer_grants::store(pool, &program.version, &grants.expanded)
+    crate::grantee_grants::store(pool, &program.version, &grants.expanded)
         .await
         .map_err(|e| {
             ApplyRefused::from_fault(e.class(), format!("storing the expanded grants: {e}"))
@@ -1525,7 +1525,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
         .collect();
     let safe_changes = sa::safe_changes_enabled();
     notes.extend(plan.external.display_notes());
-    let grants = crate::consumer_grants::plan(pool, &program.schema, &program.doc)
+    let grants = crate::grantee_grants::plan(pool, &program.schema, &program.doc)
         .await
         .map_err(ApplyRefused::Internal)?;
     notes.extend(grants.notes.iter().cloned());
@@ -1825,7 +1825,7 @@ impl Report {
 
 pub use crate::deployment_ops::DeploymentOps;
 
-/// What the plan says of the consumer key when the program calls
+/// What the plan says of the grantee key when the program calls
 /// another deployment: whether the identity service has it. Shown
 /// whether or not the granters then answer (G9).
 pub async fn peer_key_note(
@@ -1840,7 +1840,7 @@ pub async fn peer_key_note(
     Some(match client.key_state().await {
         Ok(state) => state.line(),
         Err(e) => {
-            format!("peer key    whether the consumer key is registered could not be read: {e}")
+            format!("peer key    whether the grantee key is registered could not be read: {e}")
         }
     })
 }

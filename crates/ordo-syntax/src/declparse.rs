@@ -1550,7 +1550,7 @@ fn peer_decl(p: &mut Parser) -> Result<PeerDecl, ParseError> {
 
 /// `peer <name> { op  op … }` (`plan-federation-grants.md` §4, step G4): the
 /// granter's ops this deployment calls through the granter's door, one exact
-/// name per line. The granter grants by pattern; the consumer names what it
+/// name per line. The granter grants by pattern; the grantee names what it
 /// uses, so the granter can tell it which change would break it.
 fn peer_block(p: &mut Parser, name: Ident, start: Span) -> Result<PeerDecl, ParseError> {
     p.bump(); // `{`
@@ -1668,7 +1668,7 @@ fn reader_removed(p: &mut Parser) -> ParseError {
             "`reader` let another deployment read this one's tables in a shared database, and \
              that path was removed: one Ordo deployment reaches another only through its \
              door. Fix: write\ngrant {name} {{\n{lines}}}\nand set \
-             ORDO_CONSUMER_{upper}_CLIENT to {name}'s id at the identity service in place of \
+             ORDO_GRANTEE_{upper}_CLIENT to {name}'s id at the identity service in place of \
              ORDO_READER_{upper}_ROLE"
         ),
     )
@@ -1718,7 +1718,7 @@ fn grant_decl(p: &mut Parser) -> Result<GrantDecl, ParseError> {
                 format!(
                     "`grant {}`: a grant name is lowercase letters, digits and underscores, \
                      starting with a letter, such as `grant note_viewer`. It is upper-cased \
-                     into the setting `ORDO_CONSUMER_<NAME>_CLIENT`",
+                     into the setting `ORDO_GRANTEE_<NAME>_CLIENT`",
                     name.name
                 )
             },
@@ -1738,7 +1738,7 @@ fn grant_decl(p: &mut Parser) -> Result<GrantDecl, ParseError> {
                             "`grant provider {}` is used on behalf of a person only, never \
                              as itself: everything registered at the service would be let \
                              in with no person. Remove `as itself`, or write a grant for \
-                             the one consumer: `grant <name> as itself {{ … }}`",
+                             the one grantee: `grant <name> as itself {{ … }}`",
                             name.name
                         ),
                     ));

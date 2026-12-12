@@ -21,11 +21,11 @@
 #      Its people sign in through the identity service (`accounts`). The
 #      deployment's own space admits anyone who signs in, as an editor.
 #      `grant note_viewer` opens two of its ops to `viewer`
-#      (ORDO_CONSUMER_NOTE_VIEWER_CLIENT).
+#      (ORDO_GRANTEE_NOTE_VIEWER_CLIENT).
 #   5. note_viewer (examples/note-viewer) as role `viewer_app` in schema
 #      `viewer`. It reads notes v2 only through notes v2's door
 #      (ORDO_PEER_NOTES_URL); its role is granted nothing in `notes`. Its
-#      people sign in through the same service. Its consumer key is
+#      people sign in through the same service. Its grantee key is
 #      printed by `ordo peers key --direct` and registered by the identity
 #      service's admin, so its first `--direct` apply passes notes v2's
 #      grant check. The granter keeps no record of the use.
@@ -214,7 +214,7 @@ door_env() { # role, schema, port, public, page, handle at the service, then the
     ORDO_AUTH_ACCOUNTS_CLIENT_ID="$client" ORDO_AUTH_ACCOUNTS_CLIENT_AUTH=none \
     ORDO_AUTH_PROVIDER_CA_FILE="$ca" ORDO_EGRESS_PRIVATE_HOSTS=localhost \
     ORDO_BLOB_STORE="fs:$state/blobs-$schema" ORDO_DEV_UNSAFE_BLOB_STORE=1 \
-    ORDO_CONSUMER_NOTE_VIEWER_CLIENT=viewer \
+    ORDO_GRANTEE_NOTE_VIEWER_CLIENT=viewer \
     ORDO_PEER_NOTES_URL="$notes_door" ORDO_PEER_NOTES_DEPLOYMENT=notes ORDO_PEER_NOTES_SPACE=system \
     ORDO_PUBLIC_CDN_S_MAXAGE=2 ORDO_EXTERNAL_WATCH_SECS=2 \
     ORDO_IDENTITY_URL="http://127.0.0.1:$id_port" ORDO_IDENTITY_ORIGIN="$issuer" \
@@ -268,14 +268,14 @@ pids="$pids $last"
 printf '%s\n' "$last" >> "$state/host-pids"
 wait_for "note_viewer" "$viewer_door/health/live" "$last"
 # note_viewer has a `peer notes` block, so its first `--direct` apply checks
-# notes v2's grant, signed with its consumer key. `--direct` registers no
+# notes v2's grant, signed with its grantee key. `--direct` registers no
 # key: the deployment owner prints it (`ordo peers key --direct`) and the
 # identity service's admin registers it, as a first deployment does.
 (viewer_env "$ordo" peers key --direct) >"$state/viewer-key.log" 2>&1 ||
   { cat "$state/viewer-key.log" >&2; echo "stack: ordo peers key --direct failed" >&2; exit 1; }
 viewer_key=$(awk '$1 == "public" && $2 == "key" { print $3 }' "$state/viewer-key.log")
-[ -n "$viewer_key" ] || { cat "$state/viewer-key.log" >&2; echo "stack: no consumer key printed" >&2; exit 1; }
-(id_env "$idsvc" deployment consumer-key viewer "$viewer_key") >>"$state/register.log" 2>&1 ||
+[ -n "$viewer_key" ] || { cat "$state/viewer-key.log" >&2; echo "stack: no grantee key printed" >&2; exit 1; }
+(id_env "$idsvc" deployment grantee-key viewer "$viewer_key") >>"$state/register.log" 2>&1 ||
   { cat "$state/register.log" >&2; echo "stack: the identity service did not take the viewer's key" >&2; exit 1; }
 (viewer_env "$ordo" apply "$repo/examples/note-viewer" --as fed-e2e --direct) >"$state/viewer-apply.log" 2>&1 ||
   { cat "$state/viewer-apply.log" >&2; echo "stack: ordo apply of note_viewer failed" >&2; exit 1; }

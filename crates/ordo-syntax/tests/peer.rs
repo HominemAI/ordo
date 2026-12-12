@@ -140,7 +140,7 @@ fn a_reader_line_is_refused_with_the_grant_to_write() {
     for want in [
         "that path was removed",
         "grant note_viewer {\n  std.notes.list\n  std.notesAccess.list\n}",
-        "ORDO_CONSUMER_NOTE_VIEWER_CLIENT",
+        "ORDO_GRANTEE_NOTE_VIEWER_CLIENT",
         "in place of ORDO_READER_NOTE_VIEWER_ROLE",
     ] {
         assert!(e.message.contains(want), "{want}: {}", e.message);

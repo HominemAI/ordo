@@ -1,6 +1,6 @@
 //! Grants to other Ordo deployments (`plan-federation-grants.md` §3, step G1).
 //!
-//! The granter's file writes what each consumer may call through its door:
+//! The granter's file writes what each grantee may call through its door:
 //!
 //! ```text
 //! grant note_viewer {
@@ -28,7 +28,7 @@
 //!   ask 4: the likely cause is a typo or a wrong order).
 //! - Show each grant's list and what changed against the serving version
 //!   ("note_viewer gains addReaction, matches /add.*/"), and the setting
-//!   `ORDO_CONSUMER_<NAME>_CLIENT` that ties the name to a consumer.
+//!   `ORDO_GRANTEE_<NAME>_CLIENT` that ties the name to a grantee.
 //! - [`store`] the expanded lists with the version, in [`TABLE`].
 //!
 //! The door enforces the stored lists (`peer_door` in the host, step G3). An
@@ -43,9 +43,16 @@ use ordo_syntax::{GrantDecl, GrantPattern};
 use serde_json::Value;
 
 /// Where each version's expanded grants are kept: one row per grant.
-pub const TABLE: &str = "$consumergrant";
+pub const TABLE: &str = "$granteegrant";
 
-const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$consumergrant" (
+/// [`TABLE`] and the name it had before "consumer" became "grantee"
+/// (owner, 2026-12-12), carried over in place ([`crate::renamed_table`]).
+pub const RENAMED: crate::renamed_table::Renamed = crate::renamed_table::Renamed {
+    old: "$consumergrant",
+    new: TABLE,
+};
+
+const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$granteegrant" (
   "version"   text NOT NULL,
   "grant"     text NOT NULL,
   "provider"  boolean NOT NULL,
@@ -64,12 +71,33 @@ pub const PATTERN_INVALID: &str = "grant_pattern_invalid";
 /// `grant provider <name>` where `<name>` is not a sign-in connection to
 /// Ordo's identity service.
 pub const PROVIDER_NOT_IDENTITY_SERVICE: &str = "grant_provider_not_identity_service";
+/// `ORDO_GRANTEE_<NAME>_CLIENT` and its earlier name `ORDO_CONSUMER_<NAME>_CLIENT`
+/// both set, to different ids.
+pub const SETTING_TWICE: &str = "grant_setting_set_twice";
 
-/// The setting that ties a grant's name to the consumer's id at the
-/// identity service: `ORDO_CONSUMER_<NAME>_CLIENT`, never in the file (ids
+/// The setting that ties a grant's name to the grantee's id at the
+/// identity service: `ORDO_GRANTEE_<NAME>_CLIENT`, never in the file (ids
 /// differ per environment; owner ruling 2026-11-14).
 pub fn client_env(name: &str) -> String {
+    format!("ORDO_GRANTEE_{}_CLIENT", name.to_ascii_uppercase())
+}
+
+/// [`client_env`] as it was named before "consumer" became "grantee"
+/// (owner, 2026-12-12): `ORDO_CONSUMER_<NAME>_CLIENT`, still read when the
+/// new name is unset.
+pub fn old_client_env(name: &str) -> String {
     format!("ORDO_CONSUMER_{}_CLIENT", name.to_ascii_uppercase())
+}
+
+/// The grantee's client id the setting ties grant `name` to: the one
+/// reading of [`client_env`], with [`old_client_env`] read when it is
+/// unset. Both set to different ids is refused, naming both: the plan and
+/// the apply refuse it, and every other reader takes it as unset.
+pub fn tied_client(
+    name: &str,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>, ordo_env::RenamedBoth> {
+    ordo_env::renamed(&client_env(name), &old_client_env(name), var)
 }
 
 /// `std.person.tenants`: the spaces of the person a call is made for, a
@@ -77,7 +105,7 @@ pub fn client_env(name: &str) -> String {
 pub const PERSON_TENANTS: &str = "std.person.tenants";
 
 /// The platform ops a grant may name, besides the program's own: those a
-/// consumer needs to act for a person and that answer about that person
+/// grantee needs to act for a person and that answer about that person
 /// alone (owner, 2026-12-06, `federation-build-5-choices-from-steps` ask
 /// 35: the app learns a person's spaces at the granter by asking the
 /// granter). Only a line that names one exactly grants it: a pattern, `*`
@@ -301,7 +329,7 @@ pub fn provider_is_identity_service(
         return Err(format!(
             "`{name}` is the `{preset}` preset ({p}PRESET), an outside provider: everything \
              registered there is anyone. Fix: name the connection to Ordo's identity service, \
-             or write a grant for each consumer: `grant <name> {{ … }}`"
+             or write a grant for each grantee: `grant <name> {{ … }}`"
         ));
     }
     match get("KIND").as_deref() {
@@ -333,7 +361,7 @@ pub fn provider_is_identity_service(
             "`{name}` is an outside OIDC provider: its issuer `{issuer}` ({p}ISSUER) is not \
              Ordo's identity service `{origin}` ({origin_env}), and everything registered at an \
              outside provider is anyone. Fix: name the connection to the identity service, or \
-             write a grant for each consumer: `grant <name> {{ … }}`"
+             write a grant for each grantee: `grant <name> {{ … }}`"
         )),
         None => Err(format!(
             "`{name}` has no issuer: {p}ISSUER is unset. Fix: set it to Ordo's identity \
@@ -443,14 +471,15 @@ pub fn check(
         }
         if !e.provider {
             let env = client_env(&e.name);
-            match var(&env)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-            {
-                Some(id) => r.notes.push(format!("grant       {}: {env}={id}", e.name)),
-                None => r.notes.push(format!(
-                    "warning     grant {}: {env} is not set, so no consumer is tied to it. Set it \
-                     to the consumer's client id at the identity service. Until then the door \
+            match tied_client(&e.name, var) {
+                Err(both) => r.refusals.push(Refusal {
+                    class: SETTING_TWICE,
+                    text: format!("{SETTING_TWICE} in `grant {}`: {both}", e.name),
+                }),
+                Ok(Some(id)) => r.notes.push(format!("grant       {}: {env}={id}", e.name)),
+                Ok(None) => r.notes.push(format!(
+                    "warning     grant {}: {env} is not set, so no grantee is tied to it. Set it \
+                     to the grantee's client id at the identity service. Until then the door \
                      refuses every call that grant would cover",
                     e.name
                 )),
@@ -484,6 +513,7 @@ pub fn check(
 }
 
 async fn ensure(pool: &Pool) -> Result<(), PoolError> {
+    RENAMED.carry_over(pool).await?;
     pool.rows(DDL).await.map(|_| ())
 }
 
@@ -494,7 +524,7 @@ pub async fn stored(pool: &Pool, version: &str) -> Result<Vec<Expanded>, PoolErr
          WHERE \"version\" = {} ORDER BY \"provider\", \"grant\"",
         ordo_exec::sql_lit(version)
     );
-    let rows = match pool.rows(&sql).await {
+    let rows = match RENAMED.read(pool, &sql).await {
         Ok(rows) => rows,
         Err(e) if e.is_missing_table() => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -533,7 +563,10 @@ pub async fn serving(pool: &Pool) -> Result<Vec<Expanded>, String> {
 
 /// Store `grants` as `version`'s, replacing what was stored for it.
 pub async fn store(pool: &Pool, version: &str, grants: &[Expanded]) -> Result<(), PoolError> {
-    if grants.is_empty() && !pool.table_exists(TABLE).await? {
+    if grants.is_empty()
+        && !pool.table_exists(TABLE).await?
+        && !pool.table_exists(RENAMED.old).await?
+    {
         return Ok(());
     }
     ensure(pool).await?;
@@ -576,12 +609,12 @@ pub async fn plan_with(
     let serving = serving(pool).await?;
     let ops = program_ops(doc);
     let mut report = check(&schema.grants, &ops, &serving, var);
-    // **What this change takes from the consumers** (`plan-federation-grants.md`
+    // **What this change takes from the grantees** (`plan-federation-grants.md`
     // §4; owner, 2026-11-30, ask 32): each op the serving version grants
     // that this one removes or stops granting, named with the grant and
-    // its consumer, from this deployment's own grants. Warned, not
-    // refused. The granter keeps no record of what a consumer calls (ask
-    // 29): the consumer works out what breaks there.
+    // its grantee, from this deployment's own grants. Warned, not
+    // refused. The granter keeps no record of what a grantee calls (ask
+    // 29): the grantee works out what breaks there.
     if report.refusals.is_empty() {
         // A platform op is never removed by a program: one a grant stops
         // naming is no longer granted.

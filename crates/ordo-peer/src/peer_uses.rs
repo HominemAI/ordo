@@ -1,7 +1,7 @@
 //! What one Ordo deployment uses of another's ops, and what each side
 //! keeps about the other (`plan-federation-grants.md` 4, steps G4 and G10).
 //!
-//! The consumer's file lists the granter's ops it calls:
+//! The grantee's file lists the granter's ops it calls:
 //!
 //! ```text
 //! peer notes {
@@ -10,24 +10,24 @@
 //! }
 //! ```
 //!
-//! # The granter keeps nothing about a consumer
+//! # The granter keeps nothing about a grantee
 //!
 //! Owner, 2026-11-30, `federation-build-5-choices-from-steps` ask 29: *"A
 //! should send its changes, and B can do the logic of knowing if something
 //! is broken."* Deployments evolve and roll back on their own, so the
 //! granter records no use. What it has is its own grants:
 //!
-//! - [`GRANT`] answers the calling consumer its expanded grants for the
+//! - [`GRANT`] answers the calling grantee its expanded grants for the
 //!   serving version, each granted op's `op`, `kind` and `params`, the
-//!   granter's version and its Ordo release. It is live-capable: a consumer
+//!   granter's version and its Ordo release. It is live-capable: a grantee
 //!   follows it with `?live=1`, and the granter's activation of a version
 //!   pushes a fresh answer (`peer_watch`).
 //! - At the granter's plan and apply, [`losses`] names each op the new
 //!   version removes or stops granting that the serving version granted to
-//!   a consumer ("removes addEntry, granted to note_viewer"). A warning:
+//!   a grantee ("removes addEntry, granted to note_viewer"). A warning:
 //!   the granter's own apply goes on (owner question, G4 report).
 //!
-//! # The consumer does the logic
+//! # The grantee does the logic
 //!
 //! - At its apply ([`check_uses`]): for each `peer` block, read the
 //!   granter's grant ([`GRANT`], as itself, through [`crate::peer_client`])
@@ -39,8 +39,8 @@
 //!   [`GRANTERS_TABLE`] ([`keep_granter`]), where the apply, the console and
 //!   the release check read it ([`granters`]).
 //!
-//! [`REGISTER_KEY`] is the consumer's: it registers this deployment's
-//! consumer key at the identity service with a token for its own admin.
+//! [`REGISTER_KEY`] is the grantee's: it registers this deployment's
+//! grantee key at the identity service with a token for its own admin.
 //! `ordo apply` calls it by itself before the first apply of a file with a
 //! `peer` block, and not again once [`KEY_STATUS`] says the key is
 //! registered. The token sets the first key only. [`ROTATE_KEY`] moves to
@@ -60,28 +60,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ordo_exec::{sql_lit, Pool, PoolError};
 
-use crate::consumer_grants::{client_env, Expanded};
+use crate::grantee_grants::{client_env, tied_client, Expanded};
 use crate::peer_client::{GranterGrant, PeerClient};
 
-/// The granter's grant for the calling consumer, and each granted op's
+/// The granter's grant for the calling grantee, and each granted op's
 /// shape. A read, live-capable.
 pub const GRANT: &str = "std.peer.grant";
-/// Register this deployment's consumer key at the identity service, with a
+/// Register this deployment's grantee key at the identity service, with a
 /// token for this deployment's own admin. A write, the deployment owner's.
 pub const REGISTER_KEY: &str = "std.peer.registerKey";
 
-/// Rotate the consumer key: the next label version, registered at the
+/// Rotate the grantee key: the next label version, registered at the
 /// identity service with a statement signed by the key registered now, so
 /// it takes no token; the old key stays accepted there for an overlap. A
 /// write, the deployment owner's.
 pub const ROTATE_KEY: &str = "std.peer.rotateKey";
-/// Which consumer key this deployment signs with, and whether the identity
+/// Which grantee key this deployment signs with, and whether the identity
 /// service was given it. A read, the deployment owner's.
 pub const KEY_STATUS: &str = "std.peer.keyStatus";
 
-/// The use record's op, from before G10: a consumer on Ordo 0.5.x calls it
+/// The use record's op, from before G10: a grantee on Ordo 0.5.x calls it
 /// at its apply and refuses the apply when it fails. Kept for one release
-/// so such a consumer still applies against this granter: it is accepted,
+/// so such a grantee still applies against this granter: it is accepted,
 /// stores nothing, and answers the shape it had. The release after the one
 /// that removed the use record drops it.
 pub const RECORD_USE: &str = "std.peer.recordUse";
@@ -89,9 +89,9 @@ pub const RECORD_USE: &str = "std.peer.recordUse";
 /// Every op of this module.
 pub const OPS: [&str; 5] = [GRANT, RECORD_USE, REGISTER_KEY, ROTATE_KEY, KEY_STATUS];
 /// The ops another deployment calls, as itself.
-pub const CONSUMER_OPS: [&str; 2] = [GRANT, RECORD_USE];
+pub const GRANTEE_OPS: [&str; 2] = [GRANT, RECORD_USE];
 
-/// On the consumer: what each granter answered last, and what that breaks
+/// On the grantee: what each granter answered last, and what that breaks
 /// here, one row per peer.
 pub const GRANTERS_TABLE: &str = "$peergranters";
 
@@ -155,7 +155,7 @@ pub const NOT_GRANTED: &str = "peer_op_not_granted";
 /// The apply's refusal class for a granter that could not be asked.
 pub const UNREACHABLE: &str = "peer_unreachable";
 
-// ── what the consumer keeps about each granter ─────────────────────────────
+// ── what the grantee keeps about each granter ─────────────────────────────
 
 /// One op a granter no longer grants that versions served here call.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -415,7 +415,7 @@ pub async fn forget_granters_but(pool: &Pool, kept: &BTreeSet<String>) -> Result
     }
 }
 
-/// Every granter this consumer has heard, by peer. None before the first.
+/// Every granter this grantee has heard, by peer. None before the first.
 /// A table from before the live subscription reads with no grants and no
 /// breaks.
 pub async fn granters(pool: &Pool) -> Result<Vec<GranterSeen>, PoolError> {
@@ -475,14 +475,14 @@ pub async fn granters(pool: &Pool) -> Result<Vec<GranterSeen>, PoolError> {
 
 /// **The deployments linked to this one** (owner, 2026-11-30, ask 30):
 /// each granter it calls, with the version it serves and what that breaks
-/// here, and each grant the serving version gives, with the consumer tied
-/// to it. A granter learns nothing of a consumer's version, so a consumer
+/// here, and each grant the serving version gives, with the grantee tied
+/// to it. A granter learns nothing of a grantee's version, so a grantee
 /// is shown by its grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Linked {
     pub granters: Vec<GranterSeen>,
-    /// Each grant of the serving version, and the consumer's handle when
-    /// `ORDO_CONSUMER_<NAME>_CLIENT` ties one.
+    /// Each grant of the serving version, and the grantee's handle when
+    /// `ORDO_GRANTEE_<NAME>_CLIENT` ties one.
     pub grants: Vec<(Expanded, Option<String>)>,
 }
 
@@ -495,7 +495,7 @@ impl Linked {
         var: &(dyn Fn(&str) -> Option<String> + Sync),
     ) -> Result<Linked, PoolError> {
         let grants = match active {
-            Some(v) => crate::consumer_grants::stored(pool, v).await?,
+            Some(v) => crate::grantee_grants::stored(pool, v).await?,
             None => Vec::new(),
         };
         Ok(Linked {
@@ -504,10 +504,8 @@ impl Linked {
                 .into_iter()
                 .map(|g| {
                     let tied = (!g.provider)
-                        .then(|| var(&client_env(&g.name)))
-                        .flatten()
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty());
+                        .then(|| tied_client(&g.name, var).ok().flatten())
+                        .flatten();
                     (g, tied)
                 })
                 .collect(),
@@ -536,8 +534,8 @@ impl Linked {
         for (g, tied) in &self.grants {
             let to = match (g.provider, tied) {
                 (true, _) => "every deployment it vouches for".to_string(),
-                (false, Some(id)) => format!("consumer `{id}`"),
-                (false, None) => format!("no consumer: {} is not set", client_env(&g.name)),
+                (false, Some(id)) => format!("grantee `{id}`"),
+                (false, None) => format!("no grantee: {} is not set", client_env(&g.name)),
             };
             out.push(format!(
                 "  grant     {} to {to}: {}",
@@ -570,7 +568,7 @@ impl Linked {
                 "grant": g.name,
                 "provider": g.provider,
                 "asItself": g.as_itself,
-                "consumer": tied,
+                "grantee": tied,
                 "ops": g.ops,
             })).collect::<Vec<_>>(),
         })
@@ -604,21 +602,24 @@ pub fn calls_of(schema: &ordo_schema::Schema) -> Vec<ordo_schema::PeerUses> {
 
 // ── the granter's own warnings ─────────────────────────────────────────────
 
-/// Is the grant named `grant` tied to `consumer`, a handle at the identity
-/// service, by `ORDO_CONSUMER_<NAME>_CLIENT`? The one reading of that
+/// Is the grant named `grant` tied to `grantee`, a handle at the identity
+/// service, by `ORDO_GRANTEE_<NAME>_CLIENT`? The one reading of that
 /// setting outside the door: the door decides by it too.
-pub fn tied_to(grant: &str, consumer: &str, var: &dyn Fn(&str) -> Option<String>) -> bool {
-    var(&client_env(grant)).is_some_and(|id| id.trim() == consumer)
+pub fn tied_to(grant: &str, grantee: &str, var: &dyn Fn(&str) -> Option<String>) -> bool {
+    tied_client(grant, var)
+        .ok()
+        .flatten()
+        .is_some_and(|id| id == grantee)
 }
 
-/// **What a granter's change takes from its consumers**, from its own
+/// **What a granter's change takes from its grantees**, from its own
 /// grants alone (owner, 2026-11-30, ask 32): each op a grant of the serving
 /// version opens that the new version removes, or keeps and no longer
 /// grants under that grant. Named with the grant and, when
-/// `ORDO_CONSUMER_<NAME>_CLIENT` ties one, the consumer's handle. `new` and
+/// `ORDO_GRANTEE_<NAME>_CLIENT` ties one, the grantee's handle. `new` and
 /// `serving` are the expanded grants of the version being applied and the
 /// one serving; `ops` are the new version's own ops. Warnings: the apply
-/// goes on, and the consumer's calls are refused by name from the
+/// goes on, and the grantee's calls are refused by name from the
 /// activation.
 pub fn losses(
     new: &[Expanded],
@@ -634,11 +635,8 @@ pub fn losses(
         let to = if was.provider {
             format!("every deployment `{}` vouches for", was.name)
         } else {
-            match var(&client_env(&was.name))
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-            {
-                Some(id) => format!("{} (consumer `{id}`)", was.name),
+            match tied_client(&was.name, var).ok().flatten() {
+                Some(id) => format!("{} (grantee `{id}`)", was.name),
                 None => was.name.clone(),
             }
         };
@@ -665,7 +663,7 @@ pub fn losses(
     out
 }
 
-// ── at the consumer's apply ───────────────────────────────────────────────
+// ── at the grantee's apply ───────────────────────────────────────────────
 
 /// What [`check_uses`] found.
 #[derive(Debug, Clone, Default)]
@@ -727,7 +725,7 @@ pub async fn check_uses(client: Option<&PeerClient>, uses: &[ordo_schema::PeerUs
                 .grants_of(op)
                 .iter()
                 .map(|g| {
-                    if crate::consumer_grants::GRANTABLE_PLATFORM_OPS.contains(&op.as_str()) {
+                    if crate::grantee_grants::GRANTABLE_PLATFORM_OPS.contains(&op.as_str()) {
                         // The granter answers it for a person only, whatever
                         // the grant says (`peer_door::decide`).
                         format!("{} (on behalf of a person)", g.header())
@@ -781,6 +779,25 @@ mod tests {
         }
     }
 
+    /// The setting's name before "consumer" became "grantee" (owner,
+    /// 2026-12-12) ties a grant when the new one is unset; 2 different ids
+    /// tie nothing (the plan and the apply refuse them by name).
+    #[test]
+    fn the_setting_s_earlier_name_still_ties_a_grant() {
+        let old_name = crate::grantee_grants::old_client_env("note_viewer");
+        let old = |k: &str| (k == old_name).then(|| "viewer".to_string());
+        assert!(tied_to("note_viewer", "viewer", &old));
+        let new_name = client_env("note_viewer");
+        let both = |k: &str| {
+            if k == new_name {
+                Some("viewer".to_string())
+            } else {
+                (k == old_name).then(|| "other".to_string())
+            }
+        };
+        assert!(!tied_to("note_viewer", "viewer", &both));
+    }
+
     #[test]
     fn a_removal_is_named_from_the_granters_own_grants() {
         let var = |k: &str| (k == client_env("note_viewer")).then(|| "viewer".to_string());
@@ -801,7 +818,7 @@ mod tests {
         let w = losses(&new, &serving, &ops[..2], &var);
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(
-            w[0].contains("stops granting archiveNote, granted to note_viewer (consumer `viewer`)"),
+            w[0].contains("stops granting archiveNote, granted to note_viewer (grantee `viewer`)"),
             "{}",
             w[0]
         );
@@ -820,7 +837,7 @@ mod tests {
         let w = losses(&[], &serving, &ops, &|_| None);
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(w[0].contains("keep `grant note_viewer`"), "{}", w[0]);
-        assert!(!w[0].contains("consumer `"), "{}", w[0]);
+        assert!(!w[0].contains("grantee `"), "{}", w[0]);
 
         // A provider grant is named as such.
         let provider = [grant("ids", true, &["std.notes.list"])];
@@ -887,7 +904,7 @@ mod tests {
     fn a_granters_answer_reads_the_same_on_every_node() {
         let answer = GranterGrant {
             refused: None,
-            consumer: "viewer".into(),
+            grantee: "viewer".into(),
             version: Some("0.2.1".into()),
             release: Some("0.5.1".into()),
             grants: vec![grant("note_viewer", false, &["publicNotes"])],

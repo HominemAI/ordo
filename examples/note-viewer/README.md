@@ -15,7 +15,7 @@ definition file (`viewer.ordo`) and its own page (`web/`).
   this app's database role is granted nothing there.
 - **Consent by grant.** notes v2 writes `grant note_viewer as itself { … }`,
   opening those 2 ops to this app, tied to its id at the identity service by
-  `ORDO_CONSUMER_NOTE_VIEWER_CLIENT`. notes v2's door refuses every other op,
+  `ORDO_GRANTEE_NOTE_VIEWER_CLIENT`. notes v2's door refuses every other op,
   by name.
 - **notes v2 decides who sees what.** A signed-in person's list is
   notes v2's `myNotes`, called for that person: notes v2's acl answers every
@@ -81,7 +81,7 @@ Both apps, besides the usual door settings (`docs/settings.md`):
 | `ORDO_PUBLIC_URL` | its https address; the callback is under it | the same |
 | `ORDO_AUTH_PROVISIONING` | `auto-onboard` | `auto-onboard` |
 | `ORDO_IDENTITY_DEPLOYMENT` | `notes` | `viewer` |
-| `ORDO_CONSUMER_NOTE_VIEWER_CLIENT` | `viewer` | |
+| `ORDO_GRANTEE_NOTE_VIEWER_CLIENT` | `viewer` | |
 | `ORDO_PEER_NOTES_URL` | | notes v2's door |
 | `ORDO_PEER_NOTES_DEPLOYMENT` | | `notes` |
 | `ORDO_PEER_NOTES_SPACE` | | `system` |
@@ -111,7 +111,7 @@ an editor in notes v2, a viewer in note_viewer). The stack writes that
 row directly.
 
 Start notes v2 and apply it first. Then, once, a deployment owner of
-note_viewer registers its consumer key at the identity service with the door
+note_viewer registers its grantee key at the identity service with the door
 op `std.peer.registerKey`, passing their own token for `viewer`
 (`e2e/tests/door`). note_viewer's apply through its door then checks its
 `peer notes` block against notes v2's grant. Notes v2 keeps no record of the use.

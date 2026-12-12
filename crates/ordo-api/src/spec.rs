@@ -1052,7 +1052,7 @@ pub trait AccessChecker: Send + Sync {
     /// deployment's call, with a token the identity service signed, that
     /// the granter refused for a reason it names
     /// (`plan-federation-grants.md` 5, step G3)? The answer is the message:
-    /// which consumer, which op, and the grant line or setting that would
+    /// which grantee, which op, and the grant line or setting that would
     /// allow it. The door answers [`crate::ErrorCode::AccessDenied`] with
     /// it. A token whose signature fails keeps the uniform denial. The
     /// default is `None`.

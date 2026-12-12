@@ -5,9 +5,9 @@
  * test 5).
  *
  * notes moves to 0.3.5, whose grant to note_viewer opens `oneNote` and no
- * longer `myNotes`. Its apply goes on and names the consumer
+ * longer `myNotes`. Its apply goes on and names the grantee
  * it breaks. From that apply on, notes' door refuses the viewer's call to
- * `myNotes`, naming the consumer, the op and the line that would
+ * `myNotes`, naming the grantee, the op and the line that would
  * allow it, and the viewer's page shows that refusal in the list's place.
  *
  * The viewer learns it with no apply of its own (step G10; owner,
@@ -79,7 +79,7 @@ test('notes takes `myNotes` off its grant: the viewer’s page shows the refusal
     const applied = applyNotes(narrowed());
     expect(applied).toContain('0.3.5');
     // A warning, never a refusal: the granter names the op and whom it was granted to.
-    expect(applied).toContain('stops granting myNotes, granted to note_viewer (consumer `viewer`)');
+    expect(applied).toContain('stops granting myNotes, granted to note_viewer (grantee `viewer`)');
 
     await expect(async () => {
       await viewer.reload();

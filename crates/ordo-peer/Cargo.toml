@@ -4,10 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
-# Federation: calls between Ordo deployments, the consumer's client, its
-# key, the grants a granter gives and what a consumer learns of each granter
+# Federation: calls between Ordo deployments, the grantee's client, its
+# key, the grants a granter gives and what a grantee learns of each granter
 # (`peer_watch`). It was
-# `ordo_host::{peer_client, peer_key, peer_reads, consumer_grants}` and the
+# `ordo_host::{peer_client, peer_key, peer_reads, grantee_grants}` and the
 # lower half of `peer_ops` until 2026-12-04, the fourth unit split out of
 # `ordo-host` (`docs/plan-host-split.md`, "Federation"). It must never
 # depend on `ordo-host`; the granter's door (`peer_door`) and the peer ops

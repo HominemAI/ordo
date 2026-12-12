@@ -493,7 +493,7 @@ console.log('ok   testFilter');
   assert.equal(touchesPeers(['crates/ordo-peer/src/lib.rs']), true, 'the ordo-peer crate touches peers');
   assert.equal(touchesPeers(['crates/ordo-host/src/router.rs', 'docs/a.md']), false, 'a path without peer in it does not');
   // PR 195's merge: the spaces list op is called by peers and lives in engine.rs.
-  for (const f of ['crates/ordo-host/src/engine.rs', 'crates/ordo-host/src/access.rs', 'crates/ordo-host/src/person_seats.rs', 'crates/ordo-host/tests/my_tenants.rs', 'crates/ordo-identity/src/access.rs', 'crates/ordo-identity-service/src/exchange.rs', 'crates/ordo-identity/src/federation.rs', 'crates/ordo-host/tests/consumer_grants.rs']) {
+  for (const f of ['crates/ordo-host/src/engine.rs', 'crates/ordo-host/src/access.rs', 'crates/ordo-host/src/person_seats.rs', 'crates/ordo-host/tests/my_tenants.rs', 'crates/ordo-identity/src/access.rs', 'crates/ordo-identity-service/src/exchange.rs', 'crates/ordo-identity/src/federation.rs', 'crates/ordo-host/tests/grantee_grants.rs']) {
     assert.equal(touchesPeers([f]), true, `a file a peer call runs through touches peers: ${f}`);
   }
   // PR 192's merge: Cargo.lock made it a run of everything and the mark was lost.

@@ -37,7 +37,7 @@ domain notes @ 0.2.2
 # notes through this deployment's door, never its tables. This block is
 # notes' consent: the ops note_viewer may call, and nothing else. The tie to
 # note_viewer's id at the identity service is the setting
-# ORDO_CONSUMER_NOTE_VIEWER_CLIENT.
+# ORDO_GRANTEE_NOTE_VIEWER_CLIENT.
 #
 # - On behalf of a person, `myNotes` answers the notes that person may read
 #   here, as it does for this app's own page: this file's acl decides.

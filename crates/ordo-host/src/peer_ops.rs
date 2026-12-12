@@ -3,7 +3,7 @@
 //! names and what each side checks and keeps are `peer_uses`, re-exported
 //! here so every `peer_ops::` path still resolves.
 //!
-//! `std.peer.grant` is live-capable: a consumer follows it with `?live=1`,
+//! `std.peer.grant` is live-capable: a grantee follows it with `?live=1`,
 //! and an activation here pushes a fresh answer (the deploy listener
 //! signals the read; `peer_watch` in `ordo-peer`).
 
@@ -28,7 +28,7 @@ pub fn specs() -> Vec<OpSpec> {
         kind,
         params,
         output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
-        // A consumer follows its grant live; an activation here signals it.
+        // A grantee follows its grant live; an activation here signals it.
         live_capable: name == GRANT,
         reads_external: false,
         sync: Syncability::NotSyncable(if kind == OpKind::Read {
@@ -54,13 +54,15 @@ pub fn specs() -> Vec<OpSpec> {
             GRANT,
             OpKind::Read,
             vec![],
-            &["consumer", "version", "release", "grants", "ops"],
+            // `consumer` is `grantee` under its name before the rename
+            // (owner, 2026-12-12), for a grantee on the release before.
+            &["grantee", "consumer", "version", "release", "grants", "ops"],
         ),
         spec(
             RECORD_USE,
             OpKind::Write,
             // Accepted and not stored ([`RECORD_USE`]). The params a 0.5.x
-            // consumer sends, so its call still binds.
+            // grantee sends, so its call still binds.
             vec![
                 text("version", 128),
                 text("ops", 128 * 1024),
@@ -70,6 +72,7 @@ pub fn specs() -> Vec<OpSpec> {
                 },
             ],
             &[
+                "grantee",
                 "consumer",
                 "version",
                 "ops",
@@ -86,6 +89,8 @@ pub fn specs() -> Vec<OpSpec> {
             vec![text("token", 16 * 1024)],
             &[
                 "handle",
+                "granteeKey",
+                "previousGranteeKey",
                 "consumerKey",
                 "previousConsumerKey",
                 "version",
@@ -107,6 +112,8 @@ pub fn specs() -> Vec<OpSpec> {
             ],
             &[
                 "handle",
+                "granteeKey",
+                "previousGranteeKey",
                 "consumerKey",
                 "previousConsumerKey",
                 "version",
@@ -119,6 +126,7 @@ pub fn specs() -> Vec<OpSpec> {
             vec![],
             &[
                 "handle",
+                "granteeKey",
                 "consumerKey",
                 "version",
                 "registered",
@@ -173,7 +181,7 @@ impl PeerOps {
             ROTATE_KEY => self.rotate_key(bound).await?,
             KEY_STATUS => self.key_status().await?,
             _ => {
-                let consumer = caller.strip_prefix("consumer:").ok_or_else(|| {
+                let grantee = crate::peer_door::grantee_of(caller).ok_or_else(|| {
                     ExecError::new(
                         ErrorCode::NotFound,
                         format!(
@@ -183,9 +191,9 @@ impl PeerOps {
                     )
                 })?;
                 if name == RECORD_USE {
-                    self.record_use(consumer, bound).await
+                    self.record_use(grantee, bound).await
                 } else {
-                    self.grant(consumer).await?
+                    self.grant(grantee).await?
                 }
             }
         };
@@ -196,10 +204,10 @@ impl PeerOps {
         })
     }
 
-    /// [`RECORD_USE`]: what a 0.5.x consumer's apply asks, answered in the
+    /// [`RECORD_USE`]: what a 0.5.x grantee's apply asks, answered in the
     /// shape it had, with nothing stored (owner, 2026-11-30, ask 29: the
-    /// granter keeps no record of a consumer). Dropped the release after.
-    async fn record_use(&self, consumer: &str, bound: &BoundParams) -> Value {
+    /// granter keeps no record of a grantee). Dropped the release after.
+    async fn record_use(&self, grantee: &str, bound: &BoundParams) -> Value {
         let text = |k: &str| {
             bound
                 .0
@@ -215,22 +223,26 @@ impl PeerOps {
             .map(|a| a.version)
             .unwrap_or_default();
         json!({
-            "consumer": consumer, "version": text("version"), "ops": ops,
+            "grantee": grantee, "version": text("version"), "ops": ops,
             "release": ordo_plan::artifact::ORDO_RELEASE, "granterVersion": serving,
+            // `grantee` under its name before "consumer" became "grantee"
+            // (owner, 2026-12-12): the grantee this op answers reads only
+            // that. Dropped with the op.
+            "consumer": grantee,
             // The same value under its name before "holder" was retired
-            // (owner, 2026-12-10): the consumer this op answers reads
+            // (owner, 2026-12-10): the grantee this op answers reads
             // only that. Dropped with the op.
             "holderVersion": serving,
         })
     }
 
-    async fn grant(&self, consumer: &str) -> Result<Value, ExecError> {
+    async fn grant(&self, grantee: &str) -> Result<Value, ExecError> {
         let door = self
             .door
             .get()
             .ok_or_else(|| ExecError::internal("the door for other deployments is not wired"))?;
         let (version, grants) = door
-            .grants_for(consumer)
+            .grants_for(grantee)
             .await
             .map_err(|e| ExecError::new(ErrorCode::ServerBusy, e))?;
         let open: BTreeSet<&str> = grants
@@ -252,13 +264,16 @@ impl PeerOps {
         // A platform op a grant names (`std.person.tenants`) is in no
         // program's document.
         ops.extend(
-            crate::consumer_grants::GRANTABLE_PLATFORM_OPS
+            crate::grantee_grants::GRANTABLE_PLATFORM_OPS
                 .iter()
                 .filter(|p| open.contains(*p))
-                .filter_map(|p| crate::consumer_grants::platform_op_shape(p)),
+                .filter_map(|p| crate::grantee_grants::platform_op_shape(p)),
         );
         Ok(json!({
-            "consumer": consumer,
+            "grantee": grantee,
+            // The same under its name before "consumer" became "grantee"
+            // (owner, 2026-12-12), for a grantee on the release before.
+            "consumer": grantee,
             "version": version,
             "release": ordo_plan::artifact::ORDO_RELEASE,
             "grants": grants.iter().map(|g| json!({
@@ -275,7 +290,7 @@ impl PeerOps {
         self.client.get().ok_or_else(|| {
             PeerClientError::Setting {
                 setting: crate::identity_keys::URL_ENV.into(),
-                why: "is unset, or the consumer key could not be derived, so this deployment \
+                why: "is unset, or the grantee key could not be derived, so this deployment \
                       has no client for another deployment's door"
                     .into(),
             }
@@ -292,6 +307,10 @@ impl PeerOps {
             .map_err(|e| e.to_exec_error())?;
         Ok(json!({
             "handle": client.handle(),
+            "granteeKey": done.public,
+            "previousGranteeKey": done.replaced,
+            // The names before "consumer" became "grantee" (owner,
+            // 2026-12-12), for an `ordo` command line on the release before.
             "consumerKey": done.public,
             "previousConsumerKey": done.replaced,
             "version": client.key_version(),
@@ -308,6 +327,8 @@ impl PeerOps {
             .map_err(|e| e.to_exec_error())?;
         Ok(json!({
             "handle": client.handle(),
+            "granteeKey": done.public,
+            "previousGranteeKey": done.previous,
             "consumerKey": done.public,
             "previousConsumerKey": done.previous,
             "version": done.version,
@@ -320,6 +341,7 @@ impl PeerOps {
         let state = client.key_state().await.map_err(|e| e.to_exec_error())?;
         Ok(json!({
             "handle": client.handle(),
+            "granteeKey": state.public,
             "consumerKey": state.public,
             "version": state.version,
             "registered": state.registered,

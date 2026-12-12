@@ -1995,3 +1995,4 @@
 {"seq": 1997, "item": "federation-service-calls-past-own-space", "ask": 2, "at": "2026-12-11", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 1998, "item": "federation-service-calls-past-own-space", "ask": 6, "at": "2026-12-11", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 1999, "item": "evolution-3-refusals-still-in-place", "ask": 2, "at": "2026-12-11", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 2000, "item": "federation-ordo-deployments-share-data-through", "ask": 0, "at": "2026-12-12", "status": "decided", "text": "grantee it pairs", "source": "record", "read": true}

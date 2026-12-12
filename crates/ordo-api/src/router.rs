@@ -1898,7 +1898,7 @@ pub(crate) fn check_access(
             AccessDecision::Deny => {
                 match state.access.peer_refused(token, space, &op.name) {
                     // Another deployment's call the granter refused by name: which
-                    // consumer, which op, the grant line to add (G3).
+                    // grantee, which op, the grant line to add (G3).
                     Some(why) => Err(ApiError::new(ErrorCode::AccessDenied, why).with_op(&op.name)),
                     None => match state.access.not_ready(token, space) {
                         // The person's own tenant, still being set up: a retryable

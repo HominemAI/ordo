@@ -1,6 +1,6 @@
-// The harness `peer_consumer.rs` and `peer_direct.rs` share: a real
+// The harness `peer_grantee.rs` and `peer_direct.rs` share: a real
 // identity service, the granter `notes` on a loopback door, and the
-// consumer `viewer`. Included with `include!`, so each file keeps its
+// grantee `viewer`. Included with `include!`, so each file keeps its
 // own items.
 
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::apply_op::DeploymentOps;
 use ordo_host::auth::AuthState;
-use ordo_host::consumer_grants as cg;
+use ordo_host::grantee_grants as cg;
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
 use ordo_host::metrics::Metrics;
@@ -48,7 +48,7 @@ include!("sign_in.rs");
 
 /// When the service's clock starts: the wall clock at the first call, so a
 /// command that reads the real time (`ordo apply --direct`) agrees with the
-/// service, the granter and the consumer.
+/// service, the granter and the grantee.
 fn now0() -> u64 {
     static T: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
@@ -63,7 +63,7 @@ const HOST: Actor<'static> = Actor {
     id: "unix:test",
     client: "host",
 };
-/// The consumer's own space.
+/// The grantee's own space.
 const HOME: &str = "home";
 
 /// The granter's program: the conformance fixture, one entity and its ops,
@@ -102,8 +102,8 @@ grant note_viewer as itself {
 }
 "#;
 
-/// The consumer's program at `version`, calling `ops` of `notes`.
-fn consumer_source(version: &str, ops: &[&str]) -> String {
+/// The grantee's program at `version`, calling `ops` of `notes`.
+fn grantee_source(version: &str, ops: &[&str]) -> String {
     format!(
         "domain viewer @ {version}\n\nentity bookmark {{\n  title: text\n}}\n\n\
          op bookmarks unbounded =\n  bookmark[title]\n\npeer notes {{\n{}\n}}\n",
@@ -115,7 +115,7 @@ fn consumer_source(version: &str, ops: &[&str]) -> String {
 }
 
 fn key_of(handle: &str) -> SigningKey {
-    peer_token::consumer_key(&MASTER, handle)
+    peer_token::grantee_key(&MASTER, handle)
 }
 
 // ───────────────────────── the identity service ─────────────────────────
@@ -124,7 +124,7 @@ struct Ids {
     svc: Service,
     issuer: String,
     url: String,
-    /// The one clock of the service, the granter and the consumer.
+    /// The one clock of the service, the granter and the grantee.
     clock: Clock,
 }
 
@@ -134,7 +134,7 @@ fn callback(issuer: &str, handle: &str) -> String {
 
 impl Ids {
     /// A service with `notes`, `viewer` and `stranger` registered, open.
-    /// `stranger` has a consumer key; `viewer` registers its own.
+    /// `stranger` has a grantee key; `viewer` registers its own.
     async fn start(name: &str) -> Ids {
         let c = PoolConfig::from_env();
         let db = format!("ordo_peerc_ids_{name}");
@@ -179,7 +179,7 @@ impl Ids {
                     client_origins: vec![issuer.clone()],
                     return_urls: vec![callback(&issuer, handle)],
                     sign_up: SignUp::Open,
-                    consumer_key: (handle == "stranger")
+                    grantee_key: (handle == "stranger")
                         .then(|| peer_token::public_text(&key_of(handle).verifying_key())),
                 },
             )
@@ -417,7 +417,7 @@ impl Granter {
         let auth = Arc::new(AuthState::new(
             ProviderRegistry::new(),
             Directory::with_store(Provisioning::AutoOnboard, store),
-            TokenKey::from_secret(b"peer-consumer-granter"),
+            TokenKey::from_secret(b"peer-grantee-granter"),
         ));
         let principal = {
             let mut dir = auth.lock_directory();
@@ -478,7 +478,7 @@ impl Granter {
         let door = Arc::new(
             IdentityAccess::new(
                 engine,
-                TokenKey::from_secret(b"peer-consumer-granter"),
+                TokenKey::from_secret(b"peer-grantee-granter"),
                 Box::new(now0),
                 Arc::new(Metrics::new()),
             )
@@ -529,7 +529,7 @@ impl Granter {
             bus: bus.clone(),
             replay: Arc::new(MemoryReplayCache::new()),
             attest: Arc::new(ordo_api::attest::NoAttestation),
-            page_key: PageKey::from_secret(b"peer-consumer"),
+            page_key: PageKey::from_secret(b"peer-grantee"),
             sync: Default::default(),
             // An open stream asks the door again each second, as it does
             // each ORDO_LIVE_RECHECK_SECS: how a change of the serving
@@ -593,14 +593,14 @@ fn granter_vars(ids: &Ids) -> HashMap<String, String> {
         ("ORDO_AUTH_IDS_ISSUER".into(), ids.issuer.clone()),
         ("ORDO_IDENTITY_ORIGIN".into(), ids.issuer.clone()),
         ("ORDO_IDENTITY_DEPLOYMENT".into(), "notes".into()),
-        ("ORDO_CONSUMER_NOTE_VIEWER_CLIENT".into(), "viewer".into()),
+        ("ORDO_GRANTEE_NOTE_VIEWER_CLIENT".into(), "viewer".into()),
     ])
 }
 
-// ─────────────────────────────── the consumer ───────────────────────────────
+// ─────────────────────────────── the grantee ───────────────────────────────
 
-/// The settings a consumer node reads.
-fn consumer_vars(ids: &Ids, granter: &Granter, handle: &str) -> HashMap<String, String> {
+/// The settings a grantee node reads.
+fn grantee_vars(ids: &Ids, granter: &Granter, handle: &str) -> HashMap<String, String> {
     HashMap::from([
         ("ORDO_IDENTITY_URL".into(), ids.url.clone()),
         ("ORDO_IDENTITY_ORIGIN".into(), ids.issuer.clone()),
@@ -612,14 +612,14 @@ fn consumer_vars(ids: &Ids, granter: &Granter, handle: &str) -> HashMap<String, 
     ])
 }
 
-/// The consumer key of label version `version`: the first is `key_of`.
+/// The grantee key of label version `version`: the first is `key_of`.
 fn key_version_of(handle: &str, version: u32) -> SigningKey {
     let mut seed = MASTER;
     seed[0] = seed[0].wrapping_add(version as u8 - 1);
-    peer_token::consumer_key(&seed, handle)
+    peer_token::grantee_key(&seed, handle)
 }
 
-/// One node of the consumer: a client that keeps its key's version in
+/// One node of the grantee: a client that keeps its key's version in
 /// `pool`, as the runtime wires it. Several nodes over one pool are
 /// several nodes of one deployment.
 async fn node(
@@ -629,7 +629,7 @@ async fn node(
     pool: &Pool,
     now: &Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> Arc<PeerClient> {
-    let vars = consumer_vars(ids, granter, handle);
+    let vars = grantee_vars(ids, granter, handle);
     let client = Arc::new(PeerClient::new(
         key_of(handle),
         Arc::new(move |k: &str| vars.get(k).cloned()),
@@ -646,17 +646,17 @@ async fn node(
     client
 }
 
-struct Consumer {
+struct Grantee {
     apply: Arc<DeploymentOps>,
     peer: Arc<PeerOps>,
     client: Arc<PeerClient>,
     pool: Pool,
 }
 
-impl Consumer {
+impl Grantee {
     /// The deployment `handle` over its own database, its client reaching
     /// the granter at `granter` through `ids`.
-    async fn start(name: &str, handle: &str, ids: &Ids, granter: &Granter) -> Consumer {
+    async fn start(name: &str, handle: &str, ids: &Ids, granter: &Granter) -> Grantee {
         let pg = Pg::scoped(&format!("ordo_peerc_{handle}_{name}"));
         let pool = Pool::connect(PoolConfig {
             db: pg.db.clone(),
@@ -680,7 +680,7 @@ impl Consumer {
         let apply = DeploymentOps::new(pool.clone(), Arc::new(SinglePool::new(pool.clone())), HOME);
         let peer = PeerOps::new(pool.clone(), HOME, now);
         let _ = peer.client.set(client.clone());
-        Consumer {
+        Grantee {
             apply,
             peer,
             client,
@@ -703,16 +703,16 @@ impl Consumer {
     }
 }
 
-async fn stage(name: &str) -> (Ids, Granter, Consumer, String) {
+async fn stage(name: &str) -> (Ids, Granter, Grantee, String) {
     let ids = Ids::start(name).await;
     let (cookie, ada) = ids.sign_up("viewer", "Ada", 81).await;
     let granter = Granter::start(name, &ids, &ada).await;
-    let viewer = Consumer::start(name, "viewer", &ids, &granter).await;
+    let viewer = Grantee::start(name, "viewer", &ids, &granter).await;
     (ids, granter, viewer, cookie)
 }
 
 /// Register `viewer`'s key through its own door op, with its admin's token.
-async fn register(ids: &Ids, viewer: &Consumer) {
+async fn register(ids: &Ids, viewer: &Grantee) {
     let token = ids.admin_token("viewer").await;
     let b = BoundParams(json!({ "token": token }).as_object().unwrap().clone());
     let out = viewer
@@ -722,7 +722,7 @@ async fn register(ids: &Ids, viewer: &Consumer) {
         .expect("registered");
     assert_eq!(out.rows[0]["handle"], "viewer");
     assert_eq!(
-        out.rows[0]["consumerKey"],
+        out.rows[0]["granteeKey"],
         peer_token::public_text(&key_of("viewer").verifying_key())
     );
 }

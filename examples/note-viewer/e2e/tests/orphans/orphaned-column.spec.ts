@@ -81,7 +81,7 @@ test('notes stops declaring `tags`: each list the viewer reads is refused by nam
     expect(applied).toContain('0.3.3');
     expect(applied).toContain('orphaned    `notes.tags`');
     // The granter's plan names, from its own grants, the op it no longer grants the viewer.
-    expect(applied).toContain('publicNotes, granted to note_viewer (consumer `viewer`)');
+    expect(applied).toContain('publicNotes, granted to note_viewer (grantee `viewer`)');
 
     await expect(async () => {
       await viewer.reload();

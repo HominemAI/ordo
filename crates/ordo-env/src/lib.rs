@@ -225,6 +225,53 @@ pub fn switch_on(name: &str, default: bool) -> bool {
     switch(name, default).unwrap_or(default)
 }
 
+/// A setting given under both its name and the name it had before, with
+/// different values. Names both, so the deployment owner unsets the old.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamedBoth {
+    pub new: String,
+    pub old: String,
+}
+
+impl fmt::Display for RenamedBoth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{new} and {old} are both set, to different values; {old} is the earlier name of \
+             {new}. Unset {old}",
+            new = self.new,
+            old = self.old
+        )
+    }
+}
+
+impl std::error::Error for RenamedBoth {}
+
+/// The one reading of a renamed setting: `new`, else `old` when `new` is
+/// unset, trimmed, with empty taken as unset. Both set to the same value is
+/// that value; to different values is refused, naming both. An environment
+/// written before the rename keeps working after it (owner, 2026-12-12:
+/// "consumer" became "grantee" in `ORDO_*CONSUMER*`).
+pub fn renamed(
+    new: &str,
+    old: &str,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>, RenamedBoth> {
+    let read = |k: &str| {
+        var(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    match (read(new), read(old)) {
+        (Some(n), Some(o)) if n != o => Err(RenamedBoth {
+            new: new.to_string(),
+            old: old.to_string(),
+        }),
+        (Some(v), _) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -307,6 +354,43 @@ mod tests {
         let e = run(&[("ORDO_X_KEY_FILE", "/s/k"), ("ORDO_X_KEY", "v")], &[]).unwrap_err();
         assert!(
             e.to_string().contains("ORDO_X_KEY and ORDO_X_KEY_FILE"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_renamed_setting_reads_the_old_name_and_refuses_two_different_values() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let new_only = env(&[("ORDO_NEW", "a")]);
+        assert_eq!(
+            renamed("ORDO_NEW", "ORDO_OLD", &new_only),
+            Ok(Some("a".into()))
+        );
+        let old_only = env(&[("ORDO_OLD", " b ")]);
+        assert_eq!(
+            renamed("ORDO_NEW", "ORDO_OLD", &old_only),
+            Ok(Some("b".into()))
+        );
+        let same = env(&[("ORDO_NEW", "c"), ("ORDO_OLD", "c")]);
+        assert_eq!(renamed("ORDO_NEW", "ORDO_OLD", &same), Ok(Some("c".into())));
+        let empty_new = env(&[("ORDO_NEW", ""), ("ORDO_OLD", "d")]);
+        assert_eq!(
+            renamed("ORDO_NEW", "ORDO_OLD", &empty_new),
+            Ok(Some("d".into()))
+        );
+        let none = env(&[]);
+        assert_eq!(renamed("ORDO_NEW", "ORDO_OLD", &none), Ok(None));
+        let both = env(&[("ORDO_NEW", "e"), ("ORDO_OLD", "f")]);
+        let e = renamed("ORDO_NEW", "ORDO_OLD", &both).unwrap_err();
+        assert!(
+            e.to_string().contains("ORDO_NEW and ORDO_OLD are both set"),
             "{e}"
         );
     }

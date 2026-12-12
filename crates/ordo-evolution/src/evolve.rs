@@ -603,7 +603,7 @@ impl ReaderNotice {
     pub fn line(&self) -> String {
         format!(
             "`{}` opens `{}` to another deployment{}: {}. A read through this door that \
-             names the old shape is refused once this version serves it; the consumer \
+             names the old shape is refused once this version serves it; the grantee \
              changes its `external` first.",
             self.grant,
             self.table,
@@ -1838,8 +1838,8 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
 
 /// F1: each grant that opens a table the step retypes, renames, seals or
 /// removes a field of, or removes whole. The granter cannot see the
-/// consumer's file, so every grant that opens the table is listed, whether
-/// or not its consumer maps the field.
+/// grantee's file, so every grant that opens the table is listed, whether
+/// or not its grantee maps the field.
 fn reader_notices(x: &Program, y: &Program, changes: &[Change]) -> Vec<ReaderNotice> {
     let mut read = ordo_schema::grant_reach::tables_read(&x.schema);
     for (g, t) in ordo_schema::grant_reach::tables_read(&y.schema) {

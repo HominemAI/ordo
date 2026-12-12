@@ -1,18 +1,18 @@
-//! The consumer's one client to another Ordo deployment's door
+//! The grantee's one client to another Ordo deployment's door
 //! (`plan-federation-grants.md` 4, 5 and 7, step G4).
 //!
-//! This deployment is the **consumer**; the deployment it calls is the
+//! This deployment is the **grantee**; the deployment it calls is the
 //! **granter**. Every call to a granter, and every request to the identity
 //! service that makes one possible, goes through [`PeerClient`] and fails as
 //! one [`PeerClientError`] (AGENTS.md rule 9).
 //!
 //! # What it does
 //!
-//! - Holds the **consumer key**, derived from the deployment's master key
-//!   ([`consumer_key_from_custody`]), so no person makes or copies a key.
+//! - Holds the **grantee key**, derived from the deployment's master key
+//!   ([`grantee_key_from_custody`]), so no person makes or copies a key.
 //!   Only its public half leaves: [`PeerClient::register_key`] registers it
 //!   at the identity service with a token for this deployment's own admin
-//!   (`POST /deployments/{handle}/consumer-key`, step G2), the first time
+//!   (`POST /deployments/{handle}/grantee-key`, step G2), the first time
 //!   only. [`PeerClient::rotate_key`] and [`PeerClient::follow_index_key`]
 //!   replace it with a statement signed by the key registered now, with
 //!   no token (G9).
@@ -88,7 +88,7 @@ pub const DEFAULT_MAX_ANSWER_BYTES: u64 = 4 * 1024 * 1024;
 pub const ASSERTION_SECS_ENV: &str = "ORDO_PEER_ASSERTION_SECS";
 /// [`ASSERTION_SECS_ENV`]'s default.
 pub const DEFAULT_ASSERTION_SECS: u64 = 60;
-/// How often, at most, a node looks at the stored consumer key version to
+/// How often, at most, a node looks at the stored grantee key version to
 /// take up a rotation another node made: `ORDO_PEER_KEY_SYNC_SECS`.
 pub const KEY_SYNC_SECS_ENV: &str = "ORDO_PEER_KEY_SYNC_SECS";
 /// [`KEY_SYNC_SECS_ENV`]'s default.
@@ -218,16 +218,16 @@ pub fn space_env(peer: &str) -> String {
     format!("ORDO_PEER_{}_SPACE", peer.to_ascii_uppercase())
 }
 
-/// The consumer key from the deployment's custody: a seed the key provider
+/// The grantee key from the deployment's custody: a seed the key provider
 /// computes under its own key material, never returned, then
-/// [`peer_token::consumer_key`] over it. Every node holding the deployment
+/// [`peer_token::grantee_key`] over it. Every node holding the deployment
 /// derives the same key, and no person sees it.
-pub fn consumer_key_from_custody(
+pub fn grantee_key_from_custody(
     keys: &dyn ordo_crypto::KeyProvider,
     home: &str,
     handle: &str,
 ) -> Result<SigningKey, ordo_crypto::KeyError> {
-    consumer_key_version(keys, home, handle, 1)
+    grantee_key_version(keys, home, handle, 1)
 }
 
 /// The deployment's one client, built as the boot builds it and as `ordo
@@ -243,7 +243,7 @@ pub struct ForDeployment {
 /// The client of the deployment whose home space is `home`: its handle
 /// from [`DEPLOYMENT_ENV`] through `var` (default
 /// [`DEFAULT_DEPLOYMENT`]), its key derived from `keys`
-/// ([`consumer_key_from_custody`]), and the key's version kept in the
+/// ([`grantee_key_from_custody`]), and the key's version kept in the
 /// control database `control` ([`crate::peer_key::KeyStore`]), so a
 /// rotation lasts across restarts and reaches every node.
 pub async fn for_deployment(
@@ -257,21 +257,21 @@ pub async fn for_deployment(
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| DEFAULT_DEPLOYMENT.to_string());
-    let key = consumer_key_from_custody(keys.as_ref(), home, &handle)?;
+    let key = grantee_key_from_custody(keys.as_ref(), home, &handle)?;
     let client = Arc::new(PeerClient::new(key, var, now));
     let home = home.to_string();
     let derive: Derive = Arc::new(move |version| {
-        consumer_key_version(keys.as_ref(), &home, &handle, version).map_err(|e| e.to_string())
+        grantee_key_version(keys.as_ref(), &home, &handle, version).map_err(|e| e.to_string())
     });
     let store = Arc::new(crate::peer_key::KeyStore::new(control));
     let warning = client.with_custody(store, derive).await.err();
     Ok(ForDeployment { client, warning })
 }
 
-/// The consumer key of label version `version` (`v1`, `v2`, ...): a
+/// The grantee key of label version `version` (`v1`, `v2`, ...): a
 /// rotation bumps the version and needs no new index key
 /// ([`crate::peer_key`]).
-pub fn consumer_key_version(
+pub fn grantee_key_version(
     keys: &dyn ordo_crypto::KeyProvider,
     home: &str,
     handle: &str,
@@ -279,11 +279,14 @@ pub fn consumer_key_version(
 ) -> Result<SigningKey, ordo_crypto::KeyError> {
     let seed = keys.blind_index(
         &ordo_crypto::SpaceId(home.to_string()),
+        // The derivation label keeps the earlier word "consumer" (renamed
+        // "grantee" 2026-12-12): it is an input to the key, so a new label
+        // would derive a key the identity service has never registered.
         "$consumerkey",
         &crate::peer_key::label(version),
         ordo_crypto::BlindValue::Text(handle),
     )?;
-    Ok(peer_token::consumer_key(&seed, handle))
+    Ok(peer_token::grantee_key(&seed, handle))
 }
 
 // ── the one error ─────────────────────────────────────────────────────────
@@ -311,7 +314,7 @@ pub enum PeerClientError {
     /// in time, or answered 5xx.
     Unreachable { what: String, cause: String },
     /// The identity service did not take this deployment's client
-    /// assertion: no consumer key registered for it, or another one.
+    /// assertion: no grantee key registered for it, or another one.
     KeyNotRegistered { handle: String, message: String },
     /// The identity service refused the token asked for: an audience that
     /// is not a registered deployment, a person's token it does not take.
@@ -328,7 +331,7 @@ pub enum PeerClientError {
     /// The identity service refused to register the key: the token is not
     /// this deployment's admin's, or holds no fresh touch.
     RegistrationRefused { status: u16, message: String },
-    /// The identity service holds a consumer key this deployment no longer
+    /// The identity service holds a grantee key this deployment no longer
     /// derives (the home space's index key changed and the old key did not
     /// sign the new one), and a deployment's token does not replace a held
     /// key. `held` is the service's key, `public` the one derived now.
@@ -394,10 +397,10 @@ impl fmt::Display for PeerClientError {
             }
             PeerClientError::KeyNotRegistered { handle, message } => write!(
                 f,
-                "the identity service did not take this deployment's consumer key ({message}). \
+                "the identity service did not take this deployment's grantee key ({message}). \
                  Fix: register it once with `std.peer.registerKey`, giving a token for an \
                  admin of `{handle}`, or have the service's admin run `ordo-identity-service \
-                 deployment consumer-key {handle} <key>`, where `ordo peers key` prints \
+                 deployment grantee-key {handle} <key>`, where `ordo peers key` prints \
                  `<key>` (`ordo peers key --direct` when no host is up)"
             ),
             PeerClientError::TokenRefused { code, message } => {
@@ -418,7 +421,7 @@ impl fmt::Display for PeerClientError {
             ),
             PeerClientError::RegistrationRefused { status, message } => write!(
                 f,
-                "the identity service did not register the consumer key ({status}): {message}. \
+                "the identity service did not register the grantee key ({status}): {message}. \
                  Fix: what the service names; the first registration takes a token for an \
                  admin of this deployment, signed in a moment ago"
             ),
@@ -428,18 +431,18 @@ impl fmt::Display for PeerClientError {
                 public,
             } => write!(
                 f,
-                "the identity service holds consumer key {held} for `{handle}`, which this \
+                "the identity service holds grantee key {held} for `{handle}`, which this \
                  deployment no longer derives: the home space's index key changed and the old \
                  key did not sign the new one, and a token for `{handle}` does not replace a \
                  held key. Fix: an admin of the identity service's own deployment replaces it \
-                 (`ordo-identity-service deployment consumer-key {handle} {public}`). The \
+                 (`ordo-identity-service deployment grantee-key {handle} {public}`). The \
                  command that rotates the index key signs the new key with the old one, so \
                  this is not needed after it"
             ),
             PeerClientError::Answer { what, why } => write!(f, "{what} answered {why}"),
             PeerClientError::Custody(why) => write!(
                 f,
-                "the consumer key could not be derived from this deployment's custody: {why}"
+                "the grantee key could not be derived from this deployment's custody: {why}"
             ),
         }
     }
@@ -535,14 +538,14 @@ fn loopback(host: &str) -> bool {
 /// Who a call speaks for.
 #[derive(Debug, Clone, Copy)]
 pub enum Acting<'a> {
-    /// The consumer alone: the granter needs a grant marked `as itself`.
+    /// The grantee alone: the granter needs a grant marked `as itself`.
     AsItself,
     /// A person, by the ID token the identity service issued this
     /// deployment for them: the granter applies its own rules for them.
     OnBehalf { id_token: &'a str },
     /// A person, by their id at the identity service (`sub`), on the
     /// strength of this deployment's own session for them: a session
-    /// statement signed with the consumer key (step G5). It holds as long
+    /// statement signed with the grantee key (step G5). It holds as long
     /// as the person is a member here, past their ID token's 10 minutes.
     ForPerson { subject: &'a str },
 }
@@ -653,7 +656,7 @@ impl PeerClient {
         self.service.as_ref().ok().map(|s| s.handle.as_str())
     }
 
-    /// The consumer key's public half, as the service registers it.
+    /// The grantee key's public half, as the service registers it.
     pub fn public_key(&self) -> String {
         peer_token::public_text(&self.signing_key().verifying_key())
     }
@@ -801,7 +804,7 @@ impl PeerClient {
 
     // ── the identity service ──────────────────────────────────────────────
 
-    /// Register this deployment's consumer key at the identity service,
+    /// Register this deployment's grantee key at the identity service,
     /// with `admin_token`: a token for an admin of this deployment, which
     /// the service takes for its own registration (step G2). Registering
     /// the key the service already holds changes nothing there. What it was
@@ -832,8 +835,11 @@ impl PeerClient {
                 });
             }
         }
-        self.post_key(Some(admin_token), json!({ "consumerKey": public }))
-            .await?;
+        self.post_key(
+            Some(admin_token),
+            json!({ "granteeKey": public, "consumerKey": public }),
+        )
+        .await?;
         self.keep_registered(&public).await?;
         Ok(Registered {
             public,
@@ -841,12 +847,12 @@ impl PeerClient {
         })
     }
 
-    /// Move to `next`, the consumer key the home space's new index key
+    /// Move to `next`, the grantee key the home space's new index key
     /// derives at the same version: called by the command that rotates the
     /// index key, which holds both, before this node's key is swapped. The
     /// key this node signs with now signs the new one in, so no token is
     /// needed, and the old one stays accepted for the overlap
-    /// (`ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`), so peer calls hold.
+    /// (`ORDO_IDENTITY_GRANTEE_KEY_OVERLAP_SECS`), so peer calls hold.
     pub async fn follow_index_key(&self, next: SigningKey) -> Result<Registered, PeerClientError> {
         self.sync_key_now().await?;
         let replaced = self.public_key();
@@ -861,7 +867,7 @@ impl PeerClient {
         })
     }
 
-    /// Rotate the consumer key: bump its label version, register the new
+    /// Rotate the grantee key: bump its label version, register the new
     /// public key with a statement signed by the key registered now, and
     /// keep the old one accepted for `overlap_secs` (the service's default
     /// with `None`, never more than its setting). No token: a stolen one
@@ -870,7 +876,7 @@ impl PeerClient {
     pub async fn rotate_key(&self, overlap_secs: Option<u64>) -> Result<Rotated, PeerClientError> {
         let Some(c) = self.custody.get() else {
             return Err(PeerClientError::Custody(
-                "this node keeps no record of the consumer key's version, so it cannot rotate it"
+                "this node keeps no record of the grantee key's version, so it cannot rotate it"
                     .into(),
             ));
         };
@@ -939,13 +945,18 @@ impl PeerClient {
         );
         self.post_key(
             None,
-            json!({ "rotation": statement, "consumerKey": public }),
+            // `consumerKey` beside it: the name an identity service on
+            // the release before "consumer" became "grantee" reads.
+            json!({ "rotation": statement, "granteeKey": public, "consumerKey": public }),
         )
         .await
     }
 
     async fn post_key(&self, bearer: Option<&str>, body: Value) -> Result<Value, PeerClientError> {
         let s = self.service()?;
+        // The path every identity service release serves, the ones before
+        // "consumer" became "grantee" (owner, 2026-12-12) included; this
+        // release serves `/grantee-key` beside it.
         let path = format!("{}/deployments/{}/consumer-key", s.url.prefix, s.handle);
         let mut headers = vec![("content-type".into(), "application/json".into())];
         if let Some(t) = bearer {
@@ -1395,13 +1406,13 @@ pub enum Ended {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GranterGrant {
     /// The calling deployment, as the granter names it.
-    pub consumer: String,
+    pub grantee: String,
     /// The version the granter serves.
     pub version: Option<String>,
     /// The Ordo release the granter runs.
     pub release: Option<String>,
-    /// Each grant that covers the consumer.
-    pub grants: Vec<crate::consumer_grants::Expanded>,
+    /// Each grant that covers the grantee.
+    pub grants: Vec<crate::grantee_grants::Expanded>,
     /// Each granted op's shape: `op`, `kind` (`read` or `write`) and
     /// `params`, as the granter's compiled program states them.
     pub ops: Vec<Value>,
@@ -1433,7 +1444,7 @@ impl GranterGrant {
             .ok_or("no `grants` list")?
             .iter()
             .map(|g| {
-                Some(crate::consumer_grants::Expanded {
+                Some(crate::grantee_grants::Expanded {
                     name: g["name"].as_str()?.to_string(),
                     provider: g["provider"].as_bool()?,
                     as_itself: g["asItself"].as_bool()?,
@@ -1447,7 +1458,12 @@ impl GranterGrant {
             .collect::<Option<Vec<_>>>()
             .ok_or("a grant without its name, kind or ops")?;
         Ok(GranterGrant {
-            consumer: row["consumer"].as_str().unwrap_or_default().to_string(),
+            // `consumer`, its name before "consumer" became "grantee", from a
+            // granter on the release before.
+            grantee: peer_token::renamed_field(row, "grantee", "consumer")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             version: row["version"].as_str().map(str::to_string),
             release: row["release"].as_str().map(str::to_string),
             grants,
@@ -1460,7 +1476,7 @@ impl GranterGrant {
     /// granter's words.
     pub fn refused(e: &PeerClientError) -> GranterGrant {
         GranterGrant {
-            consumer: String::new(),
+            grantee: String::new(),
             version: None,
             release: None,
             grants: Vec::new(),
@@ -1469,7 +1485,7 @@ impl GranterGrant {
         }
     }
 
-    /// Every op some grant opens to the consumer.
+    /// Every op some grant opens to the grantee.
     pub fn granted(&self) -> std::collections::BTreeSet<&str> {
         self.grants
             .iter()
@@ -1478,7 +1494,7 @@ impl GranterGrant {
     }
 
     /// The grants that open `op`.
-    pub fn grants_of(&self, op: &str) -> Vec<&crate::consumer_grants::Expanded> {
+    pub fn grants_of(&self, op: &str) -> Vec<&crate::grantee_grants::Expanded> {
         self.grants
             .iter()
             .filter(|g| g.ops.iter().any(|o| o == op))
@@ -1505,7 +1521,7 @@ impl GranterGrant {
 /// of seconds from 1 is a setting error naming it.
 fn store_error(e: ordo_exec::PoolError) -> PeerClientError {
     PeerClientError::Unreachable {
-        what: "the control database, which keeps the consumer key's version".into(),
+        what: "the control database, which keeps the grantee key's version".into(),
         cause: e.to_string(),
     }
 }
@@ -1734,7 +1750,7 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         PeerClient::new(
-            peer_token::consumer_key(&[1; 32], "viewer"),
+            peer_token::grantee_key(&[1; 32], "viewer"),
             Arc::new(move |k: &str| map.get(k).cloned()),
             Arc::new(|| 0),
         )

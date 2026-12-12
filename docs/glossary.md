@@ -253,20 +253,21 @@ access is granted by writing the derived link entity,
 gated at the highest level. Owned by: `definition-language.md` §8 (Access model)
 and §9 (the IaC boundary).
 
-## federation, granter, consumer, peer, grant block
+## federation, granter, grantee, peer, grant block
 
 Federation is how separate deployments use each other's data. They do not
 share a database. The granter declares what another deployment may call,
-and the consumer calls it through the granter's door.
+and the grantee calls it through the granter's door.
 
 The **granter** is the deployment whose file has the `grant` block; it has
 the data and checks every call. A `grant <name> { … }` block lists the ops
-one consumer may call, as itself or on behalf of a signed-in person. The
+one grantee may call, as itself or on behalf of a signed-in person. The
 granter applies its own access rules for that person
 (`plan-federation-grants.md` §3).
 
-The **consumer** is the deployment that calls. In its file, a
-`peer <name> { … }` block lists the granter's ops it uses. The name is the
+The **grantee** is the deployment that calls. "Consumer" was its earlier
+name (renamed 2026-12-12). In its file, a `peer <name> { … }` block lists
+the granter's ops it uses. The name is the
 **peer**, and the address is a setting (`ORDO_PEER_<NAME>_URL`), never the
 file. The apply checks each op against the granter's grant. A call is made
 in the default space of the granter deployment (`ORDO_PEER_<NAME>_SPACE`)

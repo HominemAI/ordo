@@ -552,7 +552,7 @@ export function Deploys(props: { onSignedOut: () => void }) {
  * The deployments linked to this one (owner, 2026-11-30, ask 30): each
  * granter it calls, with the version it serves and what that breaks here,
  * and each grant the active version gives. A granter keeps nothing about a
- * consumer, so a consumer is shown by its grant.
+ * grantee, so a grantee is shown by its grant.
  */
 function Linked(props: { granters: LinkedGranter[]; grants: LinkedGrant[] }) {
   return (
@@ -589,9 +589,9 @@ function Linked(props: { granters: LinkedGranter[]; grants: LinkedGrant[] }) {
               <span className="muted small">
                 {g.provider
                   ? 'every deployment it vouches for'
-                  : g.consumer
-                    ? `consumer ${g.consumer}`
-                    : 'no consumer tied to it'}
+                  : g.grantee
+                    ? `grantee ${g.grantee}`
+                    : 'no grantee tied to it'}
               </span>
               <div className="small mono">{g.ops.join(', ')}</div>
             </li>

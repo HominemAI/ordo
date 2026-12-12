@@ -191,7 +191,7 @@ The example is notes v2, in `examples/notes-v2/`.
 
 Notes v2 opens 2 of its ops to the second example app with `grant
 note_viewer as itself { … }` (`examples/note-viewer/README.md`). With no
-note_viewer, leave it: the plan warns that `ORDO_CONSUMER_NOTE_VIEWER_CLIENT`
+note_viewer, leave it: the plan warns that `ORDO_GRANTEE_NOTE_VIEWER_CLIENT`
 is unset, and the door refuses every call that grant would cover.
 
 1. Open **Deploys** in the console.

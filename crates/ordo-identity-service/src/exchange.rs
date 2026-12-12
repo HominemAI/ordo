@@ -1,38 +1,38 @@
 //! Tokens for one Ordo deployment to call another
 //! (`plan-federation-grants.md` 5 and 7, step G2).
 //!
-//! The **consumer** calls the **granter**'s door. Both are deployments
+//! The **grantee** calls the **granter**'s door. Both are deployments
 //! registered here. The token endpoint, `POST /oidc/token`, serves 2 more
 //! grants beside `authorization_code`:
 //!
-//! | `grant_type` | What the consumer gets |
+//! | `grant_type` | What the grantee gets |
 //! |---|---|
-//! | `urn:ietf:params:oauth:grant-type:token-exchange` (RFC 8693) | on behalf of a person: `sub` the person, `act.sub` the consumer, `typ` `ordo-peer+jwt` |
-//! | `client_credentials` | as itself: `sub` the consumer, `kind` `client`, `typ` `ordo-client+jwt` |
+//! | `urn:ietf:params:oauth:grant-type:token-exchange` (RFC 8693) | on behalf of a person: `sub` the person, `act.sub` the grantee, `typ` `ordo-peer+jwt` |
+//! | `client_credentials` | as itself: `sub` the grantee, `kind` `client`, `typ` `ordo-client+jwt` |
 //!
-//! Both carry `aud` `ordo-peer:<granter>`, `client_id` the consumer, `chain`
-//! (the consumer's `ordo_chain` with the consumer added last), `iss`
+//! Both carry `aud` `ordo-peer:<granter>`, `client_id` the grantee, `chain`
+//! (the grantee's `ordo_chain` with the grantee added last), `iss`
 //! the OIDC issuer, a fresh `jti`, and live
 //! `ORDO_IDENTITY_PEER_TOKEN_SECS`. A token on behalf of a person never
 //! outlives the person's own token it was exchanged for. The granter decides
 //! what either may do (G3); this service only says who is calling.
 //!
-//! # How the consumer proves itself
+//! # How the grantee proves itself
 //!
 //! With a client assertion (RFC 7523, `private_key_jwt`):
 //! `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`
 //! and `client_assertion`, an EdDSA JWT whose `iss` and `sub` are its
 //! handle, whose `aud` is this token endpoint or the issuer, with a `jti`
 //! and an `exp` at most `ORDO_IDENTITY_CLIENT_ASSERTION_SECS` from now. It
-//! is checked against the public half of the consumer key registered for
-//! that handle ([`crate::deployments::Registered::consumer_key`]). Each
+//! is checked against the public half of the grantee key registered for
+//! that handle ([`crate::deployments::Registered::grantee_key`]). Each
 //! `jti` works once: its tagged hash is kept until the assertion expires.
 //!
-//! The consumer key is derived from the deployment's master key
-//! (`ordo_identity::peer_token::consumer_key`), so no person makes or
+//! The grantee key is derived from the deployment's master key
+//! (`ordo_identity::peer_token::grantee_key`), so no person makes or
 //! stores a private key. The public half is registered with the
-//! deployment (`consumerKey`, `deployment add --consumer-key`) or later
-//! (`POST /deployments/{handle}/consumer-key`, `deployment consumer-key`).
+//! deployment (`granteeKey`, `deployment add --grantee-key`) or later
+//! (`POST /deployments/{handle}/grantee-key`, `deployment grantee-key`).
 //! A deployment's own token registers its first key only. It replaces the
 //! key with a statement signed by the key registered now
 //! ([`Service::key_rotation`]); the service's own admin replaces a lost one
@@ -40,21 +40,21 @@
 //!
 //! # What is refused
 //!
-//! - No assertion, or one that fails any check above, or a consumer with
+//! - No assertion, or one that fails any check above, or a grantee with
 //!   no key: `invalid_client`, 401. No audit row: nobody has proved who
 //!   they are, so a stranger cannot grow the log.
 //! - An `audience` that is not a live registered deployment, or is the
-//!   consumer itself: `invalid_target`.
+//!   grantee itself: `invalid_target`.
 //! - A subject token that is not an ID token this service issued to the
-//!   presenting consumer, live, for a person still a member of it:
+//!   presenting grantee, live, for a person still a member of it:
 //!   `invalid_grant`. The same for a session statement.
-//! - A person who has not themselves signed in to the consumer since they
+//! - A person who has not themselves signed in to the grantee since they
 //!   became a member of it (owner, 2026-12-09): `invalid_grant`. An admin
-//!   may add anyone to the consumer; only the person's own sign-in, the
-//!   OIDC token step, lets the consumer act for them. A membership ended
+//!   may add anyone to the grantee; only the person's own sign-in, the
+//!   OIDC token step, lets the grantee act for them. A membership ended
 //!   and made again needs a new sign-in.
 //!
-//! Once the consumer has proved itself, each try is an audit row:
+//! Once the grantee has proved itself, each try is an audit row:
 //! `oidc.exchange` on behalf of a person (actor the person, when known),
 //! `oidc.client-token` as itself, `ok` or `refused` with the reason.
 
@@ -79,7 +79,7 @@ use crate::store::dep;
 
 /// The audit action of a token on behalf of a person.
 pub const ACTION_EXCHANGE: &str = "oidc.exchange";
-/// The audit action of a token for a consumer as itself.
+/// The audit action of a token for a grantee as itself.
 pub const ACTION_CLIENT: &str = "oidc.client-token";
 const MAX_JTI: usize = 255;
 
@@ -93,7 +93,7 @@ fn need<'a>(f: &'a HashMap<String, String>, k: &str) -> Result<&'a str, Identity
 }
 
 /// The claims of a JWT, decoded without checking its signature. Used only
-/// to find which consumer's key to check it with.
+/// to find which grantee's key to check it with.
 fn unverified_claims(token: &str) -> Option<Map<String, Value>> {
     let payload = token.split('.').nth(1)?;
     match jose::strict_json(&b64url_decode(payload).ok()?).ok()? {
@@ -128,8 +128,8 @@ impl Service {
         &self,
         f: &HashMap<String, String>,
     ) -> Result<Value, IdentityError> {
-        let consumer = self.consumer(f).await?;
-        let client = consumer.handle.as_str();
+        let grantee = self.grantee(f).await?;
+        let client = grantee.handle.as_str();
         let audience = need(f, "audience")?;
         let subject = need(f, "subject_token")?;
         let session = match get(f, "subject_token_type") {
@@ -138,7 +138,7 @@ impl Service {
             _ => {
                 return Err(IdentityError::BadRequest(format!(
                     "`subject_token_type` must be `{TOKEN_TYPE_ID_TOKEN}`, the person's ID \
-                     token, or `{TOKEN_TYPE_JWT}`, the consumer's own session statement \
+                     token, or `{TOKEN_TYPE_JWT}`, the grantee's own session statement \
                      (`typ` `{TYP_SESSION}`)"
                 )))
             }
@@ -161,7 +161,7 @@ impl Service {
             }
         };
         let checked = if session {
-            self.session_subject(&consumer, subject, now).await?
+            self.session_subject(&grantee, subject, now).await?
         } else {
             self.subject(client, subject, now).await?
         };
@@ -211,13 +211,13 @@ impl Service {
         Ok(issued(token, exp - now))
     }
 
-    /// `grant_type=client_credentials`: the consumer as itself.
+    /// `grant_type=client_credentials`: the grantee as itself.
     pub(crate) async fn client_token(
         &self,
         f: &HashMap<String, String>,
     ) -> Result<Value, IdentityError> {
-        let consumer = self.consumer(f).await?;
-        let client = consumer.handle.as_str();
+        let grantee = self.grantee(f).await?;
+        let client = grantee.handle.as_str();
         let audience = need(f, "audience")?;
         no_extras(f)?;
         let chain = chain_of(f, client, self.config().peer_max_chain)?;
@@ -260,9 +260,9 @@ impl Service {
         Ok(issued(token, exp - now))
     }
 
-    /// The consumer, once its client assertion checks out. Spends the
+    /// The grantee, once its client assertion checks out. Spends the
     /// assertion's `jti`.
-    async fn consumer(&self, f: &HashMap<String, String>) -> Result<Registered, IdentityError> {
+    async fn grantee(&self, f: &HashMap<String, String>) -> Result<Registered, IdentityError> {
         let assertion = get(f, "client_assertion");
         let claimed = get(f, "client_id")
             .map(str::to_string)
@@ -282,7 +282,7 @@ impl Service {
             return Err(refused());
         };
         let now = self.now();
-        let verified = verify_consumer(&d.keys_at(now), assertion).ok_or_else(refused)?;
+        let verified = verify_grantee(&d.keys_at(now), assertion).ok_or_else(refused)?;
         let c = verified.claims().map_err(|_| refused())?;
         let text = |k: &str| c.get(k).and_then(Value::as_str);
         let endpoint = format!("{}{TOKEN_PATH}", self.config().public_url());
@@ -320,7 +320,7 @@ impl Service {
         Ok(d)
     }
 
-    /// A deployment's statement that rotates its own consumer key
+    /// A deployment's statement that rotates its own grantee key
     /// (`typ` `ordo-key-rotation+jwt`, G9), once it checks out. Spends its
     /// `jti`.
     ///
@@ -331,7 +331,7 @@ impl Service {
     /// registered, the retry of a rotation that was taken.
     /// `iss` and `sub` the handle, `aud` this service's issuer, live for at
     /// most `ORDO_IDENTITY_CLIENT_ASSERTION_SECS`, the new key in
-    /// `consumerKey` and, when the body names one too, the same.
+    /// `granteeKey` and, when the body names one too, the same.
     pub(crate) async fn key_rotation(
         &self,
         handle: &str,
@@ -346,27 +346,42 @@ impl Service {
         let Some(d) = deployments::get(pool, self.handle(), handle).await? else {
             return Err(IdentityError::UnknownDeployment(handle.to_string()));
         };
-        let Some(current) = d.consumer_key else {
+        let Some(current) = d.grantee_key else {
             return Err(refused(
-                "it has no consumer key registered, so nothing can sign one; register the \
+                "it has no grantee key registered, so nothing can sign one; register the \
                  first with a token for its admin (`std.peer.registerKey`)",
             ));
         };
         let now = self.now();
-        let Some(verified) = verify_consumer(&d.keys_at(now), statement) else {
+        let Some(verified) = verify_grantee(&d.keys_at(now), statement) else {
             return Err(refused(
-                "it is not signed by the consumer key registered for it",
+                "it is not signed by the grantee key registered for it",
             ));
         };
         let Ok(c) = verified.claims() else {
             return Err(refused("it is not a claim set"));
         };
         let text = |k: &str| c.get(k).and_then(Value::as_str);
-        let new = match text(peer_token::CLAIM_NEW_KEY).map(deployments::parse_consumer_key) {
-            Some(Ok(k)) => k,
-            _ => return Err(refused("it names no new key in `consumerKey`")),
+        // `consumerKey`, the claim's name before "consumer" became "grantee",
+        // is read when `granteeKey` is missing: a grantee on the release
+        // before signs only that one.
+        let named = match (
+            text(peer_token::CLAIM_NEW_KEY),
+            text(peer_token::OLD_CLAIM_NEW_KEY),
+        ) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(refused(
+                    "its `granteeKey` and `consumerKey` name different keys",
+                ))
+            }
+            (Some(k), _) | (None, Some(k)) => Some(k),
+            (None, None) => None,
         };
-        let by_current = verify_consumer(&[current], statement).is_some();
+        let new = match named.map(deployments::parse_grantee_key) {
+            Some(Ok(k)) => k,
+            _ => return Err(refused("it names no new key in `granteeKey`")),
+        };
+        let by_current = verify_grantee(&[current], statement).is_some();
         let leeway = self.config().clock_leeway_secs;
         let exp = c.get("exp").and_then(Value::as_u64);
         let jti = text("jti").filter(|j| j.len() <= MAX_JTI);
@@ -386,8 +401,8 @@ impl Service {
             "it is expired, or lives too long"
         } else if jti.is_none() {
             "it has no `jti`"
-        } else if body_key.is_some_and(|b| deployments::parse_consumer_key(b).ok() != Some(new)) {
-            "the body's `consumerKey` is not the key it signs for"
+        } else if body_key.is_some_and(|b| deployments::parse_grantee_key(b).ok() != Some(new)) {
+            "the body's `granteeKey` is not the key it signs for"
         } else {
             ""
         };
@@ -418,7 +433,7 @@ impl Service {
     }
 
     /// The granter `audience` names: a live registered deployment that is
-    /// not the consumer.
+    /// not the grantee.
     async fn granter(&self, client: &str, audience: &str) -> Result<String, IdentityError> {
         if audience == client {
             return Err(IdentityError::TargetRefused(format!(
@@ -480,26 +495,26 @@ impl Service {
         Ok(Ok((person, exp)))
     }
 
-    /// The person a consumer's session statement names (`typ`
+    /// The person a grantee's session statement names (`typ`
     /// `ordo-session+jwt`, step G5), or the person and why it is refused.
     ///
-    /// Signed with the presenting consumer's own registered key, `iss` that
-    /// consumer, `aud` this service's issuer, live for at most
+    /// Signed with the presenting grantee's own registered key, `iss` that
+    /// grantee, `aud` this service's issuer, live for at most
     /// `ORDO_IDENTITY_CLIENT_ASSERTION_SECS`, and the person still a member
-    /// of the consumer who has signed in to it themselves. The consumer says it holds a live session for them;
+    /// of the grantee who has signed in to it themselves. The grantee says it holds a live session for them;
     /// the granter still decides what the person may do.
     async fn session_subject(
         &self,
-        consumer: &Registered,
+        grantee: &Registered,
         token: &str,
         now: u64,
     ) -> Result<Result<(String, u64), (String, &'static str)>, IdentityError> {
-        let keys = consumer.keys_at(now);
+        let keys = grantee.keys_at(now);
         if keys.is_empty() {
-            return Ok(Err((String::new(), "no consumer key")));
+            return Ok(Err((String::new(), "no grantee key")));
         }
-        let Some(verified) = verify_consumer(&keys, token) else {
-            return Ok(Err((String::new(), "not signed by the consumer")));
+        let Some(verified) = verify_grantee(&keys, token) else {
+            return Ok(Err((String::new(), "not signed by the grantee")));
         };
         let Ok(c) = verified.claims() else {
             return Ok(Err((String::new(), "not a claim set")));
@@ -513,7 +528,7 @@ impl Service {
         let exp = c.get("exp").and_then(Value::as_u64);
         let why = if header_typ(token).as_deref() != Some(TYP_SESSION) {
             "not a session statement"
-        } else if c.get("iss").and_then(Value::as_str) != Some(consumer.handle.as_str()) {
+        } else if c.get("iss").and_then(Value::as_str) != Some(grantee.handle.as_str()) {
             "issued by another deployment"
         } else if c.get("aud").and_then(Value::as_str) != Some(self.oidc_issuer().as_str()) {
             "addressed to another service"
@@ -524,7 +539,7 @@ impl Service {
         {
             "expired, or living too long"
         } else {
-            self.acting_refused(&consumer.handle, &person).await?
+            self.acting_refused(&grantee.handle, &person).await?
         };
         if !why.is_empty() {
             return Ok(Err((person, why)));
@@ -548,7 +563,7 @@ impl Service {
             {
                 None => "not a member",
                 Some(m) if m.signed_in_at.is_none() => {
-                    "never signed in to the consumer on this membership; they sign in to it once"
+                    "never signed in to the grantee on this membership; they sign in to it once"
                 }
                 Some(_) => "",
             },
@@ -565,7 +580,7 @@ impl Service {
         ))
     }
 
-    /// One audit row for a try by a consumer that proved itself.
+    /// One audit row for a try by a grantee that proved itself.
     async fn record(
         &self,
         action: &str,
@@ -605,7 +620,7 @@ pub(crate) struct Rotation {
 }
 
 /// Parameters this service does not serve, refused by name rather than
-/// ignored: an actor token (the consumer is the actor, proved by its
+/// ignored: an actor token (the grantee is the actor, proved by its
 /// assertion) and `resource` (name the granter in `audience`).
 fn no_extras(f: &HashMap<String, String>) -> Result<(), IdentityError> {
     for (k, why) in [
@@ -630,8 +645,8 @@ fn no_extras(f: &HashMap<String, String>) -> Result<(), IdentityError> {
     }
 }
 
-/// The chain the token carries: the consumer's incoming chain
-/// ([`CHAIN_PARAM`], when it sends one) with the consumer added last. The
+/// The chain the token carries: the grantee's incoming chain
+/// ([`CHAIN_PARAM`], when it sends one) with the grantee added last. The
 /// granter refuses a call whose chain already names it (G3), so a loop of
 /// grants between deployments ends at the first deployment it returns to.
 fn chain_of(
@@ -676,10 +691,10 @@ pub async fn sweep_assertions(
         .len() as u64)
 }
 
-/// `token` verified under the first of the consumer's accepted keys that
+/// `token` verified under the first of the grantee's accepted keys that
 /// signed it: its current key, or the one a rotation replaced while the
 /// overlap lasts ([`Registered::keys_at`]).
-fn verify_consumer(keys: &[[u8; 32]], token: &str) -> Option<jose::Verified> {
+fn verify_grantee(keys: &[[u8; 32]], token: &str) -> Option<jose::Verified> {
     keys.iter().find_map(|public| {
         let jwk = Jwk::parse(&json!({
             "kty": "OKP",

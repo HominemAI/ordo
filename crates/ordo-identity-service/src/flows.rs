@@ -1252,9 +1252,9 @@ impl Service {
         Ok(made)
     }
 
-    /// Set, replace or remove a registered deployment's consumer key
+    /// Set, replace or remove a registered deployment's grantee key
     /// ([`crate::exchange`]), when it holds the key `guard` expects.
-    pub async fn set_consumer_key(
+    pub async fn set_grantee_key(
         &self,
         by: Actor<'_>,
         handle: &str,
@@ -1264,9 +1264,9 @@ impl Service {
     ) -> Result<(), IdentityError> {
         // The key it replaces stays accepted for the overlap: the setting's
         // value, or the shorter one the caller asked for.
-        let most = self.config().consumer_key_overlap_secs;
+        let most = self.config().grantee_key_overlap_secs;
         let overlap = overlap_secs.map_or(most, |o| o.min(most));
-        deployments::set_consumer_key(
+        deployments::set_grantee_key(
             self.0.store.pool(),
             self.handle(),
             &self.0.keys,

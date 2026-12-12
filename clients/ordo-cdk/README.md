@@ -261,8 +261,8 @@ removed in G8 (`plan-federation-grants.md` §8).
 `grant('note_viewer', ['std.notes.get', '/add.*/', '!addAdmin'])` prints a
 `grant note_viewer { … }` block, one line each. `{ asItself: true }` adds
 `as itself`, and `grantProvider('hominem', [...])` prints
-`grant provider hominem { … }`. The consumer's id is never in the file: the
-deployment owner sets `ORDO_CONSUMER_NOTE_VIEWER_CLIENT`. What each line
+`grant provider hominem { … }`. The grantee's id is never in the file: the
+deployment owner sets `ORDO_GRANTEE_NOTE_VIEWER_CLIENT`. What each line
 matches is decided at apply. `grant()` refuses a bad name, an empty list and a
 line that is not an op name, `/regex/` or `*`; `synth` refuses a grant passed
 twice (`grant_block`).

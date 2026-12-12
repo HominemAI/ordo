@@ -181,11 +181,11 @@ const READS: &[&str] = &[
     // A stored version as a promotion's source, with whether it was
     // activated: what `ordo promote` reads as the person promoting.
     "std.deployment.versionSource",
-    // A granter's grant for the calling consumer and each granted op's
+    // A granter's grant for the calling grantee and each granted op's
     // shape: another deployment's apply reads it as itself, through the
     // door for other deployments (`plan-federation-grants.md` §4, G4).
     "std.peer.grant",
-    // Which consumer key this deployment signs with and whether the
+    // Which grantee key this deployment signs with and whether the
     // identity service has it; deployment owner only (G9).
     "std.peer.keyStatus",
     // The stored plans and their receipts; deployment owner only, home

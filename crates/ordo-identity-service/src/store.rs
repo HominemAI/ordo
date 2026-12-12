@@ -61,9 +61,14 @@ CREATE TABLE oidc_codes (
 "#;
 
 /// Federation between deployments (`plan-federation-grants.md` 5, G2).
-/// `consumer_key` is the public half of a registered deployment's consumer
+/// `consumer_key` is the public half of a registered deployment's grantee
 /// key, base64url, or NULL with none: it signs the client assertions the
-/// token exchange takes. `client_assertions` holds each spent assertion's
+/// token exchange takes. The column keeps the earlier word "consumer"
+/// (renamed "grantee" 2026-12-12): 2 instances of this service on
+/// different releases share the table during a rollout, and a column
+/// cannot be read under 2 names, so the stored names stay and only the
+/// code says grantee. The same holds for migration 8's columns.
+/// `client_assertions` holds each spent assertion's
 /// `jti` until the assertion expires, so none is taken twice.
 const MIGRATION_7: &str = r#"
 ALTER TABLE deployments ADD COLUMN consumer_key text;

@@ -1470,7 +1470,7 @@ pub static REGISTRY: &[Setting] = &[
     ),
     s("ORDO_PEER_MAX_CHAIN", "Databases and pools", r#"8"#, r#""#),
     s(
-        "ORDO_CONSUMER_<NAME>_CLIENT",
+        "ORDO_GRANTEE_<NAME>_CLIENT",
         "Databases and pools",
         r#"none"#,
         r#""#,

@@ -671,7 +671,7 @@ writes at the switch, just long enough for a last catch-up. The only hold.
   before (`seal_type_not_built`), and a node with no key custody. A field
   another deployment reads was refused too (`seal_read_by_reader`) until
   G8 of `plan-federation-grants.md` removed the shared-database path: a
-  consumer now reads through this deployment's door, which opens the field
+  grantee now reads through this deployment's door, which opens the field
   in its own answers, and the plan names the grant as a warning.
 
 **Built (13, 2026-11-24, second part: 64612e41).**

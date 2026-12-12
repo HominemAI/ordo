@@ -443,7 +443,7 @@
     "crates/ordo-metrics/src/metrics.rs",
     "crates/ordo-metrics/src/node_status.rs",
     "crates/ordo-metrics/src/observed_cost.rs",
-    "crates/ordo-peer/src/consumer_grants.rs",
+    "crates/ordo-peer/src/grantee_grants.rs",
     "crates/ordo-peer/src/lib.rs",
     "crates/ordo-peer/src/peer_client.rs",
     "crates/ordo-peer/src/peer_key.rs",
@@ -451,6 +451,7 @@
     "crates/ordo-peer/src/peer_settings.rs",
     "crates/ordo-peer/src/peer_uses.rs",
     "crates/ordo-peer/src/peer_watch.rs",
+    "crates/ordo-peer/src/renamed_table.rs",
     "crates/ordo-plan/src/artifact.rs",
     "crates/ordo-plan/src/blind.rs",
     "crates/ordo-plan/src/cost.rs",
@@ -3810,10 +3811,18 @@
     {
       "kind": "route-candidate",
       "file": "crates/ordo-identity-service/src/routes.rs",
-      "expression": "\"/deployments/{handle}/consumer-key\", post(deployment_consumer_key),",
+      "expression": "\"/deployments/{handle}/grantee-key\", post(deployment_grantee_key),",
+      "path": "\"/deployments/{handle}/grantee-key\"",
+      "handler": "post(deployment_grantee_key)",
+      "id": "crates/ordo-identity-service/src/routes.rs:route-candidate:\"/deployments/{handle}/grantee-key\", post(deployment_grantee_key),"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-identity-service/src/routes.rs",
+      "expression": "\"/deployments/{handle}/consumer-key\", post(deployment_grantee_key),",
       "path": "\"/deployments/{handle}/consumer-key\"",
-      "handler": "post(deployment_consumer_key)",
-      "id": "crates/ordo-identity-service/src/routes.rs:route-candidate:\"/deployments/{handle}/consumer-key\", post(deployment_consumer_key),"
+      "handler": "post(deployment_grantee_key)",
+      "id": "crates/ordo-identity-service/src/routes.rs:route-candidate:\"/deployments/{handle}/consumer-key\", post(deployment_grantee_key),"
     },
     {
       "kind": "route-candidate",
@@ -3848,10 +3857,10 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-peer/src/consumer_grants.rs",
+      "file": "crates/ordo-peer/src/grantee_grants.rs",
       "expression": "std.person.tenants",
       "symbol": "PERSON_TENANTS",
-      "id": "crates/ordo-peer/src/consumer_grants.rs:operation-candidate:std.person.tenants"
+      "id": "crates/ordo-peer/src/grantee_grants.rs:operation-candidate:std.person.tenants"
     },
     {
       "kind": "operation-candidate",

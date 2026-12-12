@@ -5,26 +5,26 @@
 //! `notes` is the granter: its file grants `note_viewer` (on behalf of a
 //! person), `billing as itself`, and `provider ids` (every deployment the
 //! service vouches for, on behalf of a person). `viewer` and `billing` are
-//! consumers tied to those grants by `ORDO_CONSUMER_<NAME>_CLIENT`;
+//! grantees tied to those grants by `ORDO_GRANTEE_<NAME>_CLIENT`;
 //! `stranger` is registered at the service and tied to nothing. Each
-//! consumer is a test-built one: it signs its client assertions with the
-//! G2 helpers (`ordo_identity::peer_token`), since the real consumer is G4.
+//! grantee is a test-built one: it signs its client assertions with the
+//! G2 helpers (`ordo_identity::peer_token`), since the real grantee is G4.
 //!
 //! What it proves:
 //!
 //! - on behalf of a person, an op in the grant runs as that person's member
 //!   here, under this deployment's own access rules, and the call is
-//!   recorded with the person and the consumer;
+//!   recorded with the person and the grantee;
 //! - as itself, an op in a grant marked `as itself` runs, in the
 //!   deployment's own space only;
-//! - each refusal names the consumer, the op and the fix: an op outside the
+//! - each refusal names the grantee, the op and the fix: an op outside the
 //!   grant, a call as itself under a grant without `as itself`, an unknown
-//!   consumer, another audience, an expired token, a loop in the chain;
-//! - `grant provider ids` covers a consumer with no grant of its own, on
+//!   grantee, another audience, an expired token, a loop in the chain;
+//! - `grant provider ids` covers a grantee with no grant of its own, on
 //!   behalf of a person, for its ops only;
 //! - a token the service did not sign gets the door's uniform denial.
 //!
-//! A regression looks like a consumer reaching an op no grant opens, a
+//! A regression looks like a grantee reaching an op no grant opens, a
 //! call as itself under a person-only grant, a call that loops, or a
 //! refusal that does not say what to change.
 //!
@@ -44,7 +44,7 @@ use ordo_api::AccessChecker;
 use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
 use ordo_exec::PoolConfig;
 use ordo_host::auth::AuthState;
-use ordo_host::consumer_grants as cg;
+use ordo_host::grantee_grants as cg;
 use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
 use ordo_host::metrics::Metrics;
 use ordo_host::peer_door::PeerDoor;
@@ -123,13 +123,13 @@ fn callback(issuer: &str, handle: &str) -> String {
 }
 
 fn key_of(handle: &str) -> SigningKey {
-    peer_token::consumer_key(&MASTER, handle)
+    peer_token::grantee_key(&MASTER, handle)
 }
 
 impl Ids {
     /// A service on a fresh database with `notes`, `viewer`, `billing`,
     /// `stranger` and `hal` registered, open; all but `notes` with a
-    /// consumer key.
+    /// grantee key.
     async fn start(name: &str) -> Ids {
         let c = PoolConfig::from_env();
         let db = format!("ordo_peer_ids_{name}");
@@ -173,7 +173,7 @@ impl Ids {
                     client_origins: vec![issuer.clone()],
                     return_urls: vec![callback(&issuer, handle)],
                     sign_up: SignUp::Open,
-                    consumer_key: (handle != "notes")
+                    grantee_key: (handle != "notes")
                         .then(|| peer_token::public_text(&key_of(handle).verifying_key())),
                 },
             )
@@ -345,8 +345,8 @@ impl Ids {
         v["id_token"].as_str().unwrap().to_string()
     }
 
-    /// A fresh client assertion for `client`, signed with its consumer key:
-    /// what a consumer sends (built here; the real consumer is G4).
+    /// A fresh client assertion for `client`, signed with its grantee key:
+    /// what a grantee sends (built here; the real grantee is G4).
     fn assertion(&self, client: &str, jti: &str) -> String {
         peer_token::client_assertion(
             client,
@@ -359,7 +359,7 @@ impl Ids {
     }
 
     /// A token for `audience` on behalf of the person `id_token` names,
-    /// with the consumer's incoming `chain`.
+    /// with the grantee's incoming `chain`.
     async fn on_behalf(&self, client: &str, id_token: &str, audience: &str, chain: &str) -> String {
         let jti = format!(
             "{client}-{audience}-{chain}-{}",
@@ -523,8 +523,8 @@ impl Granter {
             ("ORDO_AUTH_IDS_ISSUER".into(), ids.issuer.clone()),
             ("ORDO_IDENTITY_ORIGIN".into(), ids.issuer.clone()),
             ("ORDO_IDENTITY_DEPLOYMENT".into(), "notes".into()),
-            ("ORDO_CONSUMER_NOTE_VIEWER_CLIENT".into(), "viewer".into()),
-            ("ORDO_CONSUMER_BILLING_CLIENT".into(), "billing".into()),
+            ("ORDO_GRANTEE_NOTE_VIEWER_CLIENT".into(), "viewer".into()),
+            ("ORDO_GRANTEE_BILLING_CLIENT".into(), "billing".into()),
         ]);
         vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let peer = PeerDoor::new(
@@ -704,7 +704,7 @@ async fn a_call_for_a_person_is_refused_in_an_erased_space() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further() {
+async fn a_grantee_calls_on_behalf_of_a_person_within_its_grant_and_no_further() {
     let (ids, granter, cookie, _ada) = stage("behalf").await;
     let id_token = ids.id_token("viewer", &cookie).await;
     let t = ids.on_behalf("viewer", &id_token, "notes", "").await;
@@ -718,16 +718,13 @@ async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further(
 
     // Outside the grant: named, with the line to add.
     let why = refused(&granter.call(&t, "archiveEntry").await);
-    assert!(
-        why.contains("consumer `viewer`, op `archiveEntry`"),
-        "{why}"
-    );
+    assert!(why.contains("grantee `viewer`, op `archiveEntry`"), "{why}");
     assert!(
         why.contains("add the line `archiveEntry` to `grant note_viewer`"),
         "{why}"
     );
 
-    // Recorded with the person and the consumer.
+    // Recorded with the person and the grantee.
     let record = granter.record();
     let allowed: Vec<_> = record.iter().filter(|r| r.2.is_none()).collect();
     assert_eq!(allowed.len(), 2, "{record:?}");
@@ -736,10 +733,9 @@ async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further(
         "{record:?}"
     );
     assert!(
-        record
-            .iter()
-            .any(|r| r.1 == "peer-person viewer"
-                && r.2 == Some(RecordedDecision::ConsumerNotGranted)),
+        record.iter().any(
+            |r| r.1 == "peer-person viewer" && r.2 == Some(RecordedDecision::GranteeNotGranted)
+        ),
         "{record:?}"
     );
 
@@ -755,22 +751,19 @@ async fn a_consumer_calls_on_behalf_of_a_person_within_its_grant_and_no_further(
         "{why}"
     );
 
-    // As itself, `stranger` is nobody's consumer here: named, with the
+    // As itself, `stranger` is nobody's grantee here: named, with the
     // setting.
     let t = ids.as_itself("stranger", "notes").await;
     let why = refused(&granter.call(&t, "std.journal.list").await);
     assert!(
-        why.contains("`stranger` is not a consumer of this deployment"),
+        why.contains("`stranger` is not a grantee of this deployment"),
         "{why}"
     );
-    assert!(
-        why.contains("ORDO_CONSUMER_<NAME>_CLIENT=stranger"),
-        "{why}"
-    );
+    assert!(why.contains("ORDO_GRANTEE_<NAME>_CLIENT=stranger"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_consumer_calls_as_itself_only_under_a_grant_marked_as_itself() {
+async fn a_grantee_calls_as_itself_only_under_a_grant_marked_as_itself() {
     let (ids, granter, _cookie, _ada) = stage("itself").await;
 
     let t = ids.as_itself("billing", "notes").await;
@@ -780,8 +773,8 @@ async fn a_consumer_calls_as_itself_only_under_a_grant_marked_as_itself() {
         granter
             .record()
             .iter()
-            .any(|r| r.0.contains("consumer:billing") && r.1 == "peer-client billing"),
-        "recorded as the consumer"
+            .any(|r| r.0.contains("grantee:billing") && r.1 == "peer-client billing"),
+        "recorded as the grantee"
     );
     // As itself it reaches the deployment's own space only.
     assert!(matches!(
@@ -798,7 +791,7 @@ async fn a_consumer_calls_as_itself_only_under_a_grant_marked_as_itself() {
     );
     // Not in its grant.
     let why = refused(&granter.call(&t, "addEntry").await);
-    assert!(why.contains("consumer `billing`, op `addEntry`"), "{why}");
+    assert!(why.contains("grantee `billing`, op `addEntry`"), "{why}");
 
     // `viewer`'s grant has no `as itself`.
     let t = ids.as_itself("viewer", "notes").await;
@@ -862,7 +855,7 @@ async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_
         !got.1["error"]["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("consumer"),
+            .contains("grantee"),
         "{}",
         got.1
     );
@@ -873,7 +866,7 @@ async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_
 }
 
 /// **`ORDO_PEER_MAX_CHAIN` bounds the chain at the granter's door.** With 2
-/// set, a call that passed through 1 deployment before the consumer (2 in
+/// set, a call that passed through 1 deployment before the grantee (2 in
 /// all) is taken, and one through 2 (3 in all) is refused, naming the
 /// setting. The refusal is recorded as a peer token refusal.
 #[tokio::test(flavor = "multi_thread")]
@@ -1005,7 +998,7 @@ async fn a_person_new_to_the_granter_follows_its_sign_up_rules() {
 }
 
 /// The grant is checked before a person new here is made (owner,
-/// 2026-11-30, ask 25): a call for an op the consumer's grant does not
+/// 2026-11-30, ask 25): a call for an op the grantee's grant does not
 /// cover leaves no record of the person (and so counts no sign-up, which
 /// is counted in the same step); a covered op makes the record once.
 #[tokio::test(flavor = "multi_thread")]
@@ -1030,7 +1023,7 @@ async fn a_new_person_is_made_here_only_for_an_op_the_grant_covers() {
     assert_eq!(linked(&granter, &bo_link).await, 1);
 
     // Through `grant provider ids`: an op outside it makes nothing for a
-    // consumer no grant names.
+    // grantee no grant names.
     let (cy_cookie, cy) = ids.sign_up("viewer", "Cy", 75).await;
     ids.join(&cy_cookie, "stranger").await;
     let id_token = ids.id_token("stranger", &cy_cookie).await;
@@ -1077,7 +1070,7 @@ async fn subscribe(state: &ordo_api::ApiState, token: &str, op: &str) -> (Status
 /// **A live read is its op, subscribed** (owner, 2026-11-30, ask 27).
 /// Through the door the server serves with (`SwappableAccess`), a live
 /// read on behalf of a person new here is gated with the op it names: one
-/// the consumer's grant does not cover makes no record of the person; one
+/// the grantee's grant does not cover makes no record of the person; one
 /// it covers makes the record, and, once the person is a member here, the
 /// same token's live read streams. Before, the swappable door forwarded the
 /// gate without the op, so no on-behalf call through it made a record.

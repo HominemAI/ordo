@@ -35,8 +35,8 @@ include!("peer_support/harness.rs");
 /// `cargo test` (nextest gives each test a process of its own).
 static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The settings the consumer's host has, which `--direct` reads too.
-fn set_consumer_settings(ids: &Ids, granter: &Granter) {
+/// The settings the grantee's host has, which `--direct` reads too.
+fn set_grantee_settings(ids: &Ids, granter: &Granter) {
     let config = std::env::temp_dir().join(format!("ordo-peer-direct-{}", std::process::id()));
     std::fs::create_dir_all(&config).expect("a config folder");
     std::env::set_var("ORDO_CONFIG_DIR", &config);
@@ -46,13 +46,13 @@ fn set_consumer_settings(ids: &Ids, granter: &Granter) {
     std::env::set_var("ORDO_SPACE", HOME);
     std::env::set_var("ORDO_KEY_PROVIDER", "test");
     std::env::set_var(ordo_crypto::master::DEV_FLAG, "1");
-    for (k, v) in consumer_vars(ids, granter, "viewer") {
+    for (k, v) in grantee_vars(ids, granter, "viewer") {
         std::env::set_var(k, v);
     }
 }
 
-/// The consumer's database, empty, every tenant moved at once.
-async fn consumer_db(name: &str) -> (Pg, Pool) {
+/// The grantee's database, empty, every tenant moved at once.
+async fn grantee_db(name: &str) -> (Pg, Pool) {
     let pg = Pg::scoped(&format!("ordo_peerc_direct_{name}"));
     pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
         .expect("reset");
@@ -70,7 +70,7 @@ async fn consumer_db(name: &str) -> (Pg, Pool) {
     (pg, pool)
 }
 
-/// The consumer key registered at the service, as `ordo peers
+/// The grantee key registered at the service, as `ordo peers
 /// register-key` leaves it: derived from the same custody `--direct`
 /// opens.
 async fn register_custody_key(ids: &Ids, pool: &Pool) {
@@ -142,15 +142,15 @@ async fn a_direct_apply_is_checked_against_the_granter_as_through_the_door() {
     let ids = Ids::start("direct_apply").await;
     let (_cookie, ada) = ids.sign_up("viewer", "Ada", 81).await;
     let granter = Granter::start("direct_apply", &ids, &ada).await;
-    let (pg, pool) = consumer_db("apply").await;
-    set_consumer_settings(&ids, &granter);
+    let (pg, pool) = grantee_db("apply").await;
+    set_grantee_settings(&ids, &granter);
 
     // The key is not registered yet: refused, naming how to register it.
     // `--direct` holds no token for the deployment's admin, so it does not
     // register the key itself.
     let calls = program_file(
         "granted",
-        &consumer_source("1.0.0", &["std.journal.list", "addEntry"]),
+        &grantee_source("1.0.0", &["std.journal.list", "addEntry"]),
     );
     let out = ordo(&ids, "apply", vec![calls.clone()], &pg.db).await;
     assert_ne!(out.code, 0, "{}", out.report);
@@ -177,7 +177,7 @@ async fn a_direct_apply_is_checked_against_the_granter_as_through_the_door() {
     // An op the granter does not grant: refused by name, nothing stored.
     let ungranted = program_file(
         "ungranted",
-        &consumer_source("1.0.0", &["std.journal.list", "archiveEntry"]),
+        &grantee_source("1.0.0", &["std.journal.list", "archiveEntry"]),
     );
     let out = ordo(&ids, "apply", vec![ungranted], &pg.db).await;
     assert_ne!(out.code, 0, "{}", out.report);
@@ -218,7 +218,7 @@ async fn a_direct_apply_is_checked_against_the_granter_as_through_the_door() {
 /// --direct` prints the key and the identity service's admin command, the
 /// admin runs that command, and the first `--direct` apply then passes.
 /// A regression looks like a printed key the direct apply does not sign
-/// with, or a first apply of a consumer that the refusal's own steps
+/// with, or a first apply of a grantee that the refusal's own steps
 /// cannot bring through.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_direct_apply_passes_once_the_admin_registers_the_printed_key() {
@@ -226,8 +226,8 @@ async fn a_first_direct_apply_passes_once_the_admin_registers_the_printed_key() 
     let ids = Ids::start("direct_first").await;
     let (_cookie, ada) = ids.sign_up("viewer", "Ada", 84).await;
     let granter = Granter::start("direct_first", &ids, &ada).await;
-    let (pg, pool) = consumer_db("first").await;
-    set_consumer_settings(&ids, &granter);
+    let (pg, pool) = grantee_db("first").await;
+    set_grantee_settings(&ids, &granter);
 
     let db = pg.db.clone();
     // On a thread of its own: the command runs its own runtime.
@@ -246,7 +246,7 @@ async fn a_first_direct_apply_passes_once_the_admin_registers_the_printed_key() 
         .report
         .lines()
         .map(str::trim)
-        .find(|l| l.starts_with("ordo-identity-service deployment consumer-key viewer "))
+        .find(|l| l.starts_with("ordo-identity-service deployment grantee-key viewer "))
         .unwrap_or_else(|| panic!("no admin command: {}", out.report))
         .to_string();
     let args: Vec<String> = line.split_whitespace().skip(1).map(String::from).collect();
@@ -255,12 +255,12 @@ async fn a_first_direct_apply_passes_once_the_admin_registers_the_printed_key() 
 
     let calls = program_file(
         "first",
-        &consumer_source("1.0.0", &["std.journal.list", "addEntry"]),
+        &grantee_source("1.0.0", &["std.journal.list", "addEntry"]),
     );
     let out = ordo(&ids, "apply", vec![calls], &pg.db).await;
     assert_eq!(out.code, 0, "{}", out.report);
     assert_eq!(stored(&pool).await, ["1.0.0"]);
-    // The granter keeps nothing; the consumer keeps what it serves (G10).
+    // The granter keeps nothing; the grantee keeps what it serves (G10).
     let seen = peer_ops::granters(&pool).await.unwrap();
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0].version, "1.0.0");
@@ -272,10 +272,10 @@ async fn a_direct_apply_with_a_setting_missing_is_refused_naming_it() {
     let ids = Ids::start("direct_missing").await;
     let (_cookie, ada) = ids.sign_up("viewer", "Ada", 82).await;
     let granter = Granter::start("direct_missing", &ids, &ada).await;
-    let (pg, pool) = consumer_db("missing").await;
-    set_consumer_settings(&ids, &granter);
+    let (pg, pool) = grantee_db("missing").await;
+    set_grantee_settings(&ids, &granter);
     register_custody_key(&ids, &pool).await;
-    let calls = program_file("missing", &consumer_source("1.0.0", &["std.journal.list"]));
+    let calls = program_file("missing", &grantee_source("1.0.0", &["std.journal.list"]));
 
     for (setting, named) in [
         ("ORDO_PEER_NOTES_URL", "ORDO_PEER_NOTES_URL"),
@@ -283,7 +283,7 @@ async fn a_direct_apply_with_a_setting_missing_is_refused_naming_it() {
         ("ORDO_KEY_PROVIDER", "ORDO_KEY_PROVIDER is not set"),
         ("ORDO_SPACE", "ORDO_SPACE is not set"),
     ] {
-        set_consumer_settings(&ids, &granter);
+        set_grantee_settings(&ids, &granter);
         std::env::remove_var(setting);
         let out = ordo(&ids, "apply", vec![calls.clone()], &pg.db).await;
         assert_ne!(out.code, 0, "{setting}: {}", out.report);
@@ -315,15 +315,15 @@ async fn a_direct_rollback_to_a_version_with_a_peer_block_needs_no_granter() {
     let ids = Ids::start("direct_rollback").await;
     let (_cookie, ada) = ids.sign_up("viewer", "Ada", 83).await;
     let granter = Granter::start("direct_rollback", &ids, &ada).await;
-    let (pg, pool) = consumer_db("rollback").await;
-    set_consumer_settings(&ids, &granter);
+    let (pg, pool) = grantee_db("rollback").await;
+    set_grantee_settings(&ids, &granter);
     register_custody_key(&ids, &pool).await;
 
     for (tag, version, ops) in [
         ("v1", "1.0.0", &["std.journal.list", "addEntry"][..]),
         ("v2", "1.1.0", &["std.journal.list"][..]),
     ] {
-        let file = program_file(tag, &consumer_source(version, ops));
+        let file = program_file(tag, &grantee_source(version, ops));
         let out = ordo(&ids, "apply", vec![file], &pg.db).await;
         assert_eq!(out.code, 0, "{version}: {}", out.report);
     }

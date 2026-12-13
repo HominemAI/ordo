@@ -1,4 +1,4 @@
-//! The consumer's peer reads through the granter's door
+//! The grantee's peer reads through the granter's door
 //! (`plan-federation-grants.md` §4, step G5): [`ordo_exec::peer_reads`]'s
 //! [`PeerFetch`] over the one client, [`crate::peer_client`].
 //!
@@ -252,7 +252,7 @@ impl PeerFetch for DoorReads {
         let max = self.number(MAX_ROWS_ENV, DEFAULT_MAX_ROWS);
         // A grantable platform op takes no refinement: it is read whole, and
         // the read here applies its conditions to the answer.
-        let mut params = if crate::consumer_grants::takes_refinement(&op) {
+        let mut params = if crate::grantee_grants::takes_refinement(&op) {
             json!({ "$refine": f.refine().to_string() })
         } else {
             json!({})
@@ -260,7 +260,7 @@ impl PeerFetch for DoorReads {
         // With no refinement sent, nothing bounds the granter's answer to
         // what this read needs, so every page is read: one page would be
         // the granter's first rows, not the read's.
-        let whole = f.whole || !crate::consumer_grants::takes_refinement(&op);
+        let whole = f.whole || !crate::grantee_grants::takes_refinement(&op);
         let mut rows: Vec<Map<String, Value>> = Vec::new();
         let mut empty_pages = 0;
         loop {

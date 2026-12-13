@@ -17,7 +17,7 @@
 //!   2026-11-19);
 //! - its sign-up mode ([`SignUp`]): by invite only, the default, or open,
 //!   where anyone may make an account and join it (owner, 2026-11-17);
-//! - its consumer key's public half, when it calls another deployment
+//! - its grantee key's public half, when it calls another deployment
 //!   ([`crate::exchange`], `plan-federation-grants.md` 5).
 //!
 //! **Who may have a token for which deployment.** A person holds the
@@ -116,11 +116,11 @@ pub struct Registered {
     pub return_urls: Vec<String>,
     /// How people join it.
     pub sign_up: SignUp,
-    /// The public half of its consumer key, which signs the client
+    /// The public half of its grantee key, which signs the client
     /// assertions it calls another deployment with
     /// (`plan-federation-grants.md` 5). `None`: it calls no one.
-    pub consumer_key: Option<[u8; 32]>,
-    /// The consumer key a rotation replaced, and the second until which it
+    pub grantee_key: Option<[u8; 32]>,
+    /// The grantee key a rotation replaced, and the second until which it
     /// is still accepted (`plan-federation-grants.md` G9).
     pub previous_key: Option<([u8; 32], u64)>,
     pub created_by: String,
@@ -128,11 +128,11 @@ pub struct Registered {
 }
 
 impl Registered {
-    /// The consumer keys that sign for this deployment at `now`: the
+    /// The grantee keys that sign for this deployment at `now`: the
     /// current one, then the one a rotation replaced while its overlap
     /// lasts.
     pub fn keys_at(&self, now: u64) -> Vec<[u8; 32]> {
-        let mut keys: Vec<[u8; 32]> = self.consumer_key.into_iter().collect();
+        let mut keys: Vec<[u8; 32]> = self.grantee_key.into_iter().collect();
         if let Some((old, until)) = self.previous_key {
             if now < until {
                 keys.push(old);
@@ -149,7 +149,12 @@ impl Registered {
             "returnUrls": self.return_urls,
             "trustedAppOrigins": self.trusted_app_origins().iter().map(Origin::to_string).collect::<Vec<_>>(),
             "signUp": self.sign_up.as_str(),
-            "consumerKey": self.consumer_key.as_ref().map(|k| b64url_encode(k)),
+            "granteeKey": self.grantee_key.as_ref().map(|k| b64url_encode(k)),
+            "previousGranteeKey": self.previous_key.as_ref().map(|(k, _)| b64url_encode(k)),
+            "previousGranteeKeyUntil": self.previous_key.as_ref().map(|(_, u)| *u),
+            // The same under the names before "consumer" became "grantee"
+            // (owner, 2026-12-12), for a reader on the release before.
+            "consumerKey": self.grantee_key.as_ref().map(|k| b64url_encode(k)),
             "previousConsumerKey": self.previous_key.as_ref().map(|(k, _)| b64url_encode(k)),
             "previousConsumerKeyUntil": self.previous_key.as_ref().map(|(_, u)| *u),
             "createdBy": self.created_by,
@@ -196,14 +201,14 @@ pub struct Registration {
     pub return_urls: Vec<String>,
     /// `invite` unless asked.
     pub sign_up: SignUp,
-    /// The public half of its consumer key, as [`parse_consumer_key`]
+    /// The public half of its grantee key, as [`parse_grantee_key`]
     /// reads it, when given.
-    pub consumer_key: Option<String>,
+    pub grantee_key: Option<String>,
 }
 
 impl Registration {
     /// From a JSON body: `{handle, clientOrigins: [..], returnUrls?: [..],
-    /// signUp?: "invite" | "open", consumerKey?: "<base64url>"}`.
+    /// signUp?: "invite" | "open", granteeKey?: "<base64url>"}`.
     pub fn from_body(b: &Value) -> Result<Registration, IdentityError> {
         let list = |name: &str| -> Result<Vec<String>, IdentityError> {
             match b.get(name) {
@@ -232,12 +237,18 @@ impl Registration {
             client_origins: list("clientOrigins")?,
             return_urls: list("returnUrls")?,
             sign_up: SignUp::from_body(b)?.unwrap_or_default(),
-            consumer_key: match b.get("consumerKey") {
+            // `consumerKey`, its name before "consumer" became "grantee"
+            // (owner, 2026-12-12), from a caller on the release before.
+            grantee_key: match ordo_identity::peer_token::renamed_field(
+                b,
+                ordo_identity::peer_token::CLAIM_NEW_KEY,
+                ordo_identity::peer_token::OLD_CLAIM_NEW_KEY,
+            ) {
                 None | Some(Value::Null) => None,
                 Some(Value::String(k)) => Some(k.clone()),
                 Some(_) => {
                     return Err(IdentityError::BadRequest(
-                        "`consumerKey` is the public key, base64url, as a string".into(),
+                        "`granteeKey` is the public key, base64url, as a string".into(),
                     ))
                 }
             },
@@ -307,17 +318,17 @@ impl Registration {
                     .into(),
             ));
         }
-        let consumer_key = self
-            .consumer_key
+        let grantee_key = self
+            .grantee_key
             .as_deref()
-            .map(parse_consumer_key)
+            .map(parse_grantee_key)
             .transpose()?;
         Ok(Registered {
             handle: handle.to_string(),
             client_origins: origins,
             return_urls: returns,
             sign_up: self.sign_up,
-            consumer_key,
+            grantee_key,
             previous_key: None,
             created_by: String::new(),
             created_at: 0,
@@ -325,13 +336,13 @@ impl Registration {
     }
 }
 
-/// A consumer key's public half as registered: 43 base64url characters,
+/// A grantee key's public half as registered: 43 base64url characters,
 /// the 32 bytes of an Ed25519 public key
 /// (`ordo_identity::peer_token::public_text`).
-pub fn parse_consumer_key(text: &str) -> Result<[u8; 32], IdentityError> {
+pub fn parse_grantee_key(text: &str) -> Result<[u8; 32], IdentityError> {
     let bad = || {
         IdentityError::BadRequest(format!(
-            "consumer key `{}` is not an Ed25519 public key: give its 32 bytes as 43 base64url \
+            "grantee key `{}` is not an Ed25519 public key: give its 32 bytes as 43 base64url \
              characters, as the deployment prints it",
             text.chars().take(64).collect::<String>()
         ))
@@ -435,9 +446,9 @@ fn row(r: &ordo_pool::TextRow) -> Registered {
         handle: text(r, 0),
         client_origins: words(1).iter().filter_map(|o| Origin::parse(o)).collect(),
         return_urls: words(2),
-        consumer_key: cell(r, 6).and_then(|k| parse_consumer_key(k).ok()),
+        grantee_key: cell(r, 6).and_then(|k| parse_grantee_key(k).ok()),
         previous_key: cell(r, 7)
-            .and_then(|k| parse_consumer_key(k).ok())
+            .and_then(|k| parse_grantee_key(k).ok())
             .zip(num(r, 8)),
         created_by: text(r, 3),
         created_at: num(r, 4).unwrap_or(0),
@@ -537,16 +548,16 @@ pub async fn register(
             sql_lit(&returns),
             sql_lit(by.id),
             sql_lit(reg.sign_up.as_str()),
-            key_lit(reg.consumer_key.as_ref()),
+            key_lit(reg.grantee_key.as_ref()),
         ))
         .await?;
     if done.is_empty() {
         return Err(IdentityError::DeploymentTaken(reg.handle));
     }
     let detail = format!(
-        "clients={origins} returns={returns} sign-up={} consumer-key={}",
+        "clients={origins} returns={returns} sign-up={} grantee-key={}",
         reg.sign_up.as_str(),
-        key_id_text(reg.consumer_key.as_ref())
+        key_id_text(reg.grantee_key.as_ref())
     );
     audit::append(
         &tx,
@@ -683,10 +694,10 @@ pub async fn set_addresses(
             .clone()
             .unwrap_or_else(|| was.return_urls.clone()),
         sign_up: was.sign_up,
-        consumer_key: None,
+        grantee_key: None,
     };
     let mut reg = next.check(home)?;
-    reg.consumer_key = was.consumer_key;
+    reg.grantee_key = was.grantee_key;
     let origins = reg
         .client_origins
         .iter()
@@ -734,7 +745,7 @@ fn key_lit(key: Option<&[u8; 32]>) -> String {
     key.map_or_else(|| "NULL".to_string(), |k| sql_lit(&b64url_encode(k)))
 }
 
-/// What the audit log says of a consumer key: its RFC 7638 thumbprint, or
+/// What the audit log says of a grantee key: its RFC 7638 thumbprint, or
 /// `none`.
 fn key_id_text(key: Option<&[u8; 32]>) -> String {
     key.and_then(|k| ed25519_dalek::VerifyingKey::from_bytes(k).ok())
@@ -744,7 +755,7 @@ fn key_id_text(key: Option<&[u8; 32]>) -> String {
         )
 }
 
-/// Which consumer key a [`set_consumer_key`] expects the deployment to
+/// Which grantee key a [`set_grantee_key`] expects the deployment to
 /// hold, checked in the same statement that writes it, so 2 callers racing
 /// cannot both pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -771,14 +782,14 @@ impl KeyGuard {
     }
 }
 
-/// Set or replace a registered deployment's consumer key, or remove it
+/// Set or replace a registered deployment's grantee key, or remove it
 /// with `None`. Replacing it is how a deployment rotates its key: the key
 /// it replaces stays accepted for `overlap_secs` more seconds (none with
 /// 0), then an assertion signed with it is refused. Registering the key
 /// already current changes nothing, so a rotation that is asked again
 /// does not push the old key out. Recorded.
 #[allow(clippy::too_many_arguments)]
-pub async fn set_consumer_key(
+pub async fn set_grantee_key(
     pool: &Pool,
     home: &str,
     keys: &KeyRing,
@@ -830,7 +841,7 @@ pub async fn set_consumer_key(
                 handle: handle.to_string(),
                 why: "the key that signed it is no longer the one registered now",
             },
-            (_, Some(_)) => IdentityError::ConsumerKeyHeld {
+            (_, Some(_)) => IdentityError::GranteeKeyHeld {
                 handle: handle.to_string(),
                 home: home.to_string(),
             },
@@ -842,7 +853,7 @@ pub async fn set_consumer_key(
         keys,
         &Entry {
             actor: by.id,
-            action: "deployment.consumer-key",
+            action: "deployment.grantee-key",
             subject: handle,
             outcome: "ok",
             client: by.client,
@@ -1226,7 +1237,7 @@ mod tests {
             client_origins: origins.iter().map(|s| s.to_string()).collect(),
             return_urls: returns.iter().map(|s| s.to_string()).collect(),
             sign_up: SignUp::Invite,
-            consumer_key: None,
+            grantee_key: None,
         }
     }
 

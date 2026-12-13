@@ -673,7 +673,7 @@ async fn the_door_stores_lists_and_replays() {
 
 /// **F1: a grant that opens a changed table is listed**, outside the digest:
 /// another deployment reads it through this one's door
-/// (`consumer_grants::tables_read`).
+/// (`grantee_grants::tables_read`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_field_lists_the_grants_that_open_its_table() {
     let (_pg, pool) = empty("ordo_plans_readers").await;
@@ -702,7 +702,7 @@ async fn a_removed_field_lists_the_grants_that_open_its_table() {
     );
     assert!(
         n.line()
-            .contains("the consumer changes its `external` first"),
+            .contains("the grantee changes its `external` first"),
         "{}",
         n.line()
     );

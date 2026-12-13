@@ -71,8 +71,8 @@ pub struct Program {
 /// (`plan-federation-grants.md` §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantDecl {
-    /// The consumer's local nickname, upper-cased into
-    /// `ORDO_CONSUMER_<NAME>_CLIENT`; for `grant provider`, the sign-in
+    /// The grantee's local nickname, upper-cased into
+    /// `ORDO_GRANTEE_<NAME>_CLIENT`; for `grant provider`, the sign-in
     /// connection's name.
     pub name: Ident,
     /// `grant provider <name>`: every deployment registered at that

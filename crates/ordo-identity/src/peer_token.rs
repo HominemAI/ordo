@@ -1,21 +1,21 @@
 //! Tokens one Ordo deployment uses to call another
 //! (`plan-federation-grants.md` 5, step G2).
 //!
-//! The words: the **granter** holds the data, the **consumer** calls the
+//! The words: the **granter** holds the data, the **grantee** calls the
 //! granter's door. Both are deployments registered at one Ordo identity
 //! service.
 //!
-//! - The consumer proves itself at the service's token endpoint with a
+//! - The grantee proves itself at the service's token endpoint with a
 //!   **client assertion** (RFC 7523, `private_key_jwt`): a short JWT it
-//!   signs with its **consumer key**. The key is Ed25519 and is derived
-//!   from the deployment's master key and its handle ([`consumer_key`]), so
+//!   signs with its **grantee key**. The key is Ed25519 and is derived
+//!   from the deployment's master key and its handle ([`grantee_key`]), so
 //!   no person makes, copies or stores a private key. Only the public half
 //!   is registered at the service.
-//! - **On behalf of a person** (RFC 8693 token exchange): the consumer
+//! - **On behalf of a person** (RFC 8693 token exchange): the grantee
 //!   sends the person's ID token it holds and gets a token whose `sub` is
 //!   the person, `aud` is the granter ([`audience`]) and `act.sub` is the
-//!   consumer. Its header `typ` is [`TYP_ON_BEHALF`].
-//! - **As itself** (`client_credentials`): `sub` is the consumer, `aud` the
+//!   grantee. Its header `typ` is [`TYP_ON_BEHALF`].
+//! - **As itself** (`client_credentials`): `sub` is the grantee, `aud` the
 //!   granter, no `act`. Its header `typ` is [`TYP_AS_ITSELF`] and its `kind`
 //!   claim is `client`, so a verifier that wants a person never reads it as
 //!   one.
@@ -41,25 +41,25 @@ pub const TOKEN_TYPE_ID_TOKEN: &str = "urn:ietf:params:oauth:token-type:id_token
 pub const TOKEN_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 /// The header `typ` of a token on behalf of a person.
 pub const TYP_ON_BEHALF: &str = "ordo-peer+jwt";
-/// The header `typ` of a token for a consumer acting as itself.
+/// The header `typ` of a token for a grantee acting as itself.
 pub const TYP_AS_ITSELF: &str = "ordo-client+jwt";
-/// The header `typ` of a consumer's client assertion.
+/// The header `typ` of a grantee's client assertion.
 pub const TYP_CLIENT_ASSERTION: &str = "ordo-client-assertion+jwt";
 /// The `kind` claim of each.
 pub const KIND_PERSON: &str = "person";
 pub const KIND_CLIENT: &str = "client";
-/// The subject token type of a consumer's own session statement (RFC 8693,
-/// a JWT): what the consumer exchanges once the person's ID token has
+/// The subject token type of a grantee's own session statement (RFC 8693,
+/// a JWT): what the grantee exchanges once the person's ID token has
 /// expired (step G5, board `federation-build-5-choices-from-steps` ask 2).
 pub const TOKEN_TYPE_JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
 /// The header `typ` of that statement.
 pub const TYP_SESSION: &str = "ordo-session+jwt";
 
-/// A consumer's statement that it holds a live session for `person`: `iss`
-/// the consumer, `sub` the person (their id at the identity service), `aud`
-/// the service's issuer, signed with the consumer key. The service takes it
-/// as the subject of a token exchange from that consumer only, for a person
-/// still a member of it, so the consumer keeps acting for a person past
+/// A grantee's statement that it holds a live session for `person`: `iss`
+/// the grantee, `sub` the person (their id at the identity service), `aud`
+/// the service's issuer, signed with the grantee key. The service takes it
+/// as the subject of a token exchange from that grantee only, for a person
+/// still a member of it, so the grantee keeps acting for a person past
 /// their 10-minute ID token without holding any token of theirs.
 pub fn session_subject(
     client_id: &str,
@@ -79,15 +79,35 @@ pub fn session_subject(
     sign_jwt(&json!({ "alg": "EdDSA", "typ": TYP_SESSION }), &claims, key)
 }
 
-/// The header `typ` of a consumer's statement that rotates its own key.
+/// The header `typ` of a grantee's statement that rotates its own key.
 pub const TYP_KEY_ROTATION: &str = "ordo-key-rotation+jwt";
-/// The claim of that statement naming the new public key.
-pub const CLAIM_NEW_KEY: &str = "consumerKey";
+/// The claim of that statement naming the new public key. Also the field
+/// that names a grantee key in the identity service's key requests and
+/// answers.
+pub const CLAIM_NEW_KEY: &str = "granteeKey";
+/// [`CLAIM_NEW_KEY`] as it was named before "consumer" became "grantee"
+/// (owner, 2026-12-12). Sent beside the new name, and read when it is
+/// missing, so a grantee and an identity service on releases either side
+/// of the rename still read each other. Dropped once no release reads it.
+pub const OLD_CLAIM_NEW_KEY: &str = "consumerKey";
+/// The key a rotation replaced, while it is still accepted, in the
+/// service's key answer; and its earlier name.
+pub const FIELD_PREVIOUS_KEY: &str = "previousGranteeKey";
+pub const OLD_FIELD_PREVIOUS_KEY: &str = "previousConsumerKey";
+/// Until when that key is accepted, unix seconds; and its earlier name.
+pub const FIELD_PREVIOUS_KEY_UNTIL: &str = "previousGranteeKeyUntil";
+pub const OLD_FIELD_PREVIOUS_KEY_UNTIL: &str = "previousConsumerKeyUntil";
+
+/// Field `new` of `v`, or `old` when `new` is missing: the one reading of
+/// a wire name that was renamed, for a peer on the release before.
+pub fn renamed_field<'a>(v: &'a Value, new: &str, old: &str) -> Option<&'a Value> {
+    v.get(new).or_else(|| v.get(old))
+}
 /// The claim asking how long the replaced key stays accepted, in seconds.
 pub const CLAIM_OVERLAP: &str = "overlapSecs";
 
-/// A consumer's statement that it moves to the consumer key `new_public`
-/// (base64url): `iss` and `sub` the consumer, `aud` the service's issuer,
+/// A grantee's statement that it moves to the grantee key `new_public`
+/// (base64url): `iss` and `sub` the grantee, `aud` the service's issuer,
 /// a fresh `jti`, signed with the key the service holds for it now. The
 /// service takes it once, in place of a token, so a stolen admin token
 /// cannot replace the key (`plan-federation-grants.md` G9).
@@ -110,6 +130,7 @@ pub fn key_rotation(
         "exp": exp,
         "jti": jti,
         CLAIM_NEW_KEY: new_public,
+        OLD_CLAIM_NEW_KEY: new_public,
     });
     if let Some(o) = overlap_secs {
         claims[CLAIM_OVERLAP] = json!(o);
@@ -128,24 +149,27 @@ pub fn audience(granter: &str) -> String {
     format!("ordo-peer:{granter}")
 }
 
-/// The consumer key of the deployment `handle`, derived from its master
+/// The grantee key of the deployment `handle`, derived from its master
 /// key: HMAC-SHA256 under the master key over a fixed label and the
 /// handle, used as an Ed25519 seed. The same master key and handle give
 /// the same key on every node, and 2 deployments that share a master key
 /// still get 2 keys.
-pub fn consumer_key(master: &[u8], handle: &str) -> SigningKey {
+pub fn grantee_key(master: &[u8], handle: &str) -> SigningKey {
+    // The domain tag keeps the earlier word "consumer" (renamed "grantee"
+    // 2026-12-12): it is an input to the key, and changing it would change
+    // every registered key.
     let mut msg = b"ordo-consumer-key/v1\0".to_vec();
     msg.extend_from_slice(handle.as_bytes());
     SigningKey::from_bytes(&ordo_crypto::hmac_sha256(master, &msg))
 }
 
-/// The registered form of a consumer key's public half: base64url of its
+/// The registered form of a grantee key's public half: base64url of its
 /// 32 bytes.
 pub fn public_text(public: &VerifyingKey) -> String {
     b64url_encode(public.as_bytes())
 }
 
-/// A client assertion (RFC 7523 2.2): `iss` and `sub` the consumer's
+/// A client assertion (RFC 7523 2.2): `iss` and `sub` the grantee's
 /// client id, `aud` the token endpoint, a fresh `jti`, issued at `iat`,
 /// expiring at `exp`, header `typ` [`TYP_CLIENT_ASSERTION`]. The service
 /// takes each `jti` once.
@@ -186,14 +210,14 @@ pub fn sign_jwt(header: &Value, claims: &Value, key: &SigningKey) -> String {
 // ── the call chain (`plan-federation-grants.md` 2 rule 9, 7) ─────────────
 
 /// The claim that lists the deployments a call has passed through, the
-/// consumer that asked for the token last. The service writes it, so it is
+/// grantee that asked for the token last. The service writes it, so it is
 /// covered by the token's signature and cannot be stripped on the way.
 pub const CHAIN_CLAIM: &str = "chain";
-/// The token endpoint's form field a consumer sends its own incoming chain
+/// The token endpoint's form field a grantee sends its own incoming chain
 /// in: the handles, space-separated, oldest first. Absent for a call that
-/// starts at the consumer.
+/// starts at the grantee.
 pub const CHAIN_PARAM: &str = "ordo_chain";
-/// The longest chain a token may carry, the consumer included, when the
+/// The longest chain a token may carry, the grantee included, when the
 /// reader's setting is unset: the service's `ORDO_IDENTITY_PEER_MAX_CHAIN`,
 /// the granter's `ORDO_PEER_MAX_CHAIN`.
 pub const DEFAULT_MAX_CHAIN: usize = 8;
@@ -207,7 +231,7 @@ pub fn valid_handle(h: &str) -> bool {
 }
 
 /// Read [`CHAIN_PARAM`]: handles separated by spaces or commas, fewer than
-/// `max` so the consumer fits after them. `setting` names where `max` comes
+/// `max` so the grantee fits after them. `setting` names where `max` comes
 /// from. `Err` says what is wrong with it.
 pub fn parse_chain(text: &str, max: usize, setting: &str) -> Result<Vec<String>, String> {
     let chain: Vec<String> = text
@@ -257,9 +281,9 @@ pub fn is_peer_shape(token: &str) -> bool {
 /// Whom a token speaks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerKind {
-    /// `sub` is a person; the consumer is `act.sub`.
+    /// `sub` is a person; the grantee is `act.sub`.
     OnBehalf,
-    /// `sub` is the consumer; no person.
+    /// `sub` is the grantee; no person.
     AsItself,
 }
 
@@ -268,14 +292,14 @@ pub enum PeerKind {
 pub struct PeerClaims {
     pub iss: String,
     pub aud: String,
-    /// The person (on behalf) or the consumer (as itself), as the service
+    /// The person (on behalf) or the grantee (as itself), as the service
     /// names them.
     pub sub: String,
     /// The calling deployment's handle.
-    pub consumer: String,
+    pub grantee: String,
     pub kind: PeerKind,
-    /// The deployments the call passed through, the consumer last. A token
-    /// from a service that wrote no chain reads as the consumer alone.
+    /// The deployments the call passed through, the grantee last. A token
+    /// from a service that wrote no chain reads as the grantee alone.
     pub chain: Vec<String>,
     pub iat: u64,
     pub exp: u64,
@@ -291,7 +315,7 @@ pub struct Expect<'a> {
     pub now: u64,
     /// How far ahead `iat` may be.
     pub leeway_secs: u64,
-    /// The longest chain taken, the consumer included.
+    /// The longest chain taken, the grantee included.
     pub max_chain: usize,
 }
 
@@ -335,7 +359,7 @@ pub fn verify(
         .filter(|s| !s.is_empty())
         .ok_or(PeerTokenError::Malformed("no-sub"))?;
     let client_id = text("client_id").ok_or(PeerTokenError::Malformed("no-client-id"))?;
-    let consumer = match kind {
+    let grantee = match kind {
         PeerKind::OnBehalf => {
             if text("kind").as_deref() != Some(KIND_PERSON) {
                 return Err(PeerTokenError::Malformed("kind"));
@@ -365,14 +389,14 @@ pub fn verify(
     let exp = num("exp").ok_or(PeerTokenError::Malformed("no-exp"))?;
     let iat = num("iat").unwrap_or(0);
     let chain = match c.get(CHAIN_CLAIM) {
-        None => vec![consumer.clone()],
+        None => vec![grantee.clone()],
         Some(Value::Array(list)) => {
             let chain: Option<Vec<String>> = list
                 .iter()
                 .map(|h| h.as_str().filter(|h| valid_handle(h)).map(str::to_string))
                 .collect();
             match chain {
-                Some(c) if !c.is_empty() && c.last() == Some(&consumer) => {
+                Some(c) if !c.is_empty() && c.last() == Some(&grantee) => {
                     if c.len() > expect.max_chain {
                         return Err(PeerTokenError::ChainTooLong(c.len()));
                     }
@@ -400,7 +424,7 @@ pub fn verify(
         iss,
         aud,
         sub,
-        consumer,
+        grantee,
         kind,
         chain,
         iat,
@@ -459,10 +483,7 @@ mod tests {
         let t = sign(TYP_ON_BEHALF, person.clone());
         assert!(is_peer_shape(&t));
         let c = verify(&t, &jwks, &expect).unwrap();
-        assert_eq!(
-            (c.kind, c.consumer.as_str()),
-            (PeerKind::OnBehalf, "viewer")
-        );
+        assert_eq!((c.kind, c.grantee.as_str()), (PeerKind::OnBehalf, "viewer"));
         assert_eq!(c.chain, ["viewer"]);
 
         // The person's kind under the client's `typ` is refused.
@@ -471,7 +492,7 @@ mod tests {
             verify(&t, &jwks, &expect),
             Err(PeerTokenError::Malformed("kind"))
         );
-        // A chain that does not end with the consumer is refused.
+        // A chain that does not end with the grantee is refused.
         let mut forged = person.clone();
         forged["chain"] = json!(["viewer", "notes"]);
         let t = sign(TYP_ON_BEHALF, forged);
@@ -512,19 +533,19 @@ mod tests {
     }
 
     #[test]
-    fn a_consumer_key_is_fixed_by_the_master_key_and_the_handle() {
-        let a = consumer_key(&[7; 32], "notes");
+    fn a_grantee_key_is_fixed_by_the_master_key_and_the_handle() {
+        let a = grantee_key(&[7; 32], "notes");
         assert_eq!(
             a.verifying_key(),
-            consumer_key(&[7; 32], "notes").verifying_key()
+            grantee_key(&[7; 32], "notes").verifying_key()
         );
         assert_ne!(
             a.verifying_key(),
-            consumer_key(&[7; 32], "viewer").verifying_key()
+            grantee_key(&[7; 32], "viewer").verifying_key()
         );
         assert_ne!(
             a.verifying_key(),
-            consumer_key(&[8; 32], "notes").verifying_key()
+            grantee_key(&[8; 32], "notes").verifying_key()
         );
         assert_eq!(public_text(&a.verifying_key()).len(), 43);
     }

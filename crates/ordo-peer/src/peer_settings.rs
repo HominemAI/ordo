@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ordo_identity::peer_token;
 
-use crate::consumer_grants;
+use crate::grantee_grants;
 use ordo_signin::identity_keys::{DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV};
 
 /// The most tokens the door remembers at once:
@@ -28,7 +28,7 @@ pub const LEEWAY_SECS_ENV: &str = "ORDO_PEER_DOOR_LEEWAY_SECS";
 /// [`LEEWAY_SECS_ENV`]'s default.
 pub const DEFAULT_LEEWAY_SECS: u64 = 30;
 /// The longest chain of deployments a token this door takes may carry, the
-/// consumer included: `ORDO_PEER_MAX_CHAIN`.
+/// grantee included: `ORDO_PEER_MAX_CHAIN`.
 pub const MAX_CHAIN_ENV: &str = "ORDO_PEER_MAX_CHAIN";
 
 /// Where this deployment stands with the identity service, for peers.
@@ -60,7 +60,7 @@ impl PeerSettings {
             .split([',', ' '])
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .filter(|m| consumer_grants::provider_is_identity_service(m, var).is_ok())
+            .filter(|m| grantee_grants::provider_is_identity_service(m, var).is_ok())
             .map(str::to_string)
             .collect();
         let connection = match found.as_slice() {

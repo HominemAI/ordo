@@ -144,7 +144,7 @@ pub struct IdentityAccess {
     /// person's deployment token reaches an app op anywhere.
     pub clones: std::sync::OnceLock<Arc<clones::CloneAccess>>,
     /// The door for other Ordo deployments (`plan-federation-grants.md`,
-    /// step G3): what a token from the identity service for a consumer is
+    /// step G3): what a token from the identity service for a grantee is
     /// checked with. Unset, every such token gets the uniform denial.
     pub peer: std::sync::OnceLock<Arc<peer_door::PeerDoor>>,
     /// Whether a space still has key custody (PR 59 finding). A space the
@@ -599,7 +599,7 @@ impl IdentityAccess {
     /// (`plan-federation-grants.md` 5, step G3). The grant decides first
     /// ([`peer_door::PeerDoor::decide`]); on behalf of a person, the access
     /// engine then decides for that person as for a direct sign-in. Every
-    /// call is recorded with the person and the consumer.
+    /// call is recorded with the person and the grantee.
     fn check_peer(
         &self,
         token: &str,
@@ -654,13 +654,13 @@ impl IdentityAccess {
             peer_door::PeerDecision::Refused {
                 decision, subject, ..
             } => deny(subject, decision, "peer"),
-            peer_door::PeerDecision::AsItself { consumer, subject } => {
+            peer_door::PeerDecision::AsItself { grantee, subject } => {
                 allowed(subject);
-                AccessDecision::allow(format!("consumer:{consumer}"))
+                AccessDecision::allow(peer_door::agent(&grantee))
             }
             peer_door::PeerDecision::OnBehalf {
                 person,
-                consumer,
+                grantee,
                 subject,
             } => {
                 use ordo_identity::access::Decision;
@@ -689,7 +689,7 @@ impl IdentityAccess {
                             .unwrap_or_else(|| person.0.clone());
                         AccessDecision::Allow {
                             principal: member,
-                            agent: Some(format!("consumer:{consumer}")),
+                            agent: Some(peer_door::agent(&grantee)),
                         }
                     }
                     Decision::Deny { reason, .. } => {
@@ -881,7 +881,7 @@ impl AccessChecker for IdentityAccess {
             DoorRefusal::DownloadNotForCaller => RecordedDecision::DownloadNotForCaller,
         };
         let cspace = space.map(|s| ordo_commandlog::SpaceId(s.to_string()));
-        // Another deployment's token: its person and consumer when the gate
+        // Another deployment's token: its person and grantee when the gate
         // saw it.
         if let Some(t) = token.filter(|t| ordo_identity::peer_token::is_peer_shape(t)) {
             let subject = self
@@ -1105,7 +1105,7 @@ impl AccessChecker for IdentityAccess {
         ))
     }
 
-    /// Another deployment's call refused by name: the consumer, the op, and
+    /// Another deployment's call refused by name: the grantee, the op, and
     /// the grant line or setting that would allow it (step G3).
     fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<String> {
         if !ordo_identity::peer_token::is_peer_shape(token) {

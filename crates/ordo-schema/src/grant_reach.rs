@@ -1,7 +1,7 @@
 //! What a `grant` block's lines open (`plan-federation-grants.md` 3).
 //!
 //! The one reading of a grant's lines: the last line that matches an op
-//! decides it. The apply's expansion (`ordo_peer::consumer_grants::expand`)
+//! decides it. The apply's expansion (`ordo_peer::grantee_grants::expand`)
 //! and a plan's "who reads this table" ([`tables_read`]) both read here, so
 //! a plan names exactly the grants the door would honour.
 

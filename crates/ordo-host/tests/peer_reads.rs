@@ -4,10 +4,10 @@
 //!
 //! `notes` is the granter: a door on a loopback socket over its own
 //! database, holding `memo` and `secret`, granting `note_viewer`
-//! `std.memo.list` on behalf of a person, tied to the consumer `viewer`.
+//! `std.memo.list` on behalf of a person, tied to the grantee `viewer`.
 //! Every call to its door that reads `memo` is counted.
 //!
-//! `viewer` is the consumer: its own database, `peer notes` with
+//! `viewer` is the grantee: its own database, `peer notes` with
 //! `ORDO_PEER_NOTES_URL` set, externals over `notes.memo`, and a native
 //! `bookmark` whose `note` refs one. Its reads run through its own
 //! executor ([`FixtureExecutor`]), as the door runs them.
@@ -48,7 +48,7 @@ use ordo_crypto::SpaceId;
 use ordo_exec::route::PoolResolver;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::auth::AuthState;
-use ordo_host::consumer_grants as cg;
+use ordo_host::grantee_grants as cg;
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
 use ordo_host::metrics::Metrics;
@@ -113,8 +113,8 @@ grant note_viewer {
 }
 "#;
 
-/// The consumer's program, after the conformance fixture.
-const CONSUMER: &str = r#"
+/// The grantee's program, after the conformance fixture.
+const GRANTEE: &str = r#"
 peer notes {
   std.memo.list
   rankedMemos
@@ -230,7 +230,7 @@ op topRanked =
 "#;
 
 fn key_of(handle: &str) -> SigningKey {
-    peer_token::consumer_key(&MASTER, handle)
+    peer_token::grantee_key(&MASTER, handle)
 }
 
 // ───────────────────────── the identity service ─────────────────────────
@@ -244,7 +244,7 @@ struct Ids {
 
 impl Ids {
     /// A service with `notes` and `viewer` registered, open, `viewer` with
-    /// its consumer key.
+    /// its grantee key.
     async fn start(name: &str) -> Ids {
         let c = PoolConfig::from_env();
         let db = format!("ordo_peerr_ids_{name}");
@@ -292,7 +292,7 @@ impl Ids {
                     client_origins: vec![issuer.clone()],
                     return_urls: vec![format!("{issuer}/{handle}/auth/callback/ids")],
                     sign_up: SignUp::Open,
-                    consumer_key: (handle == "viewer")
+                    grantee_key: (handle == "viewer")
                         .then(|| peer_token::public_text(&key_of(handle).verifying_key())),
                 },
             )
@@ -694,7 +694,7 @@ impl Granter {
             ("ORDO_AUTH_IDS_ISSUER".into(), ids.issuer.clone()),
             ("ORDO_IDENTITY_ORIGIN".into(), ids.issuer.clone()),
             ("ORDO_IDENTITY_DEPLOYMENT".into(), "notes".into()),
-            ("ORDO_CONSUMER_NOTE_VIEWER_CLIENT".into(), "viewer".into()),
+            ("ORDO_GRANTEE_NOTE_VIEWER_CLIENT".into(), "viewer".into()),
         ]);
         let store = Arc::new(
             PgDirectoryStore::open(PoolConfig {
@@ -853,15 +853,15 @@ impl Granter {
     }
 }
 
-// ─────────────────────────────── the consumer ───────────────────────────────
+// ─────────────────────────────── the grantee ───────────────────────────────
 
-struct Consumer {
+struct Grantee {
     exec: FixtureExecutor,
     specs: Vec<OpSpec>,
     /// The same program and database through `Executor::read_as`, which
     /// has no client to another deployment's door.
     plain: ordo_exec::Executor,
-    /// The deployment's own database, held for as long as the consumer.
+    /// The deployment's own database, held for as long as the grantee.
     _pg: Pg,
 }
 
@@ -902,15 +902,15 @@ impl PoolResolver for TwinApart {
     }
 }
 
-impl Consumer {
+impl Grantee {
     /// `viewer` over its own database, its peer `notes` at `door`, Ada a
     /// member as `mem_ann` and 100 bookmarks, one on each of `m001` to
     /// `m100`.
     async fn start(name: &str, ids: &Ids, door: &str, ada: &str, extra: &[(&str, &str)]) -> Self {
-        Consumer::start_with(name, ids, door, ada, extra, false).await
+        Grantee::start_with(name, ids, door, ada, extra, false).await
     }
 
-    /// [`Consumer::start`], with [`TWIN`] in a database of its own when
+    /// [`Grantee::start`], with [`TWIN`] in a database of its own when
     /// `twin` is set.
     async fn start_with(
         name: &str,
@@ -920,8 +920,8 @@ impl Consumer {
         extra: &[(&str, &str)],
         twin: bool,
     ) -> Self {
-        let source = format!("{FIXTURE}\n{CONSUMER}");
-        let mut f = Fixture::from_source(&source, SEED).expect("the consumer compiles");
+        let source = format!("{FIXTURE}\n{GRANTEE}");
+        let mut f = Fixture::from_source(&source, SEED).expect("the grantee compiles");
         let mut vars: HashMap<String, String> = HashMap::from([
             ("ORDO_IDENTITY_URL".into(), ids.url.clone()),
             ("ORDO_IDENTITY_ORIGIN".into(), ids.issuer.clone()),
@@ -1013,7 +1013,7 @@ impl Consumer {
         } else {
             ordo_host::spaces::Spaces::new(deployment)
         };
-        Consumer {
+        Grantee {
             exec: FixtureExecutor {
                 spaces,
                 pg: pg.clone(),
@@ -1071,17 +1071,17 @@ impl Consumer {
     }
 }
 
-async fn stage(name: &str) -> (Ids, Granter, Consumer) {
+async fn stage(name: &str) -> (Ids, Granter, Grantee) {
     stage_with(name, &[]).await
 }
 
-/// [`stage`], with `extra` settings on the consumer.
-async fn stage_with(name: &str, extra: &[(&str, &str)]) -> (Ids, Granter, Consumer) {
+/// [`stage`], with `extra` settings on the grantee.
+async fn stage_with(name: &str, extra: &[(&str, &str)]) -> (Ids, Granter, Grantee) {
     let ids = Ids::start(name).await;
     let ada = ids.sign_up("viewer", "Ada", 91).await;
     let bob = ids.sign_up("notes", "Bob", 92).await;
     let granter = Granter::start(name, &ids, &ada, &bob).await;
-    let viewer = Consumer::start(name, &ids, &granter.address, &ada, extra).await;
+    let viewer = Grantee::start(name, &ids, &granter.address, &ada, extra).await;
     (ids, granter, viewer)
 }
 
@@ -1272,7 +1272,7 @@ async fn caller_on_a_peer_entity_is_the_granters_and_holds_past_the_id_token() {
     assert_eq!(sent["limit"], 50, "{sent}");
 
     // 20 minutes on: Ada's ID token would have expired twice over. The
-    // consumer's own session statement still buys a token for her.
+    // grantee's own session statement still buys a token for her.
     ids.clock.advance(20 * 60);
     let again = viewer
         .read("myEntries", "mem_ann")
@@ -1320,7 +1320,7 @@ async fn a_granter_that_does_not_answer_refuses_the_op_after_the_timeout() {
             held.push(s);
         }
     });
-    let viewer = Consumer::start(
+    let viewer = Grantee::start(
         "timeout",
         &ids,
         &format!("http://{addr}"),
@@ -1416,7 +1416,7 @@ async fn a_sealed_field_is_opened_by_the_granter_and_never_stored_plain() {
         .write("addDiary", json!({ "body": "plain words" }))
         .await;
 
-    // The consumer reads the plain value through the door: the granter
+    // The grantee reads the plain value through the door: the granter
     // opened it in its own answer, under its own rules for Ada.
     let rows = viewer
         .read("allDiaries", "mem_ann")
@@ -1426,7 +1426,7 @@ async fn a_sealed_field_is_opened_by_the_granter_and_never_stored_plain() {
     assert_eq!(rows[0]["body"], "plain words", "{rows:?}");
 
     // The granter's table holds no plaintext, and no key left it: the
-    // consumer was handed text, never a seal.
+    // grantee was handed text, never a seal.
     let stored = granter
         .pg
         .query("SELECT body::text FROM diary")
@@ -1448,7 +1448,7 @@ async fn a_tenant_in_its_own_database_reaches_the_peer_through_the_door() {
     let ada = ids.sign_up("viewer", "Ada", 94).await;
     let bob = ids.sign_up("notes", "Bob", 95).await;
     let granter = Granter::start("tenantdb", &ids, &ada, &bob).await;
-    let viewer = Consumer::start_with("tenantdb", &ids, &granter.address, &ada, &[], true).await;
+    let viewer = Grantee::start_with("tenantdb", &ids, &granter.address, &ada, &[], true).await;
 
     // From the tenant's own database: the granter decides `$caller` for
     // Ada, whose sign-in link is in the deployment's database.
@@ -1535,7 +1535,7 @@ async fn a_space_the_person_is_not_in_is_refused_by_name_as_a_stranger_is() {
     assert_eq!(granter.calls(), 2, "the granter decided both");
 }
 
-/// With nobody signed in, the call would be made as the consumer itself,
+/// With nobody signed in, the call would be made as the grantee itself,
 /// which reaches only the granter's default space: naming another is
 /// refused here, by name, before the granter is asked.
 #[tokio::test(flavor = "multi_thread")]
@@ -1681,7 +1681,7 @@ async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
     let ada = ids.sign_up("viewer", "Ada", 91).await;
     let bob = ids.sign_up("notes", "Bob", 92).await;
     let granter = Granter::start_away("away", &ids, &ada, &bob).await;
-    let viewer = Consumer::start("away", &ids, &granter.address, &ada, &[]).await;
+    let viewer = Grantee::start("away", &ids, &granter.address, &ada, &[]).await;
     let rows = viewer
         .read("notesSpaces", "mem_ann")
         .await
@@ -1722,7 +1722,7 @@ async fn a_person_with_seats_only_in_tenants_lists_them_through_the_peer() {
 /// More spaces than one page of the granter's (50) and than the op's
 /// `take 50`: the 50 listed are the first 50 of all 64 by `tenant`, never
 /// the first 50 the granter happened to send. No sort or take is sent for
-/// `std.person.tenants`, so the consumer reads every page of it and sorts
+/// `std.person.tenants`, so the grantee reads every page of it and sorts
 /// and takes here (review of PR 192, finding 7).
 #[tokio::test(flavor = "multi_thread")]
 async fn more_spaces_than_a_page_are_listed_in_the_right_top_n() {
@@ -1730,7 +1730,7 @@ async fn more_spaces_than_a_page_are_listed_in_the_right_top_n() {
     let ada = ids.sign_up("viewer", "Ada", 91).await;
     let bob = ids.sign_up("notes", "Bob", 92).await;
     let granter = Granter::start_seated("many", &ids, &ada, &bob, 60).await;
-    let viewer = Consumer::start("many", &ids, &granter.address, &ada, &[]).await;
+    let viewer = Grantee::start("many", &ids, &granter.address, &ada, &[]).await;
     let rows = viewer
         .read("notesSpaces", "mem_ann")
         .await
@@ -1751,7 +1751,7 @@ async fn more_spaces_than_a_page_are_listed_in_the_right_top_n() {
 /// /live/{stream}` refuse an op that is not live-capable
 /// (`ordo_api` router, `live_checks`), and the catalog marks every read
 /// that reaches an external not live-capable (`op_catalog`). This pins
-/// it for each op of the consumer that reads `notes` (review of PR 192,
+/// it for each op of the grantee that reads `notes` (review of PR 192,
 /// finding 10).
 #[tokio::test(flavor = "multi_thread")]
 async fn no_read_of_a_peer_is_followed_live() {

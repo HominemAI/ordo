@@ -145,7 +145,7 @@ pub use ordo_metrics::{decrypt_seen, metrics, node_status, observed_cost};
 // the old paths stay so no caller changes. The granter's door
 // (`peer_door`) and the peer ops (`peer_ops`) stay here.
 pub use ordo_peer::{
-    consumer_grants, peer_client, peer_key, peer_reads, peer_settings, peer_uses, peer_watch,
+    grantee_grants, peer_client, peer_key, peer_reads, peer_settings, peer_uses, peer_watch,
 };
 
 // The security stream is the crate `ordo-secstream` (plan-host-split.md,

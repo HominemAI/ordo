@@ -34,11 +34,11 @@ granter keeps no record of it. For that it reads the settings the host reads:
 `ORDO_SPACE`, `ORDO_KEY_PROVIDER` and its master settings, `ORDO_IDENTITY_URL`,
 `ORDO_IDENTITY_ORIGIN`, `ORDO_IDENTITY_DEPLOYMENT`, and each granter's
 `ORDO_PEER_<NAME>_URL` and `ORDO_PEER_<NAME>_SPACE`. A missing one is refused by
-name. `--direct` does not register the consumer key; `ordo peers register-key`
-does, through the door. The first program of a consumer has no door to go
+name. `--direct` does not register the grantee key; `ordo peers register-key`
+does, through the door. The first program of a grantee has no door to go
 through, so its deployment owner runs `ordo peers key --direct` with the same
 settings. It prints the key and the identity service command that registers
-it, `ordo-identity-service deployment consumer-key <handle> <key>`, which the
+it, `ordo-identity-service deployment grantee-key <handle> <key>`, which the
 service's admin runs once. The first `--direct` apply then passes. A program
 with no `peer` block reads none of these.
 `ordo rollback --direct` stores no version, so it runs no grant check and needs

@@ -487,11 +487,11 @@ async fn the_apply_path_and_a_sealed_index_are_refused_by_name() {
     assert!(text.contains("seal_then_index"), "{text}");
 }
 
-/// **A consumer reading through the door does not stop a seal** (step G7
+/// **A grantee reading through the door does not stop a seal** (step G7
 /// of `plan-federation-grants.md`): the door opens the field in its own
 /// answers, so the seal's plan stores its step.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_seal_of_a_field_a_door_consumer_reads_is_not_refused() {
+async fn a_seal_of_a_field_a_door_grantee_reads_is_not_refused() {
     let with_grant = |src: String| src + "\ngrant note_viewer {\n  std.note.list\n}\n";
     let (_rpg, registry) = empty("ordo_seal_grant_reg").await;
     store(&registry, &with_grant(v1())).await;

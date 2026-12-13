@@ -454,7 +454,7 @@ pub struct Schema {
     pub peer_uses: Vec<PeerUses>,
     /// The program's `grant` blocks (`plan-federation-grants.md` §3), as
     /// written. Expanded against the program's ops at apply
-    /// (`ordo_host::consumer_grants`); the door checks the expansion from
+    /// (`ordo_host::grantee_grants`); the door checks the expansion from
     /// step G3.
     pub grants: Vec<ordo_syntax::GrantDecl>,
     /// The program's `prev` marks (`plan-syntax-additions.md` §5), in
@@ -490,7 +490,7 @@ fn prev_marks(program: &Program) -> Vec<prev::PrevMark> {
 impl Schema {
     /// Does this program call another deployment's door: a `peer` block
     /// with ops, or an external read from a peer. What decides whether an
-    /// apply needs the consumer key and a client.
+    /// apply needs the grantee key and a client.
     pub fn calls_peers(&self) -> bool {
         !self.peer_uses.is_empty()
             || self

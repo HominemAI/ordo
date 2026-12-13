@@ -77,7 +77,7 @@ test('notes renames `title`: the viewer reads both lists through it, with each n
     const applied = applyNotes(program);
     expect(applied).toContain('0.3.1');
     // Nothing the viewer is granted changed: no op is named as taken.
-    expect(applied).not.toContain('granted to note_viewer (consumer');
+    expect(applied).not.toContain('granted to note_viewer (grantee');
 
     // Both lists read through the rename, with each note's title.
     await shows(viewer, 'Public notes', open);

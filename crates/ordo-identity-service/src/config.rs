@@ -49,14 +49,17 @@ pub const INVITE_DAYS_ENV: &str = "ORDO_IDENTITY_INVITE_DAYS";
 pub const TOKEN_SECS_ENV: &str = "ORDO_IDENTITY_TOKEN_SECS";
 /// How long a token one deployment holds for another lives (G2).
 pub const PEER_TOKEN_SECS_ENV: &str = "ORDO_IDENTITY_PEER_TOKEN_SECS";
-/// The longest a consumer's client assertion may live (G2).
+/// The longest a grantee's client assertion may live (G2).
 pub const CLIENT_ASSERTION_SECS_ENV: &str = "ORDO_IDENTITY_CLIENT_ASSERTION_SECS";
 /// Env name of [`CLOCK_LEEWAY_SECS`].
 pub const CLOCK_LEEWAY_SECS_ENV: &str = "ORDO_IDENTITY_CLOCK_LEEWAY_SECS";
 /// The longest chain of deployments a peer token may carry (G5b).
 pub const PEER_MAX_CHAIN_ENV: &str = "ORDO_IDENTITY_PEER_MAX_CHAIN";
-/// How long a consumer key a rotation replaced stays accepted (G9).
-pub const CONSUMER_KEY_OVERLAP_SECS_ENV: &str = "ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS";
+/// How long a grantee key a rotation replaced stays accepted (G9).
+pub const GRANTEE_KEY_OVERLAP_SECS_ENV: &str = "ORDO_IDENTITY_GRANTEE_KEY_OVERLAP_SECS";
+/// [`GRANTEE_KEY_OVERLAP_SECS_ENV`] as it was named before "consumer" became
+/// "grantee" (owner, 2026-12-12), still read when the new name is unset.
+pub const OLD_GRANTEE_KEY_OVERLAP_SECS_ENV: &str = "ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS";
 pub const SESSION_IDLE_ENV: &str = "ORDO_IDENTITY_SESSION_IDLE_HOURS";
 pub const SESSION_MAX_ENV: &str = "ORDO_IDENTITY_SESSION_MAX_HOURS";
 pub const GUESSES_PER_ADDRESS_ENV: &str = "ORDO_IDENTITY_GUESSES_PER_ADDRESS";
@@ -105,7 +108,7 @@ pub const TOKEN_SECS: Range = Range {
     unit: "seconds",
 };
 /// A token one deployment holds to call another, on behalf of a person or
-/// as itself (`plan-federation-grants.md` 5). Short: the consumer asks
+/// as itself (`plan-federation-grants.md` 5). Short: the grantee asks
 /// again for each burst of calls.
 pub const PEER_TOKEN_SECS: Range = Range {
     default: 300,
@@ -114,7 +117,7 @@ pub const PEER_TOKEN_SECS: Range = Range {
     unit: "seconds",
 };
 /// The longest chain of deployments one call may pass through, the
-/// consumer that asks last included. A longer one is refused at the token
+/// grantee that asks last included. A longer one is refused at the token
 /// endpoint, naming [`PEER_MAX_CHAIN_ENV`].
 pub const PEER_MAX_CHAIN: Range = Range {
     default: ordo_identity::peer_token::DEFAULT_MAX_CHAIN as u64,
@@ -122,7 +125,7 @@ pub const PEER_MAX_CHAIN: Range = Range {
     max: 64,
     unit: "deployments",
 };
-/// The longest from now a client assertion's `exp` may be. A consumer
+/// The longest from now a client assertion's `exp` may be. A grantee
 /// signs one just before it asks, so a short window is enough; each `jti`
 /// is kept until then to refuse it a second time.
 pub const CLIENT_ASSERTION_SECS: Range = Range {
@@ -131,7 +134,7 @@ pub const CLIENT_ASSERTION_SECS: Range = Range {
     max: 600,
     unit: "seconds",
 };
-/// How far a consumer's clock may run ahead of this service's. A statement
+/// How far a grantee's clock may run ahead of this service's. A statement
 /// it signs may carry an `iat` and an `exp` this far later than allowed.
 pub const CLOCK_LEEWAY_SECS: Range = Range {
     default: 30,
@@ -139,10 +142,10 @@ pub const CLOCK_LEEWAY_SECS: Range = Range {
     max: 300,
     unit: "seconds",
 };
-/// How long the consumer key a rotation replaced stays accepted beside the
-/// new one. Long enough for every node of the consumer to take the new key
+/// How long the grantee key a rotation replaced stays accepted beside the
+/// new one. Long enough for every node of the grantee to take the new key
 /// up (they do within a minute); the rotation may ask for less, never more.
-pub const CONSUMER_KEY_OVERLAP_SECS: Range = Range {
+pub const GRANTEE_KEY_OVERLAP_SECS: Range = Range {
     default: 3600,
     min: 1,
     max: 604_800,
@@ -251,8 +254,8 @@ pub struct IdentityConfig {
     pub clock_leeway_secs: u64,
     /// [`PEER_MAX_CHAIN_ENV`].
     pub peer_max_chain: u64,
-    /// [`CONSUMER_KEY_OVERLAP_SECS_ENV`].
-    pub consumer_key_overlap_secs: u64,
+    /// [`GRANTEE_KEY_OVERLAP_SECS_ENV`].
+    pub grantee_key_overlap_secs: u64,
     pub session_idle_hours: u64,
     pub session_max_hours: u64,
     pub key_rotate_days: u64,
@@ -486,11 +489,32 @@ impl IdentityConfig {
             client_assertion_secs: whole(get, CLIENT_ASSERTION_SECS_ENV, CLIENT_ASSERTION_SECS)?,
             clock_leeway_secs: whole(get, CLOCK_LEEWAY_SECS_ENV, CLOCK_LEEWAY_SECS)?,
             peer_max_chain: whole(get, PEER_MAX_CHAIN_ENV, PEER_MAX_CHAIN)?,
-            consumer_key_overlap_secs: whole(
-                get,
-                CONSUMER_KEY_OVERLAP_SECS_ENV,
-                CONSUMER_KEY_OVERLAP_SECS,
-            )?,
+            grantee_key_overlap_secs: {
+                let given = ordo_env::renamed(
+                    GRANTEE_KEY_OVERLAP_SECS_ENV,
+                    OLD_GRANTEE_KEY_OVERLAP_SECS_ENV,
+                    get,
+                )
+                .map_err(|both| {
+                    IdentityError::setting(
+                        OLD_GRANTEE_KEY_OVERLAP_SECS_ENV,
+                        both.to_string(),
+                        format!("Unset {OLD_GRANTEE_KEY_OVERLAP_SECS_ENV}"),
+                    )
+                })?;
+                let read = |k: &str| {
+                    if k == GRANTEE_KEY_OVERLAP_SECS_ENV {
+                        given.clone()
+                    } else {
+                        get(k)
+                    }
+                };
+                whole(
+                    &read,
+                    GRANTEE_KEY_OVERLAP_SECS_ENV,
+                    GRANTEE_KEY_OVERLAP_SECS,
+                )?
+            },
             session_idle_hours,
             session_max_hours,
             key_rotate_days: whole(get, KEY_ROTATE_DAYS_ENV, KEY_ROTATE_DAYS)?,
@@ -898,6 +922,31 @@ mod tests {
                 .unwrap()
                 .session_max_hours,
             24
+        );
+    }
+
+    /// The overlap's name before "consumer" became "grantee" (owner,
+    /// 2026-12-12) still counts when the new one is unset; both, with
+    /// different values, refuse the boot naming both.
+    #[test]
+    fn the_overlap_s_earlier_name_is_read_and_two_different_values_refused() {
+        let c = with(&[(OLD_GRANTEE_KEY_OVERLAP_SECS_ENV, "60")]).unwrap();
+        assert_eq!(c.grantee_key_overlap_secs, 60);
+        let c = with(&[(GRANTEE_KEY_OVERLAP_SECS_ENV, "90")]).unwrap();
+        assert_eq!(c.grantee_key_overlap_secs, 90);
+        let e = with(&[
+            (GRANTEE_KEY_OVERLAP_SECS_ENV, "90"),
+            (OLD_GRANTEE_KEY_OVERLAP_SECS_ENV, "60"),
+        ])
+        .expect_err("both");
+        assert!(
+            e.to_string().contains(GRANTEE_KEY_OVERLAP_SECS_ENV)
+                && e.to_string().contains(OLD_GRANTEE_KEY_OVERLAP_SECS_ENV),
+            "{e}"
+        );
+        assert_eq!(
+            refused(&[(OLD_GRANTEE_KEY_OVERLAP_SECS_ENV, "soon")]),
+            GRANTEE_KEY_OVERLAP_SECS_ENV
         );
     }
 

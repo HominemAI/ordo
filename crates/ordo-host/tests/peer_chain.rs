@@ -7,7 +7,7 @@
 //! and write guards that walk into it (Ada's own rows,
 //! and `listed or link.shown`, `link.unlocked`). Each is both a granter (a door on a
 //! loopback socket, granting the other `std.widget.list` on behalf of a
-//! person) and a consumer (`peer other`, `ORDO_PEER_OTHER_URL` set to the
+//! person) and a grantee (`peer other`, `ORDO_PEER_OTHER_URL` set to the
 //! other's door). Ada is a member of both.
 //!
 //! What it proves:
@@ -38,7 +38,7 @@ use ordo_api::{
 use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::auth::AuthState;
-use ordo_host::consumer_grants as cg;
+use ordo_host::grantee_grants as cg;
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
 use ordo_host::metrics::Metrics;
@@ -126,7 +126,7 @@ grant mates {
 "#;
 
 fn key_of(handle: &str) -> SigningKey {
-    peer_token::consumer_key(&MASTER, handle)
+    peer_token::grantee_key(&MASTER, handle)
 }
 
 // ───────────────────────── the identity service ─────────────────────────
@@ -140,7 +140,7 @@ struct Ids {
 
 impl Ids {
     /// A service with `north` and `south` registered, open, each with its
-    /// consumer key.
+    /// grantee key.
     async fn start(name: &str) -> Ids {
         let c = PoolConfig::from_env();
         let db = format!("ordo_peerc_ids_{name}");
@@ -188,7 +188,7 @@ impl Ids {
                     client_origins: vec![issuer.clone()],
                     return_urls: vec![format!("{issuer}/{handle}/auth/callback/ids")],
                     sign_up: SignUp::Open,
-                    consumer_key: Some(peer_token::public_text(&key_of(handle).verifying_key())),
+                    grantee_key: Some(peer_token::public_text(&key_of(handle).verifying_key())),
                 },
             )
             .await
@@ -421,7 +421,7 @@ impl Node {
             ("ORDO_AUTH_METHODS".into(), "passkey,ids".into()),
             ("ORDO_AUTH_IDS_KIND".into(), "oidc".into()),
             ("ORDO_AUTH_IDS_ISSUER".into(), ids.issuer.clone()),
-            ("ORDO_CONSUMER_MATES_CLIENT".into(), other.into()),
+            ("ORDO_GRANTEE_MATES_CLIENT".into(), other.into()),
             ("ORDO_PEER_OTHER_URL".into(), other_door.into()),
             ("ORDO_PEER_OTHER_DEPLOYMENT".into(), other.into()),
             ("ORDO_PEER_OTHER_SPACE".into(), DEFAULT_SPACE.into()),
@@ -556,7 +556,7 @@ impl Node {
         )
         .expect("platform specs");
 
-        // The consumer's half: reads of the other through its door.
+        // The grantee's half: reads of the other through its door.
         let client = Arc::new(PeerClient::new(key_of(me), settings.clone(), now));
         deployment.set_peer_reads(Arc::new(DoorReads::new(client, settings)));
 

@@ -66,8 +66,8 @@
 //! names is listed with the version and Ordo release it serves, as its
 //! live grant last said (`peer_ops::GRANTERS_TABLE`). It came through the
 //! door and does not fail the check. Deployments on 2 releases talk only
-//! through the door, whose ops are the contract. A consumer's release is
-//! not known here: a granter keeps nothing about its consumers (owner,
+//! through the door, whose ops are the contract. A grantee's release is
+//! not known here: a granter keeps nothing about its grantees (owner,
 //! 2026-11-30, `federation-build-5-choices-from-steps` ask 29).
 //!
 //! Function code is checked as the host loads it, by hash and table; the
@@ -332,7 +332,7 @@ impl Report {
 
 // ── reading, tolerant of any earlier release's control database ─────────
 
-// ── peers and consumers ─────────────────────────────────────────────────
+// ── peers and grantees ─────────────────────────────────────────────────
 
 /// The peers section. Empty when there are none.
 pub fn neighbour_lines(neighbours: &[Neighbour], this: &str) -> Vec<String> {
@@ -355,7 +355,7 @@ pub fn neighbour_lines(neighbours: &[Neighbour], this: &str) -> Vec<String> {
 ///
 /// Granters come from `schemas`, the checked versions' compiled programs:
 /// each `peer` block, with what its granter last answered (its live grant,
-/// or this deployment's last apply). Consumers are not listed: a granter
+/// or this deployment's last apply). Grantees are not listed: a granter
 /// keeps nothing about them (owner, 2026-11-30, ask 29).
 pub async fn neighbours(
     pool: &Pool,
@@ -879,7 +879,7 @@ pub async fn run(pool: &Pool, cfg: &PoolConfig) -> Result<Report, PoolError> {
         }
     }
     // The granters every checked version that compiles calls, and the
-    // consumers that call this deployment.
+    // grantees that call this deployment.
     let schemas: Vec<ordo_schema::Schema> = artifacts
         .values()
         .filter_map(|a| compile_stored(a).ok())

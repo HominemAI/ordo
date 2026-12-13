@@ -964,7 +964,7 @@ New section. External entities (PR 14), the `peer` line (PR 22) and the
   (`PeerDoor::refresh_grants`; `plan-federation-grants.md` §3). The op
   itself runs as the calling space's pinned version declares it. This
   replaces the `reader` line's rule (corrected 2026-12-10).
-- A pin protects a consumer from nothing. Its `peer` block is checked
+- A pin protects a grantee from nothing. Its `peer` block is checked
   against the granter at each plan, apply and promotion
   (`apply_op::check_peer_blocks`), and a field the granter stops declaring
   is refused by name at the read (`peer_refused`) (corrected 2026-12-10).
@@ -1166,7 +1166,7 @@ Added by the review of 2026-11-23:
   written, and the reader can still read it. That is stale data with no
   error. `plan-evolution-federation.md` §3 closes it (Q1).
   **No longer possible since G8** (corrected 2026-12-10): no deployment reads
-  another's columns. A consumer calls the granter's ops, which serve only
+  another's columns. A grantee calls the granter's ops, which serve only
   declared fields.
 - An orphaned `public` field stops being served at once, and the public
   cache drops (§1.14). Tested through notes
@@ -1250,7 +1250,7 @@ and the running host is the old one. There is one image (owner,
   the check names each granter this deployment calls, with the version
   and release it last sent through the door (`$peergranters`,
   `peer_uses::granters`), `ANOTHER RELEASE` when it differs. A granter
-  keeps nothing about its consumers, so it names none.
+  keeps nothing about its grantees, so it names none.
 
 **Editions (6b).**
 

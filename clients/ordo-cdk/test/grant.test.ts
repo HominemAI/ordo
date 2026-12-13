@@ -44,7 +44,7 @@ describe('grant', () => {
   });
 
   it('checks the name, the lines and duplicates as the parser does', () => {
-    expect(() => grant('noteViewer', ['a'])).toThrow(/grant_block.*ORDO_CONSUMER_<NAME>_CLIENT/);
+    expect(() => grant('noteViewer', ['a'])).toThrow(/grant_block.*ORDO_GRANTEE_<NAME>_CLIENT/);
     expect(() => grant('v', [])).toThrow(/grants nothing/);
     expect(() => grant('v', ['two words'])).toThrow(/is not a line/);
     expect(() => synth(grant('v', ['a']), grant('v', ['b']), notes)).toThrow(/passed twice/);

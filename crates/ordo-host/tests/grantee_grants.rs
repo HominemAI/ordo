@@ -16,7 +16,7 @@
 //!   and the apply, and the version is stored (owner ruling 2026-11-26,
 //!   `federation-build-5-choices-from-steps` ask 4).
 //! - The plan (`std.deployment.plan`) shows each list, refuses what the apply
-//!   refuses, and names `ORDO_CONSUMER_<NAME>_CLIENT`: its value when set, a
+//!   refuses, and names `ORDO_GRANTEE_<NAME>_CLIENT`: its value when set, a
 //!   warning when not.
 //! - notes v2's own file, with a `grant note_viewer` block added, compiles
 //!   and expands.
@@ -31,7 +31,7 @@ use ordo_conformance::Pg;
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::apply_op::{self, ApplyRefused, Report, Would};
-use ordo_host::consumer_grants::{
+use ordo_host::grantee_grants::{
     self as cg, Expanded, MATCHES_NOTHING, PATTERN_INVALID, PROVIDER_NOT_IDENTITY_SERVICE,
 };
 use ordo_host::schema_apply::Program;
@@ -258,7 +258,7 @@ async fn a_line_that_changes_nothing_is_a_warning_and_the_version_is_stored() {
 }
 
 #[tokio::test]
-async fn the_plan_shows_each_list_and_the_consumer_setting() {
+async fn the_plan_shows_each_list_and_the_grantee_setting() {
     let pool = fresh("ordo_cgrant_plan").await;
 
     // The plan refuses what the apply would, and stores nothing.
@@ -284,7 +284,7 @@ async fn the_plan_shows_each_list_and_the_consumer_setting() {
     assert!(
         has(
             &p.notes,
-            "warning     grant note_viewer: ORDO_CONSUMER_NOTE_VIEWER_CLIENT is not set"
+            "warning     grant note_viewer: ORDO_GRANTEE_NOTE_VIEWER_CLIENT is not set"
         ),
         "{:#?}",
         p.notes
@@ -306,7 +306,7 @@ async fn the_plan_shows_each_list_and_the_consumer_setting() {
         }
     };
     let ids = env(vec![
-        ("ORDO_CONSUMER_NOTE_VIEWER_CLIENT", "nv-123"),
+        ("ORDO_GRANTEE_NOTE_VIEWER_CLIENT", "nv-123"),
         ("ORDO_AUTH_HOMINEM_KIND", "oidc"),
         ("ORDO_AUTH_HOMINEM_ISSUER", "https://auth.example.com"),
         ("ORDO_IDENTITY_ORIGIN", "https://auth.example.com"),
@@ -318,7 +318,7 @@ async fn the_plan_shows_each_list_and_the_consumer_setting() {
     assert!(
         has(
             &r.notes,
-            "note_viewer: ORDO_CONSUMER_NOTE_VIEWER_CLIENT=nv-123"
+            "note_viewer: ORDO_GRANTEE_NOTE_VIEWER_CLIENT=nv-123"
         ),
         "{:#?}",
         r.notes
@@ -342,6 +342,40 @@ async fn the_plan_shows_each_list_and_the_consumer_setting() {
     assert_eq!(r.refusals.len(), 1, "{:#?}", r.refusals);
     assert!(
         r.refusals[0].text.contains("is an outside OIDC provider"),
+        "{}",
+        r.refusals[0].text
+    );
+
+    // The setting's name before "consumer" became "grantee" (owner,
+    // 2026-12-12) still ties the grant when the new name is unset.
+    let program = Program::compile(&v1(VIEWER)).expect("compiles");
+    let old = env(vec![("ORDO_CONSUMER_NOTE_VIEWER_CLIENT", "nv-123")]);
+    let r = cg::plan_with(&pool, &program.schema, &program.doc, &old)
+        .await
+        .expect("plans");
+    assert!(r.refusals.is_empty(), "{:#?}", r.refusals);
+    assert!(
+        has(
+            &r.notes,
+            "note_viewer: ORDO_GRANTEE_NOTE_VIEWER_CLIENT=nv-123"
+        ),
+        "{:#?}",
+        r.notes
+    );
+    // Both, to different ids, is refused naming both.
+    let both = env(vec![
+        ("ORDO_GRANTEE_NOTE_VIEWER_CLIENT", "nv-123"),
+        ("ORDO_CONSUMER_NOTE_VIEWER_CLIENT", "nv-456"),
+    ]);
+    let r = cg::plan_with(&pool, &program.schema, &program.doc, &both)
+        .await
+        .expect("plans");
+    assert_eq!(r.refusals.len(), 1, "{:#?}", r.refusals);
+    assert_eq!(r.refusals[0].class, cg::SETTING_TWICE);
+    assert!(
+        r.refusals[0]
+            .text
+            .contains("ORDO_GRANTEE_NOTE_VIEWER_CLIENT and ORDO_CONSUMER_NOTE_VIEWER_CLIENT"),
         "{}",
         r.refusals[0].text
     );

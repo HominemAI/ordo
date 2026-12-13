@@ -553,7 +553,7 @@ async fn on_installed(l: &Listening, from: String, to: String) {
     // opened under the old one closes with
     // `version_changed`.
     live_streams.recheck_now();
-    // A consumer following this deployment's grant reads it again (step
+    // A grantee following this deployment's grant reads it again (step
     // G10): the re-check above reads the serving version at the door, and
     // the door signals its grant read when its grants moved
     // (`PeerDoor::on_grants_changed`, wired at assembly).

@@ -1114,7 +1114,7 @@ op markPaid($title: text) =
   set notes { title: $title }
 # `note_viewer` is a local nickname. The deployment owner ties it to that
 # deployment's id at the identity service with
-# ORDO_CONSUMER_NOTE_VIEWER_CLIENT. Lines are read top to bottom and the last
+# ORDO_GRANTEE_NOTE_VIEWER_CLIENT. Lines are read top to bottom and the last
 # that matches an op decides. The door refuses every op no grant opens, by
 # name. Nothing here opens a table: another deployment reads through ops.
 ```

@@ -1,7 +1,7 @@
 //! `ordo peers key|rotate-key` refuse what they cannot do, by name
 //! (`plan-federation-grants.md` G9). That `ordo apply` registers the key and
 //! a rotation moves it is proved against a real identity service and 2
-//! deployments in `ordo-host/tests/peer_consumer.rs`, which drives the ops
+//! deployments in `ordo-host/tests/peer_grantee.rs`, which drives the ops
 //! these commands call.
 //!
 //! A regression looks like a command that runs with no host, or accepts a
@@ -146,8 +146,8 @@ fn rotate_key_sends_no_identity_token() {
         let (line, body) = read_request(&mut stream);
         let answer = serde_json::json!({ "rows": [{
             "handle": "viewer",
-            "consumerKey": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "previousConsumerKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "granteeKey": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "previousGranteeKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "version": 2,
             "registered": true,
         }]})

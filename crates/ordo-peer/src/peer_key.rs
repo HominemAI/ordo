@@ -1,19 +1,20 @@
-//! Which consumer key this deployment signs with, and whether the identity
+//! Which grantee key this deployment signs with, and whether the identity
 //! service knows it (`plan-federation-grants.md` G9).
 //!
 //! The key is derived from the home space's blind-index key under the
-//! label `$consumerkey` and a version, `v1` at first ([`label`]). A
+//! label `$consumerkey` (the earlier word, kept: it is an input to the
+//! key) and a version, `v1` at first ([`label`]). A
 //! rotation bumps the version, so it needs no new index key. The version
 //! and the public key last registered are kept in one row of
 //! [`TABLE`] in the control database, so both survive a plan, an apply and
 //! a restart, and every node of the deployment signs with the same key.
 //!
-//! Rotating the index key itself rotates the consumer key too: the key the
+//! Rotating the index key itself rotates the grantee key too: the key the
 //! node derives no longer matches [`KeyRecord::registered`], so the plan
 //! says the index key changed ([`KeyState::replaces`]) and the key must be
 //! registered again. A token for the deployment registers its first key
 //! only, so the command that rotates the index key holds both keys and
-//! signs the new consumer key in with the old one
+//! signs the new grantee key in with the old one
 //! (`PeerClient::follow_index_key`); the service keeps the old one accepted
 //! for the overlap, so calls hold. A node that finds the service holding a
 //! key it cannot derive any more is refused by name, with the home reset
@@ -23,9 +24,16 @@
 use ordo_exec::{sql_lit, Pool, PoolError};
 
 /// The one-row table holding [`KeyRecord`].
-pub const TABLE: &str = "$consumerkey";
+pub const TABLE: &str = "$granteekey";
 
-const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$consumerkey" (
+/// [`TABLE`] and the name it had before "consumer" became "grantee"
+/// (owner, 2026-12-12), carried over in place ([`crate::renamed_table`]).
+pub const RENAMED: crate::renamed_table::Renamed = crate::renamed_table::Renamed {
+    old: "$consumerkey",
+    new: TABLE,
+};
+
+const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$granteekey" (
   "id"            int    PRIMARY KEY CHECK ("id" = 1),
   "version"       int    NOT NULL,
   "registered"    text,
@@ -69,11 +77,11 @@ impl KeyStore {
 
     /// The record; the first version with nothing registered before any.
     pub async fn load(&self) -> Result<KeyRecord, PoolError> {
-        let rows = match self
-            .pool
-            .rows(
+        let rows = match RENAMED
+            .read(
+                &self.pool,
                 r#"SELECT "version"::text, "registered", "registered_at"::text
-                   FROM "$consumerkey" WHERE "id" = 1"#,
+                   FROM "$granteekey" WHERE "id" = 1"#,
             )
             .await
         {
@@ -105,6 +113,7 @@ impl KeyStore {
 
     /// Keep `record`.
     pub async fn save(&self, record: &KeyRecord) -> Result<(), PoolError> {
+        RENAMED.carry_over(&self.pool).await?;
         self.pool.rows(DDL).await?;
         let registered = record
             .registered
@@ -112,7 +121,7 @@ impl KeyStore {
             .map_or_else(|| "NULL".to_string(), sql_lit);
         self.pool
             .rows(&format!(
-                r#"INSERT INTO "$consumerkey" ("id", "version", "registered", "registered_at")
+                r#"INSERT INTO "$granteekey" ("id", "version", "registered", "registered_at")
                    VALUES (1, {v}, {registered}, {at})
                    ON CONFLICT ("id") DO UPDATE SET "version" = EXCLUDED."version",
                      "registered" = EXCLUDED."registered",
@@ -147,22 +156,22 @@ impl KeyState {
         let id = &self.public[..self.public.len().min(8)];
         if self.registered {
             format!(
-                "peer key    consumer key {} ({id}) is registered at the identity service",
+                "peer key    grantee key {} ({id}) is registered at the identity service",
                 label(self.version)
             )
         } else if let Some(old) = &self.replaces {
             format!(
-                "peer key    the home space's index key changed: consumer key {} is now ({id}), \
+                "peer key    the home space's index key changed: grantee key {} is now ({id}), \
                  and the identity service still holds ({}), which only an admin of the \
                  identity service's own deployment replaces now: `ordo-identity-service \
-                 deployment consumer-key <handle> {}`",
+                 deployment grantee-key <handle> {}`",
                 label(self.version),
                 &old[..old.len().min(8)],
                 self.public
             )
         } else {
             format!(
-                "peer key    consumer key {} ({id}) is not registered at the identity \
+                "peer key    grantee key {} ({id}) is not registered at the identity \
                  service. `ordo apply` registers it when the file has a `peer` block, or run \
                  `ordo peers register-key`",
                 label(self.version)

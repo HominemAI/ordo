@@ -38,7 +38,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   projects: [
-    // note_viewer's consumer key, registered by stack.sh from `ordo peers
+    // note_viewer's grantee key, registered by stack.sh from `ordo peers
     // key --direct`, is the one its door shows; its key is registered again
     // with `std.peer.registerKey`, and its apply through its door is checked
     // against notes v2's grant (plan-federation-grants.md §7). Every project

@@ -1,4 +1,4 @@
-//! `ordo peers key|rotate-key`: this deployment's consumer key, the one it
+//! `ordo peers key|rotate-key`: this deployment's grantee key, the one it
 //! signs with when it calls another deployment's door
 //! (`plan-federation-grants.md` G9).
 //!
@@ -13,13 +13,13 @@
 //! registered now: no token is sent, so a stolen one cannot replace the
 //! key, and CI needs nobody to sign in. The key it replaces stays accepted
 //! at the identity service for the overlap
-//! (`ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`, 3600 by default;
+//! (`ORDO_IDENTITY_GRANTEE_KEY_OVERLAP_SECS`, 3600 by default;
 //! `--overlap-secs` asks for less), so no node of this deployment is cut
 //! off while it takes the new key up.
 //!
 //! A token registers the first key only. Rotating the blind-index key
-//! rotates the consumer key too, so the command that does it holds both
-//! index keys and signs the new consumer key in with the old one
+//! rotates the grantee key too, so the command that does it holds both
+//! index keys and signs the new grantee key in with the old one
 //! (`PeerClient::follow_index_key`). A deployment whose index key changed
 //! some other way is refused by `ordo apply` and `ordo peers register-key`
 //! ([`reregister`]), naming the home reset.
@@ -30,7 +30,7 @@
 //! for a deployment with no program and no admin yet. Its first apply is
 //! `--direct`, which checks the `peer` block and does not register the
 //! key, so the identity service's admin registers what this prints
-//! (`ordo-identity-service deployment consumer-key <handle> <key>`).
+//! (`ordo-identity-service deployment grantee-key <handle> <key>`).
 
 use ordo_host::peer_ops;
 use serde_json::{json, Value};
@@ -88,7 +88,7 @@ async fn status(flags: &Flags) -> Outcome {
         Err(o) => return o,
     };
     match wire::door_op(&host, flags, peer_ops::KEY_STATUS, json!({}), false).await {
-        Ok(row) => Outcome::ok(render("consumer key", &row)),
+        Ok(row) => Outcome::ok(render("grantee key", &row)),
         Err(o) => o,
     }
 }
@@ -116,9 +116,9 @@ async fn direct_status(flags: &Flags) -> Outcome {
     };
     let key = client.public_key();
     Outcome::ok(format!(
-        "consumer key\n  handle      {handle}\n  version     v{}\n  public key  {key}\n\
+        "grantee key\n  handle      {handle}\n  version     v{}\n  public key  {key}\n\
          register it at the identity service, as its admin:\n  \
-         ordo-identity-service deployment consumer-key {handle} {key}\n",
+         ordo-identity-service deployment grantee-key {handle} {key}\n",
         client.key_version()
     ))
 }
@@ -168,7 +168,15 @@ async fn rotate(flags: &Flags) -> Outcome {
             let mut out = render("rotated", &row);
             out.push_str(&format!(
                 "old key     {} stays accepted for the overlap, then is refused\n",
-                short(row["previousConsumerKey"].as_str().unwrap_or("?"))
+                short(
+                    ordo_identity::peer_token::renamed_field(
+                        &row,
+                        ordo_identity::peer_token::FIELD_PREVIOUS_KEY,
+                        ordo_identity::peer_token::OLD_FIELD_PREVIOUS_KEY,
+                    )
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+                )
             ));
             Outcome::ok(out)
         }
@@ -185,7 +193,7 @@ fn render(what: &str, row: &Value) -> String {
         "{what}\n  handle      {}\n  version     v{}\n  public key  {}\n  registered  {}\n",
         row["handle"].as_str().unwrap_or("?"),
         row["version"].as_u64().unwrap_or(0),
-        row["consumerKey"].as_str().unwrap_or("?"),
+        key_of(row).unwrap_or("?"),
         if row["registered"].as_bool() == Some(true) {
             "yes"
         } else {
@@ -194,7 +202,7 @@ fn render(what: &str, row: &Value) -> String {
     )
 }
 
-/// Register the consumer key at the identity service when the file has a
+/// Register the grantee key at the identity service when the file has a
 /// `peer` block and the key is not registered, with the token this command
 /// already holds. Returns the line to print, or the refusal. Nothing
 /// happens when it is registered, so a second apply does nothing.
@@ -205,7 +213,7 @@ pub(crate) async fn ensure_registered(
     reregister(host, flags).await
 }
 
-/// Register the consumer key this deployment derives now, with the token
+/// Register the grantee key this deployment derives now, with the token
 /// this command holds, when the service does not hold exactly it. When the
 /// service holds another key (the index key changed without the old key
 /// signing the new one), the door op refuses, naming the home reset.
@@ -227,8 +235,20 @@ pub(crate) async fn reregister(
     )
     .await?;
     let version = row["version"].as_u64().unwrap_or(0);
-    let key = short(row["consumerKey"].as_str().unwrap_or("?"));
+    let key = short(key_of(&row).unwrap_or("?"));
     Ok(Some(format!(
-        "peer key    registered consumer key v{version} ({key}) at the identity service\n"
+        "peer key    registered grantee key v{version} ({key}) at the identity service\n"
     )))
+}
+
+/// The grantee key an answer names: `granteeKey`, or `consumerKey`, its
+/// name before "consumer" became "grantee" (owner, 2026-12-12), from a
+/// deployment on the release before.
+fn key_of(row: &serde_json::Value) -> Option<&str> {
+    ordo_identity::peer_token::renamed_field(
+        row,
+        ordo_identity::peer_token::CLAIM_NEW_KEY,
+        ordo_identity::peer_token::OLD_CLAIM_NEW_KEY,
+    )
+    .and_then(serde_json::Value::as_str)
 }

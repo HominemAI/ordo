@@ -8,12 +8,12 @@ and 34. Pass 2's review is not kept in the repo; its findings are folded in.
 
 1. Today a call as itself reaches only the granter deployment's own space.
 2. Decided: a tenant in the granter deployment keeps 1 list of calling spaces it has let in. An owner of that tenant writes each row. The granter checks it on every call.
-3. Stored once, at the granter. The consumer stores nothing. The app names the space per call, as it does today for a person's call.
+3. Stored once, at the granter. The grantee stores nothing. The app names the space per call, as it does today for a person's call.
 4. Seamless is met: the app developer's page code lets space X in to space C as the signed-in owner, with no screen. 2 pieces are missing today and are in the build (section 2.4).
 5. 8 increments, about 7 agent sessions and 9 CI rounds. 5 owner questions.
 
-**Words.** The granter and the consumer are deployments. "The
-calling space" is the space in the consumer deployment a call is made from.
+**Words.** The granter and the grantee are deployments. "The
+calling space" is the space in the grantee deployment a call is made from.
 "Let in" is ask 33's own phrase. Op names here are working names.
 
 ## 2 · The decision
@@ -22,20 +22,20 @@ calling space" is the space in the consumer deployment a call is made from.
 
 | Part | What | Where |
 |---|---|---|
-| The opt-in | The granter's file adds the line `std.space.setConsumer` to a grant marked `as itself`. It names no tenant. No line: today's reach. | the granter's file |
-| The list (ask 33) | 1 table, `$spaceconsumers`: `space` (C), `consumer` (the handle), `from` (the calling space X), `on`, `by`, `at`. | the granter deployment's database, 1 table with a `space` column, as `$spaceorigins` |
-| Who writes a row | An owner of C, with `std.space.setConsumer`. Directly at the granter, or by a call made for that person through the consumer. | the granter |
-| The calling space | A `from` claim in the peer token. The consumer's host sends it. The identity service writes it under its signature, as it does `chain`. App code never sets it. | the token |
+| The opt-in | The granter's file adds the line `std.space.setGrantee` to a grant marked `as itself`. It names no tenant. No line: today's reach. | the granter's file |
+| The list (ask 33) | 1 table, `$spacegrantees`: `space` (C), `grantee` (the handle), `from` (the calling space X), `on`, `by`, `at`. | the granter deployment's database, 1 table with a `space` column, as `$spaceorigins` |
+| Who writes a row | An owner of C, with `std.space.setGrantee`. Directly at the granter, or by a call made for that person through the grantee. | the granter |
+| The calling space | A `from` claim in the peer token. The grantee's host sends it. The identity service writes it under its signature, as it does `chain`. App code never sets it. | the token |
 | Which space a call reaches | The app names it per call with `$peerSpace` (built, G11). The app keeps C's id in its own data, written by an ordinary op. | the app |
-| How a call is made | The consumer's file marks an op: `peer notes { myNotes  publicNotes as itself }`. A marked op is always called as itself, signed in or not. An unmarked op is as today. | the consumer's file |
+| How a call is made | The grantee's file marks an op: `peer notes { myNotes  publicNotes as itself }`. A marked op is always called as itself, signed in or not. An unmarked op is as today. | the grantee's file |
 
-**Stored once.** The consumer deployment keeps no table. This answers "why
+**Stored once.** The grantee deployment keeps no table. This answers "why
 is a tenant storing a space externally?": it does not. The app holds an id
 in a row of its own, as it holds any id. An id grants nothing.
 
 ### 2.2 What each deployment checks
 
-**The consumer**, on a marked op:
+**The grantee**, on a marked op:
 
 - Its own access rules decide which members of X may call the op.
 - It sends the call as itself, with `from` = X and the space the app named.
@@ -46,20 +46,20 @@ in a row of its own, as it holds any id. An id grants nothing.
 
 1. The token verifies and carries `from`. No `from`: refused, "upgrade the identity service".
 2. The op is in a grant marked `as itself`.
-3. That grant lists `std.space.setConsumer`.
-4. C has a row for this consumer and this `from`, and it is on.
+3. That grant lists `std.space.setGrantee`.
+4. C has a row for this grantee and this `from`, and it is on.
 5. C is not erased. The pause gate runs after, as for any caller.
 
 One answer for "no row" and "no such space", as G11 gives a stranger.
-The refusal names the fix: "consumer `viewer`, op `publicNotes`: the space
+The refusal names the fix: "grantee `viewer`, op `publicNotes`: the space
 named has not let in calling space `spc_…`. Fix: an owner of that space
 lets it in from `viewer`, or at this deployment."
 
-**Letting in, through the consumer.** The consumer has 1 platform op,
-`std.peer.setConsumer($peer, $space, $on)`. It stores nothing.
+**Letting in, through the grantee.** The grantee has 1 platform op,
+`std.peer.setGrantee($peer, $space, $on)`. It stores nothing.
 
-- The consumer checks the caller is owner of X (`owner_only`).
-- It calls the granter's `std.space.setConsumer` for that person, in C,
+- The grantee checks the caller is owner of X (`owner_only`).
+- It calls the granter's `std.space.setGrantee` for that person, in C,
   through `PeerClient`, with `from` = X.
 - The granter checks the token, the grant line, and that the person is
   owner of C (the access engine, then `refused_after_allow`). It writes
@@ -67,9 +67,9 @@ lets it in from `viewer`, or at this deployment."
 
 **Limits, stated plainly.**
 
-- `from` is the consumer host's word. The granter already trusts that host
-  to vouch for a person. `from` is not proof against the consumer itself.
-- The grant line trusts the consumer's code to act for any owner of a
+- `from` is the grantee host's word. The granter already trusts that host
+  to vouch for a person. `from` is not proof against the grantee itself.
+- The grant line trusts the grantee's code to act for any owner of a
   space who signs in to it. The granter cannot tell a click from none.
 - An admitted call counts against C's quota. C's owner accepted that.
 
@@ -77,9 +77,9 @@ lets it in from `viewer`, or at this deployment."
 
 | | (a) Default, secure | (b) Seamless |
 |---|---|---|
-| The granter's file | Nothing new. Or the line, with a click at the consumer. | The line `std.space.setConsumer` in `grant <name> as itself`. |
-| The consumer's file | Nothing new. | The op marked `as itself` in the `peer` block. |
-| The consumer's page | With the line: a "Connect" screen lists the person's spaces at the granter (`std.person.tenants`). They pick one. | On the owner's first open, code picks the space and calls `std.peer.setConsumer`. No screen. |
+| The granter's file | Nothing new. Or the line, with a click at the grantee. | The line `std.space.setGrantee` in `grant <name> as itself`. |
+| The grantee's file | Nothing new. | The op marked `as itself` in the `peer` block. |
+| The grantee's page | With the line: a "Connect" screen lists the person's spaces at the granter (`std.person.tenants`). They pick one. | On the owner's first open, code picks the space and calls `std.peer.setGrantee`. No screen. |
 | The end user sees | No line: nothing, and no reach. With the click: 1 screen, once, for the owner. | Nothing. |
 
 The same mechanism serves both. Only the caller of the 1 op differs.
@@ -87,13 +87,13 @@ The same mechanism serves both. Only the caller of the 1 op differs.
 ### 2.4 The seamless case, step by step, and what is missing
 
 A suite: both apps sign people in through the identity service. Acme signs
-up once, at the consumer.
+up once, at the grantee.
 
-1. Ada signs up at the consumer and gets space X (self-serve, built).
+1. Ada signs up at the grantee and gets space X (self-serve, built).
 2. The page reads `std.person.tenants` at the granter for Ada. This first
    call signs her up there (built) **and starts her tenant C (missing, M1
    below)**. The page reads again until C shows.
-3. The page calls `std.peer.setConsumer(notes, C, on)`. Both deployments
+3. The page calls `std.peer.setGrantee(notes, C, on)`. Both deployments
    check Ada. **No "Confirm it's you" is asked (missing, M2 below).**
 4. The page writes C's id into a row in X with an ordinary op.
 5. Ben, a member of X with no seat in C, opens the app. The page reads the
@@ -109,25 +109,25 @@ The app developer's own logic chose C in step 3. No end user acted.
 
 **The honest limit.** On a granter at security level `High`, or where the
 deployment owner lists the op in `ORDO_STEP_UP_REQUIRED_OPS`, letting in
-through the consumer is refused by name. C's owner then does it at the
+through the grantee is refused by name. C's owner then does it at the
 granter, with a reauth. That is the secure choice and it is not seamless.
 The same holds where C requires a second sign-in step (owner, 2026-12-09).
 
 **What the app developer's code cannot do.** Let X in to a space the
 signed-in person does not own. This is the safety property, not a gap: a
-tenant's owner in the consumer never reaches a space they do not own.
+tenant's owner in the grantee never reaches a space they do not own.
 
 ## 3 · Scenarios
 
-notes is the granter, note_viewer the consumer. Acme owns C in notes.
+notes is the granter, note_viewer the grantee. Acme owns C in notes.
 
 | Scenario | What happens |
 |---|---|
 | The same person owns both tenants | Click or silent, the app developer's choice (2.3). If they own 2 spaces at notes, the app needs a rule or a click. |
 | Seamless suite | Section 2.4. Works after M1 and M2. A member with no seat in C sees the data and nothing else. |
-| A stranger knows C's id | Names C from their own space Y. No row for Y: refused, same answer as for a space that does not exist. Their `setConsumer` call is refused as a stranger's. Nothing is stored. Each try is recorded in C's stream. |
-| A second consumer tenant, Y | Y needs its own row, written by an owner of C. X's row never admits Y. C's list shows 2 rows. |
-| Turning it off | C's owner sets the row off, at the granter or through the consumer. It answers while C is paused. The next call is refused by name on every replica. The app developer removes the grant line to end it for every tenant. |
+| A stranger knows C's id | Names C from their own space Y. No row for Y: refused, same answer as for a space that does not exist. Their `setGrantee` call is refused as a stranger's. Nothing is stored. Each try is recorded in C's stream. |
+| A second tenant of the grantee, Y | Y needs its own row, written by an owner of C. X's row never admits Y. C's list shows 2 rows. |
+| Turning it off | C's owner sets the row off, at the granter or through the grantee. It answers while C is paused. The next call is refused by name on every replica. The app developer removes the grant line to end it for every tenant. |
 | The person who let it in leaves | The row stays. It is the tenant's act, as an invitation is. `by` and the audit log name them. Any owner of C can turn it off. |
 | C is erased | Its rows are deleted with it. A call is refused as for a space that does not exist. |
 | X is erased | C's row stays and can never be used. Space ids are not reused. C's list shows it until an owner turns it off. Nothing tells the granter. |
@@ -136,15 +136,15 @@ notes is the granter, note_viewer the consumer. Acme owns C in notes.
 ## 4 · Considered and dropped
 
 - **A second value for a suite, where the 2 deployment owners let spaces in.** App code cannot hold deployment authority, so it was a person typing 2 ids per tenant. With M1 and M2 the first value covers the suite.
-- **The granter's file trusts the consumer for every tenant, no rows.** Drops ask 33's list and off switch. Any tenant's owner in the consumer could name any space.
-- **A second record at the consumer (`$spacepeers`).** The same fact twice. It adds no check, and the 2 drift when one side turns off or is erased.
+- **The granter's file trusts the grantee for every tenant, no rows.** Drops ask 33's list and off switch. Any tenant's owner in the grantee could name any space.
+- **A second record at the grantee (`$spacepeers`).** The same fact twice. It adds no check, and the 2 drift when one side turns off or is erased.
 - **The granter finds the space from `from`, the app names none.** Needs a lookup, and fails when X is let in to 2 spaces. `$peerSpace` exists.
 - **The space is let in when a row appears, with no mark in the file.** The same op changes meaning by data. `myNotes` would go empty.
 - **`from` as a header.** Equal trust, but a stolen token is then not tied to 1 calling space, and it needs a new argument through the door.
 - **A backend function lets in on the server.** `uses` refuses platform ops and only the `call` wake-up is built. Page code can do it today.
 - **A space made at the granter for each calling space, with no owner.** Peer calls as itself are reads. Such a space would stay empty.
 - **Different owners for C and X, 2 acts.** Parked until an example needs it.
-- **A page per tenant for visitors.** A visitor is always in the consumer's own space and names no space. Out of scope.
+- **A page per tenant for visitors.** A visitor is always in the grantee's own space and names no space. Out of scope.
 
 ## 5 · Facts checked in the code (2026-12-11)
 
@@ -158,7 +158,7 @@ Paths are under `crates/`.
 | An unplaced platform write asks at every level. `Membership` asks at `High` only. `setOrigins` is `AccountSecurity`. | `ordo-signin/src/security_level.rs:207-216`, `:294-299`, `:313-315` |
 | A call for a person carries `user_presence_at: None`. As itself skips the engine and `refused_after_allow`, so the erased check is not run. | `ordo-host/src/access.rs:655-683`, `:250-271` |
 | The token carries no calling space. | `ordo-identity/src/peer_token.rs:267-283` |
-| `GRANTABLE_PLATFORM_OPS` is 1 read about 1 person. `platform_op_shape` writes that 1 shape. | `ordo-peer/src/consumer_grants.rs:79-92` |
+| `GRANTABLE_PLATFORM_OPS` is 1 read about 1 person. `platform_op_shape` writes that 1 shape. | `ordo-peer/src/grantee_grants.rs:79-92` |
 | `PeerClient::call` already sends a write as a `POST`. | `ordo-peer/src/peer_client.rs:1088-1125` |
 | `$spaceorigins` is 1 table with a `space` column. Other replicas re-read it on a timer. | `ordo-signin/src/tenant_origins.rs:18-21`, `:38-43` |
 | A pause is announced on `ordo.members`. The gate runs after the door's access check. | `ordo-host/src/pause.rs:33-44` |
@@ -183,20 +183,20 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 
 | # | Builds | Guarded by | A regression looks like | Size |
 |---|---|---|---|---|
-| I1 | The `from` claim: the consumer sends it, the identity service writes it. Nothing reads it yet. | `federation_exchange.rs`, `peer_token` unit tests | A token for X accepted with another `from`; a token with no `from` reaching a tenant | S |
-| I2 | The granter's list: `$spaceconsumers`, `std.space.setConsumer`, `std.space.consumers`, the `Membership` placement, the op as a grantable write, the 2 audit acts, rows deleted at erasure, off answers while paused. | `peer_door.rs`: a non-owner refused; no grant line refused by name; the act for a person works at `Standard` and is refused at `High` | A row written for a person who is not owner; a reauth asked at the default level | M |
-| I3 | The door's check: the let-in set beside memberships, refreshed by `ordo.members`; the branch in `decide`; the erased check; `RecordedDecision::ConsumerNotLetIn`; `from` on the allowed record; `callersOf`. | `peer_door.rs`: own space unchanged; no row refused; X's row does not admit Y; off refuses on a second replica; no row and no such space answer alike | A call reaches a tenant with no row; the own space starts needing a row | M |
-| I4 | The `as itself` mark on a `peer` line. A marked op may name a space with a person signed in. The apply checks the granter opens it `as itself` (`std.peer.grant`). | `ordo-syntax/tests/peer.rs`, `peer_consumer.rs`, `peer_reads.rs`, the corpus | A marked op called for the person; an unmarked op changing; a visitor naming a space | M |
-| I5 | The consumer's `std.peer.setConsumer`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
+| I1 | The `from` claim: the grantee sends it, the identity service writes it. Nothing reads it yet. | `federation_exchange.rs`, `peer_token` unit tests | A token for X accepted with another `from`; a token with no `from` reaching a tenant | S |
+| I2 | The granter's list: `$spacegrantees`, `std.space.setGrantee`, `std.space.grantees`, the `Membership` placement, the op as a grantable write, the 2 audit acts, rows deleted at erasure, off answers while paused. | `peer_door.rs`: a non-owner refused; no grant line refused by name; the act for a person works at `Standard` and is refused at `High` | A row written for a person who is not owner; a reauth asked at the default level | M |
+| I3 | The door's check: the let-in set beside memberships, refreshed by `ordo.members`; the branch in `decide`; the erased check; `RecordedDecision::GranteeNotLetIn`; `from` on the allowed record; `callersOf`. | `peer_door.rs`: own space unchanged; no row refused; X's row does not admit Y; off refuses on a second replica; no row and no such space answer alike | A call reaches a tenant with no row; the own space starts needing a row | M |
+| I4 | The `as itself` mark on a `peer` line. A marked op may name a space with a person signed in. The apply checks the granter opens it `as itself` (`std.peer.grant`). | `ordo-syntax/tests/peer.rs`, `peer_grantee.rs`, `peer_reads.rs`, the corpus | A marked op called for the person; an unmarked op changing; a visitor naming a space | M |
+| I5 | The grantee's `std.peer.setGrantee`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
 | I6 | M1: the first call for a new person runs `on_sign_in`. | `peer_door.rs`: `on-signup` gives a tenant; `off` gives none; the hourly limit holds | A tenant made with self-serve `off`; 2 tenants for 1 person | S |
 | I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). Docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
-| I8 | The console's Consumers screen for a tenant: the list, on and off. | console tests | An owner cannot turn a row off | S |
+| I8 | The console's Grantees screen for a tenant: the list, on and off. | console tests | An owner cannot turn a row off | S |
 
 About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
 
 **Reuse (rule 11).** Called, never copied:
 
-- `PeerDoor::decide`, `AccessChecker::check_peer`, `peer_refused`: the one decision, record and error edge. The direct route and the route through the consumer end in the same `std.space.setConsumer`.
+- `PeerDoor::decide`, `AccessChecker::check_peer`, `peer_refused`: the one decision, record and error edge. The direct route and the route through the grantee end in the same `std.space.setGrantee`.
 - `owner_only` (`platform_ops/gates.rs`) for both ops. `situation_of` for the placement.
 - `Signup::on_sign_in` for M1, with its limits.
 - `$peerSpace` and `withPeerSpace` for naming the space. No second way.
@@ -211,8 +211,8 @@ About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
 | `ordo-syntax`, `ordo-schema` | foundation, language | the `as itself` mark on a `peer` line |
 | `ordo-identity` | service | `PeerClaims.from`; the let-in set in the engine |
 | `ordo-signin` | service | the `Membership` placement |
-| `ordo-peer`, `ordo-exec` | service | `from` on the token ask; the `$spaceconsumers` store; the mark in `fetch` |
-| `ordo-secevent` | service | `ConsumerNotLetIn` |
+| `ordo-peer`, `ordo-exec` | service | `from` on the token ask; the `$spacegrantees` store; the mark in `fetch` |
+| `ordo-secevent` | service | `GranteeNotLetIn` |
 | `ordo-identity-service`, `ordo-host`, `ordo-console` | host | the claim written; the 3 ops, the check, the hook call; the screen |
 
 ## 7 · Open questions for the owner
@@ -224,22 +224,22 @@ Each is one board ask. None is on the board yet.
   "Permission is never space to space", which was written for a person's
   call. Recommendation: **yes**, only for ops the granter's file opens
   `as itself`, only when that file adds the opt-in line, and only by an
-  owner of the space. The line trusts the consumer's code to act for any
+  owner of the space. The line trusts the grantee's code to act for any
   owner who signs in to it; the docs say so.
 - **Q2.** Does letting a calling space in ask for a reauth at the default
   security level? If it does, it cannot be done silently, or through the
-  consumer at all. Recommendation: **no, place it with `share` and
+  grantee at all. Recommendation: **no, place it with `share` and
   `shareLink` (`Membership`)**. It gives lasting read access to chosen
   data, as a share link does. It asks at `High`, and a deployment owner
   can require it by setting.
 - **Q3.** On a granter whose self-serve setting gives a tenant at sign-up,
-  does a person's first call through a consumer give them one too?
+  does a person's first call through a grantee give them one too?
   Recommendation: **yes**, under the same hourly limit. Without it the
   suite case needs the person to open both apps.
 - **Q4.** A space that requires a second sign-in step: does it answer a
   call as itself from a calling space its owner let in? Recommendation:
   **yes**. The owner let the caller in and there is no person to ask.
-  Letting in through the consumer stays refused there.
+  Letting in through the grantee stays refused there.
 - **Q5.** May a `peer` line carry the mark `as itself`, so a signed-in
   person's call is made as the deployment? Recommendation: **yes**. It is
   the only new syntax, and it names no tenant.

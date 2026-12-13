@@ -1,9 +1,9 @@
 //! Tokens for one Ordo deployment to call another
 //! (`plan-federation-grants.md` 5, step G2; `crate::exchange`).
 //!
-//! `notes` is the consumer: its consumer key is derived from a master key
+//! `notes` is the grantee: its grantee key is derived from a master key
 //! and its public half registered. `viewer` is the granter. `hal` is
-//! registered with no consumer key.
+//! registered with no grantee key.
 //!
 //! What it proves, against a real service and database:
 //!
@@ -16,23 +16,23 @@
 //!   service's admin routes take;
 //! - each refusal: no assertion, another key, no key registered, a spent
 //!   `jti`, an expired or too long-lived assertion, another audience, an
-//!   ended consumer; an audience not registered or the consumer itself; a
+//!   ended grantee; an audience not registered or the grantee itself; a
 //!   subject token expired, foreign, not an ID token, issued to another
 //!   client, or for a person no longer a member;
-//! - a call for a person needs their own sign-in to the consumer (owner,
+//! - a call for a person needs their own sign-in to the grantee (owner,
 //!   2026-12-09): an admin-added member, a sign-up that never completed a
 //!   sign-in, and a membership ended and made again are refused until the
 //!   person signs in, by either kind of subject token;
 //! - lifetimes are the settings', and a token on behalf of a person never
 //!   outlives the person's own;
-//! - the consumer key is set at registration, by the route, by the
+//! - the grantee key is set at registration, by the route, by the
 //!   deployment's own admin while it holds none, never by another
 //!   deployment's; once held, only the service's own admin or a rotation
 //!   signed with the key registered now replaces it (G9), and registering
 //!   the deployment again keeps it.
 //!
-//! A regression looks like a token for a consumer that did not sign, an
-//! assertion that works twice, a token that names a person the consumer
+//! A regression looks like a token for a grantee that did not sign, an
+//! assertion that works twice, a token that names a person the grantee
 //! never signed in, or a client token a granter could read as a person.
 //!
 //! Needs the conformance cluster.
@@ -79,10 +79,10 @@ fn callback(origin: &str) -> String {
 }
 
 fn key_of(handle: &str) -> SigningKey {
-    peer_token::consumer_key(&MASTER, handle)
+    peer_token::grantee_key(&MASTER, handle)
 }
 
-/// `notes` with its consumer key, `viewer` and `hal` without; all open.
+/// `notes` with its grantee key, `viewer` and `hal` without; all open.
 async fn three(name: &str, extra: &[(&str, &str)]) -> H {
     let h = boot_with(name, extra).await;
     for (handle, origin, key) in [
@@ -98,7 +98,7 @@ async fn three(name: &str, extra: &[(&str, &str)]) -> H {
                     client_origins: vec![origin.into()],
                     return_urls: vec![callback(origin)],
                     sign_up: SignUp::Open,
-                    consumer_key: key
+                    grantee_key: key
                         .then(|| peer_token::public_text(&key_of(handle).verifying_key())),
                 },
             )
@@ -275,7 +275,7 @@ async fn dana(h: &H) -> (String, String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_consumer_gets_a_token_for_the_granter_on_behalf_of_a_person() {
+async fn a_grantee_gets_a_token_for_the_granter_on_behalf_of_a_person() {
     let h = three("fed-on-behalf", &[]).await;
     let (_, dana, subject) = dana(&h).await;
     let (s, v) = exchange(
@@ -304,7 +304,7 @@ async fn a_consumer_gets_a_token_for_the_granter_on_behalf_of_a_person() {
     assert_eq!(
         c["act"],
         json!({ "sub": "notes" }),
-        "acting through the consumer"
+        "acting through the grantee"
     );
     assert_eq!(c["client_id"], "notes");
     assert_eq!(c["kind"], "person");
@@ -359,7 +359,7 @@ async fn a_consumer_gets_a_token_for_the_granter_on_behalf_of_a_person() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_consumer_gets_a_token_as_itself_that_never_reads_as_a_person() {
+async fn a_grantee_gets_a_token_as_itself_that_never_reads_as_a_person() {
     let h = three("fed-as-itself", &[]).await;
     let (s, v) = as_itself(
         &h,
@@ -395,7 +395,7 @@ async fn a_consumer_gets_a_token_as_itself_that_never_reads_as_a_person() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_consumer_that_does_not_prove_itself_is_refused_and_writes_nothing() {
+async fn a_grantee_that_does_not_prove_itself_is_refused_and_writes_nothing() {
     let h = three("fed-client-refused", &[]).await;
     let (_, _, subject) = dana(&h).await;
     let before = log(&h).await.len();
@@ -426,13 +426,13 @@ async fn a_consumer_that_does_not_prove_itself_is_refused_and_writes_nothing() {
     .await;
     refused(got, unauth, "invalid_client");
     // Signed with another key: another master key's.
-    let other = peer_token::consumer_key(&[1; 32], "notes");
+    let other = peer_token::grantee_key(&[1; 32], "notes");
     refused(
         as_itself(&h, &assertion(&h, "notes", &other, "a-1"), "viewer").await,
         unauth,
         "invalid_client",
     );
-    // A deployment with no consumer key registered.
+    // A deployment with no grantee key registered.
     refused(
         as_itself(&h, &assertion(&h, "hal", &key_of("hal"), "a-2"), "viewer").await,
         unauth,
@@ -504,7 +504,7 @@ async fn a_consumer_that_does_not_prove_itself_is_refused_and_writes_nothing() {
         "invalid_client",
     );
 
-    // An ended consumer proves nothing.
+    // An ended grantee proves nothing.
     h.svc.end_deployment(HOST, "notes").await.unwrap();
     refused(
         as_itself(&h, &assertion(&h, "notes", &notes, "a-9"), "viewer").await,
@@ -548,7 +548,7 @@ async fn an_audience_that_is_not_a_registered_deployment_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_subject_token_the_consumer_may_not_exchange_is_refused() {
+async fn a_subject_token_the_grantee_may_not_exchange_is_refused() {
     let h = three("fed-subject", &[]).await;
     let (cookie, dana, subject) = dana(&h).await;
     let notes = key_of("notes");
@@ -637,7 +637,7 @@ async fn a_subject_token_the_consumer_may_not_exchange_is_refused() {
     .await;
     refused(got, bad, "bad_request");
 
-    // A person no longer a member of the consumer.
+    // A person no longer a member of the grantee.
     h.svc.end_member(HOST, "notes", &dana).await.unwrap();
     refused(
         exchange(
@@ -719,7 +719,7 @@ async fn lifetimes_are_settings_and_a_person_s_token_bounds_its_exchange() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
+async fn the_grantee_key_is_set_by_the_registry_or_the_deployment_itself() {
     let h = three("fed-key-route", &[]).await;
     let viewer = key_of("viewer");
     let public = peer_token::public_text(&viewer.verifying_key());
@@ -729,7 +729,7 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
             .unwrap()
             .iter()
             .find(|d| d["handle"] == handle)
-            .unwrap()["consumerKey"]
+            .unwrap()["granteeKey"]
             .clone()
     };
 
@@ -761,9 +761,9 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     let (st, v) = h
         .bearer(
             "POST",
-            "/deployments/viewer/consumer-key",
+            "/deployments/viewer/grantee-key",
             &hal_admin,
-            json!({ "consumerKey": public }),
+            json!({ "granteeKey": public }),
         )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
@@ -771,9 +771,9 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     let (st, v) = h
         .bearer(
             "POST",
-            "/deployments/viewer/consumer-key",
+            "/deployments/viewer/grantee-key",
             &viewer_admin,
-            json!({ "consumerKey": "abc" }),
+            json!({ "granteeKey": "abc" }),
         )
         .await;
     assert_eq!(
@@ -790,22 +790,22 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     let (st, v) = h
         .bearer(
             "POST",
-            "/deployments/viewer/consumer-key",
+            "/deployments/viewer/grantee-key",
             &viewer_admin,
-            json!({ "consumerKey": public }),
+            json!({ "granteeKey": public }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["consumerKey"], public.as_str());
+    assert_eq!(v["granteeKey"], public.as_str());
     let (st, _) = as_itself(&h, &assertion(&h, "viewer", &viewer, "k-2"), "notes").await;
     assert_eq!(st, StatusCode::OK);
     // The same key again changes nothing and is not refused.
     let (st, v) = h
         .bearer(
             "POST",
-            "/deployments/viewer/consumer-key",
+            "/deployments/viewer/grantee-key",
             &viewer_admin,
-            json!({ "consumerKey": public }),
+            json!({ "granteeKey": public }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -814,15 +814,15 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     // removes it: a stolen token cannot swap in a key of its own. The
     // refusal names the rotation and the home reset.
     let thief =
-        peer_token::public_text(&peer_token::consumer_key(&[3; 32], "viewer").verifying_key());
+        peer_token::public_text(&peer_token::grantee_key(&[3; 32], "viewer").verifying_key());
     for body in [
-        json!({ "consumerKey": thief }),
-        json!({ "consumerKey": null }),
+        json!({ "granteeKey": thief }),
+        json!({ "granteeKey": null }),
     ] {
         let (st, v) = h
             .bearer(
                 "POST",
-                "/deployments/viewer/consumer-key",
+                "/deployments/viewer/grantee-key",
                 &viewer_admin,
                 body,
             )
@@ -834,7 +834,7 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
         );
         let m = v["message"].as_str().unwrap();
         assert!(m.contains("ordo peers rotate-key"), "{m}");
-        assert!(m.contains("deployment consumer-key viewer"), "{m}");
+        assert!(m.contains("deployment grantee-key viewer"), "{m}");
     }
     let (st, _) = as_itself(&h, &assertion(&h, "viewer", &viewer, "k-2b"), "notes").await;
     assert_eq!(st, StatusCode::OK, "the key it held still signs");
@@ -842,14 +842,14 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     // An admin of the service's own deployment replaces it: the recovery
     // for a lost key. Then back again, for what follows.
     let home = token_for(CONSOLE, AUD).await;
-    let lost = peer_token::consumer_key(&[4; 32], "viewer");
+    let lost = peer_token::grantee_key(&[4; 32], "viewer");
     let lost_public = peer_token::public_text(&lost.verifying_key());
     let (st, v) = h
         .bearer(
             "POST",
-            "/deployments/viewer/consumer-key",
+            "/deployments/viewer/grantee-key",
             &home,
-            json!({ "consumerKey": lost_public, "overlapSecs": 0 }),
+            json!({ "granteeKey": lost_public, "overlapSecs": 0 }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -858,9 +858,9 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     let (st, v) = h
         .bearer(
             "POST",
-            "/deployments/viewer/consumer-key",
+            "/deployments/viewer/grantee-key",
             &home,
-            json!({ "consumerKey": public }),
+            json!({ "granteeKey": public }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -876,7 +876,7 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
         &h.svc,
         &[
             "deployment".into(),
-            "consumer-key".into(),
+            "grantee-key".into(),
             "viewer".into(),
             public.clone(),
             "--overlap-secs".into(),
@@ -898,7 +898,7 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
         &h.svc,
         &[
             "deployment".into(),
-            "consumer-key".into(),
+            "grantee-key".into(),
             "viewer".into(),
             "--none".into(),
         ],
@@ -906,7 +906,7 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     )
     .await;
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("no consumer key"), "{out}");
+    assert!(out.contains("no grantee key"), "{out}");
     refused(
         as_itself(&h, &assertion(&h, "viewer", &viewer, "k-3"), "notes").await,
         StatusCode::UNAUTHORIZED,
@@ -915,7 +915,7 @@ async fn the_consumer_key_is_set_by_the_registry_or_the_deployment_itself() {
     assert!(log(&h)
         .await
         .iter()
-        .any(|(a, _, s, o, _)| a == "deployment.consumer-key" && s == "viewer" && o == "ok"));
+        .any(|(a, _, s, o, _)| a == "deployment.grantee-key" && s == "viewer" && o == "ok"));
 }
 
 /// A key rotation statement for `handle`, signed with `signer`, naming
@@ -937,7 +937,7 @@ async fn rotate(h: &H, handle: &str, body: Value) -> (StatusCode, Value) {
     let (st, v, _) = h
         .call(
             "POST",
-            &format!("/deployments/{handle}/consumer-key"),
+            &format!("/deployments/{handle}/grantee-key"),
             &[],
             body,
         )
@@ -955,12 +955,12 @@ fn rotation_refused(got: (StatusCode, Value), why: &str) {
     let m = got.1["message"].as_str().unwrap();
     assert!(m.contains(why), "{m}");
     assert!(
-        m.contains("deployment consumer-key"),
+        m.contains("deployment grantee-key"),
         "names the home reset: {m}"
     );
 }
 
-/// A deployment rotates its own consumer key with a statement signed by
+/// A deployment rotates its own grantee key with a statement signed by
 /// the key registered now, with no token (G9). The key it replaces signs
 /// assertions for the overlap and never another rotation; a stranger's
 /// key, a statement for another key than the body's, another deployment,
@@ -970,9 +970,9 @@ fn rotation_refused(got: (StatusCode, Value), why: &str) {
 async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one() {
     let h = three("fed-key-rotate", &[]).await;
     let v1 = key_of("notes");
-    let v2 = peer_token::consumer_key(&[5; 32], "notes");
-    let v3 = peer_token::consumer_key(&[6; 32], "notes");
-    let stranger = peer_token::consumer_key(&[7; 32], "notes");
+    let v2 = peer_token::grantee_key(&[5; 32], "notes");
+    let v3 = peer_token::grantee_key(&[6; 32], "notes");
+    let stranger = peer_token::grantee_key(&[7; 32], "notes");
     let v2_public = peer_token::public_text(&v2.verifying_key());
 
     // A stranger's key does not sign one.
@@ -983,7 +983,7 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
             json!({ "rotation": rotation(&h, "notes", &stranger, &stranger, "r-0") }),
         )
         .await,
-        "not signed by the consumer key registered",
+        "not signed by the grantee key registered",
     );
     // The body names another key than the statement signs for.
     rotation_refused(
@@ -992,7 +992,7 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
             "notes",
             json!({
                 "rotation": rotation(&h, "notes", &v1, &v2, "r-1"),
-                "consumerKey": peer_token::public_text(&v3.verifying_key()),
+                "granteeKey": peer_token::public_text(&v3.verifying_key()),
             }),
         )
         .await,
@@ -1014,16 +1014,16 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
     let (st, v) = rotate(
         &h,
         "notes",
-        json!({ "rotation": statement, "consumerKey": v2_public }),
+        json!({ "rotation": statement, "granteeKey": v2_public }),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["consumerKey"], v2_public.as_str());
+    assert_eq!(v["granteeKey"], v2_public.as_str());
     assert_eq!(
-        v["previousConsumerKey"],
+        v["previousGranteeKey"],
         peer_token::public_text(&v1.verifying_key()).as_str()
     );
-    assert_eq!(v["previousConsumerKeyUntil"], h.now() + 30);
+    assert_eq!(v["previousGranteeKeyUntil"], h.now() + 30);
     let (st, _) = as_itself(&h, &assertion(&h, "notes", &v2, "a-1"), "viewer").await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = as_itself(&h, &assertion(&h, "notes", &v1, "a-2"), "viewer").await;
@@ -1031,7 +1031,7 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
     assert!(log(&h)
         .await
         .iter()
-        .any(|(a, actor, s, o, _)| a == "deployment.consumer-key"
+        .any(|(a, actor, s, o, _)| a == "deployment.grantee-key"
             && actor == "notes"
             && s == "notes"
             && o == "ok"));
@@ -1060,7 +1060,7 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["consumerKey"], v2_public.as_str());
+    assert_eq!(v["granteeKey"], v2_public.as_str());
     let (st, _) = as_itself(&h, &assertion(&h, "notes", &v1, "a-3"), "viewer").await;
     assert_eq!(st, StatusCode::OK, "the overlap is not cut short");
 
@@ -1072,7 +1072,7 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
             json!({ "rotation": rotation(&h, "hal", &v1, &v2, "r-6") }),
         )
         .await,
-        "no consumer key registered",
+        "no grantee key registered",
     );
 
     // Registering it again, after it ended, keeps the key it held.
@@ -1085,24 +1085,24 @@ async fn a_deployment_rotates_its_key_with_a_statement_signed_by_the_current_one
                 client_origins: vec![NOTES.into()],
                 return_urls: vec![callback(NOTES)],
                 sign_up: SignUp::Open,
-                consumer_key: None,
+                grantee_key: None,
             },
         )
         .await
         .unwrap();
     let kept = h.svc.deployment("notes").await.unwrap().unwrap();
-    assert_eq!(kept.consumer_key, Some(v2.verifying_key().to_bytes()));
+    assert_eq!(kept.grantee_key, Some(v2.verifying_key().to_bytes()));
 }
 
 /// The call chain (`plan-federation-grants.md` 7, step G3): the service
-/// writes the consumer's incoming `ordo_chain` with the consumer added last
+/// writes the grantee's incoming `ordo_chain` with the grantee added last
 /// into the token, under its signature, so a granter can refuse a loop.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_call_chain_is_carried_in_the_token_with_the_consumer_last() {
+async fn the_call_chain_is_carried_in_the_token_with_the_grantee_last() {
     let h = three("fed-chain", &[]).await;
     let t = |v: &Value| v["access_token"].as_str().unwrap().to_string();
 
-    // A call that starts at the consumer: the consumer alone.
+    // A call that starts at the grantee: the grantee alone.
     let (s, v) = as_itself(
         &h,
         &assertion(&h, "notes", &key_of("notes"), "ch-1"),
@@ -1112,7 +1112,7 @@ async fn the_call_chain_is_carried_in_the_token_with_the_consumer_last() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(verified(&h, &t(&v)).await["chain"], json!(["notes"]));
 
-    // A call that came to the consumer through `hal`.
+    // A call that came to the grantee through `hal`.
     let (s, v) = token(
         &h,
         &[
@@ -1170,10 +1170,10 @@ async fn session_exchange(
 }
 
 /// Step G5, board `federation-build-5-choices-from-steps` ask 2: past the
-/// person's 10-minute ID token, the consumer exchanges its own session
-/// statement about them, signed with its consumer key.
+/// person's 10-minute ID token, the grantee exchanges its own session
+/// statement about them, signed with its grantee key.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_consumer_keeps_acting_for_a_person_with_its_own_session_statement() {
+async fn a_grantee_keeps_acting_for_a_person_with_its_own_session_statement() {
     let h = three("fed-session", &[]).await;
     let (_, dana, id_token) = dana(&h).await;
 
@@ -1212,7 +1212,7 @@ async fn a_consumer_keeps_acting_for_a_person_with_its_own_session_statement() {
     assert_eq!(c["kind"], "person");
     assert_eq!(c["exp"], now + 300, "its own span, not the statement's");
 
-    // Each one that is not the consumer's own, live, for its own member is
+    // Each one that is not the grantee's own, live, for its own member is
     // refused.
     let cases = [
         (
@@ -1247,9 +1247,9 @@ async fn a_consumer_keeps_acting_for_a_person_with_its_own_session_statement() {
     }
 }
 
-/// The audit reason when the person has not signed in to the consumer
+/// The audit reason when the person has not signed in to the grantee
 /// themselves on their live membership.
-const NOT_SIGNED_IN: &str = "never signed in to the consumer on this membership";
+const NOT_SIGNED_IN: &str = "never signed in to the grantee on this membership";
 
 /// `notes` asks for a token to call `viewer` for `person`, with its own
 /// session statement about them.
@@ -1283,8 +1283,8 @@ async fn refused_not_signed_in(h: &H, got: (StatusCode, Value), person: &str) {
     );
 }
 
-/// Owner, 2026-12-09: an admin may add anyone to the consumer, and the
-/// consumer acts for them only once they have signed in to it themselves.
+/// Owner, 2026-12-09: an admin may add anyone to the grantee, and the
+/// grantee acts for them only once they have signed in to it themselves.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_admin_added_member_is_acted_for_only_after_signing_in_themselves() {
     let h = three("fed-admin-added", &[]).await;
@@ -1358,7 +1358,7 @@ async fn a_member_removed_and_added_again_is_refused_until_they_sign_in_again() 
     assert_eq!(st, StatusCode::OK, "{v}");
 }
 
-/// A consumer whose clock runs ahead of the service's still gets in, up to
+/// A grantee whose clock runs ahead of the service's still gets in, up to
 /// `ORDO_IDENTITY_CLOCK_LEEWAY_SECS` (30 by default). Past it, the call is
 /// refused.
 #[tokio::test(flavor = "multi_thread")]
@@ -1409,7 +1409,7 @@ async fn a_leeway_of_zero_refuses_a_clock_even_one_second_ahead() {
 async fn a_key_rotation_statement_from_a_clock_a_little_ahead_is_taken_within_the_leeway() {
     let h = three("fed-leeway-rotation", &[]).await;
     let v1 = key_of("notes");
-    let v2 = peer_token::consumer_key(&[5; 32], "notes");
+    let v2 = peer_token::grantee_key(&[5; 32], "notes");
     let at = |next: &SigningKey, signer: &SigningKey, ahead: u64, jti: &str| {
         peer_token::key_rotation(
             "notes",
@@ -1494,4 +1494,57 @@ async fn a_client_assertion_is_taken_only_with_its_own_header_type() {
         why.contains("ordo-client-assertion+jwt"),
         "names the type: {why}"
     );
+}
+
+/// **A grantee on the release before "consumer" became "grantee" still
+/// registers its key** (owner, 2026-12-12). It posts `consumerKey` to
+/// `/deployments/<handle>/consumer-key` and reads `consumerKey` back; the
+/// service takes both, answers both names, and refuses a body whose 2
+/// names disagree.
+///
+/// A regression looks like a grantee on the older release whose key
+/// registration is refused, or which reads no key in the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grantee_on_the_release_before_registers_under_the_old_names() {
+    let h = three("fed-key-old-names", &[]).await;
+    let public = peer_token::public_text(&key_of("viewer").verifying_key());
+    let other = peer_token::public_text(&key_of("hal").verifying_key());
+    let (ann, s) = h.person("Ann").await;
+    h.svc.add_member(HOST, "viewer", &ann).await.unwrap();
+    let cookie = format!("ordo-identity={}", s.secret);
+    let (st, v, _) = h
+        .call(
+            "POST",
+            "/token",
+            &[("origin", VIEWER), ("cookie", &cookie)],
+            json!({ "aud": "ordo-deployment:viewer" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let admin = v["token"].as_str().unwrap().to_string();
+
+    // Both names, different keys: refused, naming both.
+    let (st, v) = h
+        .bearer(
+            "POST",
+            "/deployments/viewer/grantee-key",
+            &admin,
+            json!({ "granteeKey": public, "consumerKey": other }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("consumerKey"), "{v}");
+
+    // The old path and the old field register it.
+    let (st, v) = h
+        .bearer(
+            "POST",
+            "/deployments/viewer/consumer-key",
+            &admin,
+            json!({ "consumerKey": public }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["granteeKey"], json!(public), "{v}");
+    assert_eq!(v["consumerKey"], json!(public), "the old name too: {v}");
 }

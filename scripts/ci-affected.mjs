@@ -113,7 +113,7 @@ const FEDERATION_E2E_BUILDS = ['ordo-host', 'ordo-cli', 'ordo-identity-service']
 const PEER_PATHS = [
   /^crates\/.*peer/i,
   /^crates\/.*federation/i,
-  /^crates\/.*consumer_grants/,
+  /^crates\/.*grantee_grants/,
   /^examples\/note-viewer\//,
   /^crates\/ordo-host\/src\/(access|engine|person_seats)\.rs$/,
   /^crates\/ordo-host\/tests\/my_tenants\.rs$/,

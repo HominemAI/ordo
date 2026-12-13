@@ -409,10 +409,10 @@ pub enum RecordedDecision {
     /// 5, step G3) did not verify, or named another issuer or audience, or
     /// had expired. Unverified when its signature failed.
     PeerTokenRefused,
-    /// A verified consumer reached for an op its grant does not open: an
-    /// unknown consumer, an op outside the grant, a call as itself under a
+    /// A verified grantee reached for an op its grant does not open: an
+    /// unknown grantee, an op outside the grant, a call as itself under a
     /// grant on behalf of a person only, or a person the granter refused.
-    ConsumerNotGranted,
+    GranteeNotGranted,
     /// A call whose chain already passed through this deployment.
     PeerLoop,
 }
@@ -457,7 +457,7 @@ impl RecordedDecision {
             RecordedDecision::VersionsDisagree => "VersionsDisagree",
             RecordedDecision::GrantKilledByMove => "GrantKilledByMove",
             RecordedDecision::PeerTokenRefused => "PeerTokenRefused",
-            RecordedDecision::ConsumerNotGranted => "ConsumerNotGranted",
+            RecordedDecision::GranteeNotGranted => "GranteeNotGranted",
             RecordedDecision::PeerLoop => "PeerLoop",
         }
     }
@@ -510,7 +510,7 @@ impl RecordedDecision {
             RecordedDecision::GrantKilledByMove => 61,
             // Federation through the door, clear of 61.
             RecordedDecision::PeerTokenRefused => 70,
-            RecordedDecision::ConsumerNotGranted => 71,
+            RecordedDecision::GranteeNotGranted => 71,
             RecordedDecision::PeerLoop => 72,
         }
     }
@@ -554,7 +554,7 @@ impl RecordedDecision {
             60 => RecordedDecision::VersionsDisagree,
             61 => RecordedDecision::GrantKilledByMove,
             70 => RecordedDecision::PeerTokenRefused,
-            71 => RecordedDecision::ConsumerNotGranted,
+            71 => RecordedDecision::GranteeNotGranted,
             72 => RecordedDecision::PeerLoop,
             _ => return None,
         })

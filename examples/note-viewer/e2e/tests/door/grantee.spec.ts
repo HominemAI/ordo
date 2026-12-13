@@ -1,5 +1,5 @@
 /**
- * note_viewer is a consumer of notes v2's door, as a deployment owner
+ * note_viewer is a grantee of notes v2's door, as a deployment owner
  * makes it one (plan-federation-grants.md §4 and §7, steps G8 and G9).
  *
  * The stack's first apply of the viewer is `--direct`. That checks the
@@ -35,7 +35,7 @@ test('the viewer’s key is registered, and its apply is checked against notes v
   expect(direct.code, `${direct.out}${direct.err}`).toBe(0);
   const key = /public key\s+(\S+)/.exec(direct.out)?.[1];
   expect(key, direct.out).toBeTruthy();
-  expect(direct.out).toContain(`ordo-identity-service deployment consumer-key viewer ${key}`);
+  expect(direct.out).toContain(`ordo-identity-service deployment grantee-key viewer ${key}`);
 
   const dev = await developer(browser);
   try {
@@ -43,7 +43,7 @@ test('the viewer’s key is registered, and its apply is checked against notes v
     expect(shown.code, `${shown.out}\n${shown.err}`).toBe(0);
     expect(shown.out).toContain(`public key  ${key}`);
 
-    identityCommand(['deployment', 'consumer-key', 'viewer', '--none']);
+    identityCommand(['deployment', 'grantee-key', 'viewer', '--none']);
     const before = ordoAs('viewer', ['apply', viewerDir, '--as', 'fed-e2e', '--direct']);
     const saidBefore = `${before.out}${before.err}`;
     expect(before.code, saidBefore).not.toBe(0);
@@ -63,7 +63,7 @@ test('the viewer’s key is registered, and its apply is checked against notes v
     const body = await res.text();
     expect(res.status, body).toBe(200);
     expect(body).toContain('"handle":"viewer"');
-    expect(body).toContain(`"consumerKey":"${key}"`);
+    expect(body).toContain(`"granteeKey":"${key}"`);
 
     const applied = dev.ordo('viewer', ['apply', viewerDir, ...door('viewer')]);
     expect(applied.code, `${applied.out}\n${applied.err}`).toBe(0);

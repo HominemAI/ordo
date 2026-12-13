@@ -2576,7 +2576,7 @@ peer notes {
   or a granter on a release that cannot send its grant live, is shown there
   too.
 - The granter's own plan and apply name, from its own grants, each op a
-  change removes or stops granting and the consumer it was granted to:
+  change removes or stops granting and the grantee it was granted to:
   "stops granting archiveNote, granted to note_viewer". A warning; the
   granter's apply goes on, and from its activation this deployment's calls
   to that op are refused by name.
@@ -2592,11 +2592,11 @@ peer notes {
   (`peer_name`), naming the block to write and `ORDO_PEER_<NAME>_URL` in
   place of `ORDO_PEER_<NAME>_SCHEMA` (owner, board
   `federation-ordo-deployments-share-data-through`, ask 2: "Remove").
-- This deployment registers its consumer key at the identity service once.
+- This deployment registers its grantee key at the identity service once.
   `ordo apply --host` does it by itself the first time the file has a `peer`
   block, with the owner's token it already holds (`std.peer.registerKey`).
   A later apply, and every plan, only ask whether it is registered
-  (`std.peer.keyStatus`). The plan says which: `peer key    consumer key v1
+  (`std.peer.keyStatus`). The plan says which: `peer key    grantee key v1
   (3fA9xQ2k) is registered at the identity service`, or `is not registered`.
   Registered once, it stays so across plans, applies and restarts. Without
   the CLI, the apply is refused naming `std.peer.registerKey`.
@@ -2604,12 +2604,12 @@ peer notes {
   a key, a token for the deployment neither replaces nor removes it, so a
   stolen token cannot swap in a key of its own. An admin of the identity
   service's own deployment can, the recovery for a lost key
-  (`ordo-identity-service deployment consumer-key <handle> <key>`).
+  (`ordo-identity-service deployment grantee-key <handle> <key>`).
 - The key is never permanent. `ordo peers rotate-key` moves to the next key
   version (`v1` to `v2`) and registers the new public key with a statement
   signed by the key registered now. It takes no token and asks nobody to
   sign in, so it runs the same in CI. The key a rotation replaced does not
-  sign another rotation. The old key stays accepted for a short overlap, `ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`
+  sign another rotation. The old key stays accepted for a short overlap, `ORDO_IDENTITY_GRANTEE_KEY_OVERLAP_SECS`
   (3600 by default; `--overlap-secs <n>` asks for less, 0 drops it at once).
   After the overlap a call signed with the old key is refused. Every node of
   the deployment takes the new version up from the control database within
@@ -2617,15 +2617,15 @@ peer notes {
   registered. `ordo peers key --direct` shows the key before any host is
   up, with the identity service command that registers it, for a first
   `ordo apply --direct`.
-- Rotating the home space's blind-index key rotates the consumer key too,
+- Rotating the home space's blind-index key rotates the grantee key too,
   because the key is derived from it. The command that rotates the index key
-  holds both index keys: it derives the new consumer key and registers it
+  holds both index keys: it derives the new grantee key and registers it
   with a statement signed by the old one, then swaps. The old key stays
   accepted for the overlap, so peer calls keep working. A node that finds the
   service holding a key it no longer derives (the index key changed some
   other way) is refused by name: the plan says the index key changed, and
   `ordo apply` and `ordo peers register-key` name the home reset,
-  `ordo-identity-service deployment consumer-key <handle> <new key>`.
+  `ordo-identity-service deployment grantee-key <handle> <new key>`.
   Index-key rotation itself is not built yet.
 
 #### A peer's entities through its door [built in G5]
@@ -2712,7 +2712,7 @@ and its tenant spaces, and every peer read is made in one of them (owner,
 - A person's spaces at the granter are its `std.person.tenants`: list it
   in the `peer` block, and the granter grants it by exact name (a pattern,
   `*` included, never opens it, and a `!` line naming it does not either).
-  No sort or take is sent for it: the consumer reads it whole and sorts
+  No sort or take is sent for it: the grantee reads it whole and sorts
   and takes here. Read it with an external:
 
 ```
@@ -2763,7 +2763,7 @@ lines are refused by name, with what to write instead:
 | Written | Refused | Write instead |
 |---|---|---|
 | `peer journal` | `peer_name` | `peer journal { std.notes.list }`, and `ORDO_PEER_JOURNAL_URL` |
-| `reader note_viewer reads notes, notesAccess` | `reader_line` | `grant note_viewer { std.notes.list  std.notesAccess.list }`, and `ORDO_CONSUMER_NOTE_VIEWER_CLIENT` |
+| `reader note_viewer reads notes, notesAccess` | `reader_line` | `grant note_viewer { std.notes.list  std.notesAccess.list }`, and `ORDO_GRANTEE_NOTE_VIEWER_CLIENT` |
 
 Gone with them: `ORDO_PEER_<NAME>_SCHEMA` for an Ordo peer,
 `ORDO_READER_<NAME>_ROLE`, `ORDO_PEER_SHARED_ROLE`, the Postgres grants
@@ -2803,18 +2803,18 @@ grant provider hominem {
   (`grant_block`).
 - Without `as itself`, the grant is used only on behalf of a person. With
   it, calls carrying no person are allowed too.
-- A consumer calls for a person only after that person has signed in to
-  the consumer themselves (owner, 2026-12-09). Being on its sign-in list is
+- A grantee calls for a person only after that person has signed in to
+  the grantee themselves (owner, 2026-12-09). Being on its sign-in list is
   not enough: an admin may add anyone there. Until the person signs in, the
   identity service refuses the token and records "never signed in to the
-  consumer on this membership". A membership that was ended and made again
+  grantee on this membership". A membership that was ended and made again
   needs a new sign-in.
 - `grant provider <name>` covers every deployment registered at that
   identity service, on behalf of a person only. `as itself` is refused on
-  it (`grant_block`). It needs no `ORDO_CONSUMER_<NAME>_CLIENT`: a
+  it (`grant_block`). It needs no `ORDO_GRANTEE_<NAME>_CLIENT`: a
   deployment no grant names reads it at its apply (`std.peer.grant`) and
   calls under it for a person. Its call as itself is refused, naming
-  `ORDO_CONSUMER_<NAME>_CLIENT=<its id>`. The plan shows it as
+  `ORDO_GRANTEE_<NAME>_CLIENT=<its id>`. The plan shows it as
   `grant provider <name>` and names the service's issuer.
 - The block holds op lines only, one per line. A line is an exact op name,
   a `/regex/` that must match the whole name (Rust `regex`, linear time;
@@ -2826,7 +2826,7 @@ grant provider hominem {
 
 **At apply.** Each block is expanded against this program's own ops,
 the derived `std.<entity>.get`, `.list` and the rest included. The
-expanded list is stored with the version (`$consumergrant`), and the door
+expanded list is stored with the version (`$granteegrant`), and the door
 will check only that list. The plan (`ordo plan`) and the apply show each
 list and every change to it against the serving version:
 `grant note_viewer gains addReaction, matches /add.*/`. A later op that a
@@ -2836,12 +2836,12 @@ the version's artifact, so a changed grant is a new version.
 **Sealed fields.** The door opens a sealed field in its own answers, under
 this deployment's rules, and no key leaves it. A derived `std.<entity>.get`
 or `.list` carries sealed fields only when the entity says `std sealed`
-(§3), so a consumer reads them through a grant only then. Without it the
-consumer's read is refused naming the field. A seal of a field a grant
+(§3), so a grantee reads them through a grant only then. Without it the
+grantee's read is refused naming the field. A seal of a field a grant
 opens is not refused; the plan names the grant as a warning.
 
-**The consumer's id** is never in the file. The deployment owner sets
-`ORDO_CONSUMER_NOTE_VIEWER_CLIENT`, the name upper-cased, to the consumer's
+**The grantee's id** is never in the file. The deployment owner sets
+`ORDO_GRANTEE_NOTE_VIEWER_CLIENT`, the name upper-cased, to the grantee's
 client id at the identity service. The plan shows its value. Unset is a
 warning naming it.
 

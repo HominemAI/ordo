@@ -52,12 +52,12 @@ export interface LinkedGranter {
   trouble?: string | null;
 }
 
-/** A grant the active version gives, and the consumer tied to it. */
+/** A grant the active version gives, and the grantee tied to it. */
 export interface LinkedGrant {
   grant: string;
   provider: boolean;
   asItself: boolean;
-  consumer: string | null;
+  grantee: string | null;
   ops: string[];
 }
 

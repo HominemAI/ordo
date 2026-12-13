@@ -54,7 +54,7 @@ pub fn policy(cmd: &str, sub: Option<&str>, flags: &Flags) -> Route {
         // is the deployment's plan, which is the door's.
         "plan" => Route::Door,
         "apply" | "rollback" => Route::Either,
-        // The consumer key's public half. Through the door it is the
+        // The grantee key's public half. Through the door it is the
         // host's; `--direct` derives it from the custody `apply --direct`
         // opens, before any program or admin exists.
         "peers" if sub == Some("key") => Route::Either,

@@ -29,7 +29,7 @@
 //! | `GET /deployments`, `POST /deployments`, `POST /deployments/{handle}/end` | bearer, the service's own | the deployments registered here ([`crate::deployments`]) |
 //! | `POST /deployments/{handle}/sign-up` | bearer, the service's own | `{signUp: "invite" \| "open"}`: how people join it |
 //! | `POST /deployments/{handle}/addresses` | bearer, the service's own | `{clientOrigins?, returnUrls?}`: replace either list |
-//! | `POST /deployments/{handle}/consumer-key` | bearer, the service's own; that deployment's for its first key only; or no bearer and `{rotation}`, signed with its key registered now | `{consumerKey: "<base64url>" \| null, overlapSecs?}`: set, replace or remove the public half of its consumer key ([`crate::exchange`]); `{rotation, consumerKey?}` replaces it with the key the statement names; a replaced key stays accepted for `overlapSecs` (at most `ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS`, 3600 by default) |
+//! | `POST /deployments/{handle}/grantee-key` | bearer, the service's own; that deployment's for its first key only; or no bearer and `{rotation}`, signed with its key registered now | `{granteeKey: "<base64url>" \| null, overlapSecs?}`: set, replace or remove the public half of its grantee key ([`crate::exchange`]); `{rotation, granteeKey?}` replaces it with the key the statement names; a replaced key stays accepted for `overlapSecs` (at most `ORDO_IDENTITY_GRANTEE_KEY_OVERLAP_SECS`, 3600 by default) |
 //! | `GET /deployments/{handle}/members`, `POST /deployments/{handle}/members`, `POST /deployments/{handle}/members/{person}/end` | bearer | a deployment's members |
 //!
 //! A bearer token for a registered deployment reaches that deployment's
@@ -222,8 +222,15 @@ pub(crate) fn routes() -> Router<Service> {
             post(deployment_addresses),
         )
         .route(
+            "/deployments/{handle}/grantee-key",
+            post(deployment_grantee_key),
+        )
+        // The path before "consumer" became "grantee" (owner, 2026-12-12).
+        // A grantee on an older release, or on this one, posts here: it
+        // reaches identity services on releases before the rename too.
+        .route(
             "/deployments/{handle}/consumer-key",
-            post(deployment_consumer_key),
+            post(deployment_grantee_key),
         )
         .route(
             "/deployments/{handle}/members",
@@ -1119,8 +1126,8 @@ async fn deployment_addresses(
     )
 }
 
-/// `{consumerKey: "<base64url>" | null}`: set, replace or remove a
-/// registered deployment's consumer key (G9).
+/// `{granteeKey: "<base64url>" | null}`: set, replace or remove a
+/// registered deployment's grantee key (G9).
 ///
 /// - An admin of the service's own deployment: set, replace or remove it.
 ///   The recovery for a lost key.
@@ -1131,7 +1138,7 @@ async fn deployment_addresses(
 /// - No token, `{rotation}`: a statement signed with the key registered
 ///   now, naming the next one ([`Service::key_rotation`]). How a
 ///   deployment rotates its key with nobody signing in.
-async fn deployment_consumer_key(
+async fn deployment_grantee_key(
     State(s): State<Service>,
     Path(handle): Path<String>,
     headers: HeaderMap,
@@ -1140,24 +1147,26 @@ async fn deployment_consumer_key(
     respond(
         async {
             let b = parse(&body)?;
+            let given_key = key_field(&b)?;
             if let Some(statement) = b.get("rotation") {
                 let Some(statement) = statement.as_str() else {
                     return Err(IdentityError::BadRequest(
                         "`rotation` is the signed key rotation statement, a compact JWT".into(),
                     ));
                 };
-                let body_key =
-                    match b.get("consumerKey") {
-                        None => None,
-                        Some(Value::String(k)) => Some(k.as_str()),
-                        Some(_) => return Err(IdentityError::BadRequest(
-                            "`consumerKey` beside `rotation` is the new public key, base64url; \
+                let body_key = match given_key {
+                    None => None,
+                    Some(Value::String(k)) => Some(k.as_str()),
+                    Some(_) => {
+                        return Err(IdentityError::BadRequest(
+                            "`granteeKey` beside `rotation` is the new public key, base64url; \
                              a rotation never removes the key"
                                 .into(),
-                        )),
-                    };
+                        ))
+                    }
+                };
                 let r = s.key_rotation(&handle, statement, body_key).await?;
-                s.set_consumer_key(
+                s.set_grantee_key(
                     crate::people::Actor {
                         id: &handle,
                         client: "key-rotation",
@@ -1173,12 +1182,12 @@ async fn deployment_consumer_key(
             let c = caller(&s, &headers).await?;
             may_reach(&s, &c, &handle)?;
             c.may_admin(s.now())?;
-            let key = match b.get("consumerKey") {
+            let key = match given_key {
                 Some(Value::Null) => None,
-                Some(Value::String(k)) => Some(deployments::parse_consumer_key(k)?),
+                Some(Value::String(k)) => Some(deployments::parse_grantee_key(k)?),
                 _ => {
                     return Err(IdentityError::BadRequest(
-                        "`consumerKey` is required: the public key, base64url, or null to \
+                        "`granteeKey` is required: the public key, base64url, or null to \
                          remove it"
                             .into(),
                     ))
@@ -1190,7 +1199,7 @@ async fn deployment_consumer_key(
                     IdentityError::BadRequest(
                         "`overlapSecs` is a whole number of seconds: how long the key this \
                          replaces stays accepted, at most \
-                         ORDO_IDENTITY_CONSUMER_KEY_OVERLAP_SECS"
+                         ORDO_IDENTITY_GRANTEE_KEY_OVERLAP_SECS"
                             .into(),
                     )
                 })?),
@@ -1203,14 +1212,14 @@ async fn deployment_consumer_key(
             let guard = if c.home {
                 deployments::KeyGuard::Any
             } else if key.is_none() {
-                return Err(IdentityError::ConsumerKeyHeld {
+                return Err(IdentityError::GranteeKeyHeld {
                     handle: handle.clone(),
                     home: s.handle().to_string(),
                 });
             } else {
                 deployments::KeyGuard::Unset
             };
-            s.set_consumer_key(c.actor(), &handle, key.as_ref(), overlap, guard)
+            s.set_grantee_key(c.actor(), &handle, key.as_ref(), overlap, guard)
                 .await?;
             key_answer(&s, &handle, key.as_ref()).await
         }
@@ -1218,7 +1227,7 @@ async fn deployment_consumer_key(
     )
 }
 
-/// What a consumer key change answers: the key now, and the one it
+/// What a grantee key change answers: the key now, and the one it
 /// replaced while that is still accepted.
 async fn key_answer(
     s: &Service,
@@ -1233,10 +1242,30 @@ async fn key_answer(
         .filter(|(_, until)| now < *until);
     Ok(Reply::json(json!({
         "handle": handle,
+        "granteeKey": key.map(|k| ordo_identity::webauthn::b64url_encode(k)),
+        "previousGranteeKey": previous.map(|(k, _)| ordo_identity::webauthn::b64url_encode(&k)),
+        "previousGranteeKeyUntil": previous.map(|(_, until)| until),
+        // The same, under the names before "consumer" became "grantee"
+        // (owner, 2026-12-12), for a grantee on the release before.
         "consumerKey": key.map(|k| ordo_identity::webauthn::b64url_encode(k)),
         "previousConsumerKey": previous.map(|(k, _)| ordo_identity::webauthn::b64url_encode(&k)),
         "previousConsumerKeyUntil": previous.map(|(_, until)| until),
     })))
+}
+
+/// The key a request names: `granteeKey`, or `consumerKey`, its name before
+/// "consumer" became "grantee" (owner, 2026-12-12), which a grantee on the
+/// release before sends. Both, naming different keys, is refused.
+fn key_field(b: &Value) -> Result<Option<&Value>, IdentityError> {
+    use ordo_identity::peer_token::{CLAIM_NEW_KEY, OLD_CLAIM_NEW_KEY};
+    match (b.get(CLAIM_NEW_KEY), b.get(OLD_CLAIM_NEW_KEY)) {
+        (Some(n), Some(o)) if n != o => Err(IdentityError::BadRequest(
+            "`granteeKey` and `consumerKey` name different keys; send `granteeKey` alone \
+             (`consumerKey` is its earlier name)"
+                .into(),
+        )),
+        (n, o) => Ok(n.or(o)),
+    }
 }
 
 /// The service's own token reaches every deployment's members; a

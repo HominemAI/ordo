@@ -1,10 +1,10 @@
-//! **The consumer follows each granter's grant** (`plan-federation-grants.md`
+//! **The grantee follows each granter's grant** (`plan-federation-grants.md`
 //! 4, step G10; owner, 2026-11-30, `federation-build-5-choices-from-steps`
 //! asks 29 and 31).
 //!
-//! The granter keeps nothing about its consumers. It sends its changes: a
-//! consumer reads `std.peer.grant` live (`?live=1`), and a change of the
-//! granter's grants pushes a fresh answer. The consumer does the logic of
+//! The granter keeps nothing about its grantees. It sends its changes: a
+//! grantee reads `std.peer.grant` live (`?live=1`), and a change of the
+//! granter's grants pushes a fresh answer. The grantee does the logic of
 //! knowing what broke.
 //!
 //! # What runs, on each node
@@ -41,7 +41,7 @@
 //! by default), doubling up to `ORDO_PEER_RECONNECT_MAX_SECS` (300 s),
 //! logged naming the setting. A failure no retry fixes (a missing setting,
 //! a granter whose release cannot send its grant live) is kept on the row
-//! as `trouble`, where the breaks are shown. Nothing a consumer's tenants
+//! as `trouble`, where the breaks are shown. Nothing a grantee's tenants
 //! call waits on this: their calls go to the granter's door as before, and
 //! a removed op is refused there by name.
 
@@ -148,7 +148,7 @@ struct Held {
     trouble: HashMap<String, String>,
 }
 
-/// **The consumer's subscriptions to its granters**, one per node.
+/// **The grantee's subscriptions to its granters**, one per node.
 pub struct PeerWatch {
     client: Arc<PeerClient>,
     pool: Pool,

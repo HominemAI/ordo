@@ -2185,7 +2185,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
             Err(_) => crate::FunctionCode::default(),
         };
         // A file with a `peer` block calls another deployment, which takes
-        // this deployment's consumer key only once it is registered at the
+        // this deployment's grantee key only once it is registered at the
         // identity service. The first apply registers it with the token it
         // holds; a later one finds it registered and does nothing (G9).
         let key_line = if has_peer {
@@ -2385,7 +2385,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
 /// reads, and the identity service and each granter are their `ORDO_IDENTITY_*`
 /// and `ORDO_PEER_<NAME>_*` settings. A missing one is refused by name.
 ///
-/// It does not register the consumer key: that takes a token for the
+/// It does not register the grantee key: that takes a token for the
 /// deployment's admin, which `ordo apply --host` holds. An unregistered key
 /// is refused by the check, naming how to register it. `ordo peers key
 /// --direct` prints the key from this same client, for the identity
@@ -2427,10 +2427,10 @@ pub(crate) async fn direct_peer_client(
         now,
     )
     .await
-    .map_err(|e| refused(format!("the consumer key could not be derived: {e}")))?;
+    .map_err(|e| refused(format!("the grantee key could not be derived: {e}")))?;
     if let Some(e) = built.warning {
         return Err(refused(format!(
-            "the consumer key's version could not be read: {e}"
+            "the grantee key's version could not be read: {e}"
         )));
     }
     Ok(built.client)

@@ -1,15 +1,15 @@
 //! The granter's door for other Ordo deployments
 //! (`plan-federation-grants.md` 2, 3, 5 and 7, step G3).
 //!
-//! A **consumer** deployment calls this one, the **granter**, with a token
+//! A **grantee** deployment calls this one, the **granter**, with a token
 //! the identity service signed (`ordo_identity::peer_token`, step G2):
 //!
 //! - `typ` `ordo-peer+jwt`: on behalf of a person, `sub` the person,
-//!   `act.sub` the consumer;
-//! - `typ` `ordo-client+jwt`: the consumer as itself, `kind` `client`.
+//!   `act.sub` the grantee;
+//! - `typ` `ordo-client+jwt`: the grantee as itself, `kind` `client`.
 //!
 //! Both carry `aud` `ordo-peer:<this handle>` and `chain`, the deployments
-//! the call has passed through, the consumer last.
+//! the call has passed through, the grantee last.
 //!
 //! # What the door checks
 //!
@@ -30,8 +30,8 @@
 //!
 //! In [`PeerDoor::decide`], on every op call (pure, in memory):
 //!
-//! 4. The consumer's grants in the version serving now: each `grant <name>`
-//!    whose `ORDO_CONSUMER_<NAME>_CLIENT` is the consumer's id, and, on
+//! 4. The grantee's grants in the version serving now: each `grant <name>`
+//!    whose `ORDO_GRANTEE_<NAME>_CLIENT` is the grantee's id, and, on
 //!    behalf of a person only, `grant provider <connection>`.
 //! 5. The op must be in one of them. As itself it must be in a grant marked
 //!    `as itself`, and reaches only the deployment's own space.
@@ -40,7 +40,7 @@
 //! access engine for that person, as for a direct sign-in
 //! (`IdentityAccess::check`).
 //!
-//! Every refusal after the signature names the consumer, the op and the
+//! Every refusal after the signature names the grantee, the op and the
 //! line or setting that would allow it, and reaches the caller through the
 //! door's one error edge (`AccessChecker::peer_refused`).
 
@@ -53,7 +53,7 @@ use ordo_identity::{AuthenticatorId, PrincipalId, Timestamp};
 use ordo_secevent::{RecordedDecision, Subject, TokenFacts};
 use sha2::{Digest, Sha256};
 
-use crate::consumer_grants::{self, Expanded};
+use crate::grantee_grants::{self, Expanded};
 use crate::identity_keys::{IdentityKeys, DEPLOYMENT_ENV};
 pub use crate::peer_settings::{
     PeerSettings, Settings, DEFAULT_LEEWAY_SECS, DEFAULT_MAX_TOKENS, LEEWAY_SECS_ENV,
@@ -97,11 +97,11 @@ pub enum PeerDecision {
     /// On behalf of `person`; the access engine decides next.
     OnBehalf {
         person: PrincipalId,
-        consumer: String,
+        grantee: String,
         subject: Subject,
     },
-    /// The consumer as itself, in the deployment's own space.
-    AsItself { consumer: String, subject: Subject },
+    /// The grantee as itself, in the deployment's own space.
+    AsItself { grantee: String, subject: Subject },
 }
 
 /// Why a person could not be resolved.
@@ -153,7 +153,7 @@ impl PeerDoor {
     }
 
     /// **Tell `f` whenever the grants this door holds change** (step G10):
-    /// the one place a consumer's live read of `std.peer.grant` learns that
+    /// the one place a grantee's live read of `std.peer.grant` learns that
     /// its answer moved. The runtime signals that read on this node. Every
     /// way the serving version changes reaches it: the door reads the
     /// version at each peer call and at each re-check of an open stream
@@ -204,7 +204,7 @@ impl PeerDoor {
             return Ok(());
         }
         let grants = match &active {
-            Some(v) => consumer_grants::stored(pool, v)
+            Some(v) => grantee_grants::stored(pool, v)
                 .await
                 .map_err(|e| e.to_string())?,
             None => Vec::new(),
@@ -260,7 +260,7 @@ impl PeerDoor {
     ///
     /// `op` is the op the call names. On behalf of a person, the person's
     /// record here is made, and counted as a sign-up, only when the
-    /// consumer's grant covers `op` (owner, 2026-11-30, ask 25): a refused
+    /// grantee's grant covers `op` (owner, 2026-11-30, ask 25): a refused
     /// call leaves nothing behind. Every op call, live or not, names its op
     /// (ask 27). `None` only where no op is called: the catalog and the
     /// interface, which list every op, and a shared stream's open and
@@ -279,7 +279,7 @@ impl PeerDoor {
                 claims,
                 person: None,
             }) if claims.kind == PeerKind::OnBehalf
-                && op.is_some_and(|o| self.covers(&claims.consumer, o)) =>
+                && op.is_some_and(|o| self.covers(&claims.grantee, o)) =>
             {
                 let Ok(settings) = &self.settings else {
                     return ordo_api::TokenGate::Pass;
@@ -340,21 +340,20 @@ impl PeerDoor {
                 decision: RecordedDecision::PeerLoop,
                 subject,
                 why: Some(format!(
-                    "consumer `{}`: this call already passed through `{}` (chain {shown} → \
+                    "grantee `{}`: this call already passed through `{}` (chain {shown} → \
                      {}), and a chain that comes back to a deployment is refused. Fix: break \
                      the cycle of grants, so no deployment calls back into one the call came \
                      through",
-                    claims.consumer, settings.handle, settings.handle
+                    claims.grantee, settings.handle, settings.handle
                 )),
             };
             self.remember(token, claims.exp, a);
             return ordo_api::TokenGate::Pass;
         }
-        // As itself, or on behalf for an op no grant of this consumer
+        // As itself, or on behalf for an op no grant of this grantee
         // covers: remembered with no person, so `decide` refuses the op by
         // name and nobody is signed up for it.
-        if claims.kind == PeerKind::AsItself
-            || !op.is_some_and(|o| self.covers(&claims.consumer, o))
+        if claims.kind == PeerKind::AsItself || !op.is_some_and(|o| self.covers(&claims.grantee, o))
         {
             let exp = claims.exp;
             self.remember(
@@ -370,9 +369,9 @@ impl PeerDoor {
         self.resolve(token, settings, claims, now).await
     }
 
-    /// Does a grant of `consumer`, on behalf of a person, cover `op`?
-    fn covers(&self, consumer: &str, op: &str) -> bool {
-        self.grants_of(consumer, true)
+    /// Does a grant of `grantee`, on behalf of a person, cover `op`?
+    fn covers(&self, grantee: &str, op: &str) -> bool {
+        self.grants_of(grantee, true)
             .iter()
             .any(|g| g.ops.iter().any(|o| o == op))
     }
@@ -402,9 +401,9 @@ impl PeerDoor {
             Err(PersonRefusal::Busy) => ordo_api::TokenGate::Busy,
             Err(PersonRefusal::Named(why)) => {
                 let a = Admission::Refused {
-                    decision: RecordedDecision::ConsumerNotGranted,
+                    decision: RecordedDecision::GranteeNotGranted,
                     subject: subject_of(&claims, None),
-                    why: Some(format!("consumer `{}`: {why}", claims.consumer)),
+                    why: Some(format!("grantee `{}`: {why}", claims.grantee)),
                 };
                 self.remember(token, claims.exp, a);
                 ordo_api::TokenGate::Pass
@@ -494,22 +493,22 @@ impl PeerDoor {
         }
     }
 
-    /// The serving version and every grant that covers `consumer`, on
+    /// The serving version and every grant that covers `grantee`, on
     /// behalf of a person or as itself: what `std.peer.grant` answers it
     /// (step G4).
     pub async fn grants_for(
         &self,
-        consumer: &str,
+        grantee: &str,
     ) -> Result<(Option<String>, Vec<Expanded>), String> {
         self.refresh_grants().await?;
         let version = self.grants.read().expect("peer grants").0.clone();
-        Ok((version, self.grants_of(consumer, true)))
+        Ok((version, self.grants_of(grantee, true)))
     }
 
-    /// The grants that cover `consumer`: each `grant <name>` whose
-    /// `ORDO_CONSUMER_<NAME>_CLIENT` is its id, and, on behalf of a person,
+    /// The grants that cover `grantee`: each `grant <name>` whose
+    /// `ORDO_GRANTEE_<NAME>_CLIENT` is its id, and, on behalf of a person,
     /// `grant provider <connection>`.
-    fn grants_of(&self, consumer: &str, on_behalf: bool) -> Vec<Expanded> {
+    fn grants_of(&self, grantee: &str, on_behalf: bool) -> Vec<Expanded> {
         let held = self.grants.read().expect("peer grants").1.clone();
         let connection = self.settings.as_ref().ok().map(|s| s.connection.as_str());
         held.iter()
@@ -517,8 +516,10 @@ impl PeerDoor {
                 if g.provider {
                     on_behalf && Some(g.name.as_str()) == connection
                 } else {
-                    (self.var)(&consumer_grants::client_env(&g.name))
-                        .is_some_and(|id| id.trim() == consumer)
+                    grantee_grants::tied_client(&g.name, &*self.var)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|id| id == grantee)
                 }
             })
             .cloned()
@@ -548,18 +549,17 @@ impl PeerDoor {
         // A remembered token past its `exp` is not remembered: checked by
         // `remembered`, so expiry holds on every call, not only the first.
         let subject = subject_of(&claims, person.as_ref());
-        let consumer = claims.consumer.clone();
+        let grantee = claims.grantee.clone();
         let refuse = |why: String| PeerDecision::Refused {
-            decision: RecordedDecision::ConsumerNotGranted,
+            decision: RecordedDecision::GranteeNotGranted,
             subject: subject.clone(),
-            why: Some(format!("consumer `{consumer}`, op `{op}`: {why}")),
+            why: Some(format!("grantee `{grantee}`, op `{op}`: {why}")),
         };
         let on_behalf = claims.kind == PeerKind::OnBehalf;
-        // What the consumer's apply asks (step G4): its own grant, and the
-        // ops it calls. Any consumer a grant covers, as itself, in the
+        // What the grantee's apply asks (step G4): its own grant, and the
+        // ops it calls. Any grantee a grant covers, as itself, in the
         // deployment's own space.
-        if crate::peer_ops::CONSUMER_OPS.contains(&op)
-            && !self.grants_of(&consumer, true).is_empty()
+        if crate::peer_ops::GRANTEE_OPS.contains(&op) && !self.grants_of(&grantee, true).is_empty()
         {
             if on_behalf {
                 return refuse(
@@ -576,16 +576,16 @@ impl PeerDoor {
                 ));
             }
             return PeerDecision::AsItself {
-                consumer: consumer.clone(),
+                grantee: grantee.clone(),
                 subject: subject.clone(),
             };
         }
-        let grants = self.grants_of(&consumer, on_behalf);
+        let grants = self.grants_of(&grantee, on_behalf);
         if grants.is_empty() {
             let names = self.grant_names();
             return refuse(format!(
-                "`{consumer}` is not a consumer of this deployment: no grant is tied to it{}. \
-                 Fix: set ORDO_CONSUMER_<NAME>_CLIENT={consumer} for the grant it should use{}",
+                "`{grantee}` is not a grantee of this deployment: no grant is tied to it{}. \
+                 Fix: set ORDO_GRANTEE_<NAME>_CLIENT={grantee} for the grant it should use{}",
                 if on_behalf {
                     ""
                 } else {
@@ -614,14 +614,14 @@ impl PeerDoor {
                 };
                 PeerDecision::OnBehalf {
                     person,
-                    consumer,
+                    grantee,
                     subject,
                 }
             }
             PeerKind::AsItself => {
                 // It answers about the person a call is made for, and a
                 // call as itself is made for nobody.
-                if consumer_grants::GRANTABLE_PLATFORM_OPS.contains(&op) {
+                if grantee_grants::GRANTABLE_PLATFORM_OPS.contains(&op) {
                     return refuse(
                         "this op answers about the person a call is made for, and a call as \
                          itself is made for nobody. Fix: call it on behalf of a signed-in person"
@@ -642,13 +642,13 @@ impl PeerDoor {
                         home.map(|h| format!(" `{h}`")).unwrap_or_default()
                     ));
                 }
-                PeerDecision::AsItself { consumer, subject }
+                PeerDecision::AsItself { grantee, subject }
             }
         }
     }
 
     /// The chain of a token the gate admitted: the deployments the call
-    /// passed through, oldest first, the consumer last. Every peer call the
+    /// passed through, oldest first, the grantee last. Every peer call the
     /// op makes passes it on (step G5b), so a cycle comes back here, or to
     /// any deployment on it, and is refused as a loop at once.
     pub fn chain_of(&self, token: &str) -> Vec<String> {
@@ -671,13 +671,13 @@ impl PeerDoor {
         let names: BTreeSet<String> = held
             .iter()
             .filter(|g| !g.provider)
-            .map(|g| consumer_grants::client_env(&g.name))
+            .map(|g| grantee_grants::client_env(&g.name))
             .collect();
         names.into_iter().collect()
     }
 }
 
-/// Why a consumer's call as itself is refused: no grant it holds is marked
+/// Why a grantee's call as itself is refused: no grant it holds is marked
 /// `as itself` and opens `op`.
 fn unreachable_as_itself(grants: &[Expanded], op: &str) -> String {
     match grants.iter().find(|g| g.ops.iter().any(|o| o == op)) {
@@ -688,7 +688,7 @@ fn unreachable_as_itself(grants: &[Expanded], op: &str) -> String {
             g.name
         ),
         None => format!(
-            "no grant marked `as itself` opens it to the consumer. Fix: add the line `{op}` to \
+            "no grant marked `as itself` opens it to the grantee. Fix: add the line `{op}` to \
              a grant marked `as itself` (`grant <name> as itself {{ … }}`), and apply"
         ),
     }
@@ -731,8 +731,22 @@ fn token_refusal(e: &PeerTokenError, s: &PeerSettings) -> Option<String> {
     }
 }
 
+/// The principal and agent a grantee calling is recorded under:
+/// `grantee:<handle>`. Rows written before "consumer" became "grantee"
+/// (owner, 2026-12-12) say `consumer:<handle>` and stay as written.
+pub fn agent(grantee: &str) -> String {
+    format!("grantee:{grantee}")
+}
+
+/// The grantee an [`agent`] names, the earlier `consumer:` form included.
+pub fn grantee_of(caller: &str) -> Option<&str> {
+    caller
+        .strip_prefix("grantee:")
+        .or_else(|| caller.strip_prefix("consumer:"))
+}
+
 /// The record's subject: the person (their principal here when known) or
-/// the consumer, with the consumer and the token's id beside it.
+/// the grantee, with the grantee and the token's id beside it.
 fn subject_of(claims: &PeerClaims, person: Option<&PrincipalId>) -> Subject {
     let (who, kind) = match claims.kind {
         PeerKind::OnBehalf => (
@@ -741,13 +755,13 @@ fn subject_of(claims: &PeerClaims, person: Option<&PrincipalId>) -> Subject {
                 .unwrap_or_else(|| claims.sub.clone()),
             "peer-person",
         ),
-        PeerKind::AsItself => (format!("consumer:{}", claims.consumer), "peer-client"),
+        PeerKind::AsItself => (agent(&claims.grantee), "peer-client"),
     };
     Subject::deployment(
         &who,
         TokenFacts {
             kind: kind.to_string(),
-            client: claims.consumer.clone(),
+            client: claims.grantee.clone(),
             sid: claims.jti.clone(),
         },
     )

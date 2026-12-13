@@ -97,7 +97,7 @@ fn a_bad_name_is_refused_naming_the_setting() {
     let e = parse_program("grant noteViewer {\n  a\n}\n").expect_err("camel");
     assert_eq!(e.code, GRANT_BLOCK, "{}", e.message);
     assert!(
-        e.message.contains("ORDO_CONSUMER_<NAME>_CLIENT"),
+        e.message.contains("ORDO_GRANTEE_<NAME>_CLIENT"),
         "{}",
         e.message
     );

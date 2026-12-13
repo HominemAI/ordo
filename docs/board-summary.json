@@ -1,6 +1,6 @@
 {
- "date": "2026-12-11",
- "text": "PR 204 is merged and proven on bleeding: 'holder' is now 'granter' in code, docs and the glossary ([[federation-ordo-deployments-share-data-through]]). No pull request is open. Evolution ask 2 is put again at size L; the build stopped before any change ([[evolution-3-refusals-still-in-place]]). I recommend keeping the service-calls plan parked ([[federation-service-calls-past-own-space]]).",
+ "date": "2026-12-13",
+ "text": "PR 205 is merged and proven on bleeding: 'consumer' is now 'grantee', pairing with 'granter' ([[federation-ordo-deployments-share-data-through]]). Old settings, flags and tables are still read, so a running deployment needs no change. No pull request is open. Waiting on you: evolution ask 2 at size L and asks 1 and 3 ([[evolution-3-refusals-still-in-place]]); whether the service-calls plan stays parked ([[federation-service-calls-past-own-space]]).",
  "tiles": [
   [
    "4,060",

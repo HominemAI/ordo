@@ -1070,6 +1070,15 @@ pub trait AccessChecker: Send + Sync {
         Vec::new()
     }
 
+    /// Asked only after [`Self::check`] allowed the call: the calling space
+    /// another deployment's call was made from (the `from` claim of a token
+    /// the identity service signed, `plan-federation-service-spaces.md`
+    /// I1). `None` for any other caller, and for a token with none, which
+    /// is the default.
+    fn peer_from(&self, _token: &str) -> Option<String> {
+        None
+    }
+
     /// Asked only after [`Self::check`] allowed `principal` to call `op`:
     /// does the app developer require a verified email address for this
     /// op, and does this person lack one? The answer is the refusal's

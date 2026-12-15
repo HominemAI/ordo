@@ -281,6 +281,16 @@ pub(super) async fn platform_ops_for(
     let mut ops = with_consent_and_reap(ops, &ctx, consent_grants).await?;
 
     ops = ops.with_origins(w.origins.clone());
+    // A tenant's list of calling spaces let in
+    // (`plan-federation-service-spaces.md` I2): its table beside
+    // `$spaceorigins`, in the deployment's own database.
+    let grantees = crate::space_grantees::SpaceGrantees::new(w.pool.clone())
+        .with_stream(w.access.recorder.clone());
+    grantees
+        .ensure_table()
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    ops = ops.with_space_grantees(Arc::new(grantees));
     Ok(Arc::new(ops))
 }
 

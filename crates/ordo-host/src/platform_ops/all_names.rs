@@ -22,6 +22,7 @@ const GROUPS: &[&[&str]] = &[
     &crate::release_ops::OPS,
     &[crate::admission::SET_ADMISSION, crate::admission::ADMISSION],
     &crate::tenant_origins::OPS,
+    &crate::space_grantees::OPS,
     &crate::credential_ops::OPS,
     &crate::identity_ops::OPS,
     &crate::share_ops::OPS,

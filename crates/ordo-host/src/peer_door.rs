@@ -600,6 +600,30 @@ impl PeerDoor {
         }
         match claims.kind {
             PeerKind::OnBehalf => {
+                // Letting a calling space in is opened by the line in a
+                // grant marked `as itself`, the grant whose calls the list
+                // admits (`plan-federation-service-spaces.md` 2.1). In a
+                // grant for a person only, the line opens nothing.
+                if op == grantee_grants::SET_GRANTEE
+                    && !grants
+                        .iter()
+                        .any(|g| g.as_itself && g.ops.iter().any(|o| o == op))
+                {
+                    return refuse(match grants.iter().find(|g| g.as_itself) {
+                        Some(g) => format!(
+                            "no grant marked `as itself` lets this grantee's calling spaces be \
+                             let in. Fix: add the line `{op}` to `{}` in this deployment's \
+                             file, and apply",
+                            g.header()
+                        ),
+                        None => format!(
+                            "no grant marked `as itself` lets this grantee's calling spaces be \
+                             let in. Fix: add the line `{op}` to a grant marked `as itself` \
+                             (`grant <name> as itself {{ … }}`) in this deployment's file, and \
+                             apply"
+                        ),
+                    });
+                }
                 if !grants.iter().any(|g| g.ops.iter().any(|o| o == op)) {
                     let g = &grants[0];
                     return refuse(format!(
@@ -619,12 +643,13 @@ impl PeerDoor {
                 }
             }
             PeerKind::AsItself => {
-                // It answers about the person a call is made for, and a
-                // call as itself is made for nobody.
+                // It acts for the person a call is made for, and a call
+                // as itself is made for nobody: as itself, no calling space
+                // can let itself in.
                 if grantee_grants::GRANTABLE_PLATFORM_OPS.contains(&op) {
                     return refuse(
-                        "this op answers about the person a call is made for, and a call as \
-                         itself is made for nobody. Fix: call it on behalf of a signed-in person"
+                        "this op acts for the person a call is made for, and a call as itself \
+                         is made for nobody. Fix: call it on behalf of a signed-in person"
                             .into(),
                     );
                 }
@@ -655,6 +680,18 @@ impl PeerDoor {
         match self.remembered(token, (self.now)()) {
             Some(Admission::Caller { claims, .. }) => claims.chain,
             _ => Vec::new(),
+        }
+    }
+
+    /// The calling space of a token the gate admitted: its `from` claim,
+    /// which the identity service wrote under its signature (I1). `None`
+    /// for a token with none, or one the gate did not admit. Read by
+    /// `std.space.setGrantee`, so a person lets in only the space they call
+    /// from.
+    pub fn from_of(&self, token: &str) -> Option<String> {
+        match self.remembered(token, (self.now)()) {
+            Some(Admission::Caller { claims, .. }) => claims.from,
+            _ => None,
         }
     }
 

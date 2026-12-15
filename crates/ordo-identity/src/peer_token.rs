@@ -328,8 +328,9 @@ pub struct PeerClaims {
     /// from a service that wrote no chain reads as the grantee alone.
     pub chain: Vec<String>,
     /// The space in the grantee deployment the call is made from
-    /// ([`FROM_CLAIM`]). `None` from an older grantee or service. Read
-    /// here only; nothing at the granter acts on it yet.
+    /// ([`FROM_CLAIM`]). `None` from an older grantee or service. At the
+    /// granter, `std.space.setGrantee` reads it: a person lets in only the
+    /// space they call from (I2). No call is admitted by it yet (I3).
     pub from: Option<String>,
     pub iat: u64,
     pub exp: u64,

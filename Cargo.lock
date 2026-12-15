@@ -1741,6 +1741,7 @@ dependencies = [
  "ordo-identity",
  "ordo-plan",
  "ordo-schema",
+ "ordo-secevent",
  "ordo-signin",
  "ordo-syntax",
  "serde_json",

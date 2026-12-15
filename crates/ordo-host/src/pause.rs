@@ -47,7 +47,8 @@
 //!   the chain proof, `callersOf`, the attestation read-backs, the member
 //!   commands that take access away or change a role, the lists of shares,
 //!   links and invitations and their revocations, the admission read-back,
-//!   and the person's own tenant list.
+//!   the person's own tenant list, and the list of calling spaces let in
+//!   with turning one off (letting one in is refused).
 //!
 //! Everything else is refused, derived `std.*` ops included: no new member
 //! is admitted, nothing is shared, no bucket or attestation destination
@@ -166,6 +167,10 @@ pub fn answers_while_paused(name: &str) -> bool {
         || name == invite_ops::INVITATIONS
         || name == invite_ops::REVOKE_INVITATION
         || name == crate::admission::ADMISSION
+        // Which calling spaces of other deployments are let in, and
+        // turning one off. Letting one in is refused while paused, by the
+        // op itself (`held`).
+        || crate::space_grantees::OPS.contains(&name)
         // Who may call what, read back.
         || name == crate::profile_ops::PROFILE
         || name == crate::profile_ops::GROUPS
@@ -190,13 +195,21 @@ fn marked_nopause(spaces: &Spaces, op: &str) -> bool {
 /// Shaped for one tenant at a time on purpose, so a later deployment-wide
 /// layer can ask the same question with its own record in front of it.
 pub fn gate(spaces: &Spaces, op: &str, space: &str) -> Result<(), ExecError> {
-    let Some(record) = spaces.paused_record(space) else {
-        return Ok(());
-    };
     if answers_while_paused(op) || marked_nopause(spaces, op) {
         return Ok(());
     }
-    Err(refusal(&record, &spaces.pause_answers()))
+    held(spaces, space)
+}
+
+/// The pause gate's refusal for `space`, whatever the op: `Ok` when it is
+/// not paused. For an op the gate lets through that refuses part of what
+/// it does on a paused tenant: `std.space.setGrantee` turns a calling
+/// space off, and does not let one in.
+pub fn held(spaces: &Spaces, space: &str) -> Result<(), ExecError> {
+    match spaces.paused_record(space) {
+        None => Ok(()),
+        Some(record) => Err(refusal(&record, &spaces.pause_answers())),
+    }
 }
 
 /// Load every replica's pause register from the registry. Returns how many

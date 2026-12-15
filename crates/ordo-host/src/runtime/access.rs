@@ -453,6 +453,16 @@ impl AccessChecker for SwappableAccess {
         self.current().peer_refused(token, space, op)
     }
 
+    // Until I2 the served door left `peer_chain` at the trait's default, so
+    // a peer call's chain never reached the executor on a real server.
+    fn peer_chain(&self, token: &str) -> Vec<String> {
+        self.current().peer_chain(token)
+    }
+
+    fn peer_from(&self, token: &str) -> Option<String> {
+        self.current().peer_from(token)
+    }
+
     /// A tenant still being set up answers its own person `tenant_not_ready`
     /// (owner, 2026-10-21). Anyone else, a share grant and a delegation
     /// included, keeps the door's uniform denial.

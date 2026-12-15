@@ -71,6 +71,9 @@ pub struct PlatformOps {
     pub admission: Option<Arc<crate::admission::Admission>>,
     /// The tenants' own CORS origins (`design-public-path.md` §8).
     pub origins: Option<Arc<crate::tenant_origins::TenantOriginMap>>,
+    /// A tenant's list of the calling spaces of other deployments it lets
+    /// in (`crate::space_grantees`).
+    pub grantees: Option<Arc<crate::space_grantees::SpaceGrantees>>,
     /// Sharing's state (G2). `None` is a deployment with no authentication,
     /// where an invitation has nobody to be redeemed by.
     pub share: Option<Arc<crate::share_ops::ShareOps>>,
@@ -238,6 +241,7 @@ impl PlatformOps {
             release: None,
             admission: None,
             origins: None,
+            grantees: None,
             share: None,
             links: None,
             invite: None,
@@ -542,6 +546,14 @@ impl PlatformOps {
         origins: Arc<crate::tenant_origins::TenantOriginMap>,
     ) -> PlatformOps {
         self.origins = Some(origins);
+        self
+    }
+
+    pub fn with_space_grantees(
+        mut self,
+        grantees: Arc<crate::space_grantees::SpaceGrantees>,
+    ) -> PlatformOps {
+        self.grantees = Some(grantees);
         self
     }
 

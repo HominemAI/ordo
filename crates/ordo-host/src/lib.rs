@@ -146,6 +146,7 @@ pub use ordo_metrics::{decrypt_seen, metrics, node_status, observed_cost};
 // (`peer_door`) and the peer ops (`peer_ops`) stay here.
 pub use ordo_peer::{
     grantee_grants, peer_client, peer_key, peer_reads, peer_settings, peer_uses, peer_watch,
+    space_grantees,
 };
 
 // The security stream is the crate `ordo-secstream` (plan-host-split.md,

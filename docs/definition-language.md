@@ -2823,6 +2823,46 @@ grant provider hominem {
   bottom and the last line that matches an op decides. An op no line
   matches is not granted.
 - An empty block is refused (`grant_block`).
+- **Grantable platform ops.** Besides the program's own, a line may name
+  2 platform ops, by exact name only (a pattern, `*` included, never opens
+  one, and a `!` line naming one does not either). A grantee calls each
+  for a signed-in person, never as itself:
+  - `std.person.tenants`, the person's own spaces here (see "Which space
+    at the granter");
+  - `std.space.setGrantee`, the person letting a calling space in to a
+    space they own here (below). It counts only in a grant marked
+    `as itself`: in a grant for a person only, the door refuses it, naming
+    the line to move.
+
+**A tenant's list of calling spaces** [ruled 2026-12-15, I2 built]
+(`plan-federation-service-spaces.md`; board
+`federation-service-calls-past-own-space` asks 1, 2 and 7). A tenant here
+keeps 1 list of the spaces of grantee deployments it has let in. Nothing
+admits a call by it yet: a call as itself still reaches only this
+deployment's own space, until the door's check is built (I3).
+
+- `std.space.setGrantee($grantee, $from, $on)`: `$grantee` is the
+  grantee's handle at the identity service, `$from` a space in that
+  deployment, `$on` true to let it in and false to turn it off. Its owner
+  only. Turning off a space never let in writes nothing.
+- Called directly here, both names are checked for shape. Called through
+  the grantee for a person, the grantee and `$from` must be the token's:
+  a person lets in only the space they call from. Another is refused,
+  naming the value to send. A token with no calling space (an identity
+  service older than this release) is refused, naming the upgrade.
+- `std.space.grantees`: the space's list, `grantee`, `from`, `on`, `by`
+  and `at` per row. Its owners and managers.
+- It asks no reauth at the default security level and asks one at
+  `high`, as `share` and `shareLink` do (owner, 2026-12-15, ask 2).
+  Through the grantee no reauth can be asked, so at `high`, or with the op
+  in `ORDO_STEP_UP_REQUIRED_OPS`, it is refused by name there: the owner
+  does it here, signed in.
+- Each change is recorded on the deployment's security stream and the
+  tenant's: `grantee-let-in` and `grantee-turned-off`, naming the grantee,
+  the calling space, what it was and the deployment it came through.
+- On a paused space the list is read and a row is turned off; letting one
+  in is refused `space_paused`.
+- Erasing a space deletes its rows.
 
 **At apply.** Each block is expanded against this program's own ops,
 the derived `std.<entity>.get`, `.list` and the rest included. The

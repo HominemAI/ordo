@@ -14,3 +14,4 @@ pub mod peer_settings;
 pub mod peer_uses;
 pub mod peer_watch;
 pub mod renamed_table;
+pub mod space_grantees;

@@ -84,6 +84,11 @@ pub fn owner_only(name: &str) -> bool {
         // Which other sites' pages may read the tenant's answers is the
         // owner's to decide, and to read (`design-public-path.md` §8).
         || crate::tenant_origins::OPS.contains(&name)
+        // Which calling spaces of other deployments the tenant lets in is
+        // its owner's to decide (owner, 2026-12-15,
+        // `federation-service-calls-past-own-space` ask 1). The list is the
+        // owner's and the managers' to read, as `callersOf` is.
+        || name == crate::space_grantees::SET_GRANTEE
         // E6. Making a person, and taking a credential from a person, are
         // the owner's.
         || crate::credential_ops::OPS.contains(&name)

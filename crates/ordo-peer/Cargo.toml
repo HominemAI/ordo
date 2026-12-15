@@ -37,6 +37,8 @@ ordo-identity = { path = "../ordo-identity" }
 # This build's Ordo release, which each side tells the other.
 ordo-plan = { path = "../ordo-plan" }
 ordo-schema = { path = "../ordo-schema" }
+# The stream a tenant's grantee list records each act on (`space_grantees`).
+ordo-secevent = { path = "../ordo-secevent" }
 # The identity service's keys and settings (`identity_keys`), and a sign-in
 # connection's setting prefix (`federation`).
 ordo-signin = { path = "../ordo-signin" }

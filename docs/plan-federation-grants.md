@@ -214,6 +214,13 @@ peer notes {
   executor (`$chain`), and every peer read and every guard's peer read in
   a write passes it on. 2 deployments whose guards read each other are
   refused as a loop by name at once.
+- The calling space. **Built, `plan-federation-service-spaces.md` I1**: a
+  `from` claim beside `chain`, under the service's signature. The
+  grantee's host sends the space it executes the call in as `ordo_space`
+  at the token endpoint; the service checks its shape and writes it. The
+  granter reads it into `PeerClaims.from` and acts on it from I3. The
+  token's claims are now: `iss`, `sub`, `aud`, `act.sub` (on behalf),
+  `client_id`, `kind`, `iat`, `exp`, `jti`, `chain`, and `from` when sent.
 - How a grantee keeps acting for a person past their 10-minute ID token
   (board `federation-build-5-choices-from-steps`, ask 2). **Built in G5,
   the simpler option, ruled 2026-11-26 (ask 2):** the grantee signs a session

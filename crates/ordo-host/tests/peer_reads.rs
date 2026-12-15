@@ -467,6 +467,35 @@ async fn note_space(
     next.run(req).await
 }
 
+/// Each call to the granter's door: the op, the bearer token, and the
+/// token's `from` claim, read without checking the signature (the door
+/// checks it).
+type Tokens = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+
+async fn note_token(
+    axum::extract::State(seen): axum::extract::State<Tokens>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(op) = req.uri().path().strip_prefix("/op/") {
+        let token = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_string();
+        let from = token
+            .split('.')
+            .nth(1)
+            .and_then(|p| ordo_identity::webauthn::b64url_decode(p).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|c| c[peer_token::FROM_CLAIM].as_str().map(str::to_string));
+        seen.lock().unwrap().push((op.to_string(), token, from));
+    }
+    next.run(req).await
+}
+
 /// The tenants in the granter deployment: Ada owns red and blue, Bob owns gray. Each holds
 /// memos of its own, named for it.
 const RED: &str = "spc_red";
@@ -497,6 +526,7 @@ struct Granter {
     address: String,
     memo_calls: Seen,
     addressed: Addressed,
+    tokens: Tokens,
     /// Its own executor, for its own writes, and its database.
     executor: Arc<dyn OpExecutor>,
     specs: Vec<OpSpec>,
@@ -782,6 +812,7 @@ impl Granter {
         let memo_calls: Seen = Arc::default();
         let addressed: Addressed = Arc::default();
         let empty_pages: Arc<AtomicBool> = Arc::default();
+        let tokens: Tokens = Arc::default();
         let app = router(state)
             .layer(axum::middleware::from_fn_with_state(
                 empty_pages.clone(),
@@ -794,6 +825,10 @@ impl Granter {
             .layer(axum::middleware::from_fn_with_state(
                 addressed.clone(),
                 note_space,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                tokens.clone(),
+                note_token,
             ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -807,6 +842,7 @@ impl Granter {
             address: format!("http://{addr}"),
             memo_calls,
             addressed,
+            tokens,
             executor,
             specs: ordo_host::build_specs(&f),
             pg,
@@ -844,6 +880,17 @@ impl Granter {
             .iter()
             .filter(|(o, _)| o == op)
             .map(|(_, s)| s.clone())
+            .collect()
+    }
+
+    /// Each call to `op`: its bearer token and the token's `from`, in order.
+    fn tokens_of(&self, op: &str) -> Vec<(String, Option<String>)> {
+        self.tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, _, _)| o == op)
+            .map(|(_, t, f)| (t.clone(), f.clone()))
             .collect()
     }
 
@@ -1636,6 +1683,94 @@ async fn a_guard_in_a_write_reads_the_named_space() {
         .expect("the guard read red");
     let spaces = granter.spaces_of("std.memo.list");
     assert_eq!(spaces.last().map(String::as_str), Some(RED), "{spaces:?}");
+}
+
+// ───────────────────── the calling space (`from`, I1) ─────────────────────
+//
+// `plan-federation-service-spaces.md` I1: the grantee sends the space a
+// call is made from, the identity service writes it as `from` under its
+// signature. Nothing at the granter acts on it yet.
+
+/// 2 calling spaces in one grantee deployment get tokens with their own
+/// `from`, and never share one: a read in the tenant [`TWIN`] and reads in
+/// the default space (a plain read, a batched join, a guard's read in a
+/// write) each carry the space they run in. A request naming another
+/// calling space in its parameters changes nothing: the space comes from
+/// where the host executes the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_calling_space_gets_its_own_from_and_a_request_cannot_set_it() {
+    let ids = Ids::start("fromclaim").await;
+    let ada = ids.sign_up("viewer", "Ada", 96).await;
+    let bob = ids.sign_up("notes", "Bob", 97).await;
+    let granter = Granter::start("fromclaim", &ids, &ada, &bob).await;
+    let viewer = Grantee::start_with("fromclaim", &ids, &granter.address, &ada, &[], true).await;
+
+    // A read from the tenant, then one from the default space.
+    viewer
+        .read_in("myEntries", TWIN, "mem_twin")
+        .await
+        .expect("from the tenant");
+    viewer
+        .read("myEntries", "mem_ann")
+        .await
+        .expect("from the default space");
+    let calls = granter.tokens_of("std.memo.list");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].1.as_deref(), Some(TWIN));
+    assert_eq!(calls[1].1.as_deref(), Some(DEFAULT_SPACE));
+    assert_ne!(calls[0].0, calls[1].0, "2 calling spaces, 2 tokens");
+
+    // The request tries to name the calling space every way a parameter
+    // could: none reaches the token.
+    let spec = viewer
+        .specs
+        .iter()
+        .find(|s| s.name == "myEntries")
+        .expect("myEntries")
+        .clone();
+    let mut bound = json!({ "$caller": "mem_twin" }).as_object().unwrap().clone();
+    for k in ["$from", "from", "ordo_space", "$ordo_space", "$fromSpace"] {
+        bound.insert(k.into(), json!(DEFAULT_SPACE));
+    }
+    viewer
+        .exec
+        .execute(&spec, TWIN, BoundParams(bound), None, None, None)
+        .await
+        .expect("read from the tenant");
+    let calls = granter.tokens_of("std.memo.list");
+    assert_eq!(calls[2].1.as_deref(), Some(TWIN), "the request did not move it");
+
+    // A batched join from the default space: 100 refs, 1 call, 1 `from`.
+    viewer.read("marks", "mem_ann").await.expect("the marks");
+    let calls = granter.tokens_of("std.memo.list");
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls[3].1.as_deref(), Some(DEFAULT_SPACE));
+
+    // A guard's read inside a write, from the default space, the request
+    // again naming the tenant.
+    let pin = viewer
+        .specs
+        .iter()
+        .find(|s| s.name == "addPin")
+        .expect("addPin")
+        .clone();
+    let mut bound = json!({ "$caller": "mem_ann", "note": "entr_m001", "label": "a pin" })
+        .as_object()
+        .unwrap()
+        .clone();
+    bound.insert("ordo_space".into(), json!(TWIN));
+    viewer
+        .exec
+        .execute(&pin, DEFAULT_SPACE, BoundParams(bound), None, None, None)
+        .await
+        .expect("the guard read memo 001");
+    let calls = granter.tokens_of("std.memo.list");
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert_eq!(calls[4].1.as_deref(), Some(DEFAULT_SPACE));
+
+    // No token served 2 calls, so none was used from another space.
+    let distinct: std::collections::BTreeSet<&String> = calls.iter().map(|(t, _)| t).collect();
+    assert_eq!(distinct.len(), calls.len(), "a token is minted per call");
 }
 
 /// Ada lists her spaces at notes through `std.person.tenants`, which notes

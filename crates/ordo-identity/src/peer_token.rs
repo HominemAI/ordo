@@ -254,6 +254,32 @@ pub fn parse_chain(text: &str, max: usize, setting: &str) -> Result<Vec<String>,
     Ok(chain)
 }
 
+// ── the calling space (`plan-federation-service-spaces.md` 2.1, I1) ──────
+
+/// The claim that names the space in the grantee deployment a call is made
+/// from. The service writes it, so it is covered by the token's signature.
+/// The grantee's host sends it from the space it is executing the call in;
+/// app code never sets it. Absent from a token an older grantee or an older
+/// service made.
+pub const FROM_CLAIM: &str = "from";
+/// The token endpoint's form field a grantee sends the calling space in.
+/// An older service ignores it, and its token carries no [`FROM_CLAIM`].
+pub const SPACE_PARAM: &str = "ordo_space";
+
+/// Read [`SPACE_PARAM`]: one space id, shaped as
+/// [`crate::principal::well_formed_space`] says. `Err` says what is wrong.
+pub fn parse_space(text: &str) -> Result<String, String> {
+    if crate::principal::well_formed_space(text) {
+        Ok(text.to_string())
+    } else {
+        Err(format!(
+            "`{SPACE_PARAM}` is not a space id: 1 to {} letters, digits, `_` or `-`. Fix: send \
+             the space the call is made from, or leave `{SPACE_PARAM}` out",
+            crate::principal::MAX_SPACE_LEN
+        ))
+    }
+}
+
 // ── verifying, at the granter (step G3) ───────────────────────────────────
 
 /// The header `typ` of a compact JWS, unverified. Used only to tell the
@@ -301,6 +327,10 @@ pub struct PeerClaims {
     /// The deployments the call passed through, the grantee last. A token
     /// from a service that wrote no chain reads as the grantee alone.
     pub chain: Vec<String>,
+    /// The space in the grantee deployment the call is made from
+    /// ([`FROM_CLAIM`]). `None` from an older grantee or service. Read
+    /// here only; nothing at the granter acts on it yet.
+    pub from: Option<String>,
     pub iat: u64,
     pub exp: u64,
     pub jti: String,
@@ -407,6 +437,11 @@ pub fn verify(
         }
         Some(_) => return Err(PeerTokenError::Malformed("chain")),
     };
+    let from = match c.get(FROM_CLAIM) {
+        None => None,
+        Some(Value::String(s)) if crate::principal::well_formed_space(s) => Some(s.clone()),
+        Some(_) => return Err(PeerTokenError::Malformed("from")),
+    };
     let trim = |s: &str| s.trim_end_matches('/').to_string();
     if trim(&iss) != trim(expect.issuer) {
         return Err(PeerTokenError::WrongIssuer(iss));
@@ -427,6 +462,7 @@ pub fn verify(
         grantee,
         kind,
         chain,
+        from,
         iat,
         exp,
         jti: text("jti").unwrap_or_default(),
@@ -530,6 +566,67 @@ mod tests {
             verify(&t, &jwks, &late),
             Err(PeerTokenError::Expired(1_200))
         );
+    }
+
+    #[test]
+    fn a_calling_space_is_one_well_formed_space_id() {
+        assert_eq!(parse_space("spc_red-1").unwrap(), "spc_red-1");
+        for bad in ["", "spc red", "spc/red", "spc_é", &"s".repeat(129)] {
+            let e = parse_space(bad).unwrap_err();
+            assert!(e.contains("`ordo_space` is not a space id"), "{bad}: {e}");
+        }
+    }
+
+    /// The `from` claim (`plan-federation-service-spaces.md` I1) is read
+    /// into [`PeerClaims::from`] when present, `None` when absent (an older
+    /// grantee or service), and a token whose `from` is not a space id is
+    /// refused as malformed.
+    #[test]
+    fn the_from_claim_is_read_when_present_and_absent_stays_absent() {
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let kid = crate::deployment_token::key_id(&key.verifying_key());
+        let jwks = crate::jose::Jwks::parse(
+            json!({ "keys": [crate::deployment_token::public_jwk(&kid, &key.verifying_key())] })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let expect = Expect {
+            issuer: "https://ids.example",
+            audience: "ordo-peer:notes",
+            now: 1_000,
+            leeway_secs: 30,
+            max_chain: DEFAULT_MAX_CHAIN,
+        };
+        let sign = |claims: &Value| {
+            sign_jwt(
+                &json!({ "alg": "EdDSA", "kid": kid, "typ": TYP_AS_ITSELF }),
+                claims,
+                &key,
+            )
+        };
+        let itself = json!({
+            "iss": "https://ids.example", "sub": "viewer", "aud": "ordo-peer:notes",
+            "client_id": "viewer", "kind": "client",
+            "iat": 990, "exp": 1_200, "jti": "j", "chain": ["viewer"],
+        });
+        let c = verify(&sign(&itself), &jwks, &expect).unwrap();
+        assert_eq!(c.from, None, "absent stays absent");
+
+        let mut with = itself.clone();
+        with[FROM_CLAIM] = json!("spc_red");
+        let c = verify(&sign(&with), &jwks, &expect).unwrap();
+        assert_eq!(c.from.as_deref(), Some("spc_red"));
+
+        for bad in [json!(""), json!("spc red"), json!(7), json!(["spc_red"])] {
+            let mut forged = itself.clone();
+            forged[FROM_CLAIM] = bad.clone();
+            assert_eq!(
+                verify(&sign(&forged), &jwks, &expect),
+                Err(PeerTokenError::Malformed("from")),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

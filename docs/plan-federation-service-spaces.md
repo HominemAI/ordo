@@ -1,6 +1,8 @@
 # Service calls past the own space: the plan
 
-Status: **plan, decided after 3 passes, 2026-12-11; nothing built.** Parked
+Status: **plan, decided after 3 passes, 2026-12-11. Building since the
+owner's "now" (board `federation-service-calls-past-own-space` ask 7,
+2026-12-15): I1 built, I2 to I8 not.** Parked
 work from board task `federation-build-5-choices-from-steps`, asks 24, 33
 and 34. Pass 2's review is not kept in the repo; its findings are folded in.
 
@@ -157,7 +159,7 @@ Paths are under `crates/`.
 | `on_sign_in` gives a tenant, answers the existing one, and counts against the hour. Its only callers are the sign-in route and `retry`. | `ordo-host/src/signin_ops/self_serve_ops.rs:256-294`, `:343-349`; `ordo-host/src/auth/signup.rs:94` |
 | An unplaced platform write asks at every level. `Membership` asks at `High` only. `setOrigins` is `AccountSecurity`. | `ordo-signin/src/security_level.rs:207-216`, `:294-299`, `:313-315` |
 | A call for a person carries `user_presence_at: None`. As itself skips the engine and `refused_after_allow`, so the erased check is not run. | `ordo-host/src/access.rs:655-683`, `:250-271` |
-| The token carries no calling space. | `ordo-identity/src/peer_token.rs:267-283` |
+| The token carries no calling space. Since I1 it does: `from`. | `ordo-identity/src/peer_token.rs` `FROM_CLAIM`, `PeerClaims::from` |
 | `GRANTABLE_PLATFORM_OPS` is 1 read about 1 person. `platform_op_shape` writes that 1 shape. | `ordo-peer/src/grantee_grants.rs:79-92` |
 | `PeerClient::call` already sends a write as a `POST`. | `ordo-peer/src/peer_client.rs:1088-1125` |
 | `$spaceorigins` is 1 table with a `space` column. Other replicas re-read it on a timer. | `ordo-signin/src/tenant_origins.rs:18-21`, `:38-43` |
@@ -183,7 +185,7 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 
 | # | Builds | Guarded by | A regression looks like | Size |
 |---|---|---|---|---|
-| I1 | The `from` claim: the grantee sends it, the identity service writes it. Nothing reads it yet. | `federation_exchange.rs`, `peer_token` unit tests | A token for X accepted with another `from`; a token with no `from` reaching a tenant | S |
+| I1 | The `from` claim: the grantee sends it, the identity service writes it. Nothing reads it yet. **Built** (branch `fed-from-claim`), see below. | `federation_exchange.rs`, `peer_token` unit tests | A token for X accepted with another `from`; a token with no `from` reaching a tenant | S |
 | I2 | The granter's list: `$spacegrantees`, `std.space.setGrantee`, `std.space.grantees`, the `Membership` placement, the op as a grantable write, the 2 audit acts, rows deleted at erasure, off answers while paused. | `peer_door.rs`: a non-owner refused; no grant line refused by name; the act for a person works at `Standard` and is refused at `High` | A row written for a person who is not owner; a reauth asked at the default level | M |
 | I3 | The door's check: the let-in set beside memberships, refreshed by `ordo.members`; the branch in `decide`; the erased check; `RecordedDecision::GranteeNotLetIn`; `from` on the allowed record; `callersOf`. | `peer_door.rs`: own space unchanged; no row refused; X's row does not admit Y; off refuses on a second replica; no row and no such space answer alike | A call reaches a tenant with no row; the own space starts needing a row | M |
 | I4 | The `as itself` mark on a `peer` line. A marked op may name a space with a person signed in. The apply checks the granter opens it `as itself` (`std.peer.grant`). | `ordo-syntax/tests/peer.rs`, `peer_grantee.rs`, `peer_reads.rs`, the corpus | A marked op called for the person; an unmarked op changing; a visitor naming a space | M |
@@ -193,6 +195,16 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 | I8 | The console's Grantees screen for a tenant: the list, on and off. | console tests | An owner cannot turn a row off | S |
 
 About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
+
+**I1 as built.**
+
+- The calling space is the executor's own space, `ordo_exec::Executor::space`, the one every statement of the call is confined to. It is no request parameter or header. `peer_reads::serve` takes it and puts it on every `Fetch` as `from_space`: a plain read, a batched ref and a guard's read inside a write (`BlockingTx::calling_space`).
+- `DoorReads::fetch` asks for the token with `PeerClient::token_from`, which sends `ordo_space`. `PeerClient::token` sends none; it serves `std.peer.grant`, made outside any space.
+- No token cache exists. A token is minted per fetch and dropped with it, so one made for space X is never used for Y. A cache added later must be keyed by the calling space.
+- The identity service (`exchange.rs` `from_of`) checks the shape with `principal::well_formed_space`, moved down from `ordo-api` so both read one rule. Malformed: `bad_request`, naming `ordo_space`, no token. None sent: no `from`.
+- The granter parses `from` into `PeerClaims.from`. A signed `from` that is not a space id is refused as malformed. Nothing else reads it.
+- Mixed releases. A new grantee with an old service: the old service ignores `ordo_space`, the token has no `from`, calls work as before. An old grantee with a new service: it sends none, the token has no `from`, calls work as before. I3 refuses a call that needs `from` and has none.
+- Tests: `ordo-identity` `peer_token` (`a_calling_space_is_one_well_formed_space_id`, `the_from_claim_is_read_when_present_and_absent_stays_absent`); `ordo-identity-service/tests/federation_exchange.rs` `the_calling_space_is_written_as_from_under_the_signature`; `ordo-host/tests/peer_reads.rs` `each_calling_space_gets_its_own_from_and_a_request_cannot_set_it`.
 
 **Reuse (rule 11).** Called, never copied:
 

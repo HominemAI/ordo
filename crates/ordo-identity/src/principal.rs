@@ -35,6 +35,28 @@ impl std::fmt::Display for SpaceId {
     }
 }
 
+/// Longest space id the door will look at. A bound, not a schema: the id's
+/// real shape is the platform's business (typed `spc_…` ids), and whether a
+/// syntactically fine space *exists* is the access checker's answer, not a
+/// distinct error code that would enumerate spaces.
+pub const MAX_SPACE_LEN: usize = 128;
+
+/// Whether a string is a space id the door will bind: 1 to
+/// [`MAX_SPACE_LEN`] ASCII letters, digits, `_` and `-`.
+///
+/// One rule for every end that reads a space id: the door binding a
+/// request's space (`ordo_api::well_formed_space` is this), provisioning a
+/// space, and the identity service writing the calling space into a peer
+/// token (`peer_token::SPACE_PARAM`). Kept here, below all of them, so no
+/// two read it twice and disagree.
+pub fn well_formed_space(space: &str) -> bool {
+    !space.is_empty()
+        && space.len() <= MAX_SPACE_LEN
+        && space
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Typed client id (`cli_…`) — one registered relying party. Access tokens
 /// name the authorized party they were issued to, so the door can tell which
 /// client is calling and apply that client's *additional* step-up demands

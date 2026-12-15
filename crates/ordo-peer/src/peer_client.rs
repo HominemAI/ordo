@@ -56,7 +56,7 @@ use ed25519_dalek::SigningKey;
 use ordo_api::{ErrorCode, ExecError};
 use ordo_identity::federation::form_encode;
 use ordo_identity::peer_token::{
-    self, ASSERTION_TYPE, CHAIN_PARAM, GRANT_CLIENT_CREDENTIALS, GRANT_TOKEN_EXCHANGE,
+    self, ASSERTION_TYPE, CHAIN_PARAM, GRANT_CLIENT_CREDENTIALS, GRANT_TOKEN_EXCHANGE, SPACE_PARAM,
     TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_JWT,
 };
 use serde_json::{json, Value};
@@ -988,14 +988,34 @@ impl PeerClient {
     /// A token for `granter` (its handle at the service): as this deployment
     /// itself, or on behalf of the person whose ID token is given. `chain`
     /// is the chain of the call being served, oldest first; empty for a
-    /// call that starts here.
+    /// call that starts here. It names no calling space: for a call this
+    /// deployment makes for itself, outside any space (`std.peer.grant`).
     pub async fn token(
         &self,
         granter: &str,
         acting: Acting<'_>,
         chain: &[String],
     ) -> Result<String, PeerClientError> {
-        self.token_until(granter, acting, chain)
+        self.token_until(granter, acting, chain, None)
+            .await
+            .map(|(token, _)| token)
+    }
+
+    /// [`Self::token`] for a call made from `from`, the space here the call
+    /// is executing in. The service writes it into the token as `from`
+    /// (`plan-federation-service-spaces.md` I1). The caller takes it from
+    /// its execution context, never from a request
+    /// ([`ordo_exec::peer_reads::Fetch::from_space`]). A token is minted
+    /// for each call and kept by no one past it, so one made for one
+    /// calling space is never used for another.
+    pub async fn token_from(
+        &self,
+        granter: &str,
+        acting: Acting<'_>,
+        chain: &[String],
+        from: &str,
+    ) -> Result<String, PeerClientError> {
+        self.token_until(granter, acting, chain, Some(from))
             .await
             .map(|(token, _)| token)
     }
@@ -1007,6 +1027,7 @@ impl PeerClient {
         granter: &str,
         acting: Acting<'_>,
         chain: &[String],
+        from: Option<&str>,
     ) -> Result<(String, Option<u64>), PeerClientError> {
         let s = self.service()?;
         self.sync_key().await;
@@ -1052,6 +1073,11 @@ impl PeerClient {
         }
         if !chain.is_empty() {
             form.push((CHAIN_PARAM, &chain_text));
+        }
+        // An identity service on an older release ignores it and writes no
+        // `from`; the granter reads none as before.
+        if let Some(space) = from {
+            form.push((SPACE_PARAM, space));
         }
         let (status, answer) = send(
             self.limits(),
@@ -1193,7 +1219,7 @@ impl PeerClient {
         let op = crate::peer_uses::GRANT;
         let granter = self.granter(peer)?;
         let (token, until) = self
-            .token_until(&granter.handle, Acting::AsItself, &[])
+            .token_until(&granter.handle, Acting::AsItself, &[], None)
             .await?;
         let limits = self.limits()?;
         let what = format!("peer `{}` at {}", granter.peer, granter.address());

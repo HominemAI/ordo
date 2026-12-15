@@ -28,6 +28,13 @@
 //! one", which every served row satisfies. A `$caller` the granter cannot be
 //! sent (under `or` or `not`) is refused, naming the fix.
 //!
+//! **The calling space.** Every call carries the space here it is made
+//! from ([`Fetch::from_space`]): the executor's own space, the one every
+//! statement of the read or write is confined to, never a value the request
+//! names. The host sends it to the identity service, which writes it into
+//! the token as `from` (`plan-federation-service-spaces.md` I1). A batched
+//! join and a guard's read inside a write carry it like any other fetch.
+//!
 //! **Consistency.** There is no transaction across deployments. 2 reads of
 //! the granter in one op are 2 calls and not one snapshot, and the rows
 //! read here are not of the same instant as the granter's.
@@ -65,6 +72,10 @@ pub struct Fetch {
     /// setting `ORDO_PEER_<NAME>_SPACE`. The granter decides whether the
     /// person may read it; nothing here trusts it.
     pub space: Option<String>,
+    /// The space in this deployment the call is made from: the executor's
+    /// own ([`crate::Executor::space`]), never from the request. Sent to
+    /// the identity service for the token's `from` claim.
+    pub from_space: String,
 }
 
 impl Fetch {
@@ -214,12 +225,14 @@ struct Site {
 /// with none returns at once and costs nothing. `run` runs the probe:
 /// paged as the read is, or whole when its second argument is true (a
 /// filter that read the peer was dropped from it, so the read's page no
-/// longer bounds it).
+/// longer bounds it). `from` is the space this deployment runs the read
+/// in, the executor's own: every fetch carries it as the calling space.
 pub async fn serve<R, Fut>(
     q: &mut Query,
     peers: Peers<'_>,
     pool: &Pool,
     caller: Option<&str>,
+    from: &str,
     paging: Option<Paging<'_>>,
     run: R,
 ) -> Result<(), ExecFail>
@@ -270,7 +283,7 @@ where
             served.insert(s.alias.clone(), Vec::new());
             continue;
         }
-        let mut f = base_fetch(s, peers.spaces);
+        let mut f = base_fetch(s, peers.spaces, from);
         if s.place == Place::Root && !root_whole {
             if let Some((sort, limit)) = window.clone() {
                 f.sort = sort;
@@ -343,7 +356,7 @@ where
             let mut got = Vec::new();
             let size = peers.fetch.batch_keys().max(1);
             for chunk in keys.chunks(size) {
-                let mut f = base_fetch(s, peers.spaces);
+                let mut f = base_fetch(s, peers.spaces, from);
                 f.conds.push(json!({
                     "field": s.read.key_column,
                     "op": "in",
@@ -838,7 +851,7 @@ fn set_served(
 
 /// The fetch every place starts from: the conditions the granter can be
 /// sent, and the fields this read maps.
-fn base_fetch(s: &Site, spaces: &PeerSpaces) -> Fetch {
+fn base_fetch(s: &Site, spaces: &PeerSpaces, from: &str) -> Fetch {
     let r = &s.read;
     let mut pick = vec![r.key_column.clone()];
     for c in &r.columns {
@@ -864,6 +877,7 @@ fn base_fetch(s: &Site, spaces: &PeerSpaces) -> Fetch {
         limit: None,
         whole: true,
         space: spaces.get(r.peer_name()).cloned(),
+        from_space: from.to_string(),
     }
 }
 
@@ -1154,6 +1168,7 @@ mod tests {
             limit: Some(10),
             whole: false,
             space: None,
+            from_space: "spc_here".into(),
         };
         let r = f.refine();
         assert_eq!(r["limit"], 10);

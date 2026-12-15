@@ -105,11 +105,9 @@ const PAGE_HEADER: &str = "x-ordo-page";
 /// keeps out of proxy logs like the page cursor does.
 const RESUME_HEADER: &str = "x-ordo-resume";
 
-/// Longest space id the door will look at. A bound, not a schema: the id's
-/// real shape is the platform's business (typed `spc_…` ids), and whether a
-/// syntactically fine space *exists* is the access checker's answer, not a
-/// distinct error code that would enumerate spaces.
-const MAX_SPACE_LEN: usize = 128;
+// Longest space id the door will look at: the one bound, kept beside the
+// rule it is part of (`ordo_identity::principal::well_formed_space`).
+use ordo_identity::principal::MAX_SPACE_LEN;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -1691,14 +1689,10 @@ fn bind_space(
 /// and a chain that no request can ever reach, and the two ends must not
 /// read the rule twice and disagree about it. [`bind_space`] keeps its own
 /// emptiness and length test above so that a caller gets the more specific
-/// of the two messages; this is the whole rule in one answer.
-pub fn well_formed_space(space: &str) -> bool {
-    !space.is_empty()
-        && space.len() <= MAX_SPACE_LEN
-        && space
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+/// of the two messages; this is the whole rule in one answer. The rule
+/// itself lives in `ordo-identity`, below this crate, so the identity
+/// service checks a peer token's calling space by it too.
+pub use ordo_identity::principal::well_formed_space;
 
 /// Bind the spaces at other deployments the request names
 /// ([`PEER_SPACE_HEADER`], [`PEER_SPACE_PARAM`]).

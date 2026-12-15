@@ -261,7 +261,7 @@ It applies to a direct sign-in and to a person's first call through a
 grantee, which is their sign-up at the granter. Both run the same hook
 (`Signup::on_sign_in`) under the same hourly ceiling
 (`ORDO_PROVISION_SIGNUPS_PER_HOUR`). With the setting `off`, neither starts a
-tenant. A person already known at the granter gets nothing new.
+tenant. A person who already owns a tenant there gets nothing new.
 
 ## federation, granter, grantee, peer, grant block
 

@@ -105,7 +105,7 @@ The app developer's own logic chose C in step 3. No end user acted.
 
 | Missing | What the code does today | The smallest thing to build |
 |---|---|---|
-| M1. No space C for a new person (built, owner 2026-12-15) | Built. A first call for a new person signs them up and calls `Signup::on_sign_in`, the hook a direct sign-in calls. Its setting and hourly limit apply. A person already known gets nothing new. | Done: `peer_door.rs` `person`, tests `a_first_call_*` in `peer_reads.rs`. If the hour's tenants are used, the call is refused naming `ORDO_PROVISION_SIGNUPS_PER_HOUR`; the person is then known, so a later call does not retry (open). |
+| M1. No space C for a new person (built, owner 2026-12-15) | Built. A first call for a new person signs them up and calls `Signup::on_sign_in`, the hook a direct sign-in calls. Its setting and hourly limit apply. A person who already owns a tenant gets nothing new. | Done: `peer_door.rs` `person`, tests `a_first_call_*` in `peer_reads.rs`. If the hour's tenants are used, the call is refused naming `ORDO_PROVISION_SIGNUPS_PER_HOUR`; a person known there who owns no space (by the access engine, in memory) is given one on a later call, as every direct sign-in does. A person who owns a space costs no read. |
 | M2. The reauth gate | A platform write that `situation_of` does not place asks for a reauth at every level. A call made for a person carries no presence, so it is refused. | Place both ops in `Membership`, beside `share` and `shareLink`: it asks at `High` only (Q2). |
 
 **The honest limit.** On a granter at security level `High`, or where the

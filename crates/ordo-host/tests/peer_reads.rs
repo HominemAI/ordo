@@ -771,17 +771,26 @@ impl Granter {
                 size: 2,
                 ..PoolConfig::from_env()
             };
-            platform = platform.with_engine_source(Arc::new(move || {
-                let built = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(ordo_host::directory::routed_engine(
-                        &f,
-                        &pool,
-                        credentials.as_ref(),
-                        &template,
-                    ))
+            let source: Arc<dyn Fn() -> Arc<ordo_identity::AccessEngine> + Send + Sync> =
+                Arc::new(move || {
+                    let built = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(
+                            ordo_host::directory::routed_engine(
+                                &f,
+                                &pool,
+                                credentials.as_ref(),
+                                &template,
+                            ),
+                        )
+                    });
+                    Arc::new(built.expect("the routed directory").engine)
                 });
-                Arc::new(built.expect("the routed directory").engine)
+            // The in-memory set the door gates a later call on.
+            auth.wire_spaces(Arc::new(ordo_host::auth::spaces::TenantLister {
+                engine: source.clone(),
+                pool: None,
             }));
+            platform = platform.with_engine_source(source);
         }
         let ops = Arc::new(platform);
         let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
@@ -907,6 +916,15 @@ impl Granter {
             .into_iter()
             .map(|r| r[0].clone().unwrap_or_default())
             .collect()
+    }
+
+    /// How many tenant starts the hook has counted this hour.
+    async fn provisions_counted(&self) -> usize {
+        self.pool
+            .rows("SELECT 1 FROM \"$signup\" WHERE \"kind\" = 'provision'")
+            .await
+            .expect("$signup")
+            .len()
     }
 
     /// Wait for the tenant the hook started to be active.
@@ -1965,25 +1983,68 @@ async fn a_first_call_over_the_hours_ceiling_is_refused_naming_the_fix() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_person_who_signed_in_directly_gets_no_new_tenant_from_a_call() {
-    let ids = Ids::start("fc_known").await;
-    let ada = ids.sign_up("viewer", "Ada", 91).await;
-    let bob = ids.sign_up("notes", "Bob", 92).await;
-    let granter = Granter::start_self_serve(
+async fn a_known_person_who_owns_a_tenant_gets_nothing_new() {
+    let (granter, viewer) = eve_at(
         "fc_known",
-        &ids,
-        &ada,
-        &bob,
         ordo_host::self_serve::SelfServe::OnSignup,
         "100",
     )
     .await;
-    let viewer = Grantee::start("fc_known", &ids, &granter.address, &ada, &[]).await;
-    // Ada is already a person at the granter.
-    let rows = viewer
-        .read("notesSpaces", "mem_ann")
+    viewer.read("notesSpaces", "mem_eve").await.expect("first");
+    granter.wait_for_own_tenant().await;
+    let counted = granter.provisions_counted().await;
+    for _ in 0..3 {
+        viewer.read("notesSpaces", "mem_eve").await.expect("later");
+    }
+    assert_eq!(granter.own_tenants().await.len(), 1);
+    // The in-memory gate stops the hook: it counted nothing more.
+    assert_eq!(granter.provisions_counted().await, counted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_refused_at_the_ceiling_gets_their_tenant_on_a_later_call() {
+    let (granter, viewer) =
+        eve_at("fc_retry", ordo_host::self_serve::SelfServe::OnSignup, "1").await;
+    granter
+        .pool
+        .rows(&format!(
+            "INSERT INTO \"$signup\" (\"at\", \"kind\") VALUES ({NOW}, 'provision')"
+        ))
         .await
-        .expect("Ada's spaces");
-    assert_eq!(rows.len(), 4, "{rows:?}");
+        .expect("a provision counted");
+    viewer
+        .read("notesSpaces", "mem_eve")
+        .await
+        .expect_err("refused");
     assert!(granter.own_tenants().await.is_empty());
+    // The hour allows again.
+    granter
+        .pool
+        .rows("DELETE FROM \"$signup\" WHERE \"kind\" = 'provision'")
+        .await
+        .expect("the hour passes");
+    viewer
+        .read("notesSpaces", "mem_eve")
+        .await
+        .expect("a later call");
+    granter.wait_for_own_tenant().await;
+    assert_eq!(granter.own_tenants().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_first_calls_start_exactly_one_tenant() {
+    let (granter, viewer) =
+        eve_at("fc_race", ordo_host::self_serve::SelfServe::OnSignup, "100").await;
+    let (a, b, c, d) = tokio::join!(
+        viewer.read("notesSpaces", "mem_eve"),
+        viewer.read("notesSpaces", "mem_eve"),
+        viewer.read("notesSpaces", "mem_eve"),
+        viewer.read("notesSpaces", "mem_eve"),
+    );
+    for r in [a, b, c, d] {
+        r.expect("a call");
+    }
+    granter.wait_for_own_tenant().await;
+    viewer.read("notesSpaces", "mem_eve").await.expect("after");
+    assert_eq!(granter.own_tenants().await.len(), 1);
 }

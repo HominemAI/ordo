@@ -428,6 +428,24 @@ impl PeerDoor {
         };
         let authenticator = AuthenticatorId(format!("oidc:{}:{sub}", settings.connection));
         let known = auth.lock_directory().principal_for(&authenticator);
+        let first = matches!(known, Ok(None));
+        // A person already known who owns no space is given their tenant on
+        // a later call, as every direct sign-in does: the hook answers one
+        // who has it and counts nothing. The gate is in memory, so a person
+        // who owns a space costs no read.
+        let owns_nothing = match (&known, auth.spaces()) {
+            (Ok(Some(p)), Some(lister)) => {
+                !(lister.engine)()
+                    .spaces_of(p)
+                    .iter()
+                    .any(|(_, role, status)| {
+                        *role == Some(ordo_identity::Role::Owner)
+                            && *status == ordo_identity::MembershipStatus::Active
+                    })
+            }
+            (Ok(Some(_)), None) => true,
+            _ => false,
+        };
         match known {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -462,15 +480,43 @@ impl PeerDoor {
             presence: None,
             upstream_presence: None,
         };
-        let mut dir = auth.lock_directory();
-        match ordo_identity::sign_in_as(
-            &mut dir,
-            &subject,
-            sub,
-            Timestamp(now),
-            ordo_identity::Onboarding::ByPolicy,
-        ) {
-            Ok(s) => Ok(s.principal),
+        let signed = {
+            let mut dir = auth.lock_directory();
+            ordo_identity::sign_in_as(
+                &mut dir,
+                &subject,
+                sub,
+                Timestamp(now),
+                ordo_identity::Onboarding::ByPolicy,
+            )
+        };
+        match signed {
+            Ok(s) => {
+                // The first call is also their sign-up, so it starts their
+                // tenant exactly as a direct sign-in does, when
+                // ORDO_PROVISION_SELF_SERVE is on (owner, 2026-12-15).
+                if first || owns_nothing {
+                    if let Some(signup) = auth.signup() {
+                        match signup.on_sign_in(&s.principal.0, sub, now).await {
+                            // A person already here is not refused their
+                            // calls for want of a tenant; the next call tries
+                            // again.
+                            _ if !first => {}
+                            crate::self_serve::Given::LimitReached => {
+                                return Err(PersonRefusal::Named(format!(
+                                    "the person is new here, and this deployment's tenant \
+                                     sign-ups for the hour are used. Fix: try again later, or \
+                                     raise {} or std.deployment.setSelfServe($signupsPerHour)",
+                                    crate::self_serve::PER_HOUR_ENV
+                                )));
+                            }
+                            crate::self_serve::Given::Failed => return Err(PersonRefusal::Busy),
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(s.principal)
+            }
             Err(ordo_identity::DirectoryError::NotInvited(_)) => Err(PersonRefusal::Named(
                 "the person is not a member of this deployment, and its sign-up is invite-only \
                  (ORDO_AUTH_PROVISIONING). Fix: invite them here, or open sign-up"

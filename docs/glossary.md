@@ -638,6 +638,18 @@ plaintext. Owned by: `definition-language.md` §6 (Atomicity, Compilation) and
 `security-logging-design.md` §7. Core to the mental model even if you never
 touch it directly.
 
+## soak
+
+A soak is **the period after a tenant switches to a new version in which the
+switch can still be undone cheaply**. While a move runs and through the soak,
+the host writes every change in both the old shape and the new one, so a revert
+inside the soak only switches the tenant's pin back. The soak lasts for the
+setting `soak.length`; when it closes, the old shape is dropped and the move is
+final. A tenant has at most 1 open soak. The industry also calls this a bake
+time, and the whole pattern expand and contract. Owned by:
+`plan-backfill-dual-writes.md`. Ignore it unless you are changing a deployed
+definition.
+
 ## routine
 
 A domain's automation, in two tiers. **Tier 1 rules** are written in `.ordo`

@@ -15,8 +15,12 @@
 //!   `prev_stale` as a warning;
 //! - an entity rename renders as a rename with its reverse, keeps both
 //!   tables current under live writes (`$renames`), and lands when a
-//!   version drops the mark or a move's soak closes; a sealed, reshaped or
-//!   `acl` entity is refused, naming the fix;
+//!   version drops the mark or a move's soak closes; a sealed or reshaped
+//!   entity is refused, naming the fix;
+//! - an entity with `acl` is renamed with its link `<entity>Access` and
+//!   every access row, each sharee keeping the same access on both
+//!   versions; a rename that changes the `acl`, or whose link's name is
+//!   taken, is refused before anything moves;
 //! - the offer to remove a landed mark, only in the chain's last
 //!   environment.
 //!
@@ -663,11 +667,11 @@ async fn an_entity_rename_renders_as_one_with_its_reverse() {
 }
 
 /// **An entity rename the step cannot make is refused, naming the fix**:
-/// a sealed field (its ciphertext is bound to the entity's name), new
-/// fields in the same step, and an entity with `acl` (its shares live in an
-/// entity named after it).
+/// a sealed field (its ciphertext is bound to the entity's name), and new
+/// fields in the same step. An entity with `acl` is renamed with its
+/// access rows: `an_entity_with_acl_is_renamed_with_every_share`.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_entity_rename_is_refused_when_sealed_reshaped_or_under_acl() {
+async fn an_entity_rename_is_refused_when_sealed_or_reshaped() {
     let (_pg, pool) = empty("ordo_prev_entity_refused").await;
     let src = |version: &str, header: &str, fields: &str, extra: &str| {
         format!(
@@ -688,12 +692,6 @@ async fn an_entity_rename_is_refused_when_sealed_reshaped_or_under_acl() {
             "  extra: text?\n",
             "rename_entity_reshaped",
             "`extra`",
-        ),
-        (
-            "  title: text\n  acl (read, write, admin)\n",
-            "",
-            "rename_entity_acl",
-            "`noteAccess`",
         ),
     ];
     for (i, (fields, extra, class, says)) in cases.into_iter().enumerate() {
@@ -2529,4 +2527,548 @@ async fn the_guard_of_a_held_unique_reads_its_plain_index_until_the_close() {
         ),
         "1"
     );
+}
+
+// ── an entity with `acl` ────────────────────────────────────────────────
+
+/// `projects` with `acl`, or `workstreams (prev: projects)` when `root` is
+/// `workstreams`, and `tasks` owned by it, which inherit its guards.
+fn work(version: &str, root: &str, levels: &str, extra: &str) -> String {
+    let header = if root == "projects" {
+        root.to_string()
+    } else {
+        format!("{root} (prev: projects)")
+    };
+    format!(
+        "domain work @ {version}\n\n\
+         entity {header} {{\n  name: text\n  acl ({levels})\n}}\n\n\
+         entity tasks {{\n  project -> {root} owned\n  title: text\n}}\n\n{extra}\
+         op allRoots unbounded =\n  {root}[id, name]\n\n\
+         op allTasks unbounded =\n  tasks[id, title]\n\n\
+         op addRoot($name: text) =\n  set {root} {{ name: $name }}\n\n\
+         op renameRoot($id: id, $rev: int, $name: text) =\n  \
+           set {root} {{ id: $id, rev: $rev, name: $name }}\n\n\
+         op addTask($project: id, $title: text) =\n  \
+           set tasks {{ project: $project, title: $title }}\n"
+    )
+}
+
+const LADDER: &str = "read, write, admin";
+
+/// Ada, Bob, Carol, Dan and the team Dan is in, two projects and a task on
+/// each, in `space`. Ada administers both. On `p1` Bob reads, Carol
+/// writes, and the team writes, so Dan writes through it.
+fn crew(space: &str) -> String {
+    format!(
+        "INSERT INTO members (\"$space\", id, rev, principal, \"displayName\", kind, \
+         \"memberCount\", role, status, joined) VALUES \
+         ('{space}', 'mem_ada', 1, 'p_ada', 'Ada', 'principal', 1, 'editor', 'active', \
+         '2024-03-01'), \
+         ('{space}', 'mem_bob', 1, 'p_bob', 'Bob', 'principal', 1, 'editor', 'active', \
+         '2024-03-01'), \
+         ('{space}', 'mem_carol', 1, 'p_carol', 'Carol', 'principal', 1, 'editor', 'active', \
+         '2024-03-01'), \
+         ('{space}', 'mem_dan', 1, 'p_dan', 'Dan', 'principal', 1, 'editor', 'active', \
+         '2024-03-01'), \
+         ('{space}', 'grp_team', 1, 'grp_grp_team', 'Team', 'group', 1, NULL, 'active', \
+         '2024-03-01'); \
+         INSERT INTO \"groupMembers\" (\"$space\", id, rev, \"group\", member) VALUES \
+         ('{space}', 'gm_1', 1, 'grp_team', 'mem_dan'); \
+         INSERT INTO projects (\"$space\", id, rev, name) VALUES \
+         ('{space}', 'p1', 1, 'One'), ('{space}', 'p2', 1, 'Two'); \
+         INSERT INTO tasks (\"$space\", id, rev, project, title) VALUES \
+         ('{space}', 't1', 1, 'p1', 'First'), ('{space}', 't2', 1, 'p2', 'Second'); \
+         INSERT INTO \"projectsAccess\" (\"$space\", id, rev, project, member, level) VALUES \
+         ('{space}', 'pa_1', 1, 'p1', 'mem_ada', 'admin'), \
+         ('{space}', 'pa_2', 1, 'p1', 'mem_bob', 'read'), \
+         ('{space}', 'pa_3', 1, 'p1', 'mem_carol', 'write'), \
+         ('{space}', 'pa_4', 1, 'p1', 'grp_team', 'write'), \
+         ('{space}', 'pa_5', 1, 'p2', 'mem_ada', 'admin')"
+    )
+}
+
+/// Access rows that differ between `projectsAccess` and
+/// `workstreamsAccess`, by `($space, id)`, counted: the back-ref is
+/// `project` in one and `workstream` in the other.
+const ACCESS_DIFFER: &str = "SELECT count(*) FROM \"projectsAccess\" o \
+     FULL JOIN \"workstreamsAccess\" n ON o.\"$space\" = n.\"$space\" AND o.id = n.id \
+     WHERE o.id IS NULL OR n.id IS NULL OR o.project IS DISTINCT FROM n.workstream \
+     OR o.member IS DISTINCT FROM n.member OR o.level IS DISTINCT FROM n.level \
+     OR o.rev IS DISTINCT FROM n.rev";
+
+/// Roots that differ between `projects` and `workstreams`, counted.
+const ROOTS_DIFFER: &str = "SELECT count(*) FROM projects o \
+     FULL JOIN workstreams n ON o.\"$space\" = n.\"$space\" AND o.id = n.id \
+     WHERE o.id IS NULL OR n.id IS NULL OR o.name IS DISTINCT FROM n.name \
+     OR o.rev IS DISTINCT FROM n.rev";
+
+impl Node {
+    async fn write_by(&self, caller: &str, call: &str) -> Result<(), String> {
+        self.exec
+            .write_as(
+                self.fixture.clone(),
+                self.log.clone(),
+                call.to_string(),
+                caller.into(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The ids `who` reads through `op`, sorted, space separated.
+    async fn reads(&self, who: &str, op: &str) -> String {
+        let mut ids: Vec<String> = self
+            .exec
+            .read_as(op, Some(who))
+            .await
+            .unwrap_or_else(|e| panic!("{who} reads {op}: {e:?}"))
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(String::from))
+            .collect();
+        ids.sort();
+        ids.join(" ")
+    }
+}
+
+/// What each of the crew may do on `p1` on `n`, whose root is `root`:
+/// read (roots, and the tasks `t1` and `t2`), write the root, write a
+/// task, administer.
+async fn access_on(n: &Node, pg: &Pg, space: &str, root: &str, tag: &str) -> Vec<String> {
+    let link = format!("{}{}Access", root[..1].to_uppercase(), &root[1..]);
+    let back = &root[..root.len() - 1];
+    let mut out = Vec::new();
+    for who in ["mem_ada", "mem_bob", "mem_carol", "mem_dan"] {
+        let rev = one(
+            pg,
+            &format!("SELECT rev FROM {root} WHERE \"$space\" = '{space}' AND id = 'p1'"),
+        );
+        let wrote = n
+            .write_by(
+                who,
+                &format!(r#"renameRoot($id: "p1", $rev: {rev}, $name: "by {who} {tag}")"#),
+            )
+            .await
+            .is_ok();
+        let tasked = n
+            .write_by(
+                who,
+                &format!(r#"addTask($project: "p1", $title: "{who} {tag}")"#),
+            )
+            .await
+            .is_ok();
+        // Administering: a grant to Ada, who holds admin already, so it
+        // converges and changes nothing.
+        let admin = n
+            .write_by(
+                who,
+                &format!(r#"grant{link}(${back}: "p1", $member: "mem_ada", $level: "admin")"#),
+            )
+            .await
+            .is_ok();
+        let tasks: Vec<String> = n
+            .reads(who, "allTasks")
+            .await
+            .split(' ')
+            .filter(|t| *t == "t1" || *t == "t2")
+            .map(String::from)
+            .collect();
+        out.push(format!(
+            "{who}: roots [{}] tasks [{}] write {wrote} task {tasked} admin {admin}",
+            n.reads(who, "allRoots")
+                .await
+                .split(' ')
+                .filter(|r| *r == "p1" || *r == "p2")
+                .collect::<Vec<_>>()
+                .join(" "),
+            tasks.join(" "),
+        ));
+    }
+    out
+}
+
+/// What the crew may do on `p1`, on either version: Ada everything; Bob
+/// reads `p1` and its task and writes nothing; Carol writes and does not
+/// administer; Dan, through the team, the same as Carol.
+fn expected_access() -> Vec<String> {
+    vec![
+        "mem_ada: roots [p1 p2] tasks [t1 t2] write true task true admin true".into(),
+        "mem_bob: roots [p1] tasks [t1] write false task false admin false".into(),
+        "mem_carol: roots [p1] tasks [t1] write true task true admin false".into(),
+        "mem_dan: roots [p1] tasks [t1] write true task true admin false".into(),
+    ]
+}
+
+/// **An entity with `acl` is renamed with every share** (owner,
+/// 2026-12-15, board `evolution-3-refusals-still-in-place` ask 1:
+/// *"yes"*). `acme` and `beta` keep their rows in the deployment's own
+/// database. 1.1.0 renames `projects` to `workstreams`: the step renames
+/// `projectsAccess` to `workstreamsAccess` and its `project` to
+/// `workstream`, keeping each access row's id, member and level. `acme`
+/// moves; on 1.1.0 each of the crew has exactly the access they had,
+/// read, write and admin, Dan's through his team's grant, and the task
+/// owned by `p1` is guarded as before. `beta`, still on 1.0.0 in the same
+/// database, has the same. Grants, revokes and creates on both versions
+/// reach both names. `acme` reverts in the soak and keeps what it granted
+/// and revoked on 1.1.0. Both move, the own space too, and the soaks
+/// close: the rename lands, both old tables are orphans, and the link's
+/// back-ref is checked at once again.
+///
+/// A regression looks like a share missing under the new name, a sharee
+/// reading or writing more or less than before, a task readable to
+/// someone with no access to its project, a grant on one version missing
+/// on the other, or a delete held back by the old link.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entity_with_acl_is_renamed_with_every_share() {
+    use ordo_host::dual_writes::{self, MoveContext};
+    use ordo_host::versions::MovePhase;
+    let (pg, pool) = empty("ordo_prev_acl_rename").await;
+    ordo_host::tenants::ensure_table(&pool)
+        .await
+        .expect("$spaces");
+    for t in ["acme", "beta"] {
+        assert!(
+            ordo_host::tenants::reserve(&pool, t, t, "dev:ada", 10, None)
+                .await
+                .expect("reserved")
+        );
+        ordo_host::tenants::activate(&pool, t, 11)
+            .await
+            .expect("active");
+    }
+    let (x_src, y_src) = (
+        work("1.0.0", "projects", LADDER, ""),
+        work("1.1.0", "workstreams", LADDER, ""),
+    );
+    apply_source(&pool, &x_src).await;
+    store(&pool, &y_src).await;
+    for s in ["acme", "beta", "home"] {
+        pg.exec(&crew(s)).expect("rows");
+    }
+    let plan = evolve::evolve(&pool, "1.0.0", "1.1.0", &Choices::default(), None, OWNER, 1)
+        .await
+        .expect("the step stores")
+        .plan;
+    let receipt: serde_json::Value = serde_json::from_str(&plan.receipt).expect("receipt");
+    assert_eq!(
+        receipt["entityRenames"],
+        serde_json::json!([
+            { "entity": "workstreams", "from": "projects" },
+            { "entity": "workstreamsAccess", "from": "projectsAccess" },
+        ]),
+        "{receipt}"
+    );
+    // The root's reverse drops the new link before the new root, which it
+    // refers to.
+    let reverse: Vec<String> = receipt["changes"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .filter(|c| c["code"] == "B4")
+        .flat_map(|c| c["reverse"].as_array().cloned().unwrap_or_default())
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect();
+    let at = |sql: &str| reverse.iter().position(|s| s == sql);
+    let link_goes = at("DROP TABLE IF EXISTS \"workstreamsAccess\";");
+    assert!(
+        link_goes.is_some() && link_goes < at("DROP TABLE \"workstreams\";"),
+        "{reverse:?}"
+    );
+
+    let shared = ordo_exec::route::SinglePool::new(pool.clone());
+    let cx = MoveContext {
+        control: &pool,
+        pools: &shared,
+        spaces: None,
+    };
+    let ctx = step_context();
+    let week = 7 * 86_400;
+    let moved = dual_writes::run(&cx, "acme", &plan, &ctx, week, OWNER)
+        .await
+        .expect("acme moves");
+    assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+    assert_eq!(one(&pg, "SELECT count(*) FROM \"workstreamsAccess\""), "15");
+    assert_eq!(one(&pg, ACCESS_DIFFER), "0", "every share is copied");
+    assert_eq!(one(&pg, ROOTS_DIFFER), "0");
+    for src in [&x_src, &y_src] {
+        assert_eq!(drift(&pg, src).await, Vec::<String>::new(), "{src}");
+    }
+
+    // `acme` on 1.1.0: the same access, under the new names.
+    let on_y = soaking_node(&pool, &pg.db, &y_src, "acme").await;
+    assert_eq!(
+        access_on(&on_y, &pg, "acme", "workstreams", "y").await,
+        expected_access()
+    );
+    // `beta` on 1.0.0, in the same database, the same.
+    let on_x = node_in(&pg.db, &x_src, "b", "beta").await;
+    assert_eq!(
+        access_on(&on_x, &pg, "beta", "projects", "x").await,
+        expected_access()
+    );
+
+    // Grants, revokes and creates on both versions reach both names.
+    on_y.write_by(
+        "mem_ada",
+        r#"grantWorkstreamsAccess($workstream: "p2", $member: "mem_bob", $level: "read")"#,
+    )
+    .await
+    .expect("Ada grants Bob p2 on 1.1.0");
+    on_y.write_by(
+        "mem_ada",
+        r#"revokeWorkstreamsAccess($workstream: "p1", $member: "mem_carol")"#,
+    )
+    .await
+    .expect("Ada revokes Carol on 1.1.0");
+    on_y.write_by("mem_ada", r#"addRoot($name: "Made on y")"#)
+        .await
+        .expect("a workstream with its creator's grant");
+    on_x.write_by(
+        "mem_ada",
+        r#"grantProjectsAccess($project: "p2", $member: "mem_carol", $level: "write")"#,
+    )
+    .await
+    .expect("Ada grants Carol p2 on 1.0.0");
+    on_x.write_by("mem_ada", r#"addRoot($name: "Made on x")"#)
+        .await
+        .expect("a project with its creator's grant");
+    assert_eq!(
+        one(&pg, ACCESS_DIFFER),
+        "0",
+        "each write reached both names"
+    );
+    assert_eq!(one(&pg, ROOTS_DIFFER), "0");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM \"projectsAccess\" a JOIN projects p \
+             ON p.\"$space\" = a.\"$space\" AND p.id = a.project \
+             WHERE p.name LIKE 'Made on %' AND a.member = 'mem_ada' AND a.level = 'admin'"
+        ),
+        "2",
+        "each creator's grant is under both names"
+    );
+    assert_eq!(on_y.reads("mem_bob", "allRoots").await, "p1 p2");
+    assert!(on_x
+        .reads("mem_carol", "allRoots")
+        .await
+        .starts_with("p1 p2"));
+
+    // A revert in the soak: `acme` is back on 1.0.0 with what it granted
+    // and revoked on 1.1.0.
+    dual_writes::revert(&cx, "acme", OWNER)
+        .await
+        .expect("acme reverts");
+    let back = node_in(&pg.db, &x_src, "c", "acme").await;
+    assert_eq!(back.reads("mem_bob", "allRoots").await, "p1 p2");
+    assert_eq!(back.reads("mem_carol", "allRoots").await, "");
+    back.write_by(
+        "mem_ada",
+        r#"revokeProjectsAccess($project: "p2", $member: "mem_bob")"#,
+    )
+    .await
+    .expect("Ada revokes Bob on 1.0.0");
+    assert_eq!(one(&pg, ACCESS_DIFFER), "0");
+
+    // Everyone moves, and the soaks close together: the rename lands.
+    for t in ["acme", "beta"] {
+        let moved = dual_writes::run(&cx, t, &plan, &ctx, week, OWNER)
+            .await
+            .unwrap_or_else(|e| panic!("{t} moves: {e}"));
+        assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+    }
+    Versions::on(&pool)
+        .pin_own("home", "1.1.0", 0, OWNER, 20)
+        .await
+        .expect("the own space moves");
+    pg.exec("UPDATE \"$moves\" SET soak_until = 1")
+        .expect("both due");
+    let mut closed = dual_writes::close_due(&cx).await;
+    closed.sort();
+    assert_eq!(closed, vec!["acme".to_string(), "beta".to_string()]);
+    assert_eq!(one(&pg, "SELECT count(*) FROM \"$renames\""), "0");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT string_agg(entity, ' ' ORDER BY entity) FROM \"$orphans\" WHERE field = ''"
+        ),
+        "projects projectsAccess"
+    );
+    assert_eq!(
+        references(&pg, "workstreamsAccess$workstream$fk"),
+        "workstreams"
+    );
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT condeferrable::text FROM pg_constraint \
+             WHERE conname = 'workstreamsAccess$workstream$fk'"
+        ),
+        "false",
+        "the link's back-ref is checked at once again"
+    );
+    assert_eq!(references(&pg, "tasks$project$fk"), "workstreams");
+    assert_eq!(drift(&pg, &y_src).await, Vec::<String>::new());
+    let after = node_in(&pg.db, &y_src, "d", "beta").await;
+    assert_eq!(after.reads("mem_bob", "allRoots").await, "p1");
+    after
+        .write_by(
+            "mem_ada",
+            r#"grantWorkstreamsAccess($workstream: "p2", $member: "mem_bob", $level: "read")"#,
+        )
+        .await
+        .expect("a grant after the close");
+    assert_eq!(after.reads("mem_bob", "allRoots").await, "p1 p2");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM \"projectsAccess\" WHERE \"$space\" = 'beta' \
+             AND project = 'p2' AND member = 'mem_bob'"
+        ),
+        "0",
+        "the orphan is not written"
+    );
+}
+
+/// **An entity with `acl` renamed by `ordo evolve --run`, landing when a
+/// version drops the mark.** The step copies both tables, then adds the
+/// link's back-ref. A node on 1.0.0 and one on 1.1.0 grant meanwhile: both
+/// names hold each grant. 1.2.0 drops the mark: both renames land, both old
+/// tables are orphans, and the back-ref is checked at once again.
+///
+/// A regression looks like the link's rename left in `$renames` when its
+/// root's lands, or a back-ref still checked at commit after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entity_with_acl_renamed_by_a_stored_step_lands_with_its_link() {
+    let (pg, pool) = empty("ordo_prev_acl_run").await;
+    let (x_src, y_src) = (
+        work("1.0.0", "projects", LADDER, ""),
+        work("1.1.0", "workstreams", LADDER, ""),
+    );
+    let z_src = y_src
+        .replace("@ 1.1.0", "@ 1.2.0")
+        .replace(" (prev: projects)", "");
+    apply_source(&pool, &x_src).await;
+    store(&pool, &y_src).await;
+    pg.exec(&crew("acme")).expect("rows");
+    let step = evolve::evolve(&pool, "1.0.0", "1.1.0", &Choices::default(), None, OWNER, 1)
+        .await
+        .expect("the step stores")
+        .plan;
+    let ran = evolve::run_step(&pool, &pool, "deployment", &step, OWNER).await;
+    assert!(ran.is_ok(), "the step runs: {ran:?}");
+    Versions::on(&pool)
+        .activate("1.1.0", OWNER, ordo_commandlog::Timestamp(5))
+        .await
+        .expect("1.1.0 is active");
+    assert_eq!(one(&pg, ACCESS_DIFFER), "0", "every share is copied");
+    assert_eq!(
+        references(&pg, "workstreamsAccess$workstream$fk"),
+        "workstreams"
+    );
+    let on_x = node_in(&pg.db, &x_src, "x", "acme").await;
+    on_x.write_by(
+        "mem_ada",
+        r#"grantProjectsAccess($project: "p2", $member: "mem_bob", $level: "read")"#,
+    )
+    .await
+    .expect("a grant on 1.0.0");
+    let on_y = node_in(&pg.db, &y_src, "y", "acme").await;
+    on_y.write_by(
+        "mem_ada",
+        r#"grantWorkstreamsAccess($workstream: "p2", $member: "mem_carol", $level: "write")"#,
+    )
+    .await
+    .expect("a grant on 1.1.0");
+    assert_eq!(one(&pg, ACCESS_DIFFER), "0", "both names hold each grant");
+    assert_eq!(on_y.reads("mem_bob", "allRoots").await, "p1 p2");
+
+    apply_source(&pool, &z_src).await;
+    assert_eq!(one(&pg, "SELECT count(*) FROM \"$renames\""), "0");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT string_agg(entity, ' ' ORDER BY entity) FROM \"$orphans\" WHERE field = ''"
+        ),
+        "projects projectsAccess"
+    );
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT condeferrable::text FROM pg_constraint \
+             WHERE conname = 'workstreamsAccess$workstream$fk'"
+        ),
+        "false"
+    );
+    assert_eq!(drift(&pg, &z_src).await, Vec::<String>::new());
+    let on_z = node_in(&pg.db, &z_src, "z", "acme").await;
+    assert_eq!(on_z.reads("mem_carol", "allRoots").await, "p1 p2");
+    on_z.write_by(
+        "mem_ada",
+        r#"revokeWorkstreamsAccess($workstream: "p2", $member: "mem_carol")"#,
+    )
+    .await
+    .expect("a revoke on 1.2.0");
+    assert_eq!(on_z.reads("mem_carol", "allRoots").await, "p1");
+}
+
+/// **A rename that changes the `acl`, or whose link's name is taken, is
+/// refused before anything moves, naming the fix.** A ladder that changes
+/// in the rename, and an `acl` added in it: `rename_entity_acl`, do it in
+/// 2 versions. An entity of the version serving now named as the new link:
+/// `reserved_derived_name`. One the program declares beside the root does
+/// not compile, naming the same fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acl_rename_that_cannot_keep_its_shares_is_refused() {
+    let (pg, pool) = empty("ordo_prev_acl_refused").await;
+    let plain = work("1.1.0", "projects", LADDER, "").replace("  acl (read, write, admin)\n", "");
+    let taken = "entity workstreamsAccess {\n  note: text?\n}\n\n";
+    let cases = [
+        (
+            work("1.0.0", "projects", LADDER, ""),
+            work("1.0.1", "workstreams", "read, admin", ""),
+            "rename_entity_acl",
+            "`acl (read, admin)`",
+        ),
+        (
+            plain,
+            work("1.1.1", "workstreams", LADDER, ""),
+            "rename_entity_acl",
+            "no `acl`",
+        ),
+        (
+            work("1.2.0", "projects", LADDER, taken),
+            work("1.2.1", "workstreams", LADDER, ""),
+            "reserved_derived_name",
+            "`workstreamsAccess`",
+        ),
+    ];
+    for (x, y, class, says) in cases {
+        let xv = store(&pool, &x).await.version;
+        let yv = store(&pool, &y).await.version;
+        let errs = errors(evolve::render(&pool, &xv, &yv, &Choices::default()).await);
+        let (_, why, fix) = errs
+            .iter()
+            .find(|(c, _, _)| c == class)
+            .unwrap_or_else(|| panic!("{class}: {errs:?}"));
+        assert!(why.contains(says), "{class}: {why}");
+        let names_fix = match class {
+            "rename_entity_acl" => fix.contains("2 versions"),
+            _ => fix.contains("remove `acl` from `workstreams`"),
+        };
+        assert!(names_fix, "{class}: {fix}");
+    }
+    assert_eq!(
+        one(&pg, "SELECT to_regclass('workstreams') IS NULL"),
+        "t",
+        "nothing moved"
+    );
+    match Program::compile(&work("1.3.0", "workstreams", LADDER, taken)) {
+        Err(e) => assert!(
+            e.contains("reserved_derived_name")
+                && e.contains("Rename that entity, or remove `acl` from `workstreams`"),
+            "{e}"
+        ),
+        Ok(_) => panic!("a declared `workstreamsAccess` beside `workstreams` with `acl` compiles"),
+    }
 }

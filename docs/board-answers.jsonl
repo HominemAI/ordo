@@ -2017,3 +2017,4 @@
 {"seq": 2019, "item": "evolution-3-refusals-still-in-place", "ask": 5, "at": "2026-12-15T23:28:46Z", "status": "open", "text": "yes", "source": "page", "read": true}
 {"seq": 2020, "item": "evolution-3-refusals-still-in-place", "ask": 4, "at": "2026-12-15", "status": "decided", "text": "ok.", "source": "record", "read": true}
 {"seq": 2021, "item": "evolution-3-refusals-still-in-place", "ask": 5, "at": "2026-12-15", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2022, "item": "federation-service-calls-past-own-space", "ask": 5, "at": "2026-12-15", "status": "decided", "text": "Okay. Let's go.", "source": "record", "read": true}

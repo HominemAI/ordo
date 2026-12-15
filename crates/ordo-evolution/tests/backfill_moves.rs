@@ -12,8 +12,15 @@
 //! - a reverse function: a revert in the soak fills the old field of each
 //!   row the new version wrote, and only those. With none, the step is one
 //!   way and the revert is refused, naming the confirmation;
-//! - refused by name: a function move on the deployment's own database, an
-//!   `ordo rollback` across a reverse function, a revert with no functions.
+//! - on the deployment's own database (board task
+//!   `evolution-3-refusals-still-in-place`, ask 2): two tenants move by
+//!   function at different times, each walk reads its own tenant's rows,
+//!   one resumes from its cursor, the other's rows are never touched, and
+//!   the soaks close together. The close is refused by name while the
+//!   deployment's own space serves the version before, or while a row of a
+//!   space with no move is empty;
+//! - refused by name: an `ordo rollback` across a reverse function, a
+//!   revert with no functions.
 //!
 //! A regression looks like a row written mid-move left empty or stale on
 //! the new version, a switch with a listed row, a revert that rewrites rows
@@ -342,8 +349,7 @@ fn headline() -> Arc<Script> {
 /// row the copy already filled, which the write empties. The run again
 /// walks to the end, catches up, switches and catches up once more: every
 /// row holds the function's value of what it holds now, the fill is
-/// verified, and the close lands `NOT NULL`. On the deployment's own
-/// database the move is refused by name.
+/// verified, and the close lands `NOT NULL`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_with_a_function_fills_rows_written_mid_move_at_its_catch_up() {
     let (_rpg, registry, tpg, tenant) = deployment("ordo_bfm_move", &notes_x(), &notes_y()).await;
@@ -365,27 +371,6 @@ async fn a_move_with_a_function_fills_rows_written_mid_move_at_its_catch_up() {
     .expect("stores")
     .plan;
     let script = headline();
-
-    // The deployment's own database: refused, naming the run and the fix.
-    let shared = ordo_exec::route::SinglePool::new(registry.clone());
-    let cx = MoveContext {
-        control: &registry,
-        pools: &shared,
-        spaces: None,
-    };
-    let err = dual_writes::run(
-        &cx,
-        "acme",
-        &plan,
-        &with(Some(script.clone()), 50, None),
-        WEEK,
-        OWNER,
-    )
-    .await
-    .expect_err("shared");
-    assert_eq!(err.class(), "function_move_shared", "{err}");
-    assert!(err.to_string().contains("`note.heading`"), "{err}");
-    assert!(err.to_string().contains("--run"), "{err}");
 
     // A database of its own: the copy stops at its budget.
     let own = ordo_exec::route::SinglePool::new(tenant.clone());
@@ -1242,4 +1227,270 @@ async fn a_function_split_with_no_reverse_is_one_way() {
         "{err}"
     );
     assert!(err.to_string().contains("--close-soak"), "{err}");
+}
+
+// ── a function move on the deployment's own database ────────────────────
+
+/// A real write node over `db` serving `source` as `space`, with no move of
+/// its own: it writes as the database's `$fills` and `$renames` say.
+async fn plain_node(db: &str, source: &str, space: &str) -> Node {
+    let f = ordo_conformance::Fixture::from_source(source, "")
+        .expect("compiles")
+        .in_space(space);
+    let pool = Pool::connect(PoolConfig {
+        db: db.to_string(),
+        size: 3,
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("a pool");
+    Node {
+        exec: ordo_exec::Executor {
+            pool,
+            schema: f.schema.clone(),
+            registry: f.registry.clone(),
+            keys: f.keys.clone(),
+            space: ordo_crypto::SpaceId(space.to_string()),
+        },
+        fixture: Arc::new(f),
+        log: Arc::new(Mutex::new(ordo_conformance::WriteLog::serving(
+            format!("{space}_"),
+            Arc::new(|| 1),
+        ))),
+    }
+}
+
+/// The deployment's own database on 1.0.0, with `x` and `y` stored and
+/// tenants `acme` (60 notes) and `beta` (40) there, each pinned to 1.0.0,
+/// and 3 notes of `gamma`, a space this deployment does not pin.
+async fn shared_deployment(stem: &str) -> (Pg, Pool) {
+    let (pg, registry) = empty(&format!("{stem}_reg")).await;
+    ordo_evolution::tenants::ensure_table(&registry)
+        .await
+        .expect("$spaces");
+    let first = store(&registry, &notes_x()).await;
+    store(&registry, &notes_y()).await;
+    let (_, created) = sa::apply(&registry, &first, "test", "test").await;
+    assert!(created.is_ok(), "{created:?}");
+    for (i, t) in ["acme", "beta"].iter().enumerate() {
+        assert!(
+            ordo_evolution::tenants::reserve(&registry, t, t, "dev:ada", 10 + i as u64, None)
+                .await
+                .expect("reserved")
+        );
+        ordo_evolution::tenants::activate(&registry, t, 11)
+            .await
+            .expect("active");
+        Versions::on(&registry)
+            .pin(t, "1.0.0", OWNER, 12)
+            .await
+            .expect("on 1.0.0");
+    }
+    pg.exec(
+        "INSERT INTO note (\"$space\", id, rev, title) \
+         SELECT 'acme', 'a' || lpad(i::text, 3, '0'), 1, 'acme ' || i FROM generate_series(0, 59) i; \
+         INSERT INTO note (\"$space\", id, rev, title) \
+         SELECT 'beta', 'b' || lpad(i::text, 3, '0'), 1, 'beta ' || i FROM generate_series(0, 39) i; \
+         INSERT INTO note (\"$space\", id, rev, title) \
+         SELECT 'gamma', 'g' || i, 1, 'gamma ' || i FROM generate_series(0, 2) i",
+    )
+    .expect("rows");
+    (pg, registry)
+}
+
+/// How many times `row` (`space/id`) was called.
+fn calls_of(script: &Script, row: &str) -> usize {
+    script
+        .rows_of("headline")
+        .iter()
+        .filter(|r| r.as_str() == row)
+        .count()
+}
+
+/// **Two tenants on the deployment's own database move by function at
+/// different times** (board task `evolution-3-refusals-still-in-place`,
+/// ask 2). Acme's walk stops at its budget and resumes from its cursor,
+/// calling no row twice but the one it emptied. Acme serves 1.1.0 while
+/// beta serves 1.0.0 and keeps writing there, its column emptied and never
+/// refused. No row of beta's or gamma's is called or filled by acme's move.
+/// Beta moves later on its own walk. The close is refused by name while
+/// the deployment's own space serves 1.0.0, then while gamma's rows are
+/// empty; then the soaks close together and `NOT NULL` lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_tenants_on_the_deployments_own_database_move_by_function_at_different_times() {
+    let (pg, registry) = shared_deployment("ordo_bfm_shared").await;
+    let plan = evolve::evolve(
+        &registry,
+        "1.0.0",
+        "1.1.0",
+        &options("note.heading=fn headline", "", false),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("stores")
+    .plan;
+    let script = headline();
+    let shared = ordo_exec::route::SinglePool::new(registry.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &shared,
+        spaces: None,
+    };
+    let filled = |space: &str| {
+        one(
+            &pg,
+            &format!(
+                "SELECT count(*) FROM note WHERE \"$space\" = '{space}' AND heading IS NOT NULL"
+            ),
+        )
+    };
+
+    // Acme's walk stops at its budget: 25 of acme's rows, none of beta's.
+    let moved = dual_writes::run(
+        &cx,
+        "acme",
+        &plan,
+        &with(Some(script.clone()), 25, Some(1)),
+        WEEK,
+        OWNER,
+    )
+    .await
+    .expect("acme's walk starts");
+    assert_eq!(moved.phase, MovePhase::Backfilling, "{moved:?}");
+    assert_eq!(filled("acme"), "25");
+    assert_eq!(filled("beta"), "0");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT space || ' ' || rows_done || ' of ' || rows_total FROM \"$backfills\" \
+             WHERE field = 'heading'"
+        ),
+        "acme 25 of 60",
+        "the walk's cursor is acme's"
+    );
+
+    // Both write on 1.0.0: acme's edit empties a row its walk filled; beta's
+    // writes land, their column empty, never refused.
+    let ax = moving_node(&registry, &pg.db, &notes_x(), "acme", false).await;
+    ax.write(r#"editNote($id: "a010", $rev: 1, $title: "edited")"#)
+        .await
+        .expect("acme's edit lands");
+    let bx = plain_node(&pg.db, &notes_x(), "beta").await;
+    bx.write(r#"addNote($title: "beta late")"#)
+        .await
+        .expect("beta's write lands");
+
+    // Acme again: it resumes, catches up, switches.
+    let moved = dual_writes::run(
+        &cx,
+        "acme",
+        &plan,
+        &with(Some(script.clone()), 25, None),
+        WEEK,
+        OWNER,
+    )
+    .await
+    .expect("acme moves");
+    assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+    assert_eq!(pinned(&registry, "acme").await, "1.1.0");
+    assert_eq!(pinned(&registry, "beta").await, "1.0.0");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM note WHERE \"$space\" = 'acme' \
+             AND heading IS DISTINCT FROM upper(title)"
+        ),
+        "0"
+    );
+    assert_eq!(calls_of(&script, "acme/a000"), 1, "resumed, not restarted");
+    assert_eq!(calls_of(&script, "acme/a010"), 2, "the emptied row again");
+    assert!(
+        script
+            .rows_of("headline")
+            .iter()
+            .all(|r| r.starts_with("acme/")),
+        "acme's move reads acme's rows alone"
+    );
+    assert_eq!(filled("beta"), "0", "beta's rows untouched");
+    assert_eq!(filled("gamma"), "0", "gamma's rows untouched");
+
+    // Beta still writes on 1.0.0 while acme soaks on 1.1.0.
+    bx.write(r#"addNote($title: "beta later")"#)
+        .await
+        .expect("beta writes on 1.0.0 beside acme on 1.1.0");
+    let err = dual_writes::close(&cx, "acme", OWNER)
+        .await
+        .expect_err("beta serves 1.0.0");
+    assert_eq!(err.class(), "soak_shared", "{err}");
+
+    // Beta moves later, on its own walk.
+    let moved = dual_writes::run(
+        &cx,
+        "beta",
+        &plan,
+        &with(Some(script.clone()), 25, None),
+        WEEK,
+        OWNER,
+    )
+    .await
+    .expect("beta moves");
+    assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM note WHERE \"$space\" = 'beta' \
+             AND heading IS DISTINCT FROM upper(title)"
+        ),
+        "0"
+    );
+    assert_eq!(filled("beta"), "42");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT string_agg(space || ':' || state, ',' ORDER BY space) FROM \"$backfills\" \
+             WHERE field = 'heading'"
+        ),
+        "acme:done,beta:done"
+    );
+
+    // The deployment's own space on 1.0.0: its rows have no move.
+    Versions::on(&registry)
+        .pin_own("home", "1.0.0", 1, OWNER, 20)
+        .await
+        .expect("own on 1.0.0");
+    let err = dual_writes::close(&cx, "acme", OWNER)
+        .await
+        .expect_err("the own space serves 1.0.0");
+    assert_eq!(err.class(), "function_move_own_space", "{err}");
+    assert!(err.to_string().contains("`note.heading`"), "{err}");
+    assert!(err.to_string().contains("--revert"), "{err}");
+    Versions::on(&registry)
+        .pin_own("home", "1.1.0", 1, OWNER, 21)
+        .await
+        .expect("own on 1.1.0");
+
+    // Gamma's rows: no move fills them.
+    let err = dual_writes::close(&cx, "acme", OWNER)
+        .await
+        .expect_err("gamma's rows are empty");
+    assert_eq!(err.class(), "function_fill_rows_left", "{err}");
+    assert!(err.to_string().contains("`gamma` (3 rows)"), "{err}");
+    pg.exec("DELETE FROM note WHERE \"$space\" = 'gamma'")
+        .expect("gamma leaves");
+
+    let closed = dual_writes::close(&cx, "acme", OWNER)
+        .await
+        .expect("the soaks close together");
+    assert!(closed.closed);
+    assert_eq!(closed.together, vec!["beta".to_string()]);
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'note' \
+             AND column_name = 'heading'"
+        ),
+        "NO"
+    );
 }

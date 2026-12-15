@@ -12,12 +12,17 @@
 //!
 //! # The cursor: `$backfills`
 //!
-//! One row per `(step, entity, field)` in the database the rows are in:
-//! the last `($space, id)` done, rows done and total, attempts and the last
+//! One row per `(step, entity, field, space)` in the database the rows are
+//! in: the last `($space, id)` done, rows done and total, attempts and the last
 //! error, the state (`running`, `done`, `dead`). `$backfill_spaces` holds
 //! each space's row count and running content hash, so verify does not
 //! start over. Both travel with the tenant's database: a restore, an
 //! export, a move.
+//!
+//! `space` is `''` for a walk of the whole table. A function fill on the
+//! deployment's own database walks one space's rows instead
+//! ([`Backfill::space`]): each tenant there moves on its own, and one may
+//! be on one version while another is on the next.
 //!
 //! # A chunk
 //!
@@ -124,7 +129,7 @@ CREATE TABLE IF NOT EXISTS \"$backfills\" ( \
   \"state\" text NOT NULL DEFAULT 'running', \
   \"started_at\" bigint NOT NULL, \
   \"updated_at\" bigint NOT NULL, \
-  PRIMARY KEY (\"step\", \"entity\", \"field\") \
+  \"space\" text NOT NULL DEFAULT '' \
 ); \
 CREATE TABLE IF NOT EXISTS \"$backfill_spaces\" ( \
   \"step\" text NOT NULL, \
@@ -157,6 +162,41 @@ CREATE TABLE IF NOT EXISTS \"$move_revs\" ( \
   \"rev\" bigint NOT NULL, \
   PRIMARY KEY (\"step\", \"entity\", \"field\", \"space\", \"id\") \
 )";
+
+/// **`$backfills` by space** (board task
+/// `evolution-3-refusals-still-in-place`, ask 2): a function fill on the
+/// deployment's own database walks one space's rows, so its cursor is kept
+/// per `(step, entity, field, space)`. `space` is `''` for a walk of the
+/// whole table, as every row made before the column was.
+///
+/// A table made before it had its key on `(step, entity, field)`. These
+/// statements change it in place, each idempotent as the platform tables'
+/// are (`ordo_pool::platform_ddl`): the column, with `''` for the rows
+/// already there; the old key dropped; the new key. Run by
+/// [`ensure_tables`] only while the new key is missing.
+pub const BACKFILLS_SPACE_DDL: &str = "\
+ALTER TABLE \"$backfills\" ADD COLUMN IF NOT EXISTS \"space\" text NOT NULL DEFAULT ''; \
+ALTER TABLE \"$backfills\" DROP CONSTRAINT IF EXISTS \"$backfills_pkey\"; \
+CREATE UNIQUE INDEX IF NOT EXISTS \"$backfills_key\" \
+  ON \"$backfills\" (\"step\", \"entity\", \"field\", \"space\")";
+
+/// Make the backfill tables, and bring a `$backfills` made before
+/// [`BACKFILLS_SPACE_DDL`] up to it. Its rows are kept: each is the walk of
+/// a whole table, as before.
+pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
+    pool.rows(BACKFILLS_DDL).await?;
+    let keyed = pool
+        .rows("SELECT to_regclass('\"$backfills_key\"') IS NOT NULL")
+        .await?
+        .first()
+        .and_then(|r| r.first().cloned().flatten())
+        .as_deref()
+        == Some("t");
+    if !keyed {
+        pool.rows(BACKFILLS_SPACE_DDL).await?;
+    }
+    Ok(())
+}
 
 /// The advisory-lock namespace of a database's backfill lock: `"BKFL"`.
 pub const BACKFILL_LOCK_NS: i32 = 0x424B_464C;
@@ -958,6 +998,12 @@ pub struct Backfill<'a> {
     /// Key custody, for a sealed backfill (increment 13): one lease per
     /// space, `Purpose::Migration`. `None` refuses a seal.
     pub keys: Option<Arc<dyn ordo_crypto::KeyProvider>>,
+    /// **The one space whose rows this walk fills**, or `None` for the
+    /// whole table. A function fill on the deployment's own database is
+    /// walked per tenant (board task `evolution-3-refusals-still-in-place`,
+    /// ask 2): its cursor, its list, its hashes and its verify read that
+    /// space's rows alone, and another space's rows are never touched.
+    pub space: Option<&'a str>,
 }
 
 /// Where a backfill stands.
@@ -1050,13 +1096,54 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 const SPACE: &str = ordo_schema::ddl::SPACE_COLUMN;
 
 impl<'a> Backfill<'a> {
+    /// This walk's row of `$backfills`.
     fn key(&self) -> String {
         format!(
-            "\"step\" = {} AND \"entity\" = {} AND \"field\" = {}",
+            "\"step\" = {} AND \"entity\" = {} AND \"field\" = {} AND \"space\" = {}",
+            sql_lit(self.step),
+            sql_lit(&self.fill.entity),
+            sql_lit(&self.fill.field),
+            sql_lit(self.space.unwrap_or_default()),
+        )
+    }
+
+    /// This walk's rows of `$backfill_spaces`, `$backfill_failures` and
+    /// `$move_revs`, whose `space` is the row's: every space's, or the one
+    /// it walks.
+    fn rows_key(&self) -> String {
+        self.key_of_rows(None)
+    }
+
+    /// [`Self::rows_key`] over alias `a`.
+    fn key_of_rows(&self, a: Option<&str>) -> String {
+        let a = a.map(|a| format!("{a}.")).unwrap_or_default();
+        let mut k = format!(
+            "{a}\"step\" = {} AND {a}\"entity\" = {} AND {a}\"field\" = {}",
             sql_lit(self.step),
             sql_lit(&self.fill.entity),
             sql_lit(&self.fill.field)
-        )
+        );
+        if let Some(s) = self.space {
+            k.push_str(&format!(" AND {a}\"space\" = {}", sql_lit(s)));
+        }
+        k
+    }
+
+    /// What this walk's backfill lock is taken on: the field, and the space
+    /// it walks, so two tenants of one database fill at once.
+    fn lock_name(&self) -> String {
+        match self.space {
+            Some(s) => format!("{}/{}/{s}", self.fill.entity, self.fill.field),
+            None => format!("{}/{}", self.fill.entity, self.fill.field),
+        }
+    }
+
+    /// The rows this walk reads: those of its space, or every row.
+    fn in_space(&self) -> String {
+        match self.space {
+            Some(s) => format!("{} = {}", q(SPACE), sql_lit(s)),
+            None => "TRUE".into(),
+        }
     }
 
     fn table(&self) -> String {
@@ -1146,17 +1233,22 @@ impl<'a> Backfill<'a> {
             .join(", ")
     }
 
-    /// `("$space", "id") > (cursor)`, or true with no cursor.
-    fn after(cursor: &Option<(String, String)>) -> String {
-        match cursor {
-            None => "TRUE".into(),
+    /// `("$space", "id") > (cursor)` within this walk's space, or its
+    /// space alone with no cursor.
+    fn after(&self, cursor: &Option<(String, String)>) -> String {
+        let past = match cursor {
+            None => return self.in_space(),
             Some((s, i)) => format!("({}, \"id\") > ({}, {})", q(SPACE), sql_lit(s), sql_lit(i)),
+        };
+        match self.space {
+            Some(_) => format!("{} AND {past}", self.in_space()),
+            None => past,
         }
     }
 
     /// Make the tables and this backfill's row. Answers where it stands.
     pub async fn ensure(&self) -> Result<Progress, BackfillRefusal> {
-        self.pool.rows(BACKFILLS_DDL).await?;
+        ensure_tables(self.pool).await?;
         // The chain the audit record goes to. A database that serves
         // writes has it already; this is idempotent.
         self.pool
@@ -1164,7 +1256,11 @@ impl<'a> Backfill<'a> {
             .await?;
         let total = self
             .pool
-            .rows(&format!("SELECT count(*) FROM {}", self.source()))
+            .rows(&format!(
+                "SELECT count(*) FROM {} WHERE {}",
+                self.source(),
+                self.in_space()
+            ))
             .await?
             .first()
             .and_then(|r| r.first().cloned().flatten())
@@ -1174,14 +1270,15 @@ impl<'a> Backfill<'a> {
         self.pool
             .rows(&format!(
                 "INSERT INTO \"$backfills\" (\"step\", \"entity\", \"field\", \"mapping\", \
-                 \"audit\", \"rows_total\", \"started_at\", \"updated_at\") \
-                 VALUES ({}, {}, {}, {}, {}, {total}, {t}, {t}) \
-                 ON CONFLICT (\"step\", \"entity\", \"field\") DO NOTHING",
+                 \"audit\", \"rows_total\", \"started_at\", \"updated_at\", \"space\") \
+                 VALUES ({}, {}, {}, {}, {}, {total}, {t}, {t}, {}) \
+                 ON CONFLICT (\"step\", \"entity\", \"field\", \"space\") DO NOTHING",
                 sql_lit(self.step),
                 sql_lit(&self.fill.entity),
                 sql_lit(&self.fill.field),
                 sql_lit(&self.fill.mapping.text()),
                 sql_lit(self.fill.audit.as_str()),
+                sql_lit(self.space.unwrap_or_default()),
             ))
             .await?;
         self.progress().await
@@ -1227,7 +1324,7 @@ impl<'a> Backfill<'a> {
         let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
         tx.rows(&format!(
             "DELETE FROM \"$backfill_spaces\" WHERE {}",
-            self.key()
+            self.rows_key()
         ))
         .await?;
         tx.rows(&format!(
@@ -1273,18 +1370,22 @@ impl<'a> Backfill<'a> {
     /// Taken before the pin moves, so a row the version before writes in
     /// between is counted as written, never missed.
     pub async fn mark_revisions(&self) -> Result<(), BackfillRefusal> {
-        self.pool.rows(BACKFILLS_DDL).await?;
+        ensure_tables(self.pool).await?;
         let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
-        tx.rows(&format!("DELETE FROM \"$move_revs\" WHERE {}", self.key()))
-            .await?;
+        tx.rows(&format!(
+            "DELETE FROM \"$move_revs\" WHERE {}",
+            self.rows_key()
+        ))
+        .await?;
         tx.rows(&format!(
             "INSERT INTO \"$move_revs\" (\"step\", \"entity\", \"field\", \"space\", \"id\", \
-             \"rev\") SELECT {}, {}, {}, {sp}, \"id\", \"rev\" FROM {t}",
+             \"rev\") SELECT {}, {}, {}, {sp}, \"id\", \"rev\" FROM {t} WHERE {mine}",
             sql_lit(self.step),
             sql_lit(&self.fill.entity),
             sql_lit(&self.fill.field),
             sp = q(SPACE),
             t = self.table(),
+            mine = self.in_space(),
         ))
         .await?;
         tx.commit().await?;
@@ -1295,7 +1396,10 @@ impl<'a> Backfill<'a> {
     pub async fn forget_revisions(&self) -> Result<(), BackfillRefusal> {
         match self
             .pool
-            .rows(&format!("DELETE FROM \"$move_revs\" WHERE {}", self.key()))
+            .rows(&format!(
+                "DELETE FROM \"$move_revs\" WHERE {}",
+                self.rows_key()
+            ))
             .await
         {
             Ok(_) => Ok(()),
@@ -1472,12 +1576,7 @@ impl<'a> Backfill<'a> {
 
     /// `$backfill_failures`'s key for this backfill, over alias `a`.
     fn key_of(&self, a: &str) -> String {
-        format!(
-            "{a}.\"step\" = {} AND {a}.\"entity\" = {} AND {a}.\"field\" = {}",
-            sql_lit(self.step),
-            sql_lit(&self.fill.entity),
-            sql_lit(&self.fill.field)
-        )
+        self.key_of_rows(Some(a))
     }
 
     /// **This backfill's list**: the rows its function failed on, and those
@@ -1489,7 +1588,7 @@ impl<'a> Backfill<'a> {
                 "SELECT \"step\", \"entity\", \"field\", \"space\", \"row_id\", \"outcome\", \
                  \"class\", \"reason\", \"attempts\", \"at\" FROM \"$backfill_failures\" \
                  WHERE {} ORDER BY \"space\", \"row_id\"",
-                self.key()
+                self.rows_key()
             ))
             .await?;
         Ok(rows.iter().map(|r| listed_row(r)).collect())
@@ -1505,7 +1604,7 @@ impl<'a> Backfill<'a> {
         let got = tx
             .rows(&format!(
                 "SELECT pg_try_advisory_xact_lock({BACKFILL_LOCK_NS}, hashtext({}))",
-                sql_lit(&format!("{}/{}", self.fill.entity, self.fill.field))
+                sql_lit(&self.lock_name())
             ))
             .await?;
         if got
@@ -1536,7 +1635,7 @@ impl<'a> Backfill<'a> {
                 ))
             }
         };
-        let after = Self::after(&cursor);
+        let after = self.after(&cursor);
         // The chunk's last row: the upper bound of `(cursor, upper]`.
         let last = tx
             .rows(&format!(
@@ -1793,7 +1892,7 @@ impl<'a> Backfill<'a> {
             let held = tx
                     .rows(&format!(
                         "SELECT \"rows\", \"hash\" FROM \"$backfill_spaces\" WHERE {} AND \"space\" = {}",
-                        self.key(),
+                        self.rows_key(),
                         sql_lit(&s)
                     ))
                     .await?;
@@ -2263,7 +2362,7 @@ impl<'a> Backfill<'a> {
         };
         let range = format!(
             "{} AND ({}, \"id\") <= ({}, {})",
-            Self::after(&cursor),
+            self.after(&cursor),
             q(SPACE),
             sql_lit(&us),
             sql_lit(&ui)
@@ -2347,7 +2446,7 @@ impl<'a> Backfill<'a> {
             return Err(BackfillRefusal::Busy);
         }
         let cursor = self.cursor_of(&tx, false).await?;
-        let after = Self::after(&cursor);
+        let after = self.after(&cursor);
         let last = tx
             .rows(&format!(
                 "SELECT {sp}, \"id\" FROM (SELECT {sp}, \"id\" FROM {t} WHERE {after} \
@@ -2433,7 +2532,7 @@ impl<'a> Backfill<'a> {
         let got = tx
             .rows(&format!(
                 "SELECT pg_try_advisory_xact_lock({BACKFILL_LOCK_NS}, hashtext({}))",
-                sql_lit(&format!("{}/{}", self.fill.entity, self.fill.field))
+                sql_lit(&self.lock_name())
             ))
             .await?;
         Ok(got
@@ -2851,7 +2950,7 @@ impl<'a> Backfill<'a> {
             tx.rows(&format!(
                 "DELETE FROM \"$backfill_failures\" WHERE {} AND \"outcome\" = 'listed' \
                  AND (\"space\", \"row_id\") IN ({})",
-                self.key(),
+                self.rows_key(),
                 filled
                     .iter()
                     .map(|(s, i)| format!("({}, {})", sql_lit(s), sql_lit(i)))
@@ -2948,9 +3047,10 @@ impl<'a> Backfill<'a> {
             if self.fill.sealing_from.is_some() || self.fill.indexing_from.is_some() {
                 self.pool
                     .rows(&format!(
-                        "UPDATE {t} SET {c} = NULL WHERE {c} IS NOT NULL",
+                        "UPDATE {t} SET {c} = NULL WHERE {c} IS NOT NULL AND {mine}",
                         t = self.table(),
-                        c = self.col()
+                        c = self.col(),
+                        mine = self.in_space(),
                     ))
                     .await?;
             }
@@ -3119,9 +3219,11 @@ impl<'a> Backfill<'a> {
         } else {
             self.pool
                 .rows(&format!(
-                    "SELECT {sp}, \"id\" FROM {t} WHERE {unfilled} ORDER BY {sp}, \"id\" LIMIT 1",
+                    "SELECT {sp}, \"id\" FROM {t} WHERE {unfilled} AND {mine} ORDER BY {sp}, \"id\" \
+                     LIMIT 1",
                     sp = q(SPACE),
                     t = self.table(),
+                    mine = self.in_space(),
                 ))
                 .await?
         };
@@ -3136,11 +3238,12 @@ impl<'a> Backfill<'a> {
             let off = self
                 .pool
                 .rows(&format!(
-                    "SELECT {sp}, \"id\" FROM {t} WHERE {c} IS DISTINCT FROM ({sql}) \
+                    "SELECT {sp}, \"id\" FROM {t} WHERE {c} IS DISTINCT FROM ({sql}) AND {mine} \
                      ORDER BY {sp}, \"id\" LIMIT 1",
                     sp = q(SPACE),
                     t = self.table(),
-                    c = self.col()
+                    c = self.col(),
+                    mine = self.in_space()
                 ))
                 .await?;
             if let Some(row) = first(off) {
@@ -3183,7 +3286,7 @@ impl<'a> Backfill<'a> {
                         .or_else(|| sealed_src.as_deref().map(|p| format!(", {p}::text")))
                         .unwrap_or_default(),
                     t = self.table(),
-                    a = Self::after(&cursor),
+                    a = self.after(&cursor),
                 ))
                 .await?;
             if plain.is_some() {
@@ -3307,7 +3410,7 @@ impl<'a> Backfill<'a> {
             .rows(&format!(
                 "SELECT \"space\", \"rows\", \"hash\" FROM \"$backfill_spaces\" WHERE {} \
                  ORDER BY \"space\"",
-                self.key()
+                self.rows_key()
             ))
             .await?;
         let mut recorded: BTreeMap<String, (i64, [u8; 32])> = BTreeMap::new();

@@ -1728,7 +1728,10 @@ async fn each_calling_space_gets_its_own_from_and_a_request_cannot_set_it() {
         .find(|s| s.name == "myEntries")
         .expect("myEntries")
         .clone();
-    let mut bound = json!({ "$caller": "mem_twin" }).as_object().unwrap().clone();
+    let mut bound = json!({ "$caller": "mem_twin" })
+        .as_object()
+        .unwrap()
+        .clone();
     for k in ["$from", "from", "ordo_space", "$ordo_space", "$fromSpace"] {
         bound.insert(k.into(), json!(DEFAULT_SPACE));
     }
@@ -1738,7 +1741,11 @@ async fn each_calling_space_gets_its_own_from_and_a_request_cannot_set_it() {
         .await
         .expect("read from the tenant");
     let calls = granter.tokens_of("std.memo.list");
-    assert_eq!(calls[2].1.as_deref(), Some(TWIN), "the request did not move it");
+    assert_eq!(
+        calls[2].1.as_deref(),
+        Some(TWIN),
+        "the request did not move it"
+    );
 
     // A batched join from the default space: 100 refs, 1 call, 1 `from`.
     viewer.read("marks", "mem_ann").await.expect("the marks");

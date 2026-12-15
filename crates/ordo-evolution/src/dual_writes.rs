@@ -2645,9 +2645,18 @@ async fn drop_held_indexes(target: &Pool, overlay: &Value) -> Result<(), ordo_ex
     Ok(())
 }
 
-/// The held constraints the database already has, by name.
+/// The held constraints the database already has, by name, and the
+/// references landed at the switch ([`land_uniques`]).
 async fn existing_constraints(target: &Pool, overlay: &Value) -> Result<Vec<String>, String> {
-    let names: Vec<String> = held_in(overlay).into_iter().map(|h| h.name).collect();
+    let names: Vec<String> = held_in(overlay)
+        .into_iter()
+        .map(|h| h.name)
+        .chain(
+            after_of(overlay)
+                .filter_map(sa::link_reference_name)
+                .map(String::from),
+        )
+        .collect();
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -2668,25 +2677,39 @@ async fn existing_constraints(target: &Pool, overlay: &Value) -> Result<Vec<Stri
         .collect())
 }
 
+/// The statements of a move that land after its copy.
+fn after_of(overlay: &Value) -> impl Iterator<Item = &str> {
+    overlay["after"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str())
+}
+
 /// **A unique lands at the switch** (11b part 4), its rows checked first:
 /// the version after converges on its key (`INSERT … ON CONFLICT`), which
-/// needs its index. Once there, a later switch on the same database finds
-/// it and sends nothing.
+/// needs its index. So does an `acl` link's back-ref into its renamed root
+/// (`sa::link_reference_name`): the version after's load gate reads
+/// through it, and the copy has filled both tables. Once there, a later
+/// switch on the same database finds it and sends nothing.
 async fn land_uniques(target: &Pool, overlay: &Value, sent: &sa::Sent<'_>) -> Result<(), String> {
     let landed = existing_constraints(target, overlay).await?;
     let steps: Vec<sa::Step> = held_in(overlay)
         .into_iter()
         .filter(|h| matches!(h.kind, sa::HeldKind::Unique { .. }) && !landed.contains(&h.name))
         .flat_map(|h| {
-            overlay["after"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.as_str())
+            after_of(overlay)
                 .filter(|sql| sql.contains(&q(&h.name)))
                 .map(sa::after_step)
                 .collect::<Vec<_>>()
         })
+        .chain(
+            after_of(overlay)
+                .filter(|sql| {
+                    sa::link_reference_name(sql).is_some_and(|n| !landed.iter().any(|l| l == n))
+                })
+                .map(sa::after_step),
+        )
         .collect();
     if steps.is_empty() {
         return Ok(());

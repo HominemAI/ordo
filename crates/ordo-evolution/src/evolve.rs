@@ -1486,9 +1486,10 @@ fn fix_for(c: &Change, class: &str, why: &str) -> String {
         (Change::RenameEntity { from, .. }, "rename_entity_sealed") => format!(
             "keep the name `{from}`, or unseal its sealed fields in a version before the rename"
         ),
-        (Change::RenameEntity { from, .. }, "rename_entity_acl") => {
-            format!("keep the name `{from}`: an entity with `acl` is not renamed yet")
-        }
+        (Change::RenameEntity { entity, from }, "rename_entity_acl") => format!(
+            "do it in 2 versions: rename `{from}` to `{entity}` in one, and split the parts off \
+             `{entity}` in the next"
+        ),
         (Change::SplitEntity { entity, from, .. }, "split_rule_required") => format!(
             "state the rule: `--correspond {entity}.<link>`, one `{entity}` row per `{from}` row"
         ),
@@ -1763,7 +1764,22 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
                     q(&fk)
                 ));
             }
-            out.push(format!("DROP TABLE {};", q(entity)));
+            // An entity with `acl`: its renamed link refers to the new
+            // table, so it goes first, with the access rows the new
+            // version wrote, which the old link holds too. The link's own
+            // change drops it if it is still there.
+            let link = ordo_schema::acl_link_root(&y.schema, entity).is_some();
+            if y.schema.native(entity).is_some_and(|e| e.acl_levels.is_some()) {
+                out.push(format!(
+                    "DROP TABLE IF EXISTS {};",
+                    q(&ordo_schema::acl_link_names(entity).0)
+                ));
+            }
+            out.push(if link {
+                format!("DROP TABLE IF EXISTS {};", q(entity))
+            } else {
+                format!("DROP TABLE {};", q(entity))
+            });
             (
                 out,
                 Some("the rename read backwards: the old table was kept and written by both versions, and the new one goes".into()),

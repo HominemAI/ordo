@@ -295,13 +295,28 @@ pub async fn record_orphans(
         {
             continue;
         }
-        if land_entity_rename(pool, &program.schema, &m.entity, old).await? {
-            left.push(ordo_exec::orphans::Left {
-                entity: old.clone(),
-                field: None,
-                columns: Vec::new(),
-                sealed: false,
-            });
+        // An entity with `acl` took its link `<entity>Access` with it: that
+        // rename lands with it.
+        let mut pairs = vec![(m.entity.clone(), old.clone())];
+        if program
+            .schema
+            .native(&m.entity)
+            .is_some_and(|e| e.acl_levels.is_some())
+        {
+            pairs.push((
+                ordo_schema::acl_link_names(&m.entity).0,
+                ordo_schema::acl_link_names(old).0,
+            ));
+        }
+        for (entity, from) in pairs {
+            if land_entity_rename(pool, &program.schema, &entity, &from).await? {
+                left.push(ordo_exec::orphans::Left {
+                    entity: from,
+                    field: None,
+                    columns: Vec::new(),
+                    sealed: false,
+                });
+            }
         }
     }
     let schema = &program.schema;

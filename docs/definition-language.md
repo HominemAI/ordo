@@ -2069,6 +2069,20 @@ entity customers (key: cust, prev: clients) {
 - An entity rename keeps its fields in the step that renames it
   (`rename_entity_reshaped`). Rename in one version, change the fields in
   the next.
+- **An entity with `acl` takes its shares with it** (built 2026-12-15,
+  board `evolution-3-refusals-still-in-place` ask 1). Renaming `projects`
+  to `workstreams` renames its link `projectsAccess` to
+  `workstreamsAccess` in the same step, as an entity rename of its own,
+  and the link's ref back to the root from `project` to `workstream`.
+  Every access row keeps its id, member and level, so each sharee, a
+  group among them, keeps the same access. The derived ops and guards
+  follow the new names (`grantWorkstreamsAccess`); a caller of
+  `grantProjectsAccess` on the new version gets `unknown_op`, as for any
+  renamed op. The link's ref into the new root lands after the copy and
+  is checked at commit until the rename lands. Refused, before anything
+  moves: a rename that adds, drops or changes the `acl`
+  (`rename_entity_acl`; do it in 2 versions), and one whose new link
+  name is an entity of the version serving now (`reserved_derived_name`).
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:
@@ -2353,7 +2367,8 @@ serving, nothing is checked and the program is created as declared:
 | `rename_entity_sealed` | an entity rename of an entity with a sealed field: its ciphertext is bound to the entity's name |
 | `rename_entity_reshaped` | an entity rename whose new declaration has a column the old table does not hold |
 | `rename_entity_needs_stored_plan` | an entity rename by `ordo apply`: its copy runs only in a stored step (`ordo evolve`), in chunks, so no write waits for it |
-| `rename_entity_acl` | an entity rename of an entity with `acl`: its shares live in an entity named after it |
+| `rename_entity_acl` | an entity rename that adds, drops or changes `acl`, or that parts split off in the same version; do it in 2 versions |
+| `reserved_derived_name` | an entity rename with `acl` whose new link name, `<new name>Access`, is an entity of the version serving now; rename that entity first, or remove `acl` |
 | `prev_stale` | a warning, never a refusal: the version serving now already has the new name, so the mark can go |
 
 The CDK spells it `t.text().prev('name')` and `entity(…, { prev: 'clients' })`.

@@ -150,7 +150,9 @@ pub use recording::{
     check_held, execute_recorded, land_step, record, record_step, Landing, NotLanded, NotRecorded,
     Record, Sent,
 };
-pub use rename::{is_rename_record, land_entity_rename, references_into, rename_field_steps};
+pub use rename::{
+    is_rename_record, land_entity_rename, link_reference_name, references_into, rename_field_steps,
+};
 pub use seal::{
     as_kept, kept_due_in, kept_index_column, kept_indexes, kept_indexes_due, kept_plaintext_column,
     reindex_column, reindex_end, restore_kept_indexes, seal_column, trade_kept, KeptIndex,

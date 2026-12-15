@@ -110,10 +110,20 @@ pub(super) fn rename_recorded(
 /// the database and a revert is a pin switch. The rename lands at a soak's
 /// close, or when a version drops the mark ([`land_entity_rename`]).
 ///
+/// **An entity with `acl`** (board `evolution-3-refusals-still-in-place`
+/// ask 1): its link `<entity>Access` is renamed in the same step, as its
+/// own change through this same function (`ordo_schema::prev::renames`
+/// derives it). The link's back-ref, named after the root, is the one
+/// column held under another name in the old table
+/// (`ordo_schema::acl_link_renamed_column`): the copy, the dual writes and
+/// the verify read it there. Every access row keeps its id, member and
+/// level.
+///
 /// Refused: a sealed field (`rename_entity_sealed`: its ciphertext is
-/// bound to the entity's name), and a column the old table does not hold
+/// bound to the entity's name), a column the old table does not hold
 /// (`rename_entity_reshaped`: rename in one version, change the fields in
-/// the next). Ids keep the key they were minted with.
+/// the next), and an entity with `acl` that parts split off in the same
+/// version (`rename_entity_acl`). Ids keep the key they were minted with.
 pub(super) fn rename_entity_steps(
     c: &Change,
     schema: &Schema,
@@ -142,30 +152,29 @@ pub(super) fn rename_entity_steps(
             ),
         ));
     }
-    if e.acl_levels.is_some() {
-        return Err(refuse(
-            "rename_entity_acl",
-            format!(
-                "`{}` declares `acl`, whose access rows live in an entity named after it \
-                 (`{from}Access`). Renaming it would leave every share behind under the old \
-                 name. Keep the name `{from}`",
-                e.name
-            ),
-        ));
-    }
     let Some(old) = live.table(from) else {
         return Err(refuse(
             "mapping_invalid",
             format!("the database holds no table `{from}` to rename"),
         ));
     };
+    // An `acl` link renamed with its root (board
+    // `evolution-3-refusals-still-in-place` ask 1): its back-ref is named
+    // after the root, so it holds that one column under its old name.
+    let relinked = ordo_schema::acl_link_renamed_column(e, from);
     let columns: Vec<String> = ordo_schema::ddl::physical_columns(e)
         .into_iter()
         .map(|c| c.name)
         .collect();
     let missing: Vec<String> = columns
         .iter()
-        .filter(|c| !old.columns.contains_key(*c))
+        .filter(|c| {
+            let held = match &relinked {
+                Some((new, was)) if new == *c => was,
+                _ => *c,
+            };
+            !old.columns.contains_key(held)
+        })
         .map(|c| format!("`{c}`"))
         .collect();
     if !missing.is_empty() {
@@ -196,6 +205,19 @@ pub(super) fn rename_entity_steps(
     // and the rename's row names them for the mirrors.
     let shared = (ordo_schema::prev::split_whole(schema, from) == Some(e.name.as_str()))
         .then_some(columns.as_slice());
+    // A part split off it would copy the access rows of the old name's
+    // link while the rename moves them to the new one.
+    if shared.is_some() && e.acl_levels.is_some() {
+        return Err(refuse(
+            "rename_entity_acl",
+            format!(
+                "`{from}` becomes `{}` and parts split off it in the same version, and `{}` \
+                 declares `acl`. Its access rows move with the rename, and a part would copy \
+                 them from `{from}Access` at the same time",
+                e.name, e.name
+            ),
+        ));
+    }
     if shared.is_some() {
         // Each column of the old table goes to the new name or to a part:
         // one neither declares would be left behind with the old table.
@@ -303,6 +325,15 @@ pub(super) fn rename_entity_steps(
                 later.push(sql);
                 continue;
             }
+            // An `acl` link's back-ref, into its root, which this step
+            // copies too: it waits for the copy, and is checked at commit
+            // while both names are written, since a write's dual writes
+            // reach the root before its access rows. It is checked at once
+            // again when the rename lands.
+            if relinked.as_ref().is_some_and(|(new, _)| *new == f.name) {
+                later.push(link_reference(&sql));
+                continue;
+            }
             out.extend(not_valid_then_validate(
                 c,
                 e,
@@ -311,7 +342,17 @@ pub(super) fn rename_entity_steps(
             ));
         }
     }
-    for (g, fk) in references_into(schema, &e.name) {
+    // The old link's back-ref into the old root is checked at commit too:
+    // a delete on the new version reaches the old root before its access
+    // rows. The reverse makes it immediate again (`references_into` of the
+    // old root).
+    let old_link_ref = relinked
+        .as_ref()
+        .map(|(_, was)| (from.to_string(), format!("{from}${was}$fk")));
+    for (g, fk) in references_into(schema, &e.name)
+        .into_iter()
+        .chain(old_link_ref)
+    {
         if live.table(&g).is_some_and(|t| t.constraints.contains(&fk)) {
             out.push(step(
                 Phase::Alter,
@@ -329,6 +370,30 @@ pub(super) fn rename_entity_steps(
         .map(|sql| step(Phase::Alter, &e.name, sql))
         .collect();
     Ok((out, copy, after))
+}
+
+/// An `acl` link's back-ref into its renamed root, from its reference as
+/// the program declares it: checked at commit while both names are
+/// written. It lands after the copy: at the switch in a move
+/// (`dual_writes`), or after the copy in `ordo evolve --run`.
+fn link_reference(sql: &str) -> String {
+    format!(
+        "{}{LINK_REFERENCE};\n",
+        sql.trim_end().trim_end_matches(';')
+    )
+}
+
+const LINK_REFERENCE: &str = " DEFERRABLE INITIALLY DEFERRED";
+
+/// The constraint an `acl` link's back-ref statement ([`link_reference`])
+/// adds, or `None` for any other statement.
+pub fn link_reference_name(sql: &str) -> Option<&str> {
+    let body = sql.trim_end().strip_suffix(';')?;
+    if !body.ends_with(LINK_REFERENCE) || !body.contains(" FOREIGN KEY ") {
+        return None;
+    }
+    let (_, rest) = body.split_once("ADD CONSTRAINT \"")?;
+    rest.split_once('"').map(|(name, _)| name)
 }
 
 /// An entity rename's statements, its copy when a stored step runs it with
@@ -450,6 +515,30 @@ pub async fn land_entity_rename(
             ordo_exec::sql_lit(from)
         ),
     ];
+    // The new table's own references checked at commit while both names
+    // were written (an `acl` link's back-ref into its renamed root) are
+    // checked at once again.
+    let deferred = pool
+        .rows(&format!(
+            "SELECT c.conname::text FROM pg_constraint c \
+             JOIN pg_class r ON r.oid = c.conrelid AND r.relname = {} \
+             JOIN pg_namespace n ON n.oid = r.relnamespace AND n.nspname = {} \
+             WHERE c.contype = 'f' AND c.condeferrable",
+            ordo_exec::sql_lit(entity),
+            ordo_exec::sql_lit(&pg)
+        ))
+        .await
+        .map_err(|e| format!("reading the references of `{entity}`: {e}"))?;
+    for name in deferred
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+    {
+        sql.push(format!(
+            "ALTER TABLE {} ALTER CONSTRAINT {} NOT DEFERRABLE",
+            q(entity),
+            q(&name)
+        ));
+    }
     let mut validate = Vec::new();
     for r in fks {
         let mut it = r.into_iter();

@@ -2709,6 +2709,7 @@ and its tenant spaces, and every peer read is made in one of them (owner,
     peers the program declares.
   Each refusal is `invalid_param`. A declared peer the op never reads is
   ignored.
+- A person new to the granter is signed up by their first call, which also starts their tenant where the granter's `ORDO_PROVISION_SELF_SERVE` is on (glossary: self-serve).
 - A person's spaces at the granter are its `std.person.tenants`: list it
   in the `peer` block, and the granter grants it by exact name (a pattern,
   `*` included, never opens it, and a `!` line naming it does not either).

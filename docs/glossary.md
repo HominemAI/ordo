@@ -253,6 +253,16 @@ access is granted by writing the derived link entity,
 gated at the highest level. Owned by: `definition-language.md` §8 (Access model)
 and §9 (the IaC boundary).
 
+## self-serve
+
+The setting `ORDO_PROVISION_SELF_SERVE` (`off` or `on-signup`). Under
+`on-signup`, signing up starts a tenant for each new person, owned by them.
+It applies to a direct sign-in and to a person's first call through a
+grantee, which is their sign-up at the granter. Both run the same hook
+(`Signup::on_sign_in`) under the same hourly ceiling
+(`ORDO_PROVISION_SIGNUPS_PER_HOUR`). With the setting `off`, neither starts a
+tenant. A person already known at the granter gets nothing new.
+
 ## federation, granter, grantee, peer, grant block
 
 Federation is how separate deployments use each other's data. They do not

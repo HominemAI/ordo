@@ -572,10 +572,7 @@ package"):
   the tenant still on the new version. Rows the new version never wrote
   are never called. An insert by the new version holds the old field's
   placeholder until then. `else` on a reverse is refused.
-- **Refused by name:** a function move on the deployment's own database
-  (`function_move_shared`, naming `--run`, an expression fill, or a
-  database of its own; a rollout runs such a step there as before); an
-  `ordo rollback` across a soak with a reverse function
+- **Refused by name:** an `ordo rollback` across a soak with a reverse function
   (`reverse_function_revert`, naming `ordo evolve --tenant <id>
   --revert`); a revert or close on a node with no backend functions.
 - The door's `revertSoak` and `closeSoak`, and the catch-up's tick that
@@ -583,7 +580,7 @@ package"):
   (`revert_with`, `close_with`, `close_due_with`). A function step is now a
   move (`evolve::dual_writes_step`).
 - Tests: `crates/ordo-host/tests/backfill_moves.rs` (a move whose rows
-  written mid-move are filled at the catch-up, with the shared refusal; a
+  written mid-move are filled at the catch-up; a
   listed row that keeps the move from switching; a split part and its
   reverse by function, a revert calling only the rows the new version
   wrote, the rollback and no-functions refusals; a function split with no
@@ -591,9 +588,9 @@ package"):
   notes e2e `fill-fn` now runs as a move: Gil writes a note mid-move, the
   catch-up fills it, and `--close-soak` ends it.
 - Not built: a function filling a blind-indexed field (refused by ruling,
-  2026-12-06; the ways round are in §6); a
-  function move on the deployment's own database; a rollback that runs
-  reverse functions itself.
+  2026-12-06; the ways round are in §6); a rollback that runs reverse
+  functions itself. A function move on the deployment's own database was
+  refused here (`function_move_shared`); it is built since, below.
 
 **Ruled 2026-12-02** (board task `backfill-functions-the-10-choices-left`
 ask 5, "yes document it"): a row written between the last catch-up before
@@ -607,8 +604,9 @@ writes at the switch, just long enough for a last catch-up. The only hold.
   it in `ROW SHARE` mode as its first statement, before its snapshot. The
   switch takes it in `EXCLUSIVE` mode in the tenant's database
   (`dual_writes::hold_writes`). In-flight writes end first; new ones wait.
-  A function move runs only on a database of the tenant's own, so only
-  its writes wait. The backfill's chunks do not take the lock.
+  On a database of the tenant's own only its writes wait. On the
+  deployment's own database every space there waits, under the same
+  bound (below). The backfill's chunks do not take the lock.
 - **Under the hold:** a last catch-up over the empty rows, then the grant
   kills, the pin switch and the fence raised to the new epoch. Then the
   hold is released. A write held under the old pin is refused by the
@@ -640,6 +638,51 @@ writes at the switch, just long enough for a last catch-up. The only hold.
   catch-up may wait for one and the hold may run out; the move then stays
   on the version before. The notes e2e `fill-fn` does not race a write at
   the switch: a page write cannot be timed to the hold from the CLI.
+
+**Ruled 2026-12-11** (board task `evolution-3-refusals-still-in-place`
+ask 2, "ok"): a step filled by a backend function is built for tenants on
+the deployment's own database, where it was refused
+(`function_move_shared`).
+
+**Built (function moves by space, 2026-12-15, branch
+`evolve-function-move-by-space`).**
+
+- **One tenant's rows.** A function's walk there reads the moving
+  tenant's rows alone (`backfill::Backfill::space`): its cursor, its list,
+  its hashes, its verify and the revisions a reverse reads. Another
+  space's rows are never called or written. One tenant may serve the new
+  version while another serves the one before. An expression's copy still
+  runs once for the database.
+- **`$backfills` by space.** Keyed `(step, entity, field, space)`; `space`
+  is `''` for a walk of the whole table. A table made before is changed in
+  place on its next run (`backfill::BACKFILLS_SPACE_DDL`): the column,
+  `''` for the rows there, the old key dropped, the new one made. A walk
+  stopped by the release before resumes from its cursor.
+- **The other spaces' writes.** The fill is recorded in `$fills` with
+  `NULL` for its rule and nothing required. Each write of a space still on
+  the version before empties the column, as the forward overlay does the
+  moving tenant's, and is never refused for it. Each space's own move
+  computes its rows. A reverse by a function is not recorded: a revert
+  runs it over the tenant's rows.
+- **The hold** at each switch takes the database's write lock, so every
+  space there waits, for at most `backfill.switch_hold_max`.
+- **The close.** The soaks of the step there close together, as every
+  step's do. The catch-up runs over each closing tenant's rows. A row of
+  any other space left empty refuses the close by name
+  (`function_fill_rows_left`, naming up to 5 spaces), before anything
+  lands.
+- **The deployment's own space** has no move that computes its rows. While
+  it serves the version before, the close is refused
+  (`function_move_own_space`, naming the revert). A rollout does not start
+  on such a step there (`every_tenant::moves_there`). How it should move
+  is put to the owner.
+- Tests: `crates/ordo-evolution/tests/backfill_moves.rs`
+  (`two_tenants_on_the_deployments_own_database_move_by_function_at_different_times`:
+  a walk resumed from its cursor, the other tenant's and an unpinned
+  space's rows untouched, the other tenant writing on the version before
+  beside the first on the new one, its later move, both close refusals,
+  the close together); `crates/ordo-evolution/tests/backfill.rs`
+  (`a_backfill_row_made_before_the_space_column_resumes_after_the_upgrade`).
 
 ---
 

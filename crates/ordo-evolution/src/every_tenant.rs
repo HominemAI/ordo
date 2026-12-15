@@ -100,8 +100,10 @@ pub async fn moves_there(control: &Pool, to: &str) -> bool {
         return false;
     };
     let one_move = match crate::evolve::path(control, &from, to).await {
-        // A function step is run on that database instead: a move there
-        // keeps no other space's rows current (`function_move_shared`).
+        // A function step there moves by `ordo evolve --tenant`, one
+        // tenant at a time: how the deployment's own space takes it is not
+        // built (`function_move_own_space`), so a rollout does not start
+        // on it.
         Ok(steps) => {
             steps.len() == 1
                 && crate::evolve::dual_writes_step(&steps[0])

@@ -794,6 +794,7 @@ async fn a_second_worker_is_busy_and_a_done_backfill_does_nothing() {
         settings: &s,
         functions: None,
         keys: None,
+        space: None,
     };
     // Another worker holds the lock.
     let holder = Pool::connect(cfg(&tpg.db)).await.expect("a second pool");
@@ -815,44 +816,73 @@ async fn a_second_worker_is_busy_and_a_done_backfill_does_nothing() {
     assert!(w.verify_and_close().await.unwrap().already);
 }
 
-/// Build 2: **a move with a function fill is refused on the deployment's
-/// own database**, naming the fix: every space there writes the column,
-/// and only a move's catch-up computes it. On a database of its own the
-/// tenant moves (`backfill_moves.rs`).
+/// **A `$backfills` made before its `space` column keeps its walk**
+/// (board task `evolution-3-refusals-still-in-place`, ask 2): a walk
+/// stopped by the release before, its table keyed by `(step, entity,
+/// field)`, is changed in place on the next run. Its row is the walk of
+/// the whole table (`space` `''`), and it resumes from its cursor: no row
+/// is filled twice, and verify passes.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_function_move_on_the_deployments_own_database_is_refused() {
-    let choices = fills(
-        "note.heading=fn headline secrets apiKey hosts api.example.com",
-        "",
+async fn a_backfill_row_made_before_the_space_column_resumes_after_the_upgrade() {
+    let choices = fills("note.heading=title", "");
+    let (_rpg, registry, tpg, tenant, plan) = setup("ordo_backfill_upgrade", &v2(), &choices).await;
+    // One chunk of 50, as the release before would have left it.
+    evolve::run_step_with(
+        &registry,
+        &tenant,
+        "db",
+        &plan,
+        OWNER,
+        &settings(50, Some(1)),
+    )
+    .await
+    .expect("one chunk");
+    // The table as that release made it.
+    tpg.exec(
+        "DROP INDEX \"$backfills_key\"; \
+         ALTER TABLE \"$backfills\" DROP COLUMN \"space\"; \
+         ALTER TABLE \"$backfills\" ADD PRIMARY KEY (\"step\", \"entity\", \"field\")",
+    )
+    .expect("the old shape");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT rows_done || ' ' || cursor_id FROM \"$backfills\""
+        ),
+        "50 n049"
     );
-    let (_rpg, registry, _tpg, _tenant, plan) =
-        setup("ordo_backfill_move", &v2_fn(), &choices).await;
-    let ctx = settings(50, None);
 
-    // The deployment's own database.
-    let shared = ordo_exec::route::SinglePool::new(registry.clone());
-    let cx = ordo_evolution::dual_writes::MoveContext {
-        control: &registry,
-        pools: &shared,
-        spaces: None,
-    };
-    let err = ordo_evolution::dual_writes::run(&cx, "acme", &plan, &ctx, 0, OWNER)
+    let done = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &settings(50, None))
         .await
-        .expect_err("a function fill on a shared database");
-    let text = err.to_string();
-    assert!(text.starts_with("function_move_shared"), "{text}");
-    // The refusal names the field and the fixes.
-    assert!(text.contains("`note.heading`"), "{text}");
-    assert!(
-        text.contains("ordo evolve --from 1.0.0 --to 1.1.0 --run"),
-        "{text}"
+        .expect("resumes and finishes");
+    assert!(matches!(done, StepRun::Ran { .. }), "{done:?}");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) || ' ' || min(space) || ' ' || min(state) || ' ' || min(rows_done) \
+             FROM \"$backfills\""
+        ),
+        "1  done 250",
+        "the one row, the whole table's, carried on to the end"
     );
-    // Nothing was opened.
-    assert!(Versions::on(&registry)
-        .dual_move("acme")
-        .await
-        .expect("moves")
-        .is_none());
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM pg_constraint WHERE conname = '$backfills_pkey'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        one(&tpg, "SELECT to_regclass('\"$backfills_key\"') IS NOT NULL"),
+        "t"
+    );
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT count(*) FROM note WHERE heading IS DISTINCT FROM title"
+        ),
+        "0"
+    );
 }
 
 // ── failing rows (owner ruling 2026-11-30, asks 2 to 4) ─────────────────

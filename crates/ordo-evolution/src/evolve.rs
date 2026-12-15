@@ -2886,6 +2886,7 @@ impl StepRunCx<'_> {
             settings: &ctx.settings,
             functions: ctx.functions.clone(),
             keys: ctx.keys.clone(),
+            space: None,
         };
         let bf_err =
             |e: crate::backfill::BackfillRefusal| run_err(e.class(), e.to_string(), e.transient());
@@ -3336,8 +3337,9 @@ pub(crate) fn dual_writes_step(p: &StoredPlan) -> bool {
 }
 
 /// Whether a stored step fills a field with a backend function, or gives
-/// a split's old field back by one. Such a move keeps no other space's
-/// rows current, so it runs only on a tenant's own database.
+/// a split's old field back by one. On the deployment's own database such
+/// a move walks one tenant's rows (`crate::dual_writes`), and a rollout
+/// does not drive it there.
 pub(crate) fn function_step(p: &StoredPlan) -> bool {
     let Ok(receipt) = serde_json::from_str::<Value>(&p.receipt) else {
         return false;

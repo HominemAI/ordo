@@ -526,6 +526,10 @@ pub struct BlockingTx {
     /// The client that serves a guard's peer read through its door, and
     /// the pool it reads the caller's sign-in link from (step G5b).
     peers: Option<(peer_reads::PeerWrite, Pool)>,
+    /// The space this write runs in: the executor's own field, sent with
+    /// every peer read a guard makes as the calling space
+    /// ([`peer_reads::Fetch::from_space`]). Never from the request.
+    calling_space: String,
 }
 
 impl ordo_conformance::write::WriteDb for BlockingTx {
@@ -584,6 +588,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
             },
             pool,
             peers.caller.as_deref(),
+            &self.calling_space,
             None,
             |probe, _whole| async move {
                 let sql = ordo_plan::plan(&probe, &space)
@@ -1104,6 +1109,9 @@ impl Executor {
         // The guards' peer reads read who the caller is at the identity
         // service through the pool, outside this transaction.
         let peer_pool = self.pool.clone();
+        // And they are made from this executor's own space, never one the
+        // request names (`plan-federation-service-spaces.md` I1).
+        let calling_space = self.space.0.clone();
         // The shared log, for the post-commit append.
         let log_after = log;
         let conflict = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1136,6 +1144,7 @@ impl Executor {
                 constraint: std::sync::atomic::AtomicBool::new(false),
                 row_capture: std::sync::Mutex::new(capture),
                 peers: peers.map(|p| (p, peer_pool)),
+                calling_space,
             };
             let out = work(&db, &mut scratch);
             let capture = db.row_capture.into_inner().expect("seal capture");
@@ -1850,6 +1859,9 @@ impl Executor {
                 peers,
                 &self.pool,
                 caller,
+                // The calling space: this executor's own, the one every
+                // statement here is confined to.
+                &self.space.0,
                 Some(peer_reads::Paging { page_size, after }),
                 |probe, whole| async move {
                     let sql = if whole {

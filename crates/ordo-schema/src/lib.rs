@@ -2189,6 +2189,46 @@ pub fn acl_link_root(schema: &Schema, entity: &str) -> Option<String> {
     Some(root.to_string())
 }
 
+/// The names `acl` derives on a root (DL §acl, a rule and not an example):
+/// its link entity, `<root>Access`, and the link's ref back to the root,
+/// the root's name with a trailing `s` dropped. The one place they are
+/// spelled for the schema and for an entity rename.
+pub fn acl_link_names(root: &str) -> (String, String) {
+    (
+        format!("{root}Access"),
+        root.strip_suffix('s').unwrap_or(root).to_string(),
+    )
+}
+
+/// **The column an `acl` link renamed with its root holds under another
+/// name** (board `evolution-3-refusals-still-in-place` ask 1): renaming
+/// `projects` to `workstreams` renames `projectsAccess` to
+/// `workstreamsAccess`, and its back-ref `project` to `workstream`.
+/// `(column of e, column of other)` when `e` is an acl link, `other` is the
+/// link's name in the other version, and the back-refs differ. `None`
+/// otherwise: every other column has one name in both tables.
+///
+/// Read from the entity alone, so the version on either side of the rename
+/// finds the same pair: the link is the entity whose guard `acl` derived
+/// and which carries no `acl` of its own.
+pub fn acl_link_renamed_column(e: &Entity, other: &str) -> Option<(String, String)> {
+    let derived = e
+        .guards
+        .as_ref()
+        .is_some_and(|g| matches!(g.source, GuardSource::AclDerived));
+    if !derived || e.acl_levels.is_some() {
+        return None;
+    }
+    let (root, other_root) = (
+        e.name.strip_suffix("Access")?,
+        other.strip_suffix("Access")?,
+    );
+    let (_, back) = acl_link_names(root);
+    let (_, other_back) = acl_link_names(other_root);
+    let differs = back != other_back && e.field(&back).is_some();
+    differs.then_some((back, other_back))
+}
+
 pub fn acl_admin_ops(schema: &Schema) -> Program {
     let sp = Span::new(0, 0, 1, 1);
     let ident = |n: &str| ordo_syntax::Ident {
@@ -3062,16 +3102,18 @@ fn resolve_guards(
     for ri in acl_roots {
         let root = entities[ri].name.clone();
         let levels = entities[ri].acl_levels.clone().expect("checked");
-        let link_name = format!("{root}Access");
+        // Mechanical back-ref name: trailing `s` dropped when present.
+        let (link_name, back) = acl_link_names(&root);
         if by_name.contains_key(&link_name) {
             return Err(SchemaError {
                 code: "reserved_derived_name",
-                message: format!("`{link_name}` collides with the name `acl` derives on `{root}`"),
+                message: format!(
+                    "`{link_name}` collides with the name `acl` derives on `{root}`. Rename \
+                     that entity, or remove `acl` from `{root}`"
+                ),
                 span: entities[ri].span,
             });
         }
-        // Mechanical back-ref name: trailing `s` dropped when present.
-        let back = root.strip_suffix('s').unwrap_or(&root).to_string();
         let sp = entities[ri].span;
         let mk_ref = |name: &str, target: &str| Field {
             name: name.into(),

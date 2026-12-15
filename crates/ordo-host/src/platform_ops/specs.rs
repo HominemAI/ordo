@@ -867,6 +867,7 @@ pub fn specs() -> Vec<OpSpec> {
     .chain(member_specs())
     .chain(admission_specs())
     .chain(origins_specs())
+    .chain(grantee_specs())
     .chain(credential_specs())
     .chain(identity_specs())
     .chain(person_specs())
@@ -1596,6 +1597,45 @@ fn origins_specs() -> Vec<OpSpec> {
             } else {
                 Vec::new()
             };
+            spec
+        })
+        .collect()
+}
+
+/// `std.space.setGrantee` and `std.space.grantees`
+/// (`crate::space_grantees`, `plan-federation-service-spaces.md` I2). The
+/// admission ops' shape, renamed.
+fn grantee_specs() -> Vec<OpSpec> {
+    use crate::space_grantees::{GRANTEES, SET_GRANTEE};
+    let param = |name: &str, ty: ParamTy| ParamSpec {
+        name: name.to_string(),
+        ty,
+        required: true,
+        bounds: None,
+    };
+    let fields = |names: &[&str]| names.iter().map(|n| FieldSpec::new(*n)).collect();
+    admission_specs()
+        .into_iter()
+        .take(2)
+        .zip([SET_GRANTEE, GRANTEES])
+        .map(|(mut spec, name)| {
+            spec.name = name.to_string();
+            if name == SET_GRANTEE {
+                spec.params = vec![
+                    param("grantee", ParamTy::Text { max_len: Some(63) }),
+                    param(
+                        "from",
+                        ParamTy::Text {
+                            max_len: Some(ordo_identity::principal::MAX_SPACE_LEN as u32),
+                        },
+                    ),
+                    param("on", ParamTy::Bool),
+                ];
+                spec.output_fields = fields(&["grantee", "from", "on", "by", "at", "outcome"]);
+            } else {
+                spec.params = Vec::new();
+                spec.output_fields = fields(&["grantee", "from", "on", "by", "at"]);
+            }
             spec
         })
         .collect()

@@ -835,6 +835,13 @@ impl ExitOps {
         .map_err(erase_refusal)?;
 
         self.mark_registry_deleted(space, &registered, now).await;
+        // The calling spaces the space let in go with it
+        // (`plan-federation-service-spaces.md` 3). A failure refuses
+        // nothing: the erasure stands, and the door refuses a call to an
+        // erased space whatever its list says.
+        if let Err(e) = crate::space_grantees::forget(&self.pool, space).await {
+            eprintln!("space {space}: erased, and its grantee list was not deleted ({e})");
+        }
 
         self.record(
             space,

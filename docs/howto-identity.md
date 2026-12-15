@@ -732,6 +732,14 @@ an EdDSA JWT with `iss` and `sub` the handle, `aud` the token endpoint, a
   token says `sub` the grantee and `kind` `client`. Its `typ`,
   `ordo-client+jwt`, is not a person's.
 
+Both carry `chain`, the deployments the call passed through (the grantee's
+`ordo_chain`, the grantee added last). Both carry `from` when the grantee
+sends `ordo_space`: the space in the grantee deployment the call is made
+from. The grantee's host sends the space it executes the call in; app
+code cannot set it. A value that is not a space id is refused with
+`bad_request`, naming `ordo_space`. With none sent, the token has no
+`from`. Nothing at the granter acts on `from` yet.
+
 Both live `ORDO_IDENTITY_PEER_TOKEN_SECS`, 300 by default. A token on
 behalf of a person never outlives the person's ID token. Each try by a
 grantee that proved itself is in the audit log, `oidc.exchange` or

@@ -36,8 +36,16 @@
 //! deployments whose guards read each other would call each other until
 //! `ORDO_PEER_TIMEOUT_SECS`.
 //!
+//! **The calling space.** Every call names the space here it is made from
+//! ([`Fetch::from_space`], the executor's own space), and the identity
+//! service writes it into the token as `from`
+//! (`plan-federation-service-spaces.md` I1). App code cannot set it: it is
+//! no parameter or header of the request. The granter reads it and, for
+//! now, does nothing with it.
+//!
 //! Tokens are held for no longer than one fetch: nothing here outlives the
-//! call.
+//! call. So a token minted for one calling space is never used for another;
+//! a cache added later must be keyed by the calling space too.
 
 use std::sync::Arc;
 
@@ -243,9 +251,12 @@ impl PeerFetch for DoorReads {
             }
             granter.space = space.clone();
         }
+        // The calling space: the space this deployment runs the read in,
+        // set by the executor, never by the request (I1). The token minted
+        // here serves this fetch only.
         let token = self
             .client
-            .token(&granter.handle, acting, chain)
+            .token_from(&granter.handle, acting, chain, &f.from_space)
             .await
             .map_err(fail)?;
         let op = f.op.clone();

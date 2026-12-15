@@ -690,10 +690,13 @@ pub struct EntityMirror {
     pub table: String,
     /// The table kept current beside it.
     pub other: String,
-    /// Every physical column, the same in both tables: the step refuses an
-    /// entity rename that also changes its columns
-    /// (`rename_entity_reshaped`).
+    /// Every physical column: the step refuses an entity rename that also
+    /// changes its columns (`rename_entity_reshaped`).
     pub columns: Vec<String>,
+    /// Each column's name in `other`, in the order of `columns`. The same
+    /// name, but for an `acl` link renamed with its root, whose back-ref is
+    /// named after it (`ordo_schema::acl_link_renamed_column`).
+    pub other_columns: Vec<String>,
 }
 
 /// The entity mirrors a version writes with, for the entity renames a
@@ -724,14 +727,24 @@ pub fn entity_mirrors(schema: &ordo_schema::Schema, renames: &[Rename]) -> Vec<E
                         .map(|c| c.as_str().map(String::from))
                         .collect()
                 });
+            let columns: Vec<String> = ordo_schema::ddl::physical_columns(e)
+                .into_iter()
+                .map(|c| c.name)
+                .filter(|c| shared.as_ref().is_none_or(|s| s.contains(c)))
+                .collect();
+            let renamed = ordo_schema::acl_link_renamed_column(e, other);
+            let other_columns = columns
+                .iter()
+                .map(|c| match &renamed {
+                    Some((here, there)) if here == c => there.clone(),
+                    _ => c.clone(),
+                })
+                .collect();
             Some(EntityMirror {
                 table: e.name.clone(),
                 other: other.clone(),
-                columns: ordo_schema::ddl::physical_columns(e)
-                    .into_iter()
-                    .map(|c| c.name)
-                    .filter(|c| shared.as_ref().is_none_or(|s| s.contains(c)))
-                    .collect(),
+                columns,
+                other_columns,
             })
         })
         .collect()
@@ -772,14 +785,16 @@ pub async fn apply_mirrors(
             ids.dedup();
             ids
         };
-        let cols = m
-            .columns
-            .iter()
-            .map(|c| quote(c))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let list = |columns: &[String]| {
+            columns
+                .iter()
+                .map(|c| quote(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (cols, into) = (list(&m.columns), list(&m.other_columns));
         let sets = m
-            .columns
+            .other_columns
             .iter()
             .filter(|c| c.as_str() != "$space" && c.as_str() != "id")
             .map(|c| format!("{} = EXCLUDED.{}", quote(c), quote(c)))
@@ -792,7 +807,7 @@ pub async fn apply_mirrors(
         };
         let copy = |at: &str, conflict: &str| {
             format!(
-                "INSERT INTO {other} ({cols}) SELECT {cols} FROM {t} WHERE {at}{conflict} \
+                "INSERT INTO {other} ({into}) SELECT {cols} FROM {t} WHERE {at}{conflict} \
                  RETURNING \"id\"::text",
                 other = quote(&m.other),
                 t = quote(&m.table),

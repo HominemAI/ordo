@@ -1149,6 +1149,114 @@ async fn the_call_chain_is_carried_in_the_token_with_the_grantee_last() {
     assert!(v.to_string().contains("ordo_chain"), "{v}");
 }
 
+/// The calling space (`plan-federation-service-spaces.md` I1): the service
+/// writes the grantee's `ordo_space` into the token as `from`, under its
+/// signature, for a call as itself and on behalf of a person alike. A value
+/// that is not a space id is refused, naming the field, and no token is
+/// made. A grantee that sends none (an older release) gets a token with no
+/// `from`, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_calling_space_is_written_as_from_under_the_signature() {
+    let h = three("fed-from", &[]).await;
+    let t = |v: &Value| v["access_token"].as_str().unwrap().to_string();
+    let hr = &h;
+    let itself = |jti: &str, space: Option<&'static str>| {
+        let a = assertion(hr, "notes", &key_of("notes"), jti);
+        let h = hr;
+        async move {
+            let mut form = vec![
+                ("grant_type", GRANT_CLIENT_CREDENTIALS),
+                ("client_assertion_type", ASSERTION_TYPE),
+                ("client_assertion", a.as_str()),
+                ("audience", "viewer"),
+            ];
+            if let Some(s) = space {
+                form.push((peer_token::SPACE_PARAM, s));
+            }
+            token(h, &form).await
+        }
+    };
+
+    // As itself, from a named space.
+    let (s, v) = itself("from-1", Some("spc_red")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let c = verified(&h, &t(&v)).await;
+    assert_eq!(c["from"], "spc_red");
+    assert_eq!(c["chain"], json!(["notes"]), "the chain is unchanged");
+
+    // None sent: none written.
+    let (s, v) = itself("from-2", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!verified(&h, &t(&v)).await.contains_key("from"));
+
+    // Not a space id: refused by name, no token.
+    for (jti, bad) in [
+        ("from-3", ""),
+        ("from-4", "spc red"),
+        ("from-5", "spc/../x"),
+        ("from-6", "spc_\u{e9}"),
+    ] {
+        let (s, v) = itself(jti, Some(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+        assert!(v.to_string().contains("ordo_space"), "{v}");
+        assert!(v.get("access_token").is_none(), "{v}");
+    }
+
+    // On behalf of a person: the same claim, under the same signature.
+    let (_, dana, subject) = dana(&h).await;
+    let (s, v) = token(
+        &h,
+        &[
+            ("grant_type", GRANT_TOKEN_EXCHANGE),
+            ("client_assertion_type", ASSERTION_TYPE),
+            (
+                "client_assertion",
+                &assertion(&h, "notes", &key_of("notes"), "from-7"),
+            ),
+            ("subject_token", &subject),
+            ("subject_token_type", TOKEN_TYPE_ID_TOKEN),
+            ("audience", "viewer"),
+            (peer_token::SPACE_PARAM, "spc_blue"),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let token_text = t(&v);
+    let c = verified(&h, &token_text).await;
+    assert_eq!(
+        (c["sub"].as_str(), c["from"].as_str()),
+        (Some(dana.as_str()), Some("spc_blue"))
+    );
+
+    // The granter's parse reads it (`PeerClaims::from`); a token whose
+    // `from` was changed on the way no longer verifies.
+    let jwks = h.jwks().await;
+    let claims = peer_token::verify(
+        &token_text,
+        &jwks,
+        &peer_token::Expect {
+            issuer: ORIGIN,
+            audience: "ordo-peer:viewer",
+            now: h.now(),
+            leeway_secs: 0,
+            max_chain: peer_token::DEFAULT_MAX_CHAIN,
+        },
+    )
+    .expect("verifies at the granter");
+    assert_eq!(claims.from.as_deref(), Some("spc_blue"));
+    let parts: Vec<&str> = token_text.split('.').collect();
+    let mut body: Value =
+        serde_json::from_slice(&ordo_identity::webauthn::b64url_decode(parts[1]).unwrap()).unwrap();
+    body["from"] = json!("spc_other");
+    let forged = format!(
+        "{}.{}.{}",
+        parts[0],
+        ordo_identity::webauthn::b64url_encode(body.to_string().as_bytes()),
+        parts[2]
+    );
+    assert!(jose::verify_with_jwks(&forged, &jwks, &[Alg::EdDSA]).is_err());
+}
+
 async fn session_exchange(
     h: &H,
     assertion: &str,

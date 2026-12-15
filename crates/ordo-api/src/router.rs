@@ -105,11 +105,9 @@ const PAGE_HEADER: &str = "x-ordo-page";
 /// keeps out of proxy logs like the page cursor does.
 const RESUME_HEADER: &str = "x-ordo-resume";
 
-/// Longest space id the door will look at. A bound, not a schema: the id's
-/// real shape is the platform's business (typed `spc_…` ids), and whether a
-/// syntactically fine space *exists* is the access checker's answer, not a
-/// distinct error code that would enumerate spaces.
-const MAX_SPACE_LEN: usize = 128;
+// Longest space id the door will look at: the one bound, kept beside the
+// rule it is part of (`ordo_identity::principal::well_formed_space`).
+use ordo_identity::principal::MAX_SPACE_LEN;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -1333,6 +1331,9 @@ struct Gate {
     /// Another deployment's call: the deployments it passed through, the
     /// caller last ([`AccessChecker::peer_chain`]). Empty otherwise.
     chain: Vec<String>,
+    /// Another deployment's call: the calling space it was made from
+    /// ([`AccessChecker::peer_from`]). `None` otherwise.
+    from: Option<String>,
     /// The space at each peer this call names ([`PEER_SPACE_PARAM`]),
     /// checked for shape only. Empty when it names none.
     peer_spaces: std::collections::BTreeMap<String, String>,
@@ -1411,6 +1412,12 @@ impl Gate {
                 ),
             );
         }
+        if let Some(from) = &self.from {
+            bound.0.insert(
+                PEER_FROM_PARAM.into(),
+                serde_json::Value::String(from.clone()),
+            );
+        }
     }
 
     /// Whose replay cache and page cursors this call uses: the principal,
@@ -1447,6 +1454,13 @@ pub const AGENT_PARAM: &str = "$agent";
 /// it on, so a cycle of deployments is refused by name at once. Read only
 /// by the client to other deployments; no guard or op body can name it.
 pub const CHAIN_PARAM: &str = "$chain";
+
+/// The reserved key under which another deployment's call hands the
+/// executor the calling space it was made from: its token's `from` claim
+/// (`plan-federation-service-spaces.md` I1). Read only by
+/// `std.space.setGrantee`, so a person lets in only the space they call
+/// from; no guard or op body can name it, and a client cannot send it.
+pub const PEER_FROM_PARAM: &str = "$peerFrom";
 
 /// Method enforcement → envelope split → space bind → access check.
 ///
@@ -1503,6 +1517,7 @@ fn gate(
     let chain = bearer(headers)
         .map(|t| state.access.peer_chain(t))
         .unwrap_or_default();
+    let from = bearer(headers).and_then(|t| state.access.peer_from(t));
     // Checked after the access check, so a caller the door refuses learns
     // nothing from its shape.
     let peer_spaces = bind_peer_spaces(op, headers, envelope.peer_space_raw)?;
@@ -1526,6 +1541,7 @@ fn gate(
         principal,
         agent,
         chain,
+        from,
         peer_spaces,
         params: envelope.params,
         refine_raw: envelope.refine_raw,
@@ -1691,14 +1707,10 @@ fn bind_space(
 /// and a chain that no request can ever reach, and the two ends must not
 /// read the rule twice and disagree about it. [`bind_space`] keeps its own
 /// emptiness and length test above so that a caller gets the more specific
-/// of the two messages; this is the whole rule in one answer.
-pub fn well_formed_space(space: &str) -> bool {
-    !space.is_empty()
-        && space.len() <= MAX_SPACE_LEN
-        && space
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+/// of the two messages; this is the whole rule in one answer. The rule
+/// itself lives in `ordo-identity`, below this crate, so the identity
+/// service checks a peer token's calling space by it too.
+pub use ordo_identity::principal::well_formed_space;
 
 /// Bind the spaces at other deployments the request names
 /// ([`PEER_SPACE_HEADER`], [`PEER_SPACE_PARAM`]).

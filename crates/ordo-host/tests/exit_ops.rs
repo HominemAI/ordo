@@ -671,6 +671,21 @@ async fn deletion_needs_the_spaces_own_id_and_then_ends_the_space() {
         ))
         .await
         .expect("a window");
+    // A calling space it let in, and one another tenant let in
+    // (`plan-federation-service-spaces.md` I2).
+    ordo_host::space_grantees::SpaceGrantees::new(h.pool.clone())
+        .ensure_table()
+        .await
+        .expect("$spacegrantees");
+    h.pool
+        .rows(&format!(
+            "DELETE FROM \"$spacegrantees\"; \
+             INSERT INTO \"$spacegrantees\" (\"space\", \"grantee\", \"from\", \"on\") \
+             VALUES ('{DEFAULT_SPACE}', 'viewer', 'spc_x', true), \
+                    ('spc_other', 'viewer', 'spc_x', true)"
+        ))
+        .await
+        .expect("2 grantee rows");
 
     // Right.
     let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
@@ -715,6 +730,15 @@ async fn deletion_needs_the_spaces_own_id_and_then_ends_the_space() {
         windows[0][0].as_deref(),
         Some("1"),
         "the window is the deployment's"
+    );
+    // Its grantee list went with it; another tenant's stays.
+    let grantees =
+        h.pg.query("SELECT \"space\" FROM \"$spacegrantees\"")
+            .expect("rows");
+    assert_eq!(
+        grantees,
+        vec![vec![Some("spc_other".to_string())]],
+        "only the erased space's rows are deleted"
     );
     // The artifact registry is deployment state, not the space's. A
     // deleted space must not take the deployment's program with it.

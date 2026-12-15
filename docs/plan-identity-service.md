@@ -908,6 +908,11 @@ calling. The granter decides what they may do (G3). Code:
   `audience`. The token: `sub` the grantee, `kind` `client`, no `act`,
   header `typ` `ordo-client+jwt`. A verifier that wants a person refuses
   it by its `typ`.
+- **Claims both carry.** `chain`, from the grantee's `ordo_chain` with
+  the grantee added last. `from`, the calling space, when the grantee
+  sends `ordo_space` (`plan-federation-service-spaces.md` I1): checked for
+  shape (`principal::well_formed_space`), refused by name if malformed,
+  absent when none is sent.
 - **Lifetimes.** `ORDO_IDENTITY_PEER_TOKEN_SECS`, 300 by default, 30 to
   3600. A token on behalf of a person never outlives the ID token it was
   exchanged for.

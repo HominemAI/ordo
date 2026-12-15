@@ -2069,6 +2069,20 @@ entity customers (key: cust, prev: clients) {
 - An entity rename keeps its fields in the step that renames it
   (`rename_entity_reshaped`). Rename in one version, change the fields in
   the next.
+- **An entity with `acl` takes its shares with it** (built 2026-12-15,
+  board `evolution-3-refusals-still-in-place` ask 1). Renaming `projects`
+  to `workstreams` renames its link `projectsAccess` to
+  `workstreamsAccess` in the same step, as an entity rename of its own,
+  and the link's ref back to the root from `project` to `workstream`.
+  Every access row keeps its id, member and level, so each sharee, a
+  group among them, keeps the same access. The derived ops and guards
+  follow the new names (`grantWorkstreamsAccess`); a caller of
+  `grantProjectsAccess` on the new version gets `unknown_op`, as for any
+  renamed op. The link's ref into the new root lands after the copy and
+  is checked at commit until the rename lands. Refused, before anything
+  moves: a rename that adds, drops or changes the `acl`
+  (`rename_entity_acl`; do it in 2 versions), and one whose new link
+  name is an entity of the version serving now (`reserved_derived_name`).
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:
@@ -2353,7 +2367,8 @@ serving, nothing is checked and the program is created as declared:
 | `rename_entity_sealed` | an entity rename of an entity with a sealed field: its ciphertext is bound to the entity's name |
 | `rename_entity_reshaped` | an entity rename whose new declaration has a column the old table does not hold |
 | `rename_entity_needs_stored_plan` | an entity rename by `ordo apply`: its copy runs only in a stored step (`ordo evolve`), in chunks, so no write waits for it |
-| `rename_entity_acl` | an entity rename of an entity with `acl`: its shares live in an entity named after it |
+| `rename_entity_acl` | an entity rename that adds, drops or changes `acl`, or that parts split off in the same version; do it in 2 versions |
+| `reserved_derived_name` | an entity rename with `acl` whose new link name, `<new name>Access`, is an entity of the version serving now; rename that entity first, or remove `acl` |
 | `prev_stale` | a warning, never a refusal: the version serving now already has the new name, so the mark can go |
 
 The CDK spells it `t.text().prev('name')` and `entity(…, { prev: 'clients' })`.
@@ -2709,6 +2724,7 @@ and its tenant spaces, and every peer read is made in one of them (owner,
     peers the program declares.
   Each refusal is `invalid_param`. A declared peer the op never reads is
   ignored.
+- A person new to the granter is signed up by their first call, which also starts their tenant where the granter's `ORDO_PROVISION_SELF_SERVE` is on (glossary: self-serve).
 - A person's spaces at the granter are its `std.person.tenants`: list it
   in the `peer` block, and the granter grants it by exact name (a pattern,
   `*` included, never opens it, and a `!` line naming it does not either).
@@ -2823,6 +2839,46 @@ grant provider hominem {
   bottom and the last line that matches an op decides. An op no line
   matches is not granted.
 - An empty block is refused (`grant_block`).
+- **Grantable platform ops.** Besides the program's own, a line may name
+  2 platform ops, by exact name only (a pattern, `*` included, never opens
+  one, and a `!` line naming one does not either). A grantee calls each
+  for a signed-in person, never as itself:
+  - `std.person.tenants`, the person's own spaces here (see "Which space
+    at the granter");
+  - `std.space.setGrantee`, the person letting a calling space in to a
+    space they own here (below). It counts only in a grant marked
+    `as itself`: in a grant for a person only, the door refuses it, naming
+    the line to move.
+
+**A tenant's list of calling spaces** [ruled 2026-12-15, I2 built]
+(`plan-federation-service-spaces.md`; board
+`federation-service-calls-past-own-space` asks 1, 2 and 7). A tenant here
+keeps 1 list of the spaces of grantee deployments it has let in. Nothing
+admits a call by it yet: a call as itself still reaches only this
+deployment's own space, until the door's check is built (I3).
+
+- `std.space.setGrantee($grantee, $from, $on)`: `$grantee` is the
+  grantee's handle at the identity service, `$from` a space in that
+  deployment, `$on` true to let it in and false to turn it off. Its owner
+  only. Turning off a space never let in writes nothing.
+- Called directly here, both names are checked for shape. Called through
+  the grantee for a person, the grantee and `$from` must be the token's:
+  a person lets in only the space they call from. Another is refused,
+  naming the value to send. A token with no calling space (an identity
+  service older than this release) is refused, naming the upgrade.
+- `std.space.grantees`: the space's list, `grantee`, `from`, `on`, `by`
+  and `at` per row. Its owners and managers.
+- It asks no reauth at the default security level and asks one at
+  `high`, as `share` and `shareLink` do (owner, 2026-12-15, ask 2).
+  Through the grantee no reauth can be asked, so at `high`, or with the op
+  in `ORDO_STEP_UP_REQUIRED_OPS`, it is refused by name there: the owner
+  does it here, signed in.
+- Each change is recorded on the deployment's security stream and the
+  tenant's: `grantee-let-in` and `grantee-turned-off`, naming the grantee,
+  the calling space, what it was and the deployment it came through.
+- On a paused space the list is read and a row is turned off; letting one
+  in is refused `space_paused`.
+- Erasing a space deletes its rows.
 
 **At apply.** Each block is expanded against this program's own ops,
 the derived `std.<entity>.get`, `.list` and the rest included. The

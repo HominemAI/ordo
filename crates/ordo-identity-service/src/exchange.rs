@@ -11,7 +11,9 @@
 //! | `client_credentials` | as itself: `sub` the grantee, `kind` `client`, `typ` `ordo-client+jwt` |
 //!
 //! Both carry `aud` `ordo-peer:<granter>`, `client_id` the grantee, `chain`
-//! (the grantee's `ordo_chain` with the grantee added last), `iss`
+//! (the grantee's `ordo_chain` with the grantee added last), `from` (the
+//! grantee's `ordo_space`, the space the call is made from, when it sends
+//! one; `plan-federation-service-spaces.md` I1), `iss`
 //! the OIDC issuer, a fresh `jti`, and live
 //! `ORDO_IDENTITY_PEER_TOKEN_SECS`. A token on behalf of a person never
 //! outlives the person's own token it was exchanged for. The granter decides
@@ -62,8 +64,9 @@ use std::collections::HashMap;
 
 use ordo_identity::jose::{self, Alg, Jwk, Jwks};
 use ordo_identity::peer_token::{
-    self, ASSERTION_TYPE, CHAIN_PARAM, KIND_CLIENT, KIND_PERSON, TOKEN_TYPE_ACCESS_TOKEN,
-    TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_JWT, TYP_AS_ITSELF, TYP_ON_BEHALF, TYP_SESSION,
+    self, ASSERTION_TYPE, CHAIN_PARAM, FROM_CLAIM, KIND_CLIENT, KIND_PERSON,
+    TOKEN_TYPE_ACCESS_TOKEN, TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_JWT, TYP_AS_ITSELF, TYP_ON_BEHALF,
+    TYP_SESSION,
 };
 use ordo_identity::webauthn::{b64url_decode, b64url_encode};
 use ordo_pool::sql_lit;
@@ -145,6 +148,7 @@ impl Service {
         };
         no_extras(f)?;
         let chain = chain_of(f, client, self.config().peer_max_chain)?;
+        let from = from_of(f)?;
         let now = self.now();
         let granter = match self.granter(client, audience).await {
             Ok(h) => h,
@@ -187,7 +191,7 @@ impl Service {
         } else {
             (now + self.config().peer_token_secs).min(subject_exp)
         };
-        let claims = json!({
+        let mut claims = json!({
             "iss": self.oidc_issuer(),
             "sub": person,
             "aud": peer_token::audience(&granter),
@@ -199,6 +203,7 @@ impl Service {
             "jti": mint_secret(),
             "chain": chain,
         });
+        with_from(&mut claims, from);
         let token = self.sign_typed(&claims, TYP_ON_BEHALF, now)?;
         self.record(
             ACTION_EXCHANGE,
@@ -221,6 +226,7 @@ impl Service {
         let audience = need(f, "audience")?;
         no_extras(f)?;
         let chain = chain_of(f, client, self.config().peer_max_chain)?;
+        let from = from_of(f)?;
         let granter = match self.granter(client, audience).await {
             Ok(h) => h,
             Err(e) => {
@@ -237,7 +243,7 @@ impl Service {
         };
         let now = self.now();
         let exp = now + self.config().peer_token_secs;
-        let claims = json!({
+        let mut claims = json!({
             "iss": self.oidc_issuer(),
             "sub": client,
             "aud": peer_token::audience(&granter),
@@ -248,6 +254,7 @@ impl Service {
             "jti": mint_secret(),
             "chain": chain,
         });
+        with_from(&mut claims, from);
         let token = self.sign_typed(&claims, TYP_AS_ITSELF, now)?;
         self.record(
             ACTION_CLIENT,
@@ -663,6 +670,28 @@ fn chain_of(
     };
     chain.push(client.to_string());
     Ok(chain)
+}
+
+/// The space in the grantee deployment the call is made from
+/// ([`peer_token::SPACE_PARAM`], when the grantee sends one), checked for
+/// shape. A malformed one is refused, naming the field; none stays none, so
+/// a grantee on an older release keeps working (a call that needs it and
+/// has none is refused by the granter, `plan-federation-service-spaces.md`
+/// I3, not here).
+fn from_of(f: &HashMap<String, String>) -> Result<Option<String>, IdentityError> {
+    match f.get(peer_token::SPACE_PARAM) {
+        None => Ok(None),
+        Some(text) => peer_token::parse_space(text)
+            .map(Some)
+            .map_err(IdentityError::BadRequest),
+    }
+}
+
+/// Write the calling space as [`FROM_CLAIM`], under the token's signature.
+fn with_from(claims: &mut Value, from: Option<String>) {
+    if let Some(space) = from {
+        claims[FROM_CLAIM] = Value::String(space);
+    }
 }
 
 /// RFC 8693 2.2.1's answer.

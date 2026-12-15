@@ -462,10 +462,59 @@ impl PlatformOps {
                     .unwrap_or(0);
                 origins.execute(name, space, bound, caller, at).await
             }
+            name if crate::space_grantees::OPS.contains(&name) => {
+                self.space_grantees(name, space, bound, caller).await
+            }
             other => Err(ExecError::internal(format!(
                 "`{other}` is registered as a platform op and has no handler"
             ))),
         }
+    }
+
+    /// `std.space.setGrantee` and `std.space.grantees`
+    /// (`crate::space_grantees`). The door has already let only the
+    /// space's owner (or, for the list, a manager) through. Here:
+    ///
+    /// - a call through a grantee carries the grantee and calling space its
+    ///   token names (`$agent`, `$peerFrom`), and the row must be theirs;
+    /// - on a paused space, turning a row off answers, letting one in does
+    ///   not (`plan-federation-service-spaces.md` 3);
+    /// - a change is announced on `ordo.members`, as a membership change
+    ///   is, for the replicas that will hold the list (I3).
+    async fn space_grantees(
+        &self,
+        name: &str,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        use crate::space_grantees::{Outcome, Via, SET_GRANTEE};
+        let list = wired(&self.grantees, "the grantee list ops", "for them")?;
+        let text = |k: &str| bound.0.get(k).and_then(|v| v.as_str());
+        let via = text(ordo_api::AGENT_PARAM)
+            .and_then(crate::peer_door::grantee_of)
+            .map(|grantee| Via {
+                grantee,
+                from: text(ordo_api::PEER_FROM_PARAM),
+            });
+        let on = bound.0.get("on").and_then(|v| v.as_bool()) == Some(true);
+        if name == SET_GRANTEE && on {
+            if let Some(pause) = &self.pause {
+                crate::pause::held(&pause.spaces, space)?;
+            }
+        }
+        let (out, outcome) = list
+            .execute(name, space, bound, caller, via, (self.now)())
+            .await?;
+        if outcome == Outcome::Changed {
+            if let Err(e) = crate::deploy::announce_members(list.pool(), space).await {
+                eprintln!(
+                    "space {space}: its grantee list changed, and the announcement to the other \
+                     replicas failed ({e}); they follow at their next access refresh"
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// `std.person.tenants`. The person is the caller the door proved; there

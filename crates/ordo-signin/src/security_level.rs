@@ -280,6 +280,10 @@ pub fn situation_of(op: &str) -> Option<Situation> {
             | "resetOpAccess"
             | "share"
             | "shareLink"
+            // Letting another deployment's calling space in gives lasting
+            // reach to chosen data, as a share link does (owner,
+            // 2026-12-15, `federation-service-calls-past-own-space` ask 2).
+            | "setGrantee"
             | "revokeShare"
             | "revokeLink"
             | "setLinkMaxOpens"

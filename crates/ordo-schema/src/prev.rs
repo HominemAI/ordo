@@ -294,6 +294,13 @@ pub fn renames(prior: Option<&Schema>, declared: &Schema) -> Renames {
             }
             None => {
                 r.entities.insert(m.prev[0].clone(), m.entity.clone());
+                // An entity with `acl` takes its access rows with it: its
+                // link `<entity>Access` is renamed in the same step (board
+                // `evolution-3-refusals-still-in-place` ask 1). [`check`]
+                // refuses a rename that adds, drops or changes the `acl`.
+                if let Some((from, to)) = acl_link_rename(prior, declared, &m.prev[0], &m.entity) {
+                    r.entities.insert(from, to);
+                }
             }
             Some(f) if m.prev[0].contains('.') => {
                 let Some((from, old)) = m.prev[0].split_once('.') else {
@@ -356,6 +363,82 @@ pub fn renames(prior: Option<&Schema>, declared: &Schema) -> Renames {
         }
     }
     r
+}
+
+/// **An entity rename and its `acl`** (board
+/// `evolution-3-refusals-still-in-place` ask 1). The access rows move with
+/// the rename only when both names declare the same ladder:
+///
+/// - `rename_entity_acl`: the rename adds, drops or changes the `acl`. A
+///   level that moved would confer other rights on the rows copied across,
+///   and an `acl` added or dropped has no rows to take or nowhere to put
+///   them. Rename in one version, change the `acl` in the next.
+/// - `reserved_derived_name`: the version serving now has an entity named
+///   as the new link. Its rows and the access rows would share one table.
+fn acl_rename_marks(prior: &Schema, declared: &Schema, m: &PrevMark, out: &mut PrevReport) {
+    let old = &m.prev[0];
+    let (Some(was), Some(now)) = (prior.native(old), declared.native(&m.entity)) else {
+        return;
+    };
+    let ladder = |l: &Option<Vec<String>>| match l {
+        Some(l) => format!("`acl ({})`", l.join(", ")),
+        None => "no `acl`".to_string(),
+    };
+    if was.acl_levels != now.acl_levels {
+        out.errors.push(PrevIssue {
+            class: "rename_entity_acl",
+            mark: m.clone(),
+            message: format!(
+                "`{} (prev: {old})` declares {}, and `{old}` declares {}. The access rows move \
+                 with the rename only under the same ladder",
+                m.entity,
+                ladder(&now.acl_levels),
+                ladder(&was.acl_levels)
+            ),
+            fix: format!(
+                "do it in 2 versions: rename `{old}` to `{}` keeping {}, then change the `acl` \
+                 in the next",
+                m.entity,
+                ladder(&was.acl_levels)
+            ),
+        });
+        return;
+    }
+    if now.acl_levels.is_none() {
+        return;
+    }
+    let (link, _) = crate::acl_link_names(&m.entity);
+    if prior.native(&link).is_some() && crate::acl_link_root(prior, &link).is_none() {
+        out.errors.push(PrevIssue {
+            class: "reserved_derived_name",
+            mark: m.clone(),
+            message: format!(
+                "the version serving now has an entity `{link}`, the name `acl` derives on \
+                 `{}` for the access rows of `{old}`",
+                m.entity
+            ),
+            fix: format!(
+                "rename that entity in a version before, or remove `acl` from `{}`",
+                m.entity
+            ),
+        });
+    }
+}
+
+/// The `acl` link an entity rename takes with it, `(old link, new link)`:
+/// both names declare `acl`, so the version serving now has the old link
+/// and the program the new one.
+fn acl_link_rename(
+    prior: &Schema,
+    declared: &Schema,
+    old: &str,
+    new: &str,
+) -> Option<(String, String)> {
+    prior.native(old)?.acl_levels.as_ref()?;
+    declared.native(new)?.acl_levels.as_ref()?;
+    let (from, _) = crate::acl_link_names(old);
+    let (to, _) = crate::acl_link_names(new);
+    (prior.native(&from).is_some() && declared.native(&to).is_some()).then_some((from, to))
 }
 
 /// The field marks of `m`'s entity that split the same old name as `m`,
@@ -421,6 +504,9 @@ fn entity_mark(prior: &Schema, declared: &Schema, m: &PrevMark, out: &mut PrevRe
             fix: format!("name an entity of the version serving now, or remove `prev: {old}`"),
         });
         return;
+    }
+    if declared.native(old).is_none() {
+        acl_rename_marks(prior, declared, m, out);
     }
     // Several entities from one that is gone: a split with no whole. Only
     // a split whose whole keeps its name is built.

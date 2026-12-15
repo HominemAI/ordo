@@ -452,6 +452,7 @@
     "crates/ordo-peer/src/peer_uses.rs",
     "crates/ordo-peer/src/peer_watch.rs",
     "crates/ordo-peer/src/renamed_table.rs",
+    "crates/ordo-peer/src/space_grantees.rs",
     "crates/ordo-plan/src/artifact.rs",
     "crates/ordo-plan/src/blind.rs",
     "crates/ordo-plan/src/cost.rs",
@@ -3896,6 +3897,20 @@
       "expression": "std.peer.recordUse",
       "symbol": "RECORD_USE",
       "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/space_grantees.rs",
+      "expression": "std.space.setGrantee",
+      "symbol": "SET_GRANTEE",
+      "id": "crates/ordo-peer/src/space_grantees.rs:operation-candidate:std.space.setGrantee"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/space_grantees.rs",
+      "expression": "std.space.grantees",
+      "symbol": "GRANTEES",
+      "id": "crates/ordo-peer/src/space_grantees.rs:operation-candidate:std.space.grantees"
     },
     {
       "kind": "route-candidate",

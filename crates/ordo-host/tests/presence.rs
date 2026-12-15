@@ -247,6 +247,8 @@ const READS: &[&str] = &[
     "std.space.invitations",
     "std.space.links",
     "std.space.origins",
+    // The calling spaces of other deployments let in (federation I2).
+    "std.space.grantees",
     "std.space.profile",
     "std.space.sessionPolicy",
     "std.space.shares",

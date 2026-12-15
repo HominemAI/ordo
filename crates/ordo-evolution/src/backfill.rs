@@ -1111,9 +1111,37 @@ impl<'a> Backfill<'a> {
 
     /// The copied columns of an entity rename: every physical column.
     fn copied_columns(&self) -> String {
-        ordo_schema::ddl::physical_columns(self.entity)
+        self.copied_pairs()
             .iter()
-            .map(|c| q(&c.name))
+            .map(|(c, _)| q(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Each copied column of an entity rename, `(new table's, old
+    /// table's)`: one name, but for an `acl` link renamed with its root,
+    /// whose back-ref is named after it
+    /// (`ordo_schema::acl_link_renamed_column`).
+    fn copied_pairs(&self) -> Vec<(String, String)> {
+        let renamed = self
+            .fill
+            .copy_from()
+            .and_then(|from| ordo_schema::acl_link_renamed_column(self.entity, from));
+        ordo_schema::ddl::physical_columns(self.entity)
+            .into_iter()
+            .map(|c| match &renamed {
+                Some((new, old)) if *new == c.name => (c.name, old.clone()),
+                _ => (c.name.clone(), c.name),
+            })
+            .collect()
+    }
+
+    /// The old table's columns of an entity rename's copy, in the order of
+    /// [`Self::copied_columns`].
+    fn copied_from_columns(&self) -> String {
+        self.copied_pairs()
+            .iter()
+            .map(|(_, c)| q(c))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -1575,9 +1603,9 @@ impl<'a> Backfill<'a> {
             // and its dual write lands after. A row a write already put in
             // the new table is newer, and kept.
             (FillMapping::Copy(from), _) => {
-                let cols = self.copied_columns();
+                let (cols, from_cols) = (self.copied_columns(), self.copied_from_columns());
                 tx.rows(&format!(
-                    "INSERT INTO {t} ({cols}) SELECT {cols} FROM {o} WHERE {range} \
+                    "INSERT INTO {t} ({cols}) SELECT {from_cols} FROM {o} WHERE {range} \
                      ORDER BY {sp}, \"id\" FOR SHARE ON CONFLICT ({sp}, \"id\") DO NOTHING",
                     t = self.table(),
                     o = q(from),
@@ -2972,9 +3000,10 @@ impl<'a> Backfill<'a> {
         // An entity rename's copy: both tables hold the same rows, each
         // with the same columns. Writes during the copy kept both current.
         if let Some(from) = self.fill.copy_from() {
-            let on = ordo_schema::ddl::physical_columns(self.entity)
+            let on = self
+                .copied_pairs()
                 .iter()
-                .map(|c| format!("o.{c} IS NOT DISTINCT FROM n.{c}", c = q(&c.name)))
+                .map(|(n, o)| format!("o.{} IS NOT DISTINCT FROM n.{}", q(o), q(n)))
                 .collect::<Vec<_>>()
                 .join(" AND ");
             let off = self

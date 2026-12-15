@@ -1118,6 +1118,38 @@ impl AccessChecker for IdentityAccess {
             self.console_home.get().map(String::as_str),
         ) {
             peer_door::PeerDecision::Refused { why, .. } => why,
+            // The person may call the op, and it asks for a reauth, which a
+            // call made for a person never carries (High, or
+            // ORDO_STEP_UP_REQUIRED_OPS). Named, since the engine reaches
+            // this reason only for a person whose role lists the op.
+            peer_door::PeerDecision::OnBehalf {
+                person, grantee, ..
+            } => {
+                use ordo_identity::access::{Decision, DenyReason};
+                let claims = ordo_identity::TokenClaims {
+                    principal: person,
+                    capability: None,
+                    client: None,
+                    user_presence_at: None,
+                    delegation: None,
+                    session: None,
+                };
+                let ispace = ordo_identity::principal::SpaceId(space.to_string());
+                let at = ordo_identity::Timestamp((self.now)());
+                match self.engine.check(&claims, &ispace, op, at) {
+                    Decision::Deny {
+                        reason: DenyReason::StepUpRequired | DenyReason::StepUpStale { .. },
+                        ..
+                    } => Some(format!(
+                        "grantee `{grantee}`, op `{op}`: this deployment asks the person to \
+                         reauth for this op, and a call made for a person carries no reauth. \
+                         Fix: the person does it at this deployment, signed in; or the \
+                         deployment owner lowers ORDO_SECURITY_LEVEL from high, or removes \
+                         the op from ORDO_STEP_UP_REQUIRED_OPS"
+                    )),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -1132,6 +1164,15 @@ impl AccessChecker for IdentityAccess {
             .get()
             .map(|p| p.chain_of(token))
             .unwrap_or_default()
+    }
+
+    /// Another deployment's calling space, for `std.space.setGrantee`
+    /// (`plan-federation-service-spaces.md` I2).
+    fn peer_from(&self, token: &str) -> Option<String> {
+        if !ordo_identity::peer_token::is_peer_shape(token) {
+            return None;
+        }
+        self.peer.get()?.from_of(token)
     }
 
     fn versions_disagree(&self, token: &str, space: &str, op: &str) -> Option<String> {

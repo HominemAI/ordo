@@ -321,6 +321,9 @@ pub(super) fn platform_specs(
             // A tenant's own CORS origins. Always registered: off, they
             // answer with the setting that switches them on.
             name if crate::tenant_origins::OPS.contains(&name) => true,
+            // A tenant's list of calling spaces let in, in the control
+            // database every assembly has.
+            name if crate::space_grantees::OPS.contains(&name) => true,
             // E6: the password give and the reset.
             name if crate::credential_ops::OPS.contains(&name) => true,
             // G2: sharing between tenants.

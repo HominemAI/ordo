@@ -104,19 +104,44 @@ pub fn tied_client(
 /// platform op every deployment serves (`ordo_host::platform_ops`).
 pub const PERSON_TENANTS: &str = "std.person.tenants";
 
-/// The platform ops a grant may name, besides the program's own: those a
-/// grantee needs to act for a person and that answer about that person
-/// alone (owner, 2026-12-06, `federation-build-5-choices-from-steps` ask
-/// 35: the app learns a person's spaces at the granter by asking the
-/// granter). Only a line that names one exactly grants it: a pattern, `*`
-/// included, matches the program's own ops only, so no grant written
-/// before gains one unasked.
-pub const GRANTABLE_PLATFORM_OPS: [&str; 1] = [PERSON_TENANTS];
+/// `std.space.setGrantee`: a tenant's owner lets a calling space of a
+/// grantee in (`crate::space_grantees`). The granter's file opens it to a
+/// grantee with this line in a grant marked `as itself`
+/// (`plan-federation-service-spaces.md` 2.1).
+pub const SET_GRANTEE: &str = crate::space_grantees::SET_GRANTEE;
+
+/// The platform ops a grant may name, besides the program's own. Each is
+/// called by a grantee for a person only, and acts for that person alone:
+///
+/// - `std.person.tenants`, a read of the person's own spaces (owner,
+///   2026-12-06, `federation-build-5-choices-from-steps` ask 35: the app
+///   learns a person's spaces at the granter by asking the granter);
+/// - `std.space.setGrantee`, a write: the person, as owner of the space,
+///   lets in the calling space they call from (owner, 2026-12-15,
+///   `federation-service-calls-past-own-space` asks 1 and 7). The door
+///   takes it only from a grant marked `as itself`.
+///
+/// Only a line that names one exactly grants it: a pattern, `*` included,
+/// matches the program's own ops only, so no grant written before gains
+/// one unasked.
+pub const GRANTABLE_PLATFORM_OPS: [&str; 2] = [PERSON_TENANTS, SET_GRANTEE];
 
 /// Each grantable platform op's shape, as `std.peer.grant` answers a
 /// granted op's: its name, its kind and its parameters.
 pub fn platform_op_shape(op: &str) -> Option<Value> {
-    (op == PERSON_TENANTS).then(|| serde_json::json!({ "op": op, "kind": "read", "params": [] }))
+    match op {
+        PERSON_TENANTS => Some(serde_json::json!({ "op": op, "kind": "read", "params": [] })),
+        SET_GRANTEE => Some(serde_json::json!({
+            "op": op,
+            "kind": "write",
+            "params": [
+                { "name": "grantee", "type": "text", "required": true },
+                { "name": "from", "type": "text", "required": true },
+                { "name": "on", "type": "bool", "required": true },
+            ],
+        })),
+        _ => None,
+    }
 }
 
 /// Does `op` take a refinement at the granter's door? A grantable platform

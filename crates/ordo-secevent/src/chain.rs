@@ -71,6 +71,11 @@
 //! that entry. A binary older than the tag reads tag 2 as `BadTag`, the
 //! same one-directional cost every new tag pays.
 //!
+//! Subject tag 3 is tag 2 with one more string after `sid`: the calling
+//! space a grantee's call as itself came from, when a tenant let it in
+//! (`plan-federation-service-spaces.md` I3). Added the same way: a subject
+//! with no calling space still renders tag 2.
+//!
 //! # The trailer: which space a deployment entry was about
 //!
 //! `plan-opslog.md` §1.2 requires the deployment stream to name the space a
@@ -127,7 +132,7 @@ use sha2::{Digest, Sha256};
 
 use crate::event::{
     subject_kind_from_tag, subject_kind_tag, subject_tag, EventKind, RecordedDecision, Scope,
-    StreamEntry, Subject, TokenFacts, SUBJECT_WITH_TOKEN,
+    StreamEntry, Subject, TokenFacts, SUBJECT_WITH_FROM, SUBJECT_WITH_TOKEN,
 };
 
 /// The domain prefix every security-stream body carries. Sixteen bytes,
@@ -254,6 +259,9 @@ fn encode_subject(out: &mut Vec<u8>, subject: &Subject) {
             put_str(out, &t.kind);
             put_str(out, &t.client);
             put_str(out, &t.sid);
+            if let Some(from) = &t.from {
+                put_str(out, from);
+            }
         }
     }
 }
@@ -477,17 +485,22 @@ fn decode_subject(r: &mut Reader<'_>) -> Result<Subject, DecodeError> {
     let subject_tag = r.byte()?;
     match subject_tag {
         0 => Ok(Subject::Unverified),
-        1 | SUBJECT_WITH_TOKEN => {
+        1 | SUBJECT_WITH_TOKEN | SUBJECT_WITH_FROM => {
             let rendered = r.str()?;
             let actor =
                 Actor::parse(&rendered).map_err(|_| DecodeError::BadActor(rendered.clone()))?;
             let tag = r.byte()?;
             let kind = subject_kind_from_tag(tag).ok_or(DecodeError::BadTag(tag))?;
-            let token = if subject_tag == SUBJECT_WITH_TOKEN {
+            let token = if subject_tag != 1 {
                 Some(TokenFacts {
                     kind: r.str()?,
                     client: r.str()?,
                     sid: r.str()?,
+                    from: if subject_tag == SUBJECT_WITH_FROM {
+                        Some(r.str()?)
+                    } else {
+                        None
+                    },
                 })
             } else {
                 None

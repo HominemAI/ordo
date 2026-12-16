@@ -1942,6 +1942,9 @@ async fn wire_identity_service(
                 eprintln!("  {why}");
             }
             let peer = Arc::new(peer);
+            // The calling spaces each tenant let in (I3), before the door
+            // serves; read again with every access rebuild.
+            peer.reload_let_in().await;
             peer_door = Some(peer.clone());
             access.wire_peer(peer);
             access.wire_identity_keys(keys);

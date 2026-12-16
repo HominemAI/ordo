@@ -34,7 +34,13 @@
 //!    whose `ORDO_GRANTEE_<NAME>_CLIENT` is the grantee's id, and, on
 //!    behalf of a person only, `grant provider <connection>`.
 //! 5. The op must be in one of them. As itself it must be in a grant marked
-//!    `as itself`, and reaches only the deployment's own space.
+//!    `as itself`, and reaches the deployment's own space, or a tenant
+//!    that let the token's calling space (`from`) in
+//!    (`plan-federation-service-spaces.md` I3, [`LetIn`]). A call into a
+//!    tenant with no `from` is refused, naming the upgrade. No row, a row
+//!    for another calling space, a row turned off and no such space get one
+//!    answer; the door gives an erased space the same
+//!    (`IdentityAccess::peer_decision`).
 //!
 //! Then the caller's own access rules decide: on behalf of a person, the
 //! access engine for that person, as for a direct sign-in
@@ -59,6 +65,7 @@ pub use crate::peer_settings::{
     PeerSettings, Settings, DEFAULT_LEEWAY_SECS, DEFAULT_MAX_TOKENS, LEEWAY_SECS_ENV,
     MAX_CHAIN_ENV, MAX_TOKENS_ENV,
 };
+use crate::space_grantees::LetIn;
 
 /// What the security record names as the op for a refusal the token gate
 /// decided, before any op is known.
@@ -102,6 +109,35 @@ pub enum PeerDecision {
     },
     /// The grantee as itself, in the deployment's own space.
     AsItself { grantee: String, subject: Subject },
+    /// The grantee as itself, in a tenant that let its calling space `from`
+    /// in (I3). The door still checks the space was not erased, and that
+    /// the op asks no reauth ([`LET_IN_PASSES_REAUTH`]).
+    LetIn {
+        grantee: String,
+        from: String,
+        subject: Subject,
+    },
+}
+
+/// Does an op that asks for a reauth (security level High, or named in
+/// `ORDO_STEP_UP_REQUIRED_OPS`) answer a grantee's call a tenant let in?
+/// No, pending the owner's answer: the call carries no person to reauth.
+/// The one place this is decided (`IdentityAccess::peer_decision`).
+pub const LET_IN_PASSES_REAUTH: bool = false;
+
+/// The one answer for a call as itself into a tenant that has not let its
+/// calling space in: no row, a row for another calling space, a row turned
+/// off, an erased space and no such space alike. It names no space.
+pub fn not_let_in(grantee: &str, op: &str, from: &str, subject: Subject) -> PeerDecision {
+    PeerDecision::Refused {
+        decision: RecordedDecision::GranteeNotLetIn,
+        subject,
+        why: Some(format!(
+            "grantee `{grantee}`, op `{op}`: the space named has not let in calling space \
+             `{from}`. Fix: an owner of that space lets it in from `{grantee}` \
+             (std.space.setGrantee), or at this deployment"
+        )),
+    }
 }
 
 /// Why a person could not be resolved.
@@ -127,6 +163,8 @@ pub struct PeerDoor {
     changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Admissions by the token's SHA-256, with the token's `exp`.
     admitted: Mutex<HashMap<[u8; 32], (u64, Admission)>>,
+    /// The calling spaces each tenant let in, held on this replica (I3).
+    let_in: Arc<LetIn>,
 }
 
 impl PeerDoor {
@@ -149,7 +187,44 @@ impl PeerDoor {
             grants: RwLock::new((None, Arc::new(Vec::new()))),
             changed: std::sync::OnceLock::new(),
             admitted: Mutex::new(HashMap::new()),
+            let_in: Arc::new(LetIn::new()),
         }
+    }
+
+    /// The calling spaces let in, as this replica holds them: given to
+    /// `std.space.setGrantee`, so a change written here is held at once.
+    pub fn let_in(&self) -> Arc<LetIn> {
+        self.let_in.clone()
+    }
+
+    /// Read the list again from the deployment's database: with the
+    /// memberships, on `ordo.members` and the access refresh tick, so a row
+    /// another replica turned off refuses here too. A failed read keeps
+    /// what is held and says so.
+    pub async fn reload_let_in(&self) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        if let Err(e) = self.let_in.reload(pool).await {
+            eprintln!(
+                "peer door: the calling spaces let in could not be read again ({e}); the \
+                 next access refresh tries again"
+            );
+        }
+    }
+
+    /// The grantees a tenant let in that may call `op` in `space`, each
+    /// with its calling space: what `std.space.callersOf` adds.
+    pub fn let_in_callers(&self, space: &str, op: &str) -> Vec<(String, String)> {
+        self.let_in
+            .of(space)
+            .into_iter()
+            .filter(|(grantee, _)| {
+                self.grants_of(grantee, false)
+                    .iter()
+                    .any(|g| g.as_itself && g.ops.iter().any(|o| o == op))
+            })
+            .collect()
     }
 
     /// **Tell `f` whenever the grants this door holds change** (step G10):
@@ -573,8 +648,8 @@ impl PeerDoor {
     }
 
     /// The decision on `op` in `space` for a token the gate admitted.
-    /// `home` is the deployment's own space, the only one a call as itself
-    /// reaches.
+    /// `home` is the deployment's own space. A call as itself reaches it,
+    /// and a tenant only when the tenant let the token's `from` in.
     pub fn decide(&self, token: &str, space: &str, op: &str, home: Option<&str>) -> PeerDecision {
         let now = (self.now)();
         let (claims, person) = match self.remembered(token, now) {
@@ -705,15 +780,28 @@ impl PeerDoor {
                 {
                     return refuse(unreachable_as_itself(&grants, op));
                 }
-                if home != Some(space) {
+                if home == Some(space) {
+                    return PeerDecision::AsItself { grantee, subject };
+                }
+                // A tenant: only one that let the calling space in (I3).
+                let Some(from) = claims.from.clone() else {
                     return refuse(format!(
-                        "a call as itself reaches only this deployment's own space{}, and this \
-                         one named `{space}`. Fix: call on behalf of a person for a tenant's \
-                         data",
+                        "a call as itself reaches a tenant only from a calling space the \
+                         tenant let in, and this token names none: the identity service \
+                         wrote no `from` into it. Fix: upgrade the identity service, or call \
+                         in this deployment's own space{}",
                         home.map(|h| format!(" `{h}`")).unwrap_or_default()
                     ));
+                };
+                let subject = subject_from(&claims, &from);
+                if !self.let_in.admits(space, &grantee, &from) {
+                    return not_let_in(&grantee, op, &from, subject);
                 }
-                PeerDecision::AsItself { grantee, subject }
+                PeerDecision::LetIn {
+                    grantee,
+                    from,
+                    subject,
+                }
             }
         }
     }
@@ -828,6 +916,16 @@ pub fn grantee_of(caller: &str) -> Option<&str> {
         .or_else(|| caller.strip_prefix("consumer:"))
 }
 
+/// The record's subject for a call as itself into a tenant: the grantee,
+/// with the calling space it came from (I3).
+fn subject_from(claims: &PeerClaims, from: &str) -> Subject {
+    let mut subject = subject_of(claims, None);
+    if let Subject::Attributed { token: Some(t), .. } = &mut subject {
+        t.from = Some(from.to_string());
+    }
+    subject
+}
+
 /// The record's subject: the person (their principal here when known) or
 /// the grantee, with the grantee and the token's id beside it.
 fn subject_of(claims: &PeerClaims, person: Option<&PrincipalId>) -> Subject {
@@ -846,6 +944,7 @@ fn subject_of(claims: &PeerClaims, person: Option<&PrincipalId>) -> Subject {
             kind: kind.to_string(),
             client: claims.grantee.clone(),
             sid: claims.jti.clone(),
+            from: None,
         },
     )
 }

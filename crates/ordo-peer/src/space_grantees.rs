@@ -19,11 +19,13 @@
 //!   (`ordo_host::peer_door`).
 //! - **Every act is recorded** ([`LET_IN`], [`TURNED_OFF`]), on the
 //!   deployment's stream and mirrored to the tenant's.
-//! - **Nothing reads it yet.** The door's check that admits a call by the
-//!   list is increment I3, with the list held in memory beside the
-//!   memberships and refreshed on `ordo.members`.
+//! - **The door reads it from memory** ([`LetIn`], increment I3). Each
+//!   replica holds the rows that are on, read again with the memberships
+//!   whenever `ordo.members` is announced and on the access refresh tick.
+//!   The replica that wrote a row holds it at once.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
 use ordo_exec::{sql_lit, Pool, PoolError};
@@ -92,22 +94,105 @@ pub enum Outcome {
     Unchanged,
 }
 
+/// The rows that are on, held in memory by one replica: what the granter's
+/// door checks a call as itself in a tenant against (I3). One per
+/// deployment, shared by the door and the op that writes the list.
+#[derive(Debug, Default)]
+pub struct LetIn {
+    /// (space, grantee, calling space), each on.
+    on: RwLock<BTreeSet<(String, String, String)>>,
+}
+
+impl LetIn {
+    pub fn new() -> LetIn {
+        LetIn::default()
+    }
+
+    /// Has `space` let `grantee`'s calling space `from` in, and is it on?
+    pub fn admits(&self, space: &str, grantee: &str, from: &str) -> bool {
+        self.on.read().expect("let-in set").contains(&(
+            space.to_string(),
+            grantee.to_string(),
+            from.to_string(),
+        ))
+    }
+
+    /// `space`'s rows that are on: (grantee, calling space).
+    pub fn of(&self, space: &str) -> Vec<(String, String)> {
+        self.on
+            .read()
+            .expect("let-in set")
+            .iter()
+            .filter(|(s, _, _)| s == space)
+            .map(|(_, g, f)| (g.clone(), f.clone()))
+            .collect()
+    }
+
+    /// Hold one row as written on this replica.
+    fn put(&self, space: &str, grantee: &str, from: &str, on: bool) {
+        let key = (space.to_string(), grantee.to_string(), from.to_string());
+        let mut held = self.on.write().expect("let-in set");
+        if on {
+            held.insert(key);
+        } else {
+            held.remove(&key);
+        }
+    }
+
+    /// Read every row that is on, and hold exactly those. A deployment that
+    /// never made the table holds none. A failed read keeps what is held,
+    /// as a failed read of the memberships keeps them, and says so.
+    pub async fn reload(&self, pool: &Pool) -> Result<usize, PoolError> {
+        let rows = match pool
+            .rows(r#"SELECT "space", "grantee", "from" FROM "$spacegrantees" WHERE "on""#)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) if e.is_missing_table() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let fresh: BTreeSet<(String, String, String)> = rows
+            .into_iter()
+            .filter_map(|r| {
+                let col = |i: usize| r.get(i).cloned().flatten();
+                Some((col(0)?, col(1)?, col(2)?))
+            })
+            .collect();
+        let n = fresh.len();
+        *self.on.write().expect("let-in set") = fresh;
+        Ok(n)
+    }
+}
+
 /// The list, kept in the granter deployment's database.
 pub struct SpaceGrantees {
     pool: Pool,
     /// The security stream each act is recorded on. `None` in a test that
     /// wires none.
     stream: Option<Arc<ordo_secevent::Recorder>>,
+    /// The door's set on this replica, told of each change at once.
+    let_in: Option<Arc<LetIn>>,
 }
 
 impl SpaceGrantees {
     pub fn new(pool: Pool) -> SpaceGrantees {
-        SpaceGrantees { pool, stream: None }
+        SpaceGrantees {
+            pool,
+            stream: None,
+            let_in: None,
+        }
     }
 
     /// Record every act on this stream.
     pub fn with_stream(mut self, stream: Arc<ordo_secevent::Recorder>) -> SpaceGrantees {
         self.stream = Some(stream);
+        self
+    }
+
+    /// Tell this replica's door of each change as it is written. Other
+    /// replicas read it again on `ordo.members`.
+    pub fn with_let_in(mut self, let_in: Arc<LetIn>) -> SpaceGrantees {
+        self.let_in = Some(let_in);
         self
     }
 
@@ -185,6 +270,9 @@ impl SpaceGrantees {
             ))
             .await
             .map_err(fault)?;
+        if let Some(let_in) = &self.let_in {
+            let_in.put(space, grantee, from, on);
+        }
         if let Some(stream) = &self.stream {
             ordo_signin::enrolment::record(
                 stream,

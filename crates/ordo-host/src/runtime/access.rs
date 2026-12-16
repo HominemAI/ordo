@@ -179,6 +179,11 @@ impl SwappableAccess {
         }
     }
 
+    /// The door for other deployments, when wired.
+    pub fn peer(&self) -> Option<&Arc<crate::peer_door::PeerDoor>> {
+        self.peer.get()
+    }
+
     /// Give the door that is serving, and every door installed after it,
     /// the door for other deployments (step G3). Once.
     pub fn wire_peer(&self, peer: Arc<crate::peer_door::PeerDoor>) {
@@ -648,6 +653,12 @@ async fn rebuild_access(
     scope: crate::directory::Scope<'_>,
 ) -> Result<(), BootRefusal> {
     let started = std::time::Instant::now();
+    // The calling spaces each tenant let in are read with the memberships
+    // (`plan-federation-service-spaces.md` I3): a row another replica
+    // turned off refuses here from this rebuild on.
+    if let Some(peer) = w.access.peer.get() {
+        peer.reload_let_in().await;
+    }
     let template = w.pool.config();
     let reads = crate::directory::prefetch(w.pool, w.credentials.as_ref(), &template, scope).await;
     let mut cache = w.access.directory.lock().await;

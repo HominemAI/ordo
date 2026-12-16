@@ -1117,7 +1117,7 @@ pub fn triage_errors(
 /// version that only lacks something the newer one added passes, since
 /// the gate tolerates extra columns.
 pub async fn activate(pool: &Pool, version: &str, actor: &str) -> Result<Activation, ApplyRefused> {
-    activate_reverting(pool, None, None, version, actor)
+    activate_reverting(pool, None, None, None, version, actor)
         .await
         .map(|(a, _)| a)
 }
@@ -1131,6 +1131,10 @@ pub struct Reverted {
     /// Pinned by an aborted rollout with no soak: pinned back, every write
     /// kept (ruled 2026-11-25).
     pub pins: Vec<String>,
+    /// Soaking on a move whose step has a reverse function: the rollback
+    /// opened for them in `$rollouts`, and its tenants. The rollout
+    /// worker's turns revert them; `ordo rollout status` shows how far.
+    pub rollback: Option<(i64, Vec<String>)>,
 }
 
 /// [`activate`], then **every tenant soaking on a move from `version` goes
@@ -1145,10 +1149,19 @@ pub struct Reverted {
 /// active, each tenant that rollout pinned itself with no soak goes back
 /// too, when every write is kept
 /// ([`crate::every_tenant::rollout_pins_back`]). Pins set by hand stay.
+///
+/// **A reverse function** (board task `evolution-3-refusals-still-in-place`,
+/// ask 3): the tenants soaking on such a step are reverted by a rollback
+/// opened in `$rollouts` ([`Reverted::rollback`]). The deployment's own
+/// space, moved through such a step at its rollout step, has the function
+/// run over its rows with `ctx`'s functions before the activation moves it
+/// and once after ([`crate::dual_writes::OwnBack`]); with none, refused by
+/// name before anything moves.
 pub async fn activate_reverting(
     pool: &Pool,
     pools: Option<&dyn ordo_exec::route::PoolResolver>,
     spaces: Option<&dyn crate::deployment_ops::ServingNode>,
+    ctx: Option<&crate::evolve::StepContext>,
     version: &str,
     actor: &str,
 ) -> Result<(Activation, Reverted), ApplyRefused> {
@@ -1162,29 +1175,48 @@ pub async fn activate_reverting(
             ))
         }
     };
-    let out = match activate_locked(pool, version, actor).await {
-        Ok(a) => {
-            match crate::every_tenant::revert_soaks_from(pool, pools, spaces, version, actor).await
-            {
-                Ok(soaks) => {
-                    match crate::every_tenant::rollout_pins_back(pool, version, actor).await {
-                        Ok(pins) => Ok((a, Reverted { soaks, pins })),
-                        Err(e) => Err(ApplyRefused::Internal(format!(
-                            "{version} is active, and a tenant an aborted rollout pinned was \
-                             not moved back: {e}. `ordo rollback --version {version} \
-                             --dry-run` lists them; `ordo versions pin <tenant> {version}` \
-                             moves one"
-                        ))),
-                    }
-                }
-                Err(e) => Err(ApplyRefused::Internal(format!(
+    let out = async {
+        let own_back = crate::dual_writes::OwnBack::before(pool, version, ctx)
+            .await
+            .map_err(|e| ApplyRefused::Internal(format!("nothing was rolled back: {e}")))?;
+        let a = activate_locked(pool, version, actor).await?;
+        let soaks = crate::rollouts::roll_back_soaks(pool, pools, spaces, version, actor)
+            .await
+            .map_err(|e| {
+                ApplyRefused::Internal(format!(
                     "{version} is active, and a tenant soaking on a move from it was not put \
                      back: {e}. `ordo evolve --tenant <id> --revert` puts one back"
-                ))),
-            }
+                ))
+            })?;
+        let pins = crate::every_tenant::rollout_pins_back(pool, version, actor)
+            .await
+            .map_err(|e| {
+                ApplyRefused::Internal(format!(
+                    "{version} is active, and a tenant an aborted rollout pinned was not \
+                     moved back: {e}. `ordo rollback --version {version} --dry-run` lists \
+                     them; `ordo versions pin <tenant> {version}` moves one"
+                ))
+            })?;
+        // The activation, or the pins back after an aborted rollout, moved
+        // the own space: the last walk over its rows.
+        if let (Some(own), Some(ctx)) = (own_back, ctx) {
+            own.after(pool, ctx).await.map_err(|e| {
+                ApplyRefused::Internal(format!(
+                    "{version} is active, and the deployment's own space was not put back \
+                     whole: {e}"
+                ))
+            })?;
         }
-        Err(e) => Err(e),
-    };
+        Ok((
+            a,
+            Reverted {
+                soaks: soaks.back,
+                pins,
+                rollback: soaks.rollback,
+            },
+        ))
+    }
+    .await;
     lock.release().await;
     out
 }

@@ -626,7 +626,7 @@ impl PlatformOps {
             None => Vec::new(),
         };
 
-        let rows = engine
+        let mut rows: Vec<serde_json::Value> = engine
             .callers_of(&space, target, &records, &delegations, now)
             .into_iter()
             .map(|c| {
@@ -637,6 +637,18 @@ impl PlatformOps {
                 })
             })
             .collect();
+        // The grantees this space let in that may call the op as themselves
+        // (`plan-federation-service-spaces.md` I3), read where the door
+        // reads them.
+        if let Some(door) = self.peer.as_ref().and_then(|p| p.door.get()) {
+            for (grantee, from) in door.let_in_callers(&space.0, target) {
+                rows.push(json!({
+                    "principal": crate::peer_door::agent(&grantee),
+                    "via": "let-in",
+                    "detail": format!("calling space {from}"),
+                }));
+            }
+        }
         Ok(ExecResult {
             position: None,
             rows,

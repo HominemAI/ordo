@@ -160,6 +160,10 @@ pub struct TokenFacts {
     pub client: String,
     /// The identity service's session id.
     pub sid: String,
+    /// The calling space a grantee's call as itself came from, when a
+    /// tenant let it in (`plan-federation-service-spaces.md` I3). `None`
+    /// for every other call, which keeps subject tag 2.
+    pub from: Option<String>,
 }
 
 /// Ordered by its **canonical rendering**, not by variant shape.
@@ -415,6 +419,11 @@ pub enum RecordedDecision {
     GranteeNotGranted,
     /// A call whose chain already passed through this deployment.
     PeerLoop,
+    /// A grantee's call as itself named a tenant that has not let its
+    /// calling space in: no row, a row for another calling space, a row
+    /// turned off, an erased space, or no such space, all alike
+    /// (`plan-federation-service-spaces.md` I3).
+    GranteeNotLetIn,
 }
 
 impl RecordedDecision {
@@ -459,6 +468,7 @@ impl RecordedDecision {
             RecordedDecision::PeerTokenRefused => "PeerTokenRefused",
             RecordedDecision::GranteeNotGranted => "GranteeNotGranted",
             RecordedDecision::PeerLoop => "PeerLoop",
+            RecordedDecision::GranteeNotLetIn => "GranteeNotLetIn",
         }
     }
 
@@ -512,6 +522,7 @@ impl RecordedDecision {
             RecordedDecision::PeerTokenRefused => 70,
             RecordedDecision::GranteeNotGranted => 71,
             RecordedDecision::PeerLoop => 72,
+            RecordedDecision::GranteeNotLetIn => 73,
         }
     }
 
@@ -556,6 +567,7 @@ impl RecordedDecision {
             70 => RecordedDecision::PeerTokenRefused,
             71 => RecordedDecision::GranteeNotGranted,
             72 => RecordedDecision::PeerLoop,
+            73 => RecordedDecision::GranteeNotLetIn,
             _ => return None,
         })
     }
@@ -1073,13 +1085,22 @@ pub(crate) fn subject_tag(s: &Subject) -> u8 {
     match s {
         Subject::Unverified => 0,
         Subject::Attributed { token: None, .. } => 1,
-        Subject::Attributed { token: Some(_), .. } => SUBJECT_WITH_TOKEN,
+        Subject::Attributed {
+            token: Some(TokenFacts { from: None, .. }),
+            ..
+        } => SUBJECT_WITH_TOKEN,
+        Subject::Attributed { token: Some(_), .. } => SUBJECT_WITH_FROM,
     }
 }
 
 /// The subject tag of an attributed subject that carries [`TokenFacts`].
 /// Added after 0 and 1, so every entry written before it keeps its bytes.
 pub(crate) const SUBJECT_WITH_TOKEN: u8 = 2;
+
+/// The same, with the calling space a let-in call came from after the
+/// session id (I3). Added after 2, so every entry before it keeps its
+/// bytes.
+pub(crate) const SUBJECT_WITH_FROM: u8 = 3;
 
 pub(crate) fn subject_kind_tag(k: SubjectKind) -> u8 {
     k.tag()

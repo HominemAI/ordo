@@ -1086,6 +1086,7 @@ fn every_deny_reason_maps_to_a_distinct_recorded_decision() {
         RecordedDecision::PeerTokenRefused,
         RecordedDecision::GranteeNotGranted,
         RecordedDecision::PeerLoop,
+        RecordedDecision::GranteeNotLetIn,
     ] {
         assert_eq!(RecordedDecision::from_tag(d.tag()), Some(d));
     }
@@ -1362,6 +1363,7 @@ fn token_entry(sid: &str) -> StreamEntry {
                 kind: "person".into(),
                 client: "console".into(),
                 sid: sid.into(),
+                from: None,
             },
         ),
         op: "std.deployment.apply".into(),
@@ -1412,16 +1414,19 @@ fn a_deployment_tokens_facts_are_in_the_hashed_body_and_decode_back() {
             kind: "machine".into(),
             client: "console".into(),
             sid: "s_1".into(),
+            from: None,
         },
         TokenFacts {
             kind: "person".into(),
             client: "cli".into(),
             sid: "s_1".into(),
+            from: None,
         },
         TokenFacts {
             kind: "person".into(),
             client: "console".into(),
             sid: "s_2".into(),
+            from: None,
         },
     ] {
         let mut other = entry.clone();
@@ -1433,6 +1438,34 @@ fn a_deployment_tokens_facts_are_in_the_hashed_body_and_decode_back() {
     plain.subject = Subject::member("p_ada");
     assert_eq!(encode_entry(&plain)[DOMAIN.len() + 1], 0x01);
     assert_ne!(plain.subject, entry.subject);
+}
+
+#[test]
+fn a_let_in_calls_space_is_tag_3_and_decodes_back() {
+    let mut entry = token_entry("s_1");
+    let mut facts = entry.subject.token().expect("facts").clone();
+    let tag_2 = hash_entry(ChainHash::GENESIS, &entry);
+    facts.from = Some("spc_x".into());
+    entry.subject = Subject::deployment("grantee:viewer", facts.clone());
+    let bytes = encode_entry(&entry);
+    assert_eq!(bytes[DOMAIN.len() + 1], 0x03);
+    let back = decode_entry(&bytes).expect("decodes");
+    assert_eq!(back, entry);
+    assert_eq!(
+        back.subject.token().and_then(|t| t.from.as_deref()),
+        Some("spc_x")
+    );
+    // The calling space is in the hashed body.
+    let mut other = entry.clone();
+    facts.from = Some("spc_y".into());
+    other.subject = Subject::deployment("grantee:viewer", facts);
+    assert_ne!(
+        hash_entry(ChainHash::GENESIS, &other),
+        hash_entry(ChainHash::GENESIS, &entry)
+    );
+    // A token with none keeps tag 2 and its hash.
+    assert_eq!(hash_entry(ChainHash::GENESIS, &token_entry("s_1")), tag_2);
+    assert_eq!(encode_entry(&token_entry("s_1"))[DOMAIN.len() + 1], 0x02);
 }
 
 #[test]

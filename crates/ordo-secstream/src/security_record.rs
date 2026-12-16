@@ -235,12 +235,19 @@ pub fn row(index: usize, e: &StreamEntry) -> Value {
         "subject": e.subject.render(),
         "subjectKind": e.subject.kind_str(),
         // A deployment token's `kind`, `client` and `sid`, beside `sub`:
-        // which session made the call. Never the token itself.
-        "session": e.subject.token().map(|t| json!({
-            "kind": t.kind,
-            "client": t.client,
-            "sid": t.sid,
-        })),
+        // which session made the call. Never the token itself. A grantee's
+        // call a tenant let in names the calling space it came from.
+        "session": e.subject.token().map(|t| {
+            let mut s = json!({
+                "kind": t.kind,
+                "client": t.client,
+                "sid": t.sid,
+            });
+            if let Some(from) = &t.from {
+                s["from"] = json!(from);
+            }
+            s
+        }),
         "op": e.op,
         "tenant": e.about.as_ref().map(|s| s.0.clone()),
         "firstAt": e.first_at.0,

@@ -2765,9 +2765,19 @@ async fn rollback(flags: Flags) -> Outcome {
                 .filter_map(|t| t.as_str().map(String::from))
                 .collect()
         };
+        let rollback = row["rollback"]["rollout"].as_i64().map(|id| {
+            let tenants = row["rollback"]["tenants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str().map(String::from))
+                .collect();
+            (id, tenants)
+        });
         let reverted = ordo_host::apply_op::Reverted {
             soaks: list("reverted"),
             pins: list("movedBack"),
+            rollback,
         };
         let mut out = match row["state"].as_str() {
             Some("alreadyActive") => format!("UNCHANGED  {to} is already active\n"),
@@ -2804,7 +2814,7 @@ async fn rollback(flags: Flags) -> Outcome {
     // lock as an apply, and the same refusal for a version whose tables
     // this database does not hold.
     use ordo_host::apply_op::Activation;
-    match ordo_host::apply_op::activate_reverting(&pool, None, None, &version, &actor).await {
+    match ordo_host::apply_op::activate_reverting(&pool, None, None, None, &version, &actor).await {
         Ok((Activation::Switched { from, to }, reverted)) => Outcome::ok(format!(
             "rolled back to {to}  (was {})\nnodes      nudged on `{}`\n{}",
             from.as_deref().unwrap_or("nothing"),
@@ -2835,6 +2845,14 @@ fn reverted_lines(to: &str, reverted: &ordo_host::apply_op::Reverted) -> String 
         out.push_str(&format!(
             "moved back {t} on {to}: the aborted rollout pinned it with no soak; every write \
              kept\n"
+        ));
+    }
+    if let Some((id, tenants)) = &reverted.rollback {
+        out.push_str(&format!(
+            "rollback   rollout {id} reverts {} tenant(s) whose step has a reverse function, \
+             `backfill.concurrency` at once; `ordo rollout status` shows how many are done, \
+             how many are left and which failed\n",
+            tenants.len()
         ));
     }
     out

@@ -19,13 +19,23 @@
 //!   the soaks close together. The close is refused by name while the
 //!   deployment's own space serves the version before, or while a row of a
 //!   space with no move is empty;
-//! - refused by name: an `ordo rollback` across a reverse function, a
-//!   revert with no functions.
+//! - the deployment's own space at a rollout's step (ask 4): its rows
+//!   filled by the same walk, a row it wrote on the version before among
+//!   them, its pin moved with no soak; then the soaks close. Put back by a
+//!   rollback, its reverse function runs over the rows it wrote;
+//! - a rollback across a reverse function (ask 3): opened in `$rollouts`,
+//!   its turns revert the tenants `backfill.concurrency` at once; stopped
+//!   and opened again, it reverts only the tenant left; one tenant reverts
+//!   on its own;
+//! - refused by name: a revert with no functions, and a rollback that
+//!   moves the own space back with none.
 //!
 //! A regression looks like a row written mid-move left empty or stale on
 //! the new version, a switch with a listed row, a revert that rewrites rows
 //! the new version never touched, or one that leaves the old field holding
-//! a placeholder.
+//! a placeholder; the own space served the new version over empty rows; a
+//! rollback that calls a tenant's function twice, or runs more tenants at
+//! once than `backfill.concurrency`.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
@@ -1135,20 +1145,26 @@ async fn a_split_part_and_its_reverse_by_function_move_and_revert() {
         "{err}"
     );
     assert_eq!(pinned(&registry, "acme").await, "1.1.0");
-    // A rollback does not run them: refused, naming the revert.
-    let err = ordo_evolution::every_tenant::revert_soaks_from(
-        &registry,
-        Some(&own),
-        None,
-        "1.0.0",
-        OWNER,
-    )
-    .await
-    .expect_err("a rollback across a reverse function");
-    assert_eq!(err.class(), "reverse_function_revert", "{err}");
-    assert!(err.to_string().contains("--revert"), "{err}");
+    // A rollback does not run them in its activation: it opens a rollback
+    // in `$rollouts` for acme, whose turns run them, and acme stays.
+    let back =
+        ordo_evolution::rollouts::roll_back_soaks(&registry, Some(&own), None, "1.0.0", OWNER)
+            .await
+            .expect("a rollback across a reverse function opens");
+    assert!(back.back.is_empty(), "{back:?}");
+    let (id, queued) = back.rollback.expect("a rollback opened");
+    assert_eq!(queued, ["acme"]);
+    let r = ordo_evolution::rollouts::Rollouts::on(&registry)
+        .get(id)
+        .await
+        .expect("read")
+        .expect("the rollback");
+    assert_eq!(r.kind, ordo_evolution::rollouts::RolloutKind::Rollback);
+    assert_eq!(r.target, "1.0.0");
+    assert_eq!(pinned(&registry, "acme").await, "1.1.0");
 
-    // The revert: `joinName` over the 2 rows 1.1.0 wrote, and no other.
+    // The revert of one tenant on its own: `joinName` over the 2 rows
+    // 1.1.0 wrote, and no other.
     script.calls.lock().unwrap().clear();
     let back = dual_writes::revert_with(&cx, "acme", OWNER, Some(&ctx))
         .await
@@ -1455,7 +1471,8 @@ async fn two_tenants_on_the_deployments_own_database_move_by_function_at_differe
         "acme:done,beta:done"
     );
 
-    // The deployment's own space on 1.0.0: its rows have no move.
+    // The deployment's own space on 1.0.0: named like any space there, with
+    // the rollout that moves it.
     Versions::on(&registry)
         .pin_own("home", "1.0.0", 1, OWNER, 20)
         .await
@@ -1463,9 +1480,9 @@ async fn two_tenants_on_the_deployments_own_database_move_by_function_at_differe
     let err = dual_writes::close(&cx, "acme", OWNER)
         .await
         .expect_err("the own space serves 1.0.0");
-    assert_eq!(err.class(), "function_move_own_space", "{err}");
-    assert!(err.to_string().contains("`note.heading`"), "{err}");
-    assert!(err.to_string().contains("--revert"), "{err}");
+    assert_eq!(err.class(), "soak_shared", "{err}");
+    assert!(err.to_string().contains("home"), "{err}");
+    assert!(err.to_string().contains("a rollout to `1.1.0`"), "{err}");
     Versions::on(&registry)
         .pin_own("home", "1.1.0", 1, OWNER, 21)
         .await
@@ -1492,5 +1509,454 @@ async fn two_tenants_on_the_deployments_own_database_move_by_function_at_differe
              AND column_name = 'heading'"
         ),
         "NO"
+    );
+}
+
+// ── the deployment's own space, and a rollback, through the rollout ─────
+
+use ordo_evolution::deployment_ops::DeploymentOps;
+use ordo_evolution::rollouts::{self, RolloutKind, Rollouts, StartOptions, Strategy};
+
+/// The deployment over `registry`, the deployment's own database, its own
+/// space `home`, running `script` as its backend functions.
+fn ops_with(registry: &Pool, script: Arc<Script>) -> Arc<DeploymentOps> {
+    let ops = DeploymentOps::new(
+        registry.clone(),
+        Arc::new(ordo_exec::route::SinglePool::new(registry.clone())),
+        "home",
+    );
+    let _ = ops
+        .backfill_functions
+        .set(script as Arc<dyn BackfillFunctions>);
+    ops
+}
+
+/// Store one backfill setting, as `ordo versions set` does.
+async fn set(registry: &Pool, setting: &str, value: &str) {
+    ordo_evolution::backfill::set_setting(registry, setting, Some(value), OWNER, "test", 1)
+        .await
+        .expect("set");
+}
+
+/// **The deployment's own space fills its rows and moves at the
+/// rollout's step** (board task `evolution-3-refusals-still-in-place`,
+/// ask 4, ruled "ok"). A rollout to 1.1.0, whose step fills `heading` by
+/// `headline`, starts with the deployment's own database on 1.0.0. Each
+/// turn walks 25 rows. The own space waits for a tenant's copy; it writes
+/// a note on 1.0.0 meanwhile, its `heading` emptied. Then its step walks
+/// its rows alone, the late note among them, holds the writes for its last
+/// catch-up, and moves its pin, with no soak; "active" follows at the end. No row of another space is
+/// called by its walk. The soaks then close together and `NOT NULL` lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deployments_own_space_fills_its_rows_and_moves_at_the_rollouts_step() {
+    let (pg, registry) = shared_deployment("ordo_bfm_own_step").await;
+    pg.exec(
+        "DELETE FROM note WHERE \"$space\" = 'gamma'; \
+         INSERT INTO note (\"$space\", id, rev, title) \
+         SELECT 'home', 'h' || i, 1, 'home ' || i FROM generate_series(0, 4) i",
+    )
+    .expect("the own space's rows");
+    Versions::on(&registry)
+        .activate("1.0.0", OWNER, ordo_commandlog::Timestamp(13))
+        .await
+        .expect("1.0.0 active");
+    evolve::evolve(
+        &registry,
+        "1.0.0",
+        "1.1.0",
+        &options("note.heading=fn headline", "", false),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("stores");
+    set(&registry, "backfill.chunk_rows", "25").await;
+    set(&registry, "backfill.budget", "1").await;
+    let script = headline();
+    let ops = ops_with(&registry, script.clone());
+    let all = StartOptions {
+        strategy: Some(Strategy::All),
+        ..Default::default()
+    };
+    let r = Rollouts::on(&registry)
+        .start("1.1.0", &all, OWNER, 100)
+        .await
+        .expect("a rollout starts on a function step there");
+
+    // The first turn: both tenants' walks under their budget; the own
+    // space waits for a copy.
+    let t = rollouts::tick(&ops, "n", 101).await.expect("tick");
+    assert!(!t.deployment_moved, "{t:?}");
+    let step = |r: i64| {
+        let registry = registry.clone();
+        async move {
+            Rollouts::on(&registry)
+                .status(Some(r))
+                .await
+                .expect("status")
+                .expect("the rollout")
+                .deployment
+                .expect("its own step")
+        }
+    };
+    assert_eq!(step(r.id).await.state, rollouts::TenantState::Waiting);
+
+    // The own space writes on 1.0.0: its `heading` is emptied.
+    let home = plain_node(&pg.db, &notes_x(), "home").await;
+    home.write(r#"addNote($title: "home late")"#)
+        .await
+        .expect("the own space writes on 1.0.0");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM note WHERE \"$space\" = 'home' AND heading IS NOT NULL"
+        ),
+        "0"
+    );
+
+    let mut finished = false;
+    for at in 102..120 {
+        let t = rollouts::tick(&ops, "n", at).await.expect("tick");
+        if t.finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "the rollout finishes");
+    let s = step(r.id).await;
+    assert_eq!(s.state, rollouts::TenantState::Moved, "{s:?}");
+    let own = Versions::on(&registry).own_pin().await.expect("read");
+    assert_eq!(
+        own.map(|(s, v, _)| (s, v)),
+        Some(("home".to_string(), "1.1.0".to_string()))
+    );
+    assert_eq!(
+        Versions::on(&registry)
+            .active_version()
+            .await
+            .expect("active")
+            .as_deref(),
+        Some("1.1.0")
+    );
+    // Every row of the own space holds its value, the late one too.
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM note WHERE \"$space\" = 'home' \
+             AND heading IS DISTINCT FROM upper(title)"
+        ),
+        "0"
+    );
+    assert_eq!(
+        one(&pg, "SELECT count(*) FROM note WHERE \"$space\" = 'home'"),
+        "6"
+    );
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT state FROM \"$backfills\" WHERE field = 'heading' AND space = 'home'"
+        ),
+        "done",
+        "its walk is its own"
+    );
+    assert_eq!(calls_of(&script, "home/h0"), 1, "a home row is called once");
+    // No soak of its own: the own space has no move.
+    assert!(Versions::on(&registry)
+        .dual_move("home")
+        .await
+        .expect("read")
+        .is_none());
+
+    // The soaks close together: no space there serves 1.0.0.
+    registry
+        .rows("UPDATE \"$moves\" SET soak_until = 1")
+        .await
+        .expect("due");
+    let shared = ordo_exec::route::SinglePool::new(registry.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &shared,
+        spaces: None,
+    };
+    let ctx = with(Some(script.clone()), 25, None);
+    let mut closed = dual_writes::close_due_with(&cx, Some(&ctx)).await;
+    closed.sort();
+    assert_eq!(closed, ["acme", "beta"]);
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'note' \
+             AND column_name = 'heading'"
+        ),
+        "NO"
+    );
+}
+
+/// The deployment's own database on `whole("")`, `split()` stored, the
+/// split's step rendered with `firstName` and its reverse `joinName`, and
+/// each of `tenants` with 2 people there, pinned to 1.0.0 and moved to
+/// 1.1.0 in a week's soak. The step.
+async fn people_moved(
+    stem: &str,
+    tenants: &[&str],
+    script: &Arc<Script>,
+) -> (Pg, Pool, evolve::StoredPlan) {
+    let (pg, registry) = empty(&format!("{stem}_reg")).await;
+    ordo_evolution::tenants::ensure_table(&registry)
+        .await
+        .expect("$spaces");
+    let first = store(&registry, &whole("")).await;
+    store(&registry, &split()).await;
+    let (_, created) = sa::apply(&registry, &first, "test", "test").await;
+    assert!(created.is_ok(), "{created:?}");
+    for (i, t) in tenants.iter().enumerate() {
+        assert!(
+            ordo_evolution::tenants::reserve(&registry, t, t, "dev:ada", 10 + i as u64, None)
+                .await
+                .expect("reserved")
+        );
+        ordo_evolution::tenants::activate(&registry, t, 11)
+            .await
+            .expect("active");
+        Versions::on(&registry)
+            .pin(t, "1.0.0", OWNER, 12)
+            .await
+            .expect("on 1.0.0");
+        pg.exec(&format!(
+            "INSERT INTO person (\"$space\", id, rev, \"fullName\") VALUES \
+             ('{t}', '{t}1', 1, 'Ada Lovelace'), ('{t}', '{t}2', 1, 'Grace Hopper')"
+        ))
+        .expect("rows");
+    }
+    // The deployment's own space's people, there before any move.
+    pg.exec(
+        "INSERT INTO person (\"$space\", id, rev, \"fullName\") VALUES \
+         ('home', 'h1', 1, 'Edsger Dijkstra'), ('home', 'h2', 1, 'Alan Turing')",
+    )
+    .expect("the own space's rows");
+    let plan = evolve::evolve(
+        &registry,
+        "1.0.0",
+        "1.1.0",
+        &options(
+            "person.first=fn firstName;person.last=after(fullName, \" \")",
+            "person.fullName=fn joinName",
+            false,
+        ),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("stores")
+    .plan;
+    let shared = ordo_exec::route::SinglePool::new(registry.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &shared,
+        spaces: None,
+    };
+    let ctx = with(Some(script.clone()), 10, None);
+    for t in tenants {
+        let moved = dual_writes::run(&cx, t, &plan, &ctx, WEEK, OWNER)
+            .await
+            .expect("moves");
+        assert_eq!(moved.phase, MovePhase::Soaking, "{t}: {moved:?}");
+    }
+    (pg, registry, plan)
+}
+
+/// How many rows of `space` `joinName` was called over.
+fn joins_of(script: &Script, space: &str) -> usize {
+    script
+        .rows_of("joinName")
+        .iter()
+        .filter(|r| r.starts_with(&format!("{space}/")))
+        .count()
+}
+
+/// **A rollback across a reverse function, over every tenant** (board
+/// task `evolution-3-refusals-still-in-place`, ask 3, ruled "yes, but also
+/// this can exist per individual tenant"). Five tenants on the deployment's
+/// own database soak on a split whose reverse is `joinName`; two write on
+/// 1.1.0. `e` reverts on its own first. `ordo rollback` opens a rollback
+/// in `$rollouts` for the 4 still soaking, and reverts none itself. With
+/// `backfill.concurrency` 2, its turn reverts 3 tenants, never more than 2
+/// at once; `d`, held, waits; `ordo rollout status` counts 3 done and 1
+/// left. Stopped (aborted) and rolled back again, the new rollback holds
+/// `d` alone, reverts it, and calls `joinName` over no row of the others
+/// again. Every row 1.1.0 wrote reads whole on 1.0.0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_reverts_every_tenant_by_its_reverse_function_and_resumes() {
+    let script = people_script();
+    let tenants = ["a", "b", "c", "d", "e"];
+    let (pg, registry, _plan) = people_moved("ordo_bfm_rollback", &tenants, &script).await;
+    for t in ["b", "c"] {
+        let y = moving_node(&registry, &pg.db, &split(), t, true).await;
+        y.write(&format!(
+            r#"editPerson($id: "{t}1", $rev: 1, $first: "Augusta", $last: "Lovelace")"#
+        ))
+        .await
+        .expect("an edit on 1.1.0 lands");
+    }
+    let shared = ordo_exec::route::SinglePool::new(registry.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &shared,
+        spaces: None,
+    };
+
+    // One tenant on its own.
+    script.calls.lock().unwrap().clear();
+    dual_writes::revert_with(&cx, "e", OWNER, Some(&with(Some(script.clone()), 10, None)))
+        .await
+        .expect("e reverts on its own");
+    assert_eq!(pinned(&registry, "e").await, "1.0.0");
+
+    // `ordo rollback`: a rollback opens for the 4 still soaking.
+    let back =
+        ordo_evolution::rollouts::roll_back_soaks(&registry, Some(&shared), None, "1.0.0", OWNER)
+            .await
+            .expect("opens");
+    assert!(back.back.is_empty(), "{back:?}");
+    let (id, queued) = back.rollback.expect("a rollback");
+    assert_eq!(queued, ["a", "b", "c", "d"]);
+    for t in ["a", "b", "c", "d"] {
+        assert_eq!(pinned(&registry, t).await, "1.1.0", "{t} waits for a turn");
+    }
+
+    set(&registry, "backfill.concurrency", "2").await;
+    set(&registry, "backfill.per_database", "4").await;
+    let r = Rollouts::on(&registry);
+    r.hold("d", Some("checked last"), OWNER, 100)
+        .await
+        .expect("held");
+    let ops = ops_with(&registry, script.clone());
+    script.calls.lock().unwrap().clear();
+    let t = rollouts::tick(&ops, "n", 101).await.expect("tick");
+    let mut moved = t.moved.clone();
+    moved.sort();
+    assert_eq!(moved, ["a", "b", "c"], "{t:?}");
+    assert_eq!(t.at_once, 2, "backfill.concurrency holds: {t:?}");
+    // `joinName` runs over the one row 1.1.0 wrote in `b` and in `c`, once.
+    for (t, rows) in [("a", 0), ("b", 1), ("c", 1)] {
+        assert_eq!(pinned(&registry, t).await, "1.0.0", "{t}");
+        assert_eq!(joins_of(&script, t), rows, "{t}");
+    }
+    assert_eq!(pinned(&registry, "d").await, "1.1.0");
+    let s = r.status(Some(id)).await.expect("status").expect("it");
+    assert_eq!(s.rollout.kind, RolloutKind::Rollback);
+    assert_eq!(
+        s.counts.get("moved").copied().unwrap_or(0),
+        3,
+        "{:?}",
+        s.counts
+    );
+    assert_eq!(s.pending(), 1, "{:?}", s.counts);
+
+    // Stopped, and rolled back again: only `d` is left, and only `d` runs.
+    r.abort("stopped to look", 102).await.expect("aborted");
+    let back =
+        ordo_evolution::rollouts::roll_back_soaks(&registry, Some(&shared), None, "1.0.0", OWNER)
+            .await
+            .expect("opens again");
+    let (again, queued) = back.rollback.expect("a rollback");
+    assert_ne!(again, id);
+    assert_eq!(queued, ["d"]);
+    r.hold("d", None, OWNER, 103).await.expect("lifted");
+    script.calls.lock().unwrap().clear();
+    let t = rollouts::tick(&ops, "n", 104).await.expect("tick");
+    assert_eq!(t.moved, ["d"], "{t:?}");
+    assert!(t.finished, "{t:?}");
+    assert_eq!(pinned(&registry, "d").await, "1.0.0");
+    for t in ["a", "b", "c", "e"] {
+        assert_eq!(joins_of(&script, t), 0, "{t} is never reverted again");
+    }
+
+    // Every row 1.1.0 wrote reads whole on 1.0.0.
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT string_agg(\"$space\" || ':' || \"fullName\", ',' ORDER BY \"$space\") \
+             FROM person WHERE id IN ('b1', 'c1')"
+        ),
+        "b:Augusta Lovelace,c:Augusta Lovelace"
+    );
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM person WHERE \"fullName\" IS NULL"
+        ),
+        "0"
+    );
+}
+
+/// **The deployment's own space put back by a rollback, by its reverse
+/// function** (board task `evolution-3-refusals-still-in-place`, asks 3
+/// and 4). Tenant `a` soaks on the split; the own space takes the step at
+/// its rollout step, its rows filled by `firstName`, and edits a person on
+/// 1.1.0. A rollback with no functions on the node is refused by name
+/// before anything moves. With them, `joinName` runs over the one row the
+/// own space wrote on 1.1.0, the activation moves it back to 1.0.0, and
+/// the row reads whole there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deployments_own_space_is_put_back_by_its_reverse_function() {
+    let script = people_script();
+    let (pg, registry, plan) = people_moved("ordo_bfm_own_back", &["a"], &script).await;
+    let shared = ordo_exec::route::SinglePool::new(registry.clone());
+    let cx = MoveContext {
+        control: &registry,
+        pools: &shared,
+        spaces: None,
+    };
+    let ctx = with(Some(script.clone()), 10, None);
+    let moved = dual_writes::move_own_space(&cx, "home", &plan, &ctx, 1, OWNER)
+        .await
+        .expect("the own space takes the step");
+    assert!(matches!(moved, dual_writes::OwnStep::Moved(_)), "{moved:?}");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT string_agg(first || '|' || last, ',' ORDER BY id) FROM person \
+             WHERE \"$space\" = 'home'"
+        ),
+        "Edsger|Dijkstra,Alan|Turing"
+    );
+    let home = plain_node(&pg.db, &split(), "home").await;
+    home.write(r#"editPerson($id: "h1", $rev: 1, $first: "Ada", $last: "Lovelace")"#)
+        .await
+        .expect("the own space writes on 1.1.0");
+
+    // No functions: refused, and the own space stays.
+    let err = dual_writes::OwnBack::before(&registry, "1.0.0", None)
+        .await
+        .expect_err("no functions");
+    assert_eq!(err.class(), "reverse_function_revert", "{err}");
+    assert!(err.to_string().contains("--direct"), "{err}");
+
+    script.calls.lock().unwrap().clear();
+    let own = dual_writes::OwnBack::before(&registry, "1.0.0", Some(&ctx))
+        .await
+        .expect("the first walk")
+        .expect("the own space goes back by its function");
+    Versions::on(&registry)
+        .activate("1.0.0", OWNER, ordo_commandlog::Timestamp(30))
+        .await
+        .expect("the rollback's activation");
+    assert_eq!(
+        Versions::on(&registry)
+            .own_pin()
+            .await
+            .expect("read")
+            .map(|(_, v, _)| v)
+            .as_deref(),
+        Some("1.0.0")
+    );
+    own.after(&registry, &ctx).await.expect("the last walk");
+    assert_eq!(script.rows_of("joinName"), ["home/h1"]);
+    assert_eq!(
+        one(&pg, "SELECT \"fullName\" FROM person WHERE id = 'h1'"),
+        "Ada Lovelace"
     );
 }

@@ -777,13 +777,47 @@ ALTER TABLE \"$rollout_tenants\" ADD COLUMN IF NOT EXISTS \"stage\" bigint NOT N
 ALTER TABLE \"$rollouts\" ADD COLUMN IF NOT EXISTS \"health_min_calls\" bigint NOT NULL \
   DEFAULT 0";
 
+/// **A rollback's row** (board task `evolution-3-refusals-still-in-place`,
+/// ask 3): `kind` is `rollout` for every row made before it, and
+/// `rollback` for one `ordo rollback` opens to revert the tenants whose
+/// step has a reverse function ([`Rollouts::start_rollback`]). Added in
+/// place to a table an older build made, as [`DDL_10C`]'s columns are.
+const DDL_ROLLBACK: &str = "\
+ALTER TABLE \"$rollouts\" ADD COLUMN IF NOT EXISTS \"kind\" text NOT NULL DEFAULT 'rollout'";
+
 const COLUMNS: &str =
     "\"id\", \"target\", \"from\", \"strategy\", \"batch_interval\", \"window\", \
   \"batch_size\", \"failure_threshold\", \"deployment_space\", \"state\", \"reason\", \"actor\", \
   \"started_at\", \"ended_at\", \"last_batch_at\", \"batches\", \"failed_base\", \"pin_seq\", \
   \"leader\", \"led_at\", \"canary_count\", \"canary_wait\", \"health_error_rate\", \
   \"alert_channel\", \"share_partners\", \"selection\", \"gate\", \"first_done_at\", \
-  \"health_min_calls\"";
+  \"health_min_calls\", \"kind\"";
+
+/// What a rollout's turns do to each of its tenants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolloutKind {
+    /// Move it to the target: `ordo rollout start`, an apply.
+    Rollout,
+    /// Revert its soak on a move from the target, running the step's
+    /// reverse function: `ordo rollback` ([`Rollouts::start_rollback`]).
+    Rollback,
+}
+
+impl RolloutKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RolloutKind::Rollout => "rollout",
+            RolloutKind::Rollback => "rollback",
+        }
+    }
+
+    fn parse(text: &str) -> RolloutKind {
+        match text {
+            "rollback" => RolloutKind::Rollback,
+            _ => RolloutKind::Rollout,
+        }
+    }
+}
 
 /// Where a staged rollout's first stage stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -862,6 +896,8 @@ pub struct Rollout {
     /// The calls the first stage must have had before it passes (ruled
     /// 2026-11-25). A rollout started before the setting reads 0.
     pub health_min_calls: i64,
+    /// A rollout, or a rollback of soaks with a reverse function.
+    pub kind: RolloutKind,
 }
 
 fn rollout_row(r: &[Option<String>]) -> Option<Rollout> {
@@ -897,6 +933,7 @@ fn rollout_row(r: &[Option<String>]) -> Option<Rollout> {
         gate: Gate::parse(s(26).as_deref().unwrap_or_default()),
         first_done_at: n(27).unwrap_or(0) as u64,
         health_min_calls: n(28).unwrap_or(0),
+        kind: RolloutKind::parse(s(29).as_deref().unwrap_or_default()),
     })
 }
 
@@ -904,6 +941,7 @@ impl Rollout {
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
+            "kind": self.kind.as_str(),
             "target": self.target,
             "from": self.from,
             "strategy": self.strategy.as_str(),
@@ -1124,6 +1162,15 @@ pub enum RolloutRefusal {
         from: String,
         why: String,
     },
+    /// The rollout's end, with the deployment's own space still to fill its
+    /// rows for a step filled by a backend function (board task
+    /// `evolution-3-refusals-still-in-place`, ask 4). No setting ends it
+    /// anyway: "active" would move the space over empty rows.
+    OwnSpaceWaits {
+        version: String,
+        from: String,
+        why: String,
+    },
     /// `versions.served` leaves out the active version, which tenants that
     /// wait, fail or are skipped stay on.
     Stranded {
@@ -1211,6 +1258,7 @@ impl RolloutRefusal {
             | RolloutRefusal::Nothing { .. }
             | RolloutRefusal::DeploymentBehind { .. }
             | RolloutRefusal::EndBehind { .. }
+            | RolloutRefusal::OwnSpaceWaits { .. }
             | RolloutRefusal::Stranded { .. } => ExecError::new(ErrorCode::ApplyRefused, message),
         }
     }
@@ -1255,6 +1303,13 @@ impl std::fmt::Display for RolloutRefusal {
                 f,
                 "end_behind: \"active\" stays on {from}. {}",
                 behind_at_end(version, from, why)
+            ),
+            RolloutRefusal::OwnSpaceWaits { version, from, why } => write!(
+                f,
+                "own_space_waits: \"active\" stays on {from}. The deployment's own space has \
+                 not taken its step to {version} yet: {why}. The rollout stays open, and its \
+                 worker moves the space on a node that runs the program's backend functions; \
+                 `ordo rollout status` shows its step"
             ),
             RolloutRefusal::Stranded {
                 version,
@@ -1477,6 +1532,10 @@ pub struct Rollouts<'a> {
     /// Where tenants with their own database are reached, for the facts a
     /// query reads there. `None` reads the deployment's database only.
     pools: Option<&'a dyn ordo_exec::route::PoolResolver>,
+    /// The deployment, for what only a serving node runs: the deployment's
+    /// own space filling its rows by a backend function at its step
+    /// ([`Rollouts::deployment_step`]). `None` leaves that to the worker.
+    ops: Option<&'a DeploymentOps>,
 }
 
 fn pin_lock_sql() -> String {
@@ -1497,7 +1556,20 @@ fn reason_of(text: Option<&str>) -> Result<Option<String>, RolloutRefusal> {
 
 impl<'a> Rollouts<'a> {
     pub fn on(pool: &'a Pool) -> Rollouts<'a> {
-        Rollouts { pool, pools: None }
+        Rollouts {
+            pool,
+            pools: None,
+            ops: None,
+        }
+    }
+
+    /// The same client, driving the deployment's own space through `ops`:
+    /// its step runs the backend functions a step fills its rows with.
+    pub fn driving(self, ops: &'a DeploymentOps) -> Rollouts<'a> {
+        Rollouts {
+            ops: Some(ops),
+            ..self
+        }
     }
 
     /// The same client, reaching tenants with their own database through
@@ -1516,7 +1588,11 @@ impl<'a> Rollouts<'a> {
         if self.pool.rows(DDL).await.is_err() {
             self.pool.rows(DDL).await?;
         }
-        for ddl in [DDL_10C, crate::rollout_strategies::health_ddl()] {
+        for ddl in [
+            DDL_10C,
+            crate::rollout_strategies::health_ddl(),
+            DDL_ROLLBACK,
+        ] {
             if self.pool.rows(ddl).await.is_err() {
                 self.pool.rows(ddl).await?;
             }
@@ -1808,9 +1884,49 @@ impl<'a> Rollouts<'a> {
             _ => (None, String::new()),
         };
         let id = self
-            .write_rollout(&target, active.as_deref(), &p, actor, at, stage)
+            .write_rollout(&target, active.as_deref(), &p, actor, at, stage, None)
             .await?;
         self.get(id).await?.ok_or(RolloutRefusal::NoSuch { id })
+    }
+
+    /// **Open a rollback to `version` for `tenants`** (board task
+    /// `evolution-3-refusals-still-in-place`, ask 3), each soaking on a
+    /// move from it whose step has a reverse function. `ordo rollback`
+    /// calls it ([`roll_back_soaks`]), after its activation, under the
+    /// apply lock.
+    ///
+    /// It is a rollout's row, kind `rollback`, with the target `version`
+    /// and those tenants alone, so the worker's turns run it as they run a
+    /// rollout ([`tick`]): `backfill.concurrency` tenants at once, at most
+    /// `backfill.per_database` in one database, each by the revert its own
+    /// command runs; the failure threshold, holds, windows, `ordo rollout
+    /// status`, `skip`, `retry`, `resume` and `abort` as for any rollout.
+    /// Every tenant goes in one batch (`all`). Refused while a rollout is
+    /// open.
+    pub async fn start_rollback(
+        &self,
+        version: &str,
+        tenants: &[String],
+        actor: &str,
+        at: u64,
+    ) -> Result<i64, RolloutRefusal> {
+        self.ensure().await?;
+        let settings = self.settings().await?;
+        let opts = StartOptions {
+            strategy: Some(Strategy::All),
+            ..Default::default()
+        };
+        let p = start_params(&opts, &settings, tenants.len() as u64)?;
+        self.write_rollout(
+            version,
+            Some(version),
+            &p,
+            actor,
+            at,
+            (None, String::new()),
+            Some(tenants),
+        )
+        .await
     }
 
     /// What [`Rollouts::start`] refuses before any option is read: a
@@ -2025,6 +2141,9 @@ impl<'a> Rollouts<'a> {
     /// The rollout's rows, in one transaction begun and committed here:
     /// the `$rollouts` row under the pin lock, its tenants queued, and its
     /// first stage marked. Answers the rollout's id.
+    /// The rollout's rows, under the pin lock. `rollback`: the tenants a
+    /// rollback reverts, kind `rollback`; else every tenant off the target.
+    #[allow(clippy::too_many_arguments)]
     async fn write_rollout(
         &self,
         target: &str,
@@ -2033,7 +2152,12 @@ impl<'a> Rollouts<'a> {
         actor: &str,
         at: u64,
         (first, selection): (Option<Vec<String>>, String),
+        rollback: Option<&[String]>,
     ) -> Result<i64, RolloutRefusal> {
+        let kind = match rollback {
+            Some(_) => RolloutKind::Rollback,
+            None => RolloutKind::Rollout,
+        };
         let StartParams {
             strategy,
             batch_interval,
@@ -2068,11 +2192,11 @@ impl<'a> Rollouts<'a> {
                    \"window\", \"batch_size\", \"failure_threshold\", \"deployment_space\", \
                    \"state\", \"actor\", \"started_at\", \"pin_seq\", \"canary_count\", \
                    \"canary_wait\", \"health_error_rate\", \"alert_channel\", \"share_partners\", \
-                   \"selection\", \"gate\", \"health_min_calls\") \
+                   \"selection\", \"gate\", \"health_min_calls\", \"kind\") \
                  VALUES ({}, {}, {}, {batch_interval}, {window}, {batch_size}, \
                    {failure_threshold}, {}, 'running', {}, {at}, {head}, {canary_count}, \
                    {canary_wait}, {health_error_rate}, {}, {share_partners}, {}, {}, \
-                   {health_min_calls}) \
+                   {health_min_calls}, {}) \
                  RETURNING \"id\"",
                 sql_lit(target),
                 active.map(sql_lit).unwrap_or_else(|| "NULL".into()),
@@ -2086,6 +2210,7 @@ impl<'a> Rollouts<'a> {
                 } else {
                     Gate::None.as_str()
                 }),
+                sql_lit(kind.as_str()),
             ))
             .await?
             .first()
@@ -2099,6 +2224,26 @@ impl<'a> Rollouts<'a> {
                 sql_lit(DEPLOYMENT_STEP)
             ))
             .await?;
+        }
+        if let Some(tenants) = rollback {
+            // One statement, so many thousand tenants open it at once.
+            for chunk in tenants.chunks(1_000) {
+                let values: Vec<String> = chunk
+                    .iter()
+                    .map(|t| format!("({id}, {}, 'queued', {at})", sql_lit(t)))
+                    .collect();
+                tx.rows(&format!(
+                    "INSERT INTO \"$rollout_tenants\" (\"rollout\", \"space\", \"ord\", \"state\", \
+                     \"at\") SELECT v.r, v.s, \
+                       (SELECT count(*) FROM \"$rollout_tenants\" WHERE \"rollout\" = {id}) \
+                         + row_number() OVER (ORDER BY v.s), v.st, v.a \
+                     FROM (VALUES {}) v(r, s, st, a)",
+                    values.join(", ")
+                ))
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(id);
         }
         // A tenant a tenant build holds is not the rollout's: its build
         // moves it (increment 16).
@@ -2340,6 +2485,13 @@ impl<'a> Rollouts<'a> {
             }
         }
         // Refused before any tenant is marked skipped.
+        if let Some(why) = self.own_space_owed(&r, actor, at).await? {
+            return Err(RolloutRefusal::OwnSpaceWaits {
+                version: r.target.clone(),
+                from: r.from.clone().unwrap_or_default(),
+                why,
+            });
+        }
         self.end_check(&r).await?;
         let why = match &reason {
             Some(t) => format!("finished by hand by {actor}: {t}"),
@@ -2449,12 +2601,108 @@ impl<'a> Rollouts<'a> {
             .await?;
             return Ok(false);
         }
-        Versions::on(self.pool)
-            .pin_own(home, &r.target, r.id, actor, at)
-            .await?;
+        // A step filled by a backend function: the own space fills its own
+        // rows, holds its writes and moves, with no soak (board task
+        // `evolution-3-refusals-still-in-place`, ask 4).
+        if let Some(plan) = crate::every_tenant::own_space_step(self.pool, &r.target).await {
+            if let Some((state, why)) = self.own_space_fills(r, home, &plan, actor).await? {
+                self.set_tenant(r.id, DEPLOYMENT_STEP, state, &why, at)
+                    .await?;
+                return Ok(false);
+            }
+        } else {
+            Versions::on(self.pool)
+                .pin_own(home, &r.target, r.id, actor, at)
+                .await?;
+        }
         self.set_tenant(r.id, DEPLOYMENT_STEP, TenantState::Moved, "", at)
             .await?;
         Ok(true)
+    }
+
+    /// **The own space's step through a step filled by a backend
+    /// function** ([`crate::dual_writes::move_own_space`]), on a node that
+    /// runs the functions. `None`: it serves the target, its rows filled.
+    /// Else the state its step stays in, and why: the walk under its budget
+    /// (`moving`), or what it waits for. Every refusal is tried again on the
+    /// next turn.
+    async fn own_space_fills(
+        &self,
+        r: &Rollout,
+        home: &str,
+        plan: &crate::evolve::StoredPlan,
+        actor: &str,
+    ) -> Result<Option<(TenantState, String)>, RolloutRefusal> {
+        let again = "the rollout tries the deployment's own space again on its next turn";
+        let Some(ops) = self.ops else {
+            return Ok(Some((
+                TenantState::Waiting,
+                format!(
+                    "its rows are filled by a backend function, which the rollout's worker \
+                     runs on a serving node; {again}"
+                ),
+            )));
+        };
+        let ctx = match ops.step_context().await {
+            Ok(c) => c,
+            Err(e) => return Ok(Some((TenantState::Waiting, format!("{e}; {again}")))),
+        };
+        let cx = crate::dual_writes::MoveContext {
+            control: self.pool,
+            pools: ops.pools.as_ref(),
+            spaces: ops.spaces.get().map(|s| s.as_ref()),
+        };
+        match Box::pin(crate::dual_writes::move_own_space(
+            &cx, home, plan, &ctx, r.id, actor,
+        ))
+        .await
+        {
+            Ok(crate::dual_writes::OwnStep::Moved(_)) => Ok(None),
+            Ok(crate::dual_writes::OwnStep::Filling(reports)) => Ok(Some((
+                TenantState::Moving,
+                crate::every_tenant::progress_line(&reports),
+            ))),
+            Err(e) => Ok(Some((
+                TenantState::Waiting,
+                format!("{}: {e}; {again}", e.class()),
+            ))),
+        }
+    }
+
+    /// **Whether the deployment's own space still owes its step through a
+    /// step filled by a backend function** (board task
+    /// `evolution-3-refusals-still-in-place`, ask 4): "active" never moves
+    /// it there before its rows are filled. Tried once more here, so no
+    /// route to the end skips it ([`Rollouts::activate`]); the reason it
+    /// still waits, else `None`.
+    async fn own_space_owed(
+        &self,
+        r: &Rollout,
+        actor: &str,
+        at: u64,
+    ) -> Result<Option<String>, RolloutRefusal> {
+        let Some(step) = self.tenant(r.id, DEPLOYMENT_STEP).await? else {
+            return Ok(None);
+        };
+        if step.state == TenantState::Moved
+            || crate::every_tenant::own_space_step(self.pool, &r.target)
+                .await
+                .is_none()
+        {
+            return Ok(None);
+        }
+        if let Some(ops) = self.ops {
+            self.deployment_step(r, &ops.home, actor, at).await?;
+        }
+        Ok(match self.tenant(r.id, DEPLOYMENT_STEP).await? {
+            Some(s) if s.state != TenantState::Moved => Some(if s.reason.is_empty() {
+                "its rows are filled by a backend function at its step, which has not run"
+                    .to_string()
+            } else {
+                s.reason
+            }),
+            _ => None,
+        })
     }
 
     /// **Whether the rollout may end**: the deployment's own database holds
@@ -2501,6 +2749,13 @@ impl<'a> Rollouts<'a> {
         actor: &str,
         at: u64,
     ) -> Result<Option<String>, RolloutRefusal> {
+        if let Some(why) = self.own_space_owed(r, actor, at).await? {
+            return Err(RolloutRefusal::OwnSpaceWaits {
+                version: r.target.clone(),
+                from: r.from.clone().unwrap_or_default(),
+                why,
+            });
+        }
         let warning = self.end_check(r).await?;
         // The trade every activation makes (`sa::trade_kept`): a rollout
         // back across B10 reads a whole index on the own database.
@@ -2670,7 +2925,7 @@ async fn lead(
     out: &mut Ticked,
 ) -> Result<(), RolloutRefusal> {
     let pool = &ops.pool;
-    let rollouts = Rollouts::on(pool);
+    let rollouts = Rollouts::on(pool).driving(ops);
     let Some(r) = rollouts.open().await? else {
         return Ok(());
     };
@@ -2691,7 +2946,10 @@ async fn lead(
         rollouts,
         now,
     };
-    turn.queue_new_tenants(&r).await?;
+    // A rollback reverts the tenants it was opened for, and no other.
+    if r.kind == RolloutKind::Rollout {
+        turn.queue_new_tenants(&r).await?;
+    }
     turn.settle_pending(&r, out).await?;
 
     if r.deployment_space == DeploymentSpace::First {
@@ -2766,7 +3024,7 @@ impl Turn<'_> {
                      WHERE p.\"space\" = t.\"space\" AND p.\"seq\" > {pin_seq} \
                      ORDER BY p.\"seq\" DESC LIMIT 1), \
                    (SELECT b.\"build\" FROM \"$tenant_build_members\" b \
-                     WHERE b.\"space\" = t.\"space\") \
+                     WHERE b.\"space\" = t.\"space\"), t.\"state\" \
                  FROM \"$rollout_tenants\" t \
                  LEFT JOIN \"$spaces\" s ON s.\"$space\" = t.\"space\" \
                  WHERE t.\"rollout\" = {id} AND t.\"space\" <> {step} \
@@ -2782,6 +3040,11 @@ impl Turn<'_> {
             let state = row.get(2).cloned().flatten();
             let last = row.get(3).cloned().flatten().unwrap_or_default();
             let build = row.get(4).cloned().flatten();
+            // A rollback's tenant its turn left `moving` may be back on the
+            // target with the end of its revert still to run: that turn's
+            // tenant runs again ([`crate::every_tenant::back_tenant`]).
+            let unfinished = r.kind == RolloutKind::Rollback
+                && row.get(5).cloned().flatten().as_deref() == Some("moving");
             let serving = matches!(state.as_deref(), Some("provisioning" | "active" | "paused"));
             if let Some(build) = build {
                 // It joined a tenant build after the rollout started: the build
@@ -2797,7 +3060,7 @@ impl Turn<'_> {
                     .set_tenant(r.id, &space, TenantState::Skipped, &why, now)
                     .await?;
                 out.skipped.push((space, why));
-            } else if version.as_deref() == Some(r.target.as_str()) {
+            } else if version.as_deref() == Some(r.target.as_str()) && !unfinished {
                 rollouts
                     .set_tenant(r.id, &space, TenantState::Moved, "", now)
                     .await?;
@@ -3058,7 +3321,9 @@ impl Turn<'_> {
                 Ok(w) => w,
                 // The deployment's own database does not hold the target: the
                 // rollout stays open and says why, told once.
-                Err(e @ RolloutRefusal::EndBehind { .. }) => {
+                Err(
+                    e @ (RolloutRefusal::EndBehind { .. } | RolloutRefusal::OwnSpaceWaits { .. }),
+                ) => {
                     let why = e.to_string();
                     if r.reason != why {
                         rollouts.set_state(r.id, r.state, &why, now, "").await?;
@@ -3321,7 +3586,9 @@ async fn batch(
         rollouts
             .set_tenant(r.id, &t.space, TenantState::Moving, "", now)
             .await?;
-        let outcome = if own.contains_key(&t.space) {
+        // A rollback's tenant joins the wave wherever its rows are: its
+        // revert runs a reverse function over them.
+        let outcome = if own.contains_key(&t.space) || r.kind == RolloutKind::Rollback {
             if program.is_none() {
                 let artifact = Versions::on(pool)
                     .get(&r.target)
@@ -3470,9 +3737,16 @@ async fn wave_of(
     now: u64,
 ) -> (Vec<(RolloutTenant, Result<Outcome, RolloutRefusal>)>, usize) {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    // A rollback's tenants on the deployment's own database share it, and
+    // `per_database` holds there too.
+    let db_of = |space: &str| -> Option<String> {
+        own.get(space)
+            .cloned()
+            .or_else(|| (r.kind == RolloutKind::Rollback).then(|| DEPLOYMENT_STEP.to_string()))
+    };
     let gates: BTreeMap<String, std::sync::Arc<tokio::sync::Semaphore>> = wave
         .iter()
-        .filter_map(|t| own.get(&t.space))
+        .filter_map(|t| db_of(&t.space))
         .map(|db| {
             (
                 db.clone(),
@@ -3483,7 +3757,7 @@ async fn wave_of(
     let running = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
     let moved = futures::future::join_all(wave.into_iter().map(|t| {
-        let gate = own.get(&t.space).and_then(|db| gates.get(db)).cloned();
+        let gate = db_of(&t.space).and_then(|db| gates.get(&db).cloned());
         let (running, peak) = (&running, &peak);
         async move {
             let _held = match &gate {
@@ -3492,13 +3766,114 @@ async fn wave_of(
             };
             let n = running.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(n, Ordering::SeqCst);
-            let outcome = Box::pin(move_own(ops, r, &t.space, program, now)).await;
+            let outcome = match r.kind {
+                RolloutKind::Rollout => Box::pin(move_own(ops, r, &t.space, program, now)).await,
+                RolloutKind::Rollback => Box::pin(back_one(ops, r, &t.space)).await,
+            };
             running.fetch_sub(1, Ordering::SeqCst);
             (t, outcome)
         }
     }))
     .await;
     (moved, peak.load(Ordering::SeqCst))
+}
+
+/// What [`roll_back_soaks`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RolledBack {
+    /// Put back now, each a pin switch.
+    pub back: Vec<String>,
+    /// The rollback opened in `$rollouts` for the tenants whose step has a
+    /// reverse function, and those tenants: its turns revert them.
+    pub rollback: Option<(i64, Vec<String>)>,
+}
+
+/// **`ordo rollback` to `version`, for the tenants soaking on a move from
+/// it** (§2.5; board task `evolution-3-refusals-still-in-place`, ask 3):
+/// each soak whose step has no reverse function is reverted now
+/// ([`crate::every_tenant::revert_soaks_from`]); for the others a rollback
+/// is opened ([`Rollouts::start_rollback`]), whose turns revert them,
+/// `backfill.concurrency` at once. `ordo rollout status` shows how many
+/// are done, how many are left and which failed. Stopped, `ordo rollback`
+/// again opens one for the tenants still soaking. The caller holds the
+/// apply lock.
+pub async fn roll_back_soaks(
+    control: &Pool,
+    pools: Option<&dyn ordo_exec::route::PoolResolver>,
+    spaces: Option<&dyn crate::deployment_ops::ServingNode>,
+    version: &str,
+    actor: &str,
+) -> Result<RolledBack, crate::evolve::EvolveRefusal> {
+    let soaks =
+        crate::every_tenant::revert_soaks_from(control, pools, spaces, version, actor).await?;
+    if soaks.by_function.is_empty() {
+        return Ok(RolledBack {
+            back: soaks.back,
+            rollback: None,
+        });
+    }
+    let left = soaks.by_function;
+    let id = Rollouts::on(control)
+        .start_rollback(version, &left, actor, ordo_exec::clock::now_secs())
+        .await
+        .map_err(|e| crate::evolve::EvolveRefusal::Run {
+            database: left.join(", "),
+            from: version.to_string(),
+            to: String::new(),
+            class: "rollback_not_opened",
+            why: format!(
+                "{e}. {} soak(s) whose reverse is a backend function stay on the new version: \
+                 roll back again, or revert each (`ordo evolve --tenant <id> --revert`)",
+                left.len()
+            ),
+            transient: e.remedy() == Remedy::Retry,
+        })?;
+    Ok(RolledBack {
+        back: soaks.back,
+        rollback: Some((id, left)),
+    })
+}
+
+/// **One tenant of a rollback** (board task
+/// `evolution-3-refusals-still-in-place`, ask 3): its soak reverted, the
+/// step's reverse function run over its rows with this node's functions,
+/// by the revert its own command runs
+/// ([`crate::every_tenant::back_tenant`]). A database that cannot be
+/// reached, or a refusal that passes, waits; a refusal by name fails, and
+/// `ordo rollout retry` tries it again.
+async fn back_one(
+    ops: &DeploymentOps,
+    r: &Rollout,
+    space: &str,
+) -> Result<Outcome, RolloutRefusal> {
+    let ctx = match ops.step_context().await {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(Outcome::Waiting(format!(
+                "the backfill settings could not be read ({e}); it is tried again"
+            )))
+        }
+    };
+    let cx = crate::dual_writes::MoveContext {
+        control: &ops.pool,
+        pools: ops.pools.as_ref(),
+        spaces: ops.spaces.get().map(|s| s.as_ref()),
+    };
+    Ok(
+        match Box::pin(crate::every_tenant::back_tenant(
+            &cx, &ctx, space, &r.target, ACTOR,
+        ))
+        .await
+        {
+            Ok(crate::every_tenant::Back::Back) => Outcome::Moved,
+            Ok(crate::every_tenant::Back::Left(why)) => Outcome::Gone(why),
+            Err(e) if e.class() == "unreachable" => Outcome::Waiting(format!(
+                "its database cannot be reached ({e}); it is tried again"
+            )),
+            Err(e) if e.transient() => Outcome::Waiting(format!("{e}; it is tried again")),
+            Err(e) => Outcome::Failed(format!("{}: {e}", e.class())),
+        },
+    )
 }
 
 /// Pin one tenant on the deployment's own database: that database holds
@@ -3832,7 +4207,7 @@ pub async fn execute(
     };
     let int = |k: &str| bound.0.get(k).and_then(|v| v.as_i64());
     let pool = &ops.pool;
-    let rollouts = Rollouts::on(pool).reaching(ops.pools.as_ref());
+    let rollouts = Rollouts::on(pool).reaching(ops.pools.as_ref()).driving(ops);
     let now = ordo_exec::clock::now_secs();
     let status_of = |id: i64| async move {
         Rollouts::on(pool)

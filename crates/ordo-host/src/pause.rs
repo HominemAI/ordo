@@ -214,12 +214,18 @@ pub fn held(spaces: &Spaces, space: &str) -> Result<(), ExecError> {
 
 /// Load every replica's pause register from the registry. Returns how many
 /// tenants are paused. A deployment with no registry yet has none.
-pub async fn reload(spaces: &Spaces, control: &Pool) -> Result<usize, String> {
-    if !crate::registrations::table_exists(control, "$spaces").await? {
+pub async fn reload(spaces: &Spaces, control: &Pool) -> Result<usize, ordo_fault::StoreFault> {
+    if !control
+        .table_exists("$spaces")
+        .await
+        .map_err(ordo_exec::store_fault)?
+    {
         spaces.replace_paused(Vec::new());
         return Ok(0);
     }
-    let paused = tenants::paused(control).await.map_err(|e| e.to_string())?;
+    let paused = tenants::paused(control)
+        .await
+        .map_err(ordo_exec::store_fault)?;
     let n = paused.len();
     spaces.replace_paused(paused.iter().map(PauseRecord::from).collect());
     Ok(n)

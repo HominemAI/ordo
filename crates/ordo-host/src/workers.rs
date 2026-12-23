@@ -1590,7 +1590,7 @@ impl Worker for PauseRefresh {
         Box::pin(async move {
             let n = crate::pause::reload(&self.spaces, &ctx.pool)
                 .await
-                .map_err(WorkerError)?;
+                .map_err(WorkerError::from)?;
             Ok(Progress {
                 units: n as u64,
                 more: false,

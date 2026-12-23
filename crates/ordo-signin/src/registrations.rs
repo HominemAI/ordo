@@ -30,7 +30,8 @@
 use std::collections::BTreeSet;
 
 use ordo_exec::route::PoolResolver;
-use ordo_exec::{sql_lit, Pool};
+use ordo_exec::{sql_lit, store_fault, Pool};
+use ordo_fault::StoreFault;
 use ordo_secevent::Recorder;
 
 /// How long a sign-up nobody admits is kept when the deployment names no
@@ -92,23 +93,25 @@ pub async fn table_exists(pool: &Pool, name: &str) -> Result<bool, String> {
 /// developer's removal setting (owner ruling 2026-10-06). Before this, such
 /// a person was removed 90 days after they signed up, which could be the
 /// day after they left (audit 2026-10-06).
-async fn admitted_anywhere(pools: &dyn PoolResolver) -> Result<BTreeSet<String>, String> {
+async fn admitted_anywhere(pools: &dyn PoolResolver) -> Result<BTreeSet<String>, StoreFault> {
     let mut out = BTreeSet::new();
-    let targets = pools.targets().await.map_err(|e| e.to_string())?;
+    let targets = pools.targets().await.map_err(store_fault)?;
     for t in targets {
+        let at = format!("`{}`", t.label);
         let pool = t
             .pool
-            .map_err(|e| format!("`{}` could not be reached: {e}", t.label))?;
-        if !table_exists(&pool, "members")
+            .map_err(|e| StoreFault::unavailable(format!("{at} could not be reached: {e}")))?;
+        if !pool
+            .table_exists("members")
             .await
-            .map_err(|e| format!("`{}`: {e}", t.label))?
+            .map_err(|e| store_fault(e).within(&at))?
         {
             continue;
         }
         let rows = pool
             .rows(r#"SELECT DISTINCT "principal" FROM "members" WHERE "kind" = 'principal'"#)
             .await
-            .map_err(|e| format!("`{}`: {e}", t.label))?;
+            .map_err(|e| store_fault(e).within(&at))?;
         out.extend(
             rows.into_iter()
                 .filter_map(|r| r[0].clone())
@@ -144,12 +147,13 @@ pub struct IdentityTables {
 }
 
 impl IdentityTables {
-    pub async fn probe(control: &Pool) -> Result<IdentityTables, String> {
+    pub async fn probe(control: &Pool) -> Result<IdentityTables, StoreFault> {
+        let has = |name| async move { control.table_exists(name).await.map_err(store_fault) };
         Ok(IdentityTables {
-            passkeys: table_exists(control, "$passkey").await?,
-            credentials: table_exists(control, "$credential").await?,
-            tickets: table_exists(control, "$ticket").await?,
-            profiles: table_exists(control, "$identityattr").await?,
+            passkeys: has("$passkey").await?,
+            credentials: has("$credential").await?,
+            tickets: has("$ticket").await?,
+            profiles: has("$identityattr").await?,
         })
     }
 }
@@ -163,14 +167,14 @@ pub async fn remove_identity(
     control: &Pool,
     t: &IdentityTables,
     id: &str,
-) -> Result<usize, String> {
+) -> Result<usize, StoreFault> {
     let links = control
         .rows(&format!(
             r#"SELECT "authenticator" FROM "$authenticator" WHERE "principal" = {}"#,
             sql_lit(id)
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(store_fault)?;
     for link in links.iter().filter_map(|r| r[0].clone()) {
         if t.passkeys && link.starts_with("passkey:") {
             control
@@ -179,7 +183,7 @@ pub async fn remove_identity(
                     sql_lit(&link)
                 ))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(store_fault)?;
         }
         if t.credentials {
             if let Some(identifier) = link.strip_prefix("password:") {
@@ -189,7 +193,7 @@ pub async fn remove_identity(
                         sql_lit(identifier)
                     ))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(store_fault)?;
             }
         }
     }
@@ -199,7 +203,7 @@ pub async fn remove_identity(
             sql_lit(id)
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(store_fault)?;
     // What an outside provider vouched for goes with the links it describes,
     // so a swept registration leaves no Discord profile behind.
     if t.profiles {
@@ -209,7 +213,7 @@ pub async fn remove_identity(
                 sql_lit(id)
             ))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(store_fault)?;
     }
     if t.tickets {
         control
@@ -218,19 +222,19 @@ pub async fn remove_identity(
                 sql_lit(id)
             ))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(store_fault)?;
     }
     // What E6 keeps beside a principal, if it is there: who manages them,
     // and a temporary password nobody replaced. And E7's sign-in record.
     for table in ["$managed", "$temporarypassword", "$signedin"] {
-        if table_exists(control, table).await? {
+        if control.table_exists(table).await.map_err(store_fault)? {
             control
                 .rows(&format!(
                     r#"DELETE FROM "{table}" WHERE "principal" = {}"#,
                     sql_lit(id)
                 ))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(store_fault)?;
         }
     }
     control
@@ -239,7 +243,7 @@ pub async fn remove_identity(
             sql_lit(id)
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(store_fault)?;
     Ok(links.len())
 }
 
@@ -255,7 +259,7 @@ pub async fn sweep(
     ttl_secs: u64,
     now: u64,
     stream: Option<&Recorder>,
-) -> Result<Report, String> {
+) -> Result<Report, StoreFault> {
     let cutoff = now.saturating_sub(ttl_secs);
     let rows = control
         .rows(&format!(
@@ -263,7 +267,7 @@ pub async fn sweep(
                AND "deleted_at" = 0 ORDER BY "id""#
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(store_fault)?;
     let candidates: Vec<String> = rows.into_iter().filter_map(|r| r[0].clone()).collect();
     let mut report = Report::default();
     if candidates.is_empty() {
@@ -315,7 +319,7 @@ pub async fn sweep_guests(
     guest_ttl_secs: u64,
     now: u64,
     stream: Option<&Recorder>,
-) -> Result<Report, String> {
+) -> Result<Report, StoreFault> {
     let cutoff = now.saturating_sub(guest_ttl_secs);
     let rows = control
         .rows(&format!(
@@ -329,7 +333,7 @@ pub async fn sweep_guests(
                ORDER BY p."id""#
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(store_fault)?;
     let candidates: Vec<String> = rows.into_iter().filter_map(|r| r[0].clone()).collect();
     let mut report = Report::default();
     if candidates.is_empty() {

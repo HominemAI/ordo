@@ -71,8 +71,12 @@ pub async fn end_sessions(
 /// principal, and the personal tables above. Returns how many authenticator
 /// links the person had.
 pub async fn remove(control: &Pool, person: &str) -> Result<usize, String> {
-    let tables = IdentityTables::probe(control).await?;
-    let links = remove_identity(control, &tables, person).await?;
+    let tables = IdentityTables::probe(control)
+        .await
+        .map_err(|e| e.to_string())?;
+    let links = remove_identity(control, &tables, person)
+        .await
+        .map_err(|e| e.to_string())?;
     for (table, columns) in PERSONAL_TABLES {
         if !table_exists(control, table).await? {
             continue;

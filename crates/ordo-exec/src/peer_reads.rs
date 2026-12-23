@@ -339,6 +339,8 @@ where
         served.insert(s.alias.clone(), to_rows(&s.read, &rows)?);
     }
 
+    // Each joined alias read per tenant, with the output naming its tenant.
+    let mut tenanted: Vec<(Site, String)> = Vec::new();
     if !keyed.is_empty() {
         // The probe: the same read with each joined peer's rows empty,
         // which leaves the native rows as they are, and their refs out.
@@ -380,6 +382,7 @@ where
             tenant_of.push(at);
         }
         let first = probe.outputs.len();
+        let output_names: Vec<String> = probe.outputs.iter().map(|o| o.name.clone()).collect();
         for s in &keyed {
             let Place::Joined {
                 from_alias,
@@ -429,9 +432,10 @@ where
                     keys.push(key_value(&s.read, raw));
                 }
             }
-            let mut got = Vec::new();
+            let mut out = Vec::new();
             let size = peers.fetch.batch_keys().max(1);
             for (space, (keys, _)) in &by_space {
+                let mut got = Vec::new();
                 for chunk in keys.chunks(size) {
                     let mut f = base_fetch(s, peers, from);
                     if space.is_some() {
@@ -446,13 +450,92 @@ where
                     f.whole = false;
                     got.extend(peers.fetch.fetch(pool, person, peers.chain, &f).await?);
                 }
+                let mut rows = to_rows(&s.read, &got)?;
+                // Each row keeps the tenant it was read in: a key may be
+                // held by 2 tenants, and is joined only on (tenant, key).
+                if tenant_of[i].is_some() {
+                    for row in &mut rows {
+                        row.push(space.clone());
+                    }
+                }
+                out.extend(rows);
             }
-            served.insert(s.alias.clone(), to_rows(&s.read, &got)?);
+            served.insert(s.alias.clone(), out);
+            if let Some(t) = tenant_of[i] {
+                tenanted.push((s.clone(), output_names[t].clone()));
+            }
         }
     }
 
+    let externals = join_by_tenant(q, &externals, &tenanted)?;
     set_served(q, &externals, served);
     Ok(())
+}
+
+/// The column a peer's rows read per tenant carry the tenant they were
+/// read in under. `$` is the platform's reserved prefix: no declared field
+/// collides.
+const TENANT_COLUMN: &str = "$tenant";
+
+/// For each joined peer alias an `each` routine reads per row (`peer <name>
+/// at <field>`), join its served rows on the tenant too: the join's `ON`
+/// gets `<alias>."$tenant" = <the row's field>`, so a row meets only rows
+/// read in the tenant it named. Its served rows carry the tenant last
+/// ([`TENANT_COLUMN`]); the entity's read gets that column, which every
+/// other alias of it serves as null. `tenanted` is each such site and the
+/// output that names its tenant.
+fn join_by_tenant(
+    q: &mut Query,
+    externals: &ordo_sema::ir::ExternalReads,
+    tenanted: &[(Site, String)],
+) -> Result<ordo_sema::ir::ExternalReads, ExecFail> {
+    if tenanted.is_empty() {
+        return Ok(externals.clone());
+    }
+    let mut map = (**externals).clone();
+    let level = root_level_mut(q);
+    for (s, output) in tenanted {
+        let Some(tenant) = level
+            .outputs
+            .iter()
+            .find(|o| o.name == *output)
+            .map(|o| o.expr.clone())
+        else {
+            return Err(PeerReadFail::refused(format!(
+                "this routine names the tenant at peer `{}` by the row's `{output}`, and the \
+                 read gives no `{output}` beside the ref. Fix: list it in the pipeline's `[ … ]`",
+                s.read.peer_name()
+            ))
+            .into());
+        };
+        let Some(join) = level.joins.iter_mut().find(|j| j.alias == s.alias) else {
+            continue;
+        };
+        if let Some(r) = map.get_mut(&join.table) {
+            if !r.columns.iter().any(|c| c.column == TENANT_COLUMN) {
+                r.columns.push(ordo_sema::ir::ExternalColumn {
+                    field: TENANT_COLUMN.to_string(),
+                    column: TENANT_COLUMN.to_string(),
+                    ref_prefix: None,
+                    ty: ScalarTy::Text,
+                });
+            }
+        }
+        let same = BCond::Cmp {
+            op: CmpOp::Eq,
+            lhs: BExpr::Col {
+                alias: s.alias.clone(),
+                column: TENANT_COLUMN.to_string(),
+                ty: ScalarTy::Text,
+            },
+            rhs: tenant,
+        };
+        join.guard = Some(match join.guard.take() {
+            None => same,
+            Some(g) => BCond::And(vec![g, same]),
+        });
+    }
+    Ok(Arc::new(map))
 }
 
 /// Does `q` read a peer through its door? What [`serve`] would ask a

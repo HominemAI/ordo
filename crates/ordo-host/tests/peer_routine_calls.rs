@@ -70,7 +70,7 @@ external journals from notes.journal shared {
 entity account {
   tenant: text?
   entry -> journals
-  title: text = ""
+  title: text? = ""
 }
 
 entity copied {
@@ -434,6 +434,41 @@ async fn each_row_names_its_tenant_and_the_granter_decides_from_its_list() {
     assert_eq!(
         reader.accounts(X),
         ["acc_a=-", "acc_b=beta entry", "acc_z=-"]
+    );
+}
+
+/// Each row sees only rows read in the tenant it named: 2 tenants hold
+/// the same key with different values, and a key only one of them holds
+/// is never joined onto a row naming the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_joins_only_the_rows_of_the_tenant_it_named() {
+    let ids = Ids::start("r_join").await;
+    let (ada, _) = ada_at_the_grantee(&ids, 84).await;
+    let g = granter("r_join", &ids, &ada).await;
+    for (space, id, title) in [
+        (ACME, "same1", "acme same"),
+        (BETA, "same1", "beta same"),
+        (ACME, "only1", "acme only"),
+    ] {
+        g.pg.exec(&format!(
+            "INSERT INTO journal (\"$space\", id, title) VALUES ('{space}', '{id}', '{title}')"
+        ))
+        .expect("an entry");
+    }
+    let reader = Reader::start("join", &ids, &g).await;
+    assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
+    assert_eq!(g.ada_sets(BETA, X, true).await.0, StatusCode::OK);
+    reader.account(X, "acc_a", Some(ACME), "same1");
+    reader.account(X, "acc_b", Some(BETA), "same1");
+    reader.account(X, "acc_c", Some(BETA), "only1");
+    reader
+        .run("nameAccounts", X, &[])
+        .await
+        .expect("both tenants answer");
+    assert_eq!(
+        reader.accounts(X),
+        ["acc_a=acme same", "acc_b=beta same", "acc_c=-"],
+        "each row has its own tenant's value, and none from another tenant"
     );
 }
 

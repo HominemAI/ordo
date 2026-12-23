@@ -271,10 +271,9 @@ Removed: `AccessChecker::unnamed_space`, `PeerDoor::unnamed_space`, `several_let
 - The token is asked `as itself` with `from` = the tenant the run is in (`token_from`).
 - The granter: nothing new. A call as itself that names tenant C with `from` X is admitted only when C's list lets (grantee, X) in (I3). Otherwise `GranteeNotLetIn`, one answer for no row, a row off, and no such tenant.
 - Found on the way: an `each` run's own limit (`ORDO_ROUTINE_EACH_MAX_ROWS` + 1, 501 by default) was going to the granter as a `take`, past its `ORDO_REFINE_MAX_LIMIT` (200). The peer is now served before that limit is set, so the granter is read in pages, bounded by `ORDO_PEER_READ_MAX_ROWS`.
-- Limits, stated plainly:
-  - 1 refused tenant fails the whole run, as any refused peer read fails a write. The run is retried. See Q8.
-  - The granter's rows from 2 tenants are joined by their id. A row id shared by 2 tenants would join both. Ordo mints row ids unique, so this was not built against.
-- Tests: `ordo-host/tests/peer_routine_calls.rs` (`each_row_names_its_tenant_and_the_granter_decides_from_its_list`, `a_routine_that_names_no_tenant_reads_the_default_space`, `only_a_routines_row_names_a_space_for_a_call_as_itself`); `ordo-conformance/tests/routine_peer_at.rs` (the form and its 3 compile errors); `ordo-syntax/tests/routine_peer_at.rs` (the parse); `clients/ordo-cdk/test/routine.test.ts` (`peerAt`). The runner is driven run by run (`RoutineRunner::run`), not by the supervisor.
+- A limit, stated plainly: 1 refused tenant fails the whole run, as any refused peer read fails a write. The run is retried. See Q8.
+- A row sees only rows read in the tenant it named. Each served row carries its tenant (`$tenant`), and the join's `ON` adds `$tenant = <the row's field>` (`peer_reads::join_by_tenant`). 2 tenants may hold the same key. A person's call is not touched.
+- Tests: `ordo-host/tests/peer_routine_calls.rs` (`each_row_names_its_tenant_and_the_granter_decides_from_its_list`, `a_row_joins_only_the_rows_of_the_tenant_it_named`, `a_routine_that_names_no_tenant_reads_the_default_space`, `only_a_routines_row_names_a_space_for_a_call_as_itself`); `ordo-conformance/tests/routine_peer_at.rs` (the form and its 3 compile errors); `ordo-syntax/tests/routine_peer_at.rs` (the parse); `clients/ordo-cdk/test/routine.test.ts` (`peerAt`). The runner is driven run by run (`RoutineRunner::run`), not by the supervisor.
 
 **Reuse (rule 11).** Called, never copied:
 

@@ -75,11 +75,19 @@ pub fn retention_from_env() -> Result<u64, String> {
 /// `keep_days` before `now` (seconds), oldest first. Answers how many went.
 /// A deployment that never ran a function has no `$fnruns` and nothing to
 /// do.
-pub async fn sweep(control: &Pool, keep_days: u64, now: u64) -> Result<u64, String> {
+pub async fn sweep(
+    control: &Pool,
+    keep_days: u64,
+    now: u64,
+) -> Result<u64, ordo_fault::StoreFault> {
     let Some(cutoff) = now.checked_sub(keep_days.saturating_mul(DAY_SECS)) else {
         return Ok(0);
     };
-    if !crate::registrations::table_exists(control, "$fnruns").await? {
+    if !control
+        .table_exists("$fnruns")
+        .await
+        .map_err(ordo_exec::store_fault)?
+    {
         return Ok(0);
     }
     let rows = control
@@ -90,7 +98,7 @@ pub async fn sweep(control: &Pool, keep_days: u64, now: u64) -> Result<u64, Stri
              RETURNING \"seq\""
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(ordo_exec::store_fault)?;
     Ok(rows.len() as u64)
 }
 
@@ -122,7 +130,7 @@ impl Worker for FnRunSweep {
         Box::pin(async move {
             let n = sweep(&ctx.pool, self.keep_days, ctx.now())
                 .await
-                .map_err(WorkerError)?;
+                .map_err(WorkerError::from)?;
             Ok(Progress {
                 units: n,
                 more: n == SWEEP_BATCH,

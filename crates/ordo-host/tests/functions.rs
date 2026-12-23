@@ -1001,6 +1001,30 @@ async fn the_sweep_deletes_runs_older_than_the_retention_and_keeps_the_rest() {
     assert_eq!(functions::runs(&d.pool, "acme").await.unwrap().len(), 1);
 }
 
+/// The run sweep keeps a full pool's class (rule 9): busy by type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_in_the_run_sweep_is_busy() {
+    let db = "ordo_fn_runs_busy";
+    ordo_conformance::Fixture::load()
+        .expect("fixture")
+        .reset(&ordo_conformance::Pg::named(db))
+        .expect("seeded");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: db.to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let held = pool.begin().await.expect("the one connection");
+    let e = fn_runs::sweep(&pool, 14, 30 * 86_400)
+        .await
+        .expect_err("no connection to sweep on");
+    assert!(e.is_busy(), "{e}");
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_kernel_refuses_a_host_the_secret_is_not_bound_to() {
     let (addr, _seen) = far_end("{}".into()).await;

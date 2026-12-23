@@ -2711,7 +2711,7 @@ impl Closing<'_> {
         for (entity, from) in entities_of(overlay) {
             let landed = sa::land_entity_rename(self.target, &y.schema, &entity, &from)
                 .await
-                .map_err(|e| self.run_err("execute_failed", e))?;
+                .map_err(|e| self.run_err("execute_failed", e.to_string()))?;
             if landed {
                 left.push(ordo_exec::orphans::Left {
                     entity: from,
@@ -2834,7 +2834,7 @@ impl Closing<'_> {
         orphaned.extend(
             sa::record_orphans(target, &x.schema, y, Some(&m.from), actor)
                 .await
-                .map_err(|e| run_err("internal", e))?,
+                .map_err(|e| run_err("internal", e.to_string()))?,
         );
         Ok(orphaned)
     }

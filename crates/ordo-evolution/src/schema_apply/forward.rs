@@ -245,7 +245,7 @@ pub async fn bring_forward_from(
     if let Some(prior) = &written {
         record_orphans(pool, prior, program, before.as_deref(), actor)
             .await
-            .map_err(internal)?;
+            .map_err(|e| internal(e.to_string()))?;
     }
     Ok(Forward::Advanced { statements })
 }

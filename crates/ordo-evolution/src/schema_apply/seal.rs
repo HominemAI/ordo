@@ -1,5 +1,6 @@
 use super::assessed::Assessed;
 use super::choices::{Choices, FillMapping};
+use super::fail::SchemaFail;
 use super::statement::Refused;
 use super::steps::BackfillStep;
 use ordo_exec::Pool;
@@ -443,13 +444,10 @@ pub async fn restore_kept_indexes(
     schema: &Schema,
     leaving: Option<&Schema>,
     fence: Option<(&str, i64)>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SchemaFail> {
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let mut done = Vec::new();
-    for k in kept_indexes_due(pool, schema)
-        .await
-        .map_err(|e| e.to_string())?
-    {
+    for k in kept_indexes_due(pool, schema).await? {
         let (Some(e), entity, field) = (schema.native(&k.entity), &k.entity, &k.field) else {
             continue;
         };
@@ -465,14 +463,14 @@ pub async fn restore_kept_indexes(
         }) {
             Some(o) => o,
             None => {
-                return Err(format!(
+                return Err(SchemaFail::Refused(format!(
                     "the kept index of `{entity}.{field}` does not record the normalization \
                      of the index it would replace, so it is not traded in. `ordo rollback` \
                      on the deployment trades it, or `ordo evolve --prune` drops it"
-                ))
+                )))
             }
         };
-        let tx = pool.begin().await.map_err(|e| e.to_string())?;
+        let tx = pool.begin().await?;
         let traded = async {
             tx.rows(&format!(
                 "{};\nLOCK TABLE \"$renames\" IN EXCLUSIVE MODE;\n{};\n",
@@ -516,7 +514,7 @@ pub async fn restore_kept_indexes(
         .await;
         match traded {
             Ok(true) => {
-                tx.commit().await.map_err(|e| e.to_string())?;
+                tx.commit().await?;
                 done.push(format!("{entity}.{field}"));
             }
             Ok(false) => {
@@ -524,7 +522,10 @@ pub async fn restore_kept_indexes(
             }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(format!("the kept index of `{entity}.{field}`: {e}"));
+                return Err(SchemaFail::store_in(
+                    &format!("the kept index of `{entity}.{field}`"),
+                    e,
+                ));
             }
         }
     }
@@ -580,27 +581,18 @@ pub async fn trade_kept(
     pool: &Pool,
     registry: &Pool,
     version: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SchemaFail> {
     let v = crate::versions::Versions::on(registry);
     let compile = |source: &str| {
         ordo_conformance::Fixture::from_source(source, "")
             .ok()
             .map(|f| f.schema)
     };
-    let Some(target) = v
-        .get(version)
-        .await
-        .map_err(|e| e.to_string())?
-        .and_then(|a| compile(&a.source))
-    else {
+    let Some(target) = v.get(version).await?.and_then(|a| compile(&a.source)) else {
         return Ok(Vec::new());
     };
-    let leaving = match v.active_version().await.map_err(|e| e.to_string())? {
-        Some(a) if a != version => v
-            .get(&a)
-            .await
-            .map_err(|e| e.to_string())?
-            .and_then(|a| compile(&a.source)),
+    let leaving = match v.active_version().await? {
+        Some(a) if a != version => v.get(&a).await?.and_then(|a| compile(&a.source)),
         _ => None,
     };
     restore_kept_indexes(pool, &target, leaving.as_ref(), None).await

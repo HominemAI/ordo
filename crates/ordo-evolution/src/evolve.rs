@@ -3135,7 +3135,7 @@ impl StepRunCx<'_> {
         // orphaned, and `$orphans` records it for erasure, export and pruning.
         sa::record_orphans(target, &x.schema, y, Some(&plan.from), actor)
             .await
-            .map_err(|e| run_err("internal", e, true))?;
+            .map_err(|e| run_err("internal", e.to_string(), true))?;
         Ok(())
     }
 

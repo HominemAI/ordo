@@ -738,7 +738,7 @@ async fn sequence(
                     ));
                 }
             }
-            Err(e) => return Err(ApplyRefused::Internal(e)),
+            Err(e) => return Err(ApplyRefused::from_fault(e.fault_class(), e)),
         }
     }
 
@@ -1275,7 +1275,7 @@ async fn restore_kept_indexes(pool: &Pool, version: &str) -> Result<(), ApplyRef
     sa::trade_kept(pool, pool, version)
         .await
         .map(|_| ())
-        .map_err(ApplyRefused::Internal)
+        .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))
 }
 
 /// The load gate an activation passes ([`sa::holds`]), as this door

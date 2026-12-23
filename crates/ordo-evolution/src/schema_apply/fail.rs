@@ -89,6 +89,17 @@ impl From<PoolError> for SchemaFail {
     }
 }
 
+/// What the stored versions refused: the database's fault keeps its class;
+/// any other refusal is its words.
+impl From<crate::versions::VersionRefusal> for SchemaFail {
+    fn from(e: crate::versions::VersionRefusal) -> SchemaFail {
+        match e {
+            crate::versions::VersionRefusal::Store(p) => SchemaFail::from(p),
+            other => SchemaFail::Refused(other.to_string()),
+        }
+    }
+}
+
 impl std::fmt::Display for SchemaFail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

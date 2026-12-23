@@ -137,7 +137,9 @@ impl TenantIdentities {
                     .is_some_and(|n| n == "0");
                 if none_left {
                     self.end_sessions(&person, at).await?;
-                    crate::identity_removal::remove(&self.control, &person).await?;
+                    crate::identity_removal::remove(&self.control, &person)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     self.record(
                         "identity-removed",
                         &person,
@@ -195,7 +197,9 @@ impl TenantIdentities {
                     );
                     out.released.push(person);
                 } else {
-                    crate::identity_removal::remove(&self.control, &person).await?;
+                    crate::identity_removal::remove(&self.control, &person)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     self.record(
                         "identity-removed",
                         &person,
@@ -219,6 +223,7 @@ impl TenantIdentities {
             self.session_max_secs,
         )
         .await
+        .map_err(|e| e.to_string())
     }
 
     fn record(&self, act: &str, person: &str, reason: &str, tenant: &str, by: &str, at: u64) {

@@ -139,7 +139,9 @@ pub async fn remove_now(
     reason: &str,
     at: u64,
 ) -> Result<String, String> {
-    crate::identity_removal::remove(control, principal).await?;
+    crate::identity_removal::remove(control, principal)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(crate::identity_removal::record(
         stream,
         "identity-removed",

@@ -20,12 +20,14 @@
 
 use std::sync::Arc;
 
-use ordo_exec::{sql_lit, Pool};
+use ordo_exec::{sql_lit, store_fault, Pool};
+use ordo_fault::StoreFault;
 use ordo_identity::principal::{PrincipalId, Timestamp};
 use ordo_identity::session::SessionRevocations;
 use ordo_secevent::Recorder;
 
-use crate::registrations::{remove_identity, table_exists, IdentityTables};
+use crate::into_fault::IntoFault;
+use crate::registrations::{remove_identity, IdentityTables};
 
 /// Tables that keep something about a person beside the ones
 /// [`remove_identity`] clears, with the columns that name a person. Each
@@ -54,7 +56,7 @@ pub async fn end_sessions(
     person: &str,
     at: u64,
     session_max_secs: u64,
-) -> Result<(), String> {
+) -> Result<(), StoreFault> {
     let Some(store) = revocations else {
         return Ok(());
     };
@@ -62,23 +64,19 @@ pub async fn end_sessions(
     let until = Timestamp(at.saturating_add(session_max_secs));
     tokio::task::spawn_blocking(move || store.end_all(&who, Timestamp(at), until))
         .await
-        .map_err(|_| "ending the sessions did not finish".to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|_| StoreFault::unavailable("ending the sessions did not finish"))?
+        .map_err(IntoFault::fault)
 }
 
 /// Delete everything in the control database that names `person`: links,
 /// passkeys, password, unredeemed tickets, managed and sign-in records, the
 /// principal, and the personal tables above. Returns how many authenticator
 /// links the person had.
-pub async fn remove(control: &Pool, person: &str) -> Result<usize, String> {
-    let tables = IdentityTables::probe(control)
-        .await
-        .map_err(|e| e.to_string())?;
-    let links = remove_identity(control, &tables, person)
-        .await
-        .map_err(|e| e.to_string())?;
+pub async fn remove(control: &Pool, person: &str) -> Result<usize, StoreFault> {
+    let tables = IdentityTables::probe(control).await?;
+    let links = remove_identity(control, &tables, person).await?;
     for (table, columns) in PERSONAL_TABLES {
-        if !table_exists(control, table).await? {
+        if !control.table_exists(table).await.map_err(store_fault)? {
             continue;
         }
         for column in columns {
@@ -94,11 +92,11 @@ pub async fn remove(control: &Pool, person: &str) -> Result<usize, String> {
                     sql_lit(column)
                 ))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(store_fault)?;
             if has.is_empty() {
-                return Err(format!(
+                return Err(StoreFault::unavailable(format!(
                     "removing an identity: `{table}` has no `{column}` column to delete by"
-                ));
+                )));
             }
             control
                 .rows(&format!(
@@ -106,7 +104,7 @@ pub async fn remove(control: &Pool, person: &str) -> Result<usize, String> {
                     sql_lit(person)
                 ))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(store_fault)?;
         }
     }
     Ok(links)

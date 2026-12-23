@@ -74,7 +74,7 @@ pub use spec::{
     EmailGate, ExecError, ExecOutcome, ExecResult, FieldSpec, FieldTy, Hearing, InvalidationBus,
     InvalidationEvent, NoQuota, NotSyncable, OpCost, OpExecutor, OpKind, OpRegistry, OpSpec,
     ParamSpec, ParamTy, PublicMode, QuotaDecision, QuotaGate, RefineTier, ReplayLease, SpecError,
-    Subscribing, Subscription, Syncability, TokenGate, UnnamedSpace, ANONYMOUS, PLATFORM_VERSION,
+    Subscribing, Subscription, Syncability, TokenGate, ANONYMOUS, PLATFORM_VERSION,
 };
 pub use sync::SyncPacing;
 pub use sync::{

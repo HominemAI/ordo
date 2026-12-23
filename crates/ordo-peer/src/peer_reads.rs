@@ -22,10 +22,11 @@
 //! Permission is never space to space: the granter checks the token, its
 //! grant, and that space's own rules for the person, as for a direct call.
 //! A call as itself reaches only the default, and naming another is
-//! refused by name. A routine's call ([`Fetch::let_in`]) names no space:
-//! the granter answers it in the tenant that let its calling space in
-//! (owner, 2026-12-22, ask 8). A person refused a named space hears the granter's
-//! answer for a stranger, with the fix.
+//! refused by name, with 1 exception: a routine's `each` row may name its
+//! tenant at the peer (`peer <name> at <field>`, [`Fetch::routine`]; owner,
+//! 2026-12-22, asks 9 and 10). The granter then decides whether that
+//! tenant let this calling space in. A person refused a named space hears
+//! the granter's answer for a stranger, with the fix.
 //!
 //! Failures keep their [`PeerClientError`] and answer by what a caller can
 //! do: a granter that is down, slow (`ORDO_PEER_TIMEOUT_SECS`) or busy is
@@ -282,26 +283,28 @@ fn in_named_space(
     out
 }
 
-/// A routine's call the granter answered `missing_space`: it found no
-/// tenant whose list lets this calling space in, so the call named none
-/// it could answer. Said here, with the fix; the granter's answer is
-/// unchanged.
-fn found_no_tenant(
+/// A refusal of a routine's read made in the tenant its row named at the
+/// granter (`each -> peer <name> at <field>`): the granter's one answer
+/// for a tenant that did not let this calling space in, or does not exist,
+/// with the fix. Neither case is told apart here either.
+fn in_row_space(
     mut out: PeerReadFail,
     e: &PeerClientError,
     peer: &str,
+    named: Option<&str>,
     from: &str,
 ) -> PeerReadFail {
-    let no_space = matches!(
+    let denied = matches!(
         e,
-        PeerClientError::GranterRefused { code, .. }
-            if code == ordo_api::ErrorCode::MissingSpace.as_str()
+        PeerClientError::GranterRefused { status: 403, code, .. }
+            if code == ordo_api::ErrorCode::AccessDenied.as_str()
     );
-    if no_space {
+    if let (true, Some(space)) = (denied, named) {
         out.message = format!(
-            "{}. A routine's read names no space at peer `{peer}`: the granter answers it in \
-             the tenant that let in calling space `{from}`, and none has. Fix: an owner of a \
-             space at `{peer}` lets `{from}` in (`std.peer.setGrantee`, or at that deployment)",
+            "{}. This routine's read was made in tenant `{space}` at peer `{peer}`, named by \
+             its row (`peer {peer} at …`), from calling space `{from}`. Fix: an owner of that \
+             tenant lets `{from}` in (`std.peer.setGrantee`, or at that deployment), or the \
+             row holds the id of a tenant that did",
             out.message
         );
     }
@@ -330,7 +333,11 @@ impl PeerFetch for DoorReads {
         // decides whether the person may read it; this only carries it.
         let named = f.space.as_ref().filter(|s| **s != granter.space).cloned();
         if let Some(space) = &named {
-            if subject.is_none() {
+            // A routine's `each` row may name its tenant at the peer
+            // (`peer <name> at <field>`, owner 2026-12-22, ask 9): the
+            // granter then decides whether that tenant let this calling
+            // space in. No other call as itself names a space.
+            if subject.is_none() && !f.routine {
                 return Err(PeerReadFail::refused(format!(
                     "this call names space `{space}` at peer `{}`, and nobody is signed in, so \
                      it would be made as this deployment itself, which reaches only that \
@@ -342,13 +349,6 @@ impl PeerFetch for DoorReads {
                 )));
             }
             granter.space = space.clone();
-        }
-        // A routine's call names no space: the granter answers it in the
-        // tenant whose list lets this calling space in (owner, 2026-12-22,
-        // ask 8). It is never made for a person.
-        let let_in = f.let_in && subject.is_none();
-        if let_in {
-            granter.space = String::new();
         }
         // The calling space: the space this deployment runs the read in,
         // set by the executor, never by the request (I1). The token minted
@@ -378,13 +378,15 @@ impl PeerFetch for DoorReads {
                 .client
                 .call_with(&granter, &token, &op, Method::Read, &params)
                 .await
-                .map_err(|e| {
-                    let out = in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref());
-                    if let_in {
-                        found_no_tenant(out, &e, &f.peer, &f.from_space)
-                    } else {
-                        out
-                    }
+                .map_err(|e| match subject {
+                    None if f.routine => in_row_space(
+                        fail(e.clone()),
+                        &e,
+                        &f.peer,
+                        named.as_deref(),
+                        &f.from_space,
+                    ),
+                    _ => in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref()),
                 })?;
             let before = rows.len();
             rows.extend(

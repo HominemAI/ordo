@@ -42,6 +42,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+pub use ordo_plan::each::RowSpace;
 use ordo_sema::ir::{BCond, BExpr, ExternalRead, From as Src, Query, ServedRows};
 use ordo_syntax::{CmpOp, Expr, ScalarTy};
 use serde_json::{json, Map, Value};
@@ -76,9 +77,10 @@ pub struct Fetch {
     /// own ([`crate::Executor::space`]), never from the request. Sent to
     /// the identity service for the token's `from` claim.
     pub from_space: String,
-    /// A routine's call ([`Peers::let_in`]): it names no space at the
-    /// granter, which answers it in the tenant that let `from_space` in.
-    pub let_in: bool,
+    /// A routine's call ([`Peers::routine`]). Made as this deployment
+    /// itself, it may still name a space: the one its row names
+    /// (`each -> peer <name> at <field>`). No other call as itself does.
+    pub routine: bool,
 }
 
 impl Fetch {
@@ -167,11 +169,15 @@ pub struct Peers<'a> {
     /// The space at each peer the call named (`$peerSpace`), by nickname.
     /// A peer it names none for is read in its default space.
     pub spaces: &'a PeerSpaces,
-    /// A routine's run (owner, 2026-12-22, ask 8): made with no person, as
-    /// this deployment itself, from the space the routine runs in. It names
-    /// no space at the granter: the granter's door finds the tenant whose
-    /// list lets that calling space in. `false` for every other call.
-    pub let_in: bool,
+    /// A routine's run (owner, 2026-12-22, asks 8 to 10): made with no
+    /// person, as this deployment itself, from the space the routine runs
+    /// in. It reads each peer's default space, unless [`Peers::at`] names
+    /// the row's tenant there. `false` for every other call.
+    pub routine: bool,
+    /// An `each` routine's `peer <name> at <field>` lines: each row's
+    /// reads of that peer through a ref are made in the tenant its field
+    /// names (ask 9). Empty for every other read.
+    pub at: &'a [RowSpace],
 }
 
 /// The space at each peer one call named, by the `peer` block's nickname.
@@ -191,21 +197,22 @@ pub struct PeerWrite {
     pub chain: Vec<String>,
     /// The space at each peer the write's call named ([`Peers::spaces`]).
     pub spaces: PeerSpaces,
-    /// A routine's run ([`Peers::let_in`]).
-    pub let_in: bool,
+    /// A routine's run ([`Peers::routine`]).
+    pub routine: bool,
 }
 
 impl PeerWrite {
     /// What a routine's run serves its peer reads with: no person, no
-    /// chain (a routine starts here), no space named, and the granter
-    /// finds the tenant from the calling space ([`Peers::let_in`]).
+    /// chain (a routine starts here), and no space named for the run as a
+    /// whole: each peer's default space, unless an `each` row names its
+    /// tenant there ([`Peers::at`]).
     pub fn routine(fetch: Arc<dyn PeerFetch>) -> PeerWrite {
         PeerWrite {
             fetch,
             caller: None,
             chain: Vec::new(),
             spaces: PeerSpaces::new(),
-            let_in: true,
+            routine: true,
         }
     }
 }
@@ -303,6 +310,18 @@ where
         .iter()
         .filter(|s| !matches!(s.place, Place::Joined { .. }))
     {
+        if let Some(a) = row_space(peers, s) {
+            // Only a ref of the row reaches the peer per row: a read of
+            // the peer's own rows has no row of this app's to say where.
+            return Err(PeerReadFail::refused(format!(
+                "this routine reads peer `{}` in the tenant each row names (`peer {} at {}`), \
+                 and its pipeline reads `{}` of that peer other than through a ref of the \
+                 row. Fix: read this app's rows, with a ref to the peer's, or drop \
+                 `peer {} at {}` to read the peer's default space",
+                a.peer, a.peer, a.output, s.alias, a.peer, a.output
+            ))
+            .into());
+        }
         if !s.callers.is_empty() && person.is_none() {
             // `$caller` with nobody signed in matches nothing (DL `peer`).
             served.insert(s.alias.clone(), Vec::new());
@@ -339,6 +358,27 @@ where
         for s in &keyed {
             probe_served.insert(s.alias.clone(), Vec::new());
         }
+        // The row's output that names the tenant, for each joined peer an
+        // `each` routine reads per row (`peer <name> at <field>`).
+        let mut tenant_of: Vec<Option<usize>> = Vec::new();
+        for s in &keyed {
+            let at = match row_space(peers, s) {
+                None => None,
+                Some(a) => match probe.outputs.iter().position(|o| o.name == a.output) {
+                    Some(i) => Some(i),
+                    None => {
+                        return Err(PeerReadFail::refused(format!(
+                            "this routine names the tenant at peer `{}` by the row's `{}`, \
+                             and the read gives no `{}`. Fix: list it in the pipeline's \
+                             `[ … ]`",
+                            a.peer, a.output, a.output
+                        ))
+                        .into());
+                    }
+                },
+            };
+            tenant_of.push(at);
+        }
         let first = probe.outputs.len();
         for s in &keyed {
             let Place::Joined {
@@ -365,31 +405,47 @@ where
                 served.insert(s.alias.clone(), Vec::new());
                 continue;
             }
-            let mut keys: Vec<Value> = Vec::new();
-            let mut seen = BTreeSet::new();
+            // The refs, by the tenant they are read in: `None` is the
+            // space the call names for the peer, or its default. A row
+            // that names no tenant where it must is read nowhere.
+            let mut by_space: BTreeMap<Option<String>, (Vec<Value>, BTreeSet<String>)> =
+                BTreeMap::new();
             for row in &rows {
                 let Some(Some(id)) = row.get(first + i) else {
                     continue;
                 };
+                let space = match tenant_of[i] {
+                    None => None,
+                    Some(t) => match row.get(t) {
+                        Some(Some(space)) => Some(space.clone()),
+                        _ => continue,
+                    },
+                };
                 let Some(raw) = ordo_plan::external_key_of(id, &s.read) else {
                     continue;
                 };
+                let (keys, seen) = by_space.entry(space).or_default();
                 if seen.insert(raw.to_string()) {
                     keys.push(key_value(&s.read, raw));
                 }
             }
             let mut got = Vec::new();
             let size = peers.fetch.batch_keys().max(1);
-            for chunk in keys.chunks(size) {
-                let mut f = base_fetch(s, peers, from);
-                f.conds.push(json!({
-                    "field": s.read.key_column,
-                    "op": "in",
-                    "value": chunk,
-                }));
-                f.limit = Some(chunk.len());
-                f.whole = false;
-                got.extend(peers.fetch.fetch(pool, person, peers.chain, &f).await?);
+            for (space, (keys, _)) in &by_space {
+                for chunk in keys.chunks(size) {
+                    let mut f = base_fetch(s, peers, from);
+                    if space.is_some() {
+                        f.space = space.clone();
+                    }
+                    f.conds.push(json!({
+                        "field": s.read.key_column,
+                        "op": "in",
+                        "value": chunk,
+                    }));
+                    f.limit = Some(chunk.len());
+                    f.whole = false;
+                    got.extend(peers.fetch.fetch(pool, person, peers.chain, &f).await?);
+                }
             }
             served.insert(s.alias.clone(), to_rows(&s.read, &got)?);
         }
@@ -874,6 +930,12 @@ fn set_served(
     walk(q, &map);
 }
 
+/// The `peer <name> at <field>` line for the peer `s` reads, if the read
+/// is an `each` routine's that names one.
+fn row_space<'a>(peers: Peers<'a>, s: &Site) -> Option<&'a RowSpace> {
+    peers.at.iter().find(|a| a.peer == s.read.peer_name())
+}
+
 /// The fetch every place starts from: the conditions the granter can be
 /// sent, and the fields this read maps.
 fn base_fetch(s: &Site, peers: Peers<'_>, from: &str) -> Fetch {
@@ -903,7 +965,7 @@ fn base_fetch(s: &Site, peers: Peers<'_>, from: &str) -> Fetch {
         whole: true,
         space: peers.spaces.get(r.peer_name()).cloned(),
         from_space: from.to_string(),
-        let_in: peers.let_in,
+        routine: peers.routine,
     }
 }
 
@@ -1195,7 +1257,7 @@ mod tests {
             whole: false,
             space: None,
             from_space: "spc_here".into(),
-            let_in: false,
+            routine: false,
         };
         let r = f.refine();
         assert_eq!(r["limit"], 10);

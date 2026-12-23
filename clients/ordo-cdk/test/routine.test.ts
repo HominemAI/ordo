@@ -81,6 +81,31 @@ describe('routine', () => {
     );
   });
 
+  it('prints an each whose rows name their tenant at a peer', () => {
+    const r = routine(
+      'nightlyUsage',
+      { in: 'billing', trigger: daily('02:00Z'), params: { today: t.date() } },
+      (b, p) =>
+        each(
+          b.source(src('accounts').pick('id', 'productTenant', 'meter.total')),
+          [b.set('dailyUsage', { account: f.id, day: p.today, total: path('meter', 'total') })],
+          { peerAt: { product: 'productTenant' } },
+        ),
+    );
+    expect(synth(r)).toBe(
+      [
+        'routine nightlyUsage in billing {',
+        '  trigger every day 02:00Z',
+        '  run($today: date):',
+        '    accounts[id, productTenant, meter.total]',
+        '    each -> peer product at productTenant',
+        '      set dailyUsage { account: id, day: $today, total: meter.total }',
+        '}',
+        '',
+      ].join('\n'),
+    );
+  });
+
   it('refuses an each with no writes', () => {
     expect(() =>
       routine('x', { trigger: every('5m') }, (b) => each(b.source('leases'), [])),

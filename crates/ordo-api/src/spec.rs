@@ -1079,17 +1079,6 @@ pub trait AccessChecker: Send + Sync {
         None
     }
 
-    /// Asked before the space is bound, for a call that names none: is it
-    /// another deployment's call as itself, from a calling space a tenant
-    /// here let in? A routine's call is made so (owner, 2026-12-22,
-    /// `federation-service-calls-past-own-space` ask 8). The answer is the
-    /// space the call is then bound to and checked in, as if it had named
-    /// it. [`UnnamedSpace::None`], the default, leaves the call as it is:
-    /// refused `missing_space`.
-    fn unnamed_space(&self, _token: &str) -> UnnamedSpace {
-        UnnamedSpace::None
-    }
-
     /// Asked only after [`Self::check`] allowed `principal` to call `op`:
     /// does the app developer require a verified email address for this
     /// op, and does this person lack one? The answer is the refusal's
@@ -1127,20 +1116,6 @@ pub trait AccessChecker: Send + Sync {
     }
 }
 
-/// The space a call that names none is answered in
-/// ([`AccessChecker::unnamed_space`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UnnamedSpace {
-    /// None found: the call is refused `missing_space`, as any call that
-    /// names no space is.
-    None,
-    /// The one tenant that let the call's calling space in.
-    One(String),
-    /// Refused, with this message: several tenants let the calling space
-    /// in, and the call does not say which.
-    Refused(String),
-}
-
 /// Why the door refused a call that [`AccessChecker::check`] never saw. The
 /// wire answer is the door's uniform `access_denied` (or the download's own
 /// sentence); this is what the security record says.
@@ -1154,9 +1129,6 @@ pub enum DoorRefusal {
     DownloadOff,
     /// A person's own download, with a token that is not the person's own.
     DownloadNotForCaller,
-    /// Another deployment's call as itself that named no space, from a
-    /// calling space several tenants let in ([`UnnamedSpace::Refused`]).
-    LetInBySeveral,
 }
 
 /// Who holds a token.

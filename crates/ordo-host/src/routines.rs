@@ -1337,6 +1337,9 @@ impl RoutineRunner {
         let each_max = self.each_max;
         let more = Arc::new(Mutex::new(None::<u64>));
         let seen = more.clone();
+        let skipped = Arc::new(Mutex::new(0u64));
+        let skipping = skipped.clone();
+        let peer_at = routine.peer_at.clone();
         // `notify`: who holds the level on the rows this run wrote. Read
         // in the run's own transaction, mailed once it commits.
         let notify = routine.notify.clone();
@@ -1352,6 +1355,10 @@ impl RoutineRunner {
                 }
             };
             let out = fixture.run_routine_on(db, log, &routine, &actor, &rows, now, each_max)?;
+            // Rows that named no tenant at a peer they read per row
+            // (`peer <name> at <field>`) were skipped; the log says so.
+            *skipping.lock().expect("skipped is not poisoned") =
+                out.get("skipped").and_then(|n| n.as_u64()).unwrap_or(0);
             // An `each` run that stopped at the limit says so, once it
             // has committed.
             if out.get("more").and_then(|m| m.as_bool()) == Some(true) {
@@ -1386,8 +1393,9 @@ impl RoutineRunner {
             Ok(out)
         };
         // A read of a peer is served with no person, as this deployment
-        // itself, from the tenant the run is in; the granter finds the
-        // tenant that let it in (owner, 2026-12-22, ask 8).
+        // itself, from the tenant the run is in (owner, 2026-12-22, ask 8).
+        // It reads the peer's default space, unless an `each` row names its
+        // tenant there (`peer <name> at <field>`, asks 9 and 10).
         let peers = self
             .spaces
             .deployment()
@@ -1426,6 +1434,20 @@ impl RoutineRunner {
                  limit is {each_max} a run ({}). The next run reads again",
                 run.space.0,
                 ordo_plan::each::EACH_MAX_ROWS_ENV
+            );
+        }
+        let n = *skipped.lock().expect("skipped is not poisoned");
+        if n > 0 {
+            let fields: Vec<String> = peer_at
+                .iter()
+                .map(|a| format!("`{}` (peer `{}`)", a.field.name, a.peer.name))
+                .collect();
+            eprintln!(
+                "routine {name}: skipped {n} rows in tenant {}: their {} is null, so they name \
+                 no tenant to call. A row that names none is skipped, never read in the \
+                 peer's default space",
+                run.space.0,
+                fields.join(", ")
             );
         }
         Ok(())

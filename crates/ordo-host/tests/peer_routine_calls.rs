@@ -1,32 +1,33 @@
-//! A routine in the grantee reads the granter through its door
-//! (owner, 2026-12-22, `federation-service-calls-past-own-space` ask 8):
+//! A routine in the grantee reads the granter through its door (owner,
+//! 2026-12-22, `federation-service-calls-past-own-space` asks 8 to 10):
 //! with nobody signed in, as the grantee itself, from the space the
-//! routine runs in. Its call names no tenant; the granter's door finds the
-//! tenant whose list lets that calling space in. 2 deployments over a real
-//! identity service and Postgres.
+//! routine runs in. Which tenant it reads is an address the app provides:
+//! an `each` row names it with `peer <name> at <field>`. A routine that
+//! names none reads the peer's default space. Whether the tenant let the
+//! calling space in is the granter's to decide (I3). 2 deployments over a
+//! real identity service and Postgres.
 //!
 //! `notes` is the granter (`peer_support/list_granter.rs`): Ada owns its
 //! tenants `spc_acme` and `spc_beta`. `stranger` is the grantee, with the
-//! spaces `spc_x` and `spc_y`, and 2 routines that read `notes`: one on a
-//! clock, one woken by a change, both `each` bodies.
+//! spaces `spc_x` and `spc_y`.
 //!
 //! What it proves:
 //!
-//! - after acme let X in, a routine in X reads acme's rows, with nobody
-//!   signed in, and the call is recorded at the granter in acme with
-//!   calling space X;
-//! - with no row, the routine does not reach acme: the granter answers
-//!   `missing_space`, as it answers any call that names no space, and the
-//!   grantee says why;
-//! - a routine in Y does not reach acme;
-//! - 2 tenants letting X in is refused by name and recorded
-//!   `GranteeLetInBySeveral`;
+//! - an `each` routine in X whose rows name acme reads acme's rows after
+//!   acme let X in, recorded at the granter in acme with calling space X;
+//! - a row naming beta, which never let X in, is refused with the
+//!   granter's one answer (`GranteeNotLetIn`), and so is a tenant that does
+//!   not exist; nothing is written;
+//! - 2 rows naming 2 tenants that both let X in each read their own;
+//! - a row whose field is null is skipped, and nothing is asked for it;
 //! - a row turned off stops it;
-//! - a call for a person that names no space is unchanged: `missing_space`.
+//! - a routine that names no tenant reads the default space, even after a
+//!   tenant let X in; the granter never picks a tenant;
+//! - a call as itself that is not a routine's still may not name a space.
 //!
-//! A regression looks like a routine refused "this write path serves no
-//! door reads", a routine reaching a tenant that let nobody in, or a
-//! routine reading the granter's own space when it named none.
+//! A regression looks like a routine reaching a tenant that did not let it
+//! in, a routine with no tenant named reading a tenant, a null row read in
+//! the default space, or any call as itself naming a space.
 //!
 //! Needs the conformance cluster. Its own databases, prefixed `ordo_peerc_`
 //! and `ordo_peerg_`.
@@ -36,6 +37,7 @@
 include!("peer_support/harness.rs");
 include!("peer_support/list_granter.rs");
 
+use ordo_exec::peer_reads::{Fetch, PeerFetch};
 use ordo_exec::triggers::Run;
 use ordo_host::routines::{run_keys, RoutineRunner};
 use ordo_secevent::RecordedDecision;
@@ -53,7 +55,8 @@ grant note_viewer as itself {
 "#;
 
 /// The grantee's program, after the conformance fixture: the granter's
-/// table as an external, and 2 routines that read it.
+/// table as an external, a routine whose rows name their tenant at the
+/// granter, and 2 that name none.
 const READER: &str = r#"
 peer notes {
   std.journal.list
@@ -62,6 +65,12 @@ peer notes {
 external journals from notes.journal shared {
   id: text <- id
   title: text <- title
+}
+
+entity account {
+  tenant: text?
+  entry -> journals
+  title: text = ""
 }
 
 entity copied {
@@ -73,8 +82,13 @@ entity pin {
   title: text = ""
 }
 
-op addPin($note: id) =
-  set pin { note: $note }
+routine nameAccounts {
+  trigger every day 09:00Z
+  run:
+    account(title == "")[id, tenant, t: entry.title]
+    each -> peer notes at tenant
+      set account { id: id, title: t }
+}
 
 routine copyDaily {
   trigger every day 08:00Z
@@ -94,6 +108,9 @@ routine namePin {
 "#;
 
 const LIST: &str = "std.journal.list";
+
+/// A tenant that exists nowhere at the granter.
+const NOWHERE: &str = "spc_nowhere";
 
 /// The grantee: its routines' runner over its own database, its peer
 /// `notes` at the granter's door.
@@ -207,6 +224,26 @@ impl Reader {
         self.runner.run(&run, &self.pool, &active, &*self.now).await
     }
 
+    /// An account in `space` whose entry is the granter's journal `entry`,
+    /// at the tenant `tenant` (null for `None`).
+    fn account(&self, space: &str, id: &str, tenant: Option<&str>, entry: &str) {
+        let tenant = tenant.map_or("NULL".to_string(), |t| format!("'{t}'"));
+        self.pg
+            .exec(&format!(
+                "INSERT INTO account (\"$space\", id, tenant, entry, title) \
+                 VALUES ('{space}', '{id}', {tenant}, 'jour_{entry}', '')"
+            ))
+            .expect("an account");
+    }
+
+    /// Each account's title in `space`, `-` for none yet, by id.
+    fn accounts(&self, space: &str) -> Vec<String> {
+        self.titles(&format!(
+            "SELECT id || '=' || coalesce(nullif(title, ''), '-') FROM account \
+             WHERE \"$space\" = '{space}' ORDER BY id"
+        ))
+    }
+
     /// The titles copied in `space`.
     fn copied(&self, space: &str) -> Vec<String> {
         self.titles(&format!(
@@ -256,32 +293,49 @@ fn records(door: &IdentityAccess) -> Vec<(Option<RecordedDecision>, Option<Strin
         .collect()
 }
 
+/// The spaces the granter answered a call in since the last read.
+fn answered_in(g: &ListGranter) -> Vec<String> {
+    let mut seen = g.seen.lock().unwrap();
+    let out = seen.iter().map(|(_, space, _)| space.clone()).collect();
+    seen.clear();
+    out
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_clock_routine_reads_the_tenant_that_let_its_space_in_and_no_other() {
-    let ids = Ids::start("r_clock").await;
+async fn each_row_names_its_tenant_and_the_granter_decides_from_its_list() {
+    let ids = Ids::start("r_rows").await;
     let (ada, _) = ada_at_the_grantee(&ids, 81).await;
-    let g = granter("r_clock", &ids, &ada).await;
-    let reader = Reader::start("clock", &ids, &g).await;
+    let g = granter("r_rows", &ids, &ada).await;
+    let reader = Reader::start("rows", &ids, &g).await;
+    reader.account(X, "acc_a", Some(ACME), "acme1");
 
-    // No row: the routine does not reach acme, nor the granter's own space.
+    // Acme has not let X in yet: the granter's one answer, nothing written.
+    records(&g.door());
     let why = reader
-        .run("copyDaily", X, &[])
+        .run("nameAccounts", X, &[])
         .await
-        .expect_err("no tenant let X in");
-    assert!(why.contains("missing_space"), "{why}");
-    assert!(why.contains("calling space `spc_x`, and none has"), "{why}");
-    assert!(reader.copied(X).is_empty());
+        .expect_err("acme has not let X in");
+    assert!(why.contains("access_denied"), "{why}");
+    assert!(
+        why.contains("tenant `spc_acme` at peer `notes`, named by its row"),
+        "{why}"
+    );
+    assert!(
+        records(&g.door())
+            .contains(&(Some(RecordedDecision::GranteeNotLetIn), Some(X.to_string()))),
+        "recorded at the granter"
+    );
+    assert_eq!(reader.accounts(X), ["acc_a=-"]);
 
-    // Acme lets X in: the routine in X reads acme's rows, nobody signed in.
+    // Acme lets X in: the row reads acme's entry, nobody signed in.
     assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
     records(&g.door());
-    g.seen.lock().unwrap().clear();
+    answered_in(&g);
     reader
-        .run("copyDaily", X, &[])
+        .run("nameAccounts", X, &[])
         .await
         .expect("the run reads acme");
-    assert_eq!(reader.copied(X), ["acme entry"]);
-    // At the granter: the call ran in acme, as the grantee, from X.
+    assert_eq!(reader.accounts(X), ["acc_a=acme entry"]);
     let seen = g.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), (LIST, ACME));
@@ -296,124 +350,172 @@ async fn a_clock_routine_reads_the_tenant_that_let_its_space_in_and_no_other() {
         "{seen:?}"
     );
     assert_eq!(records(&g.door()), [(None, Some(X.to_string()))]);
+    answered_in(&g);
 
-    // A routine in Y does not reach acme.
+    // A row naming beta, which never let X in, and one naming a tenant
+    // that does not exist: the same answer each, nothing written.
+    for (id, tenant) in [("acc_b", BETA), ("acc_n", NOWHERE)] {
+        reader.account(X, id, Some(tenant), "beta1");
+        let why = reader
+            .run("nameAccounts", X, &[])
+            .await
+            .expect_err("not let in");
+        assert!(why.contains("access_denied"), "{why}");
+        assert!(
+            why.contains(&format!("tenant `{tenant}` at peer `notes`")),
+            "{why}"
+        );
+        reader
+            .pg
+            .exec(&format!("DELETE FROM account WHERE id = '{id}'"))
+            .expect("removed");
+    }
+    assert!(
+        records(&g.door())
+            .iter()
+            .filter(|(d, _)| d.is_some())
+            .all(|r| *r == (Some(RecordedDecision::GranteeNotLetIn), Some(X.to_string()))),
+        "beta and a tenant that does not exist are recorded alike"
+    );
+
+    // Beta lets X in too: 2 rows naming 2 tenants each read their own.
+    assert_eq!(g.ada_sets(BETA, X, true).await.0, StatusCode::OK);
+    reader
+        .pg
+        .exec("UPDATE account SET title = ''")
+        .expect("reset");
+    reader.account(X, "acc_b", Some(BETA), "beta1");
+    answered_in(&g);
+    reader
+        .run("nameAccounts", X, &[])
+        .await
+        .expect("both tenants answer");
+    assert_eq!(reader.accounts(X), ["acc_a=acme entry", "acc_b=beta entry"]);
+    let mut spaces = answered_in(&g);
+    spaces.sort();
+    assert_eq!(spaces, [ACME, BETA]);
+
+    // A row whose field is null is skipped: never read in the default
+    // space, and nothing is asked for it.
+    reader.account(X, "acc_z", None, "home1");
+    reader
+        .run("nameAccounts", X, &[])
+        .await
+        .expect("nothing to write is not a failure");
+    assert_eq!(
+        reader.accounts(X),
+        ["acc_a=acme entry", "acc_b=beta entry", "acc_z=-"]
+    );
+    assert!(
+        answered_in(&g).is_empty(),
+        "nothing was asked for the null row"
+    );
+
+    // Y never let in: its row naming acme is refused.
+    reader.account(Y, "acc_y", Some(ACME), "acme1");
     let why = reader
-        .run("copyDaily", Y, &[])
+        .run("nameAccounts", Y, &[])
         .await
         .expect_err("acme let in X, not Y");
-    assert!(why.contains("calling space `spc_y`, and none has"), "{why}");
-    assert!(reader.copied(Y).is_empty());
+    assert!(why.contains("calling space `spc_y`"), "{why}");
+    assert_eq!(reader.accounts(Y), ["acc_y=-"]);
 
-    // Beta lets X in too: refused by name, recorded.
-    assert_eq!(g.ada_sets(BETA, X, true).await.0, StatusCode::OK);
-    records(&g.door());
-    let why = reader
-        .run("copyDaily", X, &[])
-        .await
-        .expect_err("2 tenants let X in");
-    assert!(
-        why.contains("2 tenants here let in calling space `spc_x`"),
-        "{why}"
-    );
-    assert!(
-        records(&g.door()).contains(&(Some(RecordedDecision::GranteeLetInBySeveral), None)),
-        "recorded"
-    );
-    assert_eq!(reader.copied(X), ["acme entry"], "nothing more was copied");
-
-    // Beta's row turned off: acme again. Acme's turned off: nothing.
-    assert_eq!(g.ada_sets(BETA, X, false).await.0, StatusCode::OK);
-    reader.run("copyDaily", X, &[]).await.expect("acme again");
-    assert_eq!(reader.copied(X), ["acme entry", "acme entry"]);
+    // Acme's row turned off: refused again.
     assert_eq!(g.ada_sets(ACME, X, false).await.0, StatusCode::OK);
+    reader
+        .pg
+        .exec("UPDATE account SET title = '' WHERE id = 'acc_a'")
+        .expect("reset");
     let why = reader
-        .run("copyDaily", X, &[])
+        .run("nameAccounts", X, &[])
         .await
         .expect_err("the row is off");
-    assert!(why.contains("missing_space"), "{why}");
-    assert_eq!(reader.copied(X), ["acme entry", "acme entry"]);
+    assert!(why.contains("tenant `spc_acme`"), "{why}");
+    assert_eq!(
+        reader.accounts(X),
+        ["acc_a=-", "acc_b=beta entry", "acc_z=-"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_routine_reads_the_let_in_tenant_through_a_ref() {
-    let ids = Ids::start("r_change").await;
+async fn a_routine_that_names_no_tenant_reads_the_default_space() {
+    let ids = Ids::start("r_default").await;
     let (ada, _) = ada_at_the_grantee(&ids, 82).await;
-    let g = granter("r_change", &ids, &ada).await;
-    let reader = Reader::start("change", &ids, &g).await;
+    let g = granter("r_default", &ids, &ada).await;
+    let reader = Reader::start("default", &ids, &g).await;
+    // A tenant let X in: the granter still never picks it for a call that
+    // names none.
+    assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
+    answered_in(&g);
+
+    reader
+        .run("copyDaily", X, &[])
+        .await
+        .expect("the default space answers");
+    assert_eq!(reader.copied(X), ["home entry"]);
+    assert_eq!(answered_in(&g), [DEFAULT_SPACE]);
+
+    // Through a ref, woken by a change: the default space too.
     reader
         .pg
         .exec(&format!(
-            "INSERT INTO pin (\"$space\", id, note, title) VALUES ('{X}', 'pin_1', 'jour_acme1', '')"
+            "INSERT INTO pin (\"$space\", id, note, title) VALUES ('{X}', 'pin_1', 'jour_home1', '')"
         ))
         .expect("a pin");
-    let pins = format!("SELECT coalesce(nullif(title, ''), '-') FROM pin WHERE \"$space\" = '{X}'");
-
-    // No row: the ref reaches nothing at the granter, and nothing is
-    // written.
-    let why = reader
-        .run("namePin", X, &["pin_1"])
-        .await
-        .expect_err("no tenant let X in");
-    assert!(why.contains("missing_space"), "{why}");
-    assert_eq!(reader.titles(&pins), ["-"]);
-
-    assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
     reader
         .run("namePin", X, &["pin_1"])
         .await
-        .expect("the run reads acme through the ref");
-    assert_eq!(reader.titles(&pins), ["acme entry"]);
+        .expect("the run reads the default space through the ref");
+    assert_eq!(
+        reader.titles(&format!("SELECT title FROM pin WHERE \"$space\" = '{X}'")),
+        ["home entry"]
+    );
+    assert_eq!(answered_in(&g), [DEFAULT_SPACE]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_that_names_no_space_is_unchanged_for_a_person_and_with_no_row() {
-    let ids = Ids::start("r_person").await;
-    let (ada, ada_token) = ada_at_the_grantee(&ids, 83).await;
-    let g = granter("r_person", &ids, &ada).await;
-    let client = grantee_client(&ids, &g, DEFAULT_SPACE);
-    let mut granter = client.granter("notes").unwrap();
-    granter.space = String::new();
-
-    // As itself from Y, which no tenant let in: `missing_space`, as before.
-    let token = client
-        .token_from(&granter.handle, Acting::AsItself, &[], Y)
-        .await
-        .unwrap();
-    let e = client
-        .call_with(&granter, &token, LIST, Method::Read, &json!({}))
-        .await
-        .expect_err("names no space");
-    assert!(e.to_string().contains("missing_space"), "{e}");
-
-    // For a person, from X, which acme let in: unchanged, `missing_space`.
+async fn only_a_routines_row_names_a_space_for_a_call_as_itself() {
+    let ids = Ids::start("r_only").await;
+    let (ada, _) = ada_at_the_grantee(&ids, 83).await;
+    let g = granter("r_only", &ids, &ada).await;
+    let reader = Reader::start("only", &ids, &g).await;
     assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
-    let token = client
-        .token_from(
-            &granter.handle,
-            Acting::OnBehalf {
-                id_token: &ada_token,
-            },
-            &[],
-            X,
-        )
-        .await
-        .unwrap();
-    let e = client
-        .call_with(&granter, &token, LIST, Method::Read, &json!({}))
-        .await
-        .expect_err("a person's call names its space");
-    assert!(e.to_string().contains("missing_space"), "{e}");
+    let reads = reader
+        .runner
+        .spaces
+        .deployment()
+        .peer_reads()
+        .expect("the grantee reads peers")
+        .clone();
+    let fetch = |routine: bool| Fetch {
+        peer: "notes".into(),
+        op: LIST.into(),
+        conds: Vec::new(),
+        pick: vec!["id".into(), "title".into()],
+        sort: Vec::new(),
+        limit: None,
+        whole: true,
+        space: Some(ACME.into()),
+        from_space: X.into(),
+        routine,
+    };
 
-    // As itself from X: acme's rows.
-    let token = client
-        .token_from(&granter.handle, Acting::AsItself, &[], X)
+    // Not a routine's: a call as itself naming acme is refused here, and
+    // the granter is not asked.
+    answered_in(&g);
+    let e = reads
+        .fetch(&reader.pool, None, &[], &fetch(false))
         .await
-        .unwrap();
-    let v = client
-        .call_with(&granter, &token, LIST, Method::Read, &json!({}))
+        .expect_err("a call as itself names no space");
+    assert!(e.message.contains("nobody is signed in"), "{}", e.message);
+    assert!(answered_in(&g).is_empty());
+
+    // A routine's: the granter decides, and acme let X in.
+    let rows = reads
+        .fetch(&reader.pool, None, &[], &fetch(true))
         .await
-        .expect("acme answers");
-    assert_eq!(v["rows"][0]["title"], "acme entry", "{v}");
-    assert_eq!(v["rows"].as_array().unwrap().len(), 1, "{v}");
+        .expect("acme let X in");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "acme entry");
+    assert_eq!(answered_in(&g), [ACME]);
 }

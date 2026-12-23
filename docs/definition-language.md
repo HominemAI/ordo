@@ -2712,25 +2712,29 @@ and its tenant spaces, and every peer read is made in one of them (owner,
   (`invalid_param` on `$peerSpace`), before the public cache.
 - A delegated call (an agent acting for a person) names no space either.
   It reaches each peer's default space only.
-- A call made as this deployment itself, other than a routine's (below),
-  reaches only the default. Naming
+- A call made as this deployment itself reaches only the default, unless
+  it is a routine's `each` row that names its tenant (below). Naming
   another is refused here, before the granter is asked. The granter
   answers it in its own space, or in a tenant whose owner let this
   deployment's calling space in (`std.space.setGrantee`, above). The
   calling space is the space the call runs in here, never one the call
   names.
-- A routine's call names no space at all (owner, 2026-12-22, ask 8). It
-  is made as this deployment itself, with nobody in it, and carries the
-  space the routine runs in as its calling space. The granter's door
-  finds the tenant whose list lets that calling space in, and checks the
-  call there as if it had named it:
-  - exactly 1 such tenant: the call runs there;
-  - none: refused `missing_space`, as any call that names no space is. It
-    does not fall back to the granter's own space. This deployment adds
-    that no tenant let the calling space in, and the fix;
-  - more than 1: refused by name (`access_denied`), since the call does
-    not say which.
-  Neither file changes: the granter's file knows nothing of the routine.
+- A routine's call is made as this deployment itself, with nobody in it,
+  and carries the space the routine runs in as its calling space (owner,
+  2026-12-22, ask 8). Which tenant it reaches is an address, and the app
+  provides it, as a page provides `$peerSpace` (asks 9 and 10):
+  - `each -> peer <name> at <field>` names the field of each row that
+    holds the tenant's id at that peer. Each row's reads of the peer
+    through a ref are made in that tenant, sent as `$peerSpace` is;
+  - the granter decides, as for any call that names a tenant: that
+    tenant's list must let (this deployment, the calling space) in.
+    Otherwise its one answer, `access_denied`, the same for a tenant that
+    does not exist. The run fails and is retried as any failed run is;
+  - a row whose field is null is skipped, and the log says so. It is
+    never read in the default space;
+  - a routine that names none reads the default, as above. The granter
+    never picks a tenant for a call.
+  See "Routines, two tiers" for the form.
 - Who makes the call decides how it is made (owner, 2026-12-15, ask 5).
   A person's op calls for that person. A call with nobody signed in is
   made as this deployment itself. No line in the `peer` block changes
@@ -4018,10 +4022,33 @@ All illustrative syntax is **[lean]**: concepts are settled and the file format 
 > body or an `each` pipeline that reads an external from a `peer` is asked
 > of the granter while the run's write is open, outside its transaction.
 > The call is made as this deployment itself, with nobody in it, from the
-> tenant the run is in, and names no space at the granter. The granter
-> answers it in the tenant that let that calling space in ("Which space at
-> the granter", the routine bullet). With no such tenant the run fails and
-> is retried as any failed run is; the log names the fix.
+> tenant the run is in. It reads the peer's default space
+> (`ORDO_PEER_<NAME>_SPACE`), unless an `each` row names its tenant there:
+>
+> ```
+> routine nightlyUsage in billing {
+>   trigger every day 02:00Z
+>   run($today: date):
+>     accounts(productTenant is not null)[id, productTenant, total: meter.total]
+>     each -> peer product at productTenant
+>       set dailyUsage { account: id, day: $today, total: total }
+> }
+> ```
+>
+> - `peer <name> at <field>` follows `each ->`, once per peer. `<field>` is
+>   a field of the row, `text` (the type `std.person.tenants` answers a
+>   space id as). The file names a field, never a space id.
+> - `meter` is a ref to an external of `product`: each row's `meter.total`
+>   is read in the tenant its `productTenant` names. 2 rows may name 2
+>   tenants. A read of the peer's own rows as the pipeline's source has no
+>   row of this app's to say where, and is refused by name.
+> - A null field skips the row; the log says how many.
+> - Refused at compile (`invalid_routine`): a field the row does not
+>   carry, a field that is not `text`, a peer the file does not declare.
+> - A plain body has no row: the line there is refused, naming `each ->`.
+>   Its peer reads go to the default space.
+> - The granter decides whether that tenant let the calling space in
+>   ("Which space at the granter").
 
 **Tier 1: rules, written in `.ordo` itself.** Most routines are "query → per
 row → propose," which the language already expresses; one construct added:

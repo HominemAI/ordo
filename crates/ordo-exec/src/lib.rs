@@ -565,6 +565,18 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
     ) -> Result<(), ordo_conformance::write::WriteFail> {
+        self.serve_peers_at(q, space, &[])
+    }
+
+    /// [`Self::serve_peers`], with each row's reads of a peer in `at` made
+    /// in the tenant the row names there (`each -> peer <name> at
+    /// <field>`, owner 2026-12-22, ask 9).
+    fn serve_peers_at(
+        &self,
+        q: &mut ordo_sema::ir::Query,
+        space: &ordo_plan::Space,
+        at: &[peer_reads::RowSpace],
+    ) -> Result<(), ordo_conformance::write::WriteFail> {
         if !peer_reads::reads_a_door(q) {
             return Ok(());
         }
@@ -585,7 +597,8 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
                 fetch: &*peers.fetch,
                 chain: &peers.chain,
                 spaces: &peers.spaces,
-                let_in: peers.let_in,
+                routine: peers.routine,
+                at,
             },
             pool,
             peers.caller.as_deref(),

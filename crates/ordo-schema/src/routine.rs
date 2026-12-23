@@ -107,6 +107,32 @@ pub fn check(schema: &Schema, program: &Program) -> Result<(), SchemaError> {
                 ));
             }
         }
+        // `each -> peer <name> at <field>` names a peer the file declares.
+        // The field is checked against the row in `ordo_plan::each`.
+        for at in &r.peer_at {
+            if !program.peers.iter().any(|p| p.name.name == at.peer.name) {
+                let declared: Vec<String> = program
+                    .peers
+                    .iter()
+                    .map(|p| format!("`{}`", p.name.name))
+                    .collect();
+                return Err(refuse(
+                    "invalid_routine",
+                    at.peer.span,
+                    format!(
+                        "routine `{name}`: `peer {} at {}` names a peer this file does not \
+                         declare ({}). Fix: name a `peer` block of this file",
+                        at.peer.name,
+                        at.field.name,
+                        if declared.is_empty() {
+                            "it declares none".to_string()
+                        } else {
+                            format!("it declares {}", declared.join(", "))
+                        }
+                    ),
+                ));
+            }
+        }
         check_trigger(schema, r)?;
         check_params(r)?;
         check_body(schema, r)?;

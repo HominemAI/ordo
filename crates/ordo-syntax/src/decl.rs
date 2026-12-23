@@ -1146,11 +1146,33 @@ pub struct RoutineDecl {
     /// else. A statement's condition keeps the scope of the entity it
     /// writes (DL §4).
     pub each: Option<Pipeline>,
+    /// `each -> peer <name> at <field>`: for each row, the peer reads that
+    /// made it go to the tenant at that peer whose id the row's `<field>`
+    /// holds. Empty for a plain body, and for an `each` that names none:
+    /// its peer reads go to each peer's default space. See [`PeerAt`].
+    pub peer_at: Vec<PeerAt>,
     pub body: Vec<WriteStmt>,
     /// `notify <level> "<text>"`, between the trigger and `run`: after a run
     /// commits, the people who hold `<level>` on a row it wrote are told by
     /// email. See [`RoutineNotify`].
     pub notify: Option<RoutineNotify>,
+    pub span: Span,
+}
+
+/// `peer product at productTenant`, after an `each` routine's `->`
+/// (owner, 2026-12-22, `federation-service-calls-past-own-space` ask 9).
+///
+/// The routine's call is made as this deployment itself. Which tenant it
+/// reaches at the peer is an address the app provides, as a page provides
+/// `$peerSpace`: the file names the row's field that holds the id, never
+/// a space id. Whether the call is let in stays the granter's to decide.
+/// A row whose field is null is skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAt {
+    /// The `peer` block's name.
+    pub peer: Ident,
+    /// A field of the row the pipeline produced, as spelled there.
+    pub field: Ident,
     pub span: Span,
 }
 

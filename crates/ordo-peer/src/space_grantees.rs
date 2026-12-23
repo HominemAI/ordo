@@ -128,18 +128,6 @@ impl LetIn {
             .collect()
     }
 
-    /// The spaces whose rows that are on let `grantee`'s calling space
-    /// `from` in: where a call that names no space may be answered.
-    pub fn letting_in(&self, grantee: &str, from: &str) -> Vec<String> {
-        self.on
-            .read()
-            .expect("let-in set")
-            .iter()
-            .filter(|(_, g, f)| g == grantee && f == from)
-            .map(|(s, _, _)| s.clone())
-            .collect()
-    }
-
     /// Hold one row as written on this replica.
     fn put(&self, space: &str, grantee: &str, from: &str, on: bool) {
         let key = (space.to_string(), grantee.to_string(), from.to_string());

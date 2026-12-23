@@ -138,6 +138,7 @@ pub fn check_op(
         Provenance::Clock,
         Clock::CORPUS,
     )?;
+    row_spaces(r, &outputs)?;
     let names: Vec<String> = outputs.iter().map(|(n, _)| n.clone()).collect();
     let pl = r
         .each
@@ -202,6 +203,83 @@ pub fn check_op(
         body: OpBody::Write(body),
         span: r.span,
     })
+}
+
+/// One `each -> peer <name> at <field>` resolved against the row the
+/// pipeline produced (owner, 2026-12-22, ask 9): the peer, and the output
+/// whose value is the id of the tenant each row's peer reads are made in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowSpace {
+    /// The `peer` block's name.
+    pub peer: String,
+    /// The row's output that holds the tenant's id.
+    pub output: String,
+}
+
+/// `r`'s `peer <name> at <field>` lines against the row `outputs`, in
+/// output order with their types. The field must be a field of the row
+/// (`invalid_routine`, naming the row's fields) and `text`, the type a
+/// space id is answered as (`std.person.tenants` answers `space` as
+/// text). Whether the peer is declared is the schema's check
+/// (`ordo_schema::routine::check`).
+pub fn row_spaces(
+    r: &RoutineDecl,
+    outputs: &[(String, ScalarTy)],
+) -> Result<Vec<RowSpace>, SemaError> {
+    let Some(pl) = &r.each else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> = outputs.iter().map(|(n, _)| n.clone()).collect();
+    let scope = row_scope(pl, &names);
+    let mut out = Vec::new();
+    for at in &r.peer_at {
+        let Some(output) = scope.get(&at.field.name) else {
+            return Err(SemaError {
+                code: "invalid_routine",
+                message: format!(
+                    "routine `{}`: `peer {} at {}`: `{}` is not a field of the row. The \
+                     row's fields are {}. Fix: name the field that holds the tenant's id, \
+                     and list it in the pipeline's `[ … ]`",
+                    r.name.name,
+                    at.peer.name,
+                    at.field.name,
+                    at.field.name,
+                    names
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                span: at.field.span,
+            });
+        };
+        let ty = outputs
+            .iter()
+            .find(|(n, _)| n == output)
+            .map(|(_, t)| *t)
+            .expect("the scope names outputs only");
+        if ty != ScalarTy::Text {
+            return Err(SemaError {
+                code: "invalid_routine",
+                message: format!(
+                    "routine `{}`: `peer {} at {}`: `{}` is a `{}` field, and a tenant's id \
+                     is `text` (`std.person.tenants` answers it so). Fix: keep the id in a \
+                     `text` field",
+                    r.name.name,
+                    at.peer.name,
+                    at.field.name,
+                    at.field.name,
+                    ty.spelled()
+                ),
+                span: at.field.span,
+            });
+        }
+        out.push(RowSpace {
+            peer: at.peer.name.clone(),
+            output: output.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// The pipeline as a read op, for the read half of the registration gate:

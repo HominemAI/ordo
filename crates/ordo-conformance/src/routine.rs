@@ -128,11 +128,15 @@ impl Fixture {
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         self.resolve_blind(&mut q, &[])?;
+        // `each -> peer <name> at <field>`: the row's field is the tenant
+        // its reads of that peer are made in (owner, 2026-12-22, ask 9).
+        let at = ordo_plan::each::row_spaces(routine, &outputs)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
         // A read of a peer through its door is asked of the granter here,
         // as a guard's read inside a write is (`WriteDb::serve_peers`).
         // Before the run's own limit is set: that limit is this
         // deployment's, and is not sent to the granter as a `take`.
-        db.serve_peers(&mut q, &self.plan_space())?;
+        db.serve_peers_at(&mut q, &self.plan_space(), &at)?;
         // One more than the limit, so the run can tell "exactly the limit"
         // from "more matched".
         let fetch = each_max.saturating_add(1) as i64;
@@ -152,6 +156,24 @@ impl Fixture {
         self.open_host_values(&mut cells, &plan)?;
         let more = cells.len() > each_max;
         cells.truncate(each_max);
+        // A row that names no tenant at a peer it reads per row is skipped:
+        // it never falls back to the peer's default space.
+        let named: Vec<usize> = at
+            .iter()
+            .map(|a| {
+                outputs
+                    .iter()
+                    .position(|(n, _)| *n == a.output)
+                    .expect("row_spaces names outputs only")
+            })
+            .collect();
+        let before = cells.len();
+        cells.retain(|row| {
+            named
+                .iter()
+                .all(|&i| row.get(i).is_some_and(|v| v.is_some()))
+        });
+        let skipped = before - cells.len();
 
         let names: Vec<String> = outputs.iter().map(|(n, _)| n.clone()).collect();
         let scope = ordo_schema::routine::row_scope(pl, &names);
@@ -191,12 +213,16 @@ impl Fixture {
             log.close_batch();
         }
         out?;
-        Ok(json!({
+        let mut out = json!({
             "routine": routine.name.name,
             "rows": cells.len(),
             "more": more,
             "writes": writes,
-        }))
+        });
+        if !at.is_empty() {
+            out["skipped"] = json!(skipped);
+        }
+        Ok(out)
     }
 
     /// One row's writes. `None` when the bound left none of them.

@@ -843,13 +843,28 @@ impl Emitter {
                 opts.join(", "),
                 stmts.join(",\n    ")
             ),
-            Some(pipe) => format!(
-                "routine({}, {{ {} }}, {head} =>\n  each({}, [\n    {},\n  ]))",
-                ts::str_lit(&r.name.name),
-                opts.join(", "),
-                self.pipeline(pipe, "b")?,
-                stmts.join(",\n    ")
-            ),
+            Some(pipe) => {
+                // `each -> peer <name> at <field>`: the CDK's `peerAt`.
+                let at = if r.peer_at.is_empty() {
+                    String::new()
+                } else {
+                    let pairs: Vec<String> = r
+                        .peer_at
+                        .iter()
+                        .map(|a| {
+                            format!("{}: {}", ts::key(&a.peer.name), ts::str_lit(&a.field.name))
+                        })
+                        .collect();
+                    format!(", {{ peerAt: {{ {} }} }}", pairs.join(", "))
+                };
+                format!(
+                    "routine({}, {{ {} }}, {head} =>\n  each({}, [\n    {},\n  ]{at}))",
+                    ts::str_lit(&r.name.name),
+                    opts.join(", "),
+                    self.pipeline(pipe, "b")?,
+                    stmts.join(",\n    ")
+                )
+            }
         };
         if r.flags.unbounded {
             s.push_str("\n  .unbounded()");

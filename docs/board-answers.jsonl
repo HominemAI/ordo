@@ -2032,5 +2032,7 @@
 {"seq": 2034, "item": "federation-service-calls-past-own-space", "ask": 10, "at": "2026-12-23T05:36:52Z", "status": "open", "text": "what call would not submit a space in which it is to run? Did we not just go over this, did i misunderstand your ask or myaybe you my answer. B should be able to call against a tenant in A, in order to do so it needs to know the tenant, the routine would be able to get what any call is coming from via its app code, B holds space relations (is that correct)?", "source": "page", "read": true}
 {"seq": 2035, "item": "renames-a-guest-share-stops-working", "ask": 3, "at": "2026-12-23T05:37:39Z", "status": "open", "text": "explain conent op and its use cases.", "source": "page", "read": true}
 {"seq": 2036, "item": "federation-service-calls-past-own-space", "ask": 0, "at": "2026-12-22", "status": "decided", "text": "1. Okay confirmed", "source": "record", "read": true}
-{"seq": 2037, "item": "federation-service-calls-past-own-space", "ask": 9, "at": "2026-12-23T06:33:56Z", "status": "open", "text": "yes", "source": "page", "read": false}
-{"seq": 2038, "item": "federation-service-calls-past-own-space", "ask": 10, "at": "2026-12-23T06:34:04Z", "status": "open", "text": "yes", "source": "page", "read": false}
+{"seq": 2037, "item": "federation-service-calls-past-own-space", "ask": 9, "at": "2026-12-23T06:33:56Z", "status": "open", "text": "yes", "source": "page", "read": true}
+{"seq": 2038, "item": "federation-service-calls-past-own-space", "ask": 10, "at": "2026-12-23T06:34:04Z", "status": "open", "text": "yes", "source": "page", "read": true}
+{"seq": 2039, "item": "federation-service-calls-past-own-space", "ask": 9, "at": "2026-12-22", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2040, "item": "federation-service-calls-past-own-space", "ask": 10, "at": "2026-12-22", "status": "decided", "text": "yes", "source": "record", "read": true}

@@ -2,7 +2,7 @@
 
 Status: **plan, decided after 3 passes, 2026-12-11. Building since the
 owner's "now" (board `federation-service-calls-past-own-space` ask 7,
-2026-12-15): I1, I2, I3 and I6 built; I4 dropped (ask 5); I5, I7 and I8
+2026-12-15): I1, I2, I3, I5 and I6 built; I4 dropped (ask 5); I7 and I8
 not.** Parked
 work from board task `federation-build-5-choices-from-steps`, asks 24, 33
 and 34. Pass 2's review is not kept in the repo; its findings are folded in.
@@ -194,7 +194,7 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 | I2 | The granter's list: `$spacegrantees`, `std.space.setGrantee`, `std.space.grantees`, the `Membership` placement, the op as a grantable write, the 2 audit acts, rows deleted at erasure, off answers while paused. **Built** (branch `fed-grantee-list`), see below. | `peer_grantees.rs`, `exit_ops.rs`; planned in `peer_door.rs`: a non-owner refused; no grant line refused by name; the act for a person works at `Standard` and is refused at `High` | A row written for a person who is not owner; a reauth asked at the default level | M |
 | I3 | The door's check: the let-in set beside memberships, refreshed by `ordo.members`; the branch in `decide`; the erased check; `RecordedDecision::GranteeNotLetIn`; `from` on the allowed record; `callersOf`. **Built** (branch `fed-door-check`), see below. | `peer_door_check.rs`: own space unchanged; no row refused; X's row does not admit Y; off refuses on a second replica; no row and no such space answer alike | A call reaches a tenant with no row; the own space starts needing a row | M |
 | I4 (dropped) | ~~The `as itself` mark on a `peer` line.~~ Dropped (owner, 2026-12-15, ask 5): who makes the call decides it. A routine's call has no person and is the service call; a person's op calls for that person. The limit: a person's click cannot trigger a service read. | none | | |
-| I5 | The grantee's `std.peer.setGrantee`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
+| I5 | The grantee's `std.peer.setGrantee`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. **Built** (branch `fed-grantee-relay`), see below. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
 | I6 (built) | M1: the first call for a new person runs `on_sign_in`. | `peer_door.rs`: `on-signup` gives a tenant; `off` gives none; the hourly limit holds | A tenant made with self-serve `off`; 2 tenants for 1 person | S |
 | I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). Docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
 | I8 | The console's Grantees screen for a tenant: the list, on and off. | console tests | An owner cannot turn a row off | S |
@@ -224,6 +224,17 @@ About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
 - A change is announced on `ordo.members`. Nothing listens for it yet: the in-memory set is I3's, beside the memberships it is refreshed with.
 - Found on the way: `SwappableAccess`, the served door, did not pass `peer_chain` on, so a peer call's chain never reached the executor on a real server. It does now, with `peer_from`.
 - Tests: `ordo-host/tests/peer_grantees.rs` (`an_owner_lets_a_calling_space_in_turns_it_off_and_on_and_each_act_is_recorded`, `only_the_owner_writes_the_list_and_another_tenants_list_is_never_seen`, `no_reauth_is_asked_at_the_default_level_and_one_is_at_high`, `through_the_grantee_a_person_lets_in_only_the_space_they_call_from`, `on_a_paused_space_a_row_is_turned_off_and_none_is_let_in`); `exit_ops.rs` `deletion_needs_the_spaces_own_id_and_then_ends_the_space`; the unit tests in `space_grantees.rs`.
+
+**I5 as built.**
+
+- The op: `std.peer.setGrantee($peer, $space, $on)`, a write in `ordo-peer` `peer_uses.rs` (`SET_GRANTEE`), spec in `ordo-host/src/peer_ops.rs`. It runs in the space the person is in, so `platform_ops/dispatch.rs` `peer_set_grantee` takes it before the home-space check of `PeerOps::execute`.
+- The owner gate: `gates.rs` `owner_only` already lists every `peer_ops::OPS` name. No new check. A member who is not an owner, and a stranger, are refused at the door and the granter is never asked.
+- The call: `DoorReads::set_grantee` (`ordo-peer/src/peer_reads.rs`). It finds the person's id at the identity service with the same lookup a peer read uses (`subject_of`, split out of `subject`), mints a token for that person with `from` = the space the call runs in (`token_from`), and makes 1 `POST` of the granter's `std.space.setGrantee` through `PeerClient::call_with`, in `$space`. The body is the grantee (this deployment's handle), `from` and `on`. The granter checks both against the token, as I2 does.
+- Nothing is stored here. A granter's refusal is a `PeerClientError::GranterRefused`, turned into the door's answer by `to_exec_error`, the one edge. No second error type.
+- The placement: `("std.peer", "setGrantee")` is `Membership` in `security_level.rs`, beside the granter's `setGrantee`. Unplaced, `std.peer.*` is `Deploying`, which asks at `High` too; the placement names the op for what it is.
+- The SDK: `std.peer.setGrantee` in the platform op table of `clients/ordo-react/src/platform.ts`, beside `std.space.share`. The app names it with `withPlatformOps` and calls it with `useCommit`.
+- Tests: `ordo-host/tests/peer_set_grantee.rs`, 2 deployments over a real identity service (`the_owners_call_writes_the_row_at_the_granter_and_turns_it_off`, `a_member_who_is_not_owner_and_a_stranger_are_refused_and_write_nothing`, `the_granters_refusal_comes_back_and_nothing_is_stored`); `ordo-react` `platform.test.ts` `the grantee op`.
+- Not decided here: whether `$peer` must be a peer the program declares. It is read from the deployment's settings (`ORDO_PEER_<NAME>_URL`), as the key ops are.
 
 **I3 as built.**
 

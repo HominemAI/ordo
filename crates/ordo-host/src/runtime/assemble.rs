@@ -2477,13 +2477,16 @@ async fn wire_peer_ops(
                 // A tenant in a database of its own reads through the
                 // door too; its people's sign-in links are in the
                 // deployment's own database (step G7).
-                deployment.set_peer_reads(Arc::new(
+                let reads = Arc::new(
                     crate::peer_reads::DoorReads::new(
                         client.clone(),
                         Arc::new(|k: &str| std::env::var(k).ok()),
                     )
                     .with_directory(peer_ops.pool.clone()),
-                ));
+                );
+                // The same reads make a person's `std.peer.setGrantee` call.
+                let _ = peer_ops.reads.set(reads.clone());
+                deployment.set_peer_reads(reads);
                 // Step G10: the same client follows each granter's grant.
                 return Some(crate::peer_watch::PeerWatch::new(
                     client,

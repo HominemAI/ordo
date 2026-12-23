@@ -2724,6 +2724,16 @@ and its tenant spaces, and every peer read is made in one of them (owner,
   that. So a person's click never makes a call as this deployment, and
   cannot read a tenant there that let this deployment in but gave the
   person no seat.
+- Letting in from the grantee: `std.peer.setGrantee($peer, $space, $on)`,
+  called in space X by a signed-in owner of X, makes 1 call to the
+  granter's `std.space.setGrantee` for that person, in the granter's space
+  `$space`. The granter fills the grantee and calling space from the token
+  and checks the person owns `$space`. This deployment stores nothing.
+  The granter's refusal is the answer, with what a caller can do. A
+  member of X who is not an owner is refused here, and the granter is not
+  asked. It asks a reauth at security level `High` only, as the granter's
+  op does. In the SDK, name it with `withPlatformOps(iface,
+  'std.peer.setGrantee')` and call it with `useCommit`.
 - A backend function's call carries it to every op the function calls as
   the caller (`ctx.op`).
 - Checked here:

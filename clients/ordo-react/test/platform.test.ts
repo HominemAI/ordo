@@ -474,3 +474,20 @@ describe('the membership ops', () => {
     expect(i.op('std.space.admit')?.params.map((p) => p.name)).toEqual(['principal', 'role', 'display']);
   });
 });
+
+describe('the grantee op', () => {
+  it('lets a space in to a space at another deployment, as a POST', async () => {
+    const row = { grantee: 'viewer', from: 'spc_x', on: true, by: 'mem_1', at: 1, outcome: 'let in' };
+    const door = new MockDoor().program({ body: { rows: [row] } });
+    const i = withPlatformOps(iface(), 'std.peer.setGrantee');
+    expect(i.op('std.peer.setGrantee')?.params.map((p) => p.name)).toEqual(['peer', 'space', 'on']);
+    const m = await mount(() => useCommit('std.peer.setGrantee'), { client: client(door, { iface: i }) });
+    mounted = m;
+    await act(async () => {
+      await m.result.current.commit({ peer: 'notes', space: 'spc_acme', on: true });
+    });
+    expect(m.result.current.state.status).toBe('committed');
+    expect(door.last.method).toBe('POST');
+    expect(door.last.url).toContain('/op/std.peer.setGrantee');
+  });
+});

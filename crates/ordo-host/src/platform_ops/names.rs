@@ -8,7 +8,7 @@ pub const RESERVED_PREFIXES: [&str; 3] = ["std.space.", "std.person.", "std.depl
 
 /// Every platform op whose name is outside [`RESERVED_PREFIXES`]. A test
 /// holds this list equal to the catalogue's names outside those prefixes.
-pub const UNPREFIXED: [&str; 17] = [
+pub const UNPREFIXED: [&str; 18] = [
     crate::consent::REVIEW,
     crate::consent::APPROVE,
     crate::consent::DECLINE,
@@ -26,6 +26,7 @@ pub const UNPREFIXED: [&str; 17] = [
     ordo_peer::peer_uses::REGISTER_KEY,
     ordo_peer::peer_uses::ROTATE_KEY,
     ordo_peer::peer_uses::KEY_STATUS,
+    ordo_peer::peer_uses::SET_GRANTEE,
 ];
 
 /// Is `op` under a reserved prefix, or one of the platform ops outside

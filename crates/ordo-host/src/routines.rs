@@ -736,7 +736,7 @@ impl Tenants {
 
 /// The listener key and the clock key a routine's runs carry, so the
 /// handler can find the routine a run is for.
-fn run_keys(r: &RoutineDecl, domain: &str, version: &str) -> String {
+pub fn run_keys(r: &RoutineDecl, domain: &str, version: &str) -> String {
     match &r.trigger {
         RoutineTrigger::Clock(schedule) => ClockRoutine {
             routine: r.name.name.clone(),
@@ -1250,180 +1250,193 @@ pub async fn tell(
     }
 }
 
+impl RoutineRunner {
+    /// One run of a routine in its tenant: what the supervisor's worker
+    /// does with each run it takes ([`RunHandler::handle`]). `active` is
+    /// the version the door serves; `pool` is the deployment's database,
+    /// where skips are recorded and notices queued.
+    pub async fn run(
+        &self,
+        run: &Run,
+        pool: &Pool,
+        active: &str,
+        clock: &(dyn Fn() -> u64 + Send + Sync),
+    ) -> Result<(), String> {
+        // **The tenant's own version** (`plan-versions.md` §1.10): the
+        // run executes under the version its tenant is pinned to, and
+        // runs a routine only that version declares the same way. The
+        // listener key was made with the active version's name, so the
+        // pinned version's routines are keyed with it too.
+        // A run queued before its tenant was deleted is dropped, not
+        // retried: there is nothing left for it to run in (PR 59
+        // finding).
+        let keys = self.spaces.deployment().current().exec.keys.clone();
+        if crate::custody_gone(keys.as_ref(), &run.space.0) {
+            eprintln!(
+                "routine run {} in {}: the tenant was deleted; recorded and not run",
+                run.run_key, run.space.0
+            );
+            record_skip(pool, run, &run.listener, SKIP_DELETED, clock())
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let bound = self
+            .spaces
+            .resolve(&run.space.0)
+            .await
+            .map_err(|e| format!("tenant {}: {e}", run.space.0))?;
+        let live = bound.live.clone();
+        let schema = &live.fixture.schema;
+        let domain = schema.domain.clone().unwrap_or_default();
+        let found = schema
+            .routines
+            .iter()
+            .find(|r| {
+                run_keys(r, &domain, active) == run.listener
+                    || run_keys(r, &domain, &live.version) == run.listener
+            })
+            .cloned();
+        let now = clock();
+        let Some(routine) = found else {
+            eprintln!(
+                "routine run {} in {}: the tenant's version {} declares no routine for \
+                 `{}`; recorded and not run",
+                run.run_key, run.space.0, live.version, run.listener
+            );
+            record_skip(pool, run, &run.listener, SKIP_UNDECLARED, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        };
+        let name = routine.name.name.clone();
+        if self.spaces.paused_record(&run.space.0).is_some() && !routine.flags.nopause {
+            eprintln!(
+                "routine {name}: skipped in tenant {}: the tenant is paused (run {})",
+                run.space.0, run.run_key
+            );
+            record_skip(pool, run, &name, SKIP_PAUSED, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let fixture = bound.view.fixture.clone();
+        let actor = format!("{name}@{}", live.version);
+        let woken = match &routine.trigger {
+            RoutineTrigger::Change { pattern, .. } if !routine.flags.unguarded => {
+                match &pattern.entity {
+                    ordo_syntax::Pos::Named(e) => Some(e.clone()),
+                    // `ordo check` refuses a wildcard entity; a run for
+                    // one can reach nothing.
+                    ordo_syntax::Pos::Any => Some(String::new()),
+                }
+            }
+            _ => None,
+        };
+        let ids = run.ids.clone();
+        let each_max = self.each_max;
+        let more = Arc::new(Mutex::new(None::<u64>));
+        let seen = more.clone();
+        // `notify`: who holds the level on the rows this run wrote. Read
+        // in the run's own transaction, mailed once it commits.
+        let notify = routine.notify.clone();
+        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let telling = told.clone();
+        let work = move |db: &dyn ordo_conformance::write::WriteDb,
+                         log: &mut ordo_conformance::WriteLog| {
+            let rows = match &woken {
+                None => None,
+                Some(entity) => {
+                    let wanted = ordo_schema::routine::touched_entities(&fixture.schema, &routine);
+                    Some(triggers::reachable(db, &fixture.schema, entity, &ids, &wanted)?.0)
+                }
+            };
+            let out = fixture.run_routine_on(db, log, &routine, &actor, &rows, now, each_max)?;
+            // An `each` run that stopped at the limit says so, once it
+            // has committed.
+            if out.get("more").and_then(|m| m.as_bool()) == Some(true) {
+                *seen.lock().expect("more is not poisoned") =
+                    out.get("rows").and_then(|n| n.as_u64());
+            }
+            let Some(group) = log.pending() else {
+                return Err(ordo_conformance::write::WriteFail::from(NOTHING_CHANGED));
+            };
+            if let Some(n) = &routine.notify {
+                let mut written: Vec<(String, Vec<String>)> = Vec::new();
+                for c in &group.commands {
+                    if c.kind == ordo_commandlog::CommandKind::Delete {
+                        continue;
+                    }
+                    match written.iter_mut().find(|(e, _)| *e == c.entity) {
+                        Some((_, ids)) => ids.push(c.row_id.clone()),
+                        None => written.push((c.entity.clone(), vec![c.row_id.clone()])),
+                    }
+                }
+                let mut who: Vec<String> = Vec::new();
+                for (entity, ids) in &written {
+                    for p in holders(db, &fixture.schema, entity, ids, &n.level.name)? {
+                        if !who.contains(&p) {
+                            who.push(p);
+                        }
+                    }
+                }
+                // An attempt that is tried again starts from nothing.
+                *telling.lock().expect("told is not poisoned") = who;
+            }
+            Ok(out)
+        };
+        // A read of a peer is served with no person, as this deployment
+        // itself, from the tenant the run is in; the granter finds the
+        // tenant that let it in (owner, 2026-12-22, ask 8).
+        let peers = self
+            .spaces
+            .deployment()
+            .peer_reads()
+            .map(|f| ordo_exec::peer_reads::PeerWrite::routine(f.clone()));
+        match bound
+            .view
+            .exec
+            .platform_write_served(bound.log.clone(), peers, work)
+            .await
+        {
+            Ok(_) => {
+                // After the commit, so a run that rolled back tells
+                // nobody. A committed run is not run again (its run is
+                // finished, and a body that marks its rows no longer
+                // matches them), so a notice is queued at most once. A
+                // crash between the commit and the queue loses it.
+                let who = std::mem::take(&mut *told.lock().expect("told is not poisoned"));
+                if let Some(n) = notify.as_ref().filter(|_| !who.is_empty()) {
+                    tell(pool, self.mail, &name, &run.space.0, &who, &n.text, clock()).await;
+                }
+            }
+            Err(ordo_exec::ExecFail::Compile(m)) if m == NOTHING_CHANGED => {}
+            Err(e) => {
+                // The tenant's pin moved under this node: read it again,
+                // so the retry runs under the version it names now.
+                if matches!(e.pool_error(), Some(ordo_exec::PoolError::PinMoved { .. })) {
+                    self.spaces.reload_pin(&run.space.0).await;
+                }
+                return Err(format!("routine {name} in {}: {e}", run.space.0));
+            }
+        }
+        if let Some(n) = *more.lock().expect("more is not poisoned") {
+            eprintln!(
+                "routine {name}: handled {n} rows in tenant {} and more matched; the \
+                 limit is {each_max} a run ({}). The next run reads again",
+                run.space.0,
+                ordo_plan::each::EACH_MAX_ROWS_ENV
+            );
+        }
+        Ok(())
+    }
+}
+
 impl RunHandler for RoutineRunner {
     fn handle<'a>(&'a self, run: &'a Run, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            // **The tenant's own version** (`plan-versions.md` §1.10): the
-            // run executes under the version its tenant is pinned to, and
-            // runs a routine only that version declares the same way. The
-            // listener key was made with the active version's name, so the
-            // pinned version's routines are keyed with it too.
-            // A run queued before its tenant was deleted is dropped, not
-            // retried: there is nothing left for it to run in (PR 59
-            // finding).
-            let keys = self.spaces.deployment().current().exec.keys.clone();
-            if crate::custody_gone(keys.as_ref(), &run.space.0) {
-                eprintln!(
-                    "routine run {} in {}: the tenant was deleted; recorded and not run",
-                    run.run_key, run.space.0
-                );
-                record_skip(&ctx.pool, run, &run.listener, SKIP_DELETED, ctx.now())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
-            }
-            let bound = self
-                .spaces
-                .resolve(&run.space.0)
-                .await
-                .map_err(|e| format!("tenant {}: {e}", run.space.0))?;
-            let live = bound.live.clone();
             let active = ctx.deployment.current().version.clone();
-            let schema = &live.fixture.schema;
-            let domain = schema.domain.clone().unwrap_or_default();
-            let found = schema
-                .routines
-                .iter()
-                .find(|r| {
-                    run_keys(r, &domain, &active) == run.listener
-                        || run_keys(r, &domain, &live.version) == run.listener
-                })
-                .cloned();
-            let now = ctx.now();
-            let Some(routine) = found else {
-                eprintln!(
-                    "routine run {} in {}: the tenant's version {} declares no routine for \
-                     `{}`; recorded and not run",
-                    run.run_key, run.space.0, live.version, run.listener
-                );
-                record_skip(&ctx.pool, run, &run.listener, SKIP_UNDECLARED, now)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
-            };
-            let name = routine.name.name.clone();
-            if self.spaces.paused_record(&run.space.0).is_some() && !routine.flags.nopause {
-                eprintln!(
-                    "routine {name}: skipped in tenant {}: the tenant is paused (run {})",
-                    run.space.0, run.run_key
-                );
-                record_skip(&ctx.pool, run, &name, SKIP_PAUSED, now)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
-            }
-            let fixture = bound.view.fixture.clone();
-            let actor = format!("{name}@{}", live.version);
-            let woken = match &routine.trigger {
-                RoutineTrigger::Change { pattern, .. } if !routine.flags.unguarded => {
-                    match &pattern.entity {
-                        ordo_syntax::Pos::Named(e) => Some(e.clone()),
-                        // `ordo check` refuses a wildcard entity; a run for
-                        // one can reach nothing.
-                        ordo_syntax::Pos::Any => Some(String::new()),
-                    }
-                }
-                _ => None,
-            };
-            let ids = run.ids.clone();
-            let each_max = self.each_max;
-            let more = Arc::new(Mutex::new(None::<u64>));
-            let seen = more.clone();
-            // `notify`: who holds the level on the rows this run wrote. Read
-            // in the run's own transaction, mailed once it commits.
-            let notify = routine.notify.clone();
-            let told = Arc::new(Mutex::new(Vec::<String>::new()));
-            let telling = told.clone();
-            let work = move |db: &dyn ordo_conformance::write::WriteDb,
-                             log: &mut ordo_conformance::WriteLog| {
-                let rows = match &woken {
-                    None => None,
-                    Some(entity) => {
-                        let wanted =
-                            ordo_schema::routine::touched_entities(&fixture.schema, &routine);
-                        Some(triggers::reachable(db, &fixture.schema, entity, &ids, &wanted)?.0)
-                    }
-                };
-                let out =
-                    fixture.run_routine_on(db, log, &routine, &actor, &rows, now, each_max)?;
-                // An `each` run that stopped at the limit says so, once it
-                // has committed.
-                if out.get("more").and_then(|m| m.as_bool()) == Some(true) {
-                    *seen.lock().expect("more is not poisoned") =
-                        out.get("rows").and_then(|n| n.as_u64());
-                }
-                let Some(group) = log.pending() else {
-                    return Err(ordo_conformance::write::WriteFail::from(NOTHING_CHANGED));
-                };
-                if let Some(n) = &routine.notify {
-                    let mut written: Vec<(String, Vec<String>)> = Vec::new();
-                    for c in &group.commands {
-                        if c.kind == ordo_commandlog::CommandKind::Delete {
-                            continue;
-                        }
-                        match written.iter_mut().find(|(e, _)| *e == c.entity) {
-                            Some((_, ids)) => ids.push(c.row_id.clone()),
-                            None => written.push((c.entity.clone(), vec![c.row_id.clone()])),
-                        }
-                    }
-                    let mut who: Vec<String> = Vec::new();
-                    for (entity, ids) in &written {
-                        for p in holders(db, &fixture.schema, entity, ids, &n.level.name)? {
-                            if !who.contains(&p) {
-                                who.push(p);
-                            }
-                        }
-                    }
-                    // An attempt that is tried again starts from nothing.
-                    *telling.lock().expect("told is not poisoned") = who;
-                }
-                Ok(out)
-            };
-            match bound
-                .view
-                .exec
-                .platform_write(bound.log.clone(), work)
-                .await
-            {
-                Ok(_) => {
-                    // After the commit, so a run that rolled back tells
-                    // nobody. A committed run is not run again (its run is
-                    // finished, and a body that marks its rows no longer
-                    // matches them), so a notice is queued at most once. A
-                    // crash between the commit and the queue loses it.
-                    let who = std::mem::take(&mut *told.lock().expect("told is not poisoned"));
-                    if let Some(n) = notify.as_ref().filter(|_| !who.is_empty()) {
-                        tell(
-                            &ctx.pool,
-                            self.mail,
-                            &name,
-                            &run.space.0,
-                            &who,
-                            &n.text,
-                            ctx.now(),
-                        )
-                        .await;
-                    }
-                }
-                Err(ordo_exec::ExecFail::Compile(m)) if m == NOTHING_CHANGED => {}
-                Err(e) => {
-                    // The tenant's pin moved under this node: read it again,
-                    // so the retry runs under the version it names now.
-                    if matches!(e.pool_error(), Some(ordo_exec::PoolError::PinMoved { .. })) {
-                        self.spaces.reload_pin(&run.space.0).await;
-                    }
-                    return Err(format!("routine {name} in {}: {e}", run.space.0));
-                }
-            }
-            if let Some(n) = *more.lock().expect("more is not poisoned") {
-                eprintln!(
-                    "routine {name}: handled {n} rows in tenant {} and more matched; the \
-                     limit is {each_max} a run ({}). The next run reads again",
-                    run.space.0,
-                    ordo_plan::each::EACH_MAX_ROWS_ENV
-                );
-            }
-            Ok(())
+            self.run(run, &ctx.pool, &active, &|| ctx.now()).await
         })
     }
 }

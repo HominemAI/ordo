@@ -516,7 +516,9 @@ pub struct Granter {
     /// The granter's handle at the identity service.
     pub handle: String,
     /// The space a call is made in: the default, `ORDO_PEER_<NAME>_SPACE`,
-    /// until a read for a person sets the one the app named.
+    /// until a read for a person sets the one the app named. Empty for a
+    /// routine's call, which names none: the granter's door finds the
+    /// tenant that let its calling space in (owner, 2026-12-22, ask 8).
     pub space: String,
     url: ServiceUrl,
 }
@@ -1163,10 +1165,11 @@ impl PeerClient {
                 r
             }
         };
-        let request = request
-            .bearer(token)
-            .space(&granter.space)
-            .timeout(limits.timeout);
+        let request = request.bearer(token).timeout(limits.timeout);
+        let request = match granter.space.as_str() {
+            "" => request,
+            space => request.space(space),
+        };
         door_client(&granter.url, &limits)
             .send(request)
             .await

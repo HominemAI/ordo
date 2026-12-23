@@ -468,6 +468,10 @@ impl AccessChecker for SwappableAccess {
         self.current().peer_from(token)
     }
 
+    fn unnamed_space(&self, token: &str) -> ordo_api::UnnamedSpace {
+        self.current().unnamed_space(token)
+    }
+
     /// A tenant still being set up answers its own person `tenant_not_ready`
     /// (owner, 2026-10-21). Anyone else, a share grant and a delegation
     /// included, keeps the door's uniform denial.

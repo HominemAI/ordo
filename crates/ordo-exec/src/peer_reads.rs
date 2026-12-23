@@ -76,6 +76,9 @@ pub struct Fetch {
     /// own ([`crate::Executor::space`]), never from the request. Sent to
     /// the identity service for the token's `from` claim.
     pub from_space: String,
+    /// A routine's call ([`Peers::let_in`]): it names no space at the
+    /// granter, which answers it in the tenant that let `from_space` in.
+    pub let_in: bool,
 }
 
 impl Fetch {
@@ -164,6 +167,11 @@ pub struct Peers<'a> {
     /// The space at each peer the call named (`$peerSpace`), by nickname.
     /// A peer it names none for is read in its default space.
     pub spaces: &'a PeerSpaces,
+    /// A routine's run (owner, 2026-12-22, ask 8): made with no person, as
+    /// this deployment itself, from the space the routine runs in. It names
+    /// no space at the granter: the granter's door finds the tenant whose
+    /// list lets that calling space in. `false` for every other call.
+    pub let_in: bool,
 }
 
 /// The space at each peer one call named, by the `peer` block's nickname.
@@ -183,6 +191,23 @@ pub struct PeerWrite {
     pub chain: Vec<String>,
     /// The space at each peer the write's call named ([`Peers::spaces`]).
     pub spaces: PeerSpaces,
+    /// A routine's run ([`Peers::let_in`]).
+    pub let_in: bool,
+}
+
+impl PeerWrite {
+    /// What a routine's run serves its peer reads with: no person, no
+    /// chain (a routine starts here), no space named, and the granter
+    /// finds the tenant from the calling space ([`Peers::let_in`]).
+    pub fn routine(fetch: Arc<dyn PeerFetch>) -> PeerWrite {
+        PeerWrite {
+            fetch,
+            caller: None,
+            chain: Vec::new(),
+            spaces: PeerSpaces::new(),
+            let_in: true,
+        }
+    }
 }
 
 /// How a read is paged, so a probe reads the same rows.
@@ -283,7 +308,7 @@ where
             served.insert(s.alias.clone(), Vec::new());
             continue;
         }
-        let mut f = base_fetch(s, peers.spaces, from);
+        let mut f = base_fetch(s, peers, from);
         if s.place == Place::Root && !root_whole {
             if let Some((sort, limit)) = window.clone() {
                 f.sort = sort;
@@ -356,7 +381,7 @@ where
             let mut got = Vec::new();
             let size = peers.fetch.batch_keys().max(1);
             for chunk in keys.chunks(size) {
-                let mut f = base_fetch(s, peers.spaces, from);
+                let mut f = base_fetch(s, peers, from);
                 f.conds.push(json!({
                     "field": s.read.key_column,
                     "op": "in",
@@ -851,7 +876,7 @@ fn set_served(
 
 /// The fetch every place starts from: the conditions the granter can be
 /// sent, and the fields this read maps.
-fn base_fetch(s: &Site, spaces: &PeerSpaces, from: &str) -> Fetch {
+fn base_fetch(s: &Site, peers: Peers<'_>, from: &str) -> Fetch {
     let r = &s.read;
     let mut pick = vec![r.key_column.clone()];
     for c in &r.columns {
@@ -876,8 +901,9 @@ fn base_fetch(s: &Site, spaces: &PeerSpaces, from: &str) -> Fetch {
         sort: Vec::new(),
         limit: None,
         whole: true,
-        space: spaces.get(r.peer_name()).cloned(),
+        space: peers.spaces.get(r.peer_name()).cloned(),
         from_space: from.to_string(),
+        let_in: peers.let_in,
     }
 }
 
@@ -1169,6 +1195,7 @@ mod tests {
             whole: false,
             space: None,
             from_space: "spc_here".into(),
+            let_in: false,
         };
         let r = f.refine();
         assert_eq!(r["limit"], 10);

@@ -140,6 +140,20 @@ pub fn not_let_in(grantee: &str, op: &str, from: &str, subject: Subject) -> Peer
     }
 }
 
+/// A call that names no space, from a calling space several tenants let
+/// in: refused by name, since the call does not say which it means. The
+/// strict choice, made for the owner's ruling of 2026-12-22 (ask 8), which
+/// did not settle this case; the one place it is decided. Picking one
+/// instead is a change to this body alone.
+fn several_let_in(grantee: &str, from: &str, spaces: Vec<String>) -> ordo_api::UnnamedSpace {
+    ordo_api::UnnamedSpace::Refused(format!(
+        "grantee `{grantee}`: this call names no space, and {} tenants here let in calling \
+         space `{from}`, so the door cannot tell which one it is for. Fix: an owner of each \
+         tenant but one turns the row for `{from}` off (std.space.setGrantee)",
+        spaces.len()
+    ))
+}
+
 /// Why a person could not be resolved.
 enum PersonRefusal {
     Named(String),
@@ -826,6 +840,33 @@ impl PeerDoor {
         match self.remembered(token, (self.now)()) {
             Some(Admission::Caller { claims, .. }) => claims.from,
             _ => None,
+        }
+    }
+
+    /// The space a call that names none is answered in (owner, 2026-12-22,
+    /// `federation-service-calls-past-own-space` ask 8): a grantee's call
+    /// as itself, a routine's, goes to the tenant whose list lets its
+    /// calling space in. Read from the set held on this replica, never the
+    /// database. A call for a person, a token with no `from`, and a calling
+    /// space no tenant let in get [`ordo_api::UnnamedSpace::None`]: the
+    /// call is refused `missing_space`, as before. The space found is then
+    /// checked by [`Self::decide`] as if the call had named it.
+    pub fn unnamed_space(&self, token: &str) -> ordo_api::UnnamedSpace {
+        let Some(Admission::Caller { claims, .. }) = self.remembered(token, (self.now)()) else {
+            return ordo_api::UnnamedSpace::None;
+        };
+        let Some(from) = claims
+            .from
+            .as_deref()
+            .filter(|_| claims.kind == PeerKind::AsItself)
+        else {
+            return ordo_api::UnnamedSpace::None;
+        };
+        let mut spaces = self.let_in.letting_in(&claims.grantee, from);
+        match spaces.len() {
+            0 => ordo_api::UnnamedSpace::None,
+            1 => ordo_api::UnnamedSpace::One(spaces.remove(0)),
+            _ => several_let_in(&claims.grantee, from, spaces),
         }
     }
 

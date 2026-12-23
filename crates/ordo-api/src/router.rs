@@ -47,7 +47,7 @@ use crate::registry::RegistryHandle;
 use crate::spec::{
     AccessChecker, AccessDecision, DoorRefusal, ExecOutcome, ExecResult, InvalidationBus,
     OpExecutor, OpKind, OpSpec, PublicMode, QuotaDecision, QuotaGate, ReplayLease, TokenGate,
-    ANONYMOUS,
+    UnnamedSpace, ANONYMOUS,
 };
 
 /// How often a live stream sends a heartbeat comment, in seconds. A client
@@ -1509,8 +1509,26 @@ fn gate(
             DoorRefusal::TokenMissing,
         ));
     }
-    let space = match anonymous_home {
-        Some(home) if unnamed => home,
+    // Another deployment's call as itself that names no space, a
+    // routine's: the tenant that let its calling space in (owner,
+    // 2026-12-22, ask 8). It is then checked there as if it named it.
+    let found = match bearer(headers) {
+        Some(t) if unnamed && anonymous_home.is_none() => state.access.unnamed_space(t),
+        _ => UnnamedSpace::None,
+    };
+    let space = match (anonymous_home, found) {
+        (Some(home), _) if unnamed => home,
+        (_, UnnamedSpace::One(space)) => space,
+        (_, UnnamedSpace::Refused(why)) => {
+            return Err(recorded(
+                state,
+                bearer(headers),
+                None,
+                &op.name,
+                DoorRefusal::LetInBySeveral,
+                ApiError::new(ErrorCode::AccessDenied, why).with_op(&op.name),
+            ));
+        }
         _ => bind_space(op, headers, envelope.space_raw)?,
     };
     let (principal, agent, checked_space) = check_access(state, op, &space, headers)?;

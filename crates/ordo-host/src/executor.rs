@@ -513,6 +513,7 @@ impl OpExecutor for FixtureExecutor {
                                     fetch: &**f,
                                     chain: &chain,
                                     spaces: &peer_spaces,
+                                    let_in: false,
                                 }
                             }),
                         )
@@ -563,6 +564,7 @@ impl OpExecutor for FixtureExecutor {
                             caller: Some(caller.clone()),
                             chain: chain.clone(),
                             spaces: peer_spaces.clone(),
+                            let_in: false,
                         }
                     });
                     let first = view

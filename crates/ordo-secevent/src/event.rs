@@ -424,6 +424,10 @@ pub enum RecordedDecision {
     /// turned off, an erased space, or no such space, all alike
     /// (`plan-federation-service-spaces.md` I3).
     GranteeNotLetIn,
+    /// A grantee's call as itself named no space, and several tenants let
+    /// its calling space in, so the door could not tell which it meant
+    /// (owner, 2026-12-22, ask 8; the strict choice).
+    GranteeLetInBySeveral,
 }
 
 impl RecordedDecision {
@@ -469,6 +473,7 @@ impl RecordedDecision {
             RecordedDecision::GranteeNotGranted => "GranteeNotGranted",
             RecordedDecision::PeerLoop => "PeerLoop",
             RecordedDecision::GranteeNotLetIn => "GranteeNotLetIn",
+            RecordedDecision::GranteeLetInBySeveral => "GranteeLetInBySeveral",
         }
     }
 
@@ -523,6 +528,7 @@ impl RecordedDecision {
             RecordedDecision::GranteeNotGranted => 71,
             RecordedDecision::PeerLoop => 72,
             RecordedDecision::GranteeNotLetIn => 73,
+            RecordedDecision::GranteeLetInBySeveral => 74,
         }
     }
 
@@ -568,6 +574,7 @@ impl RecordedDecision {
             71 => RecordedDecision::GranteeNotGranted,
             72 => RecordedDecision::PeerLoop,
             73 => RecordedDecision::GranteeNotLetIn,
+            74 => RecordedDecision::GranteeLetInBySeveral,
             _ => return None,
         })
     }

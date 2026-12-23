@@ -1087,6 +1087,7 @@ fn every_deny_reason_maps_to_a_distinct_recorded_decision() {
         RecordedDecision::GranteeNotGranted,
         RecordedDecision::PeerLoop,
         RecordedDecision::GranteeNotLetIn,
+        RecordedDecision::GranteeLetInBySeveral,
     ] {
         assert_eq!(RecordedDecision::from_tag(d.tag()), Some(d));
     }

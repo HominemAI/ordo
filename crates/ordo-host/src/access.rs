@@ -930,6 +930,7 @@ impl AccessChecker for IdentityAccess {
             DoorRefusal::UnregisteredOp => RecordedDecision::UnregisteredOp,
             DoorRefusal::DownloadOff => RecordedDecision::DownloadOff,
             DoorRefusal::DownloadNotForCaller => RecordedDecision::DownloadNotForCaller,
+            DoorRefusal::LetInBySeveral => RecordedDecision::GranteeLetInBySeveral,
         };
         let cspace = space.map(|s| ordo_commandlog::SpaceId(s.to_string()));
         // Another deployment's token: its person and grantee when the gate
@@ -1219,6 +1220,17 @@ impl AccessChecker for IdentityAccess {
             return None;
         }
         self.peer.get()?.from_of(token)
+    }
+
+    /// A grantee's call as itself that names no space: the tenant that
+    /// let its calling space in (owner, 2026-12-22, ask 8).
+    fn unnamed_space(&self, token: &str) -> ordo_api::UnnamedSpace {
+        match self.peer.get() {
+            Some(peer) if ordo_identity::peer_token::is_peer_shape(token) => {
+                peer.unnamed_space(token)
+            }
+            _ => ordo_api::UnnamedSpace::None,
+        }
     }
 
     fn versions_disagree(&self, token: &str, space: &str, op: &str) -> Option<String> {

@@ -585,6 +585,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
                 fetch: &*peers.fetch,
                 chain: &peers.chain,
                 spaces: &peers.spaces,
+                let_in: peers.let_in,
             },
             pool,
             peers.caller.as_deref(),
@@ -1602,12 +1603,34 @@ impl Executor {
             + Send
             + 'static,
     {
+        self.platform_write_served(log, None, work).await
+    }
+
+    /// [`Executor::platform_write`], serving the peer reads `work` makes
+    /// through their doors with `peers`, as [`Executor::write_chained_served`]
+    /// serves an op's. A routine's run passes [`peer_reads::PeerWrite::routine`].
+    /// `None` serves none: a read of a peer through its door is refused by
+    /// name.
+    pub async fn platform_write_served<W>(
+        &self,
+        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        peers: Option<peer_reads::PeerWrite>,
+        work: W,
+    ) -> Result<serde_json::Value, ExecFail>
+    where
+        W: FnOnce(
+                &dyn ordo_conformance::write::WriteDb,
+                &mut ordo_conformance::WriteLog,
+            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+            + Send
+            + 'static,
+    {
         self.attempt(
             log,
             None,
             Some(self.chain_space()),
             false,
-            None,
+            peers,
             move |db, log| work(db, log),
         )
         .await

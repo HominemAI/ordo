@@ -48,7 +48,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ordo_exec::{sql_lit, Pool};
+use ordo_exec::{sql_lit, store_fault, Pool};
+use ordo_fault::StoreFault;
 use ordo_secevent::Recorder;
 
 use crate::release_ops::ReleaseOps;
@@ -138,10 +139,8 @@ pub async fn remove_now(
     principal: &str,
     reason: &str,
     at: u64,
-) -> Result<String, String> {
-    crate::identity_removal::remove(control, principal)
-        .await
-        .map_err(|e| e.to_string())?;
+) -> Result<String, StoreFault> {
+    crate::identity_removal::remove(control, principal).await?;
     Ok(crate::identity_removal::record(
         stream,
         "identity-removed",
@@ -192,7 +191,7 @@ pub async fn mark_seats(release: &ReleaseOps, principal: &str) -> Seats {
                 continue;
             }
         };
-        match crate::registrations::table_exists(&pool, "members").await {
+        match pool.table_exists("members").await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(_) => {
@@ -272,7 +271,7 @@ pub async fn sweep(
     stream: Option<&Recorder>,
     removal: Removal,
     now: u64,
-) -> Result<Report, String> {
+) -> Result<Report, StoreFault> {
     let mut report = Report::default();
     let cutoff = match removal {
         Removal::Never => return Ok(report),
@@ -282,7 +281,11 @@ pub async fn sweep(
             None => return Ok(report),
         },
     };
-    if !crate::registrations::table_exists(control, "$principal").await? {
+    if !control
+        .table_exists("$principal")
+        .await
+        .map_err(store_fault)?
+    {
         return Ok(report);
     }
     let rows = control
@@ -292,7 +295,7 @@ pub async fn sweep(
                ORDER BY "deleted_at", "id" LIMIT {SWEEP_BATCH}"#
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(store_fault)?;
     for p in rows
         .into_iter()
         .filter_map(|r| r.first().cloned().flatten())
@@ -334,7 +337,7 @@ impl Worker for AccountRemovalSweep {
         Box::pin(async move {
             let report = sweep(&ctx.pool, Some(&self.stream), self.removal, ctx.now())
                 .await
-                .map_err(WorkerError)?;
+                .map_err(WorkerError::from)?;
             let n = report.removed.len();
             Ok(Progress {
                 units: n as u64,

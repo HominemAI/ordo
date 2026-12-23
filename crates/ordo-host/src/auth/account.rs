@@ -64,6 +64,14 @@ fn op_error(code: ErrorCode, message: &str) -> Response {
     ApiError::new(code, message).into_response()
 }
 
+/// A store that did not answer: busy is `server_busy` with `Retry-After`,
+/// the one retryable answer (rule 9); anything else `space_unavailable`
+/// with `message`, as before.
+fn store_error(f: &ordo_fault::StoreFault, message: &str) -> Response {
+    let e = crate::store_failure::StoreFailure::from(f.clone()).exec_error(message);
+    op_error(e.code, &e.message)
+}
+
 /// `POST /auth/account/delete {"confirm": "<principal id>"}`.
 pub async fn delete(
     State(auth): State<Option<SharedAuth>>,
@@ -172,7 +180,7 @@ pub async fn delete(
     match removal {
         crate::account_removal::Removal::Never => {}
         crate::account_removal::Removal::Now => {
-            if crate::account_removal::remove_now(
+            if let Err(f) = crate::account_removal::remove_now(
                 &control,
                 auth.recorder.as_deref(),
                 &principal.0,
@@ -180,11 +188,10 @@ pub async fn delete(
                 now.0,
             )
             .await
-            .is_err()
             {
                 auth.record_refusal(OP, "directory-unavailable", now);
-                return op_error(
-                    ErrorCode::SpaceUnavailable,
+                return store_error(
+                    &f,
                     "your account is deleted and its data could not be removed; ask the \
                      deployment owner",
                 );
@@ -217,4 +224,22 @@ pub async fn delete(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ordo_fault::{FaultClass, StoreFault};
+
+    /// A busy store answers the one retryable answer; a broken one the
+    /// route's own `space_unavailable`, as before (rule 9).
+    #[test]
+    fn a_busy_store_answers_server_busy_with_retry_after() {
+        let busy = store_error(&StoreFault::of_class(FaultClass::Busy, "full"), "x");
+        assert_eq!(busy.status().as_u16(), 503);
+        assert!(busy.headers().get("retry-after").is_some());
+        let broken = store_error(&StoreFault::unavailable("gone"), "x");
+        assert_eq!(broken.status().as_u16(), 503);
+        assert!(broken.headers().get("retry-after").is_none());
+    }
 }

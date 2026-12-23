@@ -1176,6 +1176,33 @@ async fn changing_to_now_removes_everyone_waiting_at_the_next_boot() {
     );
 }
 
+/// A full pool is busy by type all the way out of the removal (rule 9):
+/// the delete route answers it `server_busy`, not `space_unavailable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_in_the_removal_is_busy() {
+    let h = harness("ordo_release_removal_busy", "release member open").await;
+    deleted_under(&h, VIEWER, Removal::AfterDays(1)).await;
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: "ordo_release_removal_busy".to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let held = pool.begin().await.expect("the one connection");
+    let swept = account_removal::sweep(&pool, None, Removal::Now, NOW + 10)
+        .await
+        .expect_err("no connection to sweep on");
+    assert!(swept.is_busy(), "{swept}");
+    let now = account_removal::remove_now(&pool, None, VIEWER, "self", NOW + 10)
+        .await
+        .expect_err("no connection to remove on");
+    assert!(now.is_busy(), "{now}");
+    drop(held);
+    assert_eq!(identity_rows(&h, VIEWER).await, (1, 1), "nothing removed");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn changing_to_never_removes_no_one() {
     let h = harness("ordo_release_removal_never", "release member open").await;

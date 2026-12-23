@@ -306,7 +306,12 @@ fn service_text(f: &mut fmt::Formatter<'_>, origin: &str, error: &DoorError) -> 
         } => unreadable(f, &format_args!("{status}: {message}")),
         DoorError::Unreadable { status, why, .. } => unreadable(f, &format_args!("{status} {why}")),
         DoorError::TooLarge { max, .. } => {
-            unreadable(f, &format_args!("an answer over {max} bytes"))
+            const MIB: usize = 1024 * 1024;
+            if *max >= MIB && *max % MIB == 0 {
+                unreadable(f, &format_args!("an answer over {} MiB", *max / MIB))
+            } else {
+                unreadable(f, &format_args!("an answer over {max} bytes"))
+            }
         }
         DoorError::Unreachable { url, cause } => {
             write!(f, "the identity service at {url} did not answer: {cause}")
@@ -1813,7 +1818,7 @@ mod tests {
         assert_eq!(
             e.render(),
             "REFUSED  https://id.example.com answered something this CLI cannot read: an \
-             answer over 1048576 bytes\n         next: check that the address is the identity \
+             answer over 1 MiB\n         next: check that the address is the identity \
              service, not the deployment or the console\n"
         );
     }

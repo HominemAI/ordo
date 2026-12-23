@@ -1306,11 +1306,11 @@ mod tests {
             "u",
             500,
             None,
-            br#"{"error":"setting_refused","message":"m","retry":false,"setting":"ORDO_X"}"#,
+            br#"{"error":"setting_refused","message":"m","retry":false,"setting":"ORDO_SECURITY_LEVEL"}"#,
             false,
         )
         .unwrap_err();
-        assert_eq!(e.setting(), Some("ORDO_X"));
+        assert_eq!(e.setting(), Some("ORDO_SECURITY_LEVEL"));
         assert_eq!(e.action(), Action::Refuse);
         assert!(!e.retryable());
         let e = read_answer(

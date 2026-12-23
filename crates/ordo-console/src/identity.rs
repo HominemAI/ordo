@@ -772,7 +772,7 @@ mod tests {
             "409 Conflict",
             &serde_json::json!({
                 "error": "last_admin", "message": "keep one admin",
-                "retry": false, "setting": "ORDO_X",
+                "retry": false, "setting": "ORDO_SECURITY_LEVEL",
             }),
         ))
         .await;
@@ -784,7 +784,7 @@ mod tests {
         let (status, body) = edge(e).await;
         assert_eq!(status, 409);
         assert_eq!(body["identityError"], "last_admin");
-        assert_eq!(body["identitySetting"], "ORDO_X");
+        assert_eq!(body["identitySetting"], "ORDO_SECURITY_LEVEL");
         assert_eq!(
             body["message"],
             "the identity service refused: keep one admin"

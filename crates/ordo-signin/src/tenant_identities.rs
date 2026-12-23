@@ -37,34 +37,33 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use ordo_exec::{sql_lit, Pool};
+use ordo_exec::{sql_lit, store_fault, Pool};
+use ordo_fault::StoreFault;
 use ordo_identity::session::SessionRevocations;
 use ordo_secevent::Recorder;
-
-use crate::registrations::table_exists;
 
 /// The provider connections a tenant registered for itself. Built by F12;
 /// until then [`NoConnections`].
 pub trait TenantConnections: Send + Sync {
     /// The connection names this tenant owns. A connection `acme` names its
     /// links `oidc:acme:<subject>` and `saml:acme:<name-id>`.
-    fn owned_by<'a>(&'a self, tenant: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>>;
+    fn owned_by<'a>(&'a self, tenant: &'a str) -> BoxFuture<'a, Result<Vec<String>, StoreFault>>;
     /// Retire one, so its name is never served again.
     fn retire<'a>(
         &'a self,
         tenant: &'a str,
         connection: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
+    ) -> BoxFuture<'a, Result<(), StoreFault>>;
 }
 
 /// No tenant owns a connection, because none can register one yet.
 pub struct NoConnections;
 
 impl TenantConnections for NoConnections {
-    fn owned_by<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+    fn owned_by<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, StoreFault>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn retire<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn retire<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), StoreFault>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -97,7 +96,7 @@ impl TenantIdentities {
     /// Settle every identity the deleted tenant `tenant` was responsible
     /// for. `by` is the owner who deleted it. Idempotent: what a pass did is
     /// not done again by the next.
-    pub async fn after_delete(&self, tenant: &str, by: &str) -> Result<Outcome, String> {
+    pub async fn after_delete(&self, tenant: &str, by: &str) -> Result<Outcome, StoreFault> {
         let at = (self.now)();
         let mut out = Outcome::default();
 
@@ -117,7 +116,7 @@ impl TenantIdentities {
                         sql_lit(&prefix)
                     ))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(store_fault)?;
                 people.extend(rows.into_iter().filter_map(|r| r[0].clone()));
             }
             people.sort();
@@ -130,16 +129,14 @@ impl TenantIdentities {
                         sql_lit(&person)
                     ))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(store_fault)?;
                 let none_left = left
                     .first()
                     .and_then(|r| r[0].as_deref())
                     .is_some_and(|n| n == "0");
                 if none_left {
                     self.end_sessions(&person, at).await?;
-                    crate::identity_removal::remove(&self.control, &person)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    crate::identity_removal::remove(&self.control, &person).await?;
                     self.record(
                         "identity-removed",
                         &person,
@@ -156,8 +153,17 @@ impl TenantIdentities {
         }
 
         // The people the tenant made.
-        if table_exists(&self.control, "$managed").await? {
-            let has_signedin = table_exists(&self.control, "$signedin").await?;
+        if self
+            .control
+            .table_exists("$managed")
+            .await
+            .map_err(store_fault)?
+        {
+            let has_signedin = self
+                .control
+                .table_exists("$signedin")
+                .await
+                .map_err(store_fault)?;
             let rows = self
                 .control
                 .rows(&format!(
@@ -166,7 +172,7 @@ impl TenantIdentities {
                     sql_lit(tenant)
                 ))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(store_fault)?;
             for person in rows.into_iter().filter_map(|r| r[0].clone()) {
                 let signed_in = has_signedin
                     && !self
@@ -176,7 +182,7 @@ impl TenantIdentities {
                             sql_lit(&person)
                         ))
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(store_fault)?
                         .is_empty();
                 if signed_in {
                     self.control
@@ -186,7 +192,7 @@ impl TenantIdentities {
                             sql_lit(&person)
                         ))
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(store_fault)?;
                     self.record(
                         "identity-released",
                         &person,
@@ -197,9 +203,7 @@ impl TenantIdentities {
                     );
                     out.released.push(person);
                 } else {
-                    crate::identity_removal::remove(&self.control, &person)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    crate::identity_removal::remove(&self.control, &person).await?;
                     self.record(
                         "identity-removed",
                         &person,
@@ -215,7 +219,7 @@ impl TenantIdentities {
         Ok(out)
     }
 
-    async fn end_sessions(&self, person: &str, at: u64) -> Result<(), String> {
+    async fn end_sessions(&self, person: &str, at: u64) -> Result<(), StoreFault> {
         crate::identity_removal::end_sessions(
             self.revocations.clone(),
             person,
@@ -223,7 +227,6 @@ impl TenantIdentities {
             self.session_max_secs,
         )
         .await
-        .map_err(|e| e.to_string())
     }
 
     fn record(&self, act: &str, person: &str, reason: &str, tenant: &str, by: &str, at: u64) {

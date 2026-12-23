@@ -158,7 +158,10 @@ struct Owns {
 }
 
 impl TenantConnections for Owns {
-    fn owned_by<'a>(&'a self, tenant: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+    fn owned_by<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>, ordo_fault::StoreFault>> {
         Box::pin(async move {
             Ok(if tenant == self.tenant {
                 vec![self.connection.to_string()]
@@ -167,7 +170,11 @@ impl TenantConnections for Owns {
             })
         })
     }
-    fn retire<'a>(&'a self, _: &'a str, connection: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn retire<'a>(
+        &'a self,
+        _: &'a str,
+        connection: &'a str,
+    ) -> BoxFuture<'a, Result<(), ordo_fault::StoreFault>> {
         Box::pin(async move {
             self.retired.lock().unwrap().push(connection.to_string());
             Ok(())

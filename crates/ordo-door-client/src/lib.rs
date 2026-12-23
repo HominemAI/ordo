@@ -9,12 +9,21 @@
 //! console's client, which already held the rule, and moved here so the
 //! other three stop carrying their own.
 //!
+//! The identity service speaks the same wire (JSON and the house error
+//! envelope), so the CLI's `ordo login`, `whoami` and `people` and the
+//! console's key fetch, relayed calls and pass-through reach it through
+//! this client too. [`DoorClient::pass`] is the pass-through: a request
+//! sent as it came, its answer kept whole.
+//!
 //! Every failure is one [`DoorError`]. It keeps the door's error code, the
-//! HTTP status, the `Retry-After` the door sent and the cause underneath,
-//! and says what a caller can do: [`DoorError::action`] (retry, refuse,
-//! fix input) and [`DoorError::class`] (the house [`FaultClass`]). Each
-//! caller turns it into its own answer at one edge: an HTTP answer in the
-//! console, a printed refusal in the CLI, a refusal line in promotion.
+//! HTTP status, the `Retry-After` the door sent, the setting a refusal
+//! names, the door's own `retry` word and the cause underneath, and says
+//! what a caller can do: [`DoorError::action`] (retry, refuse, fix input)
+//! and [`DoorError::class`] (the house [`FaultClass`]). Each caller turns
+//! it into its own answer at one edge: an HTTP answer in the console, a
+//! printed refusal in the CLI, a refusal line in promotion. Its `Display`
+//! speaks of "the deployment"; a caller of another service writes its own
+//! words from the case.
 //!
 //! # What it does not do
 //!
@@ -28,8 +37,9 @@
 //!
 //! Whether a plain `http://` address is taken is each caller's setting
 //! (`ORDO_CONSOLE_DOOR_PLAIN_HTTP`, `ORDO_PROMOTION_PLAIN_HTTP`,
-//! `ORDO_PEER_PLAIN_HTTP`), so [`DoorUrl::parse`] only parses and
-//! [`DoorUrl::plain_to_remote`] says when a caller's rule applies.
+//! `ORDO_PEER_PLAIN_HTTP`, `ORDO_IDENTITY_PLAIN_HTTP`), so
+//! [`DoorUrl::parse`] only parses and [`DoorUrl::plain_to_remote`] says
+//! when a caller's rule applies.
 
 use std::fmt;
 use std::sync::Arc;
@@ -93,20 +103,28 @@ pub enum DoorError {
         retry_after: Option<Duration>,
         code: String,
         message: String,
+        setting: Option<String>,
+        retry: Option<bool>,
     },
     /// The door answered with a refusal (another 4xx). `code` is the
     /// door's own word (empty when the answer carried none), `message` its
-    /// sentence.
+    /// sentence, `setting` the setting it names to change, and `retry` its
+    /// own word on whether the same call can succeed later (the identity
+    /// service and the console send one; a door does not).
     Refused {
         status: u16,
         code: String,
         message: String,
+        setting: Option<String>,
+        retry: Option<bool>,
     },
     /// The door answered with a failure of its own (5xx).
     Failed {
         status: u16,
         code: String,
         message: String,
+        setting: Option<String>,
+        retry: Option<bool>,
     },
     /// The door answered something this client cannot read: a success
     /// that is not JSON, or an op's answer without rows.
@@ -126,7 +144,13 @@ pub enum DoorError {
 
 impl DoorError {
     /// What a caller can do about it, from the case and never the words.
+    /// An answer that carried the door's own `retry` word goes by it.
     pub fn action(&self) -> Action {
+        match self.retry_word() {
+            Some(true) => return Action::Retry,
+            Some(false) => return Action::Refuse,
+            None => {}
+        }
         match self {
             DoorError::Unreachable { .. }
             | DoorError::TimedOut { .. }
@@ -140,8 +164,15 @@ impl DoorError {
         }
     }
 
-    /// The house class of it: busy, retryable, refused, broken.
+    /// The house class of it: busy, retryable, refused, broken. A refusal
+    /// the door itself says is worth retrying is retryable.
     pub fn class(&self) -> FaultClass {
+        if let DoorError::Refused {
+            retry: Some(true), ..
+        } = self
+        {
+            return FaultClass::Retryable;
+        }
         match self {
             DoorError::Unreachable { .. }
             | DoorError::TimedOut { .. }
@@ -191,6 +222,26 @@ impl DoorError {
             DoorError::Busy { message, .. }
             | DoorError::Refused { message, .. }
             | DoorError::Failed { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+
+    /// The setting the door's refusal names to change, when it named one.
+    pub fn setting(&self) -> Option<&str> {
+        match self {
+            DoorError::Busy { setting, .. }
+            | DoorError::Refused { setting, .. }
+            | DoorError::Failed { setting, .. } => setting.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The door's own `retry` word, when its answer carried one.
+    pub fn retry_word(&self) -> Option<bool> {
+        match self {
+            DoorError::Busy { retry, .. }
+            | DoorError::Refused { retry, .. }
+            | DoorError::Failed { retry, .. } => *retry,
             _ => None,
         }
     }
@@ -266,6 +317,7 @@ impl fmt::Display for DoorError {
                 status,
                 code,
                 message,
+                ..
             } => write!(
                 f,
                 "the deployment refused ({}): {message}",
@@ -275,6 +327,7 @@ impl fmt::Display for DoorError {
                 status,
                 code,
                 message,
+                ..
             } => write!(
                 f,
                 "the deployment failed ({}): {message}",
@@ -793,27 +846,87 @@ impl DoorClient {
                 url: shown.clone(),
                 cause,
             })?;
-        let exchange = self.exchange(&shown, req);
-        let (status, retry_after, raw) = match r.timeout {
-            None => exchange.await?,
-            Some(limit) => match tokio::time::timeout(limit, exchange).await {
-                Ok(answer) => answer?,
-                Err(_) => {
-                    return Err(DoorError::TimedOut {
-                        url: shown,
-                        secs: limit.as_secs(),
-                    })
-                }
-            },
-        };
+        let (status, headers, raw) = self.timed(&shown, req, r.timeout).await?;
+        let retry_after = headers
+            .get(hyper::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         read_answer(&shown, status, retry_after, &raw, r.lines)
+    }
+
+    /// Pass a request through as it came: `method`, `path_and_query` under
+    /// the address's prefix, `headers` but the hop-by-hop ones and `Host`,
+    /// and `body`. The answer comes back whole, whatever its status, with
+    /// its headers but the hop-by-hop ones and `Content-Length`. Only a
+    /// failure to get an answer is a [`DoorError`]; `timeout` bounds the
+    /// whole exchange.
+    pub async fn pass(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(String, Vec<u8>)],
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Passed, DoorError> {
+        let shown = self
+            .url
+            .url(path_and_query.split('?').next().unwrap_or(path_and_query));
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(format!("{}{path_and_query}", self.url.prefix))
+            .header(hyper::header::HOST, self.url.authority());
+        for (k, v) in headers {
+            let name = k.to_ascii_lowercase();
+            if HOP_BY_HOP.contains(&name.as_str()) || name == "host" {
+                continue;
+            }
+            req = req.header(k.as_str(), v.as_slice());
+        }
+        let req = req
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|cause| DoorError::Request {
+                url: shown.clone(),
+                cause,
+            })?;
+        let (status, headers, raw) = self.timed(&shown, req, Some(timeout)).await?;
+        let headers = headers
+            .iter()
+            .filter(|(k, _)| !HOP_BY_HOP.contains(&k.as_str()) && k.as_str() != "content-length")
+            .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
+            .collect();
+        Ok(Passed {
+            status,
+            headers,
+            body: raw.to_vec(),
+        })
+    }
+
+    /// One exchange, bounded by `timeout` when there is one.
+    async fn timed(
+        &self,
+        shown: &str,
+        req: hyper::Request<Full<Bytes>>,
+        timeout: Option<Duration>,
+    ) -> Result<(u16, hyper::HeaderMap, Bytes), DoorError> {
+        let exchange = self.exchange(shown, req);
+        match timeout {
+            None => exchange.await,
+            Some(limit) => match tokio::time::timeout(limit, exchange).await {
+                Ok(answer) => answer,
+                Err(_) => Err(DoorError::TimedOut {
+                    url: shown.to_string(),
+                    secs: limit.as_secs(),
+                }),
+            },
+        }
     }
 
     async fn exchange(
         &self,
         shown: &str,
         req: hyper::Request<Full<Bytes>>,
-    ) -> Result<(u16, Option<Duration>, Bytes), DoorError> {
+    ) -> Result<(u16, hyper::HeaderMap, Bytes), DoorError> {
         let tcp = tokio::net::TcpStream::connect((self.url.host.as_str(), self.url.port))
             .await
             .map_err(|cause| DoorError::Unreachable {
@@ -844,12 +957,32 @@ impl DoorClient {
     }
 }
 
+/// One request passed through ([`DoorClient::pass`]): the answer whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passed {
+    pub status: u16,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+/// Headers that belong to one connection, never passed on.
+const HOP_BY_HOP: [&str; 8] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
 async fn drive<T>(
     io: T,
     req: hyper::Request<Full<Bytes>>,
     shown: &str,
     max: usize,
-) -> Result<(u16, Option<Duration>, Bytes), DoorError>
+) -> Result<(u16, hyper::HeaderMap, Bytes), DoorError>
 where
     T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -875,16 +1008,11 @@ where
         }
     };
     let status = res.status().as_u16();
-    let retry_after = res
-        .headers()
-        .get(hyper::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs);
-    let body = Limited::new(res.into_body(), max).collect().await;
+    let (parts, body) = res.into_parts();
+    let body = Limited::new(body, max).collect().await;
     driver.abort();
     match body {
-        Ok(b) => Ok((status, retry_after, b.to_bytes())),
+        Ok(b) => Ok((status, parts.headers, b.to_bytes())),
         Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(DoorError::TooLarge {
             url: shown.to_string(),
             max,
@@ -946,37 +1074,70 @@ fn read_answer(
             why: format!("with something that is not JSON ({e}): {}", shown_text(raw)),
         });
     }
-    let (code, message) = envelope(raw);
+    let Envelope {
+        code,
+        message,
+        setting,
+        retry,
+    } = envelope(raw);
     Err(match status {
         429 | 503 => DoorError::Busy {
             status,
             retry_after,
             code,
             message,
+            setting,
+            retry,
         },
         400..=499 => DoorError::Refused {
             status,
             code,
             message,
+            setting,
+            retry,
         },
         _ => DoorError::Failed {
             status,
             code,
             message,
+            setting,
+            retry,
         },
     })
 }
 
+/// What an error answer says: the door's code, its sentence, the setting
+/// it names and its own `retry` word.
+struct Envelope {
+    code: String,
+    message: String,
+    setting: Option<String>,
+    retry: Option<bool>,
+}
+
 /// The door's error code and message, from either of its two envelopes
-/// (`{"error": {"code", "message"}}` and `{"error": "code", "message"}`).
-/// An answer in neither keeps no code, and its text as the message.
-fn envelope(raw: &[u8]) -> (String, String) {
+/// (`{"error": {"code", "message"}}` and `{"error": "code", "message"}`),
+/// and the `setting` and `retry` either may carry, inside `error` or
+/// beside it. An answer in neither keeps no code, and its text as the
+/// message.
+fn envelope(raw: &[u8]) -> Envelope {
     let json: Value = match serde_json::from_slice(raw) {
         Ok(v) => v,
-        Err(_) => return (String::new(), shown_text(raw)),
+        Err(_) => {
+            return Envelope {
+                code: String::new(),
+                message: shown_text(raw),
+                setting: None,
+                retry: None,
+            }
+        }
     };
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
-    match json.get("error") {
+    let inner = json.get("error").and_then(Value::as_object);
+    let either = |k: &str| inner.and_then(|o| o.get(k)).or_else(|| json.get(k));
+    let setting = text(either("setting")).filter(|s| !s.is_empty());
+    let retry = either("retry").and_then(Value::as_bool);
+    let (code, message) = match json.get("error") {
         Some(Value::Object(o)) => (
             text(o.get("code")).unwrap_or_default(),
             text(o.get("message"))
@@ -993,6 +1154,12 @@ fn envelope(raw: &[u8]) -> (String, String) {
             String::new(),
             text(json.get("message")).unwrap_or_else(|| json.to_string()),
         ),
+    };
+    Envelope {
+        code,
+        message,
+        setting,
+        retry,
     }
 }
 
@@ -1029,6 +1196,52 @@ mod tests {
         ] {
             assert_eq!(DoorUrl::parse(bad).unwrap_err().fault, fault, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pass_keeps_the_answer_whole_and_drops_hop_by_hop_headers() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(
+                b"HTTP/1.1 418 I'm a teapot\r\nx-kept: 1\r\nconnection: close\r\n\
+                  content-length: 2\r\n\r\nno",
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        });
+        let client =
+            DoorClient::new(DoorUrl::parse(&format!("http://127.0.0.1:{port}/id")).unwrap());
+        let p = client
+            .pass(
+                "POST",
+                "/cli/redeem?x=1",
+                &[
+                    ("Upgrade".into(), b"h2c".to_vec()),
+                    ("x-sent".into(), b"yes".to_vec()),
+                ],
+                b"{}".to_vec(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!((p.status, p.body.as_slice()), (418, b"no".as_slice()));
+        assert!(p.headers.iter().any(|(k, _)| k == "x-kept"));
+        assert!(!p
+            .headers
+            .iter()
+            .any(|(k, _)| k == "connection" || k == "content-length"));
+        let req = seen.await.unwrap();
+        assert!(req.starts_with("post /id/cli/redeem?x=1 "), "{req}");
+        assert!(
+            req.contains("x-sent: yes") && !req.contains("upgrade"),
+            "{req}"
+        );
     }
 
     #[test]
@@ -1072,6 +1285,44 @@ mod tests {
         assert_eq!(e.door_code(), None);
         assert_eq!(e.door_message(), Some("<html>bad gateway</html>"));
         assert_eq!(e.action(), Action::Retry);
+
+        // A door's envelope with a setting inside `error`; no retry word, so
+        // the case decides.
+        let e = read_answer(
+            "u",
+            409,
+            None,
+            br#"{"error":{"code":"link_locked","message":"m","setting":"S"}}"#,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(e.setting(), Some("S"));
+        assert_eq!(e.retry_word(), None);
+        assert_eq!(e.action(), Action::Refuse);
+
+        // The identity service's envelope: `retry` and `setting` beside
+        // `error`, and its word decides.
+        let e = read_answer(
+            "u",
+            500,
+            None,
+            br#"{"error":"setting_refused","message":"m","retry":false,"setting":"ORDO_X"}"#,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(e.setting(), Some("ORDO_X"));
+        assert_eq!(e.action(), Action::Refuse);
+        assert!(!e.retryable());
+        let e = read_answer(
+            "u",
+            409,
+            None,
+            br#"{"error":"try_again","message":"m","retry":true}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.retryable());
+        assert_eq!(e.class(), FaultClass::Retryable);
 
         let e = read_answer("u", 200, None, b"nope", false).unwrap_err();
         assert!(matches!(e, DoorError::Unreadable { status: 200, .. }));

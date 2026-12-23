@@ -1114,7 +1114,7 @@ async fn identity_passthrough(State(c): State<Console>, req: axum::extract::Requ
             }
             res
         }
-        Err(e) => ConsoleError::Identity(e).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 

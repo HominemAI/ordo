@@ -54,13 +54,11 @@ fn the_deployment_is_reached_only_through_the_door_client() {
     let allowed: &[(&str, &str, usize)] = &[
         // The server builds the one client, once, at boot.
         ("server.rs", "DoorClient::new", 1),
-        // The one client to the identity service (AGENTS.md rule 9): it
-        // fetches the service's public keys and makes management calls,
-        // and passes browsers through under the service's base path
-        // (step 7). It never reaches the deployment.
-        ("identity.rs", "TcpStream::connect", 2),
-        ("identity.rs", "hyper::client", 2),
-        ("identity.rs", "tokio_rustls", 2),
+        // The identity service is reached through the same shared client
+        // (AGENTS.md rule 9), built once for its address: the key fetch,
+        // the management calls and the pass-through (step 7). It opens no
+        // socket of its own and never reaches the deployment.
+        ("identity.rs", "DoorClient::new", 1),
     ];
     let mut found = Vec::new();
     for (file, text) in sources() {

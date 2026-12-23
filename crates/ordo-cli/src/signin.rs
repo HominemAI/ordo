@@ -33,9 +33,12 @@
 //!
 //! # One client, one error
 //!
-//! Every call to the identity service goes through [`IdentityClient`], and
-//! every failure here is a [`SignInError`] (AGENTS.md rule 9). Each says
-//! what to do next, and names the setting when one applies.
+//! Every call to the identity service goes through [`IdentityClient`],
+//! which sends it through the shared [`DoorClient`] (AGENTS.md rule 9).
+//! A failure of the call is the client's one [`DoorError`], kept whole in
+//! [`SignInError::Service`]: its code, the setting it names and the
+//! service's own `retry` word. Every failure here is a [`SignInError`].
+//! Each says what to do next, and names the setting when one applies.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -44,7 +47,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ed25519_dalek::{Signer as _, SigningKey};
-use ordo_blob::http::{self, Endpoint, Request};
+use ordo_door_client::{DoorClient, DoorError, DoorRequest, DoorUrl};
 use ordo_identity::clock::Clock;
 use ordo_identity::codes::random_bytes;
 use ordo_identity::webauthn::{b64url_decode, b64url_encode};
@@ -80,6 +83,8 @@ pub const REFRESH_MARGIN_SECS: u64 = 60;
 pub const DEFAULT_WAIT_SECS: u64 = 300;
 /// How long one call to the identity service may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest answer from the identity service this reads.
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// The prefix of a machine key's secret form.
 const MACHINE_KEY_PREFIX: &str = "ordo-mk-v1";
 
@@ -98,18 +103,11 @@ pub enum SignInError {
     NotSignedIn { origin: Option<String> },
     /// Several sessions are held and nothing says which one.
     WhichSession { origins: Vec<String> },
-    /// The identity service could not be reached. A retry may help.
-    Unreachable { url: String, cause: String },
-    /// The identity service answered with a refusal.
-    Refused {
-        origin: String,
-        status: u16,
-        code: String,
-        message: String,
-        setting: Option<String>,
-        retry: bool,
-    },
-    /// The identity service answered something this CLI cannot read.
+    /// A call to the identity service at `origin` failed: not answering,
+    /// refused, or answered something unreadable. The client's one error,
+    /// kept whole.
+    Service { origin: String, error: DoorError },
+    /// The identity service's answer lacks what this command needs.
     BadAnswer { origin: String, what: String },
     /// The browser never came back in time.
     TimedOut { secs: u64 },
@@ -126,8 +124,7 @@ impl SignInError {
     /// May running the same command again help, unchanged?
     pub fn may_retry(&self) -> bool {
         match self {
-            SignInError::Unreachable { .. } => true,
-            SignInError::Refused { retry, .. } => *retry,
+            SignInError::Service { error, .. } => error.retryable(),
             _ => false,
         }
     }
@@ -136,7 +133,7 @@ impl SignInError {
     pub fn setting(&self) -> Option<&str> {
         match self {
             SignInError::Setting { setting, .. } => Some(setting),
-            SignInError::Refused { setting, .. } => setting.as_deref(),
+            SignInError::Service { error, .. } => error.setting(),
             SignInError::WhichSession { .. } => Some(IDENTITY_URL_ENV),
             _ => None,
         }
@@ -145,7 +142,15 @@ impl SignInError {
     /// The service's refusal word, when it answered with one.
     pub fn code(&self) -> Option<&str> {
         match self {
-            SignInError::Refused { code, .. } => Some(code),
+            SignInError::Service { error, .. } => error.door_code(),
+            _ => None,
+        }
+    }
+
+    /// The client's error underneath, when a call to the service failed.
+    pub fn service_error(&self) -> Option<&DoorError> {
+        match self {
+            SignInError::Service { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -163,38 +168,15 @@ impl SignInError {
                 "set {IDENTITY_URL_ENV} (or `--identity <url>`) to one of: {}",
                 origins.join(", ")
             ),
-            SignInError::Unreachable { .. } => {
-                format!("check the address and try again; it comes from {IDENTITY_URL_ENV} or `ordo login <url>`")
-            }
-            SignInError::Refused {
-                code,
-                origin,
-                retry,
-                ..
-            } => match code.as_str() {
-                "presence_required" => "run `ordo login --touch`, then run this again".into(),
-                "not_signed_in" | "session_ended" | "token_refused" | "code_refused" => {
-                    format!("run `ordo login {origin}`")
-                }
-                "machine_refused" => format!(
-                    "check {MACHINE_KEY_ENV}: the key may be ended, or belong to another \
-                     deployment; an admin can make a new one with `ordo people machine-key add`"
+            SignInError::Service { origin, error } => match error.door_code() {
+                Some(code) => refusal_next(code, origin, error.retryable()),
+                None if reached(error) => NOT_THE_SERVICE.into(),
+                None => format!(
+                    "check the address and try again; it comes from {IDENTITY_URL_ENV} or \
+                     `ordo login <url>`"
                 ),
-                "wrong_audience" => format!(
-                    "set {DEPLOYMENT_ENV} (or `--deployment <handle>`) to the deployment this \
-                     service serves, then run `ordo login {origin}` again"
-                ),
-                "enrol_a_new_passkey" => {
-                    format!("open {origin}/account and enrol a passkey, then run this again")
-                }
-                "last_admin" => "invite another admin first with `ordo people invite`".into(),
-                _ if *retry => "try again in a moment".into(),
-                _ => "fix what the message says, then run this again".into(),
             },
-            SignInError::BadAnswer { .. } => {
-                "check that the address is the identity service, not the deployment or the console"
-                    .into()
-            }
+            SignInError::BadAnswer { .. } => NOT_THE_SERVICE.into(),
             SignInError::TimedOut { .. } => {
                 "run `ordo login` again; `--wait-secs <n>` waits longer".into()
             }
@@ -227,6 +209,39 @@ impl SignInError {
     }
 }
 
+const NOT_THE_SERVICE: &str =
+    "check that the address is the identity service, not the deployment or the console";
+
+/// The service answered, but not with its own refusal: a status with no
+/// code, an answer that is not JSON, or one too large.
+fn reached(e: &DoorError) -> bool {
+    e.answered() || matches!(e, DoorError::Unreadable { .. } | DoorError::TooLarge { .. })
+}
+
+/// What to do next about the service's refusal `code`.
+fn refusal_next(code: &str, origin: &str, retry: bool) -> String {
+    match code {
+        "presence_required" => "run `ordo login --touch`, then run this again".into(),
+        "not_signed_in" | "session_ended" | "token_refused" | "code_refused" => {
+            format!("run `ordo login {origin}`")
+        }
+        "machine_refused" => format!(
+            "check {MACHINE_KEY_ENV}: the key may be ended, or belong to another \
+                     deployment; an admin can make a new one with `ordo people machine-key add`"
+        ),
+        "wrong_audience" => format!(
+            "set {DEPLOYMENT_ENV} (or `--deployment <handle>`) to the deployment this \
+                     service serves, then run `ordo login {origin}` again"
+        ),
+        "enrol_a_new_passkey" => {
+            format!("open {origin}/account and enrol a passkey, then run this again")
+        }
+        "last_admin" => "invite another admin first with `ordo people invite`".into(),
+        _ if retry => "try again in a moment".into(),
+        _ => "fix what the message says, then run this again".into(),
+    }
+}
+
 impl fmt::Display for SignInError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -244,15 +259,7 @@ impl fmt::Display for SignInError {
                 "you are signed in to {} identity services, and nothing says which one",
                 origins.len()
             ),
-            SignInError::Unreachable { url, cause } => {
-                write!(f, "the identity service at {url} did not answer: {cause}")
-            }
-            SignInError::Refused {
-                origin,
-                code,
-                message,
-                ..
-            } => write!(f, "[{code}] {message} ({origin})"),
+            SignInError::Service { origin, error } => service_text(f, origin, error),
             SignInError::BadAnswer { origin, what } => {
                 write!(
                     f,
@@ -271,10 +278,59 @@ impl fmt::Display for SignInError {
     }
 }
 
+/// A failed call, in the identity service's words rather than the door
+/// client's ("the deployment ...").
+fn service_text(f: &mut fmt::Formatter<'_>, origin: &str, error: &DoorError) -> fmt::Result {
+    let unreadable = |f: &mut fmt::Formatter<'_>, what: &dyn fmt::Display| {
+        write!(
+            f,
+            "{origin} answered something this CLI cannot read: {what}"
+        )
+    };
+    match error {
+        DoorError::Busy { code, message, .. }
+        | DoorError::Refused { code, message, .. }
+        | DoorError::Failed { code, message, .. }
+            if !code.is_empty() =>
+        {
+            write!(f, "[{code}] {message} ({origin})")
+        }
+        DoorError::Busy {
+            status, message, ..
+        }
+        | DoorError::Refused {
+            status, message, ..
+        }
+        | DoorError::Failed {
+            status, message, ..
+        } => unreadable(f, &format_args!("{status}: {message}")),
+        DoorError::Unreadable { status, why, .. } => unreadable(f, &format_args!("{status} {why}")),
+        DoorError::TooLarge { max, .. } => {
+            unreadable(f, &format_args!("an answer over {max} bytes"))
+        }
+        DoorError::Unreachable { url, cause } => {
+            write!(f, "the identity service at {url} did not answer: {cause}")
+        }
+        DoorError::TimedOut { url, secs } => write!(
+            f,
+            "the identity service at {url} did not answer: no answer in {secs} seconds"
+        ),
+        DoorError::Tls { url, cause } => write!(
+            f,
+            "the identity service at {url} did not answer: TLS could not be set up ({cause})"
+        ),
+        DoorError::Protocol { url, cause } => {
+            write!(f, "the identity service at {url} did not answer: {cause}")
+        }
+        other => write!(f, "the identity service at {origin}: {other}"),
+    }
+}
+
 impl std::error::Error for SignInError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             SignInError::Local { cause, .. } => Some(cause),
+            SignInError::Service { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -435,98 +491,81 @@ pub fn state_matches(expected: &str, got: &str) -> bool {
 
 // ───────────────────────────── the address ─────────────────────────────
 
-/// An identity service's address, checked: `https://h[:p]`, or plain
+/// An identity service's address, checked, as the shared door address
+/// ([`DoorUrl`], the one address type): `https://h[:p]`, or plain
 /// `http://` to this computer (or anywhere with `ORDO_IDENTITY_PLAIN_HTTP=on`),
 /// with an optional base path, such as `https://console.example.com/identity`
 /// when the console passes the service through on its own origin
-/// (`ORDO_IDENTITY_BASE_PATH`). `text` is the whole address, path included,
-/// and every route is asked for under it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Origin {
-    pub text: String,
-    pub endpoint: Endpoint,
-    /// Empty, or `/` and plain segments, with no trailing `/`.
-    pub base: String,
-}
-
-impl Origin {
-    pub fn parse(raw: &str, plain_ok: bool) -> Result<Origin, SignInError> {
-        let bad = |why: &str| SignInError::Setting {
-            setting: IDENTITY_URL_ENV,
-            problem: format!("is `{raw}`, which {why}"),
-            fix: format!(
-                "give the identity service's address, such as https://id.example.com, to \
-                 `ordo login` or in {IDENTITY_URL_ENV}"
-            ),
-        };
-        let t = raw.trim().trim_end_matches('/');
-        let t = if t.contains("://") {
-            t.to_string()
-        } else {
-            format!("https://{t}")
-        };
-        let (hostpart, base) = {
-            let after = t.find("://").map(|i| i + 3).unwrap_or(0);
-            match t[after..].find('/') {
-                Some(i) => (t[..after + i].to_string(), t[after + i..].to_string()),
-                None => (t.clone(), String::new()),
-            }
-        };
-        let plain_segments = base.split('/').skip(1).all(|seg| {
-            !seg.is_empty()
-                && seg != "."
-                && seg != ".."
-                && seg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
-        });
-        if !base.is_empty() && !plain_segments {
-            return Err(bad(
-                "has a path that is not plain segments, such as /identity",
-            ));
-        }
-        let endpoint = Endpoint::parse(&hostpart).map_err(|_| bad("is not an address"))?;
-        if !endpoint.tls && !plain_ok && !is_loopback(&endpoint.host) {
-            return Err(SignInError::Setting {
-                setting: PLAIN_HTTP_ENV,
-                problem: format!(
-                    "is not `on`, and `{raw}` is plain http:// to another computer, where a \
-                     session secret could be read on the way"
-                ),
-                fix: format!("use https://, or set {PLAIN_HTTP_ENV}=on on a network you trust"),
-            });
-        }
-        let scheme = if endpoint.tls { "https" } else { "http" };
-        let text = format!("{scheme}://{}{base}", endpoint.authority());
-        Ok(Origin {
-            text,
-            endpoint,
-            base,
-        })
+/// (`ORDO_IDENTITY_BASE_PATH`). A bare host is taken as `https://`. Every
+/// route is asked for under the base path; [`origin_text`] is the whole
+/// address, the key of its session in `sessions.json`.
+pub fn identity_url(raw: &str, plain_ok: bool) -> Result<DoorUrl, SignInError> {
+    let bad = |why: &str| SignInError::Setting {
+        setting: IDENTITY_URL_ENV,
+        problem: format!("is `{raw}`, which {why}"),
+        fix: format!(
+            "give the identity service's address, such as https://id.example.com, to \
+             `ordo login` or in {IDENTITY_URL_ENV}"
+        ),
+    };
+    let t = raw.trim();
+    let t = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    let url = DoorUrl::parse(&t).map_err(|e| bad(e.why()))?;
+    let plain_segments = url.prefix.split('/').skip(1).all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+    });
+    if !url.prefix.is_empty() && !plain_segments {
+        return Err(bad(
+            "has a path that is not plain segments, such as /identity",
+        ));
     }
+    if url.plain_to_remote() && !plain_ok {
+        return Err(SignInError::Setting {
+            setting: PLAIN_HTTP_ENV,
+            problem: format!(
+                "is not `on`, and `{raw}` is plain http:// to another computer, where a \
+                 session secret could be read on the way"
+            ),
+            fix: format!("use https://, or set {PLAIN_HTTP_ENV}=on on a network you trust"),
+        });
+    }
+    Ok(url)
 }
 
-fn is_loopback(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h == "localhost"
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+/// The whole address as text, base path included, the port left out when
+/// it is the scheme's own: how a session is keyed and how it is shown.
+pub fn origin_text(url: &DoorUrl) -> String {
+    url.url("")
 }
 
 // ───────────────────────────── the client ─────────────────────────────
 
-/// The one client to the identity service.
+/// The one client to the identity service: the shared [`DoorClient`], with
+/// this CLI's bounds on a call (30 seconds, 1 MiB).
 pub struct IdentityClient {
-    origin: Origin,
+    origin: String,
+    client: DoorClient,
 }
 
 impl IdentityClient {
-    pub fn new(origin: Origin) -> IdentityClient {
-        IdentityClient { origin }
+    pub fn new(url: DoorUrl) -> IdentityClient {
+        IdentityClient {
+            origin: origin_text(&url),
+            client: DoorClient::new(url).with_max_answer(MAX_ANSWER_BYTES),
+        }
     }
 
     pub fn origin(&self) -> &str {
-        &self.origin.text
+        &self.origin
     }
 
     /// `POST path` with a JSON body and an optional bearer.
@@ -536,107 +575,31 @@ impl IdentityClient {
         body: Value,
         bearer: Option<&str>,
     ) -> Result<Value, SignInError> {
-        self.call("POST", path, Some(body), bearer).await
+        let mut r = DoorRequest::post(path, &body).timeout(CALL_TIMEOUT);
+        r.bearer = bearer;
+        self.send(r).await
     }
 
     /// `GET path` with a bearer.
     pub async fn get(&self, path: &str, bearer: Option<&str>) -> Result<Value, SignInError> {
-        self.call("GET", path, None, bearer).await
+        let mut r = DoorRequest::get(path).timeout(CALL_TIMEOUT);
+        r.bearer = bearer;
+        self.send(r).await
     }
 
-    async fn call(
-        &self,
-        method: &'static str,
-        path: &str,
-        body: Option<Value>,
-        bearer: Option<&str>,
-    ) -> Result<Value, SignInError> {
-        let url = format!("{}{path}", self.origin.text);
-        match tokio::time::timeout(CALL_TIMEOUT, self.send(method, path, body, bearer)).await {
-            Ok(r) => r,
-            Err(_) => Err(SignInError::Unreachable {
-                url,
-                cause: format!("no answer in {} seconds", CALL_TIMEOUT.as_secs()),
-            }),
-        }
-    }
-
-    async fn send(
-        &self,
-        method: &'static str,
-        path: &str,
-        body: Option<Value>,
-        bearer: Option<&str>,
-    ) -> Result<Value, SignInError> {
-        use futures::StreamExt;
-
-        let url = format!("{}{path}", self.origin.text);
-        let mut headers = vec![("accept".to_string(), "application/json".to_string())];
-        if let Some(b) = bearer {
-            headers.push(("authorization".into(), format!("Bearer {b}")));
-        }
-        let body = body.map(|v| {
-            headers.push(("content-type".into(), "application/json".into()));
-            let bytes = v.to_string().into_bytes();
-            let len = bytes.len() as u64;
-            let stream: ordo_blob::ByteStream =
-                Box::pin(futures::stream::once(async move { Ok(bytes) }));
-            (len, stream)
-        });
-        let response = http::send(
-            &self.origin.endpoint,
-            Request {
-                method,
-                path: format!("{}{path}", self.origin.base),
-                headers,
-                body,
-            },
-        )
-        .await
-        .map_err(|e| SignInError::Unreachable {
-            url: url.clone(),
-            cause: e.to_string(),
-        })?;
-        let status = response.status;
-        let mut out = Vec::new();
-        let mut stream = response.body;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| SignInError::Unreachable {
-                url: url.clone(),
-                cause: e.to_string(),
-            })?;
-            out.extend_from_slice(&chunk);
-            if out.len() > 1024 * 1024 {
-                return Err(self.bad("an answer over a megabyte"));
-            }
-        }
-        let value: Value = serde_json::from_slice(&out).map_err(|_| {
-            self.bad(&format!(
-                "{status} with a body that is not JSON: {}",
-                String::from_utf8_lossy(&out[..out.len().min(200)])
-            ))
-        })?;
-        if status >= 400 {
-            let code = value["error"].as_str();
-            let message = value["message"].as_str();
-            let (Some(code), Some(message)) = (code, message) else {
-                return Err(self.bad(&format!("{status}: {value}")));
-            };
-            return Err(SignInError::Refused {
-                origin: self.origin.text.clone(),
-                status,
-                code: code.to_string(),
-                message: message.to_string(),
-                setting: value["setting"].as_str().map(str::to_string),
-                retry: value["retry"].as_bool().unwrap_or(false),
-            });
-        }
-        Ok(value)
+    async fn send(&self, r: DoorRequest<'_>) -> Result<Value, SignInError> {
+        self.client
+            .send(r)
+            .await
+            .map_err(|error| SignInError::Service {
+                origin: self.origin.clone(),
+                error,
+            })
     }
 
     fn bad(&self, what: &str) -> SignInError {
         SignInError::BadAnswer {
-            origin: self.origin.text.clone(),
+            origin: self.origin.clone(),
             what: what.to_string(),
         }
     }
@@ -1097,12 +1060,12 @@ fn plain_ok(ctx: &Ctx) -> bool {
 }
 
 /// The origin a command names: its argument, then `ORDO_IDENTITY_URL`.
-fn named_origin(ctx: &Ctx, arg: Option<&str>) -> Result<Option<Origin>, SignInError> {
+fn named_origin(ctx: &Ctx, arg: Option<&str>) -> Result<Option<String>, SignInError> {
     match arg
         .map(str::to_string)
         .or_else(|| ctx.var(IDENTITY_URL_ENV))
     {
-        Some(u) => Origin::parse(&u, plain_ok(ctx)).map(Some),
+        Some(u) => identity_url(&u, plain_ok(ctx)).map(|u| Some(origin_text(&u))),
         None => Ok(None),
     }
 }
@@ -1152,22 +1115,22 @@ async fn login(ctx: &Ctx, args: &[String]) -> Result<Outcome, SignInError> {
                 },
                 other => other,
             })?;
-            Origin::parse(&only.origin, true)?
+            only.origin.clone()
         }
     };
     let touch = a.has("--touch");
-    let existing = file.sessions.get(&origin.text).cloned();
+    let existing = file.sessions.get(&origin).cloned();
     if touch && existing.is_none() {
         return Err(SignInError::NotSignedIn {
-            origin: Some(origin.text.clone()),
+            origin: Some(origin.clone()),
         });
     }
-    let client = IdentityClient::new(origin.clone());
+    let client = IdentityClient::new(identity_url(&origin, true)?);
 
     let pkce = Pkce::new();
     let state = new_state();
     let lb = Loopback::bind().await?;
-    let url = approval_url(&origin.text, lb.port, &state, &pkce.challenge);
+    let url = approval_url(&origin, lb.port, &state, &pkce.challenge);
     let what = if touch {
         "Confirm with your passkey"
     } else {
@@ -1196,15 +1159,15 @@ async fn login(ctx: &Ctx, args: &[String]) -> Result<Outcome, SignInError> {
         // fresh.
         s.token = None;
         s.token_exp = 0;
-        file.sessions.insert(origin.text.clone(), s);
+        file.sessions.insert(origin.clone(), s);
         file.save()?;
         return Ok(Outcome::ok(format!(
             "Touched. Writes are allowed for the next 5 minutes ({}).\n",
-            origin.text
+            origin
         )));
     }
     let stored = Stored {
-        origin: origin.text.clone(),
+        origin: origin.clone(),
         deployment: deployment(ctx, a.get("--deployment")),
         person: field(&answer, "person", &client)?.to_string(),
         sid: answer["sid"].as_str().unwrap_or("").to_string(),
@@ -1224,11 +1187,11 @@ async fn login(ctx: &Ctx, args: &[String]) -> Result<Outcome, SignInError> {
     }
     let person = stored.person.clone();
     let ends = stored.ends_at;
-    file.sessions.insert(origin.text.clone(), stored);
+    file.sessions.insert(origin.clone(), stored);
     file.save()?;
     Ok(Outcome::ok(format!(
         "Signed in to {} as {person}.\nThe session ends {} at the latest.\nSaved in {}\n",
-        origin.text,
+        origin,
         when(ends, ctx.clock.now()),
         file.path.display()
     )))
@@ -1246,8 +1209,8 @@ async fn logout(ctx: &Ctx, args: &[String]) -> Result<Outcome, SignInError> {
         .or(a.get("--identity"));
     let named = named_origin(ctx, arg)?;
     let mut file = SessionFile::load(&ctx.dir()?)?;
-    let s = file.pick(named.as_ref().map(|o| o.text.as_str()))?.clone();
-    let client = IdentityClient::new(Origin::parse(&s.origin, true)?);
+    let s = file.pick(named.as_deref())?.clone();
+    let client = IdentityClient::new(identity_url(&s.origin, true)?);
     match client
         .post("/sessions/end", json!({ "session": s.session }), None)
         .await
@@ -1393,7 +1356,7 @@ pub async fn credential(
         return Ok(Credential {
             token: t.trim().to_string(),
             source: Source::Flag,
-            origin: named.map(|o| o.text),
+            origin: named,
             session_ends_at: None,
         });
     }
@@ -1401,7 +1364,7 @@ pub async fn credential(
         return Ok(Credential {
             token: t.trim().to_string(),
             source: Source::TokenEnv,
-            origin: named.map(|o| o.text),
+            origin: named,
             session_ends_at: None,
         });
     }
@@ -1411,7 +1374,7 @@ pub async fn credential(
             problem: format!("is unset, and {MACHINE_KEY_ENV} needs it"),
             fix: format!("set {IDENTITY_URL_ENV} to the identity service's address"),
         })?;
-        let client = IdentityClient::new(origin);
+        let client = IdentityClient::new(identity_url(&origin, true)?);
         let token = machine_token(&client, &secret).await?;
         return Ok(Credential {
             token,
@@ -1421,8 +1384,8 @@ pub async fn credential(
         });
     }
     let mut file = SessionFile::load(&ctx.dir()?)?;
-    let mut s = file.pick(named.as_ref().map(|o| o.text.as_str()))?.clone();
-    let client = IdentityClient::new(Origin::parse(&s.origin, true)?);
+    let mut s = file.pick(named.as_deref())?.clone();
+    let client = IdentityClient::new(identity_url(&s.origin, true)?);
     let now = ctx.clock.now();
     let fresh = s.token.is_some() && s.token_exp > now + REFRESH_MARGIN_SECS;
     if !fresh {
@@ -1447,8 +1410,8 @@ pub async fn credential(
 pub async fn token_for_deployment(ctx: &Ctx, handle: &str) -> Result<String, SignInError> {
     let named = named_origin(ctx, None)?;
     let file = SessionFile::load(&ctx.dir()?)?;
-    let s = file.pick(named.as_ref().map(|o| o.text.as_str()))?;
-    let client = IdentityClient::new(Origin::parse(&s.origin, true)?);
+    let s = file.pick(named.as_deref())?;
+    let client = IdentityClient::new(identity_url(&s.origin, true)?);
     let answer = client
         .post(
             "/token",
@@ -1632,39 +1595,46 @@ mod tests {
 
     #[test]
     fn plain_http_is_for_this_computer_unless_the_setting_says_so() {
-        assert!(Origin::parse("http://127.0.0.1:8082", false).is_ok());
-        assert!(Origin::parse("http://localhost:8082/", false).is_ok());
-        let e = Origin::parse("http://id.example.com", false).unwrap_err();
+        assert!(identity_url("http://127.0.0.1:8082", false).is_ok());
+        assert!(identity_url("http://localhost:8082/", false).is_ok());
+        assert!(identity_url("http://[::1]:8082", false).is_ok());
+        let e = identity_url("http://id.example.com", false).unwrap_err();
         assert_eq!(e.setting(), Some(PLAIN_HTTP_ENV));
-        assert!(Origin::parse("http://id.example.com", true).is_ok());
+        assert!(identity_url("http://id.example.com", true).is_ok());
         assert_eq!(
-            Origin::parse("id.example.com/", false).unwrap().text,
+            origin_text(&identity_url("id.example.com/", false).unwrap()),
             "https://id.example.com"
+        );
+        assert_eq!(
+            origin_text(&identity_url("http://127.0.0.1:80", false).unwrap()),
+            "http://127.0.0.1"
         );
     }
 
     #[test]
     fn a_base_path_is_kept_and_every_route_goes_under_it() {
-        let o = Origin::parse("https://console.example.com/identity/", false).unwrap();
-        assert_eq!(o.text, "https://console.example.com/identity");
-        assert_eq!(o.base, "/identity");
-        assert_eq!(o.endpoint.host, "console.example.com");
+        let o = identity_url("https://console.example.com/identity/", false).unwrap();
+        assert_eq!(origin_text(&o), "https://console.example.com/identity");
+        assert_eq!(o.prefix, "/identity");
+        assert_eq!(o.host, "console.example.com");
         assert_eq!(
-            approval_url(&o.text, 1, "s", "c"),
+            approval_url(&origin_text(&o), 1, "s", "c"),
             "https://console.example.com/identity/cli?port=1&state=s&code_challenge=c"
         );
         assert_eq!(
-            Origin::parse("http://localhost:8081/a/b", false)
+            identity_url("http://localhost:8081/a/b", false)
                 .unwrap()
-                .base,
+                .prefix,
             "/a/b"
         );
         for bad in [
             "https://h.example.com/../x",
             "https://h.example.com/a//b",
             "https://h.example.com/a?b",
+            "ftp://h.example.com",
+            "https://h.example.com:port",
         ] {
-            let e = Origin::parse(bad, false).unwrap_err();
+            let e = identity_url(bad, false).unwrap_err();
             assert_eq!(e.setting(), Some(IDENTITY_URL_ENV), "{bad}");
         }
     }
@@ -1680,20 +1650,29 @@ mod tests {
         assert!(parse_machine_key("ordo-mk-v1:m_abc:short").is_none());
     }
 
-    #[test]
-    fn every_refusal_says_what_to_do_next() {
-        let refused = |code: &str| SignInError::Refused {
+    fn service(error: DoorError) -> SignInError {
+        SignInError::Service {
             origin: "https://id.example.com".into(),
+            error,
+        }
+    }
+
+    fn refused(code: &str, setting: Option<&str>, retry: Option<bool>) -> SignInError {
+        service(DoorError::Refused {
             status: 403,
             code: code.into(),
             message: "m".into(),
-            setting: None,
-            retry: false,
-        };
-        assert!(refused("presence_required")
+            setting: setting.map(str::to_string),
+            retry,
+        })
+    }
+
+    #[test]
+    fn every_refusal_says_what_to_do_next() {
+        assert!(refused("presence_required", None, Some(false))
             .render()
             .contains("ordo login --touch"));
-        assert!(refused("session_ended")
+        assert!(refused("session_ended", None, Some(false))
             .render()
             .contains("ordo login https://id.example.com"));
         assert!(SignInError::NotSignedIn { origin: None }
@@ -1703,6 +1682,140 @@ mod tests {
             origins: vec!["https://a".into(), "https://b".into()],
         };
         assert!(which.render().contains("setting: ORDO_IDENTITY_URL"));
+    }
+
+    #[test]
+    fn a_refusal_naming_a_setting_prints_it() {
+        let e = refused(
+            "wrong_audience",
+            Some("ORDO_IDENTITY_DEPLOYMENT"),
+            Some(false),
+        );
+        assert_eq!(e.setting(), Some("ORDO_IDENTITY_DEPLOYMENT"));
+        assert_eq!(e.code(), Some("wrong_audience"));
+        let out = e.outcome();
+        assert_eq!(out.code, 1);
+        assert_eq!(
+            out.report,
+            "REFUSED  [wrong_audience] m (https://id.example.com)\n         next: set \
+             ORDO_IDENTITY_DEPLOYMENT (or `--deployment <handle>`) to the deployment this \
+             service serves, then run `ordo login https://id.example.com` again\n         \
+             setting: ORDO_IDENTITY_DEPLOYMENT\n"
+        );
+    }
+
+    #[test]
+    fn the_services_retry_word_decides_the_next_step() {
+        // Its own word, not the status, says whether a retry can help.
+        let again = refused("try_again", None, Some(true));
+        assert!(again.may_retry());
+        assert!(again.render().contains("next: try again in a moment"));
+        let broken = service(DoorError::Failed {
+            status: 500,
+            code: "setting_refused".into(),
+            message: "m".into(),
+            setting: None,
+            retry: Some(false),
+        });
+        assert!(!broken.may_retry());
+        assert!(broken
+            .render()
+            .contains("next: fix what the message says, then run this again"));
+    }
+
+    #[test]
+    fn a_service_that_is_down_says_check_the_address() {
+        let e = service(DoorError::Unreachable {
+            url: "https://id.example.com/token".into(),
+            cause: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
+        });
+        assert!(e.may_retry());
+        assert_eq!(e.code(), None);
+        assert_eq!(e.setting(), None);
+        assert_eq!(
+            e.render(),
+            "REFUSED  the identity service at https://id.example.com/token did not answer: \
+             refused\n         next: check the address and try again; it comes from \
+             ORDO_IDENTITY_URL or `ordo login <url>`\n"
+        );
+        let t = service(DoorError::TimedOut {
+            url: "https://id.example.com/token".into(),
+            secs: 30,
+        });
+        assert!(t
+            .to_string()
+            .ends_with("did not answer: no answer in 30 seconds"));
+    }
+
+    /// A service on a loopback port that answers every request with
+    /// `answer`, whole.
+    async fn stub(answer: Vec<u8>) -> DoorUrl {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(&answer).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        identity_url(&format!("http://127.0.0.1:{port}"), false).unwrap()
+    }
+
+    fn json_answer(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn the_client_keeps_the_services_setting_and_retry_word() {
+        let url = stub(json_answer(
+            "403 Forbidden",
+            r#"{"error":"wrong_audience","message":"m","retry":false,"setting":"ORDO_IDENTITY_DEPLOYMENT"}"#,
+        ))
+        .await;
+        let e = IdentityClient::new(url)
+            .post("/token", json!({}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Some("wrong_audience"));
+        assert_eq!(e.setting(), Some("ORDO_IDENTITY_DEPLOYMENT"));
+        assert!(!e.may_retry());
+        assert!(e.render().contains("setting: ORDO_IDENTITY_DEPLOYMENT"));
+
+        let big = format!("\"{}\"", "x".repeat(MAX_ANSWER_BYTES));
+        let url = stub(json_answer("200 OK", &big)).await;
+        let e = IdentityClient::new(url)
+            .get("/people", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            e.service_error(),
+            Some(DoorError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn an_answer_too_large_is_not_read() {
+        let e = service(DoorError::TooLarge {
+            url: "https://id.example.com/people".into(),
+            max: MAX_ANSWER_BYTES,
+        });
+        assert!(!e.may_retry());
+        assert_eq!(
+            e.render(),
+            "REFUSED  https://id.example.com answered something this CLI cannot read: an \
+             answer over 1048576 bytes\n         next: check that the address is the identity \
+             service, not the deployment or the console\n"
+        );
     }
 
     #[test]

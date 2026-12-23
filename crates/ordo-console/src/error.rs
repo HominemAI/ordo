@@ -115,10 +115,14 @@ pub enum ConsoleError {
     /// Deployment people live in the identity service, and this console
     /// has none set (`ORDO_IDENTITY_URL` unset).
     NoIdentityService,
-    /// A management call to the identity service failed or was refused
-    /// (`crate::identity::IdentityClient::call`). Its `presence_required`
-    /// is turned into [`ConsoleError::StepUpNeeded`] where it is met.
-    Identity(crate::identity::IdentityError),
+    /// A call to the identity service at `url` failed or was refused
+    /// (`crate::identity::IdentityClient`): the shared door client's one
+    /// error, kept whole. Its `presence_required` is turned into
+    /// [`ConsoleError::StepUpNeeded`] where it is met.
+    Identity {
+        url: String,
+        error: crate::door::DoorError,
+    },
     /// A call to the supervisor's socket failed or was refused
     /// (`crate::runtime`): it did not answer, refused the call, or a
     /// setting is wrong. `check-config` refusals and rollbacks are
@@ -166,11 +170,11 @@ impl ConsoleError {
             ConsoleError::Passkey(_) => FaultClass::Refused,
             ConsoleError::Internal(_) => FaultClass::Broken,
             ConsoleError::Door(e) => e.class(),
-            ConsoleError::Identity(e) if e.retryable() => FaultClass::Retryable,
-            ConsoleError::Identity(crate::identity::IdentityError::Refused { .. }) => {
+            ConsoleError::Identity { error, .. } if error.retryable() => FaultClass::Retryable,
+            ConsoleError::Identity { error, .. } if error.door_code().is_some() => {
                 FaultClass::Refused
             }
-            ConsoleError::Identity(_) => FaultClass::Broken,
+            ConsoleError::Identity { .. } => FaultClass::Broken,
             ConsoleError::Supervisor(e) => match e.kind() {
                 ordo_supervisor::Kind::Unavailable => FaultClass::Retryable,
                 ordo_supervisor::Kind::Internal => FaultClass::Broken,
@@ -198,7 +202,9 @@ impl ConsoleError {
             }
             ConsoleError::TokenRefused(e) => token_setting(e),
             ConsoleError::MovedToIdentityService { .. } => Some(crate::identity::URL_ENV),
-            ConsoleError::Identity(e) if e.code().is_none() => Some(crate::identity::URL_ENV),
+            ConsoleError::Identity { error, .. } if error.door_code().is_none() => {
+                Some(crate::identity::URL_ENV)
+            }
             ConsoleError::NoIdentityService => Some(crate::identity::URL_ENV),
             _ => None,
         }
@@ -243,10 +249,10 @@ impl ConsoleError {
             ConsoleError::PersonOnly => "person_only",
             ConsoleError::MovedToIdentityService { .. } => "moved_to_identity_service",
             ConsoleError::NoIdentityService => "no_identity_service",
-            ConsoleError::Identity(crate::identity::IdentityError::Refused { .. }) => {
+            ConsoleError::Identity { error, .. } if error.door_code().is_some() => {
                 "identity_refused"
             }
-            ConsoleError::Identity(_) => "identity_service_not_answering",
+            ConsoleError::Identity { .. } => "identity_service_not_answering",
             ConsoleError::Supervisor(e) => match e.kind() {
                 ordo_supervisor::Kind::Unavailable => "supervisor_not_answering",
                 ordo_supervisor::Kind::NotAllowed => "not_allowed",
@@ -300,8 +306,8 @@ impl ConsoleError {
             ConsoleError::NotLinked | ConsoleError::AlreadyLinked | ConsoleError::KeyRefused => {
                 StatusCode::CONFLICT
             }
-            ConsoleError::Identity(crate::identity::IdentityError::Refused { status, .. }) => {
-                match *status {
+            ConsoleError::Identity { error, .. } if error.door_code().is_some() => {
+                match error.status().unwrap_or(502) {
                     400 => StatusCode::BAD_REQUEST,
                     404 => StatusCode::NOT_FOUND,
                     409 => StatusCode::CONFLICT,
@@ -311,13 +317,15 @@ impl ConsoleError {
                 }
             }
             ConsoleError::NoIdentityService => StatusCode::CONFLICT,
-            ConsoleError::Identity(e) if e.retryable() => StatusCode::SERVICE_UNAVAILABLE,
+            ConsoleError::Identity { error, .. } if error.retryable() => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             ConsoleError::Supervisor(e) => match e.kind() {
                 ordo_supervisor::Kind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
                 ordo_supervisor::Kind::NotAllowed => StatusCode::FORBIDDEN,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             },
-            ConsoleError::Identity(_) => StatusCode::BAD_GATEWAY,
+            ConsoleError::Identity { .. } => StatusCode::BAD_GATEWAY,
         }
     }
 }
@@ -421,7 +429,7 @@ impl fmt::Display for ConsoleError {
                  machine key calls the deployment's door itself, and a break-glass token is \
                  for the `ordo` CLI on the host",
             ),
-            ConsoleError::Identity(e) => e.fmt(f),
+            ConsoleError::Identity { url, error } => crate::identity::describe(f, url, error),
             ConsoleError::Supervisor(e) => write!(f, "the supervisor: {e}"),
             ConsoleError::NoIdentityService => write!(
                 f,
@@ -493,7 +501,7 @@ impl std::error::Error for ConsoleError {
             ConsoleError::Passkey(e) => Some(e),
             ConsoleError::Door(e) => Some(e),
             ConsoleError::TokenRefused(e) => Some(e),
-            ConsoleError::Identity(e) => Some(e),
+            ConsoleError::Identity { error, .. } => Some(error),
             ConsoleError::Supervisor(e) => Some(e),
             ConsoleError::Setting { cause, .. } => cause
                 .as_deref()
@@ -550,9 +558,14 @@ impl IntoResponse for ConsoleError {
         } {
             body["doorError"] = serde_json::Value::String(code.to_string());
         }
-        if let ConsoleError::Identity(e) = &self {
-            if let Some(code) = e.code() {
+        if let ConsoleError::Identity { error, .. } = &self {
+            if let Some(code) = error.door_code() {
                 body["identityError"] = serde_json::Value::String(code.to_string());
+            }
+            // The setting the service's own refusal names, beside the
+            // console's `setting`, which names the console's.
+            if let Some(setting) = error.setting() {
+                body["identitySetting"] = serde_json::Value::String(setting.to_string());
             }
         }
         if let ConsoleError::StepUpNeeded { window_secs }

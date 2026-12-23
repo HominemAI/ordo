@@ -81,7 +81,7 @@ async fn token(
 /// `step_up_required`, so the page takes one touch for either.
 async fn relay(
     c: &Console,
-    method: &str,
+    method: &'static str,
     path: &str,
     token: &str,
     body: Option<&Value>,
@@ -89,11 +89,15 @@ async fn relay(
     client(c)?
         .call(method, path, token, body)
         .await
-        .map_err(|e| match e.code() {
-            Some("presence_required") => ConsoleError::StepUpNeeded {
-                window_secs: STEP_UP_WINDOW_SECS,
-            },
-            _ => ConsoleError::Identity(e),
+        .map_err(|e| match &e {
+            ConsoleError::Identity { error, .. }
+                if error.door_code() == Some("presence_required") =>
+            {
+                ConsoleError::StepUpNeeded {
+                    window_secs: STEP_UP_WINDOW_SECS,
+                }
+            }
+            _ => e,
         })
 }
 

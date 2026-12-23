@@ -1626,6 +1626,7 @@ fn granter_error(
             status,
             code,
             message,
+            ..
         } => PeerClientError::GranterRefused {
             retry_after: None,
             peer: granter.peer.clone(),
@@ -1641,6 +1642,7 @@ fn granter_error(
             code,
             message,
             retry_after,
+            ..
         } => PeerClientError::GranterRefused {
             retry_after: retry_after.map(|d| d.as_secs().max(1)),
             peer: granter.peer.clone(),
@@ -1994,6 +1996,8 @@ mod tests {
             retry_after: Some(Duration::from_secs(7)),
             code: "server_busy".into(),
             message: "pool is full".into(),
+            setting: None,
+            retry: None,
         };
         for status in [429u16, 503] {
             let e = granter_error(&granter, "list", "a read", &limits, busy(status));
@@ -2009,6 +2013,8 @@ mod tests {
             retry_after: None,
             code: String::new(),
             message: "busy".into(),
+            setting: None,
+            retry: None,
         };
         let e = granter_error(&granter, "list", "a read", &limits, none);
         assert_eq!(e.to_exec_error().retry_after, None);

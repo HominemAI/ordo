@@ -171,6 +171,8 @@ pub fn sign_challenge(key: &SigningKey, challenge: &str) -> Result<String, Conso
             status: 200,
             code: String::new(),
             message: "the door's challenge is not base64url".into(),
+            setting: None,
+            retry: None,
         })
     })?;
     let mut msg = SIGNED_PREFIX.to_vec();
@@ -187,6 +189,8 @@ fn text(v: &Value, field: &str) -> Result<String, ConsoleError> {
                 status: 200,
                 code: String::new(),
                 message: format!("the door's answer has no `{field}`"),
+                setting: None,
+                retry: None,
             })
         })
 }
@@ -607,6 +611,8 @@ impl DoorLink {
                     "the deployment did not admit this passkey to its own space ({outcome}): \
                      it is not an owner the deployment named. {HOW_TO_LINK}"
                 ),
+                setting: None,
+                retry: None,
             }))
         };
         // The owner's own session is never kept, whatever happened.
@@ -640,6 +646,8 @@ impl DoorLink {
                     status: 200,
                     code: String::new(),
                     message: format!("{ADD} answered no key id"),
+                    setting: None,
+                    retry: None,
                 })
             })?
             .to_string();

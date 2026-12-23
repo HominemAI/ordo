@@ -137,3 +137,38 @@ fn the_moved_callers_carry_no_text_errors() {
     }
     assert!(found.is_empty(), "{found:?}");
 }
+
+#[test]
+fn the_identity_service_is_reached_only_through_the_door_client() {
+    // The CLI's sign-in and the console's identity calls had a transport
+    // and an error each; both send through `DoorClient` now and keep its
+    // `DoorError` whole.
+    let files = [
+        "ordo-cli/src/signin.rs",
+        "ordo-cli/src/people.rs",
+        "ordo-console/src/identity.rs",
+    ];
+    let needles = [
+        needle(&["ordo_blob::", "http"]),
+        needle(&["hyper::", "client"]),
+        needle(&["TcpStream::", "connect"]),
+        needle(&["tokio_", "rustls"]),
+        needle(&["enum ", "IdentityError"]),
+        needle(&["struct ", "ServiceUrl"]),
+        needle(&["fn ", "is_loopback"]),
+    ];
+    let all = sources();
+    let mut found = Vec::new();
+    for f in files {
+        let (_, text) = all
+            .iter()
+            .find(|(file, _)| file == f)
+            .unwrap_or_else(|| panic!("{f} is gone; update this scan"));
+        for n in &needles {
+            if text.contains(n.as_str()) {
+                found.push(format!("{f}: {n}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:?}");
+}

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::operator::Outcome;
 use crate::signin::{
-    credential, touch_if_interactive, when, Args, Ctx, IdentityClient, Origin, SignInError,
+    credential, touch_if_interactive, when, Args, Ctx, IdentityClient, SignInError,
     IDENTITY_URL_ENV,
 };
 
@@ -82,7 +82,7 @@ async fn act(ctx: &Ctx, a: &Args) -> Result<Outcome, SignInError> {
         problem: "is unset, and a raw token does not say which identity service issued it".into(),
         fix: format!("set {IDENTITY_URL_ENV}, or pass `--identity <url>`"),
     })?;
-    let client = IdentityClient::new(Origin::parse(&origin, true)?);
+    let client = IdentityClient::new(crate::signin::identity_url(&origin, true)?);
     let t = Some(cred.token.as_str());
     let now = ctx.clock.now();
     let out = match call {

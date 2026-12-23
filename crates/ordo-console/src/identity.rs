@@ -38,21 +38,25 @@
 //!   people, invites, machine keys and the audit log, with the person's
 //!   own token as the bearer, so the service decides who may.
 //!
-//! # One error
+//! # One client, one error
 //!
-//! Every failure to reach the service, and every refusal it answers, is
-//! [`IdentityError`]. A token that
-//! does not verify is a [`DeploymentTokenError`], which the console's edge
-//! answers as `token_refused`.
+//! Every call to the service goes through the shared door client
+//! ([`DoorClient`], `ordo-door-client`), the one the CLI's `ordo login`
+//! uses too (AGENTS.md rule 9). Every failure to reach the service, and
+//! every refusal it answers, is that client's [`DoorError`], kept whole
+//! with the address in [`ConsoleError::Identity`]: its code, the setting
+//! it names and the service's own `retry` word. [`describe`] says it in
+//! the identity service's words. A token that does not verify is a
+//! [`DeploymentTokenError`], which the console's edge answers as
+//! `token_refused`.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
+pub use ordo_door_client::Passed;
+use ordo_door_client::{DoorClient, DoorError, DoorRequest, DoorUrl};
 use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenError, Expect};
 use ordo_identity::jose::{self, Alg, JoseError, Jwks};
 use ordo_identity::origin::Origin;
@@ -104,133 +108,42 @@ pub const MAX_CALL_BYTES: usize = 512 * 1024;
 
 // ── settings ─────────────────────────────────────────────────────────────
 
-/// Where the service is, as the console reaches it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceUrl {
-    pub https: bool,
-    pub host: String,
-    pub port: u16,
-    /// Empty, or a path starting `/` with no trailing `/`.
-    pub prefix: String,
-}
-
-impl ServiceUrl {
-    /// Read `ORDO_IDENTITY_URL`. `plain_ok` is `ORDO_IDENTITY_PLAIN_HTTP=on`.
-    pub fn parse(text: &str, plain_ok: bool) -> Result<ServiceUrl, ConsoleError> {
-        let bad = |why: &str| {
-            ConsoleError::setting(
-                URL_ENV,
-                format!("is `{text}`, which {why}"),
-                format!(
-                    "Set {URL_ENV} to where the console reaches the identity service, such \
-                     as http://127.0.0.1:8082 in the one image, or unset it to keep the \
-                     console's own sign-in"
-                ),
-            )
-        };
-        let t = text.trim().trim_end_matches('/');
-        let (https, rest) = if let Some(r) = t.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = t.strip_prefix("http://") {
-            (false, r)
-        } else {
-            return Err(bad("is not an http:// or https:// address"));
-        };
-        let (authority, prefix) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].to_string()),
-            None => (rest, String::new()),
-        };
-        if authority.is_empty() || authority.contains('@') || prefix.contains(['?', '#']) {
-            return Err(bad("is not scheme://host[:port][/path]"));
-        }
-        let (host, port_text) = if let Some(v6) = authority.strip_prefix('[') {
-            match v6.split_once(']') {
-                Some((h, "")) => (h, None),
-                Some((h, p)) => match p.strip_prefix(':') {
-                    Some(p) => (h, Some(p)),
-                    None => return Err(bad("is not scheme://host[:port][/path]")),
-                },
-                None => return Err(bad("is not scheme://host[:port][/path]")),
-            }
-        } else {
-            match authority.split_once(':') {
-                Some((h, p)) => (h, Some(p)),
-                None => (authority, None),
-            }
-        };
-        let port = match port_text {
-            None if https => 443,
-            None => 80,
-            Some(p) => p
-                .parse::<u16>()
-                .map_err(|_| bad("has a port that is not a number"))?,
-        };
-        if host.is_empty() {
-            return Err(bad("names no host"));
-        }
-        let host = host.to_string();
-        if !https && !plain_ok && !is_loopback(&host) {
-            return Err(ConsoleError::setting(
-                URL_ENV,
-                format!(
-                    "is `{text}`: plain http:// to a host that is not loopback would let \
-                     anyone on the way swap the keys the console trusts"
-                ),
-                format!(
-                    "Use https://, or set {PLAIN_HTTP_ENV}=on if the console and the identity \
-                     service share a private network you trust"
-                ),
-            ));
-        }
-        Ok(ServiceUrl {
-            https,
-            host,
-            port,
-            prefix,
-        })
-    }
-
-    /// The address as text, for messages.
-    pub fn display(&self) -> String {
-        let scheme = if self.https { "https" } else { "http" };
-        format!(
-            "{scheme}://{}:{}{}",
-            self.host_text(),
-            self.port,
-            self.prefix
+/// Read `ORDO_IDENTITY_URL` into the shared door address
+/// ([`DoorUrl`], the one address type). `plain_ok` is
+/// `ORDO_IDENTITY_PLAIN_HTTP=on`.
+pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, ConsoleError> {
+    let url = DoorUrl::parse(text).map_err(|e| {
+        ConsoleError::setting(
+            URL_ENV,
+            format!("is `{text}`, which {}", e.why()),
+            format!(
+                "Set {URL_ENV} to where the console reaches the identity service, such \
+                 as http://127.0.0.1:8082 in the one image, or unset it to keep the \
+                 console's own sign-in"
+            ),
         )
+    })?;
+    if url.plain_to_remote() && !plain_ok {
+        return Err(ConsoleError::setting(
+            URL_ENV,
+            format!(
+                "is `{text}`: plain http:// to a host that is not loopback would let \
+                 anyone on the way swap the keys the console trusts"
+            ),
+            format!(
+                "Use https://, or set {PLAIN_HTTP_ENV}=on if the console and the identity \
+                 service share a private network you trust"
+            ),
+        ));
     }
-
-    fn host_text(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        }
-    }
-
-    fn host_header(&self) -> String {
-        let default = if self.https { 443 } else { 80 };
-        if self.port == default {
-            self.host_text()
-        } else {
-            format!("{}:{}", self.host_text(), self.port)
-        }
-    }
-}
-
-fn is_loopback(host: &str) -> bool {
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    Ok(url)
 }
 
 /// What the console needs to send people to the service and verify the
 /// tokens they come back with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentitySettings {
-    pub url: ServiceUrl,
+    pub url: DoorUrl,
     /// `ORDO_IDENTITY_ORIGIN`, as the service writes it in `iss`.
     pub issuer: String,
     /// [`BASE_PATH_ENV`], checked: empty, or `/` and plain segments.
@@ -267,7 +180,7 @@ impl IdentitySettings {
                     format!("{PLAIN_HTTP_ENV}: {e}"),
                 )
             })?;
-        let url = ServiceUrl::parse(&url_text, plain_ok)?;
+        let url = service_url(&url_text, plain_ok)?;
         let Some(issuer_text) = set(ISSUER_ENV) else {
             return Err(ConsoleError::setting(
                 ISSUER_ENV,
@@ -340,121 +253,64 @@ impl IdentitySettings {
     }
 }
 
-/// One request passed through to the service ([`IdentityClient::forward`]).
-pub struct Passed {
-    pub status: u16,
-    pub headers: Vec<(String, Vec<u8>)>,
-    pub body: Vec<u8>,
-}
+// ── the one error, in the service's words ────────────────────────────────
 
-// ── the one error ────────────────────────────────────────────────────────
-
-/// Why the service's keys could not be fetched. Every variant names the
-/// address, keeps its cause, and says whether a retry can help.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum IdentityError {
-    /// No connection: the service is down or the address is wrong.
-    Unreachable { url: String, cause: std::io::Error },
-    /// The service did not answer in [`FETCH_TIMEOUT`].
-    TimedOut { url: String, secs: u64 },
-    /// The TLS handshake failed.
-    Tls {
-        url: String,
-        cause: Box<dyn std::error::Error + Send + Sync>,
-    },
-    /// The HTTP exchange broke.
-    Protocol { url: String, cause: hyper::Error },
-    /// The service answered with a status other than 200.
-    Answered { url: String, status: u16 },
-    /// The answer is not a key set the console can use.
-    Unusable { url: String, why: &'static str },
-    /// The service refused a management call, in its own words: `code` is
-    /// its one word (`presence_required`, `last_admin`, `name_taken`, ...).
-    Refused {
-        url: String,
-        status: u16,
-        code: String,
-        message: String,
-    },
-}
-
-impl IdentityError {
-    /// Can the same fetch succeed later with nothing changed here?
-    pub fn retryable(&self) -> bool {
-        match self {
-            IdentityError::Unreachable { .. }
-            | IdentityError::TimedOut { .. }
-            | IdentityError::Protocol { .. } => true,
-            IdentityError::Answered { status, .. } => *status >= 500 || *status == 429,
-            IdentityError::Tls { .. } | IdentityError::Unusable { .. } => false,
-            IdentityError::Refused { status, .. } => *status >= 500 || *status == 429,
+/// A failed call to the service at `url`, said as the deployment owner
+/// reads it: what happened, and which setting to look at. `url` is the
+/// address and path the call went to.
+pub fn describe(f: &mut fmt::Formatter<'_>, url: &str, error: &DoorError) -> fmt::Result {
+    match error {
+        DoorError::Busy { code, message, .. }
+        | DoorError::Refused { code, message, .. }
+        | DoorError::Failed { code, message, .. }
+            if !code.is_empty() =>
+        {
+            let message = if message.is_empty() { code } else { message };
+            write!(f, "the identity service refused: {message}")
         }
-    }
-
-    /// The service's own word for a refusal, when it gave one.
-    pub fn code(&self) -> Option<&str> {
-        match self {
-            IdentityError::Refused { code, .. } => Some(code),
-            _ => None,
+        DoorError::Busy { status, .. }
+        | DoorError::Refused { status, .. }
+        | DoorError::Failed { status, .. } => write!(
+            f,
+            "the identity service at {url} answered {status}; check that {URL_ENV} names the \
+             identity service"
+        ),
+        DoorError::Unreachable { url, cause } => write!(
+            f,
+            "the identity service at {url} could not be reached ({cause}); check that it \
+             runs and that {URL_ENV} names it"
+        ),
+        DoorError::TimedOut { url, secs } => {
+            write!(
+                f,
+                "the identity service at {url} did not answer in {secs} s"
+            )
         }
-    }
-}
-
-impl fmt::Display for IdentityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            IdentityError::Unreachable { url, cause } => write!(
-                f,
-                "the identity service at {url} could not be reached ({cause}); check that it \
-                 runs and that {URL_ENV} names it"
-            ),
-            IdentityError::TimedOut { url, secs } => {
-                write!(
-                    f,
-                    "the identity service at {url} did not answer in {secs} s"
-                )
-            }
-            IdentityError::Tls { url, cause } => write!(
-                f,
-                "TLS to the identity service at {url} failed ({cause}); check its certificate \
-                 and {URL_ENV}"
-            ),
-            IdentityError::Protocol { url, cause } => {
-                write!(f, "the exchange with {url} broke: {cause}")
-            }
-            IdentityError::Answered { url, status } => write!(
-                f,
-                "the identity service at {url} answered {status}; check that \
-                 {URL_ENV} names the identity service"
-            ),
-            IdentityError::Unusable { url, why } => write!(
-                f,
-                "the identity service at {url} answered nothing the console can use ({why})"
-            ),
-            IdentityError::Refused { message, .. } => {
-                write!(f, "the identity service refused: {message}")
-            }
+        DoorError::Tls { url, cause } => write!(
+            f,
+            "TLS to the identity service at {url} failed ({cause}); check its certificate \
+             and {URL_ENV}"
+        ),
+        DoorError::Protocol { url, cause } => {
+            write!(f, "the exchange with {url} broke: {cause}")
         }
-    }
-}
-
-impl std::error::Error for IdentityError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            IdentityError::Unreachable { cause, .. } => Some(cause),
-            IdentityError::Tls { cause, .. } => Some(cause.as_ref()),
-            IdentityError::Protocol { cause, .. } => Some(cause),
-            _ => None,
-        }
+        DoorError::Unreadable { url, why, .. } => write!(
+            f,
+            "the identity service at {url} answered nothing the console can use ({why})"
+        ),
+        DoorError::TooLarge { url, max } => write!(
+            f,
+            "the identity service at {url} answered nothing the console can use (the answer \
+             is larger than {max} bytes)"
+        ),
+        other => write!(f, "the identity service at {url}: {other}"),
     }
 }
 
 // ── the set ──────────────────────────────────────────────────────────────
 
 /// Keep only the Ed25519 keys whose `kid` is their RFC 7638 thumbprint.
-pub fn usable_set(bytes: &[u8]) -> Result<Jwks, &'static str> {
-    let v: Value = serde_json::from_slice(bytes).map_err(|_| "not JSON")?;
+pub fn usable_set(v: &Value) -> Result<Jwks, &'static str> {
     let list = v
         .get("keys")
         .and_then(Value::as_array)
@@ -493,7 +349,7 @@ struct Held {
 /// The one client. Share it as an `Arc`.
 pub struct IdentityClient {
     settings: IdentitySettings,
-    tls: Option<Arc<rustls::ClientConfig>>,
+    client: DoorClient,
     held: RwLock<Held>,
     fetching: tokio::sync::Mutex<()>,
     fetches: AtomicU64,
@@ -508,18 +364,10 @@ impl fmt::Debug for IdentityClient {
 
 impl IdentityClient {
     pub fn new(settings: IdentitySettings, clock: Clock) -> IdentityClient {
-        let tls = settings.url.https.then(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            )
-        });
+        let client = DoorClient::new(settings.url.clone());
         IdentityClient {
             settings,
-            tls,
+            client,
             held: RwLock::new(Held::default()),
             fetching: tokio::sync::Mutex::new(()),
             fetches: AtomicU64::new(0),
@@ -548,7 +396,7 @@ impl IdentityClient {
 
     /// Fetch the set and hold it. One fetch at a time; a caller that waited
     /// for another's fetch does not fetch again.
-    pub async fn refresh(&self) -> Result<(), IdentityError> {
+    pub async fn refresh(&self) -> Result<(), ConsoleError> {
         let seen = self.fetches.load(Ordering::SeqCst);
         let _one = self.fetching.lock().await;
         if self.fetches.load(Ordering::SeqCst) != seen {
@@ -559,12 +407,40 @@ impl IdentityClient {
         answer
     }
 
-    async fn fetch_and_keep(&self) -> Result<(), IdentityError> {
-        let url = self.settings.url.display();
-        let body = self.fetch().await?;
-        let jwks = usable_set(&body).map_err(|why| IdentityError::Unusable { url, why })?;
+    async fn fetch_and_keep(&self) -> Result<(), ConsoleError> {
+        let url = self.settings.url.url(JWKS_PATH);
+        let failed = |error| ConsoleError::Identity {
+            url: url.clone(),
+            error,
+        };
+        let set = self
+            .client
+            .clone()
+            .with_max_answer(MAX_SET_BYTES)
+            .send(DoorRequest::get(JWKS_PATH).timeout(FETCH_TIMEOUT))
+            .await
+            .map_err(failed)?;
+        let jwks = usable_set(&set).map_err(|why| {
+            failed(DoorError::Unreadable {
+                url: url.clone(),
+                status: 200,
+                why: why.to_string(),
+            })
+        })?;
         self.held.write().expect("identity keys").jwks = Some(Arc::new(jwks));
         Ok(())
+    }
+
+    /// A failed call to `path` (its query left out), as the console's
+    /// error.
+    fn failed(&self, path: &str, error: DoorError) -> ConsoleError {
+        ConsoleError::Identity {
+            url: self
+                .settings
+                .url
+                .url(path.split('?').next().unwrap_or(path)),
+            error,
+        }
     }
 
     /// Verify a bearer token: signature and `kid` against the set held,
@@ -636,110 +512,40 @@ impl IdentityClient {
         })
     }
 
-    async fn fetch(&self) -> Result<Vec<u8>, IdentityError> {
-        let u = &self.settings.url;
-        let shown = format!("{}{JWKS_PATH}", u.display());
-        let req = hyper::Request::builder()
-            .method("GET")
-            .uri(format!("{}{JWKS_PATH}", u.prefix))
-            .header(hyper::header::HOST, u.host_header())
-            .header(hyper::header::ACCEPT, "application/json")
-            .body(Full::new(Bytes::new()))
-            .map_err(|_| IdentityError::Unusable {
-                url: shown.clone(),
-                why: "the request could not be built",
-            })?;
-        let (status, body) =
-            match tokio::time::timeout(FETCH_TIMEOUT, self.exchange(&shown, req)).await {
-                Ok(r) => r?,
-                Err(_) => {
-                    return Err(IdentityError::TimedOut {
-                        url: shown,
-                        secs: FETCH_TIMEOUT.as_secs(),
-                    })
-                }
-            };
-        if status != 200 {
-            return Err(IdentityError::Answered { url: shown, status });
-        }
-        body.ok_or(IdentityError::Unusable {
-            url: shown,
-            why: "the answer is larger than 64 KiB",
-        })
-    }
-
     /// One management call to the service as the person whose `bearer`
-    /// it is: `GET` or `POST` to `path` (with its query), with a JSON body
-    /// for a `POST`. The answer's JSON, or the service's refusal as
-    /// [`IdentityError::Refused`]. The token goes to the service only and
+    /// it is: `method` to `path` (with its query), with a JSON body for a
+    /// `POST`. The answer's JSON, or the service's refusal kept whole in
+    /// [`ConsoleError::Identity`]. The token goes to the service only and
     /// is never logged.
     pub async fn call(
         &self,
-        method: &str,
+        method: &'static str,
         path: &str,
         bearer: &str,
         body: Option<&Value>,
-    ) -> Result<Value, IdentityError> {
-        let u = &self.settings.url;
-        let shown = format!("{}{}", u.display(), path.split('?').next().unwrap_or(path));
-        let bytes = body.map(|b| b.to_string()).unwrap_or_default();
-        let mut req = hyper::Request::builder()
-            .method(method)
-            .uri(format!("{}{path}", u.prefix))
-            .header(hyper::header::HOST, u.host_header())
-            .header(hyper::header::ACCEPT, "application/json")
-            .header(hyper::header::AUTHORIZATION, format!("Bearer {bearer}"));
-        if body.is_some() {
-            req = req.header(hyper::header::CONTENT_TYPE, "application/json");
+    ) -> Result<Value, ConsoleError> {
+        let mut r = DoorRequest::new(method, path)
+            .bearer(bearer)
+            .timeout(FETCH_TIMEOUT);
+        r.body = body;
+        let answer = self
+            .client
+            .clone()
+            .with_max_answer(MAX_CALL_BYTES)
+            .send(r)
+            .await
+            .map_err(|e| self.failed(path, e))?;
+        if answer.is_null() {
+            return Err(self.failed(
+                path,
+                DoorError::Unreadable {
+                    url: self.settings.url.url(path),
+                    status: 200,
+                    why: "with no body".into(),
+                },
+            ));
         }
-        let req = req
-            .body(Full::new(Bytes::from(bytes)))
-            .map_err(|_| IdentityError::Unusable {
-                url: shown.clone(),
-                why: "the request could not be built",
-            })?;
-        let (status, answer) = match tokio::time::timeout(
-            FETCH_TIMEOUT,
-            self.exchange_limited(&shown, req, MAX_CALL_BYTES),
-        )
-        .await
-        {
-            Ok(r) => r?,
-            Err(_) => {
-                return Err(IdentityError::TimedOut {
-                    url: shown,
-                    secs: FETCH_TIMEOUT.as_secs(),
-                })
-            }
-        };
-        let Some(answer) = answer else {
-            return Err(IdentityError::Unusable {
-                url: shown,
-                why: "the answer is too large",
-            });
-        };
-        let json: Option<Value> = serde_json::from_slice(&answer).ok();
-        if (200..300).contains(&status) {
-            return json.ok_or(IdentityError::Unusable {
-                url: shown,
-                why: "the answer is not JSON",
-            });
-        }
-        let word = |k: &str| {
-            json.as_ref()
-                .and_then(|v| v.get(k))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        match word("error") {
-            Some(code) => Err(IdentityError::Refused {
-                url: shown,
-                status,
-                message: word("message").unwrap_or_else(|| code.clone()),
-                code,
-            }),
-            None => Err(IdentityError::Answered { url: shown, status }),
-        }
+        Ok(answer)
     }
 
     /// Pass a browser's request through to the service, as it came: the
@@ -755,28 +561,15 @@ impl IdentityClient {
         headers: &[(String, Vec<u8>)],
         peer: Option<std::net::IpAddr>,
         body: Vec<u8>,
-    ) -> Result<Passed, IdentityError> {
-        let u = &self.settings.url;
-        let shown = format!(
-            "{}{}",
-            u.display(),
-            path_and_query.split('?').next().unwrap_or(path_and_query)
-        );
-        let mut req = hyper::Request::builder()
-            .method(method)
-            .uri(format!("{}{path_and_query}", u.prefix))
-            .header(hyper::header::HOST, u.host_header());
+    ) -> Result<Passed, ConsoleError> {
         let mut forwarded_for: Option<String> = None;
+        let mut sent: Vec<(String, Vec<u8>)> = Vec::with_capacity(headers.len() + 1);
         for (k, v) in headers {
-            let name = k.to_ascii_lowercase();
-            if HOP_BY_HOP.contains(&name.as_str()) || name == "host" {
-                continue;
-            }
-            if name == "x-forwarded-for" {
+            if k.eq_ignore_ascii_case("x-forwarded-for") {
                 forwarded_for = std::str::from_utf8(v).ok().map(str::to_string);
                 continue;
             }
-            req = req.header(k.as_str(), v.as_slice());
+            sent.push((k.clone(), v.clone()));
         }
         let chain = match (forwarded_for, peer) {
             (Some(f), Some(p)) => Some(format!("{f}, {p}")),
@@ -784,171 +577,15 @@ impl IdentityClient {
             (f, None) => f,
         };
         if let Some(c) = chain {
-            req = req.header("x-forwarded-for", c);
+            sent.push(("x-forwarded-for".into(), c.into_bytes()));
         }
-        let req = req
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|_| IdentityError::Unusable {
-                url: shown.clone(),
-                why: "the request could not be passed on",
-            })?;
-        let u = &self.settings.url;
-        let tcp = tokio::time::timeout(
-            PASS_TIMEOUT,
-            tokio::net::TcpStream::connect((u.host.as_str(), u.port)),
-        )
-        .await
-        .map_err(|_| IdentityError::TimedOut {
-            url: shown.clone(),
-            secs: PASS_TIMEOUT.as_secs(),
-        })?
-        .map_err(|cause| IdentityError::Unreachable {
-            url: shown.clone(),
-            cause,
-        })?;
-        let passed = match &self.tls {
-            None => tokio::time::timeout(PASS_TIMEOUT, pass(TokioIo::new(tcp), req)).await,
-            Some(cfg) => {
-                let name =
-                    rustls::pki_types::ServerName::try_from(u.host.clone()).map_err(|e| {
-                        IdentityError::Tls {
-                            url: shown.clone(),
-                            cause: Box::new(e),
-                        }
-                    })?;
-                let tls = tokio_rustls::TlsConnector::from(cfg.clone())
-                    .connect(name, tcp)
-                    .await
-                    .map_err(|e| IdentityError::Tls {
-                        url: shown.clone(),
-                        cause: Box::new(e),
-                    })?;
-                tokio::time::timeout(PASS_TIMEOUT, pass(TokioIo::new(tls), req)).await
-            }
-        };
-        match passed {
-            Err(_) => Err(IdentityError::TimedOut {
-                url: shown,
-                secs: PASS_TIMEOUT.as_secs(),
-            }),
-            Ok(Err(cause)) => Err(IdentityError::Protocol { url: shown, cause }),
-            Ok(Ok(None)) => Err(IdentityError::Unusable {
-                url: shown,
-                why: "the answer is too large to pass on",
-            }),
-            Ok(Ok(Some(p))) => Ok(p),
-        }
-    }
-
-    async fn exchange(
-        &self,
-        shown: &str,
-        req: hyper::Request<Full<Bytes>>,
-    ) -> Result<(u16, Option<Vec<u8>>), IdentityError> {
-        self.exchange_limited(shown, req, MAX_SET_BYTES).await
-    }
-
-    async fn exchange_limited(
-        &self,
-        shown: &str,
-        req: hyper::Request<Full<Bytes>>,
-        limit: usize,
-    ) -> Result<(u16, Option<Vec<u8>>), IdentityError> {
-        let u = &self.settings.url;
-        let tcp = tokio::net::TcpStream::connect((u.host.as_str(), u.port))
+        self.client
+            .clone()
+            .with_max_answer(MAX_PASS_BYTES)
+            .pass(method, path_and_query, &sent, body, PASS_TIMEOUT)
             .await
-            .map_err(|cause| IdentityError::Unreachable {
-                url: shown.to_string(),
-                cause,
-            })?;
-        let protocol = |cause| IdentityError::Protocol {
-            url: shown.to_string(),
-            cause,
-        };
-        match &self.tls {
-            None => drive(TokioIo::new(tcp), req, limit).await.map_err(protocol),
-            Some(cfg) => {
-                let tls_err = |e: Box<dyn std::error::Error + Send + Sync>| IdentityError::Tls {
-                    url: shown.to_string(),
-                    cause: e,
-                };
-                let name = rustls::pki_types::ServerName::try_from(u.host.clone())
-                    .map_err(|e| tls_err(Box::new(e)))?;
-                let tls = tokio_rustls::TlsConnector::from(cfg.clone())
-                    .connect(name, tcp)
-                    .await
-                    .map_err(|e| tls_err(Box::new(e)))?;
-                drive(TokioIo::new(tls), req, limit).await.map_err(protocol)
-            }
-        }
+            .map_err(|e| self.failed(path_and_query, e))
     }
-}
-
-/// Headers that belong to one connection, never passed on.
-const HOP_BY_HOP: [&str; 8] = [
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
-
-/// One HTTP/1.1 exchange that keeps the answer's headers. `None` past
-/// [`MAX_PASS_BYTES`].
-async fn pass<T>(io: T, req: hyper::Request<Full<Bytes>>) -> Result<Option<Passed>, hyper::Error>
-where
-    T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    let driver = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let res = sender.send_request(req).await?;
-    let status = res.status().as_u16();
-    let headers: Vec<(String, Vec<u8>)> = res
-        .headers()
-        .iter()
-        .filter(|(k, _)| !HOP_BY_HOP.contains(&k.as_str()) && k.as_str() != "content-length")
-        .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
-        .collect();
-    let body = Limited::new(res.into_body(), MAX_PASS_BYTES)
-        .collect()
-        .await
-        .ok()
-        .map(|b| b.to_bytes().to_vec());
-    driver.abort();
-    Ok(body.map(|body| Passed {
-        status,
-        headers,
-        body,
-    }))
-}
-
-/// One HTTP/1.1 exchange. The body is `None` past `limit` bytes.
-async fn drive<T>(
-    io: T,
-    req: hyper::Request<Full<Bytes>>,
-    limit: usize,
-) -> Result<(u16, Option<Vec<u8>>), hyper::Error>
-where
-    T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    let driver = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let res = sender.send_request(req).await?;
-    let status = res.status().as_u16();
-    let body = Limited::new(res.into_body(), limit)
-        .collect()
-        .await
-        .ok()
-        .map(|b| b.to_bytes().to_vec());
-    driver.abort();
-    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -1065,13 +702,152 @@ mod tests {
         let kid = deployment_token::key_id(&key.verifying_key());
         let good = deployment_token::public_jwk(&kid, &key.verifying_key());
         let liar = deployment_token::public_jwk("chosen-by-me", &key.verifying_key());
-        let body = serde_json::json!({ "keys": [good, liar] }).to_string();
-        let jwks = usable_set(body.as_bytes()).unwrap();
+        let body = serde_json::json!({ "keys": [good, liar] });
+        let jwks = usable_set(&body).unwrap();
         assert_eq!(jwks.len(), 1);
         assert!(jwks.has(&kid) && !jwks.has("chosen-by-me"));
         let only_liar = serde_json::json!({
             "keys": [deployment_token::public_jwk("x", &key.verifying_key())]
         });
-        assert!(usable_set(only_liar.to_string().as_bytes()).is_err());
+        assert!(usable_set(&only_liar).is_err());
+    }
+
+    // ── each typed failure of a call, through the real client ────────────
+
+    /// A service on a loopback port that answers every request with
+    /// `answer`, whole.
+    async fn stub(answer: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(&answer).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn json_answer(status: &str, body: &Value) -> Vec<u8> {
+        let b = body.to_string();
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{b}",
+            b.len()
+        )
+        .into_bytes()
+    }
+
+    fn client_at(url: &str) -> IdentityClient {
+        let settings = IdentitySettings {
+            url: DoorUrl::parse(url).unwrap(),
+            issuer: "https://id.example.com".into(),
+            base_path: String::new(),
+            audience: "ordo-deployment:main".into(),
+            rp_id: "id.example.com".into(),
+        };
+        IdentityClient::new(settings, Clock::system())
+    }
+
+    /// What the console's edge answers for `e`: status and body.
+    async fn edge(e: ConsoleError) -> (u16, Value) {
+        use axum::response::IntoResponse as _;
+        let res = e.into_response();
+        let status = res.status().as_u16();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_naming_a_setting_keeps_it() {
+        let url = stub(json_answer(
+            "409 Conflict",
+            &serde_json::json!({
+                "error": "last_admin", "message": "keep one admin",
+                "retry": false, "setting": "ORDO_X",
+            }),
+        ))
+        .await;
+        let e = client_at(&url)
+            .call("POST", "/people/p_1/end", "t", None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "identity_refused");
+        let (status, body) = edge(e).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["identityError"], "last_admin");
+        assert_eq!(body["identitySetting"], "ORDO_X");
+        assert_eq!(
+            body["message"],
+            "the identity service refused: keep one admin"
+        );
+        assert_eq!(body["retry"], false);
+    }
+
+    #[tokio::test]
+    async fn the_services_retry_word_is_kept() {
+        // A 500 the service says not to retry: before, its status alone
+        // made it a retry.
+        let url = stub(json_answer(
+            "500 Internal Server Error",
+            &serde_json::json!({
+                "error": "setting_refused", "message": "m", "retry": false,
+            }),
+        ))
+        .await;
+        let e = client_at(&url)
+            .call("GET", "/people", "t", None)
+            .await
+            .unwrap_err();
+        assert!(!e.class().may_retry());
+        let (status, body) = edge(e).await;
+        assert_eq!(status, 502);
+        assert_eq!(body["retry"], false);
+    }
+
+    #[tokio::test]
+    async fn a_service_that_is_down_says_retry_and_names_the_url_setting() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        drop(l);
+        let e = client_at(&url)
+            .call("GET", "/people", "t", None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "identity_service_not_answering");
+        assert!(e.to_string().contains("could not be reached"), "{e}");
+        let (status, body) = edge(e).await;
+        assert_eq!(status, 503);
+        assert_eq!(body["retry"], true);
+        assert_eq!(body["setting"], URL_ENV);
+        // The key fetch fails the same way, and boot goes on.
+        assert!(client_at(&url).refresh().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_large_is_not_read() {
+        let big = Value::String("x".repeat(MAX_CALL_BYTES + 1));
+        let url = stub(json_answer("200 OK", &big)).await;
+        let e = client_at(&url)
+            .call("GET", "/people", "t", None)
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains(&format!("larger than {MAX_CALL_BYTES} bytes")),
+            "{e}"
+        );
+        let (status, body) = edge(e).await;
+        assert_eq!(status, 502);
+        assert_eq!(body["retry"], false);
+        assert_eq!(body["setting"], URL_ENV);
     }
 }

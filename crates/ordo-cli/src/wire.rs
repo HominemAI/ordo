@@ -1376,6 +1376,8 @@ mod tests {
             status: 403,
             code: "presence_required".into(),
             message: "m".into(),
+            setting: None,
+            retry: None,
         });
         assert!(out.report.contains("ordo login --touch"), "{}", out.report);
     }
@@ -1477,6 +1479,8 @@ mod tests {
             status: 502,
             code: String::new(),
             message: "bad gateway".into(),
+            setting: None,
+            retry: None,
         });
         assert_eq!(out.report, "REFUSED  502: bad gateway\n");
     }

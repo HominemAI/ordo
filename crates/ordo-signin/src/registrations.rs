@@ -77,12 +77,6 @@ pub struct Report {
     pub skipped: Option<String>,
 }
 
-/// [`Pool::table_exists`] with the error as text, for the sign-in and host
-/// callers whose errors are strings.
-pub async fn table_exists(pool: &Pool, name: &str) -> Result<bool, String> {
-    pool.table_exists(name).await.map_err(|e| e.to_string())
-}
-
 /// Every principal any tenant has admitted, over every database served.
 ///
 /// **A seat that was left still counts as an admission.** A left seat holds

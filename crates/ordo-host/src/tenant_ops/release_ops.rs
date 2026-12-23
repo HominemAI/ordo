@@ -859,10 +859,7 @@ impl ReleaseOps {
     /// so in practice this releases.
     async fn settle_identity(&self, space: &str, principal: &str) -> Option<&'static str> {
         let control = &self.members.control;
-        if !crate::registrations::table_exists(control, "$managed")
-            .await
-            .ok()?
-        {
+        if !control.table_exists("$managed").await.ok()? {
             return None;
         }
         let rows = control
@@ -878,9 +875,7 @@ impl ReleaseOps {
             return None;
         }
         let at = self.members.at();
-        let signed_in = crate::registrations::table_exists(control, "$signedin")
-            .await
-            .ok()?
+        let signed_in = control.table_exists("$signedin").await.ok()?
             && !control
                 .rows(&format!(
                     r#"SELECT 1 FROM "$signedin" WHERE "principal" = {}"#,

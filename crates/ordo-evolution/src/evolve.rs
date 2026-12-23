@@ -2528,7 +2528,7 @@ pub(crate) async fn expand_step(
         Some(&sa::as_kept(&x.schema, &y.schema, &kept)),
     )
     .await
-    .map_err(|e| run_err("internal", e, true))?;
+    .map_err(|e| run_err("internal", e.to_string(), true))?;
     // The step starts from X on every database: X is the baseline its
     // drift is measured against and the version its record says it left.
     p.prior = Some(x.schema.clone());

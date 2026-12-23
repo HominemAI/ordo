@@ -193,7 +193,7 @@ pub async fn bring_forward_from(
     };
     let plan = self::plan_with(pool, program, &choices, written.as_ref())
         .await
-        .map_err(internal)?;
+        .map_err(|e| internal(e.to_string()))?;
     // A drop is left pending here as on the deployment's own database.
     let plan = without_drops(&plan).into_owned();
     let statements = match apply_planned(pool, &plan, actor, op).await {

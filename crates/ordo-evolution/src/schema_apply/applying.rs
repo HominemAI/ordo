@@ -86,7 +86,7 @@ pub async fn apply(
     program: &Program,
     actor: &str,
     op: &str,
-) -> (Result<Plan, String>, Result<Applied, ApplyRefusal>) {
+) -> (Result<Plan, SchemaFail>, Result<Applied, ApplyRefusal>) {
     apply_with(pool, program, actor, op, &Choices::default()).await
 }
 
@@ -97,7 +97,7 @@ pub async fn apply_with(
     actor: &str,
     op: &str,
     choices: &Choices,
-) -> (Result<Plan, String>, Result<Applied, ApplyRefusal>) {
+) -> (Result<Plan, SchemaFail>, Result<Applied, ApplyRefusal>) {
     // The name `ordo apply` will store it under, so the `$migrations` row
     // written here names the same version (`name_version`). A real change
     // under a used `@` number is refused here as it is there (ask 13). A
@@ -114,13 +114,16 @@ pub async fn apply_with(
         }
         Err(e @ (NameRefusal::Taken { .. } | NameRefusal::Behind { .. })) => {
             let e = e.to_string();
-            return (Err(e.clone()), Err(ApplyRefusal::VersionTaken(e)));
+            return (
+                Err(SchemaFail::Refused(e.clone())),
+                Err(ApplyRefusal::VersionTaken(e)),
+            );
         }
         _ => program,
     };
     let plan = match self::plan_with(pool, program, choices, None).await {
         Ok(p) => p,
-        Err(e) => return (Err(e.clone()), Err(ApplyRefusal::Internal(e.into()))),
+        Err(e) => return (Err(e.clone()), Err(ApplyRefusal::Internal(e))),
     };
     let outcome = apply_planned(pool, &plan, actor, op).await;
     (Ok(plan), outcome)
@@ -236,7 +239,7 @@ pub async fn apply_safe(
     actor: &str,
     op: &str,
     external: Option<crate::external_check::ExternalReport>,
-) -> Result<SafeApply, String> {
+) -> Result<SafeApply, SchemaFail> {
     if !safe_changes_enabled() {
         return Ok(SafeApply::NotSafe);
     }
@@ -261,11 +264,11 @@ pub async fn apply_safe(
             })
         }
         Ok(_) => Ok(SafeApply::NotSafe),
-        Err(ApplyRefusal::ExecFailed(f)) => Err(format!(
+        Err(ApplyRefusal::ExecFailed(f)) => Err(SchemaFail::Refused(format!(
             "the safe schema changes did not finish: {}",
             f.failure
-        )),
-        Err(ApplyRefusal::Internal(e)) => Err(e.to_string()),
+        ))),
+        Err(ApplyRefusal::Internal(e)) => Err(e),
         Err(_) => Ok(SafeApply::NotSafe),
     }
 }

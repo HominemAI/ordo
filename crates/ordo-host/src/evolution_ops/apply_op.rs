@@ -698,7 +698,7 @@ async fn sequence(
                     } else {
                         sa::apply_safe(pool, program, actor, op, Some(external.clone()))
                             .await
-                            .map_err(ApplyRefused::Internal)?
+                            .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?
                     };
                     match safe {
                         sa::SafeApply::Applied {
@@ -1560,7 +1560,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
         .is_some();
     let plan = sa::plan_with(pool, &program, &sa::Choices::default(), None)
         .await
-        .map_err(ApplyRefused::Internal)?;
+        .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?;
     let changes = plan
         .assessed
         .iter()

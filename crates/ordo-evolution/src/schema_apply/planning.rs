@@ -1,6 +1,7 @@
 use super::assessed::{Assessed, Probe};
 use super::choices::Choices;
 use super::conversions::places_check;
+use super::fail::SchemaFail;
 use super::map::{map_step, unparsed};
 use super::naming::{deployed_artifact, recompile};
 use super::probes::probe;
@@ -55,7 +56,7 @@ impl Plan {
 }
 
 /// Read the deployment and the live shape, classify and probe. Read-only.
-pub async fn plan(pool: &Pool, program: &Program) -> Result<Plan, String> {
+pub async fn plan(pool: &Pool, program: &Program) -> Result<Plan, SchemaFail> {
     plan_with(pool, program, &Choices::default(), None).await
 }
 
@@ -68,7 +69,7 @@ pub async fn plan_with(
     program: &Program,
     choices: &Choices,
     written: Option<&Schema>,
-) -> Result<Plan, String> {
+) -> Result<Plan, SchemaFail> {
     plan_with_external(pool, program, choices, written, None).await
 }
 
@@ -80,7 +81,7 @@ pub async fn plan_with_external(
     choices: &Choices,
     written: Option<&Schema>,
     external: Option<crate::external_check::ExternalReport>,
-) -> Result<Plan, String> {
+) -> Result<Plan, SchemaFail> {
     let deployed = deployed_artifact(pool).await;
     let prior = deployed.as_ref().and_then(recompile);
     let prior_doc: Option<serde_json::Value> = deployed
@@ -88,7 +89,7 @@ pub async fn plan_with_external(
         .and_then(|a| serde_json::from_str(&a.artifact).ok());
     let live = super::state::live_shape_with_enums(pool)
         .await
-        .map_err(|e| format!("reading the live schema: {e}"))?;
+        .map_err(|e| SchemaFail::store_in("reading the live schema", e))?;
     let changes = ordo_schema::diff_with(
         &live,
         prior.as_ref(),
@@ -101,9 +102,7 @@ pub async fn plan_with_external(
     // here and not Ordo's. One read of the catalog; it changes nothing.
     let external = match external {
         Some(e) => e,
-        None => crate::external_check::check(pool, &program.schema)
-            .await
-            .map_err(|e| e.to_string())?,
+        None => crate::external_check::check(pool, &program.schema).await?,
     };
     let mut refusals = external.refusals();
     // The `prev` marks against the version the data was written under

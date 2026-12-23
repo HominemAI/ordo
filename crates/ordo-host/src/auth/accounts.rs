@@ -26,7 +26,11 @@ pub struct Accounts {
 impl Accounts {
     /// One row per tenant that still holds the person, with what stands in
     /// the way. Empty when nothing does.
-    pub async fn standing(&self, principal: &PrincipalId) -> Result<Vec<Value>, String> {
+    /// A store that did not answer keeps its class: a busy one is busy.
+    pub async fn standing(
+        &self,
+        principal: &PrincipalId,
+    ) -> Result<Vec<Value>, ordo_fault::StoreFault> {
         let control = self.release.members.control.clone();
         let mut held: Vec<_> = (self.engine)().spaces_of(principal);
         held.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
@@ -37,7 +41,7 @@ impl Accounts {
                 .release
                 .bar_for(&space.0, &principal.0)
                 .await
-                .map_err(|e| e.message)?;
+                .map_err(crate::store_failure::exec_fault)?;
             let Some(bar) = bar else {
                 continue;
             };
@@ -59,10 +63,14 @@ impl Accounts {
         }
         // A tenant of their own with no seat in it still holds them: it is
         // theirs to delete or hand on.
-        if crate::registrations::table_exists(&control, "$spaces").await? {
+        if control
+            .table_exists("$spaces")
+            .await
+            .map_err(ordo_exec::store_fault)?
+        {
             if let Some(own) = crate::tenants::own_of(&control, &principal.0)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(ordo_exec::store_fault)?
             {
                 if !listed.contains(&own.id) {
                     rows.push(json!({

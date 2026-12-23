@@ -104,10 +104,10 @@ pub async fn delete(
     };
     let standing = match accounts.standing(&principal).await {
         Ok(s) => s,
-        Err(_) => {
+        Err(f) => {
             auth.record_refusal(OP, "memberships-unreadable", now);
-            return op_error(
-                ErrorCode::SpaceUnavailable,
+            return store_error(
+                &f,
                 "your memberships could not be read; nothing was deleted",
             );
         }

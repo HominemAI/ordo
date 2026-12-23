@@ -1,6 +1,7 @@
 use super::assessed::Assessed;
 use super::choices::Choices;
 use super::execution::{execute, ExecFailure, Executed};
+use super::fail::SchemaFail;
 use super::naming::name_version;
 use super::planning::{plan_with, plan_with_external, Plan};
 use super::program::Program;
@@ -29,7 +30,7 @@ pub enum Applied {
         executed: Executed,
         /// The `$migrations` row and the event note, or why recording
         /// failed (the DDL still landed).
-        recorded: Result<(i64, String), String>,
+        recorded: Result<(i64, String), SchemaFail>,
         /// The backfills still to run, and what lands after them (10b).
         /// Empty unless a stored plan's fills were stated.
         backfills: Vec<BackfillStep>,
@@ -52,16 +53,17 @@ pub enum ApplyRefusal {
     ServingDrifted { serving: String, drift: Vec<Change> },
     /// The triage refused some change; nothing was sent.
     NotApplied(Box<Triaged>),
-    /// Creating the schema failed.
-    CreateFailed(String),
+    /// Creating the schema failed. A busy database stays busy.
+    CreateFailed(SchemaFail),
     /// Executing failed. `recorded` says whether the failure was written.
     ///
     /// Boxed: this is the one variant carrying the steps, the failure and
     /// the record of it, and an unboxed 128-byte `Err` would be paid by
     /// every caller of every function in this module that returns one.
     ExecFailed(Box<ExecFailed>),
-    /// Something before execution failed: a count, a DDL rendering.
-    Internal(String),
+    /// Something before execution failed: a count, a DDL rendering, the
+    /// database under the plan. A busy database stays busy.
+    Internal(SchemaFail),
     /// The declared `@` version is already applied with different content
     /// ([`NameRefusal::Taken`], rendered).
     VersionTaken(String),
@@ -74,7 +76,7 @@ pub enum ApplyRefusal {
 pub struct ExecFailed {
     pub steps: Vec<Step>,
     pub failure: ExecFailure,
-    pub recorded: Result<(i64, String), String>,
+    pub recorded: Result<(i64, String), SchemaFail>,
 }
 
 /// Plan, then apply. The plan comes back either way, because what was
@@ -118,7 +120,7 @@ pub async fn apply_with(
     };
     let plan = match self::plan_with(pool, program, choices, None).await {
         Ok(p) => p,
-        Err(e) => return (Err(e.clone()), Err(ApplyRefusal::Internal(e))),
+        Err(e) => return (Err(e.clone()), Err(ApplyRefusal::Internal(e.into()))),
     };
     let outcome = apply_planned(pool, &plan, actor, op).await;
     (Ok(plan), outcome)
@@ -263,7 +265,7 @@ pub async fn apply_safe(
             "the safe schema changes did not finish: {}",
             f.failure
         )),
-        Err(ApplyRefusal::Internal(e)) => Err(e),
+        Err(ApplyRefusal::Internal(e)) => Err(e.to_string()),
         Err(_) => Ok(SafeApply::NotSafe),
     }
 }
@@ -329,7 +331,7 @@ pub async fn apply_planned(
         &plan.program.version,
     )
     .await
-    .map_err(ApplyRefusal::Internal)?;
+    .map_err(|e| ApplyRefusal::Internal(e.into()))?;
     if !triaged.refused.is_empty() {
         return Err(ApplyRefusal::NotApplied(Box::new(triaged)));
     }

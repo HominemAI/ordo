@@ -1,3 +1,4 @@
+use super::fail::SchemaFail;
 use super::naming::{deployed_artifact, recompile};
 use super::program::Program;
 use super::recording::{record, Record};
@@ -225,7 +226,7 @@ pub async fn create_schema(
     program: &Program,
     actor: &str,
     op: &str,
-) -> Result<Created, String> {
+) -> Result<Created, SchemaFail> {
     let changes = program
         .schema
         .entities
@@ -236,11 +237,11 @@ pub async fn create_schema(
     match ordo_exec::spacedb::apply_schema(pool, &program.ddl).await {
         Ok(true) => {}
         Ok(false) => {
-            return Err(
+            return Err(SchemaFail::Refused(
                 "`members` already exists, so the schema was not created; the target is \
                  not empty in the way `apply_schema` measures it"
                     .into(),
-            )
+            ))
         }
         Err(e) => {
             let _ = record(
@@ -258,7 +259,7 @@ pub async fn create_schema(
                 },
             )
             .await;
-            return Err(format!("creating the schema: {e}"));
+            return Err(SchemaFail::store_in("creating the schema", e));
         }
     }
     let (migration, event) = record(

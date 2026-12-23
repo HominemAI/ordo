@@ -647,7 +647,7 @@ async fn sequence(
                 SchemaState::Empty => {
                     let c = sa::create_schema(pool, program, actor, op)
                         .await
-                        .map_err(ApplyRefused::Internal)?;
+                        .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?;
                     SchemaOutcome::Created {
                         tables: c.tables,
                         migration: c.migration,

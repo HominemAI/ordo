@@ -808,7 +808,7 @@ async fn sequence(
     let fleet = if behind.is_empty() && activate {
         sa::apply_everywhere_except_default(pools, pool, program, actor, op, lock)
             .await
-            .map_err(ApplyRefused::Internal)?
+            .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?
     } else {
         sa::Forwarded::default()
     };

@@ -536,12 +536,12 @@ pub async fn apply_everywhere_except_default(
     // `pg_advisory_xact_lock` on a dedicated connection, so taking it
     // inside a caller that already holds it would block on itself.
     _lock: &crate::change_lock::ChangeLock,
-) -> Result<Forwarded, String> {
+) -> Result<Forwarded, SchemaFail> {
     use futures::StreamExt;
     let targets = resolver
         .targets()
         .await
-        .map_err(|e| format!("could not list the deployment's databases: {e}"))?;
+        .map_err(|e| SchemaFail::store_in("could not list the deployment's databases", e))?;
     let applied = futures::stream::iter(
         targets
             .into_iter()
@@ -568,11 +568,11 @@ pub async fn apply_everywhere(
     // activation too — so it could not live in here even if it were
     // re-entrant. As an argument, no caller can forget it.
     _lock: &crate::change_lock::ChangeLock,
-) -> Result<Everywhere, String> {
+) -> Result<Everywhere, SchemaFail> {
     let targets = resolver
         .targets()
         .await
-        .map_err(|e| format!("could not list the deployment's databases: {e}"))?;
+        .map_err(|e| SchemaFail::store_in("could not list the deployment's databases", e))?;
 
     // Attached first, control last. Stable within each group, so the order
     // is the resolver's beyond the one move this makes.

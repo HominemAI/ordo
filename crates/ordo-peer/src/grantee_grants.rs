@@ -574,14 +574,14 @@ pub async fn stored(pool: &Pool, version: &str) -> Result<Vec<Expanded>, PoolErr
 
 /// The expanded grants of the version serving now. None when nothing
 /// serves or it stored none.
-pub async fn serving(pool: &Pool) -> Result<Vec<Expanded>, String> {
+pub async fn serving(pool: &Pool) -> Result<Vec<Expanded>, PoolError> {
     let active = ordo_evolution::versions::Versions::on(pool)
         .active_version()
         .await
         .ok()
         .flatten();
     match active {
-        Some(v) => stored(pool, &v).await.map_err(|e| e.to_string()),
+        Some(v) => stored(pool, &v).await,
         None => Ok(Vec::new()),
     }
 }
@@ -620,7 +620,7 @@ pub async fn plan(
     pool: &Pool,
     schema: &ordo_schema::Schema,
     doc: &Value,
-) -> Result<GrantReport, String> {
+) -> Result<GrantReport, PoolError> {
     plan_with(pool, schema, doc, &|k| std::env::var(k).ok()).await
 }
 
@@ -630,7 +630,7 @@ pub async fn plan_with(
     schema: &ordo_schema::Schema,
     doc: &Value,
     var: &(dyn Fn(&str) -> Option<String> + Sync),
-) -> Result<GrantReport, String> {
+) -> Result<GrantReport, PoolError> {
     let serving = serving(pool).await?;
     let ops = program_ops(doc);
     let mut report = check(&schema.grants, &ops, &serving, var);

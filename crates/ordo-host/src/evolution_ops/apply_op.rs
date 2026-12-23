@@ -95,6 +95,7 @@ use serde_json::{json, Value};
 
 use crate::schema_apply::{self as sa, Program, SchemaState};
 use crate::versions::{self, Versions};
+use ordo_fault::Faulty;
 
 /// `std.deployment.apply` — apply a program to this deployment.
 ///
@@ -601,7 +602,7 @@ async fn sequence(
     // its changes against the serving version shown.
     let grants = crate::grantee_grants::plan(pool, &program.schema, &program.doc)
         .await
-        .map_err(ApplyRefused::Internal)?;
+        .map_err(ApplyRefused::from)?;
     if !grants.refusals.is_empty() {
         return Err(ApplyRefused::Grant(grants.refusal_lines()));
     }
@@ -1178,33 +1179,44 @@ pub async fn activate_reverting(
     let out = async {
         let own_back = crate::dual_writes::OwnBack::before(pool, version, ctx)
             .await
-            .map_err(|e| ApplyRefused::Internal(format!("nothing was rolled back: {e}")))?;
+            .map_err(|e| {
+                ApplyRefused::from_fault(e.fault_class(), format!("nothing was rolled back: {e}"))
+            })?;
         let a = activate_locked(pool, version, actor).await?;
         let soaks = crate::rollouts::roll_back_soaks(pool, pools, spaces, version, actor)
             .await
             .map_err(|e| {
-                ApplyRefused::Internal(format!(
-                    "{version} is active, and a tenant soaking on a move from it was not put \
+                ApplyRefused::from_fault(
+                    e.fault_class(),
+                    format!(
+                        "{version} is active, and a tenant soaking on a move from it was not put \
                      back: {e}. `ordo evolve --tenant <id> --revert` puts one back"
-                ))
+                    ),
+                )
             })?;
         let pins = crate::every_tenant::rollout_pins_back(pool, version, actor)
             .await
             .map_err(|e| {
-                ApplyRefused::Internal(format!(
-                    "{version} is active, and a tenant an aborted rollout pinned was not \
+                ApplyRefused::from_fault(
+                    e.fault_class(),
+                    format!(
+                        "{version} is active, and a tenant an aborted rollout pinned was not \
                      moved back: {e}. `ordo rollback --version {version} --dry-run` lists \
                      them; `ordo versions pin <tenant> {version}` moves one"
-                ))
+                    ),
+                )
             })?;
         // The activation, or the pins back after an aborted rollout, moved
         // the own space: the last walk over its rows.
         if let (Some(own), Some(ctx)) = (own_back, ctx) {
             own.after(pool, ctx).await.map_err(|e| {
-                ApplyRefused::Internal(format!(
-                    "{version} is active, and the deployment's own space was not put back \
+                ApplyRefused::from_fault(
+                    e.fault_class(),
+                    format!(
+                        "{version} is active, and the deployment's own space was not put back \
                      whole: {e}"
-                ))
+                    ),
+                )
             })?;
         }
         Ok((
@@ -1574,7 +1586,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
     notes.extend(plan.external.display_notes());
     let grants = crate::grantee_grants::plan(pool, &program.schema, &program.doc)
         .await
-        .map_err(ApplyRefused::Internal)?;
+        .map_err(ApplyRefused::from)?;
     notes.extend(grants.notes.iter().cloned());
     let would = if !broken.is_empty() {
         Would::Refuse(ApplyRefused::Broken { ops: broken })

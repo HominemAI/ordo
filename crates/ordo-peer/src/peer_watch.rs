@@ -484,6 +484,7 @@ mod tests {
     fn only_a_failure_no_retry_fixes_is_kept_as_trouble() {
         let wait = std::time::Duration::from_secs(300);
         let down = PeerClientError::Unreachable {
+            retry_after: None,
             what: "peer `notes`".into(),
             cause: "refused".into(),
         };
@@ -496,6 +497,7 @@ mod tests {
         assert!(line.starts_with("ORDO_PEER_NOTES_URL is unset"), "{line}");
         assert!(line.contains("every 300 s"), "{line}");
         let old = PeerClientError::GranterRefused {
+            retry_after: None,
             peer: "notes".into(),
             op: "std.peer.grant".into(),
             status: 400,

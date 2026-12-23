@@ -1859,6 +1859,7 @@ dependencies = [
  "ordo-commandlog",
  "ordo-conformance",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-egress",
  "ordo-env",
  "ordo-evolution",

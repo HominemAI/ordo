@@ -32,7 +32,7 @@ use ordo_console::config::{
 use ordo_console::identity::{ISSUER_ENV, URL_ENV};
 use ordo_console::{BootOptions, Clock, Console, ConsoleConfig};
 use ordo_exec::PoolConfig;
-use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
+use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
 use ordo_identity::deployment_token::{self, DeploymentClaims, Kind, ROLE_ADMIN};
 use ordo_identity::software_authenticator::DEFAULT_ORIGIN;
 use ordo_identity::{AccessEngine, Argon2idHasher, SpaceId, TokenKey};
@@ -271,7 +271,7 @@ async fn serve_door(issuer: &Issuer, clock: Arc<AtomicU64>) -> (Arc<Door>, Strin
     let read = clock.clone();
     let keys = Arc::new(IdentityKeys::new(
         IdentitySettings {
-            url: ServiceUrl::parse(&issuer.url, false).unwrap(),
+            url: ordo_host::identity_keys::service_url(&issuer.url, false).unwrap(),
             issuer: ISS.into(),
             audience: deployment_token::audience("main"),
         },

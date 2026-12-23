@@ -21,6 +21,7 @@ getrandom = "0.2"
 ordo-api = { path = "../ordo-api" }
 ordo-commandlog = { path = "../ordo-commandlog" }
 ordo-crypto = { path = "../ordo-crypto" }
+ordo-door-client = { path = "../ordo-door-client" }
 ordo-egress = { path = "../ordo-egress" }
 ordo-env = { path = "../ordo-env" }
 ordo-evolution = { path = "../ordo-evolution" }

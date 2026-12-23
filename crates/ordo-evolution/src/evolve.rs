@@ -292,6 +292,18 @@ impl EvolveRefusal {
     }
 }
 
+impl ordo_fault::Faulty for EvolveRefusal {
+    /// The store's class when the refusal is the store's (a busy pool is
+    /// `Busy`); every other refusal is the caller's or the program's.
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        match self {
+            EvolveRefusal::Store(f) => f.class(),
+            EvolveRefusal::Version(e) => e.class(),
+            _ => ordo_fault::FaultClass::Broken,
+        }
+    }
+}
+
 impl std::fmt::Display for EvolveRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

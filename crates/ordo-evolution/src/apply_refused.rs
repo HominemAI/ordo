@@ -295,6 +295,25 @@ impl std::fmt::Display for ApplyRefused {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evolve::EvolveRefusal;
+    use ordo_fault::{FaultClass, Faulty, StoreFault};
+
+    /// A rollback step that met a busy database answers `server_busy`, not
+    /// `internal` (rule 9): the refusal keeps the store's class.
+    #[test]
+    fn a_busy_store_in_a_rollback_step_is_busy() {
+        let busy = EvolveRefusal::Store(StoreFault::of_class(FaultClass::Busy, "pool is full"));
+        let r = ApplyRefused::from_fault(
+            busy.fault_class(),
+            format!("nothing was rolled back: {busy}"),
+        );
+        assert_eq!(r.code(), ErrorCode::ServerBusy);
+        let broken = EvolveRefusal::Store(StoreFault::of_class(FaultClass::Broken, "gone"));
+        let r = ApplyRefused::from_fault(broken.fault_class(), "x");
+        assert_eq!(r.code(), ErrorCode::Internal);
+        // A refusal that is not the store's is not busy.
+        assert_eq!(EvolveRefusal::Busy.fault_class(), FaultClass::Broken);
+    }
 
     #[test]
     fn every_refusal_names_a_class_and_a_code() {

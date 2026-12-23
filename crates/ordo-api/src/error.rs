@@ -1363,6 +1363,7 @@ impl ApiError {
         };
         let mut e = ApiError::for_op(code, op, err.message);
         e.status = paused_status(code, err.status);
+        e.retry_after = err.retry_after;
         e
     }
 

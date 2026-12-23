@@ -704,6 +704,10 @@ pub struct ExecError {
     /// `space_paused` honours it, and only for 4xx and 503: the pause
     /// answers the app developer set (2026-10-06). The class does not change.
     pub status: Option<u16>,
+    /// `Retry-After`, in seconds, when the refusal comes from a service
+    /// that named its own wait (a granter's busy answer). `None` leaves the
+    /// class's own wait.
+    pub retry_after: Option<u64>,
 }
 
 impl ExecError {
@@ -712,7 +716,14 @@ impl ExecError {
             code,
             message: message.into(),
             status: None,
+            retry_after: None,
         }
+    }
+
+    /// The wait the service that refused asked for, in seconds.
+    pub fn with_retry_after(mut self, secs: Option<u64>) -> Self {
+        self.retry_after = secs;
+        self
     }
 
     /// The executor's own failures — a bug, a disagreement it must not

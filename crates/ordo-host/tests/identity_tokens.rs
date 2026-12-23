@@ -15,7 +15,7 @@ use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
 use ordo_api::{AccessChecker, AccessDecision};
 use ordo_host::identity_keys::{
-    IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl, UNKNOWN_KID_GAP_SECS,
+    IdentityKeyStore, IdentityKeys, IdentitySettings, UNKNOWN_KID_GAP_SECS,
 };
 use ordo_host::metrics::Metrics;
 use ordo_host::IdentityAccess;
@@ -105,7 +105,7 @@ fn key(seed: u8) -> SigningKey {
 
 fn settings(url: &str) -> IdentitySettings {
     IdentitySettings {
-        url: ServiceUrl::parse(url, false).unwrap(),
+        url: ordo_host::identity_keys::service_url(url, false).unwrap(),
         issuer: ISS.into(),
         audience: deployment_token::audience("main"),
     }

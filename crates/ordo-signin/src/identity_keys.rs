@@ -46,6 +46,7 @@ use std::time::Duration;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+pub use ordo_door_client::DoorUrl;
 use ordo_exec::{sql_lit, Pool};
 use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenError, Expect};
 use ordo_identity::jose::{self, Alg, JoseError, Jwks};
@@ -79,121 +80,26 @@ pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 
 // ── settings ─────────────────────────────────────────────────────────────
 
-/// Where the service is, as the door reaches it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceUrl {
-    pub https: bool,
-    pub host: String,
-    pub port: u16,
-    /// Empty, or a path starting `/` with no trailing `/`.
-    pub prefix: String,
-}
-
-impl ServiceUrl {
-    /// Read `ORDO_IDENTITY_URL`. `plain_ok` is `ORDO_IDENTITY_PLAIN_HTTP=on`.
-    pub fn parse(text: &str, plain_ok: bool) -> Result<ServiceUrl, String> {
-        let bad = |why: &str| {
-            format!(
-                "is `{text}`, which {why}. Set it to where the door reaches the identity \
-                 service, such as http://127.0.0.1:8082 in the one image"
-            )
-        };
-        let t = text.trim().trim_end_matches('/');
-        let (https, rest) = if let Some(r) = t.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = t.strip_prefix("http://") {
-            (false, r)
-        } else {
-            return Err(bad("is not an http:// or https:// address"));
-        };
-        let (authority, prefix) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].to_string()),
-            None => (rest, String::new()),
-        };
-        if authority.is_empty() || authority.contains('@') || prefix.contains(['?', '#']) {
-            return Err(bad("is not scheme://host[:port][/path]"));
-        }
-        let (host, port_text) = if let Some(v6) = authority.strip_prefix('[') {
-            match v6.split_once(']') {
-                Some((h, "")) => (h, None),
-                Some((h, p)) => match p.strip_prefix(':') {
-                    Some(p) => (h, Some(p)),
-                    None => return Err(bad("is not scheme://host[:port][/path]")),
-                },
-                None => return Err(bad("is not scheme://host[:port][/path]")),
-            }
-        } else {
-            match authority.split_once(':') {
-                Some((h, p)) => (h, Some(p)),
-                None => (authority, None),
-            }
-        };
-        let port = match port_text {
-            None => {
-                if https {
-                    443
-                } else {
-                    80
-                }
-            }
-            Some(p) => p
-                .parse::<u16>()
-                .map_err(|_| bad("has a port that is not a number"))?,
-        };
-        if host.is_empty() {
-            return Err(bad("names no host"));
-        }
-        let host = host.to_string();
-        if !https && !plain_ok && !is_loopback(&host) {
-            return Err(format!(
-                "is `{text}`: plain http:// to a host that is not loopback would let anyone \
-                 on the way swap the keys the door trusts. Use https://, or set \
-                 {PLAIN_HTTP_ENV}=on if the door and the identity service share a private \
-                 network you trust"
-            ));
-        }
-        Ok(ServiceUrl {
-            https,
-            host,
-            port,
-            prefix,
-        })
-    }
-
-    /// The address as text, for messages and as the stored row's key.
-    pub fn display(&self) -> String {
-        let scheme = if self.https { "https" } else { "http" };
+/// Read `ORDO_IDENTITY_URL` into the shared door address
+/// ([`ordo_door_client::DoorUrl`], the one address type). `plain_ok` is
+/// `ORDO_IDENTITY_PLAIN_HTTP=on`.
+pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, String> {
+    let url = DoorUrl::parse(text).map_err(|e| {
         format!(
-            "{scheme}://{}:{}{}",
-            self.host_text(),
-            self.port,
-            self.prefix
+            "is `{text}`, which {}. Set it to where the door reaches the identity \
+             service, such as http://127.0.0.1:8082 in the one image",
+            e.why()
         )
+    })?;
+    if url.plain_to_remote() && !plain_ok {
+        return Err(format!(
+            "is `{text}`: plain http:// to a host that is not loopback would let anyone \
+             on the way swap the keys the door trusts. Use https://, or set \
+             {PLAIN_HTTP_ENV}=on if the door and the identity service share a private \
+             network you trust"
+        ));
     }
-
-    fn host_text(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        }
-    }
-
-    fn host_header(&self) -> String {
-        let default = if self.https { 443 } else { 80 };
-        if self.port == default {
-            self.host_text()
-        } else {
-            format!("{}:{}", self.host_text(), self.port)
-        }
-    }
-}
-
-fn is_loopback(host: &str) -> bool {
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    Ok(url)
 }
 
 fn valid_handle(h: &str) -> bool {
@@ -206,7 +112,7 @@ fn valid_handle(h: &str) -> bool {
 /// What the door needs to verify deployment tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentitySettings {
-    pub url: ServiceUrl,
+    pub url: DoorUrl,
     /// The `iss` every token must carry: `ORDO_IDENTITY_ORIGIN`, as the
     /// service writes it.
     pub issuer: String,
@@ -233,7 +139,7 @@ impl IdentitySettings {
         // The one on/off reader (AGENTS.md rule 9).
         let plain_ok = ordo_env::switch_from(set(PLAIN_HTTP_ENV).as_deref(), false)
             .map_err(|e| (PLAIN_HTTP_ENV, e))?;
-        let url = ServiceUrl::parse(&url_text, plain_ok).map_err(|e| (URL_ENV, e))?;
+        let url = service_url(&url_text, plain_ok).map_err(|e| (URL_ENV, e))?;
         let Some(issuer_text) = set(ISSUER_ENV) else {
             return Err((
                 ISSUER_ENV,
@@ -716,7 +622,7 @@ impl IdentityKeys {
         let req = hyper::Request::builder()
             .method("GET")
             .uri(format!("{}{JWKS_PATH}", u.prefix))
-            .header(hyper::header::HOST, u.host_header())
+            .header(hyper::header::HOST, u.authority())
             .header(hyper::header::ACCEPT, "application/json")
             .body(Full::new(Bytes::new()))
             .map_err(|_| IdentityKeysError::Unusable {

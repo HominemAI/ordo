@@ -62,8 +62,8 @@ use ordo_identity::peer_token::{
 use serde_json::{json, Value};
 
 use ordo_signin::identity_keys::{
-    ServiceUrl, DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV as IDS_PLAIN_ENV,
-    URL_ENV as IDS_URL_ENV,
+    service_url, DoorUrl, DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV,
+    PLAIN_HTTP_ENV as IDS_PLAIN_ENV, URL_ENV as IDS_URL_ENV,
 };
 
 /// `on` lets a granter's door be plain `http://` to a host that is not
@@ -312,7 +312,14 @@ pub enum PeerClientError {
     Setting { setting: String, why: String },
     /// The service or the granter could not be reached, or did not answer
     /// in time, or answered 5xx.
-    Unreachable { what: String, cause: String },
+    ///
+    /// `retry_after` is the wait the granter asked for, in seconds, when
+    /// it answered busy with `Retry-After`.
+    Unreachable {
+        what: String,
+        cause: String,
+        retry_after: Option<u64>,
+    },
     /// The identity service did not take this deployment's client
     /// assertion: no grantee key registered for it, or another one.
     KeyNotRegistered { handle: String, message: String },
@@ -321,12 +328,16 @@ pub enum PeerClientError {
     TokenRefused { code: String, message: String },
     /// The granter refused the call: the message says which grant line or
     /// setting would allow it.
+    ///
+    /// `retry_after` is the wait the granter asked for, in seconds, when it
+    /// refused with 429 and `Retry-After`.
     GranterRefused {
         peer: String,
         op: String,
         status: u16,
         code: String,
         message: String,
+        retry_after: Option<u64>,
     },
     /// The identity service refused to register the key: the token is not
     /// this deployment's admin's, or holds no fresh touch.
@@ -377,14 +388,25 @@ impl PeerClientError {
             || matches!(self, PeerClientError::GranterRefused { code, .. } if code == ordo_api::ErrorCode::NotLive.as_str())
     }
 
-    /// The door's answer for it, at the one edge a door op has.
+    /// The wait the granter asked for, in seconds, when it answered busy
+    /// with `Retry-After`.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            PeerClientError::Unreachable { retry_after, .. }
+            | PeerClientError::GranterRefused { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    /// The door's answer for it, at the one edge a door op has. A granter's
+    /// `Retry-After` goes on to the caller.
     pub fn to_exec_error(&self) -> ExecError {
         let code = match self.action() {
             Action::Retry => ErrorCode::ServerBusy,
             Action::FixInput => ErrorCode::InvalidParam,
             Action::Refuse => ErrorCode::ApplyRefused,
         };
-        ExecError::new(code, self.to_string())
+        ExecError::new(code, self.to_string()).with_retry_after(self.retry_after())
     }
 }
 
@@ -392,9 +414,17 @@ impl fmt::Display for PeerClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PeerClientError::Setting { setting, why } => write!(f, "{setting} {why}"),
-            PeerClientError::Unreachable { what, cause } => {
-                write!(f, "{what} could not be reached ({cause}); try again")
-            }
+            PeerClientError::Unreachable {
+                what,
+                cause,
+                retry_after,
+            } => match retry_after {
+                Some(secs) => write!(
+                    f,
+                    "{what} could not be reached ({cause}); try again in {secs} s"
+                ),
+                None => write!(f, "{what} could not be reached ({cause}); try again"),
+            },
             PeerClientError::KeyNotRegistered { handle, message } => write!(
                 f,
                 "the identity service did not take this deployment's grantee key ({message}). \
@@ -415,6 +445,7 @@ impl fmt::Display for PeerClientError {
                 status,
                 code,
                 message,
+                ..
             } => write!(
                 f,
                 "peer `{peer}` refused `{op}` ({status} {code}): {message}"
@@ -456,7 +487,7 @@ impl std::error::Error for PeerClientError {}
 #[derive(Debug, Clone)]
 struct ServiceSettings {
     handle: String,
-    url: ServiceUrl,
+    url: DoorUrl,
     /// The service's issuer: the `aud` of a client assertion.
     issuer: String,
 }
@@ -475,11 +506,10 @@ impl ServiceSettings {
                 .into(),
         })?;
         let plain_ok = set(IDS_PLAIN_ENV).as_deref() == Some("on");
-        let url =
-            ServiceUrl::parse(&url_text, plain_ok).map_err(|why| PeerClientError::Setting {
-                setting: IDS_URL_ENV.into(),
-                why,
-            })?;
+        let url = service_url(&url_text, plain_ok).map_err(|why| PeerClientError::Setting {
+            setting: IDS_URL_ENV.into(),
+            why,
+        })?;
         // The issuer of the sign-in connection to the service, when there is
         // one; the service's origin otherwise.
         let issuer = crate::peer_settings::PeerSettings::from_vars(var)
@@ -518,7 +548,7 @@ pub struct Granter {
     /// The space a call is made in: the default, `ORDO_PEER_<NAME>_SPACE`,
     /// until a read for a person sets the one the app named.
     pub space: String,
-    url: ServiceUrl,
+    url: DoorUrl,
 }
 
 impl Granter {
@@ -751,7 +781,7 @@ impl PeerClient {
                  door answers, such as https://notes.example.com"
             ),
         })?;
-        let url = ServiceUrl::parse(&text, true).map_err(|_| PeerClientError::Setting {
+        let url = service_url(&text, true).map_err(|_| PeerClientError::Setting {
             setting: url_setting.clone(),
             why: format!(
                 "is `{text}`, which is not scheme://host[:port]. Set it to where the door of \
@@ -975,6 +1005,7 @@ impl PeerClient {
         match status {
             200 => Ok(serde_json::from_slice(&answer).unwrap_or(Value::Null)),
             s if s >= 500 => Err(PeerClientError::Unreachable {
+                retry_after: None,
                 what: format!("the identity service at {}", self.service()?.url.display()),
                 cause: format!("it answered {s}"),
             }),
@@ -1106,6 +1137,7 @@ impl PeerClient {
                     why: "200 with no access_token".into(),
                 }),
             s if s >= 500 => Err(PeerClientError::Unreachable {
+                retry_after: None,
                 what: format!("the identity service at {}", self.service()?.url.display()),
                 cause: format!("it answered {s}"),
             }),
@@ -1224,6 +1256,7 @@ impl PeerClient {
         let limits = self.limits()?;
         let what = format!("peer `{}` at {}", granter.peer, granter.address());
         let unreachable = |cause: String| PeerClientError::Unreachable {
+            retry_after: None,
             what: what.clone(),
             cause,
         };
@@ -1318,6 +1351,7 @@ impl PeerClient {
                     Some("error") => {
                         let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
                         let e = PeerClientError::GranterRefused {
+                            retry_after: None,
                             peer: granter.peer.clone(),
                             op: op.to_string(),
                             status: 0,
@@ -1547,6 +1581,7 @@ impl GranterGrant {
 /// of seconds from 1 is a setting error naming it.
 fn store_error(e: ordo_exec::PoolError) -> PeerClientError {
     PeerClientError::Unreachable {
+        retry_after: None,
         what: "the control database, which keeps the grantee key's version".into(),
         cause: e.to_string(),
     }
@@ -1582,6 +1617,7 @@ fn granter_error(
 ) -> PeerClientError {
     use ordo_door_client::DoorError;
     let unreachable = |cause: String| PeerClientError::Unreachable {
+        retry_after: None,
         what: format!("{what} at {}", granter.url.display()),
         cause,
     };
@@ -1590,26 +1626,42 @@ fn granter_error(
             status,
             code,
             message,
-        }
-        | DoorError::Busy {
-            status: status @ 429,
-            code,
-            message,
-            ..
         } => PeerClientError::GranterRefused {
+            retry_after: None,
             peer: granter.peer.clone(),
             op: op.to_string(),
             status,
             code,
             message,
         },
-        DoorError::Busy { message, .. } => PeerClientError::Unreachable {
+        // A granter's busy answer keeps the wait it asked for, so the
+        // grantee's own answer carries it on (`to_exec_error`).
+        DoorError::Busy {
+            status: status @ 429,
+            code,
+            message,
+            retry_after,
+        } => PeerClientError::GranterRefused {
+            retry_after: retry_after.map(|d| d.as_secs().max(1)),
+            peer: granter.peer.clone(),
+            op: op.to_string(),
+            status,
+            code,
+            message,
+        },
+        DoorError::Busy {
+            message,
+            retry_after,
+            ..
+        } => PeerClientError::Unreachable {
+            retry_after: retry_after.map(|d| d.as_secs().max(1)),
             what: what.to_string(),
             cause: format!("it is busy: {message}"),
         },
         DoorError::Failed {
             status, message, ..
         } => PeerClientError::Unreachable {
+            retry_after: None,
             what: what.to_string(),
             cause: format!("it answered {status}: {message}"),
         },
@@ -1634,14 +1686,8 @@ fn granter_error(
 
 /// The one door client to a granter, reading at most
 /// [`MAX_ANSWER_BYTES_ENV`].
-fn door_client(url: &ServiceUrl, limits: &Limits) -> ordo_door_client::DoorClient {
-    ordo_door_client::DoorClient::new(ordo_door_client::DoorUrl {
-        https: url.https,
-        host: url.host.clone(),
-        port: url.port,
-        prefix: url.prefix.clone(),
-    })
-    .with_max_answer(limits.max_answer_bytes)
+fn door_client(url: &DoorUrl, limits: &Limits) -> ordo_door_client::DoorClient {
+    ordo_door_client::DoorClient::new(url.clone()).with_max_answer(limits.max_answer_bytes)
 }
 
 /// The end of the first whole server-sent event in `buf`: the frame's
@@ -1680,7 +1726,7 @@ fn frame_parts(frame: &[u8]) -> (Option<String>, String) {
 }
 
 /// Where a service or granter answers, for the one HTTP client.
-fn endpoint_of(url: &ServiceUrl) -> ordo_blob::http::Endpoint {
+fn endpoint_of(url: &DoorUrl) -> ordo_blob::http::Endpoint {
     ordo_blob::http::Endpoint {
         host: url.host.clone(),
         port: url.port,
@@ -1703,7 +1749,7 @@ fn message_of(body: &[u8]) -> String {
 /// [`MAX_ANSWER_BYTES_ENV`], in at most `timeout` ([`TIMEOUT_ENV`]).
 async fn send(
     limits: Result<Limits, PeerClientError>,
-    url: &ServiceUrl,
+    url: &DoorUrl,
     method: &'static str,
     path: &str,
     headers: Vec<(String, String)>,
@@ -1715,6 +1761,7 @@ async fn send(
     use futures::StreamExt;
     let shown = format!("{what} at {}", url.display());
     let unreachable = |cause: String| PeerClientError::Unreachable {
+        retry_after: None,
         what: shown.clone(),
         cause,
     };
@@ -1930,14 +1977,53 @@ mod tests {
         assert_eq!(e.action(), Action::FixInput);
     }
 
+    /// A granter's busy answer keeps the wait it asked for, and the
+    /// grantee's own answer carries it on as `Retry-After` (rule 9).
+    #[test]
+    fn a_granters_retry_after_reaches_the_grantees_answer() {
+        use ordo_door_client::DoorError;
+        let granter = Granter {
+            peer: "notes".into(),
+            handle: "notes".into(),
+            space: "main".into(),
+            url: DoorUrl::parse("http://127.0.0.1:9").unwrap(),
+        };
+        let limits = Limits::from_vars(&|_| None).unwrap();
+        let busy = |status| DoorError::Busy {
+            status,
+            retry_after: Some(Duration::from_secs(7)),
+            code: "server_busy".into(),
+            message: "pool is full".into(),
+        };
+        for status in [429u16, 503] {
+            let e = granter_error(&granter, "list", "a read", &limits, busy(status));
+            assert!(e.retryable(), "{e}");
+            assert_eq!(e.retry_after(), Some(7), "{e}");
+            let x = e.to_exec_error();
+            assert_eq!(x.code, ErrorCode::ServerBusy);
+            assert_eq!(x.retry_after, Some(7));
+        }
+        // No wait asked for: none invented.
+        let none = DoorError::Busy {
+            status: 503,
+            retry_after: None,
+            code: String::new(),
+            message: "busy".into(),
+        };
+        let e = granter_error(&granter, "list", "a read", &limits, none);
+        assert_eq!(e.to_exec_error().retry_after, None);
+    }
+
     #[test]
     fn the_error_says_what_a_caller_can_do() {
         let busy = PeerClientError::Unreachable {
+            retry_after: None,
             what: "x".into(),
             cause: "y".into(),
         };
         assert!(busy.retryable());
         let refused = PeerClientError::GranterRefused {
+            retry_after: None,
             peer: "notes".into(),
             op: "archiveNote".into(),
             status: 403,

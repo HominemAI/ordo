@@ -595,6 +595,62 @@ impl IdentityAccess {
         }
     }
 
+    /// The door for other deployments' decision on `op` in `space`
+    /// ([`peer_door::PeerDoor::decide`]), and what only this door knows of
+    /// a tenant a grantee's call as itself was let in to (I3):
+    ///
+    /// - an erased space gets the answer a space that never let it in gets;
+    /// - an op that asks for a reauth is refused by name, unless
+    ///   [`peer_door::LET_IN_PASSES_REAUTH`]: there is no person to ask.
+    ///
+    /// A tenant's second sign-in step is not asked: it is its members'.
+    /// Both the decision and the named refusal read this, so they agree.
+    fn peer_decision(&self, token: &str, space: &str, op: &str) -> peer_door::PeerDecision {
+        let Some(peer) = self.peer.get() else {
+            return peer_door::PeerDecision::Unknown;
+        };
+        let decided = peer.decide(
+            token,
+            space,
+            op,
+            self.console_home.get().map(String::as_str),
+        );
+        let peer_door::PeerDecision::LetIn {
+            grantee,
+            from,
+            subject,
+        } = decided
+        else {
+            return decided;
+        };
+        if self.erased(space) {
+            return peer_door::not_let_in(&grantee, op, &from, subject);
+        }
+        let ispace = ordo_identity::principal::SpaceId(space.to_string());
+        let asks_reauth = !matches!(
+            self.engine.step_up_in(&ispace, op, None),
+            ordo_identity::StepUpRequirement::None
+        );
+        if asks_reauth && !peer_door::LET_IN_PASSES_REAUTH {
+            return peer_door::PeerDecision::Refused {
+                decision: ordo_secevent::RecordedDecision::StepUpRequired,
+                subject,
+                why: Some(format!(
+                    "grantee `{grantee}`, op `{op}`: this deployment asks for a reauth for \
+                     this op, and a call as itself carries no person to reauth. Fix: call it \
+                     for a person, who reauths at this deployment; or the deployment owner \
+                     lowers ORDO_SECURITY_LEVEL from high, or removes the op from \
+                     ORDO_STEP_UP_REQUIRED_OPS"
+                )),
+            };
+        }
+        peer_door::PeerDecision::LetIn {
+            grantee,
+            from,
+            subject,
+        }
+    }
+
     /// The door's decision on another deployment's call
     /// (`plan-federation-grants.md` 5, step G3). The grant decides first
     /// ([`peer_door::PeerDoor::decide`]); on behalf of a person, the access
@@ -611,15 +667,7 @@ impl IdentityAccess {
         use ordo_secevent::{RecordedDecision, Relationship, Subject};
 
         let cspace = ordo_commandlog::SpaceId(space.to_string());
-        let decision = match self.peer.get() {
-            Some(p) => p.decide(
-                token,
-                space,
-                op,
-                self.console_home.get().map(String::as_str),
-            ),
-            None => peer_door::PeerDecision::Unknown,
-        };
+        let decision = self.peer_decision(token, space, op);
         let deny = |subject: Subject, decision: RecordedDecision, who: &str| {
             self.stream.deny(
                 Some(&cspace),
@@ -654,7 +702,10 @@ impl IdentityAccess {
             peer_door::PeerDecision::Refused {
                 decision, subject, ..
             } => deny(subject, decision, "peer"),
-            peer_door::PeerDecision::AsItself { grantee, subject } => {
+            peer_door::PeerDecision::AsItself { grantee, subject }
+            | peer_door::PeerDecision::LetIn {
+                grantee, subject, ..
+            } => {
                 allowed(subject);
                 AccessDecision::allow(peer_door::agent(&grantee))
             }
@@ -1111,12 +1162,7 @@ impl AccessChecker for IdentityAccess {
         if !ordo_identity::peer_token::is_peer_shape(token) {
             return None;
         }
-        match self.peer.get()?.decide(
-            token,
-            space,
-            op,
-            self.console_home.get().map(String::as_str),
-        ) {
+        match self.peer_decision(token, space, op) {
             peer_door::PeerDecision::Refused { why, .. } => why,
             // The person may call the op, and it asks for a reauth, which a
             // call made for a person never carries (High, or

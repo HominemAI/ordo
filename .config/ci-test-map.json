@@ -316,6 +316,7 @@
     "crates/ordo-host/src/sinks.rs": "all",
     "crates/ordo-host/src/supervisor.rs": "all",
     "crates/ordo-host/src/tenant_erased_ops.rs": [
+      "peer_door_check",
       "peer_grantees",
       "tenant_create",
       "tenant_delete_replicas"

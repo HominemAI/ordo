@@ -273,7 +273,14 @@ pub fn specs() -> Vec<OpSpec> {
                 required: true,
                 bounds: None,
             }],
-            &["state", "version", "from", "reverted", "movedBack"],
+            &[
+                "state",
+                "version",
+                "from",
+                "reverted",
+                "movedBack",
+                "rollback",
+            ],
         ),
         spec(
             PLAN,
@@ -994,11 +1001,14 @@ async fn activate(
     };
     let version = version.as_str();
     // A rollback also puts back each tenant soaking on a move from
-    // the version, every write kept (increment 11b).
+    // the version, every write kept (increment 11b); a reverse function
+    // runs with this node's functions.
+    let ctx = ops.step_context().await.ok();
     let activated = apply_op::activate_reverting(
         &ops.pool,
         Some(ops.pools.as_ref()),
         ops.spaces.get().map(|s| s.as_ref()),
+        ctx.as_ref(),
         version,
         caller,
     )
@@ -1008,11 +1018,25 @@ async fn activate(
         apply_op::Reverted {
             soaks: reverted,
             pins: moved_back,
+            rollback,
         },
     ) = match activated {
         Ok(done) => done,
         Err(refusal) => return Err(ExecError::new(refusal.code(), refusal.to_string())),
     };
+    if let Some((id, tenants)) = &rollback {
+        ops.record(
+            caller,
+            ACTIVATE,
+            "rollback-opened",
+            format!(
+                "version={version} rollout={id} tenants={} by={caller}",
+                tenants.len()
+            ),
+        );
+    }
+    // Where the rollback's turns stand: `ordo rollout status` shows it.
+    let rollback = rollback.map(|(id, tenants)| json!({ "rollout": id, "tenants": tenants }));
     if !moved_back.is_empty() {
         ops.record(
             caller,
@@ -1048,13 +1072,13 @@ async fn activate(
             );
             json!({
                 "state": "switched", "version": to, "from": from, "reverted": reverted,
-                "movedBack": moved_back,
+                "movedBack": moved_back, "rollback": rollback,
             })
         }
         Activation::AlreadyActive { version } => {
             json!({
                 "state": "alreadyActive", "version": version, "from": version,
-                "reverted": reverted, "movedBack": moved_back,
+                "reverted": reverted, "movedBack": moved_back, "rollback": rollback,
             })
         }
         Activation::Staged | Activation::RolloutStarted { .. } => {

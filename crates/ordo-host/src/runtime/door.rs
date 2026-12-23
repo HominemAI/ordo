@@ -284,8 +284,13 @@ pub(super) async fn platform_ops_for(
     // A tenant's list of calling spaces let in
     // (`plan-federation-service-spaces.md` I2): its table beside
     // `$spaceorigins`, in the deployment's own database.
-    let grantees = crate::space_grantees::SpaceGrantees::new(w.pool.clone())
+    // The door reads the list from memory (I3); a change written here is
+    // held on this replica at once.
+    let mut grantees = crate::space_grantees::SpaceGrantees::new(w.pool.clone())
         .with_stream(w.access.recorder.clone());
+    if let Some(peer) = w.access.peer() {
+        grantees = grantees.with_let_in(peer.let_in());
+    }
     grantees
         .ensure_table()
         .await

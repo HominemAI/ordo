@@ -108,7 +108,9 @@
 //! recorded before the switch, while the new version still serves, then
 //! once more after the pin moves back. With no reverse the step is one way
 //! (`--one-way`), and the revert is refused as before. A rollback across a
-//! reverse function is refused, naming the per-tenant revert.
+//! reverse function runs it for every tenant, as a rollout's turns run
+//! moves (`crate::every_tenant::revert_soaks_from`); one tenant still
+//! reverts on its own.
 //!
 //! # Backfill functions on the deployment's own database
 //!
@@ -125,9 +127,14 @@
 //!
 //! The soaks close together, as every step's there do. The close catches
 //! up each closing tenant's rows, and refuses by name while a row of
-//! another space is empty (`function_fill_rows_left`). How the
-//! deployment's own space takes such a step is not built: while it serves
-//! the version before, the close is refused (`function_move_own_space`).
+//! another space is empty (`function_fill_rows_left`).
+//!
+//! The deployment's own space takes such a step at the rollout's step for
+//! it, with no soak, as it moves for every other change ([`move_own_space`],
+//! board task `evolution-3-refusals-still-in-place` ask 4): its rows
+//! filled by the same walk, its writes held at the switch, its pin moved.
+//! While it serves the version before, the close names it (`soak_shared`).
+//! A rollback puts it back with its reverse function ([`OwnBack`]).
 //!
 //! # What waits
 //!
@@ -224,41 +231,6 @@ pub fn soak_secs(text: &str) -> Result<u64, EvolveRefusal> {
 /// table; `None`, every row, on a database of the tenant's own.
 fn walk_space(shared: bool, tenant: &str) -> Option<&str> {
     shared.then_some(tenant)
-}
-
-/// The fields a move's step fills with a backend function, from its
-/// overlays, as a refusal names them.
-fn function_filled_in(overlay: &Value) -> String {
-    let backfills: Vec<BackfillStep> = overlay["backfills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(BackfillStep::from_json)
-        .collect();
-    let maps: Vec<sa::MapStep> = overlay["maps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(sa::MapStep::from_json)
-        .collect();
-    function_filled(&backfills, &maps)
-}
-
-/// The fields a step fills with a backend function, as a refusal names
-/// them: `` `entity.field` ``, joined.
-fn function_filled(backfills: &[BackfillStep], maps: &[sa::MapStep]) -> String {
-    let named: Vec<String> = backfills
-        .iter()
-        .filter(|b| matches!(b.mapping, sa::FillMapping::Function { .. }))
-        .map(|b| format!("`{}.{}`", b.entity, b.field))
-        .chain(maps.iter().flat_map(|m| {
-            m.reverse
-                .iter()
-                .filter(|r| r.function().is_some())
-                .map(|r| format!("`{}.{}`", m.entity, r.field))
-        }))
-        .collect();
-    named.join(", ")
 }
 
 /// The entity a function fill reads and writes: as the version the step
@@ -1866,47 +1838,17 @@ pub async fn revert_with(
         err
     };
     // The reverse functions, while the new version still serves.
-    for (bf, entity) in &reverses {
-        let worker = crate::backfill::Backfill {
-            pool: &target,
-            step: &m.step,
-            version: &m.to,
-            fill: bf,
-            entity,
-            settings: &to_the_end(ctx),
-            functions: ctx.functions.clone(),
-            keys: ctx.keys.clone(),
-            space,
-        };
-        worker.ensure().await.map_err(|e| fail(e, &m.to))?;
-        worker.restart().await.map_err(|e| fail(e, &m.to))?;
-        Box::pin(worker.run()).await.map_err(|e| fail(e, &m.to))?;
-    }
+    reverse_walk(&target, &m, &reverses, ctx, space)
+        .await
+        .map_err(|e| fail(e, &m.to))?;
     let change = v
         .revert_dual_move(tenant, actor, ordo_exec::clock::now_secs())
         .await?;
     raise_fence(&target, tenant, change.epoch).await?;
     cx.take(tenant).await;
     // The last walk: rows the new version wrote while the first ran. It
-    // writes no more there.
-    for (bf, entity) in &reverses {
-        let worker = crate::backfill::Backfill {
-            pool: &target,
-            step: &m.step,
-            version: &m.to,
-            fill: bf,
-            entity,
-            settings: &to_the_end(ctx),
-            functions: ctx.functions.clone(),
-            keys: ctx.keys.clone(),
-            space,
-        };
-        worker.restart().await.map_err(|e| fail(e, &m.from))?;
-        Box::pin(worker.run()).await.map_err(|e| fail(e, &m.from))?;
-    }
-    // A function fill is computed again at the next switch's catch-up: the
-    // version before writes the rows again.
-    reopen(&target, &m.step, &m.to, &fills, ctx, space)
+    // writes no more there. Then each function fill is opened again.
+    after_revert(&target, &m, &reverses, &fills, ctx, space)
         .await
         .map_err(|e| fail(e, &m.from))?;
     Ok(Moved {
@@ -1922,6 +1864,369 @@ pub async fn revert_with(
         orphaned: Vec::new(),
         together: Vec::new(),
     })
+}
+
+/// **One walk of each reverse function** over the rows of `space` (every
+/// row with `None`) the new version wrote, read by their revision
+/// ([`crate::backfill::Backfill::mark_revisions`]), to the end. A revert
+/// runs it before the pin moves back and once after ([`after_revert`]).
+async fn reverse_walk(
+    target: &Pool,
+    m: &Move,
+    reverses: &[(BackfillStep, ordo_schema::Entity)],
+    ctx: &StepContext,
+    space: Option<&str>,
+) -> Result<(), crate::backfill::BackfillRefusal> {
+    for (bf, entity) in reverses {
+        let worker = crate::backfill::Backfill {
+            pool: target,
+            step: &m.step,
+            version: &m.to,
+            fill: bf,
+            entity,
+            settings: &to_the_end(ctx),
+            functions: ctx.functions.clone(),
+            keys: ctx.keys.clone(),
+            space,
+        };
+        worker.ensure().await?;
+        worker.restart().await?;
+        Box::pin(worker.run()).await?;
+    }
+    Ok(())
+}
+
+/// What a revert does once the pin is back: the last reverse walk, over
+/// the rows the new version wrote while the first ran, and each function
+/// fill opened again, so the next switch's catch-up reads every row: the
+/// version before writes them again. Run again, it does the same.
+async fn after_revert(
+    target: &Pool,
+    m: &Move,
+    reverses: &[(BackfillStep, ordo_schema::Entity)],
+    fills: &[(BackfillStep, ordo_schema::Entity)],
+    ctx: &StepContext,
+    space: Option<&str>,
+) -> Result<(), crate::backfill::BackfillRefusal> {
+    reverse_walk(target, m, reverses, ctx, space).await?;
+    reopen(target, &m.step, &m.to, fills, ctx, space).await
+}
+
+/// **The end of a revert a stopped turn left** (board task
+/// `evolution-3-refusals-still-in-place`, ask 3): the tenant's pin is back
+/// on the move's `from` (`gated`), and [`after_revert`] may not have run.
+/// It runs now, as [`revert_with`] runs it. A move in another phase, or
+/// one whose pin is not back, is refused by name.
+pub async fn finish_revert(
+    cx: &MoveContext<'_>,
+    tenant: &str,
+    ctx: &StepContext,
+) -> Result<(), EvolveRefusal> {
+    let v = Versions::on(cx.control);
+    let Some(m) = v.dual_move(tenant).await? else {
+        return Err(crate::versions::VersionRefusal::NoMove {
+            space: tenant.to_string(),
+        }
+        .into());
+    };
+    let on = v.pin_of(tenant).await?.and_then(|p| p.version);
+    if m.phase != MovePhase::Gated || on.as_deref() != Some(m.from.as_str()) {
+        return Err(cx.err(
+            tenant,
+            &m.from,
+            &m.to,
+            "not_reverted",
+            format!(
+                "the tenant's move is {} and it serves `{}`, so no revert is left to end. \
+                 `ordo evolve --tenant {tenant} --revert` reverts a soak",
+                m.phase.as_str(),
+                on.unwrap_or_default(),
+            ),
+            false,
+        ));
+    }
+    let (target, shared) = cx.target(tenant, &m.from, &m.to).await?;
+    let overlay: Value = serde_json::from_str(&m.overlay)
+        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
+    let (fx, fy) = programs(cx.control, &m.from, &m.to).await?;
+    let reverses = reverse_fills(&fx, &fy, &overlay);
+    let fills = function_fills(&fx, &fy, &overlay);
+    after_revert(
+        &target,
+        &m,
+        &reverses,
+        &fills,
+        ctx,
+        walk_space(shared, tenant),
+    )
+    .await
+    .map_err(|e| {
+        cx.err(
+            tenant,
+            &m.from,
+            &m.to,
+            e.class(),
+            format!(
+                "{e} The tenant serves `{}`; once the list is empty the rollback's next turn \
+                 ends its revert",
+                m.from
+            ),
+            e.transient(),
+        )
+    })
+}
+
+// ── the deployment's own space ───────────────────────────────────────────
+
+/// Where the deployment's own space stands after [`move_own_space`].
+#[derive(Debug, Clone)]
+pub enum OwnStep {
+    /// Its walk stopped at `backfill.budget`. It serves the version before,
+    /// and the next turn resumes from the cursor. Each fill's report.
+    Filling(Vec<Value>),
+    /// It serves the step's `to`, its rows filled and verified.
+    Moved(Vec<Value>),
+}
+
+/// The move of `plan`'s step a tenant on the deployment's own database has
+/// open, past its copy: its overlays are the ones every space there writes
+/// under. `None` while no such move has copied.
+async fn shared_move_of(control: &Pool, plan: &StoredPlan) -> Result<Option<Move>, EvolveRefusal> {
+    let shared: std::collections::BTreeSet<String> = shared_spaces(control)
+        .await?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    Ok(Versions::on(control)
+        .dual_moves()
+        .await?
+        .into_iter()
+        .find(|m| {
+            m.step == plan.digest
+                && shared.contains(&m.space)
+                && matches!(m.phase, MovePhase::Gated | MovePhase::Soaking)
+        }))
+}
+
+/// **The deployment's own space takes a step filled by a backend
+/// function** (board task `evolution-3-refusals-still-in-place`, ask 4,
+/// ruled "ok"): at the rollout's step for it, as it moves for every other
+/// change, with no soak. `home` is its id; its rows are in the
+/// deployment's own database beside the tenants there.
+///
+/// The stages a tenant's move runs there ([`RunMove`]), over the rows of
+/// `home` alone ([`crate::backfill::Backfill::space`]): the walk,
+/// `backfill.budget` chunks per turn ([`OwnStep::Filling`] until it ends);
+/// the catch-up, each row's revision for a reverse function, and the held
+/// constraints ([`RunMove::before_switch`]); the writes held while the last
+/// catch-up runs ([`RunMove::hold_for_switch`]). Then its pin moves
+/// (`Versions::pin_own`, naming `rollout`), the fence rises to it, and the
+/// writes are released. A last catch-up verifies each fill. Run again once
+/// the pin has moved, only that catch-up runs.
+///
+/// A tenant's move of the step there must have copied first: its overlays
+/// are the database's. Refused by name until one has (`own_space_waits`).
+pub async fn move_own_space(
+    cx: &MoveContext<'_>,
+    home: &str,
+    plan: &StoredPlan,
+    ctx: &StepContext,
+    rollout: i64,
+    actor: &str,
+) -> Result<OwnStep, EvolveRefusal> {
+    let v = Versions::on(cx.control);
+    let Some(m) = shared_move_of(cx.control, plan).await? else {
+        return Err(cx.err(
+            home,
+            &plan.from,
+            &plan.to,
+            "own_space_waits",
+            "no tenant on the deployment's own database has copied this step yet; the \
+             deployment's own space takes it once one has"
+                .into(),
+            true,
+        ));
+    };
+    let overlay: Value = serde_json::from_str(&m.overlay)
+        .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
+    let rm = RunMove {
+        cx,
+        tenant: home,
+        plan,
+        ctx,
+        actor,
+        v: &v,
+        target: cx.control,
+        shared: true,
+    };
+    let (x, y) = programs(cx.control, &plan.from, &plan.to).await?;
+    let fills = function_fills(&x, &y, &overlay);
+    let reverses = reverse_fills(&x, &y, &overlay);
+    let mut reports = Vec::new();
+    let on = v.own_pin().await?.map(|(_, version, _)| version);
+    if on.as_deref() != Some(plan.to.as_str()) {
+        let maps: Vec<sa::MapStep> = overlay["maps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(sa::MapStep::from_json)
+            .collect();
+        // The walk of the own space's rows. An expression's copy ran once
+        // for the database, at the first tenant's move.
+        for r in overlay["backfills"].as_array().into_iter().flatten() {
+            let Some(bf) = BackfillStep::from_json(r) else {
+                continue;
+            };
+            if !matches!(bf.mapping, sa::FillMapping::Function { .. }) {
+                continue;
+            }
+            if !rm.backfill_one(&x, &y, &maps, &bf, &mut reports).await? {
+                return Ok(OwnStep::Filling(reports));
+            }
+        }
+        rm.before_switch(&m, &overlay, &fills, &reverses, &mut reports)
+            .await?;
+        let hold = rm.hold_for_switch(&fills, &mut reports).await?;
+        let at = ordo_exec::clock::now_secs();
+        let epoch = match v.pin_own(home, &plan.to, rollout, actor, at).await {
+            Ok(_) => v.own_pin().await?.map(|(_, _, e)| e).unwrap_or(0),
+            Err(e) => {
+                if let Some(h) = hold {
+                    let _ = h.rollback().await;
+                }
+                return Err(e.into());
+            }
+        };
+        raise_fence(cx.control, home, epoch).await?;
+        if let Some(held) = hold {
+            held.commit().await.map_err(|e| {
+                EvolveRefusal::Store(ordo_exec::store_fault_in("releasing the held writes", e))
+            })?;
+        }
+        if let Some(s) = cx.spaces {
+            s.note_pin(home, &plan.to, epoch, 0);
+        }
+    }
+    if !fills.is_empty() {
+        rm.catch_up_after(&fills, &mut reports).await?;
+    }
+    Ok(OwnStep::Moved(reports))
+}
+
+/// **The deployment's own space put back by a rollback**, when it took a
+/// step whose reverse is a backend function at the rollout's step
+/// ([`move_own_space`]): the reverse function runs over the rows of its
+/// space the new version wrote before its pin moves back
+/// ([`OwnBack::before`]), and once more after ([`OwnBack::after`]), as a
+/// tenant's revert runs it.
+#[derive(Debug)]
+pub struct OwnBack {
+    home: String,
+    m: Move,
+}
+
+impl OwnBack {
+    /// Before a rollback to `version` moves the own space: when it serves
+    /// the `to` of a step from `version` a tenant on the deployment's own
+    /// database soaks on, and the step's reverse is a backend function, the
+    /// first walk over its rows. `None` when there is nothing to put back
+    /// this way. With no functions on the node, refused by name.
+    pub async fn before(
+        control: &Pool,
+        version: &str,
+        ctx: Option<&StepContext>,
+    ) -> Result<Option<OwnBack>, EvolveRefusal> {
+        let v = Versions::on(control);
+        let Some((home, on, _)) = v.own_pin().await? else {
+            return Ok(None);
+        };
+        let moves = match v.dual_moves().await {
+            Ok(m) => m,
+            Err(e) if e.is_missing_table() => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let shared: std::collections::BTreeSet<String> = shared_spaces(control)
+            .await?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        let Some(m) = moves.into_iter().find(|m| {
+            m.from == version
+                && m.to == on
+                && m.phase == MovePhase::Soaking
+                && shared.contains(&m.space)
+                && has_reverse_function(m)
+        }) else {
+            return Ok(None);
+        };
+        let Some(ctx) = ctx.filter(|c| c.functions.is_some()) else {
+            return Err(EvolveRefusal::Run {
+                database: home.clone(),
+                from: m.from.clone(),
+                to: m.to.clone(),
+                class: "reverse_function_revert",
+                why: format!(
+                    "the deployment's own space serves `{on}` after a step whose reverse is a \
+                     backend function, which fills the old field of each row `{on}` wrote \
+                     before the space moves back. This node runs no backend functions. Roll \
+                     back through the door, on a node that runs them (`ordo rollback \
+                     --version {version}`, without `--direct`)"
+                ),
+                transient: false,
+            });
+        };
+        let (x, y) = programs(control, &m.from, &m.to).await?;
+        let overlay: Value = serde_json::from_str(&m.overlay)
+            .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
+        reverse_walk(
+            control,
+            &m,
+            &reverse_fills(&x, &y, &overlay),
+            ctx,
+            Some(&home),
+        )
+        .await
+        .map_err(|e| own_back_err(&home, &m, e))?;
+        Ok(Some(OwnBack { home, m }))
+    }
+
+    /// After the rollback: when the own space serves the version before
+    /// again, the last walk over its rows and its fills opened again
+    /// ([`after_revert`]). When it stays on the new version, nothing runs.
+    pub async fn after(self, control: &Pool, ctx: &StepContext) -> Result<(), EvolveRefusal> {
+        let on = Versions::on(control).own_pin().await?.map(|(_, v, _)| v);
+        if on.as_deref() != Some(self.m.from.as_str()) {
+            return Ok(());
+        }
+        let (x, y) = programs(control, &self.m.from, &self.m.to).await?;
+        let overlay: Value = serde_json::from_str(&self.m.overlay)
+            .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
+        after_revert(
+            control,
+            &self.m,
+            &reverse_fills(&x, &y, &overlay),
+            &function_fills(&x, &y, &overlay),
+            ctx,
+            Some(&self.home),
+        )
+        .await
+        .map_err(|e| own_back_err(&self.home, &self.m, e))
+    }
+}
+
+/// A reverse walk's refusal over the own space's rows, naming what to do.
+fn own_back_err(home: &str, m: &Move, e: crate::backfill::BackfillRefusal) -> EvolveRefusal {
+    EvolveRefusal::Run {
+        database: home.to_string(),
+        from: m.from.clone(),
+        to: m.to.clone(),
+        class: e.class(),
+        why: format!(
+            "{e} Roll back again once the list is empty (`ordo rollback --version {}`)",
+            m.from
+        ),
+        transient: e.transient(),
+    }
 }
 
 /// **The soak's close**: the database becomes the move's `to` alone. The
@@ -1967,7 +2272,7 @@ pub async fn close_with(
     let (target, shared) = cx.target(tenant, &m.from, &m.to).await?;
     let overlay: Value = serde_json::from_str(&m.overlay)
         .map_err(|e| EvolveRefusal::Store(format!("the move's overlays: {e}").into()))?;
-    let together = closing_together(cx, tenant, &m, shared, &overlay).await?;
+    let together = closing_together(cx, tenant, &m, shared).await?;
     let cl = Closing {
         cx,
         tenant,
@@ -2042,35 +2347,13 @@ async fn closing_together(
     tenant: &str,
     m: &Move,
     shared: bool,
-    overlay: &Value,
 ) -> Result<Vec<String>, EvolveRefusal> {
     // On the deployment's own database the soaks of one step close
     // together, once no space there serves the version before (§4, Q1).
     let together: Vec<String> = if shared {
-        // A backend function's step: the own space has no move that
-        // computes its rows (board task `evolution-3-refusals-still-in-place`,
-        // ask 2, left to the owner).
-        let functions = function_filled_in(overlay);
-        if !functions.is_empty() {
-            if let Some(own) = own_still_on(&Versions::on(cx.control), m).await? {
-                return Err(cx.err(
-                    tenant,
-                    &m.from,
-                    &m.to,
-                    "function_move_own_space",
-                    format!(
-                        "the step fills {functions} with a backend function, and {own} serves \
-                         `{}` on the deployment's own database. A tenant there moves on its \
-                         own, and the soaks of this step close once every space there serves \
-                         `{}`; how the deployment's own space takes a step filled by a backend \
-                         function is not built yet. The tenant keeps its soak on `{}`, or \
-                         revert it (`ordo evolve --tenant {tenant} --revert`)",
-                        m.from, m.to, m.to,
-                    ),
-                    false,
-                ));
-            }
-        }
+        // A backend function's step: the deployment's own space fills its
+        // rows at the rollout's step for it ([`move_own_space`]); while it
+        // serves the version before, it is named below like any space.
         let on_x = still_on(cx.control, m).await?;
         if !on_x.is_empty() {
             return Err(cx.err(

@@ -63,7 +63,7 @@ pub enum Forward {
 }
 
 /// A backfill's progress, in words, from a step's reports.
-fn progress_line(reports: &[Value]) -> String {
+pub(crate) fn progress_line(reports: &[Value]) -> String {
     let parts: Vec<String> = reports
         .iter()
         .map(|r| {
@@ -100,15 +100,10 @@ pub async fn moves_there(control: &Pool, to: &str) -> bool {
         return false;
     };
     let one_move = match crate::evolve::path(control, &from, to).await {
-        // A function step there moves by `ordo evolve --tenant`, one
-        // tenant at a time: how the deployment's own space takes it is not
-        // built (`function_move_own_space`), so a rollout does not start
-        // on it.
-        Ok(steps) => {
-            steps.len() == 1
-                && crate::evolve::dual_writes_step(&steps[0])
-                && !crate::evolve::function_step(&steps[0])
-        }
+        // A function step there too: each tenant's move walks its own
+        // rows, and the deployment's own space fills its rows at its step
+        // ([`own_space_step`]).
+        Ok(steps) => steps.len() == 1 && crate::evolve::dual_writes_step(&steps[0]),
         Err(_) => false,
     };
     // A tenant there to move, whose move runs the expand.
@@ -116,6 +111,31 @@ pub async fn moves_there(control: &Pool, to: &str) -> bool {
         && crate::dual_writes::shared_spaces(control)
             .await
             .is_ok_and(|s| s.iter().any(|(_, v)| v == &from))
+}
+
+/// **The step the deployment's own space fills its rows for** before it
+/// serves `to` (board task `evolution-3-refusals-still-in-place`, ask 4):
+/// the deployment's own database records a version from which the stored
+/// path to `to` is one step with dual writes that fills a field, or gives
+/// a split's old field back, by a backend function. A rollout's step for
+/// the own space runs it (`crate::dual_writes::move_own_space`). `None`
+/// for every other path: the own space is pinned as before.
+pub async fn own_space_step(control: &Pool, to: &str) -> Option<StoredPlan> {
+    let Ok(ordo_exec::spacedb::TargetVersion::At(from)) =
+        ordo_exec::spacedb::recorded_version(control).await
+    else {
+        return None;
+    };
+    match crate::evolve::path(control, &from, to).await {
+        Ok(mut steps)
+            if steps.len() == 1
+                && crate::evolve::dual_writes_step(&steps[0])
+                && crate::evolve::function_step(&steps[0]) =>
+        {
+            steps.pop()
+        }
+        _ => None,
+    }
 }
 
 /// Whether a move to `to` on the deployment's own database has copied its
@@ -419,27 +439,47 @@ pub async fn forward_database(
 
 // ── rollback ─────────────────────────────────────────────────────────────
 
+/// What [`revert_soaks_from`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SoaksBack {
+    /// Put back now, each a pin switch.
+    pub back: Vec<String>,
+    /// Left soaking: their step has a reverse function, and a rollback's
+    /// turns revert them (`crate::rollouts::roll_back_soaks`).
+    pub by_function: Vec<String>,
+}
+
 /// **Put every tenant soaking on a move from `version` back on it**
 /// (§2.5): each is a revert in its soak, a pin switch, and every write
 /// made since the switch is kept. With `pools`, each tenant database's pin
 /// fence rises too (`crate::dual_writes::revert`); without (`ordo rollback
 /// --direct`), the pin epoch rises and every node reads it on the pin
-/// stream, and both overlays keep both shapes meanwhile. The tenants put
-/// back. The caller holds the apply lock.
+/// stream, and both overlays keep both shapes meanwhile. The caller holds
+/// the apply lock.
+///
+/// **A step whose reverse is a backend function** (board task
+/// `evolution-3-refusals-still-in-place`, ask 3, ruled "yes, but also this
+/// can exist per individual tenant"): each such tenant's revert runs the
+/// function over its rows, which may take long with many tenants. They are
+/// not reverted here but named ([`SoaksBack::by_function`]), and
+/// `crate::rollouts::roll_back_soaks` opens a rollback for them, whose
+/// turns revert them through the checks a tenant's own revert runs
+/// ([`back_tenant`]). One tenant still reverts on its own (`ordo evolve
+/// --tenant <id> --revert`).
 pub async fn revert_soaks_from(
     control: &Pool,
     pools: Option<&dyn PoolResolver>,
     spaces: Option<&dyn crate::deployment_ops::ServingNode>,
     version: &str,
     actor: &str,
-) -> Result<Vec<String>, EvolveRefusal> {
+) -> Result<SoaksBack, EvolveRefusal> {
     let v = Versions::on(control);
     let soaking: Vec<_> = match v.dual_moves().await {
         Ok(m) => m
             .into_iter()
             .filter(|m| m.phase == MovePhase::Soaking && m.from == version)
             .collect(),
-        Err(e) if e.is_missing_table() => return Ok(Vec::new()),
+        Err(e) if e.is_missing_table() => return Ok(SoaksBack::default()),
         Err(e) => return Err(e.into()),
     };
     // A one way split or merge (15b) cannot be put back: refused before
@@ -466,30 +506,12 @@ pub async fn revert_soaks_from(
         });
     }
     // A reverse function (D16) runs over each tenant's rows before its pin
-    // moves back, with the node's functions: one tenant at a time, by its
-    // own revert, never inside a rollback's activation.
-    let by_function: Vec<String> = soaking
-        .iter()
-        .filter(|m| crate::dual_writes::has_reverse_function(m))
-        .map(|m| m.space.clone())
-        .collect();
-    if !by_function.is_empty() {
-        return Err(EvolveRefusal::Run {
-            database: by_function.join(", "),
-            from: version.to_string(),
-            to: soaking[0].to.clone(),
-            class: "reverse_function_revert",
-            why: format!(
-                "{} soak(s) on a split or merge whose reverse is a backend function, which \
-                 fills the old field of each row the new version wrote before the pin moves \
-                 back. Revert each first (`ordo evolve --tenant <id> --revert`: {}), then roll \
-                 back again",
-                by_function.len(),
-                by_function.join(", ")
-            ),
-            transient: false,
-        });
-    }
+    // moves back, with the node's functions: by the rollback's turns,
+    // never inside the activation.
+    let (by_function, soaking): (Vec<_>, Vec<_>) = soaking
+        .into_iter()
+        .partition(crate::dual_writes::has_reverse_function);
+    let by_function: Vec<String> = by_function.into_iter().map(|m| m.space).collect();
     let mut back = Vec::new();
     for m in soaking {
         match pools {
@@ -508,7 +530,65 @@ pub async fn revert_soaks_from(
         }
         back.push(m.space);
     }
-    Ok(back)
+    Ok(SoaksBack { back, by_function })
+}
+
+/// Where one tenant stands after [`back_tenant`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Back {
+    /// It serves `version`, its revert ended.
+    Back,
+    /// It has no move from `version` and does not serve it: the rollback
+    /// leaves it, saying why.
+    Left(String),
+}
+
+/// **One tenant of a rollback to `version`** (board task
+/// `evolution-3-refusals-still-in-place`, ask 3): the revert its own
+/// command runs (`crate::dual_writes::revert_with`, its checks with it),
+/// with the node's functions. Run again after a stopped turn, it never
+/// reverts twice: a tenant whose pin is back has only the end of its revert
+/// run ([`crate::dual_writes::finish_revert`]), and one already on
+/// `version` with no move is back.
+pub async fn back_tenant(
+    cx: &MoveContext<'_>,
+    ctx: &StepContext,
+    tenant: &str,
+    version: &str,
+    actor: &str,
+) -> Result<Back, EvolveRefusal> {
+    let v = Versions::on(cx.control);
+    let on = v.pin_of(tenant).await?.and_then(|p| p.version);
+    match v.dual_move(tenant).await? {
+        None if on.as_deref() == Some(version) => Ok(Back::Back),
+        None => Ok(Back::Left(format!(
+            "it has no move from {version} and serves {}",
+            on.unwrap_or_default()
+        ))),
+        Some(m) if m.from != version => Ok(Back::Left(format!(
+            "its move goes from {} to {}, not from {version}",
+            m.from, m.to
+        ))),
+        Some(m) if m.phase == MovePhase::Soaking => {
+            Box::pin(crate::dual_writes::revert_with(
+                cx,
+                tenant,
+                actor,
+                Some(ctx),
+            ))
+            .await?;
+            Ok(Back::Back)
+        }
+        Some(m) if m.phase == MovePhase::Gated && on.as_deref() == Some(m.from.as_str()) => {
+            Box::pin(crate::dual_writes::finish_revert(cx, tenant, ctx)).await?;
+            Ok(Back::Back)
+        }
+        Some(m) => Ok(Back::Left(format!(
+            "its move to {} is {}, not in its soak",
+            m.to,
+            m.phase.as_str()
+        ))),
+    }
 }
 
 /// How many tenants a rollback's dry run names.

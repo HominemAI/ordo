@@ -572,9 +572,9 @@ package"):
   the tenant still on the new version. Rows the new version never wrote
   are never called. An insert by the new version holds the old field's
   placeholder until then. `else` on a reverse is refused.
-- **Refused by name:** an `ordo rollback` across a soak with a reverse function
-  (`reverse_function_revert`, naming `ordo evolve --tenant <id>
-  --revert`); a revert or close on a node with no backend functions.
+- **Refused by name:** a revert or close on a node with no backend
+  functions. An `ordo rollback` across a soak with a reverse function was
+  refused here (`reverse_function_revert`); it is built since, below.
 - The door's `revertSoak` and `closeSoak`, and the catch-up's tick that
   closes a soak, run with the node's functions and key custody
   (`revert_with`, `close_with`, `close_due_with`). A function step is now a
@@ -588,9 +588,10 @@ package"):
   notes e2e `fill-fn` now runs as a move: Gil writes a note mid-move, the
   catch-up fills it, and `--close-soak` ends it.
 - Not built: a function filling a blind-indexed field (refused by ruling,
-  2026-12-06; the ways round are in §6); a rollback that runs reverse
-  functions itself. A function move on the deployment's own database was
-  refused here (`function_move_shared`); it is built since, below.
+  2026-12-06; the ways round are in §6). A function move on the
+  deployment's own database and a rollback that runs reverse functions
+  were refused here (`function_move_shared`, `reverse_function_revert`);
+  both are built since, below.
 
 **Ruled 2026-12-02** (board task `backfill-functions-the-10-choices-left`
 ask 5, "yes document it"): a row written between the last catch-up before
@@ -671,11 +672,9 @@ the deployment's own database, where it was refused
   any other space left empty refuses the close by name
   (`function_fill_rows_left`, naming up to 5 spaces), before anything
   lands.
-- **The deployment's own space** has no move that computes its rows. While
-  it serves the version before, the close is refused
-  (`function_move_own_space`, naming the revert). A rollout does not start
-  on such a step there (`every_tenant::moves_there`). How it should move
-  is put to the owner.
+- **The deployment's own space** had no move that computes its rows, and
+  the close was refused while it served the version before
+  (`function_move_own_space`). Built since, below.
 - Tests: `crates/ordo-evolution/tests/backfill_moves.rs`
   (`two_tenants_on_the_deployments_own_database_move_by_function_at_different_times`:
   a walk resumed from its cursor, the other tenant's and an unpinned
@@ -683,6 +682,90 @@ the deployment's own database, where it was refused
   beside the first on the new one, its later move, both close refusals,
   the close together); `crates/ordo-evolution/tests/backfill.rs`
   (`a_backfill_row_made_before_the_space_column_resumes_after_the_upgrade`).
+
+**Ruled 2026-12-15** (board task `evolution-3-refusals-still-in-place`):
+ask 4, "ok": the deployment's own space fills its rows, holds its writes
+and moves its pin at the rollout's step for it, with no soak, as it moves
+for every other change. Ask 3, "yes, but also this can exist per
+individual tenant as per the fact that any one tenant could be on some
+version": a rollback across every tenant runs the reverse functions, and
+one tenant still reverts on its own. Asked with it: "what happens if there
+are 7000 tenants?"
+
+**Built (the own space and the rollback, 2026-12-15, branch
+`evolve-own-space-and-rollback`).**
+
+- **A rollout starts on a function step there** (`every_tenant::moves_there`
+  no longer leaves it out). Each tenant there moves as above.
+- **The own space's step** (`dual_writes::move_own_space`, from the
+  rollout's `deployment_step`) waits for a tenant's copy, as for a rename.
+  Then it runs a tenant move's own stages over its rows alone
+  (`Backfill::space` = its id): the walk, `backfill.budget` chunks per
+  turn (the step says `moving` with its rows done until it ends); the
+  catch-up, each row's revision for a reverse function and the held
+  constraints (`RunMove::before_switch`); the writes held for the last
+  catch-up (`RunMove::hold_for_switch`, bounded by
+  `backfill.switch_hold_max`). Then `Versions::pin_own` names the target,
+  the fence rises, and the writes are released. A last catch-up verifies
+  each fill. No soak and no move of its own.
+- **Only a serving node runs it**: the rollout's worker, with the node's
+  functions. A step that fails waits, says why on the step, and is tried
+  on the next turn.
+- **"Active" waits for it.** A rollout's end, by its worker or `ordo
+  rollout finish`, tries the step once more and is refused while it is
+  not done (`own_space_waits`, naming `ordo rollout status`). No setting
+  ends it anyway: "active" would move the own space over empty rows.
+- **The close.** `function_move_own_space` is gone. While the own space
+  serves the version before, the close names it with every other space
+  still there (`soak_shared`, naming a rollout to the target).
+  `function_fill_rows_left` stays as the backstop.
+- **A rollback across a reverse function** (`rollouts::roll_back_soaks`)
+  reverts the other soaks at once, as before, and opens a rollback for the
+  tenants whose step has a reverse function (`Rollouts::start_rollback`):
+  a `$rollouts` row of kind `rollback`, target the version rolled back
+  to, those tenants alone, every one in one batch (`all`). `$rollouts`
+  gains `kind` in place (`ALTER TABLE … ADD COLUMN IF NOT EXISTS`,
+  `rollout` for every row before).
+- **Its turns** are the rollout worker's (`rollouts::tick`). Each tenant is
+  reverted by the revert its own command runs (`every_tenant::back_tenant`
+  calls `dual_writes::revert_with`, its checks with it), with the node's
+  functions. `backfill.concurrency` tenants run at once (default 8), at
+  most `backfill.per_database` in one database (default 2), the
+  deployment's own database counted as one: the settings a rollout's moves
+  run at. The failure threshold, holds, windows, `ordo rollout status`
+  (counts by state, each failed tenant and why), `skip`, `retry`, `resume`
+  and `abort` work as for any rollout. Its end activates the version,
+  already active, and changes nothing.
+- **Resumable.** A tenant back on the version is never reverted again:
+  its row says `moved`. A tenant reverted by hand meanwhile counts as
+  moved. A tenant whose turn stopped after its pin moved back has only the
+  end of its revert run (`dual_writes::finish_revert`). Aborted, `ordo
+  rollback` again opens a rollback for the tenants still soaking.
+- **One tenant** still reverts on its own (`ordo evolve --tenant <id>
+  --revert`), during a rollback or not.
+- **The own space put back.** When it took such a step at its rollout
+  step, `ordo rollback` runs the reverse function over its rows before the
+  activation moves it, and once after (`dual_writes::OwnBack`). With no
+  functions on the node (`--direct`), refused by name before anything
+  moves (`reverse_function_revert`, naming the door).
+- The door's activate answers `rollback` (the rollout and its tenants);
+  the CLI prints one `rollback` line naming `ordo rollout status`.
+- Tests: `crates/ordo-evolution/tests/backfill_moves.rs`
+  (`the_deployments_own_space_fills_its_rows_and_moves_at_the_rollouts_step`:
+  a rollout on a function step there, the own space waiting for the copy,
+  writing on the version before, then walked, moved with no soak, "active"
+  after it, the soaks closing with `NOT NULL`;
+  `the_deployments_own_space_is_put_back_by_its_reverse_function`: the
+  `--direct` refusal, then the reverse over the one row it wrote;
+  `a_rollback_reverts_every_tenant_by_its_reverse_function_and_resumes`:
+  5 tenants, one reverted on its own, the rollback opened for 4, 3 reverted
+  in a turn never more than 2 at once at `backfill.concurrency` 2, one
+  held, the rollback aborted and opened again for that one alone, no
+  function call repeated). `prev_rename.rs` updated.
+- Known limits: a tenant whose turn stops between its pin moving back and
+  the end of its revert has the end run again, calling the reverse
+  function over its rows once more. `backfill.per_database` bounds a
+  rollback on the deployment's own database to that many tenants at once.
 
 ---
 

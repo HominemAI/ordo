@@ -2,15 +2,16 @@
 
 Status: **plan, decided after 3 passes, 2026-12-11. Building since the
 owner's "now" (board `federation-service-calls-past-own-space` ask 7,
-2026-12-15): I1 and I2 built, I3 to I8 not.** Parked
+2026-12-15): I1, I2, I3 and I6 built; I4 dropped (ask 5); I5, I7 and I8
+not.** Parked
 work from board task `federation-build-5-choices-from-steps`, asks 24, 33
 and 34. Pass 2's review is not kept in the repo; its findings are folded in.
 
 ## 1 · Summary
 
-1. Today a call as itself reaches only the granter deployment's own space.
+1. Before I3 a call as itself reached only the granter deployment's own space. Since I3 it reaches a tenant that let its calling space in.
 2. Decided: a tenant in the granter deployment keeps 1 list of calling spaces it has let in. An owner of that tenant writes each row. The granter checks it on every call.
-3. Stored once, at the granter. The grantee stores nothing. The app names the space per call, as it does today for a person's call.
+3. Stored once, at the granter. The grantee stores nothing. A call as itself goes to the grantee's default space at the granter (`ORDO_PEER_<NAME>_SPACE`); only a person's call names another (I4 dropped).
 4. Seamless is met: the app developer's page code lets space X in to space C as the signed-in owner, with no screen. 1 piece is missing today and is in the build (section 2.4). M1 is built.
 5. 8 increments, about 7 agent sessions and 9 CI rounds. 5 owner questions.
 
@@ -29,7 +30,7 @@ calling space" is the space in the grantee deployment a call is made from.
 | Who writes a row | An owner of C, with `std.space.setGrantee`. Directly at the granter, or by a call made for that person through the grantee. | the granter |
 | The calling space | A `from` claim in the peer token. The grantee's host sends it. The identity service writes it under its signature, as it does `chain`. App code never sets it. | the token |
 | Which space a call reaches | The app names it per call with `$peerSpace` (built, G11). The app keeps C's id in its own data, written by an ordinary op. | the app |
-| How a call is made | The grantee's file marks an op: `peer notes { myNotes  publicNotes as itself }`. A marked op is always called as itself, signed in or not. An unmarked op is as today. | the grantee's file |
+| How a call is made | Who makes the call decides it (owner, 2026-12-15, ask 5). A person's op calls for that person. A call with no person is the service call, made as itself. No mark in the file: the `as itself` mark on a `peer` line is dropped (I4). | the grantee's runtime |
 
 **Stored once.** The grantee deployment keeps no table. This answers "why
 is a tenant storing a space externally?": it does not. The app holds an id
@@ -37,12 +38,13 @@ in a row of its own, as it holds any id. An id grants nothing.
 
 ### 2.2 What each deployment checks
 
-**The grantee**, on a marked op:
+**The grantee**, on a call with no person:
 
-- Its own access rules decide which members of X may call the op.
-- It sends the call as itself, with `from` = X and the space the app named.
-- With no space named, the call goes to the default, exactly as today.
+- It sends the call as itself, with `from` = X, the space the call runs in.
+- It names no space: the call goes to the default, `ORDO_PEER_<NAME>_SPACE`,
+  exactly as today. Naming another is refused at the grantee.
 - A visitor and a delegated call still name no space (`peer_spaces_allowed`).
+- A person's op calls for the person, as today, and never as itself.
 
 **The granter**, in `PeerDoor::decide`, as itself, outside its own space:
 
@@ -80,7 +82,7 @@ lets it in from `viewer`, or at this deployment."
 | | (a) Default, secure | (b) Seamless |
 |---|---|---|
 | The granter's file | Nothing new. Or the line, with a click at the grantee. | The line `std.space.setGrantee` in `grant <name> as itself`. |
-| The grantee's file | Nothing new. | The op marked `as itself` in the `peer` block. |
+| The grantee's file | Nothing new. | Nothing new. The service call is a call with no person (I4 dropped). |
 | The grantee's page | With the line: a "Connect" screen lists the person's spaces at the granter (`std.person.tenants`). They pick one. | On the owner's first open, code picks the space and calls `std.peer.setGrantee`. No screen. |
 | The end user sees | No line: nothing, and no reach. With the click: 1 screen, once, for the owner. | Nothing. |
 
@@ -99,9 +101,11 @@ up once, at the grantee.
 3. The page calls `std.peer.setGrantee(notes, C, on)`. Both deployments
    check Ada. **No "Confirm it's you" is asked (missing, M2 below).**
 4. The page writes C's id into a row in X with an ordinary op.
-5. Ben, a member of X with no seat in C, opens the app. The page reads the
-   row and calls the marked op with `$peerSpace` = C. The granter finds
-   the row and answers. Ben sees Acme's data.
+5. ~~Ben, a member of X with no seat in C, opens the app. The page reads
+   the row and calls the marked op with `$peerSpace` = C.~~ Dropped with
+   I4 (owner, 2026-12-15, ask 5): Ben's op calls for Ben, who has no seat
+   in C, and is refused. Only a call with no person is the service call
+   the row admits. **A person's click cannot trigger a service read.**
 
 The app developer's own logic chose C in step 3. No end user acted.
 
@@ -127,7 +131,7 @@ notes is the granter, note_viewer the grantee. Acme owns C in notes.
 | Scenario | What happens |
 |---|---|
 | The same person owns both tenants | Click or silent, the app developer's choice (2.3). If they own 2 spaces at notes, the app needs a rule or a click. |
-| Seamless suite | Section 2.4. Works after M1 and M2. A member with no seat in C sees the data and nothing else. |
+| Seamless suite | Section 2.4. Letting in works after M1 and M2. A member with no seat in C reads it only through a call with no person; their own click calls for them (I4 dropped). |
 | A stranger knows C's id | Names C from their own space Y. No row for Y: refused, same answer as for a space that does not exist. Their `setGrantee` call is refused as a stranger's. Nothing is stored. Each try is recorded in C's stream. |
 | A second tenant of the grantee, Y | Y needs its own row, written by an owner of C. X's row never admits Y. C's list shows 2 rows. |
 | Turning it off | C's owner sets the row off, at the granter or through the grantee. It answers while C is paused. The next call is refused by name on every replica. The app developer removes the grant line to end it for every tenant. |
@@ -188,8 +192,8 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 |---|---|---|---|---|
 | I1 | The `from` claim: the grantee sends it, the identity service writes it. Nothing reads it yet. **Built** (branch `fed-from-claim`), see below. | `federation_exchange.rs`, `peer_token` unit tests | A token for X accepted with another `from`; a token with no `from` reaching a tenant | S |
 | I2 | The granter's list: `$spacegrantees`, `std.space.setGrantee`, `std.space.grantees`, the `Membership` placement, the op as a grantable write, the 2 audit acts, rows deleted at erasure, off answers while paused. **Built** (branch `fed-grantee-list`), see below. | `peer_grantees.rs`, `exit_ops.rs`; planned in `peer_door.rs`: a non-owner refused; no grant line refused by name; the act for a person works at `Standard` and is refused at `High` | A row written for a person who is not owner; a reauth asked at the default level | M |
-| I3 | The door's check: the let-in set beside memberships, refreshed by `ordo.members`; the branch in `decide`; the erased check; `RecordedDecision::GranteeNotLetIn`; `from` on the allowed record; `callersOf`. | `peer_door.rs`: own space unchanged; no row refused; X's row does not admit Y; off refuses on a second replica; no row and no such space answer alike | A call reaches a tenant with no row; the own space starts needing a row | M |
-| I4 | The `as itself` mark on a `peer` line. A marked op may name a space with a person signed in. The apply checks the granter opens it `as itself` (`std.peer.grant`). | `ordo-syntax/tests/peer.rs`, `peer_grantee.rs`, `peer_reads.rs`, the corpus | A marked op called for the person; an unmarked op changing; a visitor naming a space | M |
+| I3 | The door's check: the let-in set beside memberships, refreshed by `ordo.members`; the branch in `decide`; the erased check; `RecordedDecision::GranteeNotLetIn`; `from` on the allowed record; `callersOf`. **Built** (branch `fed-door-check`), see below. | `peer_door_check.rs`: own space unchanged; no row refused; X's row does not admit Y; off refuses on a second replica; no row and no such space answer alike | A call reaches a tenant with no row; the own space starts needing a row | M |
+| I4 (dropped) | ~~The `as itself` mark on a `peer` line.~~ Dropped (owner, 2026-12-15, ask 5): who makes the call decides it. A routine's call has no person and is the service call; a person's op calls for that person. The limit: a person's click cannot trigger a service read. | none | | |
 | I5 | The grantee's `std.peer.setGrantee`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
 | I6 (built) | M1: the first call for a new person runs `on_sign_in`. | `peer_door.rs`: `on-signup` gives a tenant; `off` gives none; the hourly limit holds | A tenant made with self-serve `off`; 2 tenants for 1 person | S |
 | I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). Docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
@@ -221,6 +225,19 @@ About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
 - Found on the way: `SwappableAccess`, the served door, did not pass `peer_chain` on, so a peer call's chain never reached the executor on a real server. It does now, with `peer_from`.
 - Tests: `ordo-host/tests/peer_grantees.rs` (`an_owner_lets_a_calling_space_in_turns_it_off_and_on_and_each_act_is_recorded`, `only_the_owner_writes_the_list_and_another_tenants_list_is_never_seen`, `no_reauth_is_asked_at_the_default_level_and_one_is_at_high`, `through_the_grantee_a_person_lets_in_only_the_space_they_call_from`, `on_a_paused_space_a_row_is_turned_off_and_none_is_let_in`); `exit_ops.rs` `deletion_needs_the_spaces_own_id_and_then_ends_the_space`; the unit tests in `space_grantees.rs`.
 
+**I3 as built.**
+
+- The set: `ordo_peer::space_grantees::LetIn`, the rows that are on, one per replica, held by `PeerDoor` (`let_in`, `reload_let_in`). `SpaceGrantees::with_let_in` puts each change into it as it is written, so the replica that wrote it holds it at once.
+- Refreshed with the memberships: `runtime/access.rs` `rebuild_access` reads it again first. Both `ordo.members` (`deploy_listener.rs` `members_changed`, which I2's change already announced) and the access refresh tick run that rebuild. `assemble.rs` reads it once at boot. A failed read keeps what is held, as a failed read of the memberships does.
+- The branch: `PeerDoor::decide`, as itself, outside the own space. No `from`: refused naming the upgrade. No row on: `not_let_in`, recorded `GranteeNotLetIn`, with one text that names no space. A row: `PeerDecision::LetIn`.
+- What only the door knows: `IdentityAccess::peer_decision`, read by both `check_peer` and `peer_refused`. An erased space gets `not_let_in`. An op that asks a reauth (`step_up_in`) is refused by name, recorded `StepUpRequired`, unless `peer_door::LET_IN_PASSES_REAUTH` (false, pending the owner; the 1-line change). The second sign-in step is not asked.
+- The record: `TokenFacts.from`, the calling space, on the subject of a let-in call, admitted or refused. It is security stream subject tag 3, so every earlier entry keeps its bytes (`ordo-secevent/src/chain.rs`). The security record JSON shows it as `session.from`.
+- `callersOf`: `PeerDoor::let_in_callers`, the rows held that are on and whose grantee has the op in a grant marked `as itself`. Rows `grantee:<handle>`, via `let-in`.
+- Found on the way: an op reachable as itself never asks a reauth today. `ORDO_STEP_UP_REQUIRED_OPS` and the levels apply to platform ops only, and no platform op answers as itself in a tenant. The reauth branch guards a future op; its test tells the engine an app op asks one.
+- Step 0, the routine path, traced for ask 5. A routine cannot make a peer call today. Its run (`ordo-host/src/routines.rs` `RoutineRunner::handle`) writes through `Executor::platform_write`, which passes no peer client (`ordo-exec/src/lib.rs` `platform_write`, `attempt(.., None, ..)`). A guard or body that reads a peer is refused, "this write path serves no door reads" (`BlockingTx::serve_peers`). An `each` routine plans its read without serving peers at all (`ordo-conformance/src/routine.rs` `run_each_on`). What is missing: the runner passes a `PeerWrite` with no caller, no chain and no spaces (the host has the client: `Deployment::peer_reads`), `platform_write` takes it, and `run_each_on` calls `serve_peers` before planning. Then the call goes as itself, `from` = the routine's tenant, to the default space. A routine still names no space: it reaches C only where `ORDO_PEER_<NAME>_SPACE` is C. Not built here: it is the grantee's side, and needs its own test of a routine reading a peer.
+- Tests: `ordo-host/tests/peer_door_check.rs` (`the_own_space_needs_no_row_and_a_tenant_admits_only_the_calling_space_it_let_in`, `no_row_another_calling_space_an_erased_space_and_no_such_space_answer_alike`, `a_row_turned_off_refuses_on_a_second_replica`, `an_op_that_asks_for_a_reauth_is_refused_to_a_let_in_service_by_name`, `a_call_for_a_person_is_unchanged_and_a_row_lets_no_person_in`, `the_served_door_passes_a_peer_calls_chain_and_calling_space_to_the_executor`); `ordo-secevent` `a_let_in_calls_space_is_tag_3_and_decodes_back`. The granter harness moved to `tests/peer_support/list_granter.rs`, shared with `peer_grantees.rs`, and now serves through `SwappableAccess`.
+- The second-replica test reads the list as the rebuild does (`reload_let_in`); it does not drive the `ordo.members` listener itself.
+
 **Reuse (rule 11).** Called, never copied:
 
 - `PeerDoor::decide`, `AccessChecker::check_peer`, `peer_refused`: the one decision, record and error edge. The direct route and the route through the grantee end in the same `std.space.setGrantee`.
@@ -235,11 +252,11 @@ About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
 
 | Crate | Layer | Gets |
 |---|---|---|
-| `ordo-syntax`, `ordo-schema` | foundation, language | the `as itself` mark on a `peer` line |
-| `ordo-identity` | service | `PeerClaims.from`; the let-in set in the engine |
+| `ordo-syntax`, `ordo-schema` | foundation, language | nothing: the mark was dropped (I4) |
+| `ordo-identity` | service | `PeerClaims.from` |
 | `ordo-signin` | service | the `Membership` placement |
-| `ordo-peer`, `ordo-exec` | service | `from` on the token ask; the `$spacegrantees` store; the mark in `fetch` |
-| `ordo-secevent` | service | `GranteeNotLetIn` |
+| `ordo-peer`, `ordo-exec` | service | `from` on the token ask; the `$spacegrantees` store; the let-in set (`LetIn`) |
+| `ordo-secevent` | service | `GranteeNotLetIn`; `TokenFacts.from`, subject tag 3 |
 | `ordo-identity-service`, `ordo-host`, `ordo-console` | host | the claim written; the 3 ops, the check, the hook call; the screen |
 
 ## 7 · Open questions for the owner
@@ -269,8 +286,8 @@ Each is one board ask. None is on the board yet.
   **yes**. The owner let the caller in and there is no person to ask.
   Letting in through the grantee stays refused there.
 - **Q5.** May a `peer` line carry the mark `as itself`, so a signed-in
-  person's call is made as the deployment? Recommendation: **yes**. It is
-  the only new syntax, and it names no tenant.
+  person's call is made as the deployment? **Ruled no, 2026-12-15**: who
+  makes the call decides it. I4 is dropped.
 
 Housekeeping, not a question: board task `peer-spaces-tied` looks
 superseded by this plan. Check it against the board when Q1 is answered.

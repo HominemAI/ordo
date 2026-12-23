@@ -1230,7 +1230,8 @@ async fn a_tenant_with_its_own_database_moves_through_an_entity_rename_and_rolls
     let back = every_tenant::revert_soaks_from(&control, Some(&pools), None, "1.0.0", OWNER)
         .await
         .expect("rolled back");
-    assert_eq!(back, vec!["solo".to_string()]);
+    assert_eq!(back.back, vec!["solo".to_string()]);
+    assert!(back.by_function.is_empty(), "no reverse function: {back:?}");
     assert_eq!(
         v.pin_of("solo")
             .await

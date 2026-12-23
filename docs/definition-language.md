@@ -2713,7 +2713,17 @@ and its tenant spaces, and every peer read is made in one of them (owner,
 - A delegated call (an agent acting for a person) names no space either.
   It reaches each peer's default space only.
 - A call made as this deployment itself reaches only the default. Naming
-  another is refused here, before the granter is asked.
+  another is refused here, before the granter is asked. The granter
+  answers it in its own space, or in a tenant whose owner let this
+  deployment's calling space in (`std.space.setGrantee`, above). The
+  calling space is the space the call runs in here, never one the call
+  names.
+- Who makes the call decides how it is made (owner, 2026-12-15, ask 5).
+  A person's op calls for that person. A call with nobody signed in is
+  made as this deployment itself. No line in the `peer` block changes
+  that. So a person's click never makes a call as this deployment, and
+  cannot read a tenant there that let this deployment in but gave the
+  person no seat.
 - A backend function's call carries it to every op the function calls as
   the caller (`ctx.op`).
 - Checked here:
@@ -2850,12 +2860,12 @@ grant provider hominem {
     `as itself`: in a grant for a person only, the door refuses it, naming
     the line to move.
 
-**A tenant's list of calling spaces** [ruled 2026-12-15, I2 built]
+**A tenant's list of calling spaces** [ruled 2026-12-15, I2 and I3 built]
 (`plan-federation-service-spaces.md`; board
 `federation-service-calls-past-own-space` asks 1, 2 and 7). A tenant here
-keeps 1 list of the spaces of grantee deployments it has let in. Nothing
-admits a call by it yet: a call as itself still reaches only this
-deployment's own space, until the door's check is built (I3).
+keeps 1 list of the spaces of grantee deployments it has let in. A
+grantee's call as itself reaches this deployment's own space, as before,
+and a tenant only through this list (below, "What the list admits").
 
 - `std.space.setGrantee($grantee, $from, $on)`: `$grantee` is the
   grantee's handle at the identity service, `$from` a space in that
@@ -2879,6 +2889,40 @@ deployment's own space, until the door's check is built (I3).
 - On a paused space the list is read and a row is turned off; letting one
   in is refused `space_paused`.
 - Erasing a space deletes its rows.
+
+**What the list admits** [I3 built]. A grantee's call as itself, naming a
+tenant C here, is admitted only when:
+
+- the op is in a grant marked `as itself` for that grantee, as in the own
+  space;
+- the token carries the calling space X (`from`). A token with none is
+  refused, naming the upgrade of the identity service;
+- C's list has a row for this grantee and X, and it is on.
+
+Otherwise the door answers alike for no row, a row for another calling
+space, a row turned off, an erased space and a space that does not exist:
+`access_denied`, with "the space named has not let in calling space X"
+and the fix. The record says `GranteeNotLetIn`.
+
+- The own space needs no row.
+- Each replica holds the rows that are on in memory and reads them again
+  with the memberships: on `ordo.members`, which every change announces,
+  and on the access refresh tick (`ORDO_ACCESS_REFRESH_SECS`). The replica
+  that made the change holds it at once. A row turned off refuses on every
+  replica from its next read.
+- An admitted call is recorded with the grantee and the calling space.
+  `std.space.callersOf` lists it: principal `grantee:<handle>`, via
+  `let-in`, detail `calling space X`.
+- An op that asks for a reauth (security level `high`, or named in
+  `ORDO_STEP_UP_REQUIRED_OPS`) is refused to a let-in call, by name: there
+  is no person to reauth. No op a grant opens as itself asks one today.
+  Pending the owner's answer.
+- A tenant that requires a second sign-in step of its members still
+  answers a let-in call: the step is its members', and the call is made
+  for nobody.
+- The pause gate runs after, as for any caller. A paused C refuses
+  `space_paused`.
+- A call made for a person is unchanged: a row lets no person in.
 
 **At apply.** Each block is expanded against this program's own ops,
 the derived `std.<entity>.get`, `.list` and the rest included. The

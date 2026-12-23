@@ -776,7 +776,8 @@ async fn a_grantee_calls_as_itself_only_under_a_grant_marked_as_itself() {
             .any(|r| r.0.contains("grantee:billing") && r.1 == "peer-client billing"),
         "recorded as the grantee"
     );
-    // As itself it reaches the deployment's own space only.
+    // As itself, with no calling space, it reaches the deployment's own
+    // space only. What a tenant's row admits is `peer_door_check.rs` (I3).
     assert!(matches!(
         granter.door.check(&t, "elsewhere", "std.journal.list"),
         ordo_api::AccessDecision::Deny
@@ -785,10 +786,7 @@ async fn a_grantee_calls_as_itself_only_under_a_grant_marked_as_itself() {
         .door
         .peer_refused(&t, "elsewhere", "std.journal.list")
         .expect("named");
-    assert!(
-        why.contains("reaches only this deployment's own space"),
-        "{why}"
-    );
+    assert!(why.contains("upgrade the identity service"), "{why}");
     // Not in its grant.
     let why = refused(&granter.call(&t, "addEntry").await);
     assert!(why.contains("grantee `billing`, op `addEntry`"), "{why}");

@@ -86,7 +86,7 @@ pub async fn plan_with_external(
     let prior_doc: Option<serde_json::Value> = deployed
         .as_ref()
         .and_then(|a| serde_json::from_str(&a.artifact).ok());
-    let live = migrate::live_shape(pool, pool.schema())
+    let live = super::state::live_shape_with_enums(pool)
         .await
         .map_err(|e| format!("reading the live schema: {e}"))?;
     let changes = ordo_schema::diff_with(

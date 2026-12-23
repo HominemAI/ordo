@@ -1327,11 +1327,28 @@ pub async fn plan_over_the_wire(host: &Host, flags: &Flags, source: &str, path: 
             out.push_str(&format!("      REFUSED  {}\n", r.as_str().unwrap_or("?")));
         }
     }
+    out.push_str(&ops_section(&row["ops"]));
     if refused {
         Outcome::failed(out)
     } else {
         Outcome::ok(out)
     }
+}
+
+/// The plan's OPS section: each op and routine the program removes, adds
+/// or renames, and the live guest shares naming a removed op. Never a
+/// refusal. Empty when nothing changes.
+pub(crate) fn ops_section(ops: &Value) -> String {
+    let lines = ordo_host::op_changes::OpChanges::from_json(ops).lines();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let n = lines.iter().filter(|l| !l.starts_with(' ')).count();
+    let mut out = format!("\nOPS ({n})\n");
+    for l in lines {
+        out.push_str(&format!("  {l}\n"));
+    }
+    out
 }
 
 /// A program version cut to 12 characters for a table.

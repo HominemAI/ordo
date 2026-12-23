@@ -142,6 +142,7 @@
     "crates/ordo-host/src/delegable.rs": "all",
     "crates/ordo-host/src/delegation.rs": "all",
     "crates/ordo-host/src/evolution_ops/deploy_ops.rs": [
+      "acl_levels",
       "deploy_apply",
       "environments",
       "marketing_site_app",

@@ -1512,6 +1512,10 @@ pub struct Preview {
     pub notes: Vec<String>,
     pub would: Would,
     pub changes: Vec<PreviewChange>,
+    /// The ops and routines the program removes, adds and renames against
+    /// the serving version, with the live guest shares naming each removed
+    /// op ([`crate::op_changes`]). Never a refusal.
+    pub ops: crate::op_changes::OpChanges,
     /// `ORDO_APPLY_SAFE_CHANGES`, as this node reads it.
     pub safe_changes: bool,
 }
@@ -1556,6 +1560,17 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
         })
         .collect();
     let safe_changes = sa::safe_changes_enabled();
+    let mut ops = crate::op_changes::OpChanges::between(
+        plan.prior_doc.as_ref(),
+        plan.prior.as_ref(),
+        &program.doc,
+        &program.schema,
+    );
+    if let Err(e) = ops.count_shares(pool, ordo_exec::clock::now_secs()).await {
+        notes.push(format!(
+            "the shares naming a removed op were not counted: {e}"
+        ));
+    }
     notes.extend(plan.external.display_notes());
     let grants = crate::grantee_grants::plan(pool, &program.schema, &program.doc)
         .await
@@ -1588,6 +1603,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
         notes,
         would,
         changes,
+        ops,
         safe_changes,
     })
 }
@@ -1621,6 +1637,7 @@ impl Preview {
                 "class": c.class,
                 "refused": c.refused,
             })).collect::<Vec<_>>(),
+            "ops": self.ops.to_json(),
         })
     }
 }

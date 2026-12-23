@@ -148,6 +148,13 @@ pub fn safe_changes_value(v: Option<&str>) -> Option<bool> {
 pub(super) fn is_safe_change(c: &Change, all: &[&Change]) -> bool {
     match c {
         Change::RenameField { .. } => true,
+        // A value set that only grows (an `acl` gains a level): no row
+        // can fall outside it.
+        Change::AddEnum {
+            from: Some(from),
+            values,
+            ..
+        } => from.iter().all(|v| values.contains(v)),
         Change::AddForeignKey { entity, .. } => all
             .iter()
             .any(|o| matches!(o, Change::AddEntity { entity: e } if e == entity)),

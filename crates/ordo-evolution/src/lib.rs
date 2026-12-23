@@ -29,6 +29,7 @@ pub mod grant_kills;
 pub mod input_caps;
 pub mod name_refusal;
 pub mod op_catalog;
+pub mod op_changes;
 pub mod orphan_ops;
 pub mod pin_tables;
 pub mod precheck;

@@ -132,9 +132,9 @@ pub use ordo_signin::{
 pub use ordo_evolution::{
     apply_refused, backfill, backups, change_lock, deployment_ops, dual_writes, environments,
     every_tenant, evolve, evolve_settings, external_check, grant_kills, input_caps, op_catalog,
-    orphan_ops, precheck, prev_offer, rehearsals, revoked_moves, rollout_strategies, rollouts,
-    schema_apply, share_names, step_door, tenant_builds, tenants, version_removal, versions,
-    versions_diff, window_ops, windows,
+    op_changes, orphan_ops, precheck, prev_offer, rehearsals, revoked_moves, rollout_strategies,
+    rollouts, schema_apply, share_names, step_door, tenant_builds, tenants, version_removal,
+    versions, versions_diff, window_ops, windows,
 };
 
 // Observability is the crate `ordo-metrics` (plan-host-split.md,

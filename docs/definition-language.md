@@ -2094,6 +2094,25 @@ entity customers (key: cust, prev: clients) {
   carried. An op the app developer renames by hand is a removed op and an
   added one: no `prev` applies to ops, and a share of the old op is
   refused.
+- **The plan lists the ops a version removes and adds** (built
+  2026-12-22). `ordo plan` (its `OPS` section), `ordo evolve` (its `OP`
+  lines) and the receipt file list each op and routine the new version
+  removes or adds, hand-written and derived. A removed op shows how many
+  live guest shares name it in each space. A derived op whose name moves
+  with a `prev` rename shows as renamed. None of these refuses the plan.
+  Example, an op renamed by hand from `allNotes` to `latestNotes`:
+
+  ```text
+  OPS (2)
+    op `allNotes` removed: a call to it is refused once this version serves
+        1 live guest share(s) in space `acme` name `allNotes`: ...
+    op `latestNotes` added
+  ```
+- **An `acl` gains or loses a level** (built 2026-12-22). The plan shows
+  it as the level set moving (C3). A level added applies with `ordo
+  apply`. A level removed that rows still hold is refused, listing the
+  value and its row count: map those rows to a level the new version
+  keeps, through the app's own ops, first.
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:

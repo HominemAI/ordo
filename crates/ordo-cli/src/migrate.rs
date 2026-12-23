@@ -190,6 +190,7 @@ async fn render_plan(pool: &Pool, r: &mut String, plan: &Plan, path: &str, db: &
         // report that matters here. Returning before it printed "nothing to
         // apply" over a re-consent campaign.
         r.push_str("CHANGES  none\n\n");
+        ops(pool, r, plan).await;
         grants(pool, r, plan.prior_doc.as_ref(), &plan.program.doc).await;
         return;
     }
@@ -272,7 +273,32 @@ async fn render_plan(pool: &Pool, r: &mut String, plan: &Plan, path: &str, db: &
         r.push('\n');
     }
 
+    ops(pool, r, plan).await;
     grants(pool, r, plan.prior_doc.as_ref(), &plan.program.doc).await;
+}
+
+/// The ops and routines the program removes, adds and renames against the
+/// serving version (`ordo_host::op_changes`), as `ordo plan --host` lists
+/// them. Informational: none refuses the plan.
+async fn ops(pool: &Pool, r: &mut String, plan: &Plan) {
+    let mut ops = ordo_host::op_changes::OpChanges::between(
+        plan.prior_doc.as_ref(),
+        plan.prior.as_ref(),
+        &plan.program.doc,
+        &plan.program.schema,
+    );
+    let counted = ops.count_shares(pool, ordo_exec::clock::now_secs()).await;
+    let section = crate::wire::ops_section(&ops.to_json());
+    if section.is_empty() {
+        return;
+    }
+    r.push_str(section.trim_start_matches('\n'));
+    if let Err(e) = counted {
+        r.push_str(&format!(
+            "  NOTE  the shares naming a removed op were not counted: {e}\n"
+        ));
+    }
+    r.push('\n');
 }
 
 // ── the sections ─────────────────────────────────────────────────────────

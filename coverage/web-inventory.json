@@ -142,6 +142,7 @@
     "crates/ordo-evolution/src/lib.rs",
     "crates/ordo-evolution/src/name_refusal.rs",
     "crates/ordo-evolution/src/op_catalog.rs",
+    "crates/ordo-evolution/src/op_changes.rs",
     "crates/ordo-evolution/src/orphan_ops.rs",
     "crates/ordo-evolution/src/pin_tables.rs",
     "crates/ordo-evolution/src/precheck.rs",

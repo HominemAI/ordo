@@ -210,7 +210,13 @@ impl std::fmt::Display for ApplyRefused {
                 for (code, text) in changes {
                     write!(f, "\n  {code:<3} {text}")?;
                 }
-                Ok(())
+                write!(
+                    f,
+                    "\nFix: `ordo plan` shows what each change asks of the rows (a value set \
+                     that loses a value rows still hold lists them, to be mapped through the \
+                     app's own ops first); store the version with `ordo apply --no-activate` \
+                     and run the step with `ordo evolve --from <serving> --to {version} --run`."
+                )
             }
             ApplyRefused::DoesNotCompile(e) => {
                 write!(f, "program_does_not_compile — {e}")

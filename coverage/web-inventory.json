@@ -157,6 +157,7 @@
     "crates/ordo-evolution/src/schema_apply/choices.rs",
     "crates/ordo-evolution/src/schema_apply/conversions.rs",
     "crates/ordo-evolution/src/schema_apply/execution.rs",
+    "crates/ordo-evolution/src/schema_apply/fail.rs",
     "crates/ordo-evolution/src/schema_apply/forward.rs",
     "crates/ordo-evolution/src/schema_apply/map.rs",
     "crates/ordo-evolution/src/schema_apply/mod.rs",

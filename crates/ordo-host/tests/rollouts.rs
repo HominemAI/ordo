@@ -1719,15 +1719,13 @@ async fn a_full_pool_in_a_rollout_turn_answers_server_busy() {
     let (ops, _) = shared_ops(&busy);
     let e = rollouts::tick(&ops, "n", NOW)
         .await
-        .err()
-        .expect("no connection to turn on");
+        .expect_err("no connection to turn on");
     let answer = e.to_exec_error("the rollout did not turn");
     assert_eq!(answer.code, ordo_api::ErrorCode::ServerBusy, "{e}");
 
     let trade = ordo_host::schema_apply::trade_kept(&busy, &busy, "0.2.0")
         .await
-        .err()
-        .expect("no connection to read the registry on");
+        .expect_err("no connection to read the registry on");
     let e = RolloutRefusal::from(trade);
     let answer = e.to_exec_error("the rollout was not finished");
     assert_eq!(answer.code, ordo_api::ErrorCode::ServerBusy, "{e}");

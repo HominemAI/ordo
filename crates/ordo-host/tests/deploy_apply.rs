@@ -643,44 +643,38 @@ async fn a_full_pool_in_the_schema_step_answers_server_busy() {
         "plan",
         sa::plan_with(&pool, &program, &sa::Choices::default(), None)
             .await
-            .err()
-            .expect("no connection to plan on"),
+            .expect_err("no connection to plan on"),
     );
     busy(
         "create",
         sa::create_schema(&pool, &program, "test", "test")
             .await
-            .err()
-            .expect("no connection to create on"),
+            .expect_err("no connection to create on"),
     );
     busy(
         "safe apply",
         sa::apply_safe(&pool, &program, "test", "test", None)
             .await
-            .err()
-            .expect("no connection to apply on"),
+            .expect_err("no connection to apply on"),
     );
     busy(
         "orphans",
         sa::record_orphans(&pool, &program.schema, &program, None, "test")
             .await
-            .err()
-            .expect("no connection to record on"),
+            .expect_err("no connection to record on"),
     );
     busy(
         "trade",
         sa::trade_kept(&pool, &pool, &program.version)
             .await
-            .err()
-            .expect("no connection to read the registry on"),
+            .expect_err("no connection to read the registry on"),
     );
 
     // Through the op's own path: the preview plans first, so its answer is
     // the plan's, and the edge answers it 503 with `Retry-After`.
     let refused = apply_op::preview(&pool, V1)
         .await
-        .err()
-        .expect("no connection to preview on");
+        .expect_err("no connection to preview on");
     assert_eq!(refused.code(), ordo_api::ErrorCode::ServerBusy, "{refused}");
     let response = axum::response::IntoResponse::into_response(ordo_api::ApiError::new(
         refused.code(),

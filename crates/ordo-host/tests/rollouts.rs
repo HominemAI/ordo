@@ -1689,3 +1689,54 @@ async fn a_rollouts_soak_is_as_long_as_soak_length_says() {
         m.soak_until
     );
 }
+
+// ── a busy database ─────────────────────────────────────────────────────
+
+/// **A full pool in a rollout turn answers `server_busy`** (AGENTS.md
+/// rule 9): the turn keeps the pool's class, and so does the kept-index
+/// trade at the rollout's end (`schema_apply::trade_kept`), which wrapped
+/// its text in an unclassed store error before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_in_a_rollout_turn_answers_server_busy() {
+    let pool = three("ordo_ro_busy").await;
+    let opts = StartOptions {
+        strategy: Some(Strategy::All),
+        ..Default::default()
+    };
+    Rollouts::on(&pool)
+        .start("#2", &opts, OWNER, NOW)
+        .await
+        .expect("started");
+    let busy = Pool::connect(PoolConfig {
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..pool.config()
+    })
+    .await
+    .expect("pool");
+    let held = busy.begin().await.expect("the one connection");
+
+    let (ops, _) = shared_ops(&busy);
+    let e = rollouts::tick(&ops, "n", NOW)
+        .await
+        .err()
+        .expect("no connection to turn on");
+    let answer = e.to_exec_error("the rollout did not turn");
+    assert_eq!(answer.code, ordo_api::ErrorCode::ServerBusy, "{e}");
+
+    let trade = ordo_host::schema_apply::trade_kept(&busy, &busy, "0.2.0")
+        .await
+        .err()
+        .expect("no connection to read the registry on");
+    let e = RolloutRefusal::from(trade);
+    let answer = e.to_exec_error("the rollout was not finished");
+    assert_eq!(answer.code, ordo_api::ErrorCode::ServerBusy, "{e}");
+
+    // Nothing moved meanwhile: the next turn, with connections, finishes.
+    drop(held);
+    let (ops, _) = shared_ops(&pool);
+    let t = rollouts::tick(&ops, "n", NOW)
+        .await
+        .expect("turns with connections");
+    assert!(t.finished, "{t:?}");
+}

@@ -642,6 +642,8 @@ impl ShareOps {
     /// expired and a never-made grant are the same answer. A registry that
     /// cannot be read refuses rather than guessing.
     pub async fn window(&self, space: &str, principal: &str) -> Result<Window, ShareFailure> {
+        // A step that renamed what the share names: its names follow first.
+        self.follow_names(space).await;
         let now = (self.now)();
         let held = self
             .grants

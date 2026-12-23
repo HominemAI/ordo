@@ -1766,8 +1766,10 @@ Derives, visibly (rendered in the shape summary like ownership):
 
 - A real link entity `projectsAccess { project -> projects owned,
   member -> members owned, level: enum(…), unique (project, member) }`,
-  which is queryable, writable, and extendable like any entity (the hand-rolled escape
-  hatch stays open; `access` clauses remain for custom shapes).
+  which is queryable and writable like any entity. Its shape is fixed: a
+  declared entity of that name is refused as `reserved_derived_name`. An app
+  that needs more fields on its access rows writes its own link entity with
+  `access` clauses.
 - **The derived names are a rule, not an example [settled].** Ops, guards, and
   hand-written queries all have to spell this entity, so it is not allowed to be
   illustrative: the link entity is **`<entity>Access`**, the acl-bearing
@@ -2083,6 +2085,15 @@ entity customers (key: cust, prev: clients) {
   moves: a rename that adds, drops or changes the `acl`
   (`rename_entity_acl`; do it in 2 versions), and one whose new link
   name is an entity of the version serving now (`reserved_derived_name`).
+- **A guest share follows a rename** (built 2026-12-22). A share stores
+  the ops it opens and the entities and fields they reach. When a
+  tenant's version changes, by a move, a revert, an activation or a
+  rollout, its shares are restated in the new version's names
+  (`std.workstreams.get` for `std.projects.get`), and a revert gives the
+  old names back. `plan-versions.md` §1.7 has the detail and what is not
+  carried. An op the app developer renames by hand is a removed op and an
+  added one: no `prev` applies to ops, and a share of the old op is
+  refused.
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:

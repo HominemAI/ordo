@@ -588,6 +588,58 @@ tenant on X was pinned to the active version's shape.
   on a running node, an old grant is re-recorded at first use, then Ada's
   tenant alone moves to a version sealing `body` and Bo's window is
   refused naming it.
+- **A share's names follow a rename** (owner, 2026-12-22, board task
+  `renames-a-guest-share-stops-working`; `ordo_evolution::share_names`,
+  `ordo_schema::prev::NameMap`). A share grant stores its ops and pins
+  entities, fields and guard walks. A step that renames an entity
+  (`prev`, its `acl` link and back-ref with it) or a field (`prev`)
+  restates each live `shr_` grant of a tenant in the names of the version
+  it now serves: the op (`std.<entity>.<verb>`, the derived
+  `grant`/`revoke`/`set...Level`), each entity, field and walk identifier,
+  and the version stamp. The consented manifest hash is kept, so the door
+  compares the restated pin with the new op as a redeploy is compared.
+  - Keyed on the 2 versions, not on the path. Called at a dual-write
+    switch (before the kills are judged, so a rename alone kills no share),
+    at a revert (the map read backward, giving back the consented row byte
+    for byte), by every node for each tenant whose pin it saw move
+    (`ordo apply`, `--run` then activate, rollouts, `ordo versions pin`),
+    and on opening or closing a window.
+  - Chosen over resolving names at read time: the switch already reads
+    every live grant of the tenant with both versions' sources
+    (`grant_kills`), and the door stays free of schema knowledge. Read time
+    would still need a rewrite once the rename lands and the old version
+    is no longer served. `$renames` is used where rows are: closing a share
+    deletes the guest's acl rows from both names of a table in the middle
+    of a rename, under its `ROW SHARE` lock.
+  - Not carried: a split, merge, move or cast; a walk identifier that is
+    both an entity and a field name, or a field name 2 entities declare
+    (refused as before); a window token already issued, which carries the
+    old names until the guest opens the window again; an unaccepted share
+    ticket (below).
+  - Tests: `share_renames.rs` (2), `ordo-schema` `prev::names` (1),
+    `ordo-evolution` `share_names` (1).
+- **Other stored names a rename can break** (traced 2026-12-22, not fixed):
+  - Unaccepted share tickets: the payload's `ops` and row entities
+    (`share_ops.rs`, `std.space.share`). Accept re-validates and refuses
+    as `share-no-longer-valid`. Fails closed.
+  - App consent grants (`$capabilitygrant`, non-`shr_` ids, and the
+    token's allowlist and pins): refused after the rename, and recorded
+    killed at a dual-write switch (`grant_kills.rs`). Fails closed.
+  - Delegations: `$delegation_request.ops` and `granted_ops`
+    (`signin_ops/consent.rs`), and the delegated token's allowlist.
+    Fails closed.
+  - Settings that name ops: `ORDO_STEP_UP_REQUIRED_OPS`
+    (`presence.rs`), `ORDO_STEP_UP_EXEMPT_OPS` (`presence.rs`),
+    `ORDO_DELEGABLE_OPS` (`delegable.rs`). A renamed derived op no longer
+    matches its entry: a required step-up would stop applying to it.
+    Not verified whether boot refuses an unknown name.
+  - Federation: the peer token's op list (`ordo-peer`). `$granteegrant`
+    is derived per version from the source, so it follows.
+  - History keeps the old name, as it should: the command log body
+    (`$commandlog`), the security stream (`ordo-secevent` `op`),
+    `$routineskips.routine`, `$triggerruns.listener`, `$grant_kills`.
+  - An op the app developer renames by hand has no `prev`: Ordo cannot
+    know it is a rename (no `prev` for ops, not decided).
 - Left: the dual-write shape during a move and moving share partners
   together.
 - Tests: `ordo-identity` `tests.rs` (6); `notes_app.rs`, a share both

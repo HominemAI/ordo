@@ -230,10 +230,20 @@ impl PinStream {
         }
         // A tenant whose pin moved onto an evicted version: its version is
         // wanted again.
+        let mut moved = Vec::new();
         for space in &read.moved {
             if let Some((v, _)) = self.deployment.pin_of(space) {
                 self.deployment.wake(&v);
+                moved.push((space.clone(), v));
             }
+        }
+        // Each moved tenant's shares in the names its version reads, on
+        // whichever path moved it (`crate::share_names`). Every node does
+        // it; a row is rewritten once.
+        if let Err(e) =
+            crate::share_names::follow(&self.control, &moved, ordo_exec::clock::now_secs()).await
+        {
+            eprintln!("pins: the shares of the tenants that moved keep their names for now ({e})");
         }
         let (loaded, refused, pushed) = self.load_wanted().await;
         read.loaded = loaded;

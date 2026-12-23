@@ -39,6 +39,7 @@ pub mod revoked_moves;
 pub mod rollout_strategies;
 pub mod rollouts;
 pub mod schema_apply;
+pub mod share_names;
 pub mod step_context;
 pub mod step_door;
 pub mod tenant_builds;

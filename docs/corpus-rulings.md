@@ -12482,3 +12482,11 @@ fact, it is likely to be the most common call. Make it implicit."*
 Not ruled, and not to be read into this: whether `as itself` should stop
 being an opt-in on the grant, given that calls with no person are expected
 to be the most common. That is ask 14 on the same task.
+
+- **2026-12-24, `function-egress-wildcard-hosts-in-the`, ask 5 (board).**
+  Asked whether to make a small shared crate for the host matching code,
+  in place of 1 file compiled into 2 crates, the owner answered *"As long
+  as we are sticking with SOLID"* and marked the ask done. Claude's
+  reading: yes, on the condition that the crate has 1 responsibility
+  (deciding whether a host name matches a pattern), no dependencies, and
+  that both crates depend on it and it on neither.

@@ -195,13 +195,26 @@ impl FnTable {
         version: &str,
         code: &BTreeMap<String, Vec<u8>>,
         ceilings: &ordo_schema::function::FnCeilings,
+        accepting: bool,
     ) -> Result<FnTable, String> {
         let mut by_name = BTreeMap::new();
         for f in &schema.functions {
             // The one limit check (`ordo check` runs it too), against this
-            // deployment's ceilings: an apply that no ceiling allows stops
-            // here, naming the setting to raise.
-            ordo_schema::function::check_limits(f, ceilings).map_err(|e| e.message)?;
+            // deployment's ceilings. A version being accepted (`accepting`:
+            // apply and the release check) is refused when no ceiling
+            // allows a limit, naming the setting to raise. A version
+            // already accepted loads either way: a ceiling lowered since
+            // holds the function under it when it runs
+            // (`Limits::within`), and the log says so.
+            if let Err(e) = ordo_schema::function::check_limits(f, ceilings) {
+                if accepting {
+                    return Err(e.message);
+                }
+                eprintln!(
+                    "function `{}` of version {version} is held under this deployment's ceiling: {}",
+                    f.name.name, e.message
+                );
+            }
             let hash = code_hash_in(doc, &f.name.name).ok_or_else(|| {
                 format!(
                     "function `{}` has no code hash in version {version}: apply it with \
@@ -251,7 +264,8 @@ impl FnTable {
                 }
             }
         }
-        FnTable::build(schema, doc, version, &code, ceilings).map_err(StoreFault::unavailable)
+        FnTable::build(schema, doc, version, &code, ceilings, false)
+            .map_err(StoreFault::unavailable)
     }
 }
 
@@ -884,14 +898,21 @@ mod settings_tests {
         let doc = serde_json::json!({"functions": [{"name": "suggestTitle", "code_hash": "h"}]});
         let code = std::collections::BTreeMap::from([("h".to_string(), b"x".to_vec())]);
         let by_default = read(&[]).unwrap();
-        let Err(why) = FnTable::build(&schema, &doc, "v1", &code, &by_default.schema_ceilings())
-        else {
+        let Err(why) = FnTable::build(
+            &schema,
+            &doc,
+            "v1",
+            &code,
+            &by_default.schema_ceilings(),
+            true,
+        ) else {
             panic!("20m is over the default ceiling of 15m");
         };
         assert!(why.contains("ORDO_FN_WALL_CEILING_SECS"), "{why}");
         assert!(why.contains("ceiling of 15m"), "{why}");
         let raised = read(&[(WALL_CEILING_ENV, "1800")]).unwrap();
-        let table = FnTable::build(&schema, &doc, "v1", &code, &raised.schema_ceilings()).unwrap();
+        let table =
+            FnTable::build(&schema, &doc, "v1", &code, &raised.schema_ceilings(), true).unwrap();
         let entry = &table.by_name["suggestTitle"];
         assert_eq!(raised.limits_of(entry).wall.as_secs(), 1200);
         // The run holds it to the ceiling in force, which now allows it.
@@ -899,6 +920,28 @@ mod settings_tests {
         assert_eq!(held.wall.as_secs(), 1200);
         let held = by_default.limits_of(entry).within(&by_default.ceilings());
         assert_eq!(held.wall.as_secs(), 900);
+        // The ceiling is lowered after the apply: the version still loads,
+        // and the run is held to the ceiling.
+        let lowered = read(&[(WALL_CEILING_ENV, "600")]).unwrap();
+        let table = FnTable::build(
+            &schema,
+            &doc,
+            "v1",
+            &code,
+            &lowered.schema_ceilings(),
+            false,
+        )
+        .unwrap();
+        let entry = &table.by_name["suggestTitle"];
+        assert_eq!(entry.limits().wall.as_secs(), 1200, "its own limit is kept");
+        let held = lowered.limits_of(entry).within(&lowered.ceilings());
+        assert_eq!(held.wall.as_secs(), 600);
+        // A new version over the lowered ceiling is still refused.
+        let Err(why) = FnTable::build(&schema, &doc, "v2", &code, &lowered.schema_ceilings(), true)
+        else {
+            panic!("a new version over the ceiling is refused");
+        };
+        assert!(why.contains("ORDO_FN_WALL_CEILING_SECS"), "{why}");
         // Each ceiling's cap is accepted.
         for (var, cap) in [
             (super::MEMORY_CEILING_ENV, "4294967296"),

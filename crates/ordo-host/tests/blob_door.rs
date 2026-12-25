@@ -3577,6 +3577,7 @@ async fn a_function_reads_a_file_as_its_caller_and_the_row_guard_holds() {
         "v1",
         &code,
         &Default::default(),
+        true,
     )
     .expect("the function loads");
     ordo_host::functions::ensure_tables(&h.pool).await.unwrap();

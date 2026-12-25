@@ -186,7 +186,9 @@ of wall time, a day of CPU time and 4 GiB of memory. A `limit` over the
 deployment's ceiling is refused at apply, and the refusal names the setting
 to raise (`ORDO_FN_WALL_CEILING_SECS`, `ORDO_FN_CPU_CEILING_SECS`,
 `ORDO_FN_MEMORY_CEILING_BYTES`). `ordo check` has no deployment, so it
-refuses only a `limit` over those caps.
+refuses only a `limit` over those caps. A ceiling lowered after an apply does
+not stop the version loading: each function runs under the lower of its own
+`limit` and the ceiling, and the boot log names each function held under it.
 
 CPU is counted as WebAssembly fuel. Waiting on the network counts toward
 wall time and not toward CPU.

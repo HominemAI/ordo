@@ -395,7 +395,12 @@ fn notes_v2_with_a_grant_to_note_viewer_compiles_and_expands() {
     let own = cg::expand(&program.schema.grants[0], &ops).expect("expands");
     assert_eq!(
         own.grant.ops,
-        ["myNotes", "publicNotes", "std.person.tenants"]
+        [
+            "myNotes",
+            "publicNotes",
+            "std.person.tenants",
+            "std.space.setGrantee"
+        ]
     );
     assert!(own.grant.as_itself);
     let x = cg::expand(&program.schema.grants[1], &ops).expect("expands");

@@ -12511,3 +12511,19 @@ to be the most common. That is ask 14 on the same task.
   What this leaves: PR 226 folds repeats in a fixed window from the first
   entry (`ORDO_SECLOG_COLLAPSE_SECS`), per replica. The quiet gap is not
   built and is the remainder of the logging task.
+
+- **2026-12-25, `workers-a-busy-database-counts-toward`, ask 1
+  (conversation).** Asked whether a worker's failure caused only by a busy
+  database should stop counting toward quarantine and toward a routine
+  run's attempts, the owner answered: *"Yes Agreed - but a busy database is
+  an indication of something larger, or could be something larger - it is
+  possible it will surface in other areas as well. It may be a good idea to
+  instead raise it to the system log. Thoughts?"* Earlier the same day:
+  *"I agree on the setting"*, which Claude read as the count before
+  quarantine (10 today) becoming a setting.
+  - Ruled: a busy database does not count toward quarantine or a routine
+    run's attempts.
+  - Not ruled: what replaces the cap Claude had recommended. The owner
+    proposed raising a busy database to a log and asked for thoughts.
+    Claude answered in conversation; nothing is built on that part until
+    the owner decides.

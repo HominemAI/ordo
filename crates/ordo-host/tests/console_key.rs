@@ -1101,6 +1101,8 @@ async fn a_console_session_reaches_a_tenants_exit_ops_only_with_a_fresh_touch() 
             ordo_host::identity_ops::RECOVER_MEMBER,
             ordo_host::identity_ops::APPROVE_MEMBER_RECOVERY,
             ordo_host::identity_ops::SET_RECOVERY_POLICY,
+            ordo_host::space_grantees::GRANTEES,
+            ordo_host::space_grantees::SET_GRANTEE,
         ]
     );
 }

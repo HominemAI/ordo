@@ -27,7 +27,7 @@
 //! Staging reaches production through the same client for a clone
 //! (`plan-versions.md` §3.4): one `POST /op/std.deployment.cloneOut`, as the
 //! person cloning, with their own token for production. That answer carries
-//! the sealed bundle and is bounded to [`MAX_CLONE_BYTES`].
+//! the sealed bundle and is bounded by `clone.max_size`.
 //!
 //! Production reads staging's signed rehearsal of a step the same way
 //! (`crate::rehearsals`): one `GET /op/std.deployment.rehearsals`, as the
@@ -70,10 +70,6 @@ pub const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 /// How long one read may take by default, connect to last byte
 /// (`ORDO_PROMOTION_READ_TIMEOUT_SECS`, 1 to 3600).
 pub const READ_SECS: u64 = 30;
-
-/// The largest clone answer read from production unless `clone.max_size`
-/// says otherwise: the sealed bundle, base64, with its record.
-pub const MAX_CLONE_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a clone may take by default, connect to last byte: production
 /// masks and seals the whole tenant before it answers

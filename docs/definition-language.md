@@ -4367,8 +4367,13 @@ secret <name>
   function's `egress`.
 - `limit` takes `wall` and `cpu` (durations such as `30s` or `500ms`) and
   `memory` (a size with a space, `64 mb`). Defaults: wall 60 s, cpu 10 s,
-  memory 128 MB. Ceilings: 15 min, 60 s, 512 MB. Memory under 8 mb and a
-  zero `wall` or `cpu` are refused.
+  memory 128 MB. Default ceilings: 15 min, 60 s, 512 MB. A deployment owner
+  sets the defaults and the ceilings (`ORDO_FN_WALL_SECS`,
+  `ORDO_FN_WALL_CEILING_SECS` and the same for CPU and memory), up to a
+  day of wall time, a day of CPU time and 4 GiB. A `limit` over the
+  deployment's ceiling is refused at apply, naming the setting. `ordo check`
+  has no deployment, so it refuses only a `limit` over those caps. Memory
+  under 8 mb and a zero `wall` or `cpu` are refused.
 - `uses` lists the ops the code may call with `ctx.op(name, args)`. Each
   is an `op` the program declares, or one `acl` derives, listed once. A
   platform op cannot be named, and a function is not an op. Each call runs

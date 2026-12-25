@@ -1741,7 +1741,7 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_FN_MEMORY_CEILING_BYTES",
         "Storage and blobs",
         r#"536870912 (512 MiB)"#,
-        r#"8388608 to 536870912"#,
+        r#"8388608 to 4294967296"#,
     ),
     s(
         "ORDO_FN_CPU_SECS",
@@ -1753,7 +1753,7 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_FN_CPU_CEILING_SECS",
         "Storage and blobs",
         r#"60"#,
-        r#"1 to 60"#,
+        r#"1 to 86400"#,
     ),
     s(
         "ORDO_FN_WALL_SECS",
@@ -1765,7 +1765,7 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_FN_WALL_CEILING_SECS",
         "Storage and blobs",
         r#"900"#,
-        r#"1 to 900"#,
+        r#"1 to 86400"#,
     ),
     s(
         "ORDO_IDENTITY_REFRESH_SECS",

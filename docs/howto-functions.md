@@ -181,9 +181,12 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 | Input | 1 MiB, `ORDO_FN_BODY_BYTES` | 64 MiB | `bound_violation` at the door, naming the setting |
 | Files read per call | 20 MiB, `ORDO_FN_BLOB_BYTES` | 1 GiB | `ctx.blob` rejects with `blob_too_large`, naming the setting |
 
-The deployment owner can lower a ceiling and change a default. A ceiling
-cannot go above the table's value: `ordo check` refuses a `limit` over it
-before any deployment is known.
+The deployment owner can change each default and each ceiling, up to a day
+of wall time, a day of CPU time and 4 GiB of memory. A `limit` over the
+deployment's ceiling is refused at apply, and the refusal names the setting
+to raise (`ORDO_FN_WALL_CEILING_SECS`, `ORDO_FN_CPU_CEILING_SECS`,
+`ORDO_FN_MEMORY_CEILING_BYTES`). `ordo check` has no deployment, so it
+refuses only a `limit` over those caps.
 
 CPU is counted as WebAssembly fuel. Waiting on the network counts toward
 wall time and not toward CPU.

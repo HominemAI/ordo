@@ -913,6 +913,17 @@ fn platform_group_members() -> Entity {
 
 /// Build with a user abbreviation table merged over the built-ins.
 pub fn build_with_keys(program: &Program, keys: &KeyTable) -> Result<Schema, SchemaError> {
+    build_with_ceilings(program, keys, &function::FnCeilings::default())
+}
+
+/// [`build_with_keys`], with the ceilings a function's `limit` may reach.
+/// A deployment's are its settings; `ordo check` passes
+/// [`function::FnCeilings::caps`], the most any deployment allows.
+pub fn build_with_ceilings(
+    program: &Program,
+    keys: &KeyTable,
+    ceilings: &function::FnCeilings,
+) -> Result<Schema, SchemaError> {
     let mut entities: Vec<Entity> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
 
@@ -1163,7 +1174,7 @@ pub fn build_with_keys(program: &Program, keys: &KeyTable) -> Result<Schema, Sch
         auth::check(a)?;
     }
     routine::check(&schema, program)?;
-    function::check(&schema, program)?;
+    function::check_with(&schema, program, ceilings)?;
     Ok(schema)
 }
 

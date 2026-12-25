@@ -21,10 +21,69 @@ use ordo_syntax::HostPattern;
 use crate::{Schema, SchemaError};
 
 /// The ceilings a function's `limit` may reach by default (§9). A
-/// deployment's own ceilings are applied again when it runs.
+/// deployment owner can raise them (`ORDO_FN_WALL_CEILING_SECS`,
+/// `ORDO_FN_CPU_CEILING_SECS`, `ORDO_FN_MEMORY_CEILING_BYTES`), so the
+/// check takes them as a [`FnCeilings`]; this crate reads no setting.
 pub const MAX_WALL_MS: u64 = 15 * 60 * 1000;
 pub const MAX_CPU_MS: u64 = 60 * 1000;
 pub const MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The most a deployment may set each ceiling to: a day of wall time and
+/// CPU time, and 4 GiB, the most one instance of 32-bit WebAssembly
+/// memory can hold.
+pub const CAP_WALL_MS: u64 = 86_400 * 1000;
+pub const CAP_CPU_MS: u64 = 86_400 * 1000;
+pub const CAP_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// What a function's `limit` may reach. The default is today's ceilings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FnCeilings {
+    pub wall_ms: u64,
+    pub cpu_ms: u64,
+    pub memory_bytes: u64,
+}
+
+impl Default for FnCeilings {
+    fn default() -> FnCeilings {
+        FnCeilings {
+            wall_ms: MAX_WALL_MS,
+            cpu_ms: MAX_CPU_MS,
+            memory_bytes: MAX_MEMORY_BYTES,
+        }
+    }
+}
+
+impl FnCeilings {
+    /// The most any deployment's ceilings can be. `ordo check` has no
+    /// deployment to ask, so it refuses only what no deployment could
+    /// take; the deployment's own ceilings are checked at apply.
+    pub fn caps() -> FnCeilings {
+        FnCeilings {
+            wall_ms: CAP_WALL_MS,
+            cpu_ms: CAP_CPU_MS,
+            memory_bytes: CAP_MEMORY_BYTES,
+        }
+    }
+}
+
+fn show_ms(ms: u64) -> String {
+    if ms.is_multiple_of(60_000) {
+        format!("{}m", ms / 60_000)
+    } else if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn show_bytes(b: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if b.is_multiple_of(1024 * MB) {
+        format!("{} gb", b / (1024 * MB))
+    } else {
+        format!("{} mb", b.div_ceil(MB))
+    }
+}
 /// Below this the engine itself does not fit.
 pub const MIN_MEMORY_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -38,6 +97,15 @@ fn refuse(span: ordo_syntax::Span, message: String) -> SchemaError {
 
 /// Check every function in `program`.
 pub fn check(schema: &Schema, program: &Program) -> Result<(), SchemaError> {
+    check_with(schema, program, &FnCeilings::default())
+}
+
+/// [`check`], with the ceilings a function's `limit` may reach.
+pub fn check_with(
+    schema: &Schema,
+    program: &Program,
+    ceilings: &FnCeilings,
+) -> Result<(), SchemaError> {
     let mut seen: Vec<&str> = Vec::new();
     for f in &program.functions {
         let name = f.name.name.as_str();
@@ -76,7 +144,7 @@ pub fn check(schema: &Schema, program: &Program) -> Result<(), SchemaError> {
         check_egress(f)?;
         check_secrets(schema, f)?;
         check_uses(schema, program, f)?;
-        check_limits(f)?;
+        check_limits(f, ceilings)?;
     }
     Ok(())
 }
@@ -327,15 +395,19 @@ fn check_uses(schema: &Schema, program: &Program, f: &FunctionDecl) -> Result<()
     Ok(())
 }
 
-fn check_limits(f: &FunctionDecl) -> Result<(), SchemaError> {
+/// One function's `limit` against `ceilings`: the check `ordo check` and a
+/// deployment's apply share. A limit over a ceiling names the setting a
+/// deployment owner raises.
+pub fn check_limits(f: &FunctionDecl, ceilings: &FnCeilings) -> Result<(), SchemaError> {
     let Some(span) = f.limits.span else {
         return Ok(());
     };
-    let over = |what: &str, max: String| {
+    let over = |what: &str, max: String, setting: &str| {
         Err(refuse(
             span,
             format!(
-                "function `{}`: the `{what}` limit is over the ceiling of {max}",
+                "function `{}`: the `{what}` limit is over the ceiling of {max}. A deployment \
+                 owner raises the ceiling with {setting}",
                 f.name.name
             ),
         ))
@@ -344,21 +416,29 @@ fn check_limits(f: &FunctionDecl) -> Result<(), SchemaError> {
         if ms == 0 {
             return Err(refuse(span, "a `wall` limit of 0 lets nothing run".into()));
         }
-        if ms > MAX_WALL_MS {
-            return over("wall", "15m".into());
+        if ms > ceilings.wall_ms {
+            return over(
+                "wall",
+                show_ms(ceilings.wall_ms),
+                "ORDO_FN_WALL_CEILING_SECS",
+            );
         }
     }
     if let Some(ms) = f.limits.cpu_ms {
         if ms == 0 {
             return Err(refuse(span, "a `cpu` limit of 0 lets nothing run".into()));
         }
-        if ms > MAX_CPU_MS {
-            return over("cpu", "60s".into());
+        if ms > ceilings.cpu_ms {
+            return over("cpu", show_ms(ceilings.cpu_ms), "ORDO_FN_CPU_CEILING_SECS");
         }
     }
     if let Some(b) = f.limits.memory_bytes {
-        if b > MAX_MEMORY_BYTES {
-            return over("memory", "512 mb".into());
+        if b > ceilings.memory_bytes {
+            return over(
+                "memory",
+                show_bytes(ceilings.memory_bytes),
+                "ORDO_FN_MEMORY_CEILING_BYTES",
+            );
         }
         if b < MIN_MEMORY_BYTES {
             return Err(refuse(
@@ -386,6 +466,76 @@ mod tests {
         secret llmKey for api.example.com\n\
         function suggestTitle in notes {\n  call($text: text) -> json\n  code \"fn/s.js\"\n  \
         egress api.example.com\n  secrets llmKey\n  limit wall 30s, memory 64 mb\n}\n";
+
+    fn check_with_ceilings(src: &str, c: &super::FnCeilings) -> Result<(), String> {
+        let p = ordo_syntax::parse_program(src).map_err(|e| e.message)?;
+        crate::build_with_ceilings(&p, &crate::KeyTable::default(), c)
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+
+    /// Owner, 2026-12-24: the ceilings are a parameter, `Default` is the
+    /// old constants, and a refusal prints the ceiling in force and names
+    /// the setting that raises it.
+    #[test]
+    fn the_ceilings_are_a_parameter_and_a_refusal_names_the_setting() {
+        use super::FnCeilings;
+        let d = FnCeilings::default();
+        assert_eq!(
+            (d.wall_ms, d.cpu_ms, d.memory_bytes),
+            (15 * 60_000, 60_000, 512 << 20)
+        );
+        for (from, to, setting, shown) in [
+            (
+                "limit wall 30s",
+                "limit wall 20m",
+                "ORDO_FN_WALL_CEILING_SECS",
+                "15m",
+            ),
+            (
+                "limit wall 30s",
+                "limit wall 30s, cpu 2m",
+                "ORDO_FN_CPU_CEILING_SECS",
+                "1m",
+            ),
+            (
+                "memory 64 mb",
+                "memory 1024 mb",
+                "ORDO_FN_MEMORY_CEILING_BYTES",
+                "512 mb",
+            ),
+        ] {
+            let src = OK.replace(from, to);
+            let e = check_with_ceilings(&src, &d).unwrap_err();
+            assert!(e.contains(setting) && e.contains(shown), "{e}");
+            // The same program, with the ceiling raised.
+            let raised = FnCeilings {
+                wall_ms: 3_600_000,
+                cpu_ms: 600_000,
+                memory_bytes: 2 << 30,
+            };
+            check_with_ceilings(&src, &raised).unwrap();
+        }
+        // A raised ceiling prints as raised.
+        let low = FnCeilings {
+            wall_ms: 90_000,
+            ..d
+        };
+        let e =
+            check_with_ceilings(&OK.replace("limit wall 30s", "limit wall 2m"), &low).unwrap_err();
+        assert!(e.contains("ceiling of 90s"), "{e}");
+        // The sanity checks hold at any ceiling.
+        let big = FnCeilings::caps();
+        assert!(check_with_ceilings(&OK.replace("memory 64 mb", "memory 2 mb"), &big).is_err());
+        assert!(check_with_ceilings(&OK.replace("limit wall 30s", "limit wall 0s"), &big).is_err());
+        // `ordo check`'s ceilings are the caps: a day, a day, 4 GiB.
+        assert_eq!(
+            (big.wall_ms, big.cpu_ms, big.memory_bytes),
+            (86_400_000, 86_400_000, 4 << 30)
+        );
+        // The default build refuses what a deployment ceiling would allow.
+        assert!(check(&OK.replace("limit wall 30s", "limit wall 20m")).is_err());
+    }
 
     #[test]
     fn a_well_formed_function_is_accepted() {

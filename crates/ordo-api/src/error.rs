@@ -457,6 +457,15 @@ pub enum ErrorCode {
     /// read. The message names the peer, the granter's op and the line or
     /// setting that would allow it.
     PeerRefused,
+    /// **Door-level**, to another deployment's call as itself: the tenant
+    /// it named has not let the calling space in. It never did, turned it
+    /// off, or does not exist; the 3 are answered alike
+    /// (`plan-federation-service-spaces.md` I3). **403**. Its own class so
+    /// the grantee can tell a tenant refusing from a call refused as
+    /// written: a routine that reads a tenant per row skips that row and
+    /// serves the rest (owner, 2026-12-24). The message names the calling
+    /// space and the fix.
+    TenantNotLetIn,
     /// An irreversible act was refused because the space still owes
     /// something: an archive that has not received the history it is the
     /// copy of record for, a client-first device that is the authoritative
@@ -825,6 +834,7 @@ impl ErrorCode {
             ErrorCode::ExternalChanged => "external_changed",
             ErrorCode::PeerUnavailable => "peer_unavailable",
             ErrorCode::PeerRefused => "peer_refused",
+            ErrorCode::TenantNotLetIn => "tenant_not_let_in",
             ErrorCode::SpacePinned => "space_pinned",
             ErrorCode::NotConfirmed => "not_confirmed",
             ErrorCode::EgressRefused => "egress_refused",
@@ -908,6 +918,7 @@ impl ErrorCode {
         ErrorCode::ExternalChanged,
         ErrorCode::PeerUnavailable,
         ErrorCode::PeerRefused,
+        ErrorCode::TenantNotLetIn,
         ErrorCode::SpacePinned,
         ErrorCode::NotConfirmed,
         ErrorCode::EgressRefused,
@@ -971,6 +982,9 @@ impl ErrorCode {
             | ErrorCode::AccessDenied
             | ErrorCode::CallerSupplied
             | ErrorCode::DelegationRequired
+            // The door's, for another deployment's call: only the door
+            // knows which calling spaces a tenant let in.
+            | ErrorCode::TenantNotLetIn
             // The door's own second-stage refusal (`crate::router::gate`,
             // after `check_access`): the executor never sees a request the
             // quota gate refused.
@@ -1192,7 +1206,7 @@ impl ErrorCode {
             | ErrorCode::ServerBusy
             | ErrorCode::PeerUnavailable
             | ErrorCode::TenantNotReady => StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::PeerRefused => StatusCode::FORBIDDEN,
+            ErrorCode::PeerRefused | ErrorCode::TenantNotLetIn => StatusCode::FORBIDDEN,
             ErrorCode::UnknownSource
             | ErrorCode::SealedOpenFailed
             | ErrorCode::SealedUnreadable

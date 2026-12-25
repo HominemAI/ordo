@@ -216,6 +216,23 @@ pub struct RowSpace {
     pub output: String,
 }
 
+/// A tenant rows named at a peer ([`RowSpace`]) that refused this
+/// routine's call: it has not let the calling space in, turned it off, or
+/// does not exist (`tenant_not_let_in`). The rows naming it are skipped
+/// and logged, as a row naming none is, and the rest are served (owner,
+/// 2026-12-24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedTenant {
+    /// The `peer` block's name.
+    pub peer: String,
+    /// The row's output that holds the tenant's id ([`RowSpace::output`]).
+    pub output: String,
+    /// The tenant's id, as the rows hold it.
+    pub tenant: String,
+    /// The granter's refusal, with the fix.
+    pub why: String,
+}
+
 /// `r`'s `peer <name> at <field>` lines against the row `outputs`, in
 /// output order with their types. The field must be a field of the row
 /// (`invalid_routine`, naming the row's fields) and `text`, the type a

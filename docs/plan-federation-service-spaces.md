@@ -271,9 +271,9 @@ Removed: `AccessChecker::unnamed_space`, `PeerDoor::unnamed_space`, `several_let
 - The token is asked `as itself` with `from` = the tenant the run is in (`token_from`).
 - The granter: nothing new. A call as itself that names tenant C with `from` X is admitted only when C's list lets (grantee, X) in (I3). Otherwise `GranteeNotLetIn`, one answer for no row, a row off, and no such tenant.
 - Found on the way: an `each` run's own limit (`ORDO_ROUTINE_EACH_MAX_ROWS` + 1, 501 by default) was going to the granter as a `take`, past its `ORDO_REFINE_MAX_LIMIT` (200). The peer is now served before that limit is set, so the granter is read in pages, bounded by `ORDO_PEER_READ_MAX_ROWS`.
-- A limit, stated plainly: 1 refused tenant fails the whole run, as any refused peer read fails a write. The run is retried. See Q8.
+- A tenant that refuses (owner, 2026-12-24, Q8): the door answers `GranteeNotLetIn` as its own class, `tenant_not_let_in` (`AccessChecker::peer_refused`). `in_row_space` keeps it as `PeerReadFail::TENANT_NOT_LET_IN`; `peer_reads::serve` reads nothing there and answers the tenant; `run_each_on` skips its rows as it skips a null field, and the runner logs the count, the peer and the fix. Every other refusal, and `peer_unavailable`, still fails the run. With every tenant refusing, every row is skipped and the run succeeds.
 - A row sees only rows read in the tenant it named. Each served row carries its tenant (`$tenant`), and the join's `ON` adds `$tenant = <the row's field>` (`peer_reads::join_by_tenant`). 2 tenants may hold the same key. A person's call is not touched.
-- Tests: `ordo-host/tests/peer_routine_calls.rs` (`each_row_names_its_tenant_and_the_granter_decides_from_its_list`, `a_row_joins_only_the_rows_of_the_tenant_it_named`, `a_routine_that_names_no_tenant_reads_the_default_space`, `only_a_routines_row_names_a_space_for_a_call_as_itself`); `ordo-conformance/tests/routine_peer_at.rs` (the form and its 3 compile errors); `ordo-syntax/tests/routine_peer_at.rs` (the parse); `clients/ordo-cdk/test/routine.test.ts` (`peerAt`). The runner is driven run by run (`RoutineRunner::run`), not by the supervisor.
+- Tests: `ordo-host/tests/peer_routine_calls.rs` (`each_row_names_its_tenant_and_the_granter_decides_from_its_list`, `a_row_joins_only_the_rows_of_the_tenant_it_named`, `a_routine_that_names_no_tenant_reads_the_default_space`, `only_a_routines_row_names_a_space_for_a_call_as_itself`, `one_tenant_of_3_refusing_skips_its_row_and_serves_the_rest`, `a_granter_that_is_down_still_fails_the_run`, `a_refusal_of_the_whole_call_still_fails_the_run`); `ordo-conformance/tests/routine_peer_at.rs` (the form and its 3 compile errors); `ordo-syntax/tests/routine_peer_at.rs` (the parse); `clients/ordo-cdk/test/routine.test.ts` (`peerAt`). The runner is driven run by run (`RoutineRunner::run`), not by the supervisor.
 
 **Reuse (rule 11).** Called, never copied:
 
@@ -331,12 +331,9 @@ Each is one board ask. None is on the board yet.
   names no tenant reads the default space.
 - ~~**Q7.** Several tenants let the same calling space in.~~ Gone with
   the lookup: the row names 1 tenant, and the granter checks only it.
-- **Q8.** One row of an `each` routine names a tenant that refuses it.
-  Today the whole run fails and is retried, as any refused peer read
-  fails a write; the other rows are not written either. Should that row
-  be skipped and logged instead, as a null field is? Recommendation:
-  **skip and log it**: 1 tenant turning its row off should not stop the
-  routine for every other tenant. Not built, and not yet on the board.
+- ~~**Q8.** One row of an `each` routine names a tenant that refuses it.~~
+  Ruled 2026-12-24, "yes": that row is skipped and logged, and the rest
+  are served. Built on PR 217.
 
 Housekeeping, not a question: board task `peer-spaces-tied` looks
 superseded by this plan. Check it against the board when Q1 is answered.

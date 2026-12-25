@@ -2728,8 +2728,10 @@ and its tenant spaces, and every peer read is made in one of them (owner,
     through a ref are made in that tenant, sent as `$peerSpace` is;
   - the granter decides, as for any call that names a tenant: that
     tenant's list must let (this deployment, the calling space) in.
-    Otherwise its one answer, `access_denied`, the same for a tenant that
-    does not exist. The run fails and is retried as any failed run is;
+    Otherwise its one answer, `tenant_not_let_in`, the same for a tenant
+    that does not exist. That row is skipped and logged, and the other
+    rows are served (owner, 2026-12-24). A granter that is down, or a
+    refusal of the call as written, still fails the run, which is retried;
   - a row whose field is null is skipped, and the log says so. It is
     never read in the default space;
   - a routine that names none reads the default, as above. The granter
@@ -4048,7 +4050,8 @@ All illustrative syntax is **[lean]**: concepts are settled and the file format 
 > - A plain body has no row: the line there is refused, naming `each ->`.
 >   Its peer reads go to the default space.
 > - The granter decides whether that tenant let the calling space in
->   ("Which space at the granter").
+>   ("Which space at the granter"). A row whose tenant refuses is skipped;
+>   the log says how many, the peer and the fix.
 
 **Tier 1: rules, written in `.ordo` itself.** Most routines are "query → per
 row → propose," which the language already expresses; one construct added:

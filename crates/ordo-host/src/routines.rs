@@ -1337,7 +1337,9 @@ impl RoutineRunner {
         let each_max = self.each_max;
         let more = Arc::new(Mutex::new(None::<u64>));
         let seen = more.clone();
-        let skipped = Arc::new(Mutex::new(0u64));
+        // Rows skipped at a peer they read per row: how many named no
+        // tenant, and how many named one that refused, by peer.
+        let skipped = Arc::new(Mutex::new((0u64, Vec::<serde_json::Value>::new())));
         let skipping = skipped.clone();
         let peer_at = routine.peer_at.clone();
         // `notify`: who holds the level on the rows this run wrote. Read
@@ -1356,9 +1358,15 @@ impl RoutineRunner {
             };
             let out = fixture.run_routine_on(db, log, &routine, &actor, &rows, now, each_max)?;
             // Rows that named no tenant at a peer they read per row
-            // (`peer <name> at <field>`) were skipped; the log says so.
-            *skipping.lock().expect("skipped is not poisoned") =
-                out.get("skipped").and_then(|n| n.as_u64()).unwrap_or(0);
+            // (`peer <name> at <field>`), or one that refused the call
+            // (owner, 2026-12-24), were skipped; the log says so.
+            *skipping.lock().expect("skipped is not poisoned") = (
+                out.get("skipped").and_then(|n| n.as_u64()).unwrap_or(0),
+                out.get("refused")
+                    .and_then(|r| r.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             // An `each` run that stopped at the limit says so, once it
             // has committed.
             if out.get("more").and_then(|m| m.as_bool()) == Some(true) {
@@ -1436,7 +1444,7 @@ impl RoutineRunner {
                 ordo_plan::each::EACH_MAX_ROWS_ENV
             );
         }
-        let n = *skipped.lock().expect("skipped is not poisoned");
+        let (n, refused) = std::mem::take(&mut *skipped.lock().expect("skipped is not poisoned"));
         if n > 0 {
             let fields: Vec<String> = peer_at
                 .iter()
@@ -1448,6 +1456,18 @@ impl RoutineRunner {
                  peer's default space",
                 run.space.0,
                 fields.join(", ")
+            );
+        }
+        for r in &refused {
+            eprintln!(
+                "routine {name}: skipped {} rows in tenant {}: the {} tenants they name at peer \
+                 `{}` refused the call. A row whose tenant refuses is skipped; the other rows \
+                 are served. {}",
+                r["rows"].as_u64().unwrap_or(0),
+                run.space.0,
+                r["tenants"].as_u64().unwrap_or(0),
+                r["peer"].as_str().unwrap_or_default(),
+                r["why"].as_str().unwrap_or_default()
             );
         }
         Ok(())

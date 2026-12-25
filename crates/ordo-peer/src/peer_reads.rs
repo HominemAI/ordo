@@ -285,8 +285,10 @@ fn in_named_space(
 
 /// A refusal of a routine's read made in the tenant its row named at the
 /// granter (`each -> peer <name> at <field>`): the granter's one answer
-/// for a tenant that did not let this calling space in, or does not exist,
-/// with the fix. Neither case is told apart here either.
+/// for a tenant that did not let this calling space in, turned it off, or
+/// does not exist (`tenant_not_let_in`), with the fix. None of the 3 is
+/// told apart here either. It keeps its own code, so the run skips the row
+/// (owner, 2026-12-24); any other refusal is of the call as written.
 fn in_row_space(
     mut out: PeerReadFail,
     e: &PeerClientError,
@@ -294,12 +296,13 @@ fn in_row_space(
     named: Option<&str>,
     from: &str,
 ) -> PeerReadFail {
-    let denied = matches!(
+    let not_let_in = matches!(
         e,
         PeerClientError::GranterRefused { status: 403, code, .. }
-            if code == ordo_api::ErrorCode::AccessDenied.as_str()
+            if code == ordo_api::ErrorCode::TenantNotLetIn.as_str()
     );
-    if let (true, Some(space)) = (denied, named) {
+    if let (true, Some(space)) = (not_let_in, named) {
+        out.code = PeerReadFail::TENANT_NOT_LET_IN;
         out.message = format!(
             "{}. This routine's read was made in tenant `{space}` at peer `{peer}`, named by \
              its row (`peer {peer} at …`), from calling space `{from}`. Fix: an owner of that \
@@ -379,11 +382,12 @@ impl PeerFetch for DoorReads {
                 .call_with(&granter, &token, &op, Method::Read, &params)
                 .await
                 .map_err(|e| match subject {
+                    // The tenant the row named, even the default's id.
                     None if f.routine => in_row_space(
                         fail(e.clone()),
                         &e,
                         &f.peer,
-                        named.as_deref(),
+                        f.space.as_deref(),
                         &f.from_space,
                     ),
                     _ => in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref()),

@@ -15,15 +15,23 @@
 //!
 //! - an `each` routine in X whose rows name acme reads acme's rows after
 //!   acme let X in, recorded at the granter in acme with calling space X;
-//! - a row naming beta, which never let X in, is refused with the
-//!   granter's one answer (`GranteeNotLetIn`), and so is a tenant that does
-//!   not exist; nothing is written;
+//! - a row naming beta, which never let X in, is skipped on the granter's
+//!   one answer (`GranteeNotLetIn`, `tenant_not_let_in`), and so is a
+//!   tenant that does not exist; the run succeeds and nothing is written
+//!   for them (owner, 2026-12-24);
 //! - 2 rows naming 2 tenants that both let X in each read their own;
 //! - a row whose field is null is skipped, and nothing is asked for it;
-//! - a row turned off stops it;
+//! - a row turned off stops it, and its row is skipped;
 //! - a routine that names no tenant reads the default space, even after a
 //!   tenant let X in; the granter never picks a tenant;
 //! - a call as itself that is not a routine's still may not name a space.
+//!
+//! - of 3 rows naming 3 tenants, the 1 whose tenant refuses is skipped and
+//!   the 2 others served; the log names the count, the peer and the fix;
+//!   with every tenant refusing, every row is skipped and the run succeeds;
+//! - a granter that is down still fails the run, so it is tried again;
+//! - a refusal of the call as written (the grant does not cover it as
+//!   itself) still fails the run: every row would fail alike.
 //!
 //! A regression looks like a routine reaching a tenant that did not let it
 //! in, a routine with no tenant named reading a tenant, a null row read in
@@ -124,6 +132,11 @@ struct Reader {
 
 impl Reader {
     async fn start(name: &str, ids: &Ids, granter: &ListGranter) -> Reader {
+        Reader::start_at(name, ids, &granter.address).await
+    }
+
+    /// [`Reader::start`] with the peer `notes` at `address`.
+    async fn start_at(name: &str, ids: &Ids, address: &str) -> Reader {
         let source = format!("{FIXTURE}\n{READER}");
         let mut f = Fixture::from_source(&source, SEED).expect("the grantee compiles");
         let vars: HashMap<String, String> = HashMap::from([
@@ -133,7 +146,7 @@ impl Reader {
             ("ORDO_AUTH_METHODS".into(), "passkey,ids".into()),
             ("ORDO_AUTH_IDS_KIND".into(), "oidc".into()),
             ("ORDO_AUTH_IDS_ISSUER".into(), ids.issuer.clone()),
-            ("ORDO_PEER_NOTES_URL".into(), granter.address.clone()),
+            ("ORDO_PEER_NOTES_URL".into(), address.to_string()),
             ("ORDO_PEER_NOTES_SPACE".into(), DEFAULT_SPACE.into()),
         ]);
         let lookup = vars.clone();
@@ -309,17 +322,13 @@ async fn each_row_names_its_tenant_and_the_granter_decides_from_its_list() {
     let reader = Reader::start("rows", &ids, &g).await;
     reader.account(X, "acc_a", Some(ACME), "acme1");
 
-    // Acme has not let X in yet: the granter's one answer, nothing written.
+    // Acme has not let X in yet: the granter's one answer, so the row is
+    // skipped and nothing is written; the run succeeds (owner, 2026-12-24).
     records(&g.door());
-    let why = reader
+    reader
         .run("nameAccounts", X, &[])
         .await
-        .expect_err("acme has not let X in");
-    assert!(why.contains("access_denied"), "{why}");
-    assert!(
-        why.contains("tenant `spc_acme` at peer `notes`, named by its row"),
-        "{why}"
-    );
+        .expect("a row whose tenant refuses is skipped");
     assert!(
         records(&g.door())
             .contains(&(Some(RecordedDecision::GranteeNotLetIn), Some(X.to_string()))),
@@ -353,17 +362,16 @@ async fn each_row_names_its_tenant_and_the_granter_decides_from_its_list() {
     answered_in(&g);
 
     // A row naming beta, which never let X in, and one naming a tenant
-    // that does not exist: the same answer each, nothing written.
+    // that does not exist: the same answer each, skipped, nothing written.
     for (id, tenant) in [("acc_b", BETA), ("acc_n", NOWHERE)] {
         reader.account(X, id, Some(tenant), "beta1");
-        let why = reader
+        reader
             .run("nameAccounts", X, &[])
             .await
-            .expect_err("not let in");
-        assert!(why.contains("access_denied"), "{why}");
-        assert!(
-            why.contains(&format!("tenant `{tenant}` at peer `notes`")),
-            "{why}"
+            .expect("skipped, not failed");
+        assert_eq!(
+            reader.accounts(X),
+            ["acc_a=acme entry".to_string(), format!("{id}=-")]
         );
         reader
             .pg
@@ -411,26 +419,29 @@ async fn each_row_names_its_tenant_and_the_granter_decides_from_its_list() {
         "nothing was asked for the null row"
     );
 
-    // Y never let in: its row naming acme is refused.
+    // Y never let in: its row naming acme is skipped.
     reader.account(Y, "acc_y", Some(ACME), "acme1");
-    let why = reader
+    records(&g.door());
+    reader
         .run("nameAccounts", Y, &[])
         .await
-        .expect_err("acme let in X, not Y");
-    assert!(why.contains("calling space `spc_y`"), "{why}");
+        .expect("acme let in X, not Y: skipped");
     assert_eq!(reader.accounts(Y), ["acc_y=-"]);
+    assert_eq!(
+        records(&g.door()),
+        [(Some(RecordedDecision::GranteeNotLetIn), Some(Y.to_string()))]
+    );
 
-    // Acme's row turned off: refused again.
+    // Acme's row turned off: refused again, and its row skipped.
     assert_eq!(g.ada_sets(ACME, X, false).await.0, StatusCode::OK);
     reader
         .pg
         .exec("UPDATE account SET title = '' WHERE id = 'acc_a'")
         .expect("reset");
-    let why = reader
+    reader
         .run("nameAccounts", X, &[])
         .await
-        .expect_err("the row is off");
-    assert!(why.contains("tenant `spc_acme`"), "{why}");
+        .expect("the row is off: skipped");
     assert_eq!(
         reader.accounts(X),
         ["acc_a=-", "acc_b=beta entry", "acc_z=-"]
@@ -553,4 +564,162 @@ async fn only_a_routines_row_names_a_space_for_a_call_as_itself() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["title"], "acme entry");
     assert_eq!(answered_in(&g), [ACME]);
+}
+
+/// Set in the child run of [`one_tenant_of_3_refusing_skips_its_row_and_serves_the_rest`],
+/// which reads the run's log from the child's stderr.
+const SKIPS_CHILD: &str = "ORDO_TEST_ROUTINE_SKIPS_CHILD";
+
+/// The owner's ruling of 2026-12-24: a row whose tenant refuses the call is
+/// skipped and logged, and the other rows are served. Gray, Bob's, never
+/// let X in. The log is the runner's stderr, read from a child run of this
+/// test.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_tenant_of_3_refusing_skips_its_row_and_serves_the_rest() {
+    if std::env::var_os(SKIPS_CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "one_tenant_of_3_refusing_skips_its_row_and_serves_the_rest",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SKIPS_CHILD, "1")
+            .output()
+            .expect("the child run");
+        let said = String::from_utf8_lossy(&out.stderr);
+        let told = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{told}\n{said}");
+        assert!(told.contains("1 passed"), "{told}");
+        assert!(
+            said.contains(
+                "routine nameAccounts: skipped 1 rows in tenant spc_x: the 1 tenants they name at \
+                 peer `notes` refused the call. A row whose tenant refuses is skipped; the other \
+                 rows are served."
+            ),
+            "{said}"
+        );
+        assert!(said.contains("tenant `spc_gray` at peer `notes`"), "{said}");
+        assert!(
+            said.contains("Fix: an owner of that tenant lets `spc_x` in"),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "routine nameAccounts: skipped 3 rows in tenant spc_x: the 3 tenants they name at \
+                 peer `notes` refused the call"
+            ),
+            "{said}"
+        );
+        return;
+    }
+    let ids = Ids::start("r_skip").await;
+    let (ada, _) = ada_at_the_grantee(&ids, 85).await;
+    let g = granter("r_skip", &ids, &ada).await;
+    g.pg.exec(&format!(
+        "INSERT INTO journal (\"$space\", id, title) VALUES ('{GRAY}', 'gray1', 'gray entry')"
+    ))
+    .expect("an entry");
+    let reader = Reader::start("skip", &ids, &g).await;
+    assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
+    assert_eq!(g.ada_sets(BETA, X, true).await.0, StatusCode::OK);
+    reader.account(X, "acc_a", Some(ACME), "acme1");
+    reader.account(X, "acc_b", Some(BETA), "beta1");
+    reader.account(X, "acc_g", Some(GRAY), "gray1");
+    records(&g.door());
+    reader
+        .run("nameAccounts", X, &[])
+        .await
+        .expect("1 tenant refusing does not fail the run");
+    assert_eq!(
+        reader.accounts(X),
+        ["acc_a=acme entry", "acc_b=beta entry", "acc_g=-"]
+    );
+    assert!(
+        records(&g.door())
+            .contains(&(Some(RecordedDecision::GranteeNotLetIn), Some(X.to_string()))),
+        "gray's refusal is recorded at the granter"
+    );
+
+    // Every tenant refusing: every row is skipped, nothing is written, and
+    // the run still succeeds.
+    assert_eq!(g.ada_sets(ACME, X, false).await.0, StatusCode::OK);
+    assert_eq!(g.ada_sets(BETA, X, false).await.0, StatusCode::OK);
+    reader
+        .pg
+        .exec("UPDATE account SET title = ''")
+        .expect("reset");
+    reader
+        .run("nameAccounts", X, &[])
+        .await
+        .expect("all refusing still succeeds");
+    assert_eq!(reader.accounts(X), ["acc_a=-", "acc_b=-", "acc_g=-"]);
+}
+
+/// A granter that does not answer is not a tenant refusing: the run fails
+/// as `peer_unavailable`, so the worker tries it again, and nothing is
+/// written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granter_that_is_down_still_fails_the_run() {
+    let ids = Ids::start("r_down").await;
+    // The grantee is set up at the identity service as in every test here.
+    ada_at_the_grantee(&ids, 87).await;
+    // An address nobody listens on.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        format!("http://{}", l.local_addr().expect("its address"))
+    };
+    let reader = Reader::start_at("down", &ids, &closed).await;
+    reader.account(X, "acc_a", Some(ACME), "acme1");
+    let why = reader
+        .run("nameAccounts", X, &[])
+        .await
+        .expect_err("a granter that is down fails the run");
+    assert!(why.contains("peer_unavailable"), "{why}");
+    assert_eq!(reader.accounts(X), ["acc_a=-"]);
+}
+
+/// The granter's program with the list granted for people only: a call as
+/// itself is refused whichever tenant it names.
+const LIST_NOT_AS_ITSELF: &str = r#"
+entity journal {
+  title: text
+}
+
+grant note_viewer as itself {
+  std.space.setGrantee
+}
+
+grant note_people {
+  std.journal.list
+}
+"#;
+
+/// A refusal of the call as written is not a tenant refusing: every row
+/// would be refused alike, so the run fails, naming the fix, even when the
+/// tenant let the calling space in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_the_whole_call_still_fails_the_run() {
+    let ids = Ids::start("r_whole").await;
+    let (ada, _) = ada_at_the_grantee(&ids, 86).await;
+    let g = ListGranter::start(
+        "r_whole",
+        &ids,
+        &ada,
+        LIST_NOT_AS_ITSELF,
+        SecurityLevel::Standard,
+    )
+    .await;
+    let reader = Reader::start("whole", &ids, &g).await;
+    assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
+    reader.account(X, "acc_a", Some(ACME), "acme1");
+    reader.account(X, "acc_b", Some(BETA), "acme1");
+    let why = reader
+        .run("nameAccounts", X, &[])
+        .await
+        .expect_err("the grant does not cover the call as itself");
+    assert!(why.contains("peer_refused"), "{why}");
+    assert!(why.contains("access_denied"), "{why}");
+    assert!(!why.contains("tenant_not_let_in"), "{why}");
+    assert_eq!(reader.accounts(X), ["acc_a=-", "acc_b=-"]);
 }

@@ -42,7 +42,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub use ordo_plan::each::RowSpace;
+pub use ordo_plan::each::{RefusedTenant, RowSpace};
 use ordo_sema::ir::{BCond, BExpr, ExternalRead, From as Src, Query, ServedRows};
 use ordo_syntax::{CmpOp, Expr, ScalarTy};
 use serde_json::{json, Map, Value};
@@ -109,7 +109,11 @@ impl Fetch {
 
 /// Why a granter was not read. Its code is the door's class:
 /// `peer_unavailable` (retry) or `peer_refused` (the granter or this
-/// deployment refused it as written; the message names the fix).
+/// deployment refused it as written; the message names the fix). A
+/// routine's read in the tenant its row named may also be
+/// `tenant_not_let_in`: that tenant refused it, and [`serve`] skips the
+/// row rather than fail the run (owner, 2026-12-24). It never leaves
+/// [`serve`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerReadFail {
     pub code: &'static str,
@@ -119,6 +123,9 @@ pub struct PeerReadFail {
 impl PeerReadFail {
     pub const UNAVAILABLE: &'static str = "peer_unavailable";
     pub const REFUSED: &'static str = "peer_refused";
+    /// The granter's `tenant_not_let_in`, for a routine's read in the
+    /// tenant its row named only.
+    pub const TENANT_NOT_LET_IN: &'static str = "tenant_not_let_in";
 
     pub fn refused(message: impl Into<String>) -> PeerReadFail {
         PeerReadFail {
@@ -259,6 +266,11 @@ struct Site {
 /// filter that read the peer was dropped from it, so the read's page no
 /// longer bounds it). `from` is the space this deployment runs the read
 /// in, the executor's own: every fetch carries it as the calling space.
+///
+/// It answers the tenants an `each` routine's rows named at a peer
+/// ([`Peers::at`]) that refused the call (`tenant_not_let_in`): no row is
+/// read there, and the caller skips the rows that name them. Any other
+/// refusal fails the read. Empty for every other read.
 pub async fn serve<R, Fut>(
     q: &mut Query,
     peers: Peers<'_>,
@@ -267,21 +279,22 @@ pub async fn serve<R, Fut>(
     from: &str,
     paging: Option<Paging<'_>>,
     run: R,
-) -> Result<(), ExecFail>
+) -> Result<Vec<RefusedTenant>, ExecFail>
 where
     R: FnOnce(Query, bool) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Vec<Option<String>>>, ExecFail>>,
 {
+    let mut refused: Vec<RefusedTenant> = Vec::new();
     let Some(externals) = externals_of(q) else {
-        return Ok(());
+        return Ok(refused);
     };
     if !externals.values().any(|r| r.door.is_some()) {
-        return Ok(());
+        return Ok(refused);
     }
     let mut sites = Vec::new();
     collect(q, &externals, true, &mut sites);
     if sites.is_empty() {
-        return Ok(());
+        return Ok(refused);
     }
     // Every `$caller` on a door alias must be one the granter can be sent.
     check_callers(q, &sites)?;
@@ -434,7 +447,7 @@ where
             }
             let mut out = Vec::new();
             let size = peers.fetch.batch_keys().max(1);
-            for (space, (keys, _)) in &by_space {
+            'spaces: for (space, (keys, _)) in &by_space {
                 let mut got = Vec::new();
                 for chunk in keys.chunks(size) {
                     let mut f = base_fetch(s, peers, from);
@@ -448,7 +461,26 @@ where
                     }));
                     f.limit = Some(chunk.len());
                     f.whole = false;
-                    got.extend(peers.fetch.fetch(pool, person, peers.chain, &f).await?);
+                    match peers.fetch.fetch(pool, person, peers.chain, &f).await {
+                        Ok(rows) => got.extend(rows),
+                        // The tenant the rows named refused this routine
+                        // (owner, 2026-12-24): nothing is read there, and
+                        // the rows naming it are skipped. Only a tenant a
+                        // row named: any other refusal fails the run.
+                        Err(e) if e.code == PeerReadFail::TENANT_NOT_LET_IN => {
+                            let (Some(t), Some(tenant)) = (tenant_of[i], space) else {
+                                return Err(PeerReadFail::refused(e.message).into());
+                            };
+                            refused.push(RefusedTenant {
+                                peer: s.read.peer_name().to_string(),
+                                output: output_names[t].clone(),
+                                tenant: tenant.clone(),
+                                why: e.message,
+                            });
+                            continue 'spaces;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 let mut rows = to_rows(&s.read, &got)?;
                 // Each row keeps the tenant it was read in: a key may be
@@ -469,7 +501,7 @@ where
 
     let externals = join_by_tenant(q, &externals, &tenanted)?;
     set_served(q, &externals, served);
-    Ok(())
+    Ok(refused)
 }
 
 /// The column a peer's rows read per tenant carry the tenant they were

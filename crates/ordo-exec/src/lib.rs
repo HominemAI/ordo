@@ -565,20 +565,21 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
     ) -> Result<(), ordo_conformance::write::WriteFail> {
-        self.serve_peers_at(q, space, &[])
+        self.serve_peers_at(q, space, &[]).map(|_| ())
     }
 
     /// [`Self::serve_peers`], with each row's reads of a peer in `at` made
     /// in the tenant the row names there (`each -> peer <name> at
-    /// <field>`, owner 2026-12-22, ask 9).
+    /// <field>`, owner 2026-12-22, ask 9). Answers the tenants that
+    /// refused ([`peer_reads::serve`]).
     fn serve_peers_at(
         &self,
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
         at: &[peer_reads::RowSpace],
-    ) -> Result<(), ordo_conformance::write::WriteFail> {
+    ) -> Result<Vec<peer_reads::RefusedTenant>, ordo_conformance::write::WriteFail> {
         if !peer_reads::reads_a_door(q) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some((peers, pool)) = &self.peers else {
             return Err(format!(

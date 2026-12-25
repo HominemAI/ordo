@@ -569,8 +569,8 @@ async fn blob_gate(
 /// door's one denial.
 fn access_refusal(state: &ApiState, token: &str, space: &str, op: &str) -> ApiError {
     // Another deployment's call the granter refused by name (G3).
-    if let Some(why) = state.access.peer_refused(token, space, op) {
-        return ApiError::new(ErrorCode::AccessDenied, why).with_op(op);
+    if let Some(r) = state.access.peer_refused(token, space, op) {
+        return ApiError::new(r.code, r.why).with_op(op);
     }
     match state.access.not_ready(token, space) {
         Some(wait) => ApiError::tenant_not_ready(op, wait),
@@ -1911,7 +1911,7 @@ pub(crate) fn check_access(
                 match state.access.peer_refused(token, space, &op.name) {
                     // Another deployment's call the granter refused by name: which
                     // grantee, which op, the grant line to add (G3).
-                    Some(why) => Err(ApiError::new(ErrorCode::AccessDenied, why).with_op(&op.name)),
+                    Some(r) => Err(ApiError::new(r.code, r.why).with_op(&op.name)),
                     None => match state.access.not_ready(token, space) {
                         // The person's own tenant, still being set up: a retryable
                         // refusal rather than the uniform denial.

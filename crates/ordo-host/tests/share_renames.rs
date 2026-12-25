@@ -174,8 +174,8 @@ impl ordo_host::share_accept::AclRunner for NoAcl {
         _: &'a str,
         _: &'a str,
         _: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Err("not in this test".to_string()) })
+    ) -> BoxFuture<'a, Result<(), ordo_api::ExecError>> {
+        Box::pin(async { Err(ordo_api::ExecError::internal("not in this test")) })
     }
     fn revoke<'a>(
         &'a self,
@@ -184,8 +184,8 @@ impl ordo_host::share_accept::AclRunner for NoAcl {
         _: &'a str,
         _: &'a str,
         _: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Err("not in this test".to_string()) })
+    ) -> BoxFuture<'a, Result<(), ordo_api::ExecError>> {
+        Box::pin(async { Err(ordo_api::ExecError::internal("not in this test")) })
     }
 }
 

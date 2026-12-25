@@ -1500,8 +1500,8 @@ impl RunMove<'_> {
                     &plan.from,
                     &plan.to,
                     "held_constraint_broken",
-                    why,
-                    false,
+                    why.to_string(),
+                    why.store().is_some_and(|f| f.is_busy()),
                 )
             })?;
         // A unique lands now, before Y serves: Y's writes that converge on

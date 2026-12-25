@@ -40,6 +40,14 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// A probe found the database busy: asking again may succeed, so the
+    /// refused plan is transient rather than a refusal by ruling.
+    pub fn probe_busy(&self) -> bool {
+        self.assessed
+            .iter()
+            .any(|a| matches!(&a.probe, Some(Err(f)) if f.is_busy()))
+    }
+
     pub fn changes(&self) -> impl Iterator<Item = &Change> {
         self.assessed.iter().map(|a| &a.change)
     }
@@ -229,7 +237,7 @@ pub async fn assess_with(
                         "{what}; the backfill fills them with `{}`",
                         fill.mapping.text()
                     ))),
-                    other => other.map_err(|e| e.to_string()),
+                    other => other.map_err(ordo_exec::store_fault),
                 });
                 if let Some(Err(e)) = &a.probe {
                     a.refused.push(format!("probe_unavailable — {e}"));
@@ -251,7 +259,7 @@ pub async fn assess_with(
                     if let Err(e) = &probed {
                         a.refused.push(format!("probe_unavailable — {e}"));
                     }
-                    a.probe = Some(probed.map_err(|e| e.to_string()));
+                    a.probe = Some(probed.map_err(ordo_exec::store_fault));
                 }
             }
             out.push(a);
@@ -273,7 +281,7 @@ pub async fn assess_with(
                 if let Err(e) = &probed {
                     a.refused.push(format!("probe_unavailable — {e}"));
                 }
-                a.probe = Some(probed.map_err(|e| e.to_string()));
+                a.probe = Some(probed.map_err(ordo_exec::store_fault));
                 out.push(a);
                 continue;
             }
@@ -300,7 +308,7 @@ pub async fn assess_with(
                 ))),
                 Err(e) => {
                     a.refused.push(format!("probe_unavailable — {e}"));
-                    Err(e.to_string())
+                    Err(ordo_exec::store_fault(e))
                 }
             });
             out.push(a);
@@ -337,7 +345,7 @@ pub async fn assess_with(
             Ok(Probe::Dirty { .. }) => a.refused.push("probe_not_empty".into()),
             Ok(Probe::Clean(_)) | Ok(Probe::None) => {}
         }
-        a.probe = Some(probed.map_err(|e| e.to_string()));
+        a.probe = Some(probed.map_err(ordo_exec::store_fault));
         out.push(a);
     }
     out

@@ -2582,7 +2582,11 @@ pub(crate) async fn expand_step(
                 })
             }
             Err(sa::ApplyRefusal::Plan) => {
-                return Err(run_err("plan_refused", p.refusals.join("; "), false))
+                return Err(run_err(
+                    "plan_refused",
+                    p.refusals.join("; "),
+                    p.probe_busy(),
+                ))
             }
             Err(sa::ApplyRefusal::NotApplied(t)) => {
                 return Err(run_err(

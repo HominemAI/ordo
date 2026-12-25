@@ -695,6 +695,67 @@ async fn a_full_pool_in_the_schema_step_answers_server_busy() {
     );
 }
 
+/// **A full pool under a held check is busy, not a broken constraint**
+/// (AGENTS.md rule 9): the rows a step's held unique would break are read
+/// through the pool, and a busy one keeps its class, so the step's end is
+/// transient and asking again may land it. Before, the busy text came back
+/// as `held_constraint_broken`, as if the rows broke it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_under_a_held_check_is_busy() {
+    use ordo_fault::{FaultClass, Faulty};
+    use ordo_host::schema_apply as sa;
+    let pg = Pg::scoped("ordo_dapply_held_busy");
+    Fixture::load()
+        .expect("fixture")
+        .reset(&pg)
+        .expect("seeded");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: pg.db.clone(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let held = [sa::Held {
+        entity: "a".into(),
+        name: "a_n_unique".into(),
+        kind: sa::HeldKind::Unique {
+            fields: vec!["n".into()],
+            columns: vec!["\"n\"".into()],
+            distinct_nulls: false,
+        },
+    }];
+    let taken = pool.begin().await.expect("the one connection");
+    let e = sa::check_held(&pool, &held, "v2", "apply again")
+        .await
+        .expect_err("no connection to read the rows on");
+    assert_eq!(e.fault_class(), FaultClass::Busy, "{e}");
+    let landed = sa::land_step(
+        &pool,
+        &sa::Landing {
+            held: &held,
+            after: &[],
+            fills: &[],
+            to: "v2",
+            fix: "apply again",
+            sent: sa::Sent {
+                actor: "test",
+                op: "test",
+                what: "",
+            },
+        },
+    )
+    .await
+    .expect_err("no connection to land on");
+    assert_eq!(landed.class(), "held_constraint_broken");
+    assert!(
+        landed.transient(),
+        "a busy pool may answer next time: {landed}"
+    );
+    drop(taken);
+}
+
 // ── the refusal classes ──────────────────────────────────────────────────
 
 /// A program the load gate would refuse over this database comes back as

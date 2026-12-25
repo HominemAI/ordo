@@ -2746,7 +2746,8 @@ and its tenant spaces, and every peer read is made in one of them (owner,
   it is a routine's `each` row that names its tenant (below). Naming
   another is refused here, before the granter is asked. The granter
   answers it in its own space, or in a tenant whose owner let this
-  deployment's calling space in (`std.space.setGrantee`, above). The
+  deployment's calling space in (`std.space.setGrantee`, above). That op
+  comes with the granter's grant marked `as itself`; no line names it. The
   calling space is the space the call runs in here, never one the call
   names.
 - A routine's call is made as this deployment itself, with nobody in it,
@@ -2914,6 +2915,10 @@ grant provider hominem {
   (`grant_block`).
 - Without `as itself`, the grant is used only on behalf of a person. With
   it, calls carrying no person are allowed too.
+- A grant marked `as itself` also grants `std.space.setGrantee`, with no
+  line (owner, 2026-12-24, ask 13). The plan lists it as "comes with
+  `as itself`", and `std.peer.grant` names it in `comesWithAsItself`.
+  Naming it in the block is still legal and means the same.
 - A grantee calls for a person only after that person has signed in to
   the grantee themselves (owner, 2026-12-09). Being on its sign-in list is
   not enough: an admin may add anyone there. Until the person signs in, the
@@ -2941,9 +2946,9 @@ grant provider hominem {
   - `std.person.tenants`, the person's own spaces here (see "Which space
     at the granter");
   - `std.space.setGrantee`, the person letting a calling space in to a
-    space they own here (below). It counts only in a grant marked
-    `as itself`: in a grant for a person only, the door refuses it, naming
-    the line to move.
+    space they own here (below). It comes with a grant marked `as itself`,
+    named or not. In a grant for a person only, naming it opens nothing:
+    the door refuses it, naming the mark to add.
 
 **A tenant's list of calling spaces** [ruled 2026-12-15, I2 and I3 built]
 (`plan-federation-service-spaces.md`; board

@@ -1206,7 +1206,7 @@ async fn the_granters_activation_reaches_the_grantee_and_a_dropped_stream_reads_
             versions: vec!["1.0.0".into()],
         }]
     );
-    assert_eq!(seen.granted, ["std.journal.list"]);
+    assert_eq!(seen.granted, ["std.journal.list", "std.space.setGrantee"]);
     assert_eq!(seen.release, ordo_host::release_check::release());
     assert_eq!(seen.refused, None);
     // What the console and `ordo deploys` show.
@@ -1233,7 +1233,7 @@ async fn the_granters_activation_reaches_the_grantee_and_a_dropped_stream_reads_
     relay.cut();
     let seen = heard_until(&viewer.pool, |h| h.version == "1.2.0").await;
     assert!(seen.breaks.is_empty(), "{seen:?}");
-    assert_eq!(seen.granted, ["addEntry", "std.journal.list"]);
+    assert_eq!(seen.granted, ["addEntry", "std.journal.list", "std.space.setGrantee"]);
     assert!(watch.lost_count() >= 1, "the cut stream was lost");
 }
 

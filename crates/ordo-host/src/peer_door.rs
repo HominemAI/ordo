@@ -721,10 +721,11 @@ impl PeerDoor {
         }
         match claims.kind {
             PeerKind::OnBehalf => {
-                // Letting a calling space in is opened by the line in a
-                // grant marked `as itself`, the grant whose calls the list
-                // admits (`plan-federation-service-spaces.md` 2.1). In a
-                // grant for a person only, the line opens nothing.
+                // Letting a calling space in comes with a grant marked
+                // `as itself`, the grant whose calls the list admits
+                // (`grantee_grants::WITH_AS_ITSELF`, owner 2026-12-24, ask
+                // 13). In a grant for a person only, naming it opens
+                // nothing.
                 if op == grantee_grants::SET_GRANTEE
                     && !grants
                         .iter()
@@ -732,16 +733,15 @@ impl PeerDoor {
                 {
                     return refuse(match grants.iter().find(|g| g.as_itself) {
                         Some(g) => format!(
-                            "no grant marked `as itself` lets this grantee's calling spaces be \
-                             let in. Fix: add the line `{op}` to `{}` in this deployment's \
-                             file, and apply",
+                            "`{}` was applied before `{op}` came with `as itself`, so this \
+                             grantee's calling spaces cannot be let in yet. Fix: apply this \
+                             deployment's file again",
                             g.header()
                         ),
                         None => format!(
                             "no grant marked `as itself` lets this grantee's calling spaces be \
-                             let in. Fix: add the line `{op}` to a grant marked `as itself` \
-                             (`grant <name> as itself {{ … }}`) in this deployment's file, and \
-                             apply"
+                             let in. Fix: mark the grant `as itself` (`grant <name> as itself \
+                             {{ … }}`) in this deployment's file, and apply: `{op}` comes with it"
                         ),
                     });
                 }

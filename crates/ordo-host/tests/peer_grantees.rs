@@ -6,17 +6,19 @@
 //! `notes` is the granter. Ada owns its tenants `spc_acme` and `spc_beta`
 //! and is a manager of its own space; Bob owns `spc_gray`. The grantee is
 //! `stranger` (the harness gives it a key), tied to `grant note_viewer as
-//! itself`, which in [`LISTED`] has the line `std.space.setGrantee` and in
-//! the harness's own program does not.
+//! itself`, which in [`LISTED`] names `std.space.setGrantee` and in the
+//! harness's own program does not: the op comes with `as itself` either
+//! way (owner, 2026-12-24, ask 13).
 //!
 //! What it proves:
 //!
 //! - only a space's owner writes its list; its owners and managers read it;
 //! - an owner lets a calling space in, reads it back, turns it off and on,
 //!   and each act is recorded on the deployment's stream and the tenant's;
-//! - through the grantee, for the person: without the line, refused naming
-//!   it; with it, the row's grantee and `from` are the token's, and another
-//!   `$from` is refused;
+//! - through the grantee, for the person: a grant without `as itself` that
+//!   names the op is refused, naming the mark; with `as itself`, named or
+//!   not, the row's grantee and `from` are the token's, and another `$from`
+//!   is refused;
 //! - no reauth is asked at the default level; at High one is, directly, and
 //!   through the grantee the call is refused by name;
 //! - on a paused space a row is turned off and not let in;
@@ -184,17 +186,25 @@ async fn through_the_grantee_a_person_lets_in_only_the_space_they_call_from() {
     let ids = Ids::start("g_through").await;
     let (ada, id_token) = ada_at_the_grantee(&ids, 64).await;
 
-    // Without the line: refused, naming the line and the grant to add it to.
-    let g = ListGranter::start("unlisted", &ids, &ada, GRANTER, SecurityLevel::Standard).await;
+    // A grant for a person only that names the op: refused, naming the
+    // mark to add.
+    let person_only = LISTED.replace("grant note_viewer as itself {", "grant note_viewer {");
+    assert_ne!(person_only, LISTED, "the header was found");
+    let g = ListGranter::start("person", &ids, &ada, &person_only, SecurityLevel::Standard).await;
     let client = grantee_client(&ids, &g, ACME);
     let why = through(&client, &id_token, X, set(X, true))
         .await
-        .expect_err("no line");
-    assert!(
-        why.contains("add the line `std.space.setGrantee` to `grant note_viewer as itself`"),
-        "{why}"
-    );
+        .expect_err("no `as itself`");
+    assert!(why.contains("mark the grant `as itself`"), "{why}");
     assert!(g.listed(ACME).await.is_empty());
+
+    // `as itself` and no line naming the op: it comes with the mark.
+    let g = ListGranter::start("unlisted", &ids, &ada, GRANTER, SecurityLevel::Standard).await;
+    let client = grantee_client(&ids, &g, ACME);
+    through(&client, &id_token, X, set(X, true))
+        .await
+        .expect("let in with no line");
+    assert_eq!(g.listed(ACME).await, [(X.to_string(), true)]);
 
     // With it: the row is the token's grantee and calling space, written
     // as Ada's member in acme.

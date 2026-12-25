@@ -316,16 +316,17 @@ async fn the_granters_refusal_comes_back_and_nothing_is_stored() {
     assert_eq!(s, StatusCode::OK, "{rows}");
     assert!(rows["rows"].as_array().unwrap().is_empty(), "{rows}");
 
-    // A granter whose file has no opt-in line: refused naming the line.
-    let g = ListGranter::start("s_noline", &ids, &ada_sub, GRANTER, SecurityLevel::Standard).await;
+    // A granter whose grant is not marked `as itself`: refused naming the
+    // mark, though the grant names the op (owner, 2026-12-24, ask 13).
+    let person_only = LISTED.replace("grant note_viewer as itself {", "grant note_viewer {");
+    assert_ne!(person_only, LISTED, "the header was found");
+    let g = ListGranter::start("s_noline", &ids, &ada_sub, &person_only, SecurityLevel::Standard)
+        .await;
     let app = GranteeApp::start("noline", &ids, &g, &ada_sub).await;
     let (s, v) = app.set(&app.ada, ACME, true).await;
     assert_ne!(s, StatusCode::OK, "{v}");
     let why = v.to_string();
-    assert!(
-        why.contains("add the line `std.space.setGrantee` to `grant note_viewer as itself`"),
-        "{why}"
-    );
+    assert!(why.contains("mark the grant `as itself`"), "{why}");
     assert!(g.listed(ACME).await.is_empty());
     assert!(!app.keeps_a_list().await);
 }

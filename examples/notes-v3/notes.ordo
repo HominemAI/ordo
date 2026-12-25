@@ -67,7 +67,6 @@ grant note_viewer as itself {
   myNotes
   publicNotes
   std.person.tenants
-  std.space.setGrantee
 }
 
 entity notes {

@@ -307,6 +307,9 @@ impl PeerOps {
                 "provider": g.provider,
                 "asItself": g.as_itself,
                 "ops": g.ops,
+                // The ops that came with `as itself`, named or not
+                // (owner, 2026-12-24, ask 13).
+                "comesWithAsItself": g.comes_with_as_itself(),
             })).collect::<Vec<_>>(),
             "ops": ops,
         }))

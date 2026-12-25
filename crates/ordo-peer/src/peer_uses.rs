@@ -551,10 +551,25 @@ impl Linked {
                 (false, Some(id)) => format!("grantee `{id}`"),
                 (false, None) => format!("no grantee: {} is not set", client_env(&g.name)),
             };
+            let with = g.comes_with_as_itself();
+            let ops: Vec<String> = g
+                .ops
+                .iter()
+                .map(|op| {
+                    if with.contains(&op.as_str()) {
+                        format!(
+                            "{op} ({})",
+                            crate::grantee_grants::COMES_WITH_AS_ITSELF
+                        )
+                    } else {
+                        op.clone()
+                    }
+                })
+                .collect();
             out.push(format!(
                 "  grant     {} to {to}: {}",
                 g.header(),
-                g.ops.join(", ")
+                ops.join(", ")
             ));
         }
         out
@@ -584,6 +599,7 @@ impl Linked {
                 "asItself": g.as_itself,
                 "grantee": tied,
                 "ops": g.ops,
+                "comesWithAsItself": g.comes_with_as_itself(),
             })).collect::<Vec<_>>(),
         })
     }

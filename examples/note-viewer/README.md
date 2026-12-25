@@ -31,8 +31,8 @@ definition file (`viewer.ordo`) and its own page (`web/`).
     notes v2 in its own `tenant` field, written by the page;
   - the call carries the team's space as the calling space;
   - notes v2 answers only where an owner of that tenant let the team in,
-    with `std.peer.setGrantee`. Its grant lists `std.space.setGrantee`,
-    the opt-in;
+    with `std.peer.setGrantee`. Its grant is marked `as itself`, and
+    `std.space.setGrantee` comes with that mark;
   - a row whose tenant never let the team in, or turned it off, is
     skipped and logged. The other rows are read.
 

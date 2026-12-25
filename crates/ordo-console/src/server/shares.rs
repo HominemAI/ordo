@@ -12,6 +12,8 @@
 //! | `GET security?source=deployment` | `std.deployment.securityEvents` (G8) | home space |
 //! | `GET security?source=tenant&tenant` | `GET /security/events?space=` | the tenant, with a touch |
 //! | `GET security?source=console` | the console's own audit log | the console's database |
+//! | `GET grantees?tenant` | `std.space.grantees` | the tenant, with a touch |
+//! | `POST grantees/set` | `std.space.setGrantee` | the tenant, both touches |
 //!
 //! A console session leaves the deployment's own space only with the
 //! deployment owner's touch in the last 5 minutes, reads included, and the
@@ -19,6 +21,13 @@
 //! reaches the op. A tenant the owner was given no role in stays closed:
 //! ruled 2026-10-23 (ask 5), the owner sees a tenant's name and numbers,
 //! not its shares.
+//!
+//! **The Grantees screen** (`plan-federation-service-spaces.md` I8): the
+//! calling spaces of other deployments a tenant has let in, and turning one
+//! on or off. The console adds no right. The door lets the list through to
+//! a manager or an owner of the tenant, and a change only to an owner
+//! (`ordo_host::platform_ops::owner_only`, owner 2026-12-15, ask 1). Any
+//! owner turns any row off, whoever set it.
 
 use axum::extract::Query;
 
@@ -26,12 +35,15 @@ use super::*;
 
 action!(revoke_link_route, "shares.revoke_link", revoke_link);
 action!(revoke_share_route, "shares.revoke_share", revoke_share);
+action!(set_grantee_route, "grantees.set", set_grantee);
 
 const LINKS: &str = "std.space.links";
 const SHARES: &str = "std.space.shares";
 const REVOKE_LINK: &str = "std.space.revokeLink";
 const REVOKE_SHARE: &str = "std.space.revokeShare";
 const EVENTS: &str = "std.deployment.securityEvents";
+const GRANTEES: &str = "std.space.grantees";
+const SET_GRANTEE: &str = "std.space.setGrantee";
 
 /// The most rows one page of a security log answers.
 const PAGE_MAX: u64 = 200;
@@ -51,6 +63,8 @@ pub(super) fn routes() -> Router<Console> {
             post(revoke_share_route),
         )
         .route("/d/{handle}/api/security", get(security_route))
+        .route("/d/{handle}/api/grantees", get(grantees_route))
+        .route("/d/{handle}/api/grantees/set", post(set_grantee_route))
 }
 
 /// An id as the door takes one: letters, digits, `_` and `-`.
@@ -108,6 +122,7 @@ macro_rules! query_read {
 
 query_read!(shares_route, shares_list);
 query_read!(security_route, security_page);
+query_read!(grantees_route, grantees_list);
 
 /// A tenant's links, each with its state (`live`, `expired`, `used-up`,
 /// `revoked`), opens, devices and any lock, and its live shares.
@@ -196,6 +211,63 @@ async fn revoke_share(
         .await?;
     Ok(Reply::json(
         json!({ "revoked": rows.into_iter().next().unwrap_or(Value::Null) }),
+    ))
+}
+
+/// A tenant's list of the calling spaces it let in (`std.space.grantees`):
+/// each row's grantee, calling space, on or off, who set it and when.
+async fn grantees_list(
+    c: &Console,
+    call: &mut Call,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<Reply, ConsoleError> {
+    let who = c.who(call, headers, Need::Signed).await?;
+    let tenant = id_of(
+        "tenant",
+        query.get("tenant").map(String::as_str).unwrap_or(""),
+    )?;
+    let rows = who
+        .door(c)?
+        .read_present_in(&tenant, GRANTEES, &json!({}))
+        .await?;
+    Ok(Reply::json(json!({ "tenant": tenant, "grantees": rows })))
+}
+
+#[derive(Deserialize)]
+struct SetGranteeBody {
+    tenant: String,
+    grantee: String,
+    from: String,
+    on: bool,
+}
+
+/// Turn one row on or off (`std.space.setGrantee`). The door checks the
+/// owner role in the tenant and the shapes of the grantee and the calling
+/// space; the console checks only that each is one word it can send.
+async fn set_grantee(
+    c: &Console,
+    call: &mut Call,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Reply, ConsoleError> {
+    let who = c.who(call, headers, Need::Touch).await?;
+    let req: SetGranteeBody = parse(body)?;
+    let tenant = id_of("tenant", &req.tenant)?;
+    let grantee = id_of("grantee", &req.grantee)?;
+    let from = id_of("from", &req.from)?;
+    let on = req.on;
+    call.detail = format!("tenant={tenant} grantee={grantee} from={from} on={on}");
+    let rows = who
+        .door(c)?
+        .op_present_in(
+            &tenant,
+            SET_GRANTEE,
+            &json!({"grantee": grantee, "from": from, "on": on}),
+        )
+        .await?;
+    Ok(Reply::json(
+        json!({ "row": rows.into_iter().next().unwrap_or(Value::Null) }),
     ))
 }
 

@@ -468,7 +468,24 @@ pub struct FnSettings {
     /// the security log. On by default. The run's own record keeps it
     /// either way.
     pub log_blocked: bool,
+    /// `ORDO_FN_FETCHES`: outbound calls one call may make.
+    pub fetches: u32,
+    /// `ORDO_FN_FETCHES_CEILING`: the most `ORDO_FN_FETCHES` may be, and
+    /// what a function's own value would be held to.
+    pub fetches_ceiling: u32,
 }
+
+/// Outbound calls one function call may make (owner, 2026-12-24: a number
+/// is a setting).
+pub const FETCHES_ENV: &str = "ORDO_FN_FETCHES";
+
+/// The most outbound calls one function call may make.
+pub const FETCHES_CEILING_ENV: &str = "ORDO_FN_FETCHES_CEILING";
+
+/// The highest `ORDO_FN_FETCHES_CEILING`. Each outbound call can hold the
+/// call open for the egress timeout, and the run record keeps a line per
+/// blocked host up to this number, so a call is held to 10000.
+pub const MAX_FETCHES_CEILING: u32 = 10_000;
 
 /// Whether a function's blocked outbound calls go to the security log:
 /// `on` (the default) or `off` (owner, 2026-12-24).
@@ -481,6 +498,8 @@ impl Default for FnSettings {
             blob_bytes: ordo_fn::DEFAULT_BLOB_BYTES,
             fetch_body_bytes: ordo_egress::DEFAULT_REQUEST_BODY_CAP,
             log_blocked: true,
+            fetches: ordo_fn::DEFAULT_MAX_FETCHES,
+            fetches_ceiling: ordo_fn::MAX_FETCHES_CEILING,
         }
     }
 }
@@ -525,12 +544,58 @@ impl FnSettings {
         )?;
         let log_blocked = ordo_env::switch_from(get(LOG_BLOCKED_ENV).as_deref(), d.log_blocked)
             .map_err(|why| (LOG_BLOCKED_ENV, why))?;
+        let count = |var: &'static str, default: u32, min: u32, max: u32| match get(var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            None => Ok(default),
+            Some(v) => match v.parse::<u32>() {
+                Ok(n) if (min..=max).contains(&n) => Ok(n),
+                _ => Err((
+                    var,
+                    format!(
+                        "`{v}` is not a whole number from {min} to {max}; the default is {default}"
+                    ),
+                )),
+            },
+        };
+        let fetches_ceiling = count(
+            FETCHES_CEILING_ENV,
+            d.fetches_ceiling,
+            1,
+            MAX_FETCHES_CEILING,
+        )?;
+        let fetches = count(
+            FETCHES_ENV,
+            d.fetches.min(fetches_ceiling),
+            1,
+            fetches_ceiling,
+        )?;
         Ok(FnSettings {
             body_bytes: body as usize,
             blob_bytes: blob,
             fetch_body_bytes: fetch as usize,
             log_blocked,
+            fetches,
+            fetches_ceiling,
         })
+    }
+
+    /// A function's limits with this deployment's settings applied: the
+    /// file read cap and the outbound-call count.
+    pub fn apply(&self, mut l: Limits) -> Limits {
+        l.blob_bytes = self.blob_bytes;
+        l.max_fetches = self.fetches;
+        l
+    }
+
+    /// What a function's own limits may reach, with this deployment's
+    /// outbound-call ceiling.
+    pub fn ceilings(&self) -> Limits {
+        Limits {
+            max_fetches: self.fetches_ceiling,
+            ..Limits::ceilings()
+        }
     }
 
     /// The egress kernel's limits for functions, with this request cap.
@@ -583,6 +648,39 @@ mod settings_tests {
         assert!(why.contains("number of bytes"), "{why}");
         let (var, _) = read(&[("ORDO_FN_BLOB_BYTES", "99999999999")]).unwrap_err();
         assert_eq!(var, "ORDO_FN_BLOB_BYTES");
+    }
+
+    /// Owner, 2026-12-24: the outbound-call count and its ceiling are
+    /// settings, 50 and 500 unset.
+    #[test]
+    fn the_outbound_call_count_and_its_ceiling_are_settings() {
+        use super::{FETCHES_CEILING_ENV as CEIL, FETCHES_ENV as N};
+        let d = read(&[]).unwrap();
+        assert_eq!((d.fetches, d.fetches_ceiling), (50, 500));
+        assert_eq!(d.ceilings().max_fetches, 500);
+        let l = d.apply(ordo_fn::Limits::default());
+        assert_eq!((l.max_fetches, l.blob_bytes), (50, d.blob_bytes));
+        let s = read(&[(N, "200"), (CEIL, "1000")]).unwrap();
+        assert_eq!((s.fetches, s.ceilings().max_fetches), (200, 1000));
+        assert_eq!(s.apply(ordo_fn::Limits::default()).max_fetches, 200);
+        // A lower ceiling holds the default under it.
+        assert_eq!(read(&[(CEIL, "20")]).unwrap().fetches, 20);
+        assert_eq!(read(&[(CEIL, "10000")]).unwrap().fetches_ceiling, 10_000);
+        for (var, v) in [
+            (N, "0"),
+            (N, "501"),
+            (N, "ten"),
+            (CEIL, "0"),
+            (CEIL, "10001"),
+        ] {
+            let (got, why) = read(&[(var, v)]).unwrap_err();
+            assert_eq!(got, var, "{v}");
+            assert!(why.contains("whole number from"), "{why}");
+        }
+        // Over a ceiling the deployment set, the refusal names the count.
+        let (got, why) = read(&[(N, "30"), (CEIL, "20")]).unwrap_err();
+        assert_eq!(got, N);
+        assert!(why.contains("from 1 to 20"), "{why}");
     }
 
     /// Owner, 2026-12-24: blocked calls go to the security log, "on by
@@ -1131,8 +1229,7 @@ impl FunctionRunner for HostFunctions {
                 }),
                 None => Arc::new(NoBlobs),
             };
-            let mut limits = entry.limits();
-            limits.blob_bytes = self.settings.blob_bytes;
+            let limits = self.settings.apply(entry.limits());
             let uses: Vec<String> = entry.decl.uses.iter().map(|u| u.name.clone()).collect();
             // A function without `uses` reaches no op, and pays for no
             // delegation.
@@ -1257,7 +1354,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 input: chunk.input,
                 egress: chunk.hosts,
                 secrets: chunk.secrets,
-                limits: entry.limits(),
+                limits: self.settings.apply(entry.limits()),
                 fetch: self.fetch.clone(),
                 scrub,
                 blobs: Arc::new(NoBlobs),

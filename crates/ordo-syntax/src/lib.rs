@@ -8,13 +8,9 @@ pub mod ast;
 pub mod auth;
 pub mod decl;
 pub mod declparse;
-/// The one host matcher, compiled from the egress kernel's own file so the
-/// definition language and the kernel read `*.example.com` the same way.
-/// `ordo-egress` may depend on no `ordo-*` crate and this crate may not
-/// depend on the kernel (it builds for the browser), so the file is shared
-/// instead of the crate.
-#[path = "../../ordo-egress/src/host.rs"]
-pub mod host;
+/// The one host matcher, from its own crate (`ordo-hostpattern`), the
+/// same one the egress kernel reads.
+pub use ordo_hostpattern as host;
 pub mod lexer;
 pub mod numeric;
 pub mod parser;

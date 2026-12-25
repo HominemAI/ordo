@@ -11,10 +11,12 @@ layer = "foundation"
 workspace = true
 
 [dependencies]
+# The host matcher `egress` and a secret's `for` hosts are read by.
+ordo-hostpattern = { path = "../ordo-hostpattern" }
 unicode-normalization = "0.1.25"
 
 [dev-dependencies]
 # Only the editor-grammar parity test reads JSON. A dev-dependency keeps this
-# crate a leaf with one runtime dependency, which is the property that lets
+# crate a leaf with no dependency that does I/O, which is the property that lets
 # the grammar's checker live next to the lexer it checks.
 serde_json = "1"

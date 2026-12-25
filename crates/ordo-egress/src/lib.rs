@@ -115,7 +115,8 @@ pub mod client;
 pub mod deny;
 pub mod dest;
 pub mod function;
-pub mod host;
+/// The one host matcher, from its own crate (`ordo-hostpattern`).
+pub use ordo_hostpattern as host;
 pub mod refusal;
 pub mod sign;
 pub mod smtp;

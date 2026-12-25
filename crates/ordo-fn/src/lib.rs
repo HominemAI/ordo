@@ -60,6 +60,14 @@ pub const ENGINE_WASM: &[u8] = include_bytes!("../engine/ordo_fn_js.wasm");
 /// How often the epoch ticks. Wall time is enforced to this granularity.
 const TICK: Duration = Duration::from_millis(10);
 
+/// Outbound calls one call may make when nothing is set
+/// (`ORDO_FN_FETCHES`).
+pub const DEFAULT_MAX_FETCHES: u32 = 50;
+
+/// The most outbound calls a deployment lets one call make when nothing is
+/// set (`ORDO_FN_FETCHES_CEILING`).
+pub const MAX_FETCHES_CEILING: u32 = 500;
+
 /// The limits one call runs under. Plan §9 gives the defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -85,7 +93,7 @@ impl Default for Limits {
             memory_bytes: 128 * 1024 * 1024,
             cpu: Duration::from_secs(10),
             wall: Duration::from_secs(60),
-            max_fetches: 50,
+            max_fetches: DEFAULT_MAX_FETCHES,
             log_bytes: 64 * 1024,
             output_bytes: 1024 * 1024,
             blob_bytes: DEFAULT_BLOB_BYTES,
@@ -102,7 +110,7 @@ impl Limits {
             memory_bytes: 512 * 1024 * 1024,
             cpu: Duration::from_secs(60),
             wall: Duration::from_secs(15 * 60),
-            max_fetches: 500,
+            max_fetches: MAX_FETCHES_CEILING,
             log_bytes: 1024 * 1024,
             output_bytes: 16 * 1024 * 1024,
             blob_bytes: 1024 * 1024 * 1024,

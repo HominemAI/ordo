@@ -1720,6 +1720,18 @@ pub static REGISTRY: &[Setting] = &[
         r#"an absolute path, or off"#,
     ),
     s(
+        "ORDO_FN_FETCHES",
+        "Storage and blobs",
+        r#"50"#,
+        r#"1 to ORDO_FN_FETCHES_CEILING"#,
+    ),
+    s(
+        "ORDO_FN_FETCHES_CEILING",
+        "Storage and blobs",
+        r#"500"#,
+        r#"1 to 10000"#,
+    ),
+    s(
         "ORDO_FN_BLOB_BYTES",
         "Storage and blobs",
         r#"20971520 (20 MiB)"#,

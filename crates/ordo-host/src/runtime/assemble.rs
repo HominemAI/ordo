@@ -3244,6 +3244,7 @@ fn build_functions(
         crate::functions::HostFunctions::new(
             ordo_fn::HostConfig {
                 engine_cache: functions_engine_cache,
+                ceilings: functions_settings.ceilings(),
                 ..ordo_fn::HostConfig::default()
             },
             crate::functions::FnTable::default(),

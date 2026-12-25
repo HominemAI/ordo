@@ -29,9 +29,12 @@
 //! address: the deny list still refuses a name that resolves inside the
 //! deployment, under `*` too. Only `ORDO_EGRESS_PRIVATE_HOSTS` opens one.
 //!
-//! This file has no imports outside `std` and names no item of its crate,
-//! so `ordo-syntax` compiles the same file (`#[path]`) for the definition
-//! language, which may not depend on the egress kernel.
+//! One crate for one job (owner, 2026-12-24: "As long as we are sticking
+//! with SOLID"): is a pattern well-formed, and does a host name match it.
+//! The egress kernel and the definition language both depend on it, and it
+//! depends on nothing: no state, no I/O, only `std`. So it builds for the
+//! browser, and the egress kernel may hold it without reaching anything
+//! (`ordo-egress/tests/holds_nothing.rs`).
 
 use std::fmt;
 use std::net::IpAddr;

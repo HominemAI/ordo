@@ -174,7 +174,7 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 | Wall time | 60 s | 15 min | `function_timeout` |
 | Calls at once, per tenant | 10 | | `function_busy` (429) |
 | Calls at once, per server | 100 | | `function_busy` (429) |
-| Outbound calls per call | 50 | | the `fetch` rejects |
+| Outbound calls per call | 50 (`ORDO_FN_FETCHES`) | 500 (`ORDO_FN_FETCHES_CEILING`) | the `fetch` rejects |
 | Op calls per call | 50 | 500 | `ctx.op` rejects with `op_limit` |
 | Log per call | 64 KB | | the rest is dropped and marked |
 | Answer | 1 MB | | `function_error` |
@@ -584,7 +584,7 @@ the refusal (owner, 2026-12-24). The reasons are `host_not_allowed`,
 - **On the run.** One entry per host and reason: the host, the port when it
   is not 443, the reason word, a count, and the first and last time.
   `ordo fn log <run>` shows them under `blocked`. A run keeps at most as
-  many entries as its outbound-call limit (50); attempts past that are
+  many entries as its outbound-call limit (`ORDO_FN_FETCHES`, 50); attempts past that are
   counted as "more".
 - **In the security log.** Each entry also goes to the deployment's
   security stream as `egress-blocked`, about the tenant, with the function

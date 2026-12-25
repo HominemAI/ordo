@@ -1159,6 +1159,27 @@ fn renamed_body() -> String {
     next
 }
 
+/// [`renamed_body`] whose `myNotes` also reads a new field, `stars`: a
+/// version that widens what a share of `myNotes` would read, so the grant
+/// is refused by it and not carried across.
+fn widened_my_notes() -> String {
+    let before = renamed_body();
+    let next = before
+        .replace(
+            "  created: datetime\n  acl",
+            "  created: datetime\n  stars: int = 0\n  acl",
+        )
+        .replace(
+            "\n  notes[id, rev, title, body: text, tags, created]",
+            "\n  notes[id, rev, title, body: text, tags, created, stars]",
+        );
+    assert!(
+        next.contains("stars: int = 0") && next.contains("created, stars]"),
+        "the marker lines moved"
+    );
+    next
+}
+
 /// Ada's note `id` as the database holds it: `(body, text)`.
 async fn both_shapes(pool: &Pool, id: &str) -> (Option<String>, Option<String>) {
     let rows = pool
@@ -3319,9 +3340,10 @@ fn read_my_notes_window(d: &Deployment, space: &str, token: &str) -> (u16, Value
 
 /// Increment 11b part 2 (`plan-versions.md` §2.5, review V-53): **a grant
 /// a move killed stays killed after a revert.** Ada shares a note with Bo,
-/// and Bo's window reads it. Ada's tenant moves to a version that renames
-/// `notes.body` to `text`, so `myNotes` reads another field: at the switch
-/// the window is refused. Ada is moved back in the soak, and the pins agree
+/// and Bo's window reads it. Ada's tenant moves to a version whose
+/// `myNotes` reads 1 more field, `stars`: at the switch the window is
+/// refused. The same version renames `notes.body` to `text`, which alone
+/// kills nothing: a grant follows a rename (owner, 2026-12-24). Ada is moved back in the soak, and the pins agree
 /// again, but the window stays refused, naming both versions and the fix.
 /// A share Ada makes again reads.
 ///
@@ -3336,7 +3358,7 @@ async fn a_grant_a_move_killed_stays_killed_after_the_revert() {
     let note = create_note(&d, &ada, "Venue", "the old hall");
     let from = d.pin_of(&ada.space).await.expect("Ada is pinned");
     let control = Pool::connect(cfg(&d.db)).await.expect("the control pool");
-    let program = ordo_host::schema_apply::Program::compile(&renamed_body()).expect("compiles");
+    let program = ordo_host::schema_apply::Program::compile(&widened_my_notes()).expect("compiles");
     let to = run_all_at_once(
         &control,
         &ordo_exec::route::SinglePool::new(control.clone()),

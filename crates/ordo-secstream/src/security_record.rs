@@ -215,6 +215,7 @@ pub fn describe(kind: &EventKind) -> (Option<String>, String) {
         | EventKind::ConsoleKey { act, detail }
         | EventKind::Deploy { act, detail }
         | EventKind::Secret { act, detail } => (Some(act.clone()), detail.clone()),
+        EventKind::EgressBlocked { host, reason } => (None, format!("host={host} reason={reason}")),
         _ => (None, String::new()),
     }
 }

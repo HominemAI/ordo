@@ -78,6 +78,11 @@ pub struct CollapseKey {
     /// outbox and pushed out every tenant's evidence (security audit
     /// 2026-11-05, M1).
     pub failed: Option<String>,
+    /// `Some((host, reason))` for a window of a function's blocked
+    /// outbound calls ([`EventKind::EgressBlocked`]): the op is the
+    /// function, `about` the tenant. Host and reason are in the key, so
+    /// each pair is its own entry.
+    pub blocked: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,28 +173,45 @@ impl Collapser {
         at: Timestamp,
         correlation: CorrelationId,
     ) {
-        self.fold(key, Some(decision), at, correlation);
+        self.fold(key, Some(decision), (at, at, 1), correlation);
     }
 
     /// Fold one failed presentation into its window. `key.failed` names
     /// the reason; the cap and the window are the ones denials share.
     pub fn observe_failure(&mut self, key: CollapseKey, at: Timestamp, correlation: CorrelationId) {
         debug_assert!(key.failed.is_some(), "a failure window names its reason");
-        self.fold(key, None, at, correlation);
+        self.fold(key, None, (at, at, 1), correlation);
+    }
+
+    /// Fold `count` blocked outbound calls, seen from `first` to `last`,
+    /// into their window. A function run already collapsed its own
+    /// repeats; this folds runs into one another for as long as the
+    /// window is open. `key.blocked` names the host and the reason.
+    pub fn observe_blocked(
+        &mut self,
+        key: CollapseKey,
+        first: Timestamp,
+        last: Timestamp,
+        count: u64,
+        correlation: CorrelationId,
+    ) {
+        debug_assert!(key.blocked.is_some(), "a blocked window names its host");
+        self.fold(key, None, (first, last, count.max(1)), correlation);
     }
 
     fn fold(
         &mut self,
         key: CollapseKey,
         decision: Option<RecordedDecision>,
-        at: Timestamp,
+        (first, at, n): (Timestamp, Timestamp, u64),
         correlation: CorrelationId,
     ) {
-        self.window_start.entry(key.scope.clone()).or_insert(at);
+        self.window_start.entry(key.scope.clone()).or_insert(first);
         if let Some(w) = self.open.get_mut(&key) {
             w.decisions.extend(decision);
-            w.last_at = at;
-            w.count += 1;
+            w.first_at = w.first_at.min(first);
+            w.last_at = w.last_at.max(at);
+            w.count += n;
             // A bounded sample of distinct correlations: enough to reach the
             // requests behind a burst, never enough to grow with it.
             if w.correlations.len() < CORRELATION_SAMPLE && !w.correlations.contains(&correlation) {
@@ -199,7 +221,7 @@ impl Collapser {
         }
         if self.open_per_scope.get(&key.scope).copied().unwrap_or(0) >= self.cap {
             // The record degrades before it grows.
-            *self.suppressed.entry(key.scope).or_insert(0) += 1;
+            *self.suppressed.entry(key.scope).or_insert(0) += n;
             return;
         }
         *self.open_per_scope.entry(key.scope.clone()).or_insert(0) += 1;
@@ -209,9 +231,9 @@ impl Collapser {
             key,
             Window {
                 decisions: decision.into_iter().collect(),
-                first_at: at,
+                first_at: first,
                 last_at: at,
-                count: 1,
+                count: n,
                 correlations: vec![correlation],
                 seq,
             },
@@ -260,9 +282,10 @@ impl Collapser {
                     about: key.about,
                     subject: key.subject,
                     op: key.op,
-                    kind: match key.failed {
-                        Some(reason) => EventKind::AuthenticationFailed { reason },
-                        None => EventKind::Denied(w.decisions),
+                    kind: match (key.failed, key.blocked) {
+                        (Some(reason), _) => EventKind::AuthenticationFailed { reason },
+                        (None, Some((host, reason))) => EventKind::EgressBlocked { host, reason },
+                        (None, None) => EventKind::Denied(w.decisions),
                     },
                     first_at: w.first_at,
                     last_at: w.last_at,

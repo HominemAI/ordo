@@ -94,7 +94,10 @@ CREATE TABLE IF NOT EXISTS \"$fnruns\" ( \
   \"logs\" text NOT NULL \
 ); \
 CREATE INDEX IF NOT EXISTS \"$fnruns_space\" ON \"$fnruns\" (\"space\", \"seq\"); \
-CREATE INDEX IF NOT EXISTS \"$fnruns_started\" ON \"$fnruns\" (\"started_at\")";
+CREATE INDEX IF NOT EXISTS \"$fnruns_started\" ON \"$fnruns\" (\"started_at\"); \
+ALTER TABLE \"$fnruns\" \
+  ADD COLUMN IF NOT EXISTS \"blocked\" text NOT NULL DEFAULT '[]', \
+  ADD COLUMN IF NOT EXISTS \"blocked_more\" bigint NOT NULL DEFAULT 0";
 
 /// The largest code file `ordo apply` stores (§9).
 pub const MAX_CODE_BYTES: usize = 20 * 1024 * 1024;
@@ -461,7 +464,15 @@ pub struct FnSettings {
     pub blob_bytes: u64,
     /// `ORDO_FN_FETCH_BODY_BYTES`: the largest body one `fetch` sends.
     pub fetch_body_bytes: usize,
+    /// `ORDO_FN_LOG_BLOCKED`: whether a blocked outbound call also goes to
+    /// the security log. On by default. The run's own record keeps it
+    /// either way.
+    pub log_blocked: bool,
 }
+
+/// Whether a function's blocked outbound calls go to the security log:
+/// `on` (the default) or `off` (owner, 2026-12-24).
+pub const LOG_BLOCKED_ENV: &str = "ORDO_FN_LOG_BLOCKED";
 
 impl Default for FnSettings {
     fn default() -> Self {
@@ -469,6 +480,7 @@ impl Default for FnSettings {
             body_bytes: ordo_api::router::FN_BODY_LIMIT,
             blob_bytes: ordo_fn::DEFAULT_BLOB_BYTES,
             fetch_body_bytes: ordo_egress::DEFAULT_REQUEST_BODY_CAP,
+            log_blocked: true,
         }
     }
 }
@@ -511,10 +523,13 @@ impl FnSettings {
             1024,
             MAX_FETCH_BODY_BYTES,
         )?;
+        let log_blocked = ordo_env::switch_from(get(LOG_BLOCKED_ENV).as_deref(), d.log_blocked)
+            .map_err(|why| (LOG_BLOCKED_ENV, why))?;
         Ok(FnSettings {
             body_bytes: body as usize,
             blob_bytes: blob,
             fetch_body_bytes: fetch as usize,
+            log_blocked,
         })
     }
 
@@ -568,6 +583,22 @@ mod settings_tests {
         assert!(why.contains("number of bytes"), "{why}");
         let (var, _) = read(&[("ORDO_FN_BLOB_BYTES", "99999999999")]).unwrap_err();
         assert_eq!(var, "ORDO_FN_BLOB_BYTES");
+    }
+
+    /// Owner, 2026-12-24: blocked calls go to the security log, "on by
+    /// default", with a toggle.
+    #[test]
+    fn the_blocked_call_log_is_on_by_default_and_a_switch() {
+        assert!(read(&[]).unwrap().log_blocked);
+        assert!(
+            !read(&[(super::LOG_BLOCKED_ENV, "off")])
+                .unwrap()
+                .log_blocked
+        );
+        assert!(read(&[(super::LOG_BLOCKED_ENV, "on")]).unwrap().log_blocked);
+        let (var, why) = read(&[(super::LOG_BLOCKED_ENV, "maybe")]).unwrap_err();
+        assert_eq!(var, super::LOG_BLOCKED_ENV);
+        assert!(why.contains("on or off"), "{why}");
     }
 }
 
@@ -759,6 +790,9 @@ pub struct HostFunctions {
     /// The blob door's port, when the deployment stores files.
     blobs: Option<Arc<dyn BlobPort>>,
     settings: FnSettings,
+    /// The deployment's security log, where a blocked outbound call is
+    /// recorded when [`FnSettings::log_blocked`] is on.
+    stream: Option<Arc<ordo_secevent::Recorder>>,
     /// The tables of versions a backfill calls into (10b), by version.
     backfill_tables: std::sync::Mutex<HashMap<String, Arc<FnTable>>>,
 }
@@ -784,6 +818,7 @@ impl HostFunctions {
             scrub,
             blobs: None,
             settings: FnSettings::default(),
+            stream: None,
             backfill_tables: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -793,6 +828,50 @@ impl HostFunctions {
     pub fn with_blobs(mut self, port: Option<Arc<dyn BlobPort>>) -> HostFunctions {
         self.blobs = port;
         self
+    }
+
+    /// Record blocked outbound calls in `stream`, the deployment's security
+    /// log, as well as on the run (`ORDO_FN_LOG_BLOCKED`).
+    pub fn with_security_log(mut self, stream: Arc<ordo_secevent::Recorder>) -> HostFunctions {
+        self.stream = Some(stream);
+        self
+    }
+
+    /// Keep one finished call: its `$fnruns` row, and each blocked outbound
+    /// call in the security log when that is on. A failure to write the row
+    /// is reported in the log and never turns a finished call into a failed
+    /// one.
+    async fn keep_run(
+        &self,
+        entry: &FnEntry,
+        space: &str,
+        principal: &str,
+        started_at: u64,
+        run: &ordo_fn::FnRun,
+    ) {
+        if let Err(e) = record_run(&self.control, entry, space, principal, started_at, run).await {
+            eprintln!(
+                "ordo: $fnruns write failed for {}: {e}",
+                entry.decl.name.name
+            );
+        }
+        if !self.settings.log_blocked {
+            return;
+        }
+        let Some(stream) = &self.stream else {
+            return;
+        };
+        for b in &run.report.blocked {
+            stream.egress_blocked(ordo_secevent::BlockedEgress {
+                space: ordo_commandlog::SpaceId(space.to_string()),
+                function: entry.decl.name.name.clone(),
+                host: b.host.clone(),
+                reason: b.reason.clone(),
+                first: ordo_commandlog::Timestamp(b.first_ms / 1000),
+                last: ordo_commandlog::Timestamp(b.last_ms / 1000),
+                count: b.count,
+            });
+        }
     }
 
     /// The body and file caps (`ORDO_FN_BODY_BYTES`, `ORDO_FN_BLOB_BYTES`).
@@ -1098,21 +1177,8 @@ impl FunctionRunner for HostFunctions {
             // The run record is operational: a failure to write it is
             // reported in the log and never turns a finished call into a
             // failed one.
-            if let Err(e) = record_run(
-                &self.control,
-                &entry,
-                &call.space,
-                &principal,
-                started_at,
-                &run,
-            )
-            .await
-            {
-                eprintln!(
-                    "ordo: $fnruns write failed for {}: {e}",
-                    entry.decl.name.name
-                );
-            }
+            self.keep_run(&entry, &call.space, &principal, started_at, &run)
+                .await;
             run.outcome.map_err(exec_error)
         })
     }
@@ -1202,21 +1268,8 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 sealed_fields: chunk.sealed_fields,
             })
             .await;
-        if let Err(e) = record_run(
-            &self.control,
-            &entry,
-            &chunk.space,
-            "system:backfill",
-            started_at,
-            &run,
-        )
-        .await
-        {
-            eprintln!(
-                "ordo: $fnruns write failed for {}: {e}",
-                entry.decl.name.name
-            );
-        }
+        self.keep_run(&entry, &chunk.space, "system:backfill", started_at, &run)
+            .await;
         run.outcome.map_err(backfill_failure)
     }
 }
@@ -1310,11 +1363,28 @@ pub async fn record_run(
             .collect::<Vec<_>>(),
     )
     .unwrap_or_else(|_| "[]".into());
+    // Only the host and port of each blocked call, never its path.
+    let blocked = serde_json::to_string(
+        &r.blocked
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "host": b.host,
+                    "reason": b.reason,
+                    "count": b.count,
+                    "firstMs": b.first_ms,
+                    "lastMs": b.last_ms,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".into());
     pool.rows(&format!(
         "INSERT INTO \"$fnruns\" (\"function\", \"version\", \"space\", \"wake\", \"principal\", \
            \"started_at\", \"wall_ms\", \"cpu_ms\", \"peak_memory\", \"fetches\", \"hosts\", \
-           \"bytes_out\", \"bytes_in\", \"outcome\", \"message\", \"logs\") \
-         VALUES ({}, {}, {}, 'call', {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+           \"bytes_out\", \"bytes_in\", \"outcome\", \"message\", \"logs\", \"blocked\", \
+           \"blocked_more\") \
+         VALUES ({}, {}, {}, 'call', {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
         sql_lit(&entry.decl.name.name),
         sql_lit(&entry.version),
         sql_lit(space),
@@ -1332,6 +1402,8 @@ pub async fn record_run(
         sql_lit(run.class()),
         sql_lit(&message),
         sql_lit(&logs),
+        sql_lit(&blocked),
+        r.blocked_more,
     ))
     .await
     .map(|_| ())
@@ -1348,6 +1420,9 @@ pub struct RunRow {
     pub fetches: u64,
     pub hosts: String,
     pub logs: String,
+    /// The blocked outbound calls, as JSON: host, reason, count, first and
+    /// last time.
+    pub blocked: String,
 }
 
 /// Every run in `space`, oldest first.
@@ -1355,7 +1430,7 @@ pub async fn runs(pool: &Pool, space: &str) -> Result<Vec<RunRow>, PoolError> {
     let rows = pool
         .rows(&format!(
             "SELECT \"function\", \"version\", \"space\", \"principal\", \"outcome\", \
-               \"fetches\", \"hosts\", \"logs\" \
+               \"fetches\", \"hosts\", \"logs\", \"blocked\" \
              FROM \"$fnruns\" WHERE \"space\" = {} ORDER BY \"seq\"",
             sql_lit(space)
         ))
@@ -1373,6 +1448,7 @@ pub async fn runs(pool: &Pool, space: &str) -> Result<Vec<RunRow>, PoolError> {
                 fetches: cell(5).parse().unwrap_or(0),
                 hosts: cell(6),
                 logs: cell(7),
+                blocked: cell(8),
             }
         })
         .collect())

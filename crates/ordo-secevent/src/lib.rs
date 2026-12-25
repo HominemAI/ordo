@@ -151,10 +151,12 @@ pub use chain::{
 };
 pub use collapse::{CollapseKey, Collapser, DEFAULT_CAP, DEFAULT_WINDOW_SECS};
 pub use event::{
-    sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry, Subject,
-    SubjectKind, TokenFacts, DEPLOYMENT_KEY,
+    sanitize_host, sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry,
+    Subject, SubjectKind, TokenFacts, DEPLOYMENT_KEY,
 };
-pub use recorder::{relationship, route, Observation, Recorder, Relationship, Stamp};
+pub use recorder::{
+    relationship, route, BlockedEgress, Observation, Recorder, Relationship, Stamp,
+};
 pub use store::{
     check_prune, checkpoint, checkpoint_at, prune_to_checkpoint, security_signer_from_env,
     verifiable_from, InMemorySecurityStore, Retention, SecurityStore, StreamCheckpoint,

@@ -1959,6 +1959,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 3650"#,
     ),
     s(
+        "ORDO_FN_LOG_BLOCKED",
+        "The security stream and audit",
+        r#"on"#,
+        r#"on or off"#,
+    ),
+    s(
         "ORDO_MAIL_KIND",
         "Mail",
         r#"none (off)"#,

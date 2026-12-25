@@ -570,9 +570,33 @@ key, so a retry runs again.
 
 Each call writes one row to `$fnruns` in the deployment's database: the
 function, the version, the tenant, who called, the wall time, CPU, peak
-memory, the number of outbound calls and their hosts, bytes sent and
-received, the outcome class and the log. The input, the answer, request
-bodies and file bytes are never recorded. The log is scrubbed of live secret values.
+memory, the number of outbound calls and their hosts, the blocked calls,
+bytes sent and received, the outcome class and the log. The input, the
+answer, request bodies and file bytes are never recorded. The log is
+scrubbed of live secret values.
+
+### Blocked calls
+
+A call refused for where it goes is recorded, even when the code catches
+the refusal (owner, 2026-12-24). The reasons are `host_not_allowed`,
+`host_denied` and `secret_host_mismatch`.
+
+- **On the run.** One entry per host and reason: the host, the port when it
+  is not 443, the reason word, a count, and the first and last time.
+  `ordo fn log <run>` shows them under `blocked`. A run keeps at most as
+  many entries as its outbound-call limit (50); attempts past that are
+  counted as "more".
+- **In the security log.** Each entry also goes to the deployment's
+  security stream as `egress-blocked`, about the tenant, with the function
+  as the op. Entries for the same tenant, function, host and reason fold
+  into one while the stream's collapse window (60 s) is open on the
+  replica that ran them. A new entry starts after it closes.
+- **Never kept:** the URL's path or query (either may hold a secret), a
+  header, a body, a secret's value.
+- `ORDO_FN_LOG_BLOCKED=off` stops the security-log entries. The run's own
+  record keeps them either way. It is on by default.
+- Calls that went through are not in the security log. The run lists
+  their hosts.
 
 ## Calling ops
 
@@ -685,8 +709,9 @@ ordo fn log 412 --host <h> --space <s>
 - A name shows only that function's runs. `--limit` is 50 by default and
   500 at most.
 - `log <run>` shows one run: when, who, the outcome and its message, wall
-  time, CPU, peak memory, outbound calls and their hosts, then each log
-  line with its level.
+  time, CPU, peak memory, outbound calls and their hosts, the blocked
+  calls (host, reason word, count, first and last time; see
+  [Blocked calls](#blocked-calls)), then each log line with its level.
 
 ### What a log holds
 

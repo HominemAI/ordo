@@ -463,6 +463,15 @@ ledger and quotas. Question 9.
 - **One row per call** in the control database, `$fnruns`: function,
   version, tenant, wake-up, principal, start, wall, CPU, peak memory, egress
   count and hosts, bytes, outcome class.
+- **Blocked calls (owner, 2026-12-24).** *"when something is blocked it
+  should be logged. Possibly a toggle for this, but should be on by
+  default."* A call refused for where it goes (`host_not_allowed`,
+  `host_denied`, `secret_host_mismatch`) is kept on the run even when the
+  code caught it: one entry per host and reason, with a count and the first
+  and last time. It also goes to the deployment's security stream as
+  `egress-blocked`, folded across runs in the stream's per-replica collapse
+  window. `ORDO_FN_LOG_BLOCKED=off` stops the stream entries. Only the host
+  and port are kept, never a path or query.
 - **Not in the tenant's chain.** The chain holds the writes the function made,
   as itself or for the person. The run record is operational, like
   `$routineskips`.

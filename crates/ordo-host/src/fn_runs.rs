@@ -7,7 +7,9 @@
 //!   secret value (shown as `[secret]`) and the log is capped per call
 //!   ([`ordo_fn::Limits::log_bytes`], 64 KB by default, marked when cut).
 //!   Never the input, the answer or a body, unless the function logged them
-//!   itself.
+//!   itself. Each outbound call refused for where it went, caught or not,
+//!   is kept as its host and port, the reason word, a count and the first
+//!   and last time (owner, 2026-12-24).
 //! - **Who reads them.** The deployment owner, in the deployment's own
 //!   space: [`RUNS`] lists runs newest first, [`RUN`] answers one run with
 //!   its log. Both are reads, so `GET`. A tenant's own view of its runs is a
@@ -160,11 +162,13 @@ const LIST_FIELDS: [&str; 9] = [
     "outcome",
 ];
 
-const ONE_FIELDS: [&str; 9] = [
+const ONE_FIELDS: [&str; 11] = [
     "cpuMs",
     "peakMemory",
     "fetches",
     "hosts",
+    "blocked",
+    "blockedMore",
     "bytesOut",
     "bytesIn",
     "message",
@@ -243,7 +247,8 @@ pub struct FnRunOps {
 
 const COLUMNS: &str = "\"seq\", \"function\", \"version\", \"space\", \"wake\", \"principal\", \
     \"started_at\", \"wall_ms\", \"outcome\", \"logs\", \"cpu_ms\", \"peak_memory\", \
-    \"fetches\", \"hosts\", \"bytes_out\", \"bytes_in\", \"message\"";
+    \"fetches\", \"hosts\", \"bytes_out\", \"bytes_in\", \"message\", \"blocked\", \
+    \"blocked_more\"";
 
 /// One row of [`COLUMNS`] as the ops answer it. `full` adds the log and the
 /// measures [`RUN`] answers.
@@ -281,6 +286,12 @@ fn answer(r: &[Option<String>], full: bool) -> Value {
                 .filter(|h| !h.is_empty())
                 .collect::<Vec<_>>()),
         );
+        // Outbound calls refused for where they went, caught or not: one
+        // entry per host and reason, with a count and the first and last
+        // time (owner, 2026-12-24).
+        let blocked: Value = serde_json::from_str(&cell(17)).unwrap_or_else(|_| json!([]));
+        o.insert("blocked".into(), blocked);
+        o.insert("blockedMore".into(), json!(num(18)));
         o.insert("bytesOut".into(), json!(num(14)));
         o.insert("bytesIn".into(), json!(num(15)));
         o.insert("message".into(), json!(cell(16)));
@@ -317,6 +328,14 @@ impl FnRunOps {
             .table_exists("$fnruns")
             .await
             .map_err(crate::op_store_unavailable)?;
+        if exists {
+            // A table from before the blocked-call columns gains them here
+            // too, not only when functions load: a deployment whose program
+            // no longer declares one still reads its old runs.
+            crate::functions::ensure_tables(&self.control)
+                .await
+                .map_err(crate::op_store_unavailable)?;
+        }
         let rows = match op {
             RUNS => {
                 let limit = match whole(bound, "limit")? {
@@ -409,8 +428,25 @@ mod tests {
     fn a_listed_run_has_no_log_text_and_one_run_has_it_with_named_levels() {
         let logs = r#"[{"level":1,"text":"a"},{"level":3,"text":"b [secret]"}]"#;
         let r: Vec<Option<String>> = [
-            "7", "f", "v1", "acme", "call", "p", "100", "5", "ok", logs, "1", "2", "0", "", "0",
-            "0", "",
+            "7",
+            "f",
+            "v1",
+            "acme",
+            "call",
+            "p",
+            "100",
+            "5",
+            "ok",
+            logs,
+            "1",
+            "2",
+            "0",
+            "",
+            "0",
+            "0",
+            "",
+            r#"[{"host":"elsewhere.com","reason":"host_not_allowed","count":3}]"#,
+            "1",
         ]
         .iter()
         .map(|s| Some(s.to_string()))
@@ -424,5 +460,8 @@ mod tests {
             json!({"level": "error", "text": "b [secret]"})
         );
         assert_eq!(full["hosts"], json!([]));
+        assert_eq!(full["blocked"][0]["host"], "elsewhere.com");
+        assert_eq!(full["blocked"][0]["count"], 3);
+        assert_eq!(full["blockedMore"], 1);
     }
 }

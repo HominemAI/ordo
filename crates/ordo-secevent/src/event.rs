@@ -791,6 +791,18 @@ pub enum EventKind {
         act: String,
         detail: String,
     },
+    /// A backend function's outbound call refused for where it goes
+    /// (owner, 2026-12-24: "when something is blocked it should be
+    /// logged"), recorded even when the function's code caught it. `host`
+    /// is the host and a port other than 443, never a path or a query,
+    /// which may hold a secret. `reason` is the word the function was
+    /// given: `host_not_allowed`, `host_denied` or `secret_host_mismatch`.
+    /// The function is the entry's op and the tenant its `about`. Repeats
+    /// collapse as denials do.
+    EgressBlocked {
+        host: String,
+        reason: String,
+    },
 }
 
 impl EventKind {
@@ -799,10 +811,10 @@ impl EventKind {
         EventKind::Denied(BTreeSet::from([decision]))
     }
 
-    /// Only denials collapse. Everything else is a discrete act that
-    /// happened once and is recorded once.
+    /// Denials and blocked outbound calls collapse. Everything else is a
+    /// discrete act that happened once and is recorded once.
     pub fn collapses(&self) -> bool {
-        matches!(self, EventKind::Denied(_))
+        matches!(self, EventKind::Denied(_) | EventKind::EgressBlocked { .. })
     }
 
     pub fn label(&self) -> &'static str {
@@ -833,6 +845,7 @@ impl EventKind {
             EventKind::DeploymentBooted { .. } => "deployment-booted",
             EventKind::Deploy { .. } => "deploy",
             EventKind::Secret { .. } => "secret",
+            EventKind::EgressBlocked { .. } => "egress-blocked",
         }
     }
 
@@ -900,6 +913,25 @@ pub fn sanitize_op(raw: &str) -> String {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if ok {
         raw.to_string()
+    } else {
+        OP_UNPRINTABLE.to_string()
+    }
+}
+
+/// Longest host recorded verbatim: a DNS name, a port and its colon.
+pub const HOST_MAX_LEN: usize = 253 + 6;
+
+/// Admit a host a function tried to reach into the record, all or
+/// nothing as [`sanitize_op`] does: letters, digits, `.`, `-`, `:`, `[`,
+/// `]`, at most [`HOST_MAX_LEN`] bytes, or [`OP_UNPRINTABLE`].
+pub fn sanitize_host(raw: &str) -> String {
+    let ok = !raw.is_empty()
+        && raw.len() <= HOST_MAX_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    if ok {
+        raw.to_ascii_lowercase()
     } else {
         OP_UNPRINTABLE.to_string()
     }
@@ -1061,6 +1093,9 @@ impl StreamEntry {
             EventKind::DeploymentBooted { detail } => format!("deployment-booted {detail}"),
             EventKind::Deploy { act, detail } => format!("deploy {act} {detail}"),
             EventKind::Secret { act, detail } => format!("secret {act} {detail}"),
+            EventKind::EgressBlocked { host, reason } => {
+                format!("egress-blocked host={host} reason={reason}")
+            }
             EventKind::UpstreamClaim { act, detail } => {
                 format!("upstream-claim {act} {detail}")
             }

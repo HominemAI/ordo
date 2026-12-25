@@ -228,11 +228,78 @@ fn the_encoding_is_a_decoding() {
             Timestamp(25),
             cor(17),
         ),
+        StreamEntry::single(
+            Scope::Deployment,
+            Subject::platform("functions"),
+            "suggestTitle",
+            EventKind::EgressBlocked {
+                host: "elsewhere.com:8443".into(),
+                reason: "host_not_allowed".into(),
+            },
+            Timestamp(26),
+            cor(18),
+        ),
     ];
     for e in entries {
         let bytes = encode_entry(&e);
         assert_eq!(decode_entry(&bytes).expect("round trips"), e);
     }
+}
+
+/// Owner, 2026-12-24: repeated blocked attempts become one entry with a
+/// count, the first time and the last. Runs fold into one another while
+/// the window is open; each host and reason is its own entry.
+#[test]
+fn blocked_calls_from_several_runs_collapse_into_one_entry() {
+    let r = Recorder::new(Collapser::new(60, 8));
+    let run = |host: &str, reason: &str, first: u64, last: u64, count: u64| {
+        r.egress_blocked(crate::BlockedEgress {
+            space: SpaceId("acme".into()),
+            function: "suggestTitle".into(),
+            host: host.into(),
+            reason: reason.into(),
+            first: Timestamp(first),
+            last: Timestamp(last),
+            count,
+        })
+    };
+    run("elsewhere.com", "host_not_allowed", 1_000, 1_002, 3);
+    run("elsewhere.com", "host_not_allowed", 1_010, 1_010, 1);
+    run("elsewhere.com", "host_denied", 1_011, 1_011, 1);
+    run("bad host\n", "host_not_allowed", 1_012, 1_012, 1);
+    assert!(
+        r.drain_ready(Timestamp(1_030)).is_empty(),
+        "the window is open"
+    );
+    let out = r.drain_ready(Timestamp(1_060));
+    assert_eq!(out.len(), 3, "{out:?}");
+    let e = &out[0];
+    assert_eq!(e.scope, Scope::Deployment);
+    assert_eq!(e.about, Some(SpaceId("acme".into())));
+    assert_eq!(e.op, "suggestTitle");
+    assert_eq!(
+        e.kind,
+        EventKind::EgressBlocked {
+            host: "elsewhere.com".into(),
+            reason: "host_not_allowed".into()
+        }
+    );
+    assert_eq!(
+        (e.count, e.first_at, e.last_at),
+        (4, Timestamp(1_000), Timestamp(1_010))
+    );
+    assert!(e
+        .render()
+        .contains("egress-blocked host=elsewhere.com reason=host_not_allowed"));
+    assert_eq!(out[1].count, 1);
+    assert!(
+        matches!(&out[2].kind, EventKind::EgressBlocked { host, .. } if host == "<unprintable>")
+    );
+    // A new attempt after the window closed starts a new entry.
+    run("elsewhere.com", "host_not_allowed", 1_100, 1_100, 1);
+    let next = r.drain_all(Timestamp(1_101));
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].count, 1);
 }
 
 /// The two markers are two markers.
@@ -893,6 +960,7 @@ fn a_window_collapses_by_space_principal_op_and_hashes_once() {
         subject: Subject::member(who),
         op: op.into(),
         failed: None,
+        blocked: None,
     };
     for n in 0..40u32 {
         c.observe(
@@ -969,6 +1037,7 @@ fn the_cap_degrades_the_record_instead_of_growing_it() {
                 subject: Subject::member(&format!("usr_{n}")),
                 op: "openTasks".into(),
                 failed: None,
+                blocked: None,
             },
             RecordedDecision::NoMembership,
             Timestamp(1_000),
@@ -1577,6 +1646,7 @@ fn the_window_cap_counts_per_scope_and_not_per_target() {
                 subject: Subject::Unverified,
                 op: "openTasks".into(),
                 failed: None,
+                blocked: None,
             },
             RecordedDecision::TokenUnverifiable,
             Timestamp(1_000),

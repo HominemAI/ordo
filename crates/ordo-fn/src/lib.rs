@@ -241,6 +241,14 @@ pub struct RunReport {
     pub peak_memory: usize,
     pub fetches: u32,
     pub hosts: Vec<String>,
+    /// Outbound calls refused for where they go, kept even when the code
+    /// caught the refusal (owner, 2026-12-24). One entry per host and
+    /// reason, with a count and the first and last time. At most
+    /// [`Limits::max_fetches`] entries; [`RunReport::blocked_more`] counts
+    /// the attempts past that.
+    pub blocked: Vec<BlockedCall>,
+    /// Blocked attempts at a host and reason past the entry cap.
+    pub blocked_more: u64,
     pub bytes_out: u64,
     pub bytes_in: u64,
     /// Files read through `ctx.blob`, and their bytes.
@@ -250,6 +258,23 @@ pub struct RunReport {
     pub op_calls: u32,
     pub logs: Vec<LogLine>,
     pub logs_truncated: bool,
+}
+
+/// Repeated blocked attempts at one host for one reason, collapsed.
+///
+/// Only the host, and the port when it is not 443: a URL's path and query
+/// may hold a secret, so they are never kept. Never a header or a body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedCall {
+    /// `api.example.com`, or `api.example.com:8443`.
+    pub host: String,
+    /// The reason word the function was given: `host_not_allowed`,
+    /// `host_denied` or `secret_host_mismatch`.
+    pub reason: String,
+    pub count: u64,
+    /// Unix milliseconds.
+    pub first_ms: u64,
+    pub last_ms: u64,
 }
 
 /// A finished call.
@@ -573,6 +598,8 @@ impl FnHost {
         report.peak_memory = guest.limiter.peak;
         report.fetches = guest.fetches;
         report.hosts = guest.hosts;
+        report.blocked = guest.blocked;
+        report.blocked_more = guest.blocked_more;
         report.bytes_out = guest.bytes_out;
         report.bytes_in = guest.bytes_in;
         report.blob_reads = guest.blob_reads;
@@ -777,6 +804,8 @@ struct Guest {
     max_fetches: u32,
     fetches: u32,
     hosts: Vec<String>,
+    blocked: Vec<BlockedCall>,
+    blocked_more: u64,
     bytes_out: u64,
     bytes_in: u64,
     reply: Vec<u8>,
@@ -827,6 +856,8 @@ impl Guest {
             max_fetches: 0,
             fetches: 0,
             hosts: Vec::new(),
+            blocked: Vec::new(),
+            blocked_more: 0,
             bytes_out: 0,
             bytes_in: 0,
             reply: Vec::new(),
@@ -1170,6 +1201,7 @@ async fn guest_fetch(g: &mut Guest, raw: &[u8], body: Vec<u8>) -> Result<Vec<u8>
         )
     })?;
     if !g.allow.permits(&host) {
+        note_blocked(g, &req.url, &host, "host_not_allowed");
         return Err(Refused::new(
             "host_not_allowed",
             format!("{host} is not in this function's egress list"),
@@ -1212,11 +1244,12 @@ async fn guest_fetch(g: &mut Guest, raw: &[u8], body: Vec<u8>) -> Result<Vec<u8>
         .ok_or_else(|| Refused::new("host_not_allowed", "no egress while booting"))?;
     g.fetches += 1;
     if !g.hosts.contains(&host) {
-        g.hosts.push(host);
+        g.hosts.push(host.clone());
     }
     g.bytes_out += body.len() as u64;
     let space = g.space.clone();
-    let resp = fetch
+    let url = req.url.clone();
+    let resp = match fetch
         .fetch(
             &space,
             FnFetchRequest {
@@ -1229,7 +1262,17 @@ async fn guest_fetch(g: &mut Guest, raw: &[u8], body: Vec<u8>) -> Result<Vec<u8>
             },
         )
         .await
-        .map_err(|e| Refused::new(e.kind(), e.to_string()))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // The kernel's own refusals for where a call goes: the
+            // deployment's list, the deny list, a secret's hosts.
+            if e.is_blocked() {
+                note_blocked(g, &url, &host, e.kind());
+            }
+            return Err(Refused::new(e.kind(), e.to_string()));
+        }
+    };
     g.bytes_in += resp.body.len() as u64;
     Ok(serde_json::json!({
         "status": resp.status,
@@ -1238,6 +1281,49 @@ async fn guest_fetch(g: &mut Guest, raw: &[u8], body: Vec<u8>) -> Result<Vec<u8>
     })
     .to_string()
     .into_bytes())
+}
+
+/// Keep one blocked attempt on the run's record: the host, the port when
+/// it is not 443, and the reason. Repeats at the same host for the same
+/// reason fold into one entry with a count and the first and last time.
+/// Never the path, the query, a header or the body.
+fn note_blocked(g: &mut Guest, url: &str, host: &str, reason: &str) {
+    let dest = match ordo_egress::HttpsUrl::parse(url) {
+        Ok(u) if u.port() != ordo_egress::dest::HTTPS_PORT => {
+            if u.host().contains(':') {
+                format!("[{}]:{}", u.host(), u.port())
+            } else {
+                format!("{}:{}", u.host(), u.port())
+            }
+        }
+        _ => host.to_owned(),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Some(b) = g
+        .blocked
+        .iter_mut()
+        .find(|b| b.host == dest && b.reason == reason)
+    {
+        b.count += 1;
+        b.last_ms = now;
+        return;
+    }
+    // One entry per host and reason, at most the call's outbound-call
+    // limit of them; past it the attempts are only counted.
+    if g.blocked.len() >= g.max_fetches as usize {
+        g.blocked_more += 1;
+        return;
+    }
+    g.blocked.push(BlockedCall {
+        host: dest,
+        reason: reason.to_owned(),
+        count: 1,
+        first_ms: now,
+        last_ms: now,
+    });
 }
 
 /// The wire shape of a guest `ctx.blob` request, as the prelude writes it.

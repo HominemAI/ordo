@@ -498,6 +498,8 @@ async fn assemble_program(
     }
     let download = own_download(&wired, &cfg.delegable);
     let function_parts = prepare_functions(&boot, &secrets, &blobs)?;
+    // A function's blocked outbound calls go to the one security log.
+    let functions_stream = access.recorder.clone();
     Ok(Runtime {
         mail: cfg.mail.clone(),
         custody_label: custody_choice.label(),
@@ -548,7 +550,12 @@ async fn assemble_program(
         usage_rollup,
         catchup,
         node_status,
-        functions: build_functions(function_parts, &spaces, &apply_for_backfills),
+        functions: build_functions(
+            function_parts,
+            &spaces,
+            &apply_for_backfills,
+            functions_stream,
+        ),
         spaces,
         quotas,
         secrets,
@@ -3172,9 +3179,10 @@ fn prepare_functions(
         ordo_egress::DenyList::from_vars(&env)
             .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     };
-    // `ORDO_FN_BODY_BYTES`, `ORDO_FN_BLOB_BYTES` and
-    // `ORDO_FN_FETCH_BODY_BYTES`: a call's body, the bytes one call may read
-    // through `ctx.blob`, and the body one `fetch` may send.
+    // `ORDO_FN_BODY_BYTES`, `ORDO_FN_BLOB_BYTES`,
+    // `ORDO_FN_FETCH_BODY_BYTES` and `ORDO_FN_LOG_BLOCKED`: a call's body,
+    // the bytes one call may read through `ctx.blob`, the body one `fetch`
+    // may send, and whether a blocked outbound call goes to the security log.
     let functions_settings = {
         let env = |k: &str| std::env::var(k).ok();
         crate::functions::FnSettings::from_vars(&env)
@@ -3208,6 +3216,7 @@ fn build_functions(
     parts: FunctionParts,
     spaces: &Arc<crate::spaces::Spaces>,
     apply_for_backfills: &Option<Arc<crate::apply_op::DeploymentOps>>,
+    stream: Arc<ordo_secevent::Recorder>,
 ) -> Arc<crate::functions::HostFunctions> {
     let FunctionParts {
         pool_for_functions,
@@ -3238,6 +3247,7 @@ fn build_functions(
         )
         .with_blobs(functions_blobs)
         .with_settings(functions_settings)
+        .with_security_log(stream)
         .with_versions(functions_versions),
     );
     if let Some(apply) = &apply_for_backfills {

@@ -33,12 +33,29 @@ fn a_secret_sits_beside_the_other_declarations() {
     assert_eq!(p.entities.len(), 1);
 }
 
+/// Owner, 2026-12-24: a secret may be bound to a wildcard host, in the
+/// same forms as `egress`.
 #[test]
-fn only_exact_host_names_are_accepted() {
+fn a_secret_may_be_bound_to_a_wildcard() {
+    let p = parse_program(
+        "secret k for *.example.com, api.other.com\n\
+         secret wide for *\n\
+         secret q for \"*.my-model.example.com\"\n",
+    )
+    .expect("parses");
+    assert_eq!(p.secrets[0].hosts, ["*.example.com", "api.other.com"]);
+    assert_eq!(p.secrets[1].hosts, ["*"]);
+    assert_eq!(p.secrets[2].hosts, ["*.my-model.example.com"]);
+}
+
+#[test]
+fn only_hosts_and_the_two_wildcard_forms_are_accepted() {
     for (src, says) in [
         ("secret k for https://api.example.com", "is a URL"),
         ("secret k for api.example.com/v1", "is a URL"),
-        ("secret k for *.example.com", "wildcard"),
+        ("secret k for api.*.com", "*.example.com"),
+        ("secret k for *example.com", "*.example.com"),
+        ("secret k for foo*", "`*` for any host"),
         ("secret k for api.example.com:8443", "port"),
         ("secret k for localhost", "not a host name"),
         ("secret k for -bad.example.com", "not a host name"),

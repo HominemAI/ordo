@@ -1,6 +1,6 @@
 use super::assessed::Assessed;
 use super::choices::{Choices, FillMapping};
-use super::fail::SchemaFail;
+use super::fail::{store_in, SchemaFail};
 use super::statement::Refused;
 use super::steps::BackfillStep;
 use ordo_exec::Pool;
@@ -522,7 +522,7 @@ pub async fn restore_kept_indexes(
             }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(SchemaFail::store_in(
+                return Err(store_in(
                     &format!("the kept index of `{entity}.{field}`"),
                     e,
                 ));

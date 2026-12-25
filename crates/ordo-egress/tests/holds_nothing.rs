@@ -50,11 +50,43 @@ fn dependency_names(kind: &str) -> Vec<String> {
     out
 }
 
+/// The one ordo crate egress may hold (owner, 2026-12-24): the host
+/// matcher it shares with the definition language. It holds no state, does
+/// no I/O and reaches nothing; [`the_allowed_crate_depends_on_nothing`]
+/// keeps it that way.
+const ALLOWED: &str = "ordo-hostpattern";
+
+#[test]
+fn the_allowed_crate_depends_on_nothing() {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ordo-hostpattern/Cargo.toml");
+    let src = std::fs::read_to_string(p).expect("the host matcher's manifest");
+    let mut inside = false;
+    let mut deps = Vec::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            inside = t == "[dependencies]";
+            continue;
+        }
+        if inside && !t.is_empty() && !t.starts_with('#') {
+            deps.push(t.to_string());
+        }
+    }
+    assert!(
+        deps.is_empty(),
+        "`{ALLOWED}` is allowed in egress because it reaches nothing. It now \
+         depends on {deps:?}; move that code elsewhere or argue the pin again"
+    );
+}
+
 #[test]
 fn the_egress_crate_depends_on_no_ordo_crate() {
     let deps = dependency_names("[dependencies]");
     assert!(!deps.is_empty(), "the parser found no dependencies at all");
-    let ordo: Vec<&String> = deps.iter().filter(|d| d.starts_with("ordo-")).collect();
+    let ordo: Vec<&String> = deps
+        .iter()
+        .filter(|d| d.starts_with("ordo-") && d.as_str() != ALLOWED)
+        .collect();
     assert!(
         ordo.is_empty(),
         "pin 5 says egress holds nothing. These dependencies give it \
@@ -97,6 +129,8 @@ fn the_dependency_set_is_the_one_that_was_argued_for() {
         vec![
             "async-trait",
             "hmac",
+            // The host matcher, the one ordo crate allowed (see above).
+            "ordo-hostpattern",
             "rustls",
             "rustls-pki-types",
             // SHA-1 for `FnFetch::mac`: some webhook senders still sign with it.

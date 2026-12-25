@@ -277,7 +277,11 @@ impl Held {
 
     /// The rows that break it, `space/id`, at most `limit`: what a close
     /// names when the constraint would not land.
-    pub async fn breaking(&self, pool: &Pool, limit: usize) -> Result<Vec<String>, String> {
+    pub async fn breaking(
+        &self,
+        pool: &Pool,
+        limit: usize,
+    ) -> Result<Vec<String>, ordo_fault::StoreFault> {
         let t = ordo_schema::ddl::q(&self.entity);
         let sql = match &self.kind {
             // One pass: the rows of each duplicated key, in a space.
@@ -313,7 +317,7 @@ impl Held {
                  ORDER BY \"$space\", \"id\" LIMIT {limit}"
             ),
         };
-        let rows = pool.rows(&sql).await.map_err(|e| e.to_string())?;
+        let rows = pool.rows(&sql).await.map_err(ordo_exec::store_fault)?;
         Ok(rows
             .into_iter()
             .map(|r| {

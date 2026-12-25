@@ -353,3 +353,34 @@ async fn an_unclaimed_guest_is_swept_after_its_ttl() {
         vec!["usr_guest_claimed".to_string(), "usr_person".to_string()]
     );
 }
+
+/// A full pool is the database's busy answer, and the sweep keeps it as
+/// one (rule 9): its error is busy by type, not a sentence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_in_the_sweep_is_busy() {
+    drop(prepared("ordo_registrations_busy").await);
+    let pool = Pool::connect(PoolConfig {
+        db: "ordo_registrations_busy".to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let single = SinglePool::new(pool.clone());
+    let held = pool.begin().await.expect("the one connection");
+    for e in [
+        sweep(&pool, &single, TTL, NOW, None)
+            .await
+            .expect_err("no connection to sweep on"),
+        sweep_guests(&pool, &single, TTL, NOW, None)
+            .await
+            .expect_err("no connection to sweep guests on"),
+    ] {
+        assert!(e.is_busy(), "{e}");
+    }
+    drop(held);
+    sweep(&pool, &single, TTL, NOW, None)
+        .await
+        .expect("a pass once the connection is back");
+}

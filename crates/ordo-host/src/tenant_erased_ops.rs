@@ -40,7 +40,7 @@ impl Worker for DeletedFinisher {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let done = self.finisher.sweep(ctx.now()).await.map_err(WorkerError)?;
+            let done = self.finisher.sweep(ctx.now()).await?;
             Ok(if done == 0 {
                 Progress::idle()
             } else {

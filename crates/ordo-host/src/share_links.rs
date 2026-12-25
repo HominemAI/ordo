@@ -832,9 +832,14 @@ impl ShareLinks {
                 .await
             {
                 Ok(()) => written.push(row.clone()),
-                Err(why) => {
+                Err(e) => {
                     undo_seat(written).await;
-                    self.note_refusal(space, caller, &why, now);
+                    self.note_refusal(space, caller, &e.to_string(), now);
+                    // A busy database refuses nothing: asking again may
+                    // write the row.
+                    if e.code == ordo_api::ErrorCode::ServerBusy {
+                        return Err(e);
+                    }
                     return Err(refused(
                         "share_row_refused: you may not open one of those rows to a link",
                     ));

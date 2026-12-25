@@ -1501,6 +1501,7 @@ dependencies = [
  "async-trait",
  "hmac 0.12.1",
  "ordo-egress",
+ "ordo-hostpattern",
  "rustls",
  "rustls-pki-types",
  "sha1",
@@ -1647,6 +1648,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordo-hostpattern"
+version = "0.5.1"
+
+[[package]]
 name = "ordo-identity"
 version = "0.5.1"
 dependencies = [
@@ -1732,6 +1737,7 @@ dependencies = [
  "ordo-env",
  "ordo-evolution",
  "ordo-exec",
+ "ordo-fault",
  "ordo-identity",
  "ordo-plan",
  "ordo-schema",
@@ -1886,6 +1892,7 @@ dependencies = [
 name = "ordo-syntax"
 version = "0.5.1"
 dependencies = [
+ "ordo-hostpattern",
  "serde_json",
  "unicode-normalization",
 ]

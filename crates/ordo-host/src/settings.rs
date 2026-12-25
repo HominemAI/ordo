@@ -1720,6 +1720,18 @@ pub static REGISTRY: &[Setting] = &[
         r#"an absolute path, or off"#,
     ),
     s(
+        "ORDO_FN_FETCHES",
+        "Storage and blobs",
+        r#"50"#,
+        r#"1 to ORDO_FN_FETCHES_CEILING"#,
+    ),
+    s(
+        "ORDO_FN_FETCHES_CEILING",
+        "Storage and blobs",
+        r#"500"#,
+        r#"1 to 10000"#,
+    ),
+    s(
         "ORDO_FN_BLOB_BYTES",
         "Storage and blobs",
         r#"20971520 (20 MiB)"#,
@@ -1803,6 +1815,12 @@ pub static REGISTRY: &[Setting] = &[
         "The security stream and audit",
         r#"90 days"#,
         r#""#,
+    ),
+    s(
+        "ORDO_SECLOG_COLLAPSE_SECS",
+        "The security stream and audit",
+        r#"60 s"#,
+        r#"10 to 3600"#,
     ),
     s(
         "ORDO_WORKER_PRUNE",
@@ -1957,6 +1975,12 @@ pub static REGISTRY: &[Setting] = &[
         "Workers and periods",
         r#"14"#,
         r#"1 to 3650"#,
+    ),
+    s(
+        "ORDO_FN_LOG_BLOCKED",
+        "The security stream and audit",
+        r#"on"#,
+        r#"on or off"#,
     ),
     s(
         "ORDO_MAIL_KIND",

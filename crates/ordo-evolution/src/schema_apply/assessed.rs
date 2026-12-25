@@ -25,7 +25,9 @@ pub struct Assessed {
     pub refused: Vec<String>,
     /// §5 D3: the serving artifact's ops that still name what this drops.
     pub readers: Vec<String>,
-    pub probe: Option<Result<Probe, String>>,
+    /// The probe's answer. A database that could not be asked keeps its
+    /// fault whole, so a busy pool stays busy in the plan (AGENTS.md rule 9).
+    pub probe: Option<Result<Probe, ordo_fault::StoreFault>>,
     /// Class B's freeze-estimate inputs: the entity's extent and the
     /// measured scan rate.
     pub extent: Option<(migrate::Extent, Option<f64>)>,

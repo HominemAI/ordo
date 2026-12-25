@@ -33,14 +33,48 @@ function suggestTitle in notes {
 | `call($p: type, ...) -> json` | Called from the page. The parameters are typed and checked at the door like an op's. A `blob` parameter takes a file (see [Reading a file](#reading-a-file)). It answers JSON. |
 | `by member` | Who may call it: a signed-in member of the tenant. The default. |
 | `code "fn/x.js"` | The bundled ES module, relative to the program's directory. `.js` or `.mjs`, at most 20 MB. |
-| `egress host, ...` | The hosts it may reach. Any other host is refused before DNS. A name with a hyphen goes in quotes: `"my-model.example.com"`. |
-| `secrets name, ...` | The secrets it may use, by name. Each must be a declared `secret`. A secret bound to hosts must be bound to at least one of its `egress` hosts; `ordo check` refuses it otherwise, naming both lists. A signing key (`secret hookKey`, no host) needs no `egress`. |
+| `egress host, ...` | The hosts it may reach: exact names, `*.example.com` or `*` (see [Wildcards](#wildcards)). Any other host is refused before DNS. With no `egress` line it reaches no host. A name with a hyphen goes in quotes: `"my-model.example.com"`. |
+| `secrets name, ...` | The secrets it may use, by name. Each must be a declared `secret`. A secret bound to hosts must share at least one host with the function's `egress` list; `ordo check` refuses it otherwise, naming both lists. A signing key (`secret hookKey`, no host) needs no `egress`. |
 | `uses op, ...` | Optional. The program's ops it may call with `ctx.op`, as the person calling (see [Calling ops](#calling-ops)). Each must be an `op` the program declares, or one `acl` derives. Without it the function reaches no op. |
 | `limit wall 30s, cpu 2s, memory 64 mb` | Optional. Unset limits take the defaults below. Write a size with a space: `64 mb`. |
 | `nopause` | Optional. It keeps answering while the tenant is paused. |
 
 `ordo check` compiles the block and lists it under `FUNCTIONS`. A function
 may not share a name with an op or a routine.
+
+### Wildcards
+
+An `egress` host may be a pattern (owner, 2026-12-24). Endpoints change,
+and one party usually owns a whole domain.
+
+```ordo
+function sync in notes {
+  call() -> json
+  code "fn/sync.js"
+  egress *.example.com, api.other.com
+}
+```
+
+| Written | Reaches | Does not reach |
+|---|---|---|
+| `api.example.com` | that name only | any other name |
+| `*.example.com` | `a.example.com`, `a.b.example.com`, at any depth | `example.com` itself, an IP address |
+| `*` | any host, an IP address included | nothing |
+
+- List `example.com` beside `*.example.com` to reach both.
+- A `*` is a whole leading label or the whole entry. `api.*.com`,
+  `*example.com` and `foo*` are refused, and the refusal names the
+  accepted forms.
+- Case does not matter. A trailing dot (`api.example.com.`) is the same
+  name.
+- A pattern widens only the names. Every other rule holds under `*` too:
+  `https` only, the address is resolved and pinned, an address inside the
+  deployment is refused (`host_denied`), and a redirect is never followed.
+  Only the deployment owner's `ORDO_EGRESS_PRIVATE_HOSTS` opens a private
+  address.
+- `ordo check` lists each host as written, so a `*` is plain to see.
+- No `egress` line still reaches nothing. Widening it is the app
+  developer's choice.
 
 ### The code
 
@@ -140,7 +174,7 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 | Wall time | 60 s | 15 min | `function_timeout` |
 | Calls at once, per tenant | 10 | | `function_busy` (429) |
 | Calls at once, per server | 100 | | `function_busy` (429) |
-| Outbound calls per call | 50 | | the `fetch` rejects |
+| Outbound calls per call | 50 (`ORDO_FN_FETCHES`) | 500 (`ORDO_FN_FETCHES_CEILING`) | the `fetch` rejects |
 | Op calls per call | 50 | 500 | `ctx.op` rejects with `op_limit` |
 | Log per call | 64 KB | | the rest is dropped and marked |
 | Answer | 1 MB | | `function_error` |
@@ -252,8 +286,16 @@ secret mistralKey for api.mistral.ai, eu.mistral.ai
 
 - The name is how a function asks for it.
 - The hosts are the only places the value is ever sent.
-- A host is an exact name. A URL, a port or a wildcard is refused
+- A host is an exact name, `*.example.com` or `*`, as on an `egress`
+  line ([Wildcards](#wildcards)). A URL, a port or any other `*` is refused
   (`invalid_secret_host`).
+- The value is sent only to a host that matches both the secret's hosts
+  and the calling function's `egress` list. `secret k for *` sends it to
+  any host the function may call. `ordo secret ls` shows the hosts as
+  written.
+- The two lists must share a host: some name must match an entry of each.
+  `*.example.com` and `api.example.com` share one. `*.example.com` and
+  `example.com` do not. `ordo check` refuses lists that share none.
 - A host whose first label starts with a digit is written in quotes:
   `secret k for "1password.example"`.
 - One line per name. A second line for the same name is `duplicate_secret`.
@@ -369,12 +411,12 @@ Every refusal comes back with one reason word:
 
 | Word | Meaning | What to do |
 |---|---|---|
-| `host_not_allowed` | the host is not on the function's `egress` list | add it to the function |
+| `host_not_allowed` | the host matches no entry of the function's `egress` list (`*.example.com` does not match `example.com`) | add it, or a pattern for it, to the function |
 | `host_denied` | the host resolves inside the deployment | use a public host |
 | `secret_not_listed` | the function does not list the secret | add it to the function's `secrets` |
 | `secret_unknown` | the program declares no such secret | add a `secret` line |
 | `secret_not_set` | no value is set in this deployment | `ordo secret set <name>` |
-| `secret_host_mismatch` | the secret is not bound to this host | bind the host, or call the bound one |
+| `secret_host_mismatch` | the host matches none of the secret's hosts | bind the host or a pattern for it, or call a bound one |
 | `body_too_large` | a request or response body is over its limit | send or ask for less |
 | `timed_out` | the request took longer than its time | try again |
 
@@ -528,9 +570,34 @@ key, so a retry runs again.
 
 Each call writes one row to `$fnruns` in the deployment's database: the
 function, the version, the tenant, who called, the wall time, CPU, peak
-memory, the number of outbound calls and their hosts, bytes sent and
-received, the outcome class and the log. The input, the answer, request
-bodies and file bytes are never recorded. The log is scrubbed of live secret values.
+memory, the number of outbound calls and their hosts, the blocked calls,
+bytes sent and received, the outcome class and the log. The input, the
+answer, request bodies and file bytes are never recorded. The log is
+scrubbed of live secret values.
+
+### Blocked calls
+
+A call refused for where it goes is recorded, even when the code catches
+the refusal (owner, 2026-12-24). The reasons are `host_not_allowed`,
+`host_denied` and `secret_host_mismatch`.
+
+- **On the run.** One entry per host and reason: the host, the port when it
+  is not 443, the reason word, a count, and the first and last time.
+  `ordo fn log <run>` shows them under `blocked`. A run keeps at most as
+  many entries as its outbound-call limit (`ORDO_FN_FETCHES`, 50); attempts past that are
+  counted as "more".
+- **In the security log.** Each entry also goes to the deployment's
+  security stream as `egress-blocked`, about the tenant, with the function
+  as the op. Entries for the same tenant, function, host and reason fold
+  into one while the stream's collapse window (`ORDO_SECLOG_COLLAPSE_SECS`,
+  60 s by default) is open on the
+  replica that ran them. A new entry starts after it closes.
+- **Never kept:** the URL's path or query (either may hold a secret), a
+  header, a body, a secret's value.
+- `ORDO_FN_LOG_BLOCKED=off` stops the security-log entries. The run's own
+  record keeps them either way. It is on by default.
+- Calls that went through are not in the security log. The run lists
+  their hosts.
 
 ## Calling ops
 
@@ -643,8 +710,9 @@ ordo fn log 412 --host <h> --space <s>
 - A name shows only that function's runs. `--limit` is 50 by default and
   500 at most.
 - `log <run>` shows one run: when, who, the outcome and its message, wall
-  time, CPU, peak memory, outbound calls and their hosts, then each log
-  line with its level.
+  time, CPU, peak memory, outbound calls and their hosts, the blocked
+  calls (host, reason word, count, first and last time; see
+  [Blocked calls](#blocked-calls)), then each log line with its level.
 
 ### What a log holds
 

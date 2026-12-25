@@ -94,12 +94,12 @@ impl ExecutorAcl {
         entity_param: (&str, &str),
         extra: &[(&str, &str)],
         caller: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ordo_api::ExecError> {
         let spec = self.registry.get(op).ok_or_else(|| {
-            format!(
+            ordo_api::ExecError::internal(format!(
                 "this program has no `{op}`: `{}` is not an acl entity",
                 entity_param.0
-            )
+            ))
         })?;
         // The back-reference parameter is the one that is neither `member`
         // nor `level`: `board` for `boards`, whatever the derivation named it.
@@ -108,7 +108,7 @@ impl ExecutorAcl {
             .iter()
             .map(|p| p.name.as_str())
             .find(|n| *n != "member" && *n != "level")
-            .ok_or_else(|| format!("`{op}` names no row parameter"))?
+            .ok_or_else(|| ordo_api::ExecError::internal(format!("`{op}` names no row parameter")))?
             .to_string();
         let mut m = serde_json::Map::new();
         m.insert(back, serde_json::Value::String(entity_param.1.to_string()));
@@ -126,7 +126,6 @@ impl ExecutorAcl {
             .execute(&spec, space, BoundParams(m), None, None, None)
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 }
 
@@ -139,7 +138,7 @@ impl AclRunner for ExecutorAcl {
         member: &'a str,
         level: &'a str,
         caller: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), ordo_api::ExecError>> {
         Box::pin(async move {
             self.run(
                 space,
@@ -159,7 +158,7 @@ impl AclRunner for ExecutorAcl {
         row: &'a str,
         member: &'a str,
         caller: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), ordo_api::ExecError>> {
         Box::pin(async move {
             self.run(
                 space,
@@ -409,7 +408,10 @@ impl ShareOps {
             match self.acl_row_exists(&pool, &space, row, &seat).await {
                 Ok(true) => continue,
                 Ok(false) => {}
-                Err(why) => {
+                // A busy database refuses nothing: asking again may answer.
+                Err(e) if e.is_busy() => return Err(unavailable(e)),
+                Err(e) => {
+                    let why = format!("`{}` has no acl table here ({e})", row.entity);
                     self.note_refusal(&space, guest, &why, now);
                     return Err(ShareFailure::Refused("row-refused"));
                 }
@@ -427,7 +429,9 @@ impl ShareOps {
                 .await
             {
                 Ok(()) => written.push(row),
-                Err(why) => {
+                Err(e) => {
+                    let busy = e.code == ordo_api::ErrorCode::ServerBusy;
+                    let why = e.to_string();
                     // A seat this accept minted had no rows before it, so
                     // what was written for it is exactly what to take back.
                     if seat_new {
@@ -447,6 +451,11 @@ impl ShareOps {
                             .await;
                     }
                     self.note_refusal(&space, guest, &why, now);
+                    // A busy database refuses nothing: asking again may
+                    // write the row.
+                    if busy {
+                        return Err(ShareFailure::from(e));
+                    }
                     return Err(ShareFailure::Refused("row-refused"));
                 }
             }
@@ -618,7 +627,7 @@ impl ShareOps {
         space: &str,
         row: &ShareRow,
         seat: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, ordo_exec::PoolError> {
         let back = row.entity.strip_suffix('s').unwrap_or(&row.entity);
         pool.rows(&format!(
             r#"SELECT 1 FROM "{}Access" WHERE "$space" = {} AND "{back}" = {} AND "member" = {}
@@ -630,7 +639,6 @@ impl ShareOps {
         ))
         .await
         .map(|rows| !rows.is_empty())
-        .map_err(|e| format!("`{}` has no acl table here ({e})", row.entity))
     }
 
     /// The window a person holds in a tenant: the live share grant, its pins

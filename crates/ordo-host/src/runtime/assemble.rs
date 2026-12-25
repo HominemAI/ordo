@@ -498,6 +498,8 @@ async fn assemble_program(
     }
     let download = own_download(&wired, &cfg.delegable);
     let function_parts = prepare_functions(&boot, &secrets, &blobs)?;
+    // A function's blocked outbound calls go to the one security log.
+    let functions_stream = access.recorder.clone();
     Ok(Runtime {
         mail: cfg.mail.clone(),
         custody_label: custody_choice.label(),
@@ -548,7 +550,12 @@ async fn assemble_program(
         usage_rollup,
         catchup,
         node_status,
-        functions: build_functions(function_parts, &spaces, &apply_for_backfills),
+        functions: build_functions(
+            function_parts,
+            &spaces,
+            &apply_for_backfills,
+            functions_stream,
+        ),
         spaces,
         quotas,
         secrets,
@@ -752,7 +759,20 @@ async fn open_custody(
     // each release into it, the auth state that writes to it, and the drain
     // and door that read it: one recorder, so a key release, a refusal at
     // `/auth/complete` and a denial at the door are one stream.
-    let recorder: Arc<ordo_secevent::Recorder> = Arc::default();
+    // `ORDO_SECLOG_COLLAPSE_SECS`: how long repeated events fold into one
+    // entry, 60 s unset, 10 s to 1 h.
+    let window = ordo_secevent::window_secs_from(
+        std::env::var(ordo_secevent::WINDOW_SECS_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|detail| BootRefusal::Invalid {
+        var: ordo_secevent::WINDOW_SECS_ENV,
+        detail,
+    })?;
+    let recorder: Arc<ordo_secevent::Recorder> = Arc::new(ordo_secevent::Recorder::new(
+        ordo_secevent::Collapser::new(window, ordo_secevent::DEFAULT_CAP),
+    ));
     // 25ab (`key-release-unrecorded`): every holder of the keys below takes
     // a copy of this one metered handle, so each release is counted on
     // `ordo_key_release_total` and recorded as `KeyReleased` in the stream
@@ -3175,9 +3195,10 @@ fn prepare_functions(
         ordo_egress::DenyList::from_vars(&env)
             .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     };
-    // `ORDO_FN_BODY_BYTES`, `ORDO_FN_BLOB_BYTES` and
-    // `ORDO_FN_FETCH_BODY_BYTES`: a call's body, the bytes one call may read
-    // through `ctx.blob`, and the body one `fetch` may send.
+    // `ORDO_FN_BODY_BYTES`, `ORDO_FN_BLOB_BYTES`,
+    // `ORDO_FN_FETCH_BODY_BYTES` and `ORDO_FN_LOG_BLOCKED`: a call's body,
+    // the bytes one call may read through `ctx.blob`, the body one `fetch`
+    // may send, and whether a blocked outbound call goes to the security log.
     let functions_settings = {
         let env = |k: &str| std::env::var(k).ok();
         crate::functions::FnSettings::from_vars(&env)
@@ -3211,6 +3232,7 @@ fn build_functions(
     parts: FunctionParts,
     spaces: &Arc<crate::spaces::Spaces>,
     apply_for_backfills: &Option<Arc<crate::apply_op::DeploymentOps>>,
+    stream: Arc<ordo_secevent::Recorder>,
 ) -> Arc<crate::functions::HostFunctions> {
     let FunctionParts {
         pool_for_functions,
@@ -3225,6 +3247,7 @@ fn build_functions(
         crate::functions::HostFunctions::new(
             ordo_fn::HostConfig {
                 engine_cache: functions_engine_cache,
+                ceilings: functions_settings.ceilings(),
                 ..ordo_fn::HostConfig::default()
             },
             crate::functions::FnTable::default(),
@@ -3241,6 +3264,7 @@ fn build_functions(
         )
         .with_blobs(functions_blobs)
         .with_settings(functions_settings)
+        .with_security_log(stream)
         .with_versions(functions_versions),
     );
     if let Some(apply) = &apply_for_backfills {

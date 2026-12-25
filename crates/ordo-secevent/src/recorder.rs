@@ -118,9 +118,26 @@ use ordo_identity::{AccessEngine, TokenClaims};
 
 use crate::collapse::{CollapseKey, Collapser};
 use crate::event::{
-    sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry, Subject,
+    sanitize_host, sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry,
+    Subject,
 };
 use crate::store::{SecurityStore, StreamError};
+
+/// One run's blocked outbound calls at one host for one reason, for
+/// [`Recorder::egress_blocked`]. Never a path, a query, a header or a body.
+#[derive(Debug, Clone)]
+pub struct BlockedEgress {
+    /// The tenant the function ran in.
+    pub space: SpaceId,
+    pub function: String,
+    /// The host, and a port other than 443.
+    pub host: String,
+    /// `host_not_allowed`, `host_denied` or `secret_host_mismatch`.
+    pub reason: String,
+    pub first: Timestamp,
+    pub last: Timestamp,
+    pub count: u64,
+}
 
 /// What the principal has to do with the space the door bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +449,7 @@ impl Recorder {
                     subject: obs.subject,
                     op: sanitize_op(&obs.op),
                     failed: None,
+                    blocked: None,
                 };
                 let mut c = self.collapser.lock().expect("collapser");
                 for d in decisions {
@@ -447,10 +465,28 @@ impl Recorder {
                     subject: obs.subject,
                     op: sanitize_op(&obs.op),
                     failed: Some(reason),
+                    blocked: None,
                 };
                 self.collapser.lock().expect("collapser").observe_failure(
                     key,
                     obs.at,
+                    obs.correlation,
+                );
+            }
+            EventKind::EgressBlocked { host, reason } => {
+                let key = CollapseKey {
+                    scope,
+                    about,
+                    subject: obs.subject,
+                    op: sanitize_op(&obs.op),
+                    failed: None,
+                    blocked: Some((sanitize_host(&host), sanitize_op(&reason))),
+                };
+                self.collapser.lock().expect("collapser").observe_blocked(
+                    key,
+                    obs.at,
+                    obs.at,
+                    1,
                     obs.correlation,
                 );
             }
@@ -465,6 +501,30 @@ impl Recorder {
             }
         }
         self.observed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A function run's blocked outbound calls at one host for one reason,
+    /// already collapsed within the run: `count` attempts from `first` to
+    /// `last`. Recorded on the deployment's stream, about the tenant, with
+    /// the function as the op, and folded into any open window for the same
+    /// tenant, function, host and reason, so repeated runs become one entry.
+    pub fn egress_blocked(&self, b: BlockedEgress) {
+        let key = CollapseKey {
+            scope: Scope::Deployment,
+            about: Some(SpaceId(sanitize_space(&b.space.0))),
+            subject: Subject::platform("functions"),
+            op: sanitize_op(&b.function),
+            failed: None,
+            blocked: Some((sanitize_host(&b.host), sanitize_op(&b.reason))),
+        };
+        self.collapser.lock().expect("collapser").observe_blocked(
+            key,
+            b.first,
+            b.last,
+            b.count,
+            crate::correlation::mint(),
+        );
+        self.observed.fetch_add(b.count.max(1), Ordering::Relaxed);
     }
 
     /// Convenience for the door: one denial, decided.

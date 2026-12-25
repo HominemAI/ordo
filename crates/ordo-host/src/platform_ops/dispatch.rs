@@ -116,7 +116,7 @@ impl PlatformOps {
                     "removed": o.removed,
                     "retired": o.retired,
                 }),
-                Err(e) => json!({ "error": e }),
+                Err(e) => json!({ "error": e.to_string() }),
             },
             None => serde_json::Value::Null,
         };

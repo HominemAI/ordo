@@ -2140,3 +2140,38 @@ async fn the_drop_waits_out_its_grace() {
     assert_eq!(f.sweep(120).await, Ok(1));
     assert!(!database_exists(&h.pool, &db).await);
 }
+
+/// **A full pool under the drop is busy** (AGENTS.md rule 9): the
+/// registry reads the finisher makes keep the pool's class, so a deleted
+/// tenant's database waits for the next sweep as busy, not as broken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_under_the_drop_is_busy() {
+    let h = harness("ordo_tcreate_erased_busy").await;
+    let (id, _db) = made(&h, "Acme").await;
+    delete_row(&h, &id).await;
+    let one = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..h.pool.config().clone()
+    })
+    .await
+    .expect("pool");
+    let f = ordo_host::tenant_erased::Finisher::new(
+        one.clone(),
+        harness_credentials(true),
+        ordo_exec::PoolConfig {
+            size: 2,
+            ..ordo_exec::PoolConfig::from_env()
+        },
+        0,
+    );
+    let held = one.begin().await.expect("the one connection");
+    let e = f
+        .finish(&id, LATER)
+        .await
+        .expect_err("no connection to read on");
+    assert!(e.is_busy(), "{e}");
+    let e = f.sweep(LATER).await.expect_err("no connection to sweep on");
+    assert!(e.is_busy(), "{e}");
+    drop(held);
+}

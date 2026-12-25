@@ -152,7 +152,7 @@ pub(super) async fn places_check(
     schema: &Schema,
     c: &Change,
     choice: Option<PlacesChoice>,
-) -> Result<Result<Probe, String>, String> {
+) -> Result<Result<Probe, ordo_fault::StoreFault>, String> {
     let Change::ChangePlaces {
         entity,
         field,
@@ -227,7 +227,7 @@ pub(super) async fn places_check(
         ))
         .await;
     Ok(match rows {
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(ordo_exec::store_fault(e)),
         Ok(rows) if rows.is_empty() => Ok(Probe::Clean(what)),
         Ok(rows) => {
             let g = |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten();

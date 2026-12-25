@@ -87,6 +87,14 @@ impl DbDetail {
     }
 }
 
+/// A step the database failed under: the pool's own fault, its class and
+/// itself kept ([`PoolError::into_fault`]).
+impl From<PoolError> for ordo_fault::Fail {
+    fn from(e: PoolError) -> ordo_fault::Fail {
+        ordo_fault::Fail::Store(e.into_fault())
+    }
+}
+
 impl From<String> for DbDetail {
     fn from(text: String) -> DbDetail {
         DbDetail { text, cause: None }

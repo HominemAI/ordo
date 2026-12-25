@@ -7,8 +7,10 @@
 //! answer is read from the error's type, never from its words. One place at
 //! the server's edge turns it into an HTTP answer.
 
+mod fail;
 mod store_fault;
 
+pub use fail::Fail;
 pub use store_fault::StoreFault;
 
 /// What a caller can do about a failure.
@@ -121,5 +123,14 @@ mod tests {
         let source = std::error::Error::source(&f).expect("the cause is kept");
         assert_eq!(source.to_string(), "socket closed");
         assert_eq!(StoreFault::unavailable("gone").class(), FaultClass::Broken);
+    }
+
+    #[test]
+    fn context_keeps_the_class_and_the_cause() {
+        let cause = std::io::Error::other("socket closed");
+        let f = StoreFault::caused_by(FaultClass::Busy, "busy", cause).within("`members`");
+        assert!(f.is_busy());
+        assert_eq!(f.to_string(), "`members`: busy");
+        assert!(std::error::Error::source(&f).is_some(), "the cause is kept");
     }
 }

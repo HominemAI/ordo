@@ -86,6 +86,8 @@ struct Door {
     model: Arc<Model>,
     pool: ordo_exec::Pool,
     spaces: Arc<ordo_host::spaces::Spaces>,
+    /// The security log the runner writes blocked calls to.
+    stream: Arc<ordo_secevent::Recorder>,
 }
 
 /// The notes v2 program, plus `extra` functions (with their code), behind a
@@ -100,6 +102,11 @@ struct Kernel {
     far_end: Option<std::net::SocketAddr>,
     /// Values set through the store before the first call.
     secrets: &'static [(&'static str, &'static str)],
+    /// More names answered without DNS: `(host, "address:port")`. Each
+    /// address still passes the deny list.
+    also: &'static [(&'static str, &'static str)],
+    /// `ORDO_FN_LOG_BLOCKED`.
+    log_blocked: bool,
 }
 
 impl Kernel {
@@ -108,6 +115,8 @@ impl Kernel {
         Some(Kernel {
             far_end: Some(addr),
             secrets: &[("probeKey", VALUE)],
+            also: &[],
+            log_blocked: true,
         })
     }
 }
@@ -203,9 +212,11 @@ async fn door_files(
     let model = Arc::new(Model {
         seen: Mutex::new(Vec::new()),
     });
+    let mut log_blocked = true;
     let (fetch, scrub): (Arc<dyn FnFetch>, Arc<dyn functions::CallScrub>) = match kernel {
         None => (model.clone(), Arc::new(functions::NoCallScrub)),
         Some(k) => {
+            log_blocked = k.log_blocked;
             let store = Arc::new(ordo_host::secrets::SecretStore::memory(
                 f.keys.clone(),
                 "acme",
@@ -225,6 +236,9 @@ async fn door_files(
             if let Some(addr) = k.far_end {
                 egress = egress.resolving_for_tests(FAR_HOST, addr);
             }
+            for (host, addr) in k.also {
+                egress = egress.resolving_for_tests(host, addr.parse().expect("an address"));
+            }
             (Arc::new(egress), store)
         }
     };
@@ -236,10 +250,18 @@ async fn door_files(
         fetch,
         scrub,
     );
+    runner = runner.with_settings(functions::FnSettings {
+        log_blocked,
+        ..functions::FnSettings::default()
+    });
     if let Some((port, settings)) = with_files {
         runner = runner.with_blobs(Some(port)).with_settings(settings);
     }
-    let runner = Arc::new(runner);
+    // A long window, so a test drains every entry with `drain_all`.
+    let stream = Arc::new(ordo_secevent::Recorder::new(ordo_secevent::Collapser::new(
+        3600, 256,
+    )));
+    let runner = Arc::new(runner.with_security_log(stream.clone()));
     let pg = Pg {
         db: db.to_string(),
         ..Pg::default()
@@ -268,6 +290,7 @@ async fn door_files(
         model,
         pool,
         spaces,
+        stream,
     }
 }
 
@@ -1001,6 +1024,61 @@ async fn the_sweep_deletes_runs_older_than_the_retention_and_keeps_the_rest() {
     assert_eq!(functions::runs(&d.pool, "acme").await.unwrap().len(), 1);
 }
 
+/// The run sweep keeps a full pool's class (rule 9): busy by type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_in_the_run_sweep_is_busy() {
+    let db = "ordo_fn_runs_busy";
+    ordo_conformance::Fixture::load()
+        .expect("fixture")
+        .reset(&ordo_conformance::Pg::named(db))
+        .expect("seeded");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: db.to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let held = pool.begin().await.expect("the one connection");
+    let e = fn_runs::sweep(&pool, 14, 30 * 86_400)
+        .await
+        .expect_err("no connection to sweep on");
+    assert!(e.is_busy(), "{e}");
+    drop(held);
+}
+
+/// **A full pool under the function table is busy** (AGENTS.md rule 9):
+/// `$fncode` read through a pool with no connection free keeps the pool's
+/// class, so a deploy's reload and a backfill's table read are asked again
+/// rather than serving no functions as if the code were gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_under_the_function_table_is_busy() {
+    let db = "ordo_fn_table_busy";
+    let f = Fixture::from_source(V2, "").expect("the program compiles");
+    let admin = Pg {
+        db: "postgres".into(),
+        ..Pg::default()
+    };
+    let _ = admin.exec(&format!("DROP DATABASE IF EXISTS {db}"));
+    admin.exec(&format!("CREATE DATABASE {db}")).expect("db");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: db.to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let doc = ordo_plan::artifact::program_artifact(&f.schema, &f.registry).unwrap();
+    let held = pool.begin().await.expect("the one connection");
+    let Err(e) = FnTable::load(&pool, &f.schema, &doc, "v1").await else {
+        panic!("no connection to read `$fncode` on");
+    };
+    assert!(e.is_busy(), "{e}");
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_kernel_refuses_a_host_the_secret_is_not_bound_to() {
     let (addr, _seen) = far_end("{}".into()).await;
@@ -1025,6 +1103,192 @@ egress egress.test.invalid, other.test.invalid\n  secrets probeKey\n}\n";
     assert_eq!(body["error"]["code"], "egress_refused");
     let runs = functions::runs(&d.pool, "acme").await.unwrap();
     assert_eq!(runs[0].outcome, "secret_host_mismatch");
+}
+
+// ── wildcard hosts and blocked calls (owner, 2026-12-24) ─────────────────
+
+/// A secret bound to every name under `test.invalid`; one function that may
+/// call any name under it, one that may call any host at all.
+const WILD: &str = "\
+secret probeKey for *.test.invalid\n\
+function sub in notes {\n  call($cases: text(2000)) -> json\n  code \"fn/wild.js\"\n  \
+egress *.test.invalid\n  secrets probeKey\n}\n\
+function wide in notes {\n  call($cases: text(2000)) -> json\n  code \"fn/wild.js\"\n  \
+egress *\n  secrets probeKey\n}\n";
+
+/// Fetches each `[url, withSecret]` case, catching every refusal, and
+/// answers what each did.
+const WILD_CODE: &[(&str, &str)] = &[(
+    "fn/wild.js",
+    r#"export default { async call(input, ctx) {
+        const out = [];
+        for (const [url, secret] of JSON.parse(input.cases)) {
+            const headers = secret ? { authorization: ctx.secret("probeKey").bearer() } : {};
+            try { const r = await fetch(url, { headers }); out.push("ok " + r.status); }
+            catch (e) { out.push(e.code); }
+        }
+        return out;
+    } }"#,
+)];
+
+/// `inside.test.invalid` answers a private address, as a name pointed into
+/// the deployment's network would.
+fn wild_kernel(addr: std::net::SocketAddr, log_blocked: bool) -> Option<Kernel> {
+    Some(Kernel {
+        far_end: Some(addr),
+        secrets: &[("probeKey", VALUE)],
+        also: &[("inside.test.invalid", "10.0.0.1:443")],
+        log_blocked,
+    })
+}
+
+fn cases(list: &[(&str, bool)]) -> Value {
+    json!({ "cases": serde_json::to_string(&list).unwrap() })
+}
+
+/// Every `egress-blocked` entry the security log holds, as
+/// `function host reason xcount`.
+fn blocked_entries(d: &Door) -> Vec<String> {
+    let mut out: Vec<String> = d
+        .stream
+        .drain_all(ordo_commandlog::Timestamp(u64::MAX / 2))
+        .into_iter()
+        .filter_map(|e| match &e.kind {
+            ordo_secevent::EventKind::EgressBlocked { host, reason } => {
+                assert_eq!(e.about, Some(ordo_commandlog::SpaceId("acme".into())));
+                assert!(e.first_at <= e.last_at);
+                Some(format!("{} {host} {reason} x{}", e.op, e.count))
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wildcards_reach_names_under_them_never_a_private_address_and_blocks_are_logged() {
+    let (addr, mut seen) = far_end("{}".into()).await;
+    let d = door_with("ordo_fn_wild", WILD, WILD_CODE, wild_kernel(addr, true)).await;
+    let far = format!("https://egress.test.invalid:{}/v1/x?key=abc", addr.port());
+
+    // `*.test.invalid`: a name under it is reached, with the secret; the
+    // bare domain is not on the list; a private address stays refused.
+    let sub = cases(&[
+        (&far, true),
+        ("https://test.invalid/", false),
+        ("https://inside.test.invalid/path?token=sk", false),
+    ]);
+    for _ in 0..2 {
+        let (st, body) = d
+            .post("sub", "acme", Some("person:ana"), None, sub.clone())
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"],
+            json!(["ok 200", "host_not_allowed", "host_denied"])
+        );
+    }
+    let req = seen.recv().await.expect("the far end was reached");
+    assert!(
+        req.contains(VALUE),
+        "the secret went where both lists match"
+    );
+
+    // `*`: any host passes the function's list. The secret still goes only
+    // where its own hosts match, and the deny list still holds.
+    let (st, body) = d
+        .post(
+            "wide",
+            "acme",
+            Some("person:ana"),
+            None,
+            cases(&[
+                (&far, true),
+                ("https://elsewhere.example/steal", true),
+                ("https://inside.test.invalid/", false),
+            ]),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["result"],
+        json!(["ok 200", "secret_host_mismatch", "host_denied"])
+    );
+
+    // The run's record keeps each caught block: host, reason, count.
+    let runs = functions::runs(&d.pool, "acme").await.unwrap();
+    assert_eq!(runs.len(), 3);
+    let first: Value = serde_json::from_str(&runs[0].blocked).unwrap();
+    assert_eq!(first[0]["host"], "test.invalid");
+    assert_eq!(first[0]["reason"], "host_not_allowed");
+    assert_eq!(first[1]["host"], "inside.test.invalid");
+    assert_eq!(first[1]["reason"], "host_denied");
+    assert_eq!(first[1]["count"], 1);
+    for r in &runs {
+        assert!(
+            !r.blocked.contains("path") && !r.blocked.contains("token"),
+            "{}",
+            r.blocked
+        );
+        assert!(!r.blocked.contains("steal") && !r.blocked.contains(VALUE));
+    }
+    let ops = run_ops(&d);
+    let newest = ops
+        .execute(fn_runs::RUNS, HOME, &bound(&[]))
+        .await
+        .unwrap()
+        .rows[0]["seq"]
+        .as_u64()
+        .unwrap();
+    let one = ops
+        .execute(fn_runs::RUN, HOME, &bound(&[("seq", json!(newest))]))
+        .await
+        .unwrap();
+    assert_eq!(one.rows[0]["blocked"][0]["host"], "elsewhere.example");
+    assert_eq!(one.rows[0]["blocked"][0]["reason"], "secret_host_mismatch");
+    assert_eq!(one.rows[0]["blockedMore"], 0);
+
+    // The security log: one entry per function, host and reason. The two
+    // runs of `sub` collapsed into one entry each.
+    assert_eq!(
+        blocked_entries(&d),
+        [
+            "sub inside.test.invalid host_denied x2",
+            "sub test.invalid host_not_allowed x2",
+            "wide elsewhere.example secret_host_mismatch x1",
+            "wide inside.test.invalid host_denied x1",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_log_off_a_block_is_on_the_run_and_not_in_the_security_log() {
+    let (addr, _seen) = far_end("{}".into()).await;
+    let d = door_with(
+        "ordo_fn_wild_off",
+        WILD,
+        WILD_CODE,
+        wild_kernel(addr, false),
+    )
+    .await;
+    let (st, body) = d
+        .post(
+            "sub",
+            "acme",
+            Some("person:ana"),
+            None,
+            cases(&[("https://test.invalid/", false)]),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let runs = functions::runs(&d.pool, "acme").await.unwrap();
+    assert!(
+        runs[0].blocked.contains("test.invalid"),
+        "{}",
+        runs[0].blocked
+    );
+    assert!(blocked_entries(&d).is_empty());
 }
 
 // ── a webhook signature, checked with a secret the host holds ───────────
@@ -1065,6 +1329,8 @@ async fn a_function_checks_a_github_signature_with_a_secret_it_never_holds() {
     let kernel = Kernel {
         far_end: None,
         secrets: &[("githubHookKey", GITHUB_SECRET)],
+        also: &[],
+        log_blocked: true,
     };
     let d = door_with("ordo_fn_github", GITHUB, GITHUB_CODE, Some(kernel)).await;
     let call = |body: &str, signature: &str, key: &str| json!({ "key": key, "body": body, "signature": signature });

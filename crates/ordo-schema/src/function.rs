@@ -8,7 +8,7 @@
 //!
 //! | Class | Refused |
 //! |---|---|
-//! | `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a code path that is absolute, climbs out with `..` or is not `.js`/`.mjs`, a host that is not a DNS name or is listed twice, a secret listed twice, a `uses` name that is not one of the program's ops or is listed twice, a limit outside the deployment's ceilings |
+//! | `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a code path that is absolute, climbs out with `..` or is not `.js`/`.mjs`, a host that is not a DNS name, `*.example.com` or `*`, or is listed twice, a secret listed twice, a `uses` name that is not one of the program's ops or is listed twice, a limit outside the deployment's ceilings |
 //!
 //! **`uses`** (increment 4) names the ops `ctx.op` may call: the program's
 //! own `op` declarations and the ops `acl` derives. A platform op
@@ -16,6 +16,7 @@
 //! tenant state. A function is not an op, so it cannot call another.
 
 use ordo_syntax::decl::{FunctionDecl, Program};
+use ordo_syntax::HostPattern;
 
 use crate::{Schema, SchemaError};
 
@@ -151,23 +152,41 @@ fn check_code(f: &FunctionDecl) -> Result<(), SchemaError> {
     Ok(())
 }
 
+/// Each `egress` entry is an exact DNS name, `*.example.com` (every name
+/// under it, at any depth, never `example.com` itself) or `*` (any host),
+/// owner 2026-12-24. Any other `*` is refused, naming the forms.
 fn check_egress(f: &FunctionDecl) -> Result<(), SchemaError> {
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<HostPattern> = Vec::new();
     for h in &f.egress {
-        if !is_dns_name(&h.name) {
+        let pattern = match HostPattern::parse(&h.name) {
+            Ok(HostPattern::Exact(e)) if !is_dns_name(&e) => None,
+            Ok(p) => Some(p),
+            Err(_) if h.name.contains('*') => {
+                return Err(refuse(
+                    h.span,
+                    format!(
+                        "`{}` is not an accepted wildcard: {}",
+                        h.name,
+                        ordo_syntax::host::ACCEPTED_FORMS
+                    ),
+                ))
+            }
+            Err(_) => None,
+        };
+        let Some(pattern) = pattern else {
             return Err(refuse(
                 h.span,
                 format!(
-                    "`{}` is not a host name: write a DNS name such as `api.openai.com` \
-                     (an address or a scheme is refused)",
+                    "`{}` is not a host name: write a DNS name such as `api.openai.com`, \
+                     `*.example.com` or `*` (an address or a scheme is refused)",
                     h.name
                 ),
             ));
-        }
-        if seen.contains(&h.name.as_str()) {
+        };
+        if seen.contains(&pattern) {
             return Err(refuse(h.span, format!("`{}` is listed twice", h.name)));
         }
-        seen.push(&h.name);
+        seen.push(pattern);
     }
     Ok(())
 }
@@ -236,10 +255,20 @@ fn check_secrets(schema: &Schema, f: &FunctionDecl) -> Result<(), SchemaError> {
                 ),
             ));
         };
-        // A secret goes only to its bound hosts. One the function cannot
-        // reach under any of them could never be sent: a mistake in one of
-        // the two lists.
-        if !decl.hosts.is_empty() && !f.egress.iter().any(|h| decl.hosts.contains(&h.name)) {
+        // A secret goes only to a host on both lists. Two lists no host
+        // matches together could never send it: a mistake in one of them.
+        // With wildcards, the lists agree when some host could match an
+        // entry of each ([`HostPattern::overlaps`]): `*.example.com` and
+        // `api.example.com` agree, `*.example.com` and `example.com` do not.
+        let overlaps = || {
+            f.egress.iter().any(|h| {
+                let e = HostPattern::lenient(&h.name);
+                decl.hosts
+                    .iter()
+                    .any(|s| HostPattern::lenient(s).overlaps(&e))
+            })
+        };
+        if !decl.hosts.is_empty() && !overlaps() {
             let egress: Vec<&str> = f.egress.iter().map(|h| h.name.as_str()).collect();
             return Err(refuse(
                 s.span,
@@ -361,6 +390,50 @@ mod tests {
     #[test]
     fn a_well_formed_function_is_accepted() {
         check(OK).unwrap();
+    }
+
+    /// Owner, 2026-12-24: wildcards on `egress` and on a secret's hosts.
+    /// The two lists agree when some host could match both.
+    #[test]
+    fn wildcards_are_accepted_and_the_secret_lists_must_overlap() {
+        let with = |secret: &str, egress: &str| {
+            OK.replace("secret llmKey for api.example.com", secret)
+                .replace("egress api.example.com", egress)
+        };
+        for (secret, egress) in [
+            ("secret llmKey for *.example.com", "egress api.example.com"),
+            ("secret llmKey for api.example.com", "egress *.example.com"),
+            ("secret llmKey for *", "egress api.example.com"),
+            ("secret llmKey for api.example.com", "egress *"),
+            ("secret llmKey for *.eu.example.com", "egress *.example.com"),
+            ("secret llmKey for *", "egress *"),
+        ] {
+            check(&with(secret, egress)).unwrap_or_else(|e| panic!("{secret} / {egress}: {e}"));
+        }
+        for (secret, egress) in [
+            ("secret llmKey for example.com", "egress *.example.com"),
+            ("secret llmKey for *.example.net", "egress *.example.com"),
+            (
+                "secret llmKey for *.a.example.com",
+                "egress *.b.example.com",
+            ),
+        ] {
+            let e = check(&with(secret, egress)).expect_err(secret);
+            assert!(e.contains("no host it may call receives the secret"), "{e}");
+        }
+        for bad in [
+            "egress \"api.*.com\"",
+            "egress \"*example.com\"",
+            "egress \"*.10.0.0.1\"",
+        ] {
+            let e = check(&with("secret llmKey for *", bad)).expect_err(bad);
+            assert!(
+                e.contains("`*.example.com`") && e.contains("`*`"),
+                "{bad}: {e}"
+            );
+        }
+        let e = check(&with("secret llmKey for *", "egress *, *")).expect_err("twice");
+        assert!(e.contains("listed twice"), "{e}");
     }
 
     #[test]

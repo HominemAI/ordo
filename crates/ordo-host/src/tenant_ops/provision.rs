@@ -531,6 +531,28 @@ impl std::fmt::Display for ProvisionRefusal {
 
 impl std::error::Error for ProvisionRefusal {}
 
+impl ProvisionRefusal {
+    /// The database's own error, when a store is what refused: the founding
+    /// row's or the target's. Read by type, so a busy pool stays busy.
+    pub fn pool(&self) -> Option<&PoolError> {
+        match self {
+            ProvisionRefusal::Store(e) | ProvisionRefusal::Target(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// A refusal as a store fault, its words kept: the pool's class when a
+/// store refused, broken otherwise.
+impl From<ProvisionRefusal> for ordo_fault::StoreFault {
+    fn from(e: ProvisionRefusal) -> ordo_fault::StoreFault {
+        match e.pool().cloned() {
+            Some(p) => ordo_fault::StoreFault::caused_by(p.class(), e.to_string(), p),
+            None => ordo_fault::StoreFault::unavailable(e.to_string()),
+        }
+    }
+}
+
 /// What provisioning did, for a log line that distinguishes the two.
 ///
 /// Both arms are a success. They are told apart because "the space already

@@ -1111,6 +1111,49 @@ pub async fn list_fn_runs_over_the_wire(
     Outcome::ok(out)
 }
 
+/// The outbound calls a run had refused for where they went, one line per
+/// host and reason, beside its outbound calls (owner, 2026-12-24):
+/// `blocked  elsewhere.com host_not_allowed x3, first 2026-12-24 10:00:01
+/// UTC, last ...`. Nothing when there were none.
+fn blocked_lines(r: &Value) -> String {
+    let list = r["blocked"].as_array().cloned().unwrap_or_default();
+    let more = r["blockedMore"].as_u64().unwrap_or(0);
+    if list.is_empty() && more == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (i, b) in list.iter().enumerate() {
+        let ms = |k: &str| b[k].as_u64().unwrap_or(0) / 1000;
+        let count = b["count"].as_u64().unwrap_or(1);
+        let when = if count > 1 {
+            format!(
+                ", first {}, last {}",
+                crate::signin::utc(ms("firstMs")),
+                crate::signin::utc(ms("lastMs"))
+            )
+        } else {
+            format!(", at {}", crate::signin::utc(ms("firstMs")))
+        };
+        out.push_str(&format!(
+            "{}{} {} x{count}{when}\n",
+            if i == 0 { "blocked  " } else { "         " },
+            b["host"].as_str().unwrap_or(""),
+            b["reason"].as_str().unwrap_or(""),
+        ));
+    }
+    if more > 0 {
+        out.push_str(&format!(
+            "{}and {more} more attempts at other hosts\n",
+            if list.is_empty() {
+                "blocked  "
+            } else {
+                "         "
+            }
+        ));
+    }
+    out
+}
+
 /// `ordo fn log <seq>`: one run, its measures and the lines it logged
 /// (`std.deployment.functionRun`).
 pub async fn show_fn_run_over_the_wire(flags: &Flags, seq: u64) -> Outcome {
@@ -1160,6 +1203,7 @@ pub async fn show_fn_run_over_the_wire(flags: &Flags, seq: u64) -> Outcome {
             format!(" to {}", hosts.join(", "))
         },
     );
+    out.push_str(&blocked_lines(r));
     let logs = r["logs"].as_array().cloned().unwrap_or_default();
     if logs.is_empty() {
         out.push_str("log      nothing logged\n");
@@ -1404,6 +1448,28 @@ use ordo_door_client::encode as query_escape;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ordo fn log` shows blocked hosts and the reason word beside the
+    /// outbound calls (owner, 2026-12-24).
+    #[test]
+    fn a_runs_blocked_calls_are_one_line_each() {
+        let r = json!({
+            "blocked": [
+                {"host": "elsewhere.com", "reason": "host_not_allowed", "count": 3,
+                 "firstMs": 1_000_000, "lastMs": 1_002_000},
+                {"host": "inside.example:8443", "reason": "host_denied", "count": 1,
+                 "firstMs": 1_000_000, "lastMs": 1_000_000},
+            ],
+            "blockedMore": 2,
+        });
+        let text = blocked_lines(&r);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].starts_with("blocked  elsewhere.com host_not_allowed x3, first "));
+        assert!(lines[1].contains("inside.example:8443 host_denied x1, at "));
+        assert!(lines[2].contains("and 2 more"));
+        assert_eq!(blocked_lines(&json!({"blocked": []})), "");
+    }
 
     #[test]
     fn every_door_class_given_a_hint_is_in_the_wire_inventory() {

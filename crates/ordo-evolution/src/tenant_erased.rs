@@ -39,6 +39,7 @@ use std::sync::Arc;
 use ordo_crypto::SpaceId;
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
+use ordo_fault::StoreFault;
 
 use crate::tenants;
 
@@ -96,19 +97,20 @@ impl Finisher {
     }
 
     /// Finish one deleted tenant. `Err` is a drop that did not happen and
-    /// may be tried again; the delete itself stands either way.
-    pub async fn finish(&self, id: &str, now: u64) -> Result<Finished, String> {
+    /// may be tried again; the delete itself stands either way. It is the
+    /// store's fault, its class kept (AGENTS.md rule 9).
+    pub async fn finish(&self, id: &str, now: u64) -> Result<Finished, StoreFault> {
         let sid = SpaceId(id.to_string());
         let until = match tenants::lookup(&self.pool, id)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(ordo_exec::store_fault)?
         {
             Some(t) => t.state_at.saturating_add(self.grace_secs),
             None => 0,
         };
         let Some(a) = spacedb::lookup(&self.pool, &sid)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(ordo_exec::store_fault)?
         else {
             return Ok(Finished::NoOwnDatabase);
         };
@@ -131,10 +133,10 @@ impl Finisher {
         }
         let deleted = tenants::deleted_ids(&self.pool)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ordo_exec::store_fault)?;
         let occupants = spacedb::occupants(&self.pool, &a.host, a.port, &a.db)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ordo_exec::store_fault)?;
         if occupants.iter().any(|(s, _)| !deleted.contains(&s.0)) {
             return Ok(Finished::Left {
                 database: a.db,
@@ -147,17 +149,17 @@ impl Finisher {
     /// Every deleted tenant that still holds a database the platform made.
     /// Answers how many were finished. A failure is reported by tenant and
     /// does not stop the rest.
-    pub async fn sweep(&self, now: u64) -> Result<u64, String> {
+    pub async fn sweep(&self, now: u64) -> Result<u64, StoreFault> {
         let deleted = tenants::deleted_ids(&self.pool)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ordo_exec::store_fault)?;
         if deleted.is_empty() {
             return Ok(0);
         }
         let attached = match spacedb::all(&self.pool).await {
             Ok(a) => a,
             Err(e) if e.is_missing_table() => return Ok(0),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(ordo_exec::store_fault(e)),
         };
         let mut done = 0;
         let mut seen: HashSet<String> = HashSet::new();
@@ -185,12 +187,12 @@ impl Finisher {
         &self,
         a: &DbAttachment,
         occupants: &[(SpaceId, DbAttachment)],
-    ) -> Result<Finished, String> {
+    ) -> Result<Finished, StoreFault> {
         let cfg = ordo_exec::route::target_config(a, self.credentials.as_ref(), &self.template)
-            .map_err(|e| e.to_string())?;
+            .map_err(ordo_exec::store_fault)?;
         ordo_exec::drop_database(&cfg, &a.db)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ordo_exec::store_fault)?;
         for (space, _) in occupants {
             let target = match tenants::lookup(&self.pool, &space.0).await {
                 Ok(Some(t)) => t.target,
@@ -198,7 +200,7 @@ impl Finisher {
             };
             spacedb::detach(&self.pool, space)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(ordo_exec::store_fault)?;
             if !target.is_empty() {
                 let _ = ordo_exec::fleet::forget(&self.pool, &target).await;
             }

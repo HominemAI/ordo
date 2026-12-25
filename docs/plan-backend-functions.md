@@ -309,6 +309,18 @@ A second entry point in `ordo-egress`, `fetch`, beside `deliver`.
 | 6 · allowlist, before DNS | per-space consented | the function's `egress` list, intersected with the deployment's allowlist |
 | The response | status only | the body, bounded, readable as a stream |
 
+**Wildcards (owner, 2026-12-24).** Pin 6 matched exact names until the
+owner ruled: *"call endpoints can regularly change. Domains are generally
+owned by the same party and domain attack is hardly ever a concern these
+days. Wildcards should be allowed."* A function's `egress` list, a secret's
+hosts and `ORDO_EGRESS_PRIVATE_HOSTS` each take an exact name,
+`*.example.com` (any depth, never `example.com` itself) or `*` (any host).
+One matcher in `ordo-egress` (`host.rs`, `HostPattern`) reads all of them.
+A secret goes only to a host on both its own list and the function's. No
+`egress` line still allows nothing. A pattern widens only the names: pins 1
+to 3 and the deny list hold under `*`. A sink's attested destination stays
+exact (`Allowlist::exactly`).
+
 **Why the body may come back here.** The sink rule stops a tenant naming a URL
 and reading what answers. A function's hosts are named in the program and
 approved by the deployment. Data can choose a path, never a host.
@@ -328,13 +340,13 @@ and no setting turns a category off. Ellanor's local model and SAM server are
 on a private network, likely on `http`. Two mechanisms, both deployment-owner
 choices, both question 6:
 
-- **`ORDO_EGRESS_PRIVATE_HOSTS`**: exact host names the deployment owner lets
-  through the deny list. It is the `ORDO_EGRESS_OPERATOR_HOSTS` that
+- **`ORDO_EGRESS_PRIVATE_HOSTS`**: host names and wildcards the deployment
+  owner lets through the deny list. It is the `ORDO_EGRESS_OPERATOR_HOSTS` that
   `plan-auth-federated.md` already plans for a private mail relay. One list,
   not two.
 - **Plain `http` only for those named private hosts.** Never for a public one. Still planned.
 
-**Built 2026-10-08** (commit `3af386be`): the list is in `ordo-egress` (`DenyList::check_host`). It takes exact names. It opens loopback, RFC1918, unique-local, CGNAT and the deployment's own ranges, never link-local, multicast or reserved. The mail channel reads it today. Functions do not yet.
+**Built 2026-10-08** (commit `3af386be`): the list is in `ordo-egress` (`DenyList::check_host`). It takes exact names, and since 2026-12-24 the wildcard forms of a function's `egress` list. It opens loopback, RFC1918, unique-local, CGNAT and the deployment's own ranges, never link-local, multicast or reserved. The mail channel reads it today. Functions do not yet.
 
 **Refusals** come back to the function as `egress_refused` with one reason
 word. Same rule as the kernel: no reason that turns the deny list into an
@@ -451,6 +463,15 @@ ledger and quotas. Question 9.
 - **One row per call** in the control database, `$fnruns`: function,
   version, tenant, wake-up, principal, start, wall, CPU, peak memory, egress
   count and hosts, bytes, outcome class.
+- **Blocked calls (owner, 2026-12-24).** *"when something is blocked it
+  should be logged. Possibly a toggle for this, but should be on by
+  default."* A call refused for where it goes (`host_not_allowed`,
+  `host_denied`, `secret_host_mismatch`) is kept on the run even when the
+  code caught it: one entry per host and reason, with a count and the first
+  and last time. It also goes to the deployment's security stream as
+  `egress-blocked`, folded across runs in the stream's per-replica collapse
+  window. `ORDO_FN_LOG_BLOCKED=off` stops the stream entries. Only the host
+  and port are kept, never a path or query.
 - **Not in the tenant's chain.** The chain holds the writes the function made,
   as itself or for the person. The run record is operational, like
   `$routineskips`.

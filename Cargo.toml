@@ -7,6 +7,7 @@ members = [
   "crates/ordo-sema",
   "crates/ordo-plan",
   "crates/ordo-decompile",
+  "crates/ordo-hostpattern",
   "crates/ordo-egress",
   "crates/ordo-fn",
   "crates/ordo-fault",

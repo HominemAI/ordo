@@ -134,7 +134,7 @@ pub async fn follow(
     control: &Pool,
     tenants: &[(String, String)],
     at: u64,
-) -> Result<usize, String> {
+) -> Result<usize, ordo_fault::StoreFault> {
     if tenants.is_empty() {
         return Ok(0);
     }
@@ -158,7 +158,7 @@ pub async fn follow(
     {
         Ok(r) => r,
         Err(e) if e.is_missing_table() => return Ok(0),
-        Err(e) => return Err(format!("the grant registry: {e}")),
+        Err(e) => return Err(ordo_exec::store_fault_in("the grant registry", e)),
     };
     let mut rewritten = 0;
     for r in rows {
@@ -210,7 +210,7 @@ pub async fn follow(
                 t = sql_lit(&text),
             ))
             .await
-            .map_err(|e| format!("the grant registry: {e}"))?;
+            .map_err(|e| ordo_exec::store_fault_in("the grant registry", e))?;
         rewritten += done.len();
     }
     Ok(rewritten)

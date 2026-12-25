@@ -53,7 +53,7 @@ impl Worker for RegistrationSweep {
                 Some(&self.stream),
             )
             .await
-            .map_err(WorkerError)?;
+            .map_err(WorkerError::from)?;
             let mut report = report;
             if let Some(g) = self.guest_ttl_secs.filter(|g| *g < self.ttl_secs) {
                 let guests = sweep_guests(
@@ -64,7 +64,7 @@ impl Worker for RegistrationSweep {
                     Some(&self.stream),
                 )
                 .await
-                .map_err(WorkerError)?;
+                .map_err(WorkerError::from)?;
                 report.removed.extend(guests.removed);
                 report.skipped = report.skipped.or(guests.skipped);
             }

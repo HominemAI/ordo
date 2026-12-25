@@ -67,6 +67,16 @@ impl StoreFault {
     pub fn reason(&self) -> &str {
         &self.reason
     }
+
+    /// The same fault with `context` leading its words (`` `members`: … ``).
+    /// The class and the cause are kept, so a busy pool stays busy however
+    /// many callers name what they were doing.
+    pub fn within(self, context: &str) -> StoreFault {
+        StoreFault {
+            reason: format!("{context}: {}", self.reason),
+            ..self
+        }
+    }
 }
 
 impl From<String> for StoreFault {

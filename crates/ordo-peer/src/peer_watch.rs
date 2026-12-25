@@ -73,13 +73,14 @@ const CALLS_HELD: usize = 256;
 /// The peer ops of each version this deployment serves now, read from the
 /// control database. Each version is compiled once ([`CALLS`]). A version
 /// that does not compile here is logged once and compared with nothing:
-/// this node cannot serve it either, and the release check names it.
-pub async fn served_calls(pool: &Pool) -> Result<Served, String> {
+/// this node cannot serve it either, and the release check names it. A
+/// registry that could not be read is its store's fault, class kept.
+pub async fn served_calls(pool: &Pool) -> Result<Served, ordo_fault::StoreFault> {
     let versions = ordo_evolution::versions::Versions::on(pool);
-    let served = versions.served().await.map_err(|e| e.to_string())?;
+    let served = versions.served().await?;
     let mut out = Vec::new();
     for v in served {
-        let Some(stored) = versions.get(&v).await.map_err(|e| e.to_string())? else {
+        let Some(stored) = versions.get(&v).await? else {
             continue;
         };
         let key = (v.clone(), stored.source.clone());

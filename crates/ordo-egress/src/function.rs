@@ -22,6 +22,12 @@
 //! 2. the program declares it (`secret openaiKey for api.openai.com`), and
 //! 3. the destination host is one of the hosts it is bound to.
 //!
+//! Every host list here (the function's `egress`, the secret's hosts, the
+//! deployment's list) is read by [`crate::host::HostPattern`]: an exact
+//! name, `*.example.com` or `*` (owner, 2026-12-24). A secret's value goes
+//! only to a host that matches **both** the function's `egress` list and
+//! the secret's hosts.
+//!
 //! Any other host is refused with [`FetchError::SecretNotBound`], which
 //! names the secret and the host. This is checked before any DNS lookup, so
 //! a prompt injection that steers the code to another allowed host still
@@ -105,8 +111,9 @@ pub struct FnFetchRequest {
     pub url: String,
     pub headers: Vec<(String, HeaderValue)>,
     pub body: Vec<u8>,
-    /// The function's `egress` list. A host not on it is refused before
-    /// any DNS lookup. Empty refuses every host.
+    /// The function's `egress` list: exact names, `*.example.com` or `*`.
+    /// A host not on it is refused before any DNS lookup. Empty refuses
+    /// every host.
     pub egress: Vec<String>,
     /// The function's `secrets` list. A handle for a secret not on it is
     /// refused.
@@ -347,6 +354,21 @@ impl FetchError {
             FetchError::Upstream(r) if r.retryable() => FetchAction::Retry,
             FetchError::Upstream(_) => FetchAction::Refuse,
         }
+    }
+
+    /// Was the call refused for **where it goes**? The host is off the
+    /// function's or the deployment's list (`host_not_allowed`), resolves
+    /// inside the deployment (`host_denied`), or is not a host the secret it
+    /// carries is bound to (`secret_host_mismatch`). These are the refusals
+    /// the run's record and the security log keep (owner, 2026-12-24: "when
+    /// something is blocked it should be logged").
+    pub fn is_blocked(&self) -> bool {
+        matches!(
+            self,
+            FetchError::HostNotAllowed { .. }
+                | FetchError::HostDenied { .. }
+                | FetchError::SecretNotBound { .. }
+        )
     }
 
     /// Is another attempt worth making?
@@ -1017,6 +1039,59 @@ mod tests {
             text.contains("openaiKey") && text.contains("evil.example.com"),
             "{text}"
         );
+    }
+
+    /// Owner, 2026-12-24: wildcards on both lists. The value goes only
+    /// where both match; every refusal here is one the run record keeps.
+    #[test]
+    fn a_wildcard_secret_goes_only_where_both_lists_match() {
+        let e = FnEgress::new(
+            Arc::new(Fixed(vec![(
+                "k",
+                vec!["*.api.example.com".into()],
+                "sk-live-123",
+            )])),
+            TlsRoots::webpki(),
+            DenyList::categories_only(),
+        );
+        let with = |url: &str, egress: &[&str]| FnFetchRequest {
+            method: "GET".into(),
+            url: url.into(),
+            headers: vec![(
+                "authorization".into(),
+                HeaderValue::Secret {
+                    name: "k".into(),
+                    template: "Bearer {}".into(),
+                },
+            )],
+            body: Vec::new(),
+            egress: egress.iter().map(|h| h.to_string()).collect(),
+            secrets: vec!["k".into()],
+        };
+        assert!(e
+            .check(&with("https://eu.api.example.com/", &["*.example.com"]))
+            .is_ok());
+        assert!(e
+            .check(&with("https://a.b.api.example.com/", &["*"]))
+            .is_ok());
+        let off_secret = e
+            .check(&with("https://www.example.com/", &["*.example.com"]))
+            .err()
+            .unwrap();
+        assert_eq!(off_secret.kind(), "secret_host_mismatch");
+        assert!(off_secret.is_blocked());
+        let off_egress = e
+            .check(&with("https://eu.api.example.com/", &["www.example.com"]))
+            .err()
+            .unwrap();
+        assert_eq!(off_egress.kind(), "host_not_allowed");
+        assert!(off_egress.is_blocked());
+        let bare = e
+            .check(&with("https://example.com/", &["*.example.com"]))
+            .err()
+            .unwrap();
+        assert_eq!(bare.kind(), "host_not_allowed");
+        assert!(!FetchError::Timeout { after_ms: 1 }.is_blocked());
     }
 
     #[test]

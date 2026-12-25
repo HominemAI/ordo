@@ -797,6 +797,32 @@ async fn another_replica_learns_a_pause_and_a_resume_from_the_registry() {
     assert!(pause::gate(&other, "activeProducts", &h.space).is_ok());
 }
 
+/// A reload that meets a full pool fails busy by type (rule 9), and the
+/// register it held is kept until the next tick reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_in_a_reload_is_busy_and_keeps_the_register() {
+    let h = harness("ordo_pause_busy", PausePolicy::deployment_only()).await;
+    pause_by_deployment(&h, "billing").await;
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: "ordo_pause_busy".to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let held = pool.begin().await.expect("the one connection");
+    let e = pause::reload(&h.spaces, &pool)
+        .await
+        .expect_err("no connection to reload on");
+    assert!(e.is_busy(), "{e}");
+    drop(held);
+    assert!(
+        pause::gate(&h.spaces, "activeProducts", &h.space).is_err(),
+        "still held"
+    );
+}
+
 // ── what keeps running and what stops (§5) ───────────────────────────────
 
 /// A `GET /op/{name}?live=1` request, the feed a client follows.

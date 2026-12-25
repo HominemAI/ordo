@@ -685,7 +685,9 @@ fn function_decl(p: &mut Parser) -> Result<crate::decl::FunctionDecl, ParseError
 }
 
 /// One `egress` host: `api.openai.com` as dotted words, or in quotes for a
-/// name with a hyphen, `"my-model.example.com"`.
+/// name with a hyphen, `"my-model.example.com"`. A wildcard is `*` alone
+/// (any host) or a leading `*.` (`*.example.com`, every name under it);
+/// the schema checks the form.
 pub(crate) fn function_host(p: &mut Parser) -> Result<crate::decl::FunctionHost, ParseError> {
     if let TokenKind::Str(h) = p.peek().clone() {
         let t = p.bump();
@@ -694,9 +696,24 @@ pub(crate) fn function_host(p: &mut Parser) -> Result<crate::decl::FunctionHost,
             span: t.span,
         });
     }
-    let first = segment(p, "a host, such as `api.openai.com`")?;
-    let mut name = first.name;
-    let mut span = first.span;
+    let (mut name, mut span) = if matches!(p.peek(), TokenKind::Star) {
+        let star = p.bump().span;
+        if !matches!(p.peek(), TokenKind::Dot) {
+            return Ok(crate::decl::FunctionHost {
+                name: "*".into(),
+                span: star,
+            });
+        }
+        p.bump();
+        let s = segment(p, "the domain after `*.`, such as `*.example.com`")?;
+        (format!("*.{}", s.name), star.to(s.span))
+    } else {
+        let first = segment(
+            p,
+            "a host, such as `api.openai.com`, `*.example.com` or `*`",
+        )?;
+        (first.name, first.span)
+    };
     while matches!(p.peek(), TokenKind::Dot) {
         p.bump();
         let s = segment(p, "the rest of the host name")?;
@@ -1015,16 +1032,23 @@ fn secret_decl(p: &mut Parser, src: &str) -> Result<SecretDecl, ParseError> {
     })
 }
 
-/// One host a secret is bound to: an exact DNS name, lowercased.
+/// One host a secret is bound to, lowercased: an exact DNS name,
+/// `*.example.com` or `*` (owner, 2026-12-24), read by the one matcher.
 pub(crate) fn secret_host(text: &str) -> Result<String, &'static str> {
     if text.contains("://") || text.contains('/') {
         return Err("is a URL; a secret is bound to a host name such as `api.example.com`");
     }
-    if text.contains('*') {
-        return Err("is a wildcard; a secret is bound to exact host names only");
-    }
     if text.contains(':') {
         return Err("names a port; a secret is bound to a host name, on any port");
+    }
+    if text.contains('*') {
+        return match crate::HostPattern::parse(text) {
+            Ok(p) => Ok(p.to_string()),
+            Err(_) => Err(
+                "is not an accepted wildcard: write an exact host (`api.example.com`), \
+                 `*.example.com` for every name under it at any depth, or `*` for any host",
+            ),
+        };
     }
     let host = text.to_ascii_lowercase();
     let labels: Vec<&str> = host.split('.').collect();

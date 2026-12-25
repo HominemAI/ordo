@@ -230,10 +230,11 @@ pub struct ExternalField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretDecl {
     pub name: Ident,
-    /// Exact host names, lowercased, in the order written. No port, no
-    /// scheme, no wildcard: a wildcard is a promise that whoever controls
-    /// one subdomain may receive the key. Empty for a signing key
-    /// (`secret hookKey`), which is sent nowhere.
+    /// Hosts, lowercased, in the order written: exact names,
+    /// `*.example.com` or `*` ([`crate::HostPattern`], owner 2026-12-24).
+    /// No port, no scheme. The value goes only to a host that matches both
+    /// these and the calling function's `egress` list. Empty for a signing
+    /// key (`secret hookKey`), which is sent nowhere.
     pub hosts: Vec<String>,
     pub span: Span,
 }
@@ -1238,7 +1239,8 @@ pub struct FunctionDecl {
     pub span: Span,
 }
 
-/// One `egress` host, lowercased.
+/// One `egress` host, lowercased: an exact name, `*.example.com` or `*`,
+/// as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionHost {
     pub name: String,

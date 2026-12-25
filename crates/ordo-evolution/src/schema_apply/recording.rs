@@ -1,5 +1,5 @@
 use super::execution::{execute, ExecFailure, Executed};
-use super::fail::SchemaFail;
+use super::fail::{store_in, SchemaFail};
 use super::now_ms;
 use super::state::{schema_state, SchemaState};
 use super::statement::Step;
@@ -39,7 +39,7 @@ pub struct Record<'a> {
 pub async fn record(pool: &Pool, r: &Record<'_>) -> Result<(i64, String), SchemaFail> {
     migrate::ensure_migrations_table(pool)
         .await
-        .map_err(|e| SchemaFail::store_in("$migrations", e))?;
+        .map_err(|e| store_in("$migrations", e))?;
     let seq = migrate::record_migration(
         pool,
         &migrate::MigrationRecord {
@@ -56,7 +56,7 @@ pub async fn record(pool: &Pool, r: &Record<'_>) -> Result<(i64, String), Schema
         },
     )
     .await
-    .map_err(|e| SchemaFail::store_in("$migrations", e))?;
+    .map_err(|e| store_in("$migrations", e))?;
 
     let recorder = ordo_secevent::Recorder::default();
     recorder.observe(
@@ -170,15 +170,16 @@ pub async fn execute_recorded(
 
 /// **The rows checked against what a step held**, before the uniques and
 /// checks land: one that would not land refuses, naming it and the first
-/// rows that break it, `space/id`, with `fix`. Nothing lands then.
-pub async fn check_held(pool: &Pool, held: &[Held], to: &str, fix: &str) -> Result<(), String> {
+/// rows that break it, `space/id`, with `fix`. Nothing lands then. A
+/// database that could not be asked is [`SchemaFail::Store`], its class kept.
+pub async fn check_held(pool: &Pool, held: &[Held], to: &str, fix: &str) -> Result<(), SchemaFail> {
     for h in held {
         let rows = h.breaking(pool, 5).await?;
         if rows.is_empty() {
             continue;
         }
         let (rule, asks) = h.rule(to);
-        return Err(format!(
+        return Err(SchemaFail::Refused(format!(
             "`{}` {rule} ({asks}), and it cannot land: {} break{} it: {}. Nothing \
              landed. Change those rows, then {fix}",
             h.entity,
@@ -191,7 +192,7 @@ pub async fn check_held(pool: &Pool, held: &[Held], to: &str, fix: &str) -> Resu
             },
             if rows.len() == 1 { "s" } else { "" },
             rows.join(", "),
-        ));
+        )));
     }
     Ok(())
 }
@@ -255,8 +256,9 @@ pub struct Landing<'a> {
 /// Why a step's end did not land.
 #[derive(Debug, Clone)]
 pub enum NotLanded {
-    /// Rows break a unique or a check the step held. Nothing landed.
-    HeldBroken(String),
+    /// Rows break a unique or a check the step held, or the database could
+    /// not be asked which rows do ([`SchemaFail::Store`]). Nothing landed.
+    HeldBroken(SchemaFail),
     /// The statements failed. `$migrations` holds a row saying so.
     ExecFailed(ExecFailure),
     /// The statements landed, and a record of the step could not be
@@ -276,14 +278,19 @@ impl NotLanded {
 
     /// Asking again may succeed with nothing changed.
     pub fn transient(&self) -> bool {
-        matches!(self, NotLanded::Internal(_))
+        match self {
+            NotLanded::Internal(_) => true,
+            NotLanded::HeldBroken(f) => f.store().is_some_and(|f| f.is_busy()),
+            NotLanded::ExecFailed(_) => false,
+        }
     }
 }
 
 impl std::fmt::Display for NotLanded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NotLanded::HeldBroken(why) | NotLanded::Internal(why) => f.write_str(why),
+            NotLanded::HeldBroken(why) => write!(f, "{why}"),
+            NotLanded::Internal(why) => f.write_str(why),
             NotLanded::ExecFailed(failure) => write!(f, "{failure}"),
         }
     }

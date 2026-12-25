@@ -1,0 +1,20 @@
+[package]
+name = "ordo-hostpattern"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# A host pattern (`api.example.com`, `*.example.com`, `*`): is it
+# well-formed, and does a name match it. One job (owner, 2026-12-24). The
+# egress kernel and the definition language both depend on it, and it
+# depends on nothing, so it builds for the browser and holds no state, does
+# no I/O and reaches nothing. `ordo-egress/tests/holds_nothing.rs` allows
+# this one ordo crate by name and checks this list stays empty.
+
+[package.metadata.ordo]
+layer = "foundation"
+
+[dependencies]
+
+[lints]
+workspace = true

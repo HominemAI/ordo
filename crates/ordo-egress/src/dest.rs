@@ -39,6 +39,7 @@
 use std::net::SocketAddr;
 
 use crate::deny::DenyList;
+use crate::host::HostPattern;
 use crate::refusal::Refusal;
 
 /// A destination URL that is `https`, and cannot be anything else.
@@ -193,48 +194,58 @@ fn parse_port(s: &str) -> Result<u16, Refusal> {
     }
 }
 
-/// Pin 6: the set of hosts a space has consented to deliver to.
+/// Pin 6: the set of hosts a destination may be.
 ///
 /// §7b: *"adding a host is a new consent — not a config edit."* This type
 /// carries no mutation method for that reason: an [`Allowlist`] is built from
-/// the space's consented grant state at the moment a delivery is prepared,
-/// and there is nothing to call that would widen one in place.
+/// the consented state at the moment a delivery is prepared, and there is
+/// nothing to call that would widen one in place.
 ///
 /// For attestation the allowlist is **exactly the owner-signed destination**
 /// and nothing else, which is what [`Allowlist::exactly`] means. That is a
 /// real narrowing rather than a formality: it is what makes a compromise of
 /// the delivery queue unable to redirect a delivery even to another host the
 /// same space uses for something else.
+///
+/// A list from [`Allowlist::of`] (a function's `egress`, a secret's hosts,
+/// the deployment's list for functions) reads each entry as a
+/// [`HostPattern`]: an exact name, `*.example.com` or `*`. Wildcards were
+/// refused here until the owner ruled them in for functions on 2026-12-24:
+/// *"call endpoints can regularly change. Domains are generally owned by
+/// the same party and domain attack is hardly ever a concern these days.
+/// Wildcards should be allowed."* The app developer chooses the width; no
+/// `egress` line still allows nothing. A pattern never opens an address:
+/// the deny list runs after it on every resolved answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allowlist {
-    hosts: Vec<String>,
+    hosts: Vec<HostPattern>,
 }
 
 impl Allowlist {
-    /// One host, the attestation case.
+    /// One host, exactly, the attestation case. Never read as a pattern.
     pub fn exactly(host: &str) -> Allowlist {
         Allowlist {
-            hosts: vec![host.to_ascii_lowercase()],
+            hosts: vec![HostPattern::exact(host)],
         }
     }
 
-    /// Several — for the sink family, when it arrives.
+    /// Several, each an exact name, `*.example.com` or `*`
+    /// ([`HostPattern::lenient`]: an entry that does not parse matches only
+    /// its own spelling).
     pub fn of(hosts: &[String]) -> Allowlist {
         Allowlist {
-            hosts: hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+            hosts: hosts.iter().map(|h| HostPattern::lenient(h)).collect(),
         }
     }
 
-    /// Exact match on the lowercased hostname. **No suffix matching**, and
-    /// that is deliberate: `*.example.com` in an allowlist is a promise that
-    /// whoever controls one subdomain controls the list, and subdomain
-    /// takeover is the most common way an allowlist stops meaning anything.
+    /// Does `host` match an entry? [`HostPattern::matches`]: an exact name
+    /// ignoring case, `*.example.com` at any depth and never `example.com`
+    /// itself, `*` for any host.
     pub fn permits(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        self.hosts.contains(&host)
+        crate::host::any_matches(&self.hosts, host)
     }
 
-    pub fn hosts(&self) -> &[String] {
+    pub fn hosts(&self) -> &[HostPattern] {
         &self.hosts
     }
 }
@@ -487,14 +498,28 @@ mod tests {
         );
     }
 
+    /// Owner, 2026-12-24: wildcards are allowed for functions, because
+    /// endpoints change and a domain is generally owned by one party. The
+    /// attestation case stays exact.
     #[test]
-    fn an_allowlist_does_not_do_suffix_matching() {
+    fn an_allowlist_takes_wildcards_and_exactly_stays_exact() {
         let a = Allowlist::exactly("hooks.example.com");
         assert!(a.permits("hooks.example.com"));
         assert!(a.permits("HOOKS.EXAMPLE.COM"));
         assert!(!a.permits("example.com"));
         assert!(!a.permits("evil.hooks.example.com"));
         assert!(!a.permits("hooks.example.com.evil.net"));
+        assert!(!Allowlist::exactly("*").permits("example.com"));
+        assert!(!Allowlist::exactly("*.example.com").permits("a.example.com"));
+
+        let w = Allowlist::of(&["*.example.com".into()]);
+        assert!(w.permits("a.example.com"));
+        assert!(w.permits("a.b.example.com"));
+        assert!(!w.permits("example.com"));
+        assert!(!w.permits("example.com.evil.net"));
+        assert!(Allowlist::of(&["*".into()]).permits("anything.example.net"));
+        assert!(!Allowlist::of(&[]).permits("example.com"));
+        assert!(!Allowlist::of(&["api.*.com".into()]).permits("api.x.com"));
     }
 
     #[tokio::test]

@@ -466,25 +466,23 @@ impl TenantOps {
     /// carried: not its host, not its credential.
     ///
     /// `id` must already be reserved in the registry. Custody is minted
-    /// here, with the database. Answers the database's label.
-    pub async fn clone_database(&self, id: &str) -> Result<String, String> {
+    /// here, with the database. Answers the database's label. A failure
+    /// keeps the store's class (AGENTS.md rule 9), so a busy pool is asked
+    /// again; any other is broken, in its own words.
+    pub async fn clone_database(&self, id: &str) -> Result<String, ordo_fault::StoreFault> {
         let attachment = self
             .target_for(id, &BoundParams::default())
-            .map_err(|e| e.message)?;
-        let routing = self
-            .routing
-            .as_ref()
-            .ok_or("this server has no tenant databases to give")?;
+            .map_err(|e| ordo_fault::StoreFault::unavailable(e.message))?;
+        let routing = self.routing.as_ref().ok_or_else(|| {
+            ordo_fault::StoreFault::unavailable("this server has no tenant databases to give")
+        })?;
         let target = routing.target(&attachment);
         let now = ordo_exec::clock::now_secs();
-        let pre = self
-            .preflight(routing, id, &target, now)
-            .await
-            .map_err(|e| e.to_string())?;
+        let pre = self.preflight(routing, id, &target, now).await?;
         let label = pre.label();
         tenants::at_phase(&self.pool, id, tenants::Phase::Targeted, &label, now)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ordo_exec::store_fault)?;
         crate::provision::commit_target(
             &self.pool,
             self.keys.as_ref(),
@@ -493,8 +491,7 @@ impl TenantOps {
             routing.stream.as_deref(),
             now,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         Ok(label)
     }
 

@@ -149,7 +149,8 @@ pub enum ExecFailure {
         lock_attempts: Option<u32>,
         transactional: usize,
         validated_before: usize,
-        dropped: Result<(), String>,
+        /// The drop's own failure, its class kept (boxed for the size).
+        dropped: Result<(), Box<ordo_fault::StoreFault>>,
     },
     /// The transaction committed and a concurrent index after it did not
     /// become valid. Columns and constraints are live; this index is
@@ -356,7 +357,7 @@ pub async fn execute_with(
             ])
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string());
+            .map_err(|e| Box::new(ordo_exec::store_fault(e)));
         return Err(ExecFailure::Validate {
             table: s.table.as_str().into(),
             constraint: constraint.into(),

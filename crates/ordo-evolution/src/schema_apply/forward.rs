@@ -1,6 +1,6 @@
 use super::applying::{apply, apply_planned, without_drops, Applied, ApplyRefusal};
 use super::choices::Choices;
-use super::fail::SchemaFail;
+use super::fail::{store_in, SchemaFail};
 use super::naming::{recompile, record_orphans};
 use super::planning::{plan_with, Plan};
 use super::program::Program;
@@ -541,7 +541,7 @@ pub async fn apply_everywhere_except_default(
     let targets = resolver
         .targets()
         .await
-        .map_err(|e| SchemaFail::store_in("could not list the deployment's databases", e))?;
+        .map_err(|e| store_in("could not list the deployment's databases", e))?;
     let applied = futures::stream::iter(
         targets
             .into_iter()
@@ -572,7 +572,7 @@ pub async fn apply_everywhere(
     let targets = resolver
         .targets()
         .await
-        .map_err(|e| SchemaFail::store_in("could not list the deployment's databases", e))?;
+        .map_err(|e| store_in("could not list the deployment's databases", e))?;
 
     // Attached first, control last. Stable within each group, so the order
     // is the resolver's beyond the one move this makes.

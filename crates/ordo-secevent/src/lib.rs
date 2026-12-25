@@ -149,12 +149,17 @@ pub use chain::{
     decode_entry, encode_entry, hash_entry, verify_stream, verify_stream_from, ChainedEntry,
     DecodeError,
 };
-pub use collapse::{CollapseKey, Collapser, DEFAULT_CAP, DEFAULT_WINDOW_SECS};
-pub use event::{
-    sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry, Subject,
-    SubjectKind, TokenFacts, DEPLOYMENT_KEY,
+pub use collapse::{
+    window_secs_from, CollapseKey, Collapser, DEFAULT_CAP, DEFAULT_WINDOW_SECS, MAX_WINDOW_SECS,
+    MIN_WINDOW_SECS, WINDOW_SECS_ENV,
 };
-pub use recorder::{relationship, route, Observation, Recorder, Relationship, Stamp};
+pub use event::{
+    sanitize_host, sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry,
+    Subject, SubjectKind, TokenFacts, DEPLOYMENT_KEY,
+};
+pub use recorder::{
+    relationship, route, BlockedEgress, Observation, Recorder, Relationship, Stamp,
+};
 pub use store::{
     check_prune, checkpoint, checkpoint_at, prune_to_checkpoint, security_signer_from_env,
     verifiable_from, InMemorySecurityStore, Retention, SecurityStore, StreamCheckpoint,

@@ -53,6 +53,9 @@ function viewerWithoutTags(): string {
     ['  myNotes\n  publicNotes\n  std.person.tenants\n}', '  myNotes\n  std.person.tenants\n}'],
     [/\nexternal published from notes\.publicNotes shared \{[^}]*\}\n/, '\n'],
     [/\nop publicNotes public =\n(  .*\n)+/, '\n'],
+    // Pinned notes read `published` too (tests/service). The block ends
+    // the file; its table stays, orphaned.
+    [/\n# Pinned notes: [\s\S]*$/, '\n'],
   ];
   for (const [from, to] of swaps) {
     if (typeof from === 'string') expect(source, `viewer.ordo still holds ${from}`).toContain(from);

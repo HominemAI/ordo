@@ -13,6 +13,13 @@ import type { Branded } from '@hominemai/ordo-sdk/core/brand.js';
 
 /** Every entity id type in this deployment, keyed by entity name. */
 /**
+ * An id addressing `pins`.
+ *
+ * Typed-id prefix `pins`, so a value looks like `pins_…`. The brand is compile-time only; the wire sees the string.
+ */
+export type PinsId = Branded<string, 'pins'>;
+
+/**
  * An id addressing `published`.
  *
  * Typed-id prefix `publ`, so a value looks like `publ_…`. The brand is compile-time only; the wire sees the string.

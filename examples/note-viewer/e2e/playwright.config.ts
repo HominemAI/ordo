@@ -77,12 +77,25 @@ export default defineConfig({
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
       },
     },
+    // A routine reads notes v2 as note_viewer itself, from a team's space,
+    // in the tenant each row names (plan-federation-service-spaces.md, I7):
+    // let in, a tenant that never let the team in, turned off. It makes
+    // tenants in both and changes no program, so it runs before v3.
+    {
+      name: 'service',
+      testMatch: /service\/.*\.spec\.ts/,
+      dependencies: ['door'],
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
+      },
+    },
     // Notes v3 applied over the running notes v2 (plan-versions.md, increment
     // 7a). It changes notes' program for the whole stack, so it runs after.
     {
       name: 'v3',
       testMatch: /v3\/.*\.spec\.ts/,
-      dependencies: ['api', 'browser', 'spaces'],
+      dependencies: ['api', 'browser', 'spaces', 'service'],
       use: {
         ...devices['Desktop Chrome'],
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },

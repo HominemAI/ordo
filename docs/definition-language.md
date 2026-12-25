@@ -2736,7 +2736,33 @@ and its tenant spaces, and every peer read is made in one of them (owner,
     never read in the default space;
   - a routine that names none reads the default, as above. The granter
     never picks a tenant for a call.
-  See "Routines, two tiers" for the form.
+  See "Routines, two tiers" for the form. `examples/note-viewer` uses it
+  for a team's pinned notes:
+
+```
+entity pins {
+  tenant: text
+  note -> published
+  title: text = ""
+  seen: datetime?
+}
+
+routine readPins {
+  trigger every 10s
+  run($now: datetime):
+    pins[id, tenant, t: note.title]
+    each -> peer notes at tenant
+      set pins { id: id, title: t, seen: $now }
+}
+```
+
+  - The page writes `tenant` and `note`. `note` holds an id of the
+    external the routine reads, `published`, so the page takes it from a
+    read of that same external, made for the person in that tenant. An
+    id read through another external of the same table has another
+    prefix and is refused, `not_found`.
+  - The external must be one the granter answers as itself: here notes'
+    `publicNotes`. Its `myNotes` answers nothing as itself.
 - Who makes the call decides how it is made (owner, 2026-12-15, ask 5).
   A person's op calls for that person. A call with nobody signed in is
   made as this deployment itself. No line in the `peer` block changes

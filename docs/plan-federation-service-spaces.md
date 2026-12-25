@@ -3,7 +3,7 @@
 Status: **plan, decided after 3 passes, 2026-12-11. Building since the
 owner's "now" (board `federation-service-calls-past-own-space` ask 7,
 2026-12-15): I1, I2, I3, I5 and I6 built; I4 dropped (ask 5); routine
-calls built (asks 8 to 10, 2026-12-22); I7 and I8 not.** Parked
+calls built (asks 8 to 10, 2026-12-22); I7 built (the example and e2e); I8 not.** Parked
 work from board task `federation-build-5-choices-from-steps`, asks 24, 33
 and 34. Pass 2's review is not kept in the repo; its findings are folded in.
 
@@ -200,7 +200,7 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 | I4 (dropped) | ~~The `as itself` mark on a `peer` line.~~ Dropped (owner, 2026-12-15, ask 5): who makes the call decides it. A routine's call has no person and is the service call; a person's op calls for that person. The limit: a person's click cannot trigger a service read. | none | | |
 | I5 | The grantee's `std.peer.setGrantee`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. **Built** (branch `fed-grantee-relay`), see below. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
 | I6 (built) | M1: the first call for a new person runs `on_sign_in`. | `peer_door.rs`: `on-signup` gives a tenant; `off` gives none; the hourly limit holds | A tenant made with self-serve `off`; 2 tenants for 1 person | S |
-| I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). Docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
+| I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). **Built** (branch `fed-i7-example`), see below. Docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
 | I8 | The console's Grantees screen for a tenant: the list, on and off. | console tests | An owner cannot turn a row off | S |
 
 About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
@@ -274,6 +274,16 @@ Removed: `AccessChecker::unnamed_space`, `PeerDoor::unnamed_space`, `several_let
 - A tenant that refuses (owner, 2026-12-24, Q8): the door answers `GranteeNotLetIn` as its own class, `tenant_not_let_in` (`AccessChecker::peer_refused`). `in_row_space` keeps it as `PeerReadFail::TENANT_NOT_LET_IN`; `peer_reads::serve` reads nothing there and answers the tenant; `run_each_on` skips its rows as it skips a null field, and the runner logs the count, the peer and the fix. Every other refusal, and `peer_unavailable`, still fails the run. With every tenant refusing, every row is skipped and the run succeeds.
 - A row sees only rows read in the tenant it named. Each served row carries its tenant (`$tenant`), and the join's `ON` adds `$tenant = <the row's field>` (`peer_reads::join_by_tenant`). 2 tenants may hold the same key. A person's call is not touched.
 - Tests: `ordo-host/tests/peer_routine_calls.rs` (`each_row_names_its_tenant_and_the_granter_decides_from_its_list`, `a_row_joins_only_the_rows_of_the_tenant_it_named`, `a_routine_that_names_no_tenant_reads_the_default_space`, `only_a_routines_row_names_a_space_for_a_call_as_itself`, `one_tenant_of_3_refusing_skips_its_row_and_serves_the_rest`, `a_granter_that_is_down_still_fails_the_run`, `a_refusal_of_the_whole_call_still_fails_the_run`); `ordo-conformance/tests/routine_peer_at.rs` (the form and its 3 compile errors); `ordo-syntax/tests/routine_peer_at.rs` (the parse); `clients/ordo-cdk/test/routine.test.ts` (`peerAt`). The runner is driven run by run (`RoutineRunner::run`), not by the supervisor.
+
+**I7 as built.**
+
+- The example: note_viewer's pinned notes (`examples/note-viewer/viewer.ordo`). A tenant of note_viewer is a team. `pins` holds `tenant`, the id of a tenant at notes v2, and `note`, a ref to `published`. The page writes both with `pinNote`.
+- The page lets the team in at the picked tenant, or turns it off, with `std.peer.setGrantee`, called in the team's space. It takes pinnable ids from `publicNotesIn`, a read of `published` for the person in that tenant.
+- The routine `readPins` (`every 10s`) reads `note.title` and `note.body` with `each -> peer notes at tenant`, and writes them and `seen`.
+- notes v2's grant adds `std.space.setGrantee`; so do notes v3 and the e2e fixtures, so a later apply does not drop it.
+- The e2e: project `service`, `tests/service/pinned-notes.spec.ts`. Let in and read; a tenant that never let the team in, skipped while the other is read on 2 later runs; turned off, then a new title at notes v2 never shows. It waits for the routine's clock. Local run: 18 passed, 0 failed.
+- Not built as 2.4 writes it: the tenants at both deployments are made by the developers (`ordo space create --owner`), not by self-serve (steps 1 and 2); the page lets in with a press, not silently (step 3).
+- Found on the way: a ref to an external checks the id's prefix only. An id read through `entries` (`myNotes`) is refused as a `published` ref, `not_found`. The page reads ids from `published` itself.
 
 **Reuse (rule 11).** Called, never copied:
 

@@ -696,10 +696,12 @@ impl FnSettings {
     /// One function's limits: its own `limit` where it has one, else this
     /// deployment's defaults, then [`FnSettings::apply`].
     pub fn limits_of(&self, entry: &FnEntry) -> Limits {
-        let mut l = Limits::default();
-        l.memory_bytes = self.memory_bytes as usize;
-        l.cpu = Duration::from_secs(self.cpu_secs);
-        l.wall = Duration::from_secs(self.wall_secs);
+        let mut l = Limits {
+            memory_bytes: self.memory_bytes as usize,
+            cpu: Duration::from_secs(self.cpu_secs),
+            wall: Duration::from_secs(self.wall_secs),
+            ..Limits::default()
+        };
         if let Some(ms) = entry.decl.limits.wall_ms {
             l.wall = Duration::from_millis(ms);
         }

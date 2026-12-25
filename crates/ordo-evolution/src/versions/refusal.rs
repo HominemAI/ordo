@@ -532,6 +532,19 @@ impl From<PoolError> for VersionRefusal {
     }
 }
 
+/// A stored version that could not be read, as a store fault: the
+/// registry's own pool error keeps its class and its cause; any other
+/// refusal (a version not stored, a collision) is a broken store, its words
+/// kept.
+impl From<VersionRefusal> for ordo_fault::StoreFault {
+    fn from(e: VersionRefusal) -> ordo_fault::StoreFault {
+        match e {
+            VersionRefusal::Store(p) => ordo_exec::store_fault(p),
+            other => ordo_fault::StoreFault::unavailable(other.to_string()),
+        }
+    }
+}
+
 impl From<RegistryRefusal> for VersionRefusal {
     fn from(e: RegistryRefusal) -> VersionRefusal {
         match e {

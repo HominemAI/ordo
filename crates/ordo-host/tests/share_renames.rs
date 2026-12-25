@@ -473,3 +473,32 @@ async fn a_share_follows_a_stored_step_and_its_activation() {
     );
     assert!(opens(&ops, &w.engine, "p_m", "std.memos.get").await.1);
 }
+
+/// **A full pool at a move's switch is busy** (AGENTS.md rule 9): the
+/// shares' names and the grants the new version refuses are read through
+/// the pool, and a busy one keeps its class, so the move's switch answers
+/// `server_busy` rather than a broken registry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_at_the_switch_is_busy() {
+    let pg = Pg::scoped("ordo_share_switch_busy");
+    pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .expect("reset");
+    let pool = Pool::connect(PoolConfig {
+        db: pg.db.clone(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("a pool");
+    let held = pool.begin().await.expect("the one connection");
+    let e = ordo_host::share_names::follow(&pool, &[(SPACE.into(), "1.1.0".into())], 10)
+        .await
+        .expect_err("no connection to read the shares on");
+    assert!(e.is_busy(), "{e}");
+    let e = ordo_host::grant_kills::record_at_switch(&pool, SPACE, "1.0.0", "1.1.0", 10)
+        .await
+        .expect_err("no connection to read the grants on");
+    assert!(e.is_busy(), "{e}");
+    drop(held);
+}

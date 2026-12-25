@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ordo_exec::{sql_lit, Pool, PoolError};
+use ordo_fault::StoreFault;
 use ordo_identity::OpPin;
 
 /// The table, in the control database.
@@ -65,13 +66,15 @@ pub fn refused_by(
 /// `space` that `to` refuses. The grants made in the tenant are read from
 /// the grant registry (`$capabilitygrant`); `to`'s ops from its stored
 /// source. Returns the grants recorded. A registry not made yet holds none.
+/// A failure is the store's, its class kept (AGENTS.md rule 9); a stored
+/// version that is missing or does not compile is a broken store.
 pub async fn record_at_switch(
     control: &Pool,
     space: &str,
     from: &str,
     to: &str,
     at: u64,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, StoreFault> {
     // A share's names follow the step's renames first, so a share is judged
     // under the names `to` reads it by (`crate::share_names`). A share a
     // rename alone would refuse is not killed.
@@ -86,7 +89,7 @@ pub async fn record_at_switch(
     {
         Ok(r) => r,
         Err(e) if e.is_missing_table() => return Ok(Vec::new()),
-        Err(e) => return Err(format!("the grant registry: {e}")),
+        Err(e) => return Err(ordo_exec::store_fault_in("the grant registry", e)),
     };
     let mut grants: BTreeMap<String, BTreeMap<String, OpPin>> = BTreeMap::new();
     for r in rows {
@@ -105,10 +108,11 @@ pub async fn record_at_switch(
     let artifact = crate::versions::Versions::on(control)
         .get(to)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("version `{to}` is not stored"))?;
-    let fixture = ordo_conformance::Fixture::from_source(&artifact.source, "")
-        .map_err(|e| format!("version `{to}` does not compile here: {e}"))?;
+        .map_err(StoreFault::from)?
+        .ok_or_else(|| StoreFault::unavailable(format!("version `{to}` is not stored")))?;
+    let fixture = ordo_conformance::Fixture::from_source(&artifact.source, "").map_err(|e| {
+        StoreFault::unavailable(format!("version `{to}` does not compile here: {e}"))
+    })?;
     let mut current = BTreeMap::new();
     for s in crate::op_catalog::build_specs(&fixture) {
         if let Some(mut pin) = crate::op_catalog::op_pin(&fixture, &s.name) {
@@ -126,7 +130,7 @@ pub async fn record_at_switch(
     if killed.is_empty() {
         return Ok(killed);
     }
-    control.rows(DDL).await.map_err(|e| e.to_string())?;
+    control.rows(DDL).await.map_err(ordo_exec::store_fault)?;
     let values: Vec<String> = killed
         .iter()
         .map(|id| {
@@ -146,7 +150,7 @@ pub async fn record_at_switch(
             values.join(", ")
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(ordo_exec::store_fault)?;
     Ok(killed)
 }
 

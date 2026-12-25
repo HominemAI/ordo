@@ -246,15 +246,6 @@ impl FnTable {
     }
 }
 
-/// A stored version that could not be read, as a store fault: the
-/// registry's own pool error keeps its class; any other refusal is broken.
-fn version_fault(e: crate::versions::VersionRefusal) -> StoreFault {
-    match e {
-        crate::versions::VersionRefusal::Store(p) => ordo_exec::store_fault(p),
-        other => StoreFault::unavailable(other.to_string()),
-    }
-}
-
 /// A backfill's function table that could not be read: a busy store is
 /// asked again with backoff (`busy`), anything else stops the fill.
 fn fill_failure(f: StoreFault) -> crate::backfill::FunctionFailure {
@@ -866,7 +857,7 @@ impl HostFunctions {
         let stored = crate::versions::Versions::on(pool)
             .get(version)
             .await
-            .map_err(version_fault)?
+            .map_err(StoreFault::from)?
             .ok_or_else(|| {
                 StoreFault::unavailable(format!("version {version} is not in the registry"))
             })?;
@@ -1156,7 +1147,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 let stored = crate::versions::Versions::on(&self.control)
                     .get(&chunk.version)
                     .await
-                    .map_err(|e| fill_failure(version_fault(e)))?
+                    .map_err(|e| fill_failure(e.into()))?
                     .ok_or_else(|| {
                         FunctionFailure::Unavailable(format!(
                             "version {} is not stored",

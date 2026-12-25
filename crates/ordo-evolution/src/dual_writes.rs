@@ -1654,7 +1654,7 @@ impl RunMove<'_> {
         // the new pin reads them too.
         crate::grant_kills::record_at_switch(cx.control, tenant, &m.from, &m.to, at)
             .await
-            .map_err(|e| EvolveRefusal::Store(e.into()))?;
+            .map_err(EvolveRefusal::Store)?;
         let change = v.switch_dual_move(tenant, actor, at, until).await?;
         raise_fence(target, tenant, change.epoch).await?;
         // Released once the fence names the new pin: a write held under

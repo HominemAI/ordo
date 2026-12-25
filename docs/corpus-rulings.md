@@ -12496,3 +12496,6 @@ to be the most common. That is ask 14 on the same task.
   that calls with no person are expected to be the most common, the owner
   answered *"ok"*. It stays an opt-in: a grant written without it serves
   only signed-in people.
+  The owner added in conversation the same day: *"In the future I may
+  argue to make it the default."* So this is the answer for now, and the
+  build keeps the default changeable in one place.

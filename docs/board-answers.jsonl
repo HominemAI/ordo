@@ -2039,4 +2039,7 @@
 {"seq": 2041, "item": "federation-service-calls-past-own-space", "ask": 11, "at": "2026-12-25T04:18:36Z", "status": "open", "text": "yes", "source": "page", "read": true}
 {"seq": 2042, "item": "federation-service-calls-past-own-space", "ask": 0, "at": "2026-12-25T04:18:44Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2043, "item": "federation-service-calls-past-own-space", "ask": 11, "at": "2026-12-24", "status": "decided", "text": "yes", "source": "record", "read": true}
-{"seq": 2044, "item": "federation-service-calls-past-own-space", "ask": 12, "at": "2026-12-25T04:52:38Z", "status": "open", "text": "ok", "source": "page", "read": false}
+{"seq": 2044, "item": "federation-service-calls-past-own-space", "ask": 12, "at": "2026-12-25T04:52:38Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 2045, "item": "federation-service-calls-past-own-space", "ask": 12, "at": "2026-12-24", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 2046, "item": "function-egress-wildcard-hosts-in-the", "ask": 0, "at": "2026-12-24", "status": "decided", "text": "but call endpoints can regularly change. Domains are generally owned by the same party and domain attack is hardly ever a concern these days. Wildcards should be allowed. Add that to the board.", "source": "record", "read": true}
+{"seq": 2047, "item": "function-egress-log-every-blocked-outbound", "ask": 0, "at": "2026-12-24", "status": "decided", "text": "Add logging, so when an attempt is made to hit a particular domain it is logged whereveer we log.", "source": "record", "read": true}

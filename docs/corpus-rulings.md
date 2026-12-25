@@ -12380,3 +12380,28 @@ logged instead?" The owner answered "yes".
 
 Reasoning (Claude's, in the recommendation the owner agreed to): one tenant
 turning the service off should not stop the rows of the others.
+
+## 2026-12-24: the routine's words; function egress wildcards and logging
+
+- **`federation-service-calls-past-own-space`, ask 12 (board).** Asked
+  whether to keep the words `peer` and `at` in `each -> peer notes at
+  account`, the owner answered *"ok"*. The words stay. This answers the
+  words only. Whether a routine reading a peer amends the spec's "the
+  language has no I/O" line was raised in conversation the same day and is
+  not ruled.
+- **`function-egress-wildcard-hosts-in-the` (conversation).** Told that a
+  function's `egress` list matches exact host names and refuses
+  `*.example.com` by design, the owner wrote: *"but call endpoints can
+  regularly change. Domains are generally owned by the same party and
+  domain attack is hardly ever a concern these days. Wildcards should be
+  allowed. Add that to the board."* Wildcards are allowed in a function's
+  `egress` list. The forms (leading `*.` only, depth, secrets, the
+  private-hosts setting) are 4 open asks and are not ruled. This reverses
+  the reasoning in `crates/ordo-egress/src/dest.rs` for functions.
+- **`function-egress-log-every-blocked-outbound` (conversation).** Told
+  that a blocked outbound call leaves no trace when the function's code
+  catches the refusal, the owner wrote: *"Add logging, so when an attempt
+  is made to hit a particular domain it is logged whereveer we log."*
+  Claude's reading, not the owner's words: "wherever we log" is the run's
+  record and the security log. Whether allowed calls go in the security
+  log too is an open ask.

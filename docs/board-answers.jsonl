@@ -2039,3 +2039,4 @@
 {"seq": 2041, "item": "federation-service-calls-past-own-space", "ask": 11, "at": "2026-12-25T04:18:36Z", "status": "open", "text": "yes", "source": "page", "read": true}
 {"seq": 2042, "item": "federation-service-calls-past-own-space", "ask": 0, "at": "2026-12-25T04:18:44Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2043, "item": "federation-service-calls-past-own-space", "ask": 11, "at": "2026-12-24", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2044, "item": "federation-service-calls-past-own-space", "ask": 12, "at": "2026-12-25T04:52:38Z", "status": "open", "text": "ok", "source": "page", "read": false}

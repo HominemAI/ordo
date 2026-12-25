@@ -1718,7 +1718,7 @@ mod tests {
 
     #[test]
     fn a_bad_private_host_refuses_the_boot_even_with_mail_off() {
-        for bad in ["*.internal", "relay:25", "10.1.0.0/8"] {
+        for bad in ["api.*.internal", "relay:25", "10.1.0.0/8"] {
             let (var, detail) = parse(&[(PRIVATE_HOSTS_ENV, bad)]).err().unwrap();
             assert_eq!(var, PRIVATE_HOSTS_ENV, "{bad}");
             // The boot line prefixes the name; the detail does not repeat it.
@@ -1880,7 +1880,7 @@ mod tests {
             assert_eq!(var, TLS_ENV, "{bad}");
             assert!(detail.contains("none (no encryption)"), "{detail}");
         }
-        for bad in ["*.internal", "localhost:1025", "10.1.0.0/8"] {
+        for bad in ["api.*.internal", "localhost:1025", "10.1.0.0/8"] {
             let mut p = base.to_vec();
             p.push((PRIVATE_HOSTS_ENV, bad));
             let (var, detail) = parse(&p).err().unwrap();

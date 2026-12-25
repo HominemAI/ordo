@@ -473,7 +473,33 @@ pub struct FnSettings {
     /// `ORDO_FN_FETCHES_CEILING`: the most `ORDO_FN_FETCHES` may be, and
     /// what a function's own value would be held to.
     pub fetches_ceiling: u32,
+    /// `ORDO_FN_MEMORY_BYTES`: memory a function gets without a `limit`.
+    pub memory_bytes: u64,
+    /// `ORDO_FN_MEMORY_CEILING_BYTES`: what a function's own `limit` is
+    /// held to.
+    pub memory_ceiling_bytes: u64,
+    /// `ORDO_FN_CPU_SECS`: CPU time a function gets without a `limit`.
+    pub cpu_secs: u64,
+    /// `ORDO_FN_CPU_CEILING_SECS`.
+    pub cpu_ceiling_secs: u64,
+    /// `ORDO_FN_WALL_SECS`: wall time a function gets without a `limit`.
+    pub wall_secs: u64,
+    /// `ORDO_FN_WALL_CEILING_SECS`.
+    pub wall_ceiling_secs: u64,
 }
+
+/// A function's memory, CPU and wall time, by default and at most (owner,
+/// 2026-12-24: a number is a setting). The ceilings may be lowered and
+/// not raised past what the language allows (`ordo_schema::function`
+/// `MAX_MEMORY_BYTES`, `MAX_CPU_MS`, `MAX_WALL_MS`), because `ordo check`
+/// and `ordo apply` refuse a `limit` over those before any deployment's
+/// settings are known.
+pub const MEMORY_ENV: &str = "ORDO_FN_MEMORY_BYTES";
+pub const MEMORY_CEILING_ENV: &str = "ORDO_FN_MEMORY_CEILING_BYTES";
+pub const CPU_ENV: &str = "ORDO_FN_CPU_SECS";
+pub const CPU_CEILING_ENV: &str = "ORDO_FN_CPU_CEILING_SECS";
+pub const WALL_ENV: &str = "ORDO_FN_WALL_SECS";
+pub const WALL_CEILING_ENV: &str = "ORDO_FN_WALL_CEILING_SECS";
 
 /// Outbound calls one function call may make (owner, 2026-12-24: a number
 /// is a setting).
@@ -500,6 +526,12 @@ impl Default for FnSettings {
             log_blocked: true,
             fetches: ordo_fn::DEFAULT_MAX_FETCHES,
             fetches_ceiling: ordo_fn::MAX_FETCHES_CEILING,
+            memory_bytes: Limits::default().memory_bytes as u64,
+            memory_ceiling_bytes: ordo_schema::function::MAX_MEMORY_BYTES,
+            cpu_secs: Limits::default().cpu.as_secs(),
+            cpu_ceiling_secs: ordo_schema::function::MAX_CPU_MS / 1000,
+            wall_secs: Limits::default().wall.as_secs(),
+            wall_ceiling_secs: ordo_schema::function::MAX_WALL_MS / 1000,
         }
     }
 }
@@ -571,7 +603,67 @@ impl FnSettings {
             1,
             fetches_ceiling,
         )?;
+        // A whole number from `min` to `max`; the refusal names the range
+        // and the default.
+        let whole = |var: &'static str, default: u64, min: u64, max: u64| match get(var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            None => Ok(default),
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) if (min..=max).contains(&n) => Ok(n),
+                _ => Err((
+                    var,
+                    format!(
+                        "`{v}` is not a whole number from {min} to {max}; the default is {default}"
+                    ),
+                )),
+            },
+        };
+        let min_memory = ordo_schema::function::MIN_MEMORY_BYTES;
+        let memory_ceiling_bytes = whole(
+            MEMORY_CEILING_ENV,
+            d.memory_ceiling_bytes,
+            min_memory,
+            ordo_schema::function::MAX_MEMORY_BYTES,
+        )?;
+        let memory_bytes = whole(
+            MEMORY_ENV,
+            d.memory_bytes.min(memory_ceiling_bytes),
+            min_memory,
+            memory_ceiling_bytes,
+        )?;
+        let cpu_ceiling_secs = whole(
+            CPU_CEILING_ENV,
+            d.cpu_ceiling_secs,
+            1,
+            ordo_schema::function::MAX_CPU_MS / 1000,
+        )?;
+        let cpu_secs = whole(
+            CPU_ENV,
+            d.cpu_secs.min(cpu_ceiling_secs),
+            1,
+            cpu_ceiling_secs,
+        )?;
+        let wall_ceiling_secs = whole(
+            WALL_CEILING_ENV,
+            d.wall_ceiling_secs,
+            1,
+            ordo_schema::function::MAX_WALL_MS / 1000,
+        )?;
+        let wall_secs = whole(
+            WALL_ENV,
+            d.wall_secs.min(wall_ceiling_secs),
+            1,
+            wall_ceiling_secs,
+        )?;
         Ok(FnSettings {
+            memory_bytes,
+            memory_ceiling_bytes,
+            cpu_secs,
+            cpu_ceiling_secs,
+            wall_secs,
+            wall_ceiling_secs,
             body_bytes: body as usize,
             blob_bytes: blob,
             fetch_body_bytes: fetch as usize,
@@ -594,8 +686,30 @@ impl FnSettings {
     pub fn ceilings(&self) -> Limits {
         Limits {
             max_fetches: self.fetches_ceiling,
+            memory_bytes: self.memory_ceiling_bytes as usize,
+            cpu: Duration::from_secs(self.cpu_ceiling_secs),
+            wall: Duration::from_secs(self.wall_ceiling_secs),
             ..Limits::ceilings()
         }
+    }
+
+    /// One function's limits: its own `limit` where it has one, else this
+    /// deployment's defaults, then [`FnSettings::apply`].
+    pub fn limits_of(&self, entry: &FnEntry) -> Limits {
+        let mut l = Limits::default();
+        l.memory_bytes = self.memory_bytes as usize;
+        l.cpu = Duration::from_secs(self.cpu_secs);
+        l.wall = Duration::from_secs(self.wall_secs);
+        if let Some(ms) = entry.decl.limits.wall_ms {
+            l.wall = Duration::from_millis(ms);
+        }
+        if let Some(ms) = entry.decl.limits.cpu_ms {
+            l.cpu = Duration::from_millis(ms);
+        }
+        if let Some(b) = entry.decl.limits.memory_bytes {
+            l.memory_bytes = b as usize;
+        }
+        self.apply(l)
     }
 
     /// The egress kernel's limits for functions, with this request cap.
@@ -681,6 +795,59 @@ mod settings_tests {
         let (got, why) = read(&[(N, "30"), (CEIL, "20")]).unwrap_err();
         assert_eq!(got, N);
         assert!(why.contains("from 1 to 20"), "{why}");
+    }
+
+    /// Owner, 2026-12-24: a function's memory, CPU and wall time, by
+    /// default and at most, are settings with the language's maximum as cap.
+    #[test]
+    fn a_functions_memory_cpu_and_wall_time_are_settings() {
+        use super::{
+            CPU_CEILING_ENV, CPU_ENV, MEMORY_CEILING_ENV, MEMORY_ENV, WALL_CEILING_ENV, WALL_ENV,
+        };
+        let d = read(&[]).unwrap();
+        assert_eq!(d.memory_bytes, 128 * 1024 * 1024);
+        assert_eq!((d.cpu_secs, d.wall_secs), (10, 60));
+        let c = d.ceilings();
+        assert_eq!(c.memory_bytes, 512 * 1024 * 1024);
+        assert_eq!(c.cpu.as_secs(), 60);
+        assert_eq!(c.wall.as_secs(), 900);
+        let s = read(&[
+            (MEMORY_ENV, "67108864"),
+            (CPU_ENV, "5"),
+            (WALL_ENV, "30"),
+            (WALL_CEILING_ENV, "120"),
+            (CPU_CEILING_ENV, "20"),
+            (MEMORY_CEILING_ENV, "268435456"),
+        ])
+        .unwrap();
+        let c = s.ceilings();
+        assert_eq!(c.wall.as_secs(), 120);
+        assert_eq!(c.cpu.as_secs(), 20);
+        assert_eq!(c.memory_bytes, 256 * 1024 * 1024);
+        // A lower ceiling holds the default under it.
+        let low = read(&[(WALL_CEILING_ENV, "30")]).unwrap();
+        assert_eq!(low.wall_secs, 30);
+        for (var, v) in [
+            (MEMORY_ENV, "1048576"),
+            (MEMORY_CEILING_ENV, "536870913"),
+            (MEMORY_CEILING_ENV, "1048576"),
+            (CPU_ENV, "0"),
+            (CPU_CEILING_ENV, "61"),
+            (WALL_ENV, "0"),
+            (WALL_CEILING_ENV, "901"),
+            (WALL_ENV, "soon"),
+        ] {
+            let (got, why) = read(&[(var, v)]).unwrap_err();
+            assert_eq!(got, var, "{v}");
+            assert!(
+                why.contains("whole number") && why.contains(" to "),
+                "{why}"
+            );
+        }
+        // Over a ceiling the deployment set, the refusal names the default.
+        let (got, why) = read(&[(WALL_ENV, "100"), (WALL_CEILING_ENV, "90")]).unwrap_err();
+        assert_eq!(got, WALL_ENV);
+        assert!(why.contains("from 1 to 90"), "{why}");
     }
 
     /// Owner, 2026-12-24: blocked calls go to the security log, "on by
@@ -1229,7 +1396,7 @@ impl FunctionRunner for HostFunctions {
                 }),
                 None => Arc::new(NoBlobs),
             };
-            let limits = self.settings.apply(entry.limits());
+            let limits = self.settings.limits_of(&entry);
             let uses: Vec<String> = entry.decl.uses.iter().map(|u| u.name.clone()).collect();
             // A function without `uses` reaches no op, and pays for no
             // delegation.
@@ -1354,7 +1521,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 input: chunk.input,
                 egress: chunk.hosts,
                 secrets: chunk.secrets,
-                limits: self.settings.apply(entry.limits()),
+                limits: self.settings.limits_of(&entry),
                 fetch: self.fetch.clone(),
                 scrub,
                 blobs: Arc::new(NoBlobs),

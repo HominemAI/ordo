@@ -169,9 +169,9 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 
 | Limit | Default | Ceiling | Over it |
 |---|---|---|---|
-| Memory | 128 MB | 512 MB | `function_oom` |
-| CPU | 10 s | 60 s | `function_timeout` |
-| Wall time | 60 s | 15 min | `function_timeout` |
+| Memory | 128 MB (`ORDO_FN_MEMORY_BYTES`) | 512 MB (`ORDO_FN_MEMORY_CEILING_BYTES`) | `function_oom` |
+| CPU | 10 s (`ORDO_FN_CPU_SECS`) | 60 s (`ORDO_FN_CPU_CEILING_SECS`) | `function_timeout` |
+| Wall time | 60 s (`ORDO_FN_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
 | Calls at once, per tenant | 10 | | `function_busy` (429) |
 | Calls at once, per server | 100 | | `function_busy` (429) |
 | Outbound calls per call | 50 (`ORDO_FN_FETCHES`) | 500 (`ORDO_FN_FETCHES_CEILING`) | the `fetch` rejects |
@@ -180,6 +180,10 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 | Answer | 1 MB | | `function_error` |
 | Input | 1 MiB, `ORDO_FN_BODY_BYTES` | 64 MiB | `bound_violation` at the door, naming the setting |
 | Files read per call | 20 MiB, `ORDO_FN_BLOB_BYTES` | 1 GiB | `ctx.blob` rejects with `blob_too_large`, naming the setting |
+
+The deployment owner can lower a ceiling and change a default. A ceiling
+cannot go above the table's value: `ordo check` refuses a `limit` over it
+before any deployment is known.
 
 CPU is counted as WebAssembly fuel. Waiting on the network counts toward
 wall time and not toward CPU.
@@ -589,9 +593,12 @@ the refusal (owner, 2026-12-24). The reasons are `host_not_allowed`,
 - **In the security log.** Each entry also goes to the deployment's
   security stream as `egress-blocked`, about the tenant, with the function
   as the op. Entries for the same tenant, function, host and reason fold
-  into one while the stream's collapse window (`ORDO_SECLOG_COLLAPSE_SECS`,
-  60 s by default) is open on the
-  replica that ran them. A new entry starts after it closes.
+  into one as long as repeats arrive less than a quiet gap apart
+  (`ORDO_SECLOG_COLLAPSE_SECS`, 60 s by default). The entry carries the
+  count, the first time and the last. When no repeat arrives for the gap,
+  the entry closes and the next attempt starts a new one. A steady stream
+  closes an entry at `ORDO_SECLOG_COLLAPSE_MAX_SECS` (600 s by default).
+  Each replica folds the runs it ran, so 2 replicas write 2 entries.
 - **Never kept:** the URL's path or query (either may hold a secret), a
   header, a body, a secret's value.
 - `ORDO_FN_LOG_BLOCKED=off` stops the security-log entries. The run's own

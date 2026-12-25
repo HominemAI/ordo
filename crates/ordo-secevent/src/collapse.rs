@@ -1,5 +1,6 @@
-//! Rate collapse: the open window is ordinary mutable state, and only its
-//! closed summary is ever hashed.
+//! Rate collapse: the open entry is ordinary mutable state, and only its
+//! closed summary is ever hashed. An entry closes when no repeat arrived
+//! for the quiet gap, or when it has been open for the maximum length.
 //!
 //! §6.1 gives the rule and the reason together. "Rate-collapsed with a
 //! mutable count" is not expressible in an append-only structure — you
@@ -97,19 +98,22 @@ struct Window {
     seq: u64,
 }
 
-/// The default collapse window: sixty seconds.
+/// The default quiet gap: sixty seconds.
 ///
-/// "A short window" in the doc's words. Short enough that a burst is still
-/// legible as a burst when the entry lands, long enough that a determined
-/// prober cannot make one entry per request by pacing themselves.
+/// An entry stays open while repeats keep arriving, and closes when none
+/// has arrived for this long (owner, 2026-12-24 and 2026-12-25: repeats
+/// become one entry with a count, the first time and the last, and a new
+/// entry starts after a quiet gap). Short enough that a burst is legible
+/// as a burst when the entry lands, long enough that a determined prober
+/// cannot make one entry per request by pacing themselves.
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
 
-/// The setting that sets the collapse window, in seconds (owner,
-/// 2026-12-24: a number in the code is a setting, with a documented floor
-/// and cap where a value would be unsafe).
+/// The setting that sets the quiet gap, in seconds (owner, 2026-12-24: a
+/// number in the code is a setting, with a documented floor and cap where
+/// a value would be unsafe).
 pub const WINDOW_SECS_ENV: &str = "ORDO_SECLOG_COLLAPSE_SECS";
 
-/// The shortest window: 10 s. A shorter one closes a window per burst
+/// The shortest gap: 10 s. A shorter one closes an entry per burst
 /// second, so a flood of refusals (many need no token) becomes up to
 /// [`DEFAULT_CAP`] entries per scope every second and fills the outbox,
 /// pushing out other tenants' evidence: the failure the collapse exists to
@@ -117,8 +121,8 @@ pub const WINDOW_SECS_ENV: &str = "ORDO_SECLOG_COLLAPSE_SECS";
 /// as its own entry.
 pub const MIN_WINDOW_SECS: u64 = 10;
 
-/// The longest window: 1 h. Nothing is hashed while a window is open, so a
-/// longer one holds refusals in memory, unrecorded, for longer: a restart
+/// The longest gap: 1 h. Nothing is hashed while an entry is open, so a
+/// longer gap holds refusals in memory, unrecorded, for longer: a restart
 /// loses them, and a reader sees a burst an hour late.
 pub const MAX_WINDOW_SECS: u64 = 3600;
 
@@ -133,7 +137,43 @@ pub fn window_secs_from(raw: Option<&str>) -> Result<u64, String> {
         Ok(n) if (MIN_WINDOW_SECS..=MAX_WINDOW_SECS).contains(&n) => Ok(n),
         _ => Err(format!(
             "`{raw}` is not a number of seconds from {MIN_WINDOW_SECS} to {MAX_WINDOW_SECS}; \
-             unset, repeated security events collapse over {DEFAULT_WINDOW_SECS} s"
+             unset, an entry closes after {DEFAULT_WINDOW_SECS} s without a repeat"
+        )),
+    }
+}
+
+/// The default longest an entry may stay open: 10 min.
+///
+/// A steady stream never goes quiet, so without a limit its entry would
+/// stay open, unrecorded, for ever. At the limit the entry closes and the
+/// next repeat opens a new one.
+pub const DEFAULT_MAX_OPEN_SECS: u64 = 600;
+
+/// The setting that sets the longest an entry may stay open, in seconds.
+pub const MAX_OPEN_SECS_ENV: &str = "ORDO_SECLOG_COLLAPSE_MAX_SECS";
+
+/// The shortest limit: 60 s. A shorter one closes a steadily repeated
+/// event into an entry per minute or faster, the flood the quiet gap's own
+/// floor prevents.
+pub const MIN_MAX_OPEN_SECS: u64 = 60;
+
+/// The longest limit: 24 h. An open entry is not yet recorded, so a
+/// restart loses it and a reader sees a steady stream a day late.
+pub const MAX_MAX_OPEN_SECS: u64 = 86_400;
+
+/// [`MAX_OPEN_SECS_ENV`] from a value: unset or empty is
+/// [`DEFAULT_MAX_OPEN_SECS`], [`MIN_MAX_OPEN_SECS`] to
+/// [`MAX_MAX_OPEN_SECS`] is that many seconds, anything else is refused
+/// with the range.
+pub fn max_open_secs_from(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_MAX_OPEN_SECS);
+    };
+    match raw.parse::<u64>() {
+        Ok(n) if (MIN_MAX_OPEN_SECS..=MAX_MAX_OPEN_SECS).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "`{raw}` is not a number of seconds from {MIN_MAX_OPEN_SECS} to {MAX_MAX_OPEN_SECS}; \
+             unset, an entry closes after {DEFAULT_MAX_OPEN_SECS} s even if repeats continue"
         )),
     }
 }
@@ -150,7 +190,11 @@ pub const DEFAULT_CAP: usize = 256;
 /// queue, off the request path.
 #[derive(Debug)]
 pub struct Collapser {
+    /// The quiet gap: an entry closes when no repeat arrived for this long.
     window_secs: u64,
+    /// The longest an entry stays open under a steady stream. Never less
+    /// than the gap.
+    max_open_secs: u64,
     cap: usize,
     open: BTreeMap<CollapseKey, Window>,
     /// How many windows are open per scope.
@@ -163,10 +207,9 @@ pub struct Collapser {
     /// inversion you do not want on a request path. This map makes the cap
     /// check O(log scopes) and the cost flat in the size of the burst.
     open_per_scope: BTreeMap<Scope, usize>,
-    /// Per scope: when the current window opened, and how many observations
-    /// the cap refused since it did.
-    window_start: BTreeMap<Scope, Timestamp>,
-    suppressed: BTreeMap<Scope, u64>,
+    /// Per scope: how many observations the cap refused since the last
+    /// marker, and when the first of them came.
+    suppressed: BTreeMap<Scope, (u64, Timestamp)>,
     /// The next window's [`Window::seq`].
     next_seq: u64,
 }
@@ -178,13 +221,20 @@ impl Default for Collapser {
 }
 
 impl Collapser {
+    /// A collapser with the default [`DEFAULT_MAX_OPEN_SECS`] limit.
     pub fn new(window_secs: u64, cap: usize) -> Collapser {
+        Collapser::with_max_open(window_secs, DEFAULT_MAX_OPEN_SECS, cap)
+    }
+
+    /// A collapser with its quiet gap, the longest an entry may stay open
+    /// (raised to the gap if lower) and the per-scope entry cap.
+    pub fn with_max_open(window_secs: u64, max_open_secs: u64, cap: usize) -> Collapser {
         Collapser {
             window_secs,
+            max_open_secs: max_open_secs.max(window_secs),
             cap,
             open: BTreeMap::new(),
             open_per_scope: BTreeMap::new(),
-            window_start: BTreeMap::new(),
             suppressed: BTreeMap::new(),
             next_seq: 0,
         }
@@ -192,6 +242,10 @@ impl Collapser {
 
     pub fn window_secs(&self) -> u64 {
         self.window_secs
+    }
+
+    pub fn max_open_secs(&self) -> u64 {
+        self.max_open_secs
     }
 
     /// How many windows are open right now. Operational state, not record.
@@ -240,7 +294,6 @@ impl Collapser {
         (first, at, n): (Timestamp, Timestamp, u64),
         correlation: CorrelationId,
     ) {
-        self.window_start.entry(key.scope.clone()).or_insert(first);
         if let Some(w) = self.open.get_mut(&key) {
             w.decisions.extend(decision);
             w.first_at = w.first_at.min(first);
@@ -255,7 +308,7 @@ impl Collapser {
         }
         if self.open_per_scope.get(&key.scope).copied().unwrap_or(0) >= self.cap {
             // The record degrades before it grows.
-            *self.suppressed.entry(key.scope).or_insert(0) += n;
+            self.suppressed.entry(key.scope).or_insert((0, first)).0 += n;
             return;
         }
         *self.open_per_scope.entry(key.scope.clone()).or_insert(0) += 1;
@@ -274,73 +327,76 @@ impl Collapser {
         );
     }
 
-    /// Close every scope whose window has elapsed, and hand back the
-    /// entries to append. Nothing was hashed before this moment.
+    /// Close every entry that has gone quiet (no repeat for the gap) or
+    /// has been open for the maximum length, and hand back the entries to
+    /// append. Nothing was hashed before this moment.
     pub fn close_due(&mut self, now: Timestamp) -> Vec<StreamEntry> {
-        let due: Vec<Scope> = self
-            .window_start
+        let due: Vec<CollapseKey> = self
+            .open
             .iter()
-            .filter(|(_, start)| now.0.saturating_sub(start.0) >= self.window_secs)
-            .map(|(s, _)| s.clone())
+            .filter(|(_, w)| {
+                now.0.saturating_sub(w.last_at.0) >= self.window_secs
+                    || now.0.saturating_sub(w.first_at.0) >= self.max_open_secs
+            })
+            .map(|(k, _)| k.clone())
             .collect();
-        self.close_scopes(&due)
+        self.close_keys(due)
     }
 
-    /// Close everything, elapsed or not — shutdown, or a drain the operator
-    /// asked for.
+    /// Close everything, elapsed or not: shutdown, or a drain the
+    /// deployment owner asked for.
     pub fn close_all(&mut self) -> Vec<StreamEntry> {
-        let all: Vec<Scope> = self.window_start.keys().cloned().collect();
-        self.close_scopes(&all)
+        let all: Vec<CollapseKey> = self.open.keys().cloned().collect();
+        self.close_keys(all)
     }
 
-    fn close_scopes(&mut self, scopes: &[Scope]) -> Vec<StreamEntry> {
+    fn close_keys(&mut self, keys: Vec<CollapseKey>) -> Vec<StreamEntry> {
+        let mut closed: Vec<(CollapseKey, Window)> = keys
+            .into_iter()
+            .map(|key| {
+                let w = self.open.remove(&key).expect("just listed");
+                (key, w)
+            })
+            .collect();
+        // Entries close in the order they opened, not in key order.
+        closed.sort_by_key(|(_, w)| w.seq);
+        let mut scopes: Vec<Scope> = Vec::new();
         let mut out = Vec::new();
-        for scope in scopes {
-            let keys: Vec<CollapseKey> = self
-                .open
-                .keys()
-                .filter(|k| k.scope == *scope)
-                .cloned()
-                .collect();
-            let mut closed: Vec<(CollapseKey, Window)> = keys
-                .into_iter()
-                .map(|key| {
-                    let w = self.open.remove(&key).expect("just listed");
-                    (key, w)
-                })
-                .collect();
-            closed.sort_by_key(|(_, w)| w.seq);
-            for (key, w) in closed {
-                out.push(StreamEntry {
-                    scope: key.scope,
-                    about: key.about,
-                    subject: key.subject,
-                    op: key.op,
-                    kind: match (key.failed, key.blocked) {
-                        (Some(reason), _) => EventKind::AuthenticationFailed { reason },
-                        (None, Some((host, reason))) => EventKind::EgressBlocked { host, reason },
-                        (None, None) => EventKind::Denied(w.decisions),
-                    },
-                    first_at: w.first_at,
-                    last_at: w.last_at,
-                    count: w.count,
-                    correlations: w.correlations,
-                });
+        for (key, w) in closed {
+            if !scopes.contains(&key.scope) {
+                scopes.push(key.scope.clone());
             }
-            self.open_per_scope.remove(scope);
-            if let Some(further) = self.suppressed.remove(scope) {
+            if let Some(n) = self.open_per_scope.get_mut(&key.scope) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.open_per_scope.remove(&key.scope);
+                }
+            }
+            out.push(StreamEntry {
+                scope: key.scope,
+                about: key.about,
+                subject: key.subject,
+                op: key.op,
+                kind: match (key.failed, key.blocked) {
+                    (Some(reason), _) => EventKind::AuthenticationFailed { reason },
+                    (None, Some((host, reason))) => EventKind::EgressBlocked { host, reason },
+                    (None, None) => EventKind::Denied(w.decisions),
+                },
+                first_at: w.first_at,
+                last_at: w.last_at,
+                count: w.count,
+                correlations: w.correlations,
+            });
+        }
+        for scope in scopes {
+            if let Some((further, at)) = self.suppressed.remove(&scope) {
                 if further > 0 {
-                    let at = self
-                        .window_start
-                        .get(scope)
-                        .copied()
-                        .unwrap_or(Timestamp(0));
                     out.push(StreamEntry {
-                        scope: scope.clone(),
+                        scope,
                         // The marker names no target: it aggregates every
-                        // key the cap refused in this scope's window, which
-                        // may span many distinct spaces, so no single
-                        // `about` would be honest.
+                        // key the cap refused in this scope, which may
+                        // span many distinct spaces, so no single `about`
+                        // would be honest.
                         about: None,
                         // The marker is about the record, not about anyone:
                         // it is the platform saying it stopped writing, so
@@ -355,7 +411,6 @@ impl Collapser {
                     });
                 }
             }
-            self.window_start.remove(scope);
         }
         out
     }

@@ -759,8 +759,10 @@ async fn open_custody(
     // each release into it, the auth state that writes to it, and the drain
     // and door that read it: one recorder, so a key release, a refusal at
     // `/auth/complete` and a denial at the door are one stream.
-    // `ORDO_SECLOG_COLLAPSE_SECS`: how long repeated events fold into one
-    // entry, 60 s unset, 10 s to 1 h.
+    // `ORDO_SECLOG_COLLAPSE_SECS`: the quiet gap after which a run of
+    // repeated events closes into one entry, 60 s unset, 10 s to 1 h.
+    // `ORDO_SECLOG_COLLAPSE_MAX_SECS`: the longest one entry stays open
+    // under a steady stream, 600 s unset, 60 s to 24 h.
     let window = ordo_secevent::window_secs_from(
         std::env::var(ordo_secevent::WINDOW_SECS_ENV)
             .ok()
@@ -770,8 +772,17 @@ async fn open_custody(
         var: ordo_secevent::WINDOW_SECS_ENV,
         detail,
     })?;
+    let max_open = ordo_secevent::max_open_secs_from(
+        std::env::var(ordo_secevent::MAX_OPEN_SECS_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|detail| BootRefusal::Invalid {
+        var: ordo_secevent::MAX_OPEN_SECS_ENV,
+        detail,
+    })?;
     let recorder: Arc<ordo_secevent::Recorder> = Arc::new(ordo_secevent::Recorder::new(
-        ordo_secevent::Collapser::new(window, ordo_secevent::DEFAULT_CAP),
+        ordo_secevent::Collapser::with_max_open(window, max_open, ordo_secevent::DEFAULT_CAP),
     ));
     // 25ab (`key-release-unrecorded`): every holder of the keys below takes
     // a copy of this one metered handle, so each release is counted on

@@ -96,12 +96,14 @@
   margin-inline-start: 0;
 }
 
-.pill-link-live {
+.pill-link-live,
+.pill-grantee-on {
   color: var(--ok);
   border-color: var(--ok);
 }
 
 .pill-link-revoked,
+.pill-grantee-off,
 .pill-kind-denied,
 .pill-kind-authentication-failed,
 .pill-kind-events-dropped,

@@ -440,6 +440,17 @@ const CALLS: &[(&str, Rule)] = &[
             test: "sharing.rs",
         },
     ),
+    // Grantees (federation I8). A change records `grantee-let-in` or
+    // `grantee-turned-off`.
+    ("std.space.grantees", Read),
+    (
+        "std.space.setGrantee",
+        Write {
+            act: "grantee-let-in",
+            src: "ordo-peer/src/space_grantees.rs",
+            test: "peer_grantees.rs",
+        },
+    ),
     // People (step 8).
     ("std.space.members", Read),
     ("std.space.grants", Read),

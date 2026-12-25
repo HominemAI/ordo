@@ -2,7 +2,9 @@
 //! (`plan-console.md` 4.7 and 4.8): a tenant's links with their state, its
 //! shares, revoking either, the deployment's own security record (G8), a
 //! tenant's record and the console's own audit log, all through the
-//! console's one client to the door with the console key.
+//! console's one client to the door with the console key. And the Grantees
+//! screen (`plan-federation-service-spaces.md` I8): a tenant's list of the
+//! calling spaces it let in, a row turned off and on again.
 //!
 //! The door is the deployment's own sign-in routes, console key ops and
 //! door check (`ordo_host::IdentityAccess` with its home space, and its
@@ -48,7 +50,9 @@ use ordo_identity::{
     PasskeyProvider, PrincipalId, ProviderRegistry, RelyingParty, Role, SpaceId, TokenKey,
 };
 use serde_json::{json, Value};
-use support::shares_door::{Shares, GONE, LIVE, SEAT, SECEVENTS_OP, USED_UP};
+use support::shares_door::{
+    Shares, BEN, GONE, LIVE, OLD_TEAM, SEAT, SECEVENTS_OP, SETTER, TEAM, USED_UP, VIEWER,
+};
 use support::tenants_door::{Tenants, MINE, THEIRS};
 use tower::ServiceExt;
 
@@ -701,4 +705,108 @@ async fn the_security_log_reads_the_deployment_a_tenant_and_the_console() {
 
     let bad = h.get("security?source=elsewhere").await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_grantees_show_with_a_touch_and_only_where_the_owner_holds_a_role() {
+    let h = boot("grantees").await;
+    let path = format!("grantees?tenant={MINE}");
+    // The console key alone stays in the deployment's own space.
+    let refused = h.get(&path).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"], "deployment_touch_required");
+
+    h.touch_deployment().await;
+    let a = h.get(&path).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body["tenant"], MINE);
+    let rows = a.body["grantees"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let team = rows.iter().find(|r| r["from"] == TEAM).unwrap();
+    assert_eq!(team["grantee"], VIEWER);
+    assert_eq!(team["on"], true);
+    assert_eq!(team["by"], BEN);
+    assert!(team["at"].as_u64().unwrap() > 0);
+    assert_eq!(
+        rows.iter().find(|r| r["from"] == OLD_TEAM).unwrap()["on"],
+        false
+    );
+
+    // A tenant the owner holds no role in stays closed, touch or not.
+    let theirs = h.get(&format!("grantees?tenant={THEIRS}")).await;
+    assert_eq!(theirs.status.as_u16() / 100, 4, "{}", theirs.body);
+    assert!(theirs.body.get("grantees").is_none());
+    let bad = h.get("grantees?tenant=a%20b").await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+/// The plan's risk for I8: "An owner cannot turn a row off". Here an owner
+/// turns off a row another owner set, and on again, with both touches; a
+/// refusal comes back in the door's words, with its fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_turns_off_a_row_someone_else_set_and_on_again() {
+    let h = boot("grantee_set").await;
+    let off = json!({"tenant": MINE, "grantee": VIEWER, "from": TEAM, "on": false});
+    let refused = h.post("grantees/set", off.clone()).await;
+    assert_eq!(refused.body["error"], "deployment_touch_required");
+    assert_eq!(
+        h.door.shares.grantee_row(VIEWER, TEAM),
+        Some((true, BEN.to_string()))
+    );
+
+    h.touch_deployment().await;
+    let done = h.post("grantees/set", off).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(done.body["row"]["outcome"], "turned off");
+    assert_eq!(
+        h.door.shares.grantee_row(VIEWER, TEAM),
+        Some((false, SETTER.to_string()))
+    );
+    let on = h
+        .post(
+            "grantees/set",
+            json!({"tenant": MINE, "grantee": VIEWER, "from": TEAM, "on": true}),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["row"]["outcome"], "let in");
+    assert!(h.door.shares.grantee_row(VIEWER, TEAM).unwrap().0);
+
+    // The door's refusal comes back in its words, naming the fix.
+    let wrong = h
+        .post(
+            "grantees/set",
+            json!({"tenant": MINE, "grantee": "Viewer", "from": TEAM, "on": true}),
+        )
+        .await;
+    assert_eq!(wrong.body["error"], "deployment_refused", "{}", wrong.body);
+    assert!(wrong.body.to_string().contains("Fix:"), "{}", wrong.body);
+    // A tenant the owner holds no role in: refused, nothing written.
+    let theirs = h
+        .post(
+            "grantees/set",
+            json!({"tenant": THEIRS, "grantee": VIEWER, "from": TEAM, "on": false}),
+        )
+        .await;
+    assert_eq!(theirs.status.as_u16() / 100, 4, "{}", theirs.body);
+    assert!(h.door.shares.grantee_row(VIEWER, TEAM).unwrap().0);
+    // A body the console cannot send: refused before the door.
+    let bad = h
+        .post(
+            "grantees/set",
+            json!({"tenant": MINE, "grantee": VIEWER, "from": "a b", "on": true}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+
+    let audit = h.audit().await;
+    for (action, outcome) in [
+        ("grantees.set", "ok"),
+        ("grantees.set", "refused:deployment_touch_required"),
+    ] {
+        assert!(
+            audit.iter().any(|(a, o)| a == action && o == outcome),
+            "{action} {outcome}: {audit:?}"
+        );
+    }
 }

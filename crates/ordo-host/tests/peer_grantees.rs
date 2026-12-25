@@ -45,6 +45,9 @@ include!("peer_support/list_granter.rs");
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owner_lets_a_calling_space_in_turns_it_off_and_on_and_each_act_is_recorded() {
+    // The record's words, as the console's G12 guard places them.
+    assert_eq!(LET_IN, "grantee-let-in");
+    assert_eq!(TURNED_OFF, "grantee-turned-off");
     let ids = Ids::start("g_owner").await;
     let (ada, _) = ada_at_the_grantee(&ids, 61).await;
     let g = ListGranter::start("owner", &ids, &ada, LISTED, SecurityLevel::Standard).await;

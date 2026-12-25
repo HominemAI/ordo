@@ -7,9 +7,11 @@
 //! space only for the listed ops with a fresh touch): this only answers
 //! once the door allowed the call, over memory, in the shapes `ordo-host`
 //! answers (`std.space.links`, `shares`, `revokeLink`, `revokeShare`,
-//! `GET /security/events`, `std.deployment.securityEvents`).
+//! `GET /security/events`, `std.deployment.securityEvents`), and a tenant's
+//! grantee list (`std.space.grantees`, `std.space.setGrantee`).
 //! `ordo-host/tests/deployment_security.rs`, `share_links.rs` and
-//! `sharing.rs` cover the real ones against Postgres.
+//! `sharing.rs` cover the real ones against Postgres; `peer_grantees.rs`
+//! covers the grantee list and its owner-only rule.
 
 #![allow(dead_code)]
 
@@ -23,11 +25,21 @@ pub const SHARES: &str = "std.space.shares";
 pub const REVOKE_LINK: &str = "std.space.revokeLink";
 pub const REVOKE_SHARE: &str = "std.space.revokeShare";
 pub const EVENTS: &str = "std.deployment.securityEvents";
+pub const GRANTEES: &str = "std.space.grantees";
+pub const SET_GRANTEE: &str = "std.space.setGrantee";
 /// The op `GET /security/events` is checked against, in the space named.
 pub const SECEVENTS_OP: &str = "platform.security.events";
 
 /// The ops this stand-in answers at `/op/{name}`.
-pub const OPS: [&str; 5] = [LINKS, SHARES, REVOKE_LINK, REVOKE_SHARE, EVENTS];
+pub const OPS: [&str; 7] = [
+    LINKS,
+    SHARES,
+    REVOKE_LINK,
+    REVOKE_SHARE,
+    EVENTS,
+    GRANTEES,
+    SET_GRANTEE,
+];
 /// The tenant the deployment owner owns (`tenants_door::MINE`).
 pub const MINE: &str = "spc_mine";
 
@@ -38,11 +50,22 @@ pub const GONE: &str = "lnk_gone";
 /// The seeded share's seat.
 pub const SEAT: &str = "mem_guest";
 
+/// The seeded grantee rows: `viewer` from 2 of its spaces, the first on
+/// and set by another owner of the tenant, the second off.
+pub const VIEWER: &str = "viewer";
+pub const TEAM: &str = "spc_team";
+pub const OLD_TEAM: &str = "spc_oldteam";
+/// The other owner who let `TEAM` in.
+pub const BEN: &str = "mem_ben";
+/// Who the stand-in names as setting a row through the console.
+pub const SETTER: &str = "mem_owner";
+
 pub struct Shares {
     links: Mutex<Vec<Value>>,
     shares: Mutex<Vec<Value>>,
     deployment: Mutex<Vec<Value>>,
     tenant: Mutex<Vec<Value>>,
+    grantees: Mutex<Vec<Value>>,
     at: u64,
 }
 
@@ -98,6 +121,10 @@ impl Shares {
                 "op": LINKS, "kind": "denied", "firstAt": at - 5, "lastAt": at - 5,
                 "count": 2, "correlations": [],
             })]),
+            grantees: Mutex::new(vec![
+                json!({"grantee": VIEWER, "from": TEAM, "on": true, "by": BEN, "at": at - 7200}),
+                json!({"grantee": VIEWER, "from": OLD_TEAM, "on": false, "by": BEN, "at": at - 3600}),
+            ]),
             at,
         }
     }
@@ -115,7 +142,15 @@ impl Shares {
             .profile(&s)
             .cloned()
             .unwrap_or_else(AccessProfile::new);
-        for op in [LINKS, SHARES, REVOKE_LINK, REVOKE_SHARE, SECEVENTS_OP] {
+        for op in [
+            LINKS,
+            SHARES,
+            REVOKE_LINK,
+            REVOKE_SHARE,
+            SECEVENTS_OP,
+            GRANTEES,
+            SET_GRANTEE,
+        ] {
             p = p.allow(Role::Owner, op);
         }
         engine.set_profile(&s, p);
@@ -133,6 +168,16 @@ impl Shares {
             .iter()
             .find(|l| l["id"] == id)
             .and_then(|l| l["state"].as_str().map(str::to_string))
+    }
+
+    /// The row for `grantee` from `from`: (on, by).
+    pub fn grantee_row(&self, grantee: &str, from: &str) -> Option<(bool, String)> {
+        self.grantees
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r["grantee"] == grantee && r["from"] == from)
+            .map(|r| (r["on"] == true, r["by"].as_str().unwrap_or("").to_string()))
     }
 
     pub fn share_count(&self) -> usize {
@@ -182,6 +227,51 @@ impl Shares {
                 Ok(vec![
                     json!({"seat": text("seat"), "outcome": "share revoked"}),
                 ])
+            }
+            GRANTEES => Ok(self.grantees.lock().unwrap().clone()),
+            SET_GRANTEE => {
+                let on = params.get("on").and_then(Value::as_bool).unwrap_or(false);
+                let (grantee, from) = (text("grantee"), text("from"));
+                // The real door's shape check, in its words.
+                if grantee.is_empty()
+                    || !grantee
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                {
+                    return Err((
+                        "invalid_param".into(),
+                        format!(
+                            "`$grantee` `{grantee}` is not a deployment handle (lowercase \
+                             letters, digits and dashes). Fix: name the grantee as the \
+                             identity service names it, for example `viewer`"
+                        ),
+                    ));
+                }
+                let mut rows = self.grantees.lock().unwrap();
+                let row = json!({"grantee": grantee, "from": from, "on": on,
+                                 "by": SETTER, "at": self.at});
+                let outcome = match rows
+                    .iter_mut()
+                    .find(|r| r["grantee"] == grantee && r["from"] == from)
+                {
+                    Some(r) if r["on"] == on => "unchanged",
+                    Some(r) => {
+                        *r = row.clone();
+                        if on {
+                            "let in"
+                        } else {
+                            "turned off"
+                        }
+                    }
+                    None if !on => "unchanged",
+                    None => {
+                        rows.push(row.clone());
+                        "let in"
+                    }
+                };
+                let mut out = row;
+                out["outcome"] = json!(outcome);
+                Ok(vec![out])
             }
             EVENTS => {
                 let all = self.deployment.lock().unwrap();

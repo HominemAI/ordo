@@ -3,7 +3,8 @@
 Status: **plan, decided after 3 passes, 2026-12-11. Building since the
 owner's "now" (board `federation-service-calls-past-own-space` ask 7,
 2026-12-15): I1, I2, I3, I5 and I6 built; I4 dropped (ask 5); routine
-calls built (asks 8 to 10, 2026-12-22); I7 built (the example and e2e); I8 not.** Parked
+calls built (asks 8 to 10, 2026-12-22); I7 built (the example and e2e); I8 built
+(the console's Grantees screen, ask 13, 2026-12-24).** Parked
 work from board task `federation-build-5-choices-from-steps`, asks 24, 33
 and 34. Pass 2's review is not kept in the repo; its findings are folded in.
 
@@ -201,7 +202,7 @@ start now. I2 to I6 wait for Q1, Q2 and Q3.
 | I5 | The grantee's `std.peer.setGrantee`: owner gate, 1 call through `PeerClient`, nothing stored. An SDK helper. **Built** (branch `fed-grantee-relay`), see below. | `peer_reads.rs`, 2 deployments: a member who is not owner refused; a stranger's try writes nothing | A row written when the granter refused; a second error type | S |
 | I6 (built) | M1: the first call for a new person runs `on_sign_in`. | `peer_door.rs`: `on-signup` gives a tenant; `off` gives none; the hourly limit holds | A tenant made with self-serve `off`; 2 tenants for 1 person | S |
 | I7 | The example and e2e (2.4 as click-and-expect, plus the stranger and turning off). **Built** (branch `fed-i7-example`), see below. Docs: `definition-language.md` "Which space at the granter", the glossary's federation entry, `plan-federation-grants.md`. | note-viewer e2e, 1 new project | The e2e passes without reaching its steps | M |
-| I8 | The console's Grantees screen for a tenant: the list, on and off. | console tests | An owner cannot turn a row off | S |
+| I8 | The console's Grantees screen for a tenant: the list, on and off. **Built** (branch `fed-i8-console-grantees`), see below. | console tests | An owner cannot turn a row off | S |
 
 About 7 sessions and 9 CI rounds. I5 and I6 fit 1 session.
 
@@ -285,6 +286,37 @@ Removed: `AccessChecker::unnamed_space`, `PeerDoor::unnamed_space`, `several_let
 - Not built as 2.4 writes it: the tenants at both deployments are made by the developers (`ordo space create --owner`), not by self-serve (steps 1 and 2); the page lets in with a press, not silently (step 3).
 - Found on the way: a ref to an external checks the id's prefix only. An id read through `entries` (`myNotes`) is refused as a `published` ref, `not_found`. The page reads ids from `published` itself.
 
+**I8 as built** (owner, 2026-12-24, ask 13: "Make it implicit").
+
+- The implicit op: a grant marked `as itself` grants `std.space.setGrantee`
+  with no line. `ordo_peer::grantee_grants::expand` is the one place it is
+  added (`WITH_AS_ITSELF`). Naming it is still legal. A grant without the
+  mark never gets it. The plan lists it as "comes with `as itself`";
+  `std.peer.grant` and `std.deployment.versions` name it in
+  `comesWithAsItself`. notes v2, v3 and the e2e fixtures no longer name it.
+- The console's reach: `std.space.grantees` and `std.space.setGrantee`
+  join `console_keys::TENANT_OPS_OPEN`. The door still checks the
+  deployment owner's role in the tenant: manager or owner to read, owner
+  to change (`platform_ops::owner_only`).
+- The routes: `GET grantees?tenant` and `POST grantees/set`
+  (`ordo-console/src/server/shares.rs`), through the one door client, with
+  the touch at the deployment. A change is on the console's audit log as
+  `grantees.set`.
+- The screen: `clients/ordo-console-web/src/screens/Grantees.tsx`. The
+  list, a confirmation before turning off, turning on. A manager sees the
+  list and no switch, with the fix named.
+- Tests: `ordo-console/tests/shares.rs`
+  (`a_tenants_grantees_show_with_a_touch_and_only_where_the_owner_holds_a_role`,
+  `an_owner_turns_off_a_row_someone_else_set_and_on_again`); the console
+  e2e project `grantees`, over the stand-in door
+  (`tests/support/shares_door.rs`); `ordo-peer` `grantee_grants`
+  `the_let_in_op_comes_with_as_itself_and_naming_it_means_the_same`;
+  `peer_grantees.rs` and `peer_set_grantee.rs` (no line, and a grant
+  without the mark).
+- Not built: a manager-only case in the console tests. The stand-in door
+  gives the deployment owner only the owner role; the real owner-only rule
+  is tested in `peer_grantees.rs`.
+
 **Reuse (rule 11).** Called, never copied:
 
 - `PeerDoor::decide`, `AccessChecker::check_peer`, `peer_refused`: the one decision, record and error edge. The direct route and the route through the grantee end in the same `std.space.setGrantee`.
@@ -304,7 +336,7 @@ Removed: `AccessChecker::unnamed_space`, `PeerDoor::unnamed_space`, `several_let
 | `ordo-signin` | service | the `Membership` placement |
 | `ordo-peer`, `ordo-exec` | service | `from` on the token ask; the `$spacegrantees` store; the let-in set (`LetIn`) |
 | `ordo-secevent` | service | `GranteeNotLetIn`; `TokenFacts.from`, subject tag 3 |
-| `ordo-identity-service`, `ordo-host`, `ordo-console` | host | the claim written; the 3 ops, the check, the hook call; the screen |
+| `ordo-identity-service`, `ordo-host`, `ordo-console` | host | the claim written; the 3 ops, the check, the hook call; the console's reach; the screen's routes |
 
 ## 7 · Open questions for the owner
 

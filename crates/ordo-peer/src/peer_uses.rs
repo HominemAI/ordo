@@ -557,10 +557,7 @@ impl Linked {
                 .iter()
                 .map(|op| {
                     if with.contains(&op.as_str()) {
-                        format!(
-                            "{op} ({})",
-                            crate::grantee_grants::COMES_WITH_AS_ITSELF
-                        )
+                        format!("{op} ({})", crate::grantee_grants::COMES_WITH_AS_ITSELF)
                     } else {
                         op.clone()
                     }

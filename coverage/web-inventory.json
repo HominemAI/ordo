@@ -1792,6 +1792,22 @@
     },
     {
       "kind": "route-candidate",
+      "file": "crates/ordo-console/src/server/shares.rs",
+      "expression": "\"/d/{handle}/api/grantees\", get(grantees_route)",
+      "path": "\"/d/{handle}/api/grantees\"",
+      "handler": "get(grantees_route)",
+      "id": "crates/ordo-console/src/server/shares.rs:route-candidate:\"/d/{handle}/api/grantees\", get(grantees_route)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-console/src/server/shares.rs",
+      "expression": "\"/d/{handle}/api/grantees/set\", post(set_grantee_route)",
+      "path": "\"/d/{handle}/api/grantees/set\"",
+      "handler": "post(set_grantee_route)",
+      "id": "crates/ordo-console/src/server/shares.rs:route-candidate:\"/d/{handle}/api/grantees/set\", post(set_grantee_route)"
+    },
+    {
+      "kind": "route-candidate",
       "file": "crates/ordo-console/src/server/tenants.rs",
       "expression": "\"/d/{handle}/api/tenants\", get(tenants_route)",
       "path": "\"/d/{handle}/api/tenants\"",

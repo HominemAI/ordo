@@ -588,7 +588,14 @@ dialog {
   padding: 1.25rem;
 }
 
+/* A scroll in a modal or on its backdrop never scrolls the page behind it. */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
 dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
   background: rgb(0 0 0 / 0.4);
 }
 

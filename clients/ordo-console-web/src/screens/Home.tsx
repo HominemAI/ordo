@@ -9,6 +9,7 @@ import { Owners } from './Owners';
 import { People } from './People';
 import { Runtime } from './Runtime';
 import { Settings } from './Settings';
+import { Grantees } from './Grantees';
 import { Shares } from './Shares';
 import { Tenants } from './Tenants';
 import { Usage } from './Usage';
@@ -45,6 +46,7 @@ const SCREENS = [
   { path: 'tenants', name: 'Tenants', group: 'deployment', cluster: true },
   { path: 'people', name: 'People', group: 'deployment' },
   { path: 'shares', name: 'Shares', group: 'deployment' },
+  { path: 'grantees', name: 'Grantees', group: 'deployment' },
   { path: 'usage', name: 'Usage', group: 'deployment' },
   { path: 'owners', name: 'Owners', group: 'deployment', cluster: true },
   { path: 'admins', name: 'Deployment people', group: 'deployment', cluster: true },
@@ -158,6 +160,7 @@ export function Home(props: { session: Session; onSignedOut: () => void; onSignO
         {screen === 'settings' && <Settings key="all" scope="all" onSignedOut={props.onSignedOut} />}
         {screen === 'usage' && <Usage onSignedOut={props.onSignedOut} />}
         {screen === 'shares' && <Shares onSignedOut={props.onSignedOut} />}
+        {screen === 'grantees' && <Grantees onSignedOut={props.onSignedOut} />}
         {screen === 'owners' && !identityMode() && <Owners session={props.session} onSignedOut={props.onSignedOut} />}
         {screen === 'admins' && identityMode() && <Admins session={props.session} onSignedOut={props.onSignedOut} />}
       </main>

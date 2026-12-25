@@ -12442,3 +12442,18 @@ turning the service off should not stop the rows of the others.
   is on by default. Claude's reading of the last sentence, to confirm:
   repeated blocked attempts at 1 host become 1 entry with a count, the
   first time and the last time, and a new entry starts after a quiet gap.
+
+## 2026-12-24: every addition carries its CDK work
+
+Conversation. The owner wrote: *"Make a board item to finish fleshing out
+the CDK to include any missed features. Every new addition should have CDK
+work attached - but for this evolution and federation work we'll wait till
+the end to flesh it out"*.
+
+- The board task is `cdk-catch-up`: find what the CDK lacks against the
+  language, then build it. It starts when the evolution and federation
+  work is merged.
+- The standing rule is AGENTS.md rule 13.
+
+The same message: *"10 s is not fast"*, about the example routine
+`readPins` in PR 224 that runs every 10 seconds. The interval stays.

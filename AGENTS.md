@@ -76,6 +76,13 @@ limits, the marks, the work states and what each command costs.
       `up = { "ordo-x" = "why" }`. Tests and build scripts may reach up.
     - **A unit being split out** lists its cycles in the root `Cargo.toml`
       (`workspace.metadata.ordo.units`). The list only shrinks.
+13. **Every addition to the language carries its CDK work** (owner,
+    2026-12-24). What the `.ordo` file can say, the CDK
+    (`clients/ordo-cdk`) can say. A change that adds or alters syntax
+    changes the CDK in the same pull request, or names the board task that
+    will. The evolution and federation work of December 2026 is the one
+    exception: its CDK work is done at the end, on the board task
+    `cdk-catch-up`.
 
 ## Web and design work
 

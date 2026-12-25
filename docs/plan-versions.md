@@ -589,7 +589,7 @@ tenant on X was pinned to the active version's shape.
   tenant alone moves to a version sealing `body` and Bo's window is
   refused naming it.
 - **A share's names follow a rename** (owner, 2026-12-22, board task
-  `renames-a-guest-share-stops-working`; `ordo_evolution::share_names`,
+  `renames-a-guest-share-stops-working`; `ordo_evolution::grant_names`,
   `ordo_schema::prev::NameMap`). A share grant stores its ops and pins
   entities, fields and guard walks. A step that renames an entity
   (`prev`, its `acl` link and back-ref with it) or a field (`prev`)
@@ -613,11 +613,28 @@ tenant on X was pinned to the active version's shape.
     of a rename, under its `ROW SHARE` lock.
   - Not carried: a split, merge, move or cast; a walk identifier that is
     both an entity and a field name, or a field name 2 entities declare
-    (refused as before); a window token already issued, which carries the
-    old names until the guest opens the window again; an unaccepted share
-    ticket (below).
+    (refused as before); an unaccepted share ticket (below). A window
+    token already issued is read through the same names at the door since
+    2026-12-24 (below).
   - Tests: `share_renames.rs` (2), `ordo-schema` `prev::names` (1),
-    `ordo-evolution` `share_names` (1).
+    `ordo-evolution` `grant_names` (1).
+- **An approval follows a rename too** (owner, board, 2026-12-24: "Yes,
+  when only the name changed"). An approval is the grant a person gives an
+  agent or an integration. The same `follow` now rewrites every live
+  grant, and the op list of a delegation's request row with it.
+  - A token the agent already holds is read at the door through the same
+    `translate`, from the versions the node serves
+    (`grant_names::restater`).
+  - Only the name changes. The pin keeps its consented hash and reach, so
+    the renamed op is compared as at a redeploy. More fields, rows or
+    entities end the approval until the person approves again, and a
+    revert does not bring it back.
+  - A redeemed token carries the pins the registry recorded at the yes,
+    never pins read again from the deployment.
+  - Not carried: a token minted under a version this node has not mapped
+    since it started; the op list of a request not yet approved.
+  - Tests: `approval_renames.rs` (3), `stored_plans.rs` (approvals counted
+    beside shares).
 - **Other stored names a rename can break** (traced 2026-12-22, not fixed):
   - Unaccepted share tickets: the payload's `ops` and row entities
     (`share_ops.rs`, `std.space.share`). Accept re-validates and refuses

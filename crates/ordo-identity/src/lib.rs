@@ -70,7 +70,7 @@ mod tests;
 mod passkey_tests;
 
 pub use access::{
-    AccessEngine, Decision, DenyReason, StepUpRequirement, TokenClaims,
+    AccessEngine, Decision, DenyReason, RestatePins, StepUpRequirement, TokenClaims,
     DEFAULT_STEP_UP_MAX_AGE_SECS,
 };
 pub use ceremony::{CeremonyRow, CeremonyStore, CeremonyStoreError, MemoryCeremonyStore};

@@ -10,13 +10,17 @@
 //! nothing by itself, so op changes are listed here, beside the schema's:
 //!
 //! - an op or a routine the old version has and the new one does not:
-//!   removed. With it, the live guest shares (`shr_` grants) that name it,
-//!   counted per space, never their rows;
+//!   removed. With it, the live guest shares (`shr_` grants) and the live
+//!   approvals for agents and integrations (every other grant) that name
+//!   it, counted per space, never their rows;
 //! - one the new version has and the old one does not: added;
 //! - a derived op whose name moved with an entity's `prev` rename
 //!   (`std.<entity>.<verb>`, the `acl` link's `grant`, `revoke` and
 //!   `set...Level`, [`ordo_schema::prev::NameMap::op`]): renamed, not
-//!   removed and added. A share follows it (`crate::share_names`).
+//!   removed and added. A share and an approval follow it
+//!   (`crate::grant_names`). An approval whose renamed op reaches more is
+//!   not counted here: that needs both versions' op pins, which this list
+//!   does not read.
 //!
 //! Hand-written and derived ops alike: both are in the artifact's `ops`.
 //! Routines are named by the app developer as ops are, and are listed the
@@ -92,7 +96,7 @@ impl std::fmt::Display for OpChange {
             OpChange::Renamed { from, op } => write!(
                 f,
                 "op `{from}` is renamed to `{op}` with its entity's `prev` rename; shares \
-                 naming it follow"
+                 and approvals naming it follow unless the op now reaches more"
             ),
             OpChange::RoutineRemoved { routine } => write!(
                 f,
@@ -103,21 +107,34 @@ impl std::fmt::Display for OpChange {
     }
 }
 
-/// The live guest shares in one space that name a removed op.
+/// The live grants in one space that name a removed op: guest shares, and
+/// approvals a person gave an agent or an integration (every other grant).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharesNaming {
     pub op: String,
     pub space: String,
     pub shares: u64,
+    pub approvals: u64,
 }
 
 impl SharesNaming {
     pub fn line(&self) -> String {
-        format!(
-            "{} live guest share(s) in space `{}` name `{}`: the guest's calls to it are \
-             refused once the space serves this version",
-            self.shares, self.space, self.op
-        )
+        let (op, space) = (&self.op, &self.space);
+        match (self.shares, self.approvals) {
+            (s, 0) => format!(
+                "{s} live guest share(s) in space `{space}` name `{op}`: the guest's calls to \
+                 it are refused once the space serves this version"
+            ),
+            (0, a) => format!(
+                "{a} live approval(s) for an agent or integration in space `{space}` name \
+                 `{op}`: its calls to it are refused once the space serves this version"
+            ),
+            (s, a) => format!(
+                "{s} live guest share(s) and {a} live approval(s) for an agent or integration \
+                 in space `{space}` name `{op}`: their calls to it are refused once the space \
+                 serves this version"
+            ),
+        }
     }
 }
 
@@ -213,9 +230,12 @@ impl OpChanges {
             .collect()
     }
 
-    /// Count the live guest shares naming each removed op, per space, in
-    /// `pool`'s grant registry (the deployment's own database). One query;
-    /// a registry not made yet holds none.
+    /// Count the live grants naming each removed op, per space, in `pool`'s
+    /// grant registry (the deployment's own database): guest shares, and
+    /// the approvals people gave agents and integrations (every other
+    /// grant, a delegation's among them). One query; a registry not made
+    /// yet holds none. The registry holds every tenant's grants, a tenant
+    /// with a database of its own included.
     pub async fn count_shares(&mut self, pool: &Pool, at: u64) -> Result<(), String> {
         let removed = self.removed_ops();
         if removed.is_empty() {
@@ -228,11 +248,14 @@ impl OpChanges {
             .join(", ");
         let rows = match pool
             .rows(&format!(
-                "SELECT \"$space\", \"op\", count(*) FROM \"$capabilitygrant\" \
-                 WHERE \"op\" IN ({list}) AND starts_with(\"grant_id\", {}) \
+                "SELECT \"$space\", \"op\", \
+                   count(*) FILTER (WHERE starts_with(\"grant_id\", {p})), \
+                   count(*) FILTER (WHERE NOT starts_with(\"grant_id\", {p})) \
+                 FROM \"$capabilitygrant\" \
+                 WHERE \"op\" IN ({list}) \
                    AND \"revoked_at\" IS NULL AND \"expires\" > {at} \
                  GROUP BY 1, 2 ORDER BY 2, 1",
-                sql_lit(SHARE_GRANT_PREFIX)
+                p = sql_lit(SHARE_GRANT_PREFIX)
             ))
             .await
         {
@@ -248,6 +271,7 @@ impl OpChanges {
                     space: g(0)?,
                     op: g(1)?,
                     shares: g(2)?.parse().ok()?,
+                    approvals: g(3)?.parse().ok()?,
                 })
             })
             .collect();
@@ -290,7 +314,7 @@ impl OpChanges {
                 v
             }).collect::<Vec<_>>(),
             "shares": self.shares.iter().map(|s| json!({
-                "op": s.op, "space": s.space, "shares": s.shares,
+                "op": s.op, "space": s.space, "shares": s.shares, "approvals": s.approvals,
             })).collect::<Vec<_>>(),
         })
     }
@@ -328,6 +352,8 @@ impl OpChanges {
                     op: s(x, "op")?,
                     space: s(x, "space")?,
                     shares: x["shares"].as_u64()?,
+                    // A door from before approvals were counted sends none.
+                    approvals: x["approvals"].as_u64().unwrap_or(0),
                 })
             })
             .collect();
@@ -380,7 +406,8 @@ mod tests {
         assert!(
             out.contains(
                 &"op `grantBoardsAccess` is renamed to `grantProjectsAccess` with its entity's \
-                  `prev` rename; shares naming it follow"
+                  `prev` rename; shares and approvals naming it follow unless the op \
+                  now reaches more"
                     .to_string()
             ),
             "{out:#?}"

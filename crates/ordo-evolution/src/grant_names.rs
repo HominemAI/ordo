@@ -1,39 +1,56 @@
-//! **A guest share's names follow a rename** (owner, 2026-12-22: internal
+//! **Stored grants follow a rename** (owner, 2026-12-22: internal
 //! references are updated when a change is applied; board task
-//! `renames-a-guest-share-stops-working`).
+//! `renames-a-guest-share-stops-working`. Owner, 2026-12-24: an approval
+//! follows "when only the name changed").
 //!
-//! A share grant (`shr_`, a window or a link) stores, per op, the op's name
-//! and its pin: the entities and fields the op reached and the guard walks
-//! that bounded its rows, under the version the tenant served when the
-//! guest accepted. A step that renames an entity (`prev`), its `acl` link
-//! with it, or a field (`prev`) gives the derived ops and the pins new
-//! names, and a share left under the old ones is refused.
+//! A capability grant stores, per op, the op's name and its pin: the
+//! entities and fields the op reached and the guard walks that bounded its
+//! rows, under the version the tenant served when it was consented. Every
+//! grant is one: a guest share (`shr_`, a window or a link), and an
+//! approval a person gave an agent or an integration (the grant a
+//! delegation's consent mints beside it). A step that renames an entity
+//! (`prev`), its `acl` link with it, or a field (`prev`) gives the derived
+//! ops and the pins new names, and a grant left under the old ones is
+//! refused.
 //!
-//! [`follow`] restates each live share grant of a tenant in the names of
-//! the version the tenant serves now: the op through
+//! [`follow`] restates each live grant of a tenant in the names of the
+//! version the tenant serves now: the op through
 //! [`ordo_schema::prev::NameMap::op`], the pin through [`translate`], and
-//! the pin stamped with that version. It is keyed on the two versions, not
-//! on the path that moved the tenant, so one function serves every path:
+//! the pin stamped with that version. A delegation's request row keeps the
+//! list of ops the person approved (`granted_ops`); it follows with its
+//! grant. It is keyed on the two versions, not on the path that moved the
+//! tenant, so one function serves every path:
 //!
 //! - the switch of a move with dual writes, before the grants the new
 //!   version refuses are recorded killed ([`crate::grant_kills`]), so a
-//!   share is judged under the names it will be read by;
+//!   grant is judged under the names it will be read by;
 //! - every node, for each tenant whose pin it saw move (`ordo apply`, a
 //!   stored step activated, a rollout, a revert, `ordo versions pin`);
 //! - opening a window and closing one, so a node that missed the pin's
 //!   nudge still reads current names.
 //!
+//! A token already in a caller's hands (an agent's, or a guest's window)
+//! carries the names it was minted with. The door reads it through the
+//! same [`translate`], from the versions the node serves ([`restater`],
+//! `ordo_identity::AccessEngine::restated`).
+//!
 //! A revert is the same call the other way: the map between the two
 //! versions is read backward ([`ordo_schema::prev::NameMap::between`]), so
-//! the names go back to what the guest consented to. The pin's consented
-//! manifest hash is kept, so the door compares it with the new version's
-//! op as a redeploy is compared: the same columns and rows pass, more of
-//! either refuses.
+//! the names go back to what the person consented to.
 //!
-//! Not carried: a split, a merge, a move or a cast (not a rename); a share
-//! whose version is not stored here; and a window token already in a
-//! guest's hands, which carries the old names until the guest opens the
-//! window again.
+//! **Only the name changes.** The pin's consented manifest hash and its
+//! reach are kept. The hash is over the op's manifest, which names the
+//! entities and fields, so across a rename it never matches, and the door
+//! compares the restated pin with the new op as a redeploy is compared
+//! (`ordo_identity::compare`): the same entities, fields read and written,
+//! guards, `$caller` restriction, tree walks and `unguarded` mark pass; any
+//! more of them is an expansion, and the grant is dead until the person
+//! consents again. A narrowing applies, as at any redeploy.
+//!
+//! Not carried: a split, a merge, a move or a cast (not a rename); a grant
+//! whose version is not stored here; a token minted under a version this
+//! node has not mapped since it started; and the op list of a delegation
+//! request not yet approved, which names no version.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -114,22 +131,93 @@ pub async fn map_between(control: &Pool, from: &str, to: &str) -> Option<Arc<Nam
         (Err(_), _) | (_, Err(_)) => return None,
         _ => None,
     };
+    remember(key, read.clone());
+    read
+}
+
+fn remember(key: (String, String), map: Option<Arc<NameMap>>) {
     if let Ok(mut m) = maps().lock() {
         // Bounded: a node serves a few versions at once.
         if m.len() > 256 {
             m.clear();
         }
-        m.insert(key, read.clone());
+        m.insert(key, map);
     }
-    read
 }
 
-/// **Restate every live share grant of each `(tenant, version)` in that
-/// version's names.** Returns how many grant rows were rewritten. A row
+fn known(from: &str, to: &str) -> Option<Arc<NameMap>> {
+    let key = (from.to_string(), to.to_string());
+    maps().lock().ok()?.get(&key).cloned().flatten()
+}
+
+/// A token's pins in the names of version `to`, each read from the version
+/// it was pinned under through `map_of`. `None` when no pin is renamed.
+fn restate_with(
+    pins: &BTreeMap<String, OpPin>,
+    to: &str,
+    map_of: impl Fn(&str) -> Option<Arc<NameMap>>,
+) -> Option<BTreeMap<String, OpPin>> {
+    let mut changed = false;
+    let mut out = BTreeMap::new();
+    for (op, pin) in pins {
+        let map = pin
+            .version
+            .as_deref()
+            .filter(|v| *v != to)
+            .and_then(&map_of)
+            .filter(|m| !m.is_empty());
+        match map {
+            Some(map) => {
+                changed = true;
+                out.insert(map.op(op), translate(&map, pin, to));
+            }
+            None => {
+                out.insert(op.clone(), pin.clone());
+            }
+        }
+    }
+    // Two ops that land on one name are not a rename a grant can carry.
+    (changed && out.len() == pins.len()).then_some(out)
+}
+
+/// **What the door reads a token through** (`ordo_identity::RestatePins`):
+/// the renames between every 2 of `versions`, the versions a node serves
+/// with their schemas, read once here. Each is also remembered beside the
+/// maps [`follow`] reads, so a token pinned under a version this node
+/// served earlier is still read after that version is unloaded.
+pub fn restater(versions: &[(String, &ordo_schema::Schema)]) -> ordo_identity::RestatePins {
+    let mut served: HashMap<(String, String), Arc<NameMap>> = HashMap::new();
+    for (a, x) in versions {
+        for (b, y) in versions {
+            if a == b {
+                continue;
+            }
+            let map = Arc::new(NameMap::between(x, y));
+            remember((a.clone(), b.clone()), Some(map.clone()));
+            served.insert((a.clone(), b.clone()), map);
+        }
+    }
+    Arc::new(move |pins, to| {
+        restate_with(pins, to, |from| {
+            served
+                .get(&(from.to_string(), to.to_string()))
+                .cloned()
+                .or_else(|| known(from, to))
+        })
+    })
+}
+
+/// **Restate every live grant of each `(tenant, version)` in that
+/// version's names**: guest shares and the approvals people gave agents and
+/// integrations alike. Returns how many grant rows were rewritten. A row
 /// already in that version's names, or under no recorded version, or across
 /// a step that renames nothing, is left as it is. Each row is rewritten
 /// only if it still reads as it was read, so 2 nodes doing this at once
 /// rewrite it once. A registry not made yet holds none.
+///
+/// The op list a delegation's request row keeps for its grant follows in
+/// the same pass. Each rewrite is said on the node's log, naming the grant,
+/// both op names and both versions.
 pub async fn follow(
     control: &Pool,
     tenants: &[(String, String)],
@@ -150,9 +238,8 @@ pub async fn follow(
     let rows = match control
         .rows(&format!(
             "SELECT \"$space\", \"grant_id\", \"op\", \"pin\" FROM \"$capabilitygrant\" \
-             WHERE \"$space\" IN ({list}) AND starts_with(\"grant_id\", {}) \
-               AND \"revoked_at\" IS NULL AND \"expires\" > {at}",
-            sql_lit(SHARE_GRANT_PREFIX)
+             WHERE \"$space\" IN ({list}) \
+               AND \"revoked_at\" IS NULL AND \"expires\" > {at}"
         ))
         .await
     {
@@ -161,6 +248,9 @@ pub async fn follow(
         Err(e) => return Err(ordo_exec::store_fault_in("the grant registry", e)),
     };
     let mut rewritten = 0;
+    // Each approval's request row, once per grant, with the map its pins
+    // were read across.
+    let mut requests: BTreeMap<(String, String), Arc<NameMap>> = BTreeMap::new();
     for r in rows {
         let mut it = r.into_iter();
         let (Some(Some(space)), Some(Some(grant)), Some(Some(op)), Some(Some(text))) =
@@ -185,13 +275,18 @@ pub async fn follow(
         }
         let new_op = map.op(&op);
         let new_pin = translate(&map, &pin, to);
-        // A share the rename does not reach is left byte for byte.
+        // A grant the rename does not reach is left byte for byte.
         let same = OpPin {
             version: pin.version.clone(),
             ..new_pin.clone()
         };
         if new_op == op && same == pin {
             continue;
+        }
+        if !grant.starts_with(SHARE_GRANT_PREFIX) {
+            requests
+                .entry((space.clone(), grant.clone()))
+                .or_insert_with(|| map.clone());
         }
         let encoded = ordo_identity::encode_pins(&BTreeMap::from([(new_op.clone(), new_pin)]));
         let done = control
@@ -211,9 +306,71 @@ pub async fn follow(
             ))
             .await
             .map_err(|e| ordo_exec::store_fault_in("the grant registry", e))?;
+        if !done.is_empty() {
+            eprintln!(
+                "grants: tenant {space}: grant {grant} follows `{op}` to `{new_op}` \
+                 ({from} to {to})"
+            );
+        }
         rewritten += done.len();
     }
+    for ((space, grant), map) in requests {
+        follow_request(control, &space, &grant, &map).await?;
+    }
     Ok(rewritten)
+}
+
+/// The ops a delegation's request row lists as approved, in the names
+/// `map` gives them. Rewritten only if it still reads as it was read. A
+/// grant no request names, or a table not made yet, is left alone.
+async fn follow_request(
+    control: &Pool,
+    space: &str,
+    grant: &str,
+    map: &NameMap,
+) -> Result<(), ordo_fault::StoreFault> {
+    let fault = |e| ordo_exec::store_fault_in("the delegation requests", e);
+    let rows = match control
+        .rows(&format!(
+            "SELECT \"granted_ops\" FROM \"$delegation_request\" \
+             WHERE \"$space\" = {} AND \"grant_id\" = {} AND \"granted_ops\" IS NOT NULL",
+            sql_lit(space),
+            sql_lit(grant)
+        ))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if e.is_missing_table() => return Ok(()),
+        Err(e) => return Err(fault(e)),
+    };
+    for old in rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+    {
+        // Kept as the ceremony keeps it: sorted and comma-joined.
+        let ops: std::collections::BTreeSet<String> = old
+            .split(',')
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(|o| map.op(o))
+            .collect();
+        let new = ops.into_iter().collect::<Vec<_>>().join(",");
+        if new == old {
+            continue;
+        }
+        control
+            .rows(&format!(
+                "UPDATE \"$delegation_request\" SET \"granted_ops\" = {} \
+                 WHERE \"$space\" = {} AND \"grant_id\" = {} AND \"granted_ops\" = {}",
+                sql_lit(&new),
+                sql_lit(space),
+                sql_lit(grant),
+                sql_lit(&old)
+            ))
+            .await
+            .map_err(fault)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

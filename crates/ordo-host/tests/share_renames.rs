@@ -1,5 +1,5 @@
 //! **A guest share's names follow a rename** (owner, 2026-12-22; board task
-//! `renames-a-guest-share-stops-working`; `ordo_evolution::share_names`).
+//! `renames-a-guest-share-stops-working`; `ordo_evolution::grant_names`).
 //!
 //! A share grant stores the ops it opens and pins the entities, fields and
 //! guard walks they reach. 1.1.0 renames `projects`, which has `acl`, to
@@ -492,7 +492,7 @@ async fn a_full_pool_at_the_switch_is_busy() {
     .await
     .expect("a pool");
     let held = pool.begin().await.expect("the one connection");
-    let e = ordo_host::share_names::follow(&pool, &[(SPACE.into(), "1.1.0".into())], 10)
+    let e = ordo_host::grant_names::follow(&pool, &[(SPACE.into(), "1.1.0".into())], 10)
         .await
         .expect_err("no connection to read the shares on");
     assert!(e.is_busy(), "{e}");

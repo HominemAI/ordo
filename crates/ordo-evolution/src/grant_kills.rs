@@ -75,10 +75,10 @@ pub async fn record_at_switch(
     to: &str,
     at: u64,
 ) -> Result<Vec<String>, StoreFault> {
-    // A share's names follow the step's renames first, so a share is judged
-    // under the names `to` reads it by (`crate::share_names`). A share a
+    // A grant's names follow the step's renames first, so a grant is judged
+    // under the names `to` reads it by (`crate::grant_names`). A grant a
     // rename alone would refuse is not killed.
-    crate::share_names::follow(control, &[(space.to_string(), to.to_string())], at).await?;
+    crate::grant_names::follow(control, &[(space.to_string(), to.to_string())], at).await?;
     let rows = match control
         .rows(&format!(
             "SELECT \"grant_id\", \"pin\" FROM \"$capabilitygrant\" \

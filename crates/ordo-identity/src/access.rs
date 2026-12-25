@@ -224,6 +224,19 @@ pub type TenantVersions = std::sync::Arc<dyn Fn(&SpaceId) -> Option<String> + Se
 pub type KilledGrants =
     std::sync::Arc<dyn Fn(&SpaceId, &GrantId) -> Option<(String, String)> + Send + Sync>;
 
+/// A grant's pins, each made under its own version, restated in the names
+/// of the version `to` (the second argument) where a step renamed what they
+/// name: the op, the entities, the fields and the guard walks. `None` when
+/// no rename reaches them. The host fills it from the served versions'
+/// schemas (`ordo_evolution::grant_names`); the engine does no I/O.
+///
+/// Only names change. Each pin keeps the manifest hash and the reach that
+/// were consented, so the door compares them with the renamed op as a
+/// redeploy is compared: the same reach passes, more of it refuses.
+pub type RestatePins = std::sync::Arc<
+    dyn Fn(&BTreeMap<String, OpPin>, &str) -> Option<BTreeMap<String, OpPin>> + Send + Sync,
+>;
+
 /// The outcome of the one check. Denials always name the attempted op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -526,6 +539,9 @@ pub struct AccessEngine {
     /// The grants a move killed (`plan-versions.md` §2.5). Set once, as
     /// `tenant_versions` is. Unset, no grant is killed this way.
     killed_grants: std::sync::OnceLock<KilledGrants>,
+    /// A token's pins in the names of the version serving its tenant
+    /// ([`RestatePins`]). Set at build. Unset, a pin keeps its names.
+    restate: Option<RestatePins>,
     /// Ops any signed-in person may call in the deployment's own space,
     /// seat or no seat ([`AccessEngine::opened_to`]). Filled at build.
     open_to_persons: BTreeSet<String>,
@@ -543,6 +559,7 @@ impl Default for AccessEngine {
             by_version: BTreeMap::new(),
             tenant_versions: std::sync::OnceLock::new(),
             killed_grants: std::sync::OnceLock::new(),
+            restate: None,
             deployed: BTreeMap::new(),
             op_step_up: BTreeMap::new(),
             client_step_up: BTreeMap::new(),
@@ -818,6 +835,29 @@ impl AccessEngine {
         let _ = self.killed_grants.set(killed);
     }
 
+    /// How a token's pins are restated across a rename ([`RestatePins`]).
+    /// At build, beside the versions' ops.
+    pub fn set_restate(&mut self, restate: RestatePins) {
+        self.restate = Some(restate);
+    }
+
+    /// **A grant made before a rename, in the names of the version serving
+    /// `space` now** (owner, 2026-12-24: an approval follows a rename "when
+    /// only the name changed"). A token in an agent's hands keeps the names
+    /// it was minted with, as a stored grant does until it is rewritten, so
+    /// the door reads both through the same translation. `None` when the
+    /// engine knows no version for `space` or no rename reaches the pins.
+    pub fn restated(&self, grant: &CapabilityGrant, space: &SpaceId) -> Option<CapabilityGrant> {
+        let serving = self.version_of(space)?;
+        let pins = (self.restate.as_ref()?)(grant.pins(), &serving)?;
+        Some(CapabilityGrant::new(
+            grant.id().clone(),
+            grant.space().clone(),
+            pins,
+            grant.expires(),
+        ))
+    }
+
     /// **A pin made before sealing and release were recorded
     /// (`pins.v2`), re-recorded from the version it was made under**
     /// (`plan-versions.md` §1.7). Sealing and release belong to an entity in
@@ -1054,6 +1094,8 @@ impl AccessEngine {
     /// audit record, and to a consent page rendering what changed. Compared
     /// with the ops of the version serving the grant's space.
     pub fn drift(&self, grant: &CapabilityGrant) -> Vec<(String, PinDrift)> {
+        let restated = self.restated(grant, grant.space());
+        let grant = restated.as_ref().unwrap_or(grant);
         grant_drift(grant, self.deployed_in(grant.space()))
     }
 
@@ -1188,6 +1230,11 @@ impl AccessEngine {
             if let Some((from, to)) = self.killed_grants.get().and_then(|k| k(space, grant.id())) {
                 return Decision::deny(op, DenyReason::GrantKilledByMove { from, to });
             }
+            // A grant made before a rename is read in the serving version's
+            // names, then judged as any grant is: a rename that also widens
+            // the op refuses below, as the widening alone would.
+            let restated = self.restated(grant, space);
+            let grant = restated.as_ref().unwrap_or(grant);
             // Across 2 versions the sharing rule decides instead
             // ([`AccessEngine::pin_refusal`], `plan-versions.md` §1.7).
             if let Some(reason) = self.pin_refusal(grant, space) {

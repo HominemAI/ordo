@@ -1370,13 +1370,27 @@ impl DelegationSurface for Ceremony {
             );
             return Err(Refusal::Expired);
         };
-        let engine = (self.engine)();
-        let ops: BTreeSet<String> = row.granted.iter().cloned().collect();
-        let Some(grant): Option<CapabilityGrant> =
-            engine.grant_for(GrantId(grant_id), &ispace, ops.clone(), Timestamp(expires))
-        else {
+        // The token carries the grant as the person approved it, read from
+        // the registry, never pinned again from the deployment: an op that
+        // grew between the yes and the redeem must not be carried in as
+        // consented. A rename since the yes is in the registry already
+        // (`crate::grant_names::follow`), and a renamed op that grew is
+        // refused at the door until the person approves again.
+        let pins: BTreeMap<String, ordo_identity::OpPin> = self
+            .grants
+            .grants_of(&ispace, &PrincipalId(row.agent.clone()))
+            .await
+            .map_err(|e| Refusal::Unavailable(crate::auth::store_failure::IntoFault::fault(e)))?
+            .into_iter()
+            .filter(|g| g.id.0 == grant_id && g.is_live(Timestamp(now)))
+            .filter_map(|g| ordo_identity::decode_pins(&g.pin))
+            .flatten()
+            .collect();
+        if pins.is_empty() {
             return Err(Refusal::Expired);
-        };
+        }
+        let ops: BTreeSet<String> = pins.keys().cloned().collect();
+        let grant = CapabilityGrant::new(GrantId(grant_id), ispace, pins, Timestamp(expires));
         self.note(
             Some(&row.space),
             None,

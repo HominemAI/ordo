@@ -1025,6 +1025,37 @@ async fn a_full_pool_in_the_run_sweep_is_busy() {
     drop(held);
 }
 
+/// **A full pool under the function table is busy** (AGENTS.md rule 9):
+/// `$fncode` read through a pool with no connection free keeps the pool's
+/// class, so a deploy's reload and a backfill's table read are asked again
+/// rather than serving no functions as if the code were gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_under_the_function_table_is_busy() {
+    let db = "ordo_fn_table_busy";
+    let f = Fixture::from_source(V2, "").expect("the program compiles");
+    let admin = Pg {
+        db: "postgres".into(),
+        ..Pg::default()
+    };
+    let _ = admin.exec(&format!("DROP DATABASE IF EXISTS {db}"));
+    admin.exec(&format!("CREATE DATABASE {db}")).expect("db");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: db.to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let doc = ordo_plan::artifact::program_artifact(&f.schema, &f.registry).unwrap();
+    let held = pool.begin().await.expect("the one connection");
+    let Err(e) = FnTable::load(&pool, &f.schema, &doc, "v1").await else {
+        panic!("no connection to read `$fncode` on");
+    };
+    assert!(e.is_busy(), "{e}");
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_kernel_refuses_a_host_the_secret_is_not_bound_to() {
     let (addr, _seen) = far_end("{}".into()).await;

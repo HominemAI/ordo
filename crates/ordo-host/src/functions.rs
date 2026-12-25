@@ -54,6 +54,7 @@ use ordo_api::spec::{
 };
 use ordo_api::ErrorCode;
 use ordo_exec::{sql_lit, Pool, PoolError};
+use ordo_fault::StoreFault;
 use ordo_fn::{
     BlobError, FnBlob, FnBlobs, FnCall, FnError, FnFetch, FnHost, FnOpAnswer, FnOps, HostConfig,
     Limits, NoBlobs, NoOps, OpError, Scrub, BLOB_BYTES_ENV,
@@ -220,26 +221,50 @@ impl FnTable {
         Ok(FnTable { by_name })
     }
 
-    /// [`Self::build`], reading the code from `$fncode`.
+    /// [`Self::build`], reading the code from `$fncode`. A failure is the
+    /// store's, its class kept (AGENTS.md rule 9): a busy `$fncode` stays
+    /// busy, and stored code that does not build is a broken store.
     pub async fn load(
         pool: &Pool,
         schema: &Schema,
         doc: &Value,
         version: &str,
-    ) -> Result<FnTable, String> {
+    ) -> Result<FnTable, StoreFault> {
         if schema.functions.is_empty() {
             return Ok(FnTable::default());
         }
-        ensure_tables(pool).await.map_err(|e| e.to_string())?;
+        ensure_tables(pool).await.map_err(ordo_exec::store_fault)?;
         let mut code = BTreeMap::new();
         for f in &schema.functions {
             if let Some(h) = code_hash_in(doc, &f.name.name) {
-                if let Some(bytes) = load_code(pool, &h).await.map_err(|e| e.to_string())? {
+                if let Some(bytes) = load_code(pool, &h).await.map_err(ordo_exec::store_fault)? {
                     code.insert(h, bytes);
                 }
             }
         }
-        FnTable::build(schema, doc, version, &code)
+        FnTable::build(schema, doc, version, &code).map_err(StoreFault::unavailable)
+    }
+}
+
+/// A stored version that could not be read, as a store fault: the
+/// registry's own pool error keeps its class; any other refusal is broken.
+fn version_fault(e: crate::versions::VersionRefusal) -> StoreFault {
+    match e {
+        crate::versions::VersionRefusal::Store(p) => ordo_exec::store_fault(p),
+        other => StoreFault::unavailable(other.to_string()),
+    }
+}
+
+/// A backfill's function table that could not be read: a busy store is
+/// asked again with backoff (`busy`), anything else stops the fill.
+fn fill_failure(f: StoreFault) -> crate::backfill::FunctionFailure {
+    if f.is_busy() {
+        crate::backfill::FunctionFailure::Transient {
+            class: "busy".into(),
+            message: f.to_string(),
+        }
+    } else {
+        crate::backfill::FunctionFailure::Unavailable(f.to_string())
     }
 }
 
@@ -808,7 +833,7 @@ impl HostFunctions {
         pool: &Pool,
         version: &str,
         schema: &Schema,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, StoreFault> {
         let (table, outcome) = match Self::read_table(pool, version, schema).await {
             Ok(t) => {
                 let n = t.by_name.len();
@@ -830,16 +855,23 @@ impl HostFunctions {
     }
 
     /// One version's table, read from the registry and `$fncode`.
-    async fn read_table(pool: &Pool, version: &str, schema: &Schema) -> Result<FnTable, String> {
+    async fn read_table(
+        pool: &Pool,
+        version: &str,
+        schema: &Schema,
+    ) -> Result<FnTable, StoreFault> {
         if schema.functions.is_empty() {
             return Ok(FnTable::default());
         }
         let stored = crate::versions::Versions::on(pool)
             .get(version)
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("version {version} is not in the registry"))?;
-        let doc: Value = serde_json::from_str(&stored.artifact).map_err(|e| e.to_string())?;
+            .map_err(version_fault)?
+            .ok_or_else(|| {
+                StoreFault::unavailable(format!("version {version} is not in the registry"))
+            })?;
+        let doc: Value = serde_json::from_str(&stored.artifact)
+            .map_err(|e| StoreFault::unavailable(e.to_string()))?;
         FnTable::load(pool, schema, &doc, version).await
     }
 
@@ -1124,7 +1156,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 let stored = crate::versions::Versions::on(&self.control)
                     .get(&chunk.version)
                     .await
-                    .map_err(|e| FunctionFailure::Unavailable(e.to_string()))?
+                    .map_err(|e| fill_failure(version_fault(e)))?
                     .ok_or_else(|| {
                         FunctionFailure::Unavailable(format!(
                             "version {} is not stored",
@@ -1136,7 +1168,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 let t = Arc::new(
                     Self::read_table(&self.control, &chunk.version, &program.schema)
                         .await
-                        .map_err(FunctionFailure::Unavailable)?,
+                        .map_err(fill_failure)?,
                 );
                 self.backfill_tables
                     .lock()

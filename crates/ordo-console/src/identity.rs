@@ -11,9 +11,9 @@
 //! # What it does
 //!
 //! - Fetches `GET /.well-known/jwks.json` at boot and every
-//!   [`REFRESH_SECS`].
+//!   [`REFRESH_ENV`].
 //! - Fetches again when a token names a `kid` it does not hold, at most
-//!   once per [`UNKNOWN_KID_GAP_SECS`], so forged `kid`s cannot make the
+//!   once per [`UNKNOWN_KID_GAP_ENV`], so forged `kid`s cannot make the
 //!   console hammer the service.
 //! - Keeps only Ed25519 keys whose `kid` is their RFC 7638 thumbprint.
 //! - A fetched set replaces the one held whole, so a retired key verifies
@@ -109,10 +109,27 @@ pub const PASS_TIMEOUT_SECS: Bounds = Bounds {
     max: 300,
 };
 
-/// How often the set is fetched again: the service's `max-age`.
-pub const REFRESH_SECS: u64 = 600;
-/// The least time between two fetches an unknown `kid` causes.
-pub const UNKNOWN_KID_GAP_SECS: u64 = 60;
+/// How often the key set is fetched again (the service's `max-age`).
+pub const REFRESH_ENV: &str = "ORDO_CONSOLE_IDENTITY_REFRESH_SECS";
+/// [`REFRESH_ENV`]: 600 seconds, 60 to 86400. Below 60 the console would
+/// fetch more than once a minute for nothing; above a day a retired key
+/// verifies for too long.
+pub const REFRESH_SECS: Bounds = Bounds {
+    default: 600,
+    min: 60,
+    max: 86_400,
+};
+/// The least time between two fetches that unknown `kid`s cause.
+pub const UNKNOWN_KID_GAP_ENV: &str = "ORDO_CONSOLE_IDENTITY_UNKNOWN_KEY_GAP_SECS";
+/// [`UNKNOWN_KID_GAP_ENV`]: 60 seconds, 10 to 3600. The floor is what
+/// stops forged `kid`s from making the console hammer the service: at 10
+/// seconds a flood causes at most 6 fetches a minute. Above an hour a
+/// real key rotation waits too long to be noticed.
+pub const UNKNOWN_KID_GAP_SECS: Bounds = Bounds {
+    default: 60,
+    min: 10,
+    max: 3600,
+};
 /// How long one key fetch or one management call may take.
 pub const CALL_TIMEOUT_ENV: &str = "ORDO_CONSOLE_IDENTITY_CALL_TIMEOUT_SECS";
 /// [`CALL_TIMEOUT_ENV`]: 5 seconds, 1 to 60. A fetch blocks a sign-in, so
@@ -150,6 +167,8 @@ pub struct IdentityLimits {
     pub key_set_max_bytes: usize,
     pub call_max_bytes: usize,
     pub pass_max_bytes: usize,
+    pub refresh: Duration,
+    pub unknown_kid_gap_secs: u64,
 }
 
 impl Default for IdentityLimits {
@@ -160,6 +179,8 @@ impl Default for IdentityLimits {
             key_set_max_bytes: KEY_SET_MAX_BYTES.default as usize,
             call_max_bytes: CALL_MAX_BYTES.default as usize,
             pass_max_bytes: PASS_MAX_BYTES.default as usize,
+            refresh: Duration::from_secs(REFRESH_SECS.default),
+            unknown_kid_gap_secs: UNKNOWN_KID_GAP_SECS.default,
         }
     }
 }
@@ -183,6 +204,13 @@ impl IdentityLimits {
                 as usize,
             call_max_bytes: bounded(get, CALL_MAX_BYTES_ENV, CALL_MAX_BYTES, "bytes")? as usize,
             pass_max_bytes: bounded(get, PASS_MAX_BYTES_ENV, PASS_MAX_BYTES, "bytes")? as usize,
+            refresh: Duration::from_secs(bounded(get, REFRESH_ENV, REFRESH_SECS, "seconds")?),
+            unknown_kid_gap_secs: bounded(
+                get,
+                UNKNOWN_KID_GAP_ENV,
+                UNKNOWN_KID_GAP_SECS,
+                "seconds",
+            )?,
         })
     }
 }
@@ -543,7 +571,7 @@ impl IdentityClient {
     /// then `iss`, `aud`, `exp` and the shape of every claim. A token that
     /// names a `kid` the console does not hold causes one fetch, unless an
     /// unknown `kid` already caused one in the last
-    /// [`UNKNOWN_KID_GAP_SECS`].
+    /// [`UNKNOWN_KID_GAP_ENV`].
     pub async fn verify(&self, token: &str) -> Result<DeploymentClaims, DeploymentTokenError> {
         if !deployment_token::is_deployment_shape(token) {
             return Err(DeploymentTokenError::Unverifiable(JoseError(
@@ -582,7 +610,7 @@ impl IdentityClient {
             }
             if held
                 .last_kid_fetch
-                .is_some_and(|t| now < t.saturating_add(UNKNOWN_KID_GAP_SECS))
+                .is_some_and(|t| now < t.saturating_add(self.settings.limits.unknown_kid_gap_secs))
             {
                 return;
             }
@@ -593,11 +621,11 @@ impl IdentityClient {
         }
     }
 
-    /// Fetch every [`REFRESH_SECS`] for as long as the console runs.
+    /// Fetch every [`REFRESH_ENV`] for as long as the console runs.
     pub fn spawn_refresher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let keys = self.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(REFRESH_SECS));
+            let mut tick = tokio::time::interval(keys.settings.limits.refresh);
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -958,6 +986,8 @@ mod tests {
         assert_eq!(l.key_set_max_bytes, 64 * 1024);
         assert_eq!(l.call_max_bytes, 512 * 1024);
         assert_eq!(l.pass_max_bytes, 1024 * 1024);
+        assert_eq!(l.refresh, Duration::from_secs(600));
+        assert_eq!(l.unknown_kid_gap_secs, 60);
         let l = IdentitySettings::from_vars(
             &identity_vars(&[
                 (CALL_TIMEOUT_ENV, "9"),
@@ -965,6 +995,8 @@ mod tests {
                 (KEY_SET_MAX_BYTES_ENV, "2048"),
                 (CALL_MAX_BYTES_ENV, "8192"),
                 (PASS_MAX_BYTES_ENV, "70000"),
+                (REFRESH_ENV, "120"),
+                (UNKNOWN_KID_GAP_ENV, "15"),
             ]),
             "main",
         )
@@ -976,6 +1008,8 @@ mod tests {
         assert_eq!(l.key_set_max_bytes, 2048);
         assert_eq!(l.call_max_bytes, 8192);
         assert_eq!(l.pass_max_bytes, 70000);
+        assert_eq!(l.refresh, Duration::from_secs(120));
+        assert_eq!(l.unknown_kid_gap_secs, 15);
     }
 
     #[test]
@@ -1001,6 +1035,8 @@ mod tests {
                 "67108865",
                 "from 65536 to 67108864",
             ),
+            (REFRESH_ENV, "59", "86401", "from 60 to 86400"),
+            (UNKNOWN_KID_GAP_ENV, "9", "3601", "from 10 to 3600"),
         ] {
             for bad in [below, above, "soon"] {
                 let r = IdentitySettings::from_vars(&identity_vars(&[(name, bad)]), "main");

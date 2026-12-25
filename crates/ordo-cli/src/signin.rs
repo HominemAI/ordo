@@ -137,6 +137,14 @@ pub struct LimitFlags {
 }
 
 impl LimitFlags {
+    /// The two flags as a command's own flag reader gives them.
+    pub fn from_reader(named: &dyn Fn(&str) -> Option<String>) -> LimitFlags {
+        LimitFlags {
+            timeout: named(IDENTITY_TIMEOUT_FLAG),
+            max_answer: named(IDENTITY_MAX_ANSWER_FLAG),
+        }
+    }
+
     /// The two limit flags and their values out of `args`; the rest back.
     pub fn take(args: &[String]) -> Result<(LimitFlags, Vec<String>), String> {
         let mut flags = LimitFlags::default();
@@ -542,6 +550,14 @@ impl Ctx {
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
             },
             limit_flags: LimitFlags::default(),
+        }
+    }
+
+    /// [`Ctx::from_process`], with the limit flags a command was given.
+    pub fn from_process_with(limit_flags: LimitFlags) -> Ctx {
+        Ctx {
+            limit_flags,
+            ..Ctx::from_process()
         }
     }
 

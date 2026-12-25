@@ -315,7 +315,7 @@ pub fn requested(flags: &Flags) -> Option<Result<Host, String>> {
 /// `ORDO_MACHINE_KEY_FILE`, with `ORDO_IDENTITY_URL`), then the session
 /// `ordo login` stored. See [`crate::signin`].
 pub(crate) async fn token(flags: &Flags) -> Result<String, String> {
-    let ctx = crate::signin::Ctx::from_process();
+    let ctx = flags.sign_in_ctx();
     crate::signin::credential(&ctx, flags.named_value("--token"), None)
         .await
         .map(|c| c.token)
@@ -715,7 +715,7 @@ async fn post_touching(
     if first.status() != Some(403) || first.door_code() != Some("presence_required") {
         return Err(failed(first));
     }
-    let ctx = crate::signin::Ctx::from_process();
+    let ctx = flags.sign_in_ctx();
     match crate::signin::touch_if_interactive(&ctx, flags.named_value("--token"), None).await {
         Ok(true) => {
             let token = self::token(flags).await.map_err(Outcome::usage)?;
@@ -1522,6 +1522,30 @@ mod tests {
             .insert(DOOR_MAX_ANSWER_FLAG.into(), "70000".into());
         assert_eq!(flags.only(&["--host"]), Ok(()));
         assert_eq!(requested(&flags).unwrap().unwrap().max_answer, 70000);
+    }
+
+    #[test]
+    fn a_host_command_takes_the_identity_flags_for_its_sign_in() {
+        let mut flags = crate::operator::Flags::default();
+        flags
+            .named
+            .insert("--host".into(), "http://127.0.0.1:4000".into());
+        flags
+            .named
+            .insert(crate::signin::IDENTITY_TIMEOUT_FLAG.into(), "9".into());
+        flags.named.insert(
+            crate::signin::IDENTITY_MAX_ANSWER_FLAG.into(),
+            "8192".into(),
+        );
+        assert_eq!(flags.only(&["--host"]), Ok(()));
+        let ctx = flags.sign_in_ctx();
+        assert_eq!(ctx.limit_flags.timeout.as_deref(), Some("9"));
+        assert_eq!(ctx.limit_flags.max_answer.as_deref(), Some("8192"));
+        let l = crate::signin::identity_limits(&ctx).unwrap();
+        assert_eq!(l.timeout, Duration::from_secs(9));
+        assert_eq!(l.max_answer, 8192);
+        // A command with no door does not take them.
+        assert!(flags.only(&["--db"]).is_err());
     }
 
     #[test]

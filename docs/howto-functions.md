@@ -589,7 +589,8 @@ the refusal (owner, 2026-12-24). The reasons are `host_not_allowed`,
 - **In the security log.** Each entry also goes to the deployment's
   security stream as `egress-blocked`, about the tenant, with the function
   as the op. Entries for the same tenant, function, host and reason fold
-  into one while the stream's collapse window (60 s) is open on the
+  into one while the stream's collapse window (`ORDO_SECLOG_COLLAPSE_SECS`,
+  60 s by default) is open on the
   replica that ran them. A new entry starts after it closes.
 - **Never kept:** the URL's path or query (either may hold a secret), a
   header, a body, a secret's value.

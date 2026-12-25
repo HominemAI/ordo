@@ -40,6 +40,23 @@ fn cor(n: u32) -> CorrelationId {
     CorrelationId(format!("cor_{n:08x}"))
 }
 
+/// Owner, 2026-12-24: the collapse window is a setting, 60 s unset, with a
+/// floor (a short window floods the outbox) and a cap (an open window is
+/// unrecorded state).
+#[test]
+fn the_collapse_window_is_a_setting_with_a_floor_and_a_cap() {
+    use crate::{window_secs_from, MAX_WINDOW_SECS, MIN_WINDOW_SECS};
+    assert_eq!(window_secs_from(None), Ok(60));
+    assert_eq!(window_secs_from(Some(" ")), Ok(60));
+    assert_eq!(window_secs_from(Some("10")), Ok(MIN_WINDOW_SECS));
+    assert_eq!(window_secs_from(Some("3600")), Ok(MAX_WINDOW_SECS));
+    assert_eq!(window_secs_from(Some("300")), Ok(300));
+    for bad in ["0", "9", "3601", "1m", "-5"] {
+        let e = window_secs_from(Some(bad)).unwrap_err();
+        assert!(e.contains("10 to 3600"), "{bad}: {e}");
+    }
+}
+
 fn deny_entry(n: u32, decision: RecordedDecision) -> StreamEntry {
     StreamEntry::single(
         Scope::Space(space()),

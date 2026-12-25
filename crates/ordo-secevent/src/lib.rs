@@ -149,7 +149,10 @@ pub use chain::{
     decode_entry, encode_entry, hash_entry, verify_stream, verify_stream_from, ChainedEntry,
     DecodeError,
 };
-pub use collapse::{CollapseKey, Collapser, DEFAULT_CAP, DEFAULT_WINDOW_SECS};
+pub use collapse::{
+    window_secs_from, CollapseKey, Collapser, DEFAULT_CAP, DEFAULT_WINDOW_SECS, MAX_WINDOW_SECS,
+    MIN_WINDOW_SECS, WINDOW_SECS_ENV,
+};
 pub use event::{
     sanitize_host, sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry,
     Subject, SubjectKind, TokenFacts, DEPLOYMENT_KEY,

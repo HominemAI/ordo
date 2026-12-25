@@ -1805,6 +1805,12 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_SECLOG_COLLAPSE_SECS",
+        "The security stream and audit",
+        r#"60 s"#,
+        r#"10 to 3600"#,
+    ),
+    s(
         "ORDO_WORKER_PRUNE",
         "The security stream and audit",
         r#"off"#,

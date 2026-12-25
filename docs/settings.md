@@ -113,7 +113,7 @@ the owner's principle puts the choice.
 | Command log policy: attest every | 1000 commands or 1 h | `exec/cadence.rs:119-120` | App developer |
 | Command log policy: consumer stall | 30 days | `exec/cadence.rs:121` | App developer |
 | Tenant security stream retention | 90 days | `secevent/store.rs:490`, `host/secdrain.rs:283` | App developer, tenant may lengthen |
-| Security event collapse window and cap | 60 s, 256 | `secevent/collapse.rs:89,97` | Deployment |
+| Security event collapse cap (the window is `ORDO_SECLOG_COLLAPSE_SECS` since 2026-12-24) | 256 | `secevent/collapse.rs` (`DEFAULT_CAP`) | Deployment |
 | Security checkpoint period | 1 h | `exec/secevent.rs:1020` | Deployment |
 | Commandlog prune period | 1 h | `host/runtime.rs:4106` | Deployment |
 | Trigger attempts before dead letter | 5 | `exec/triggers.rs:527` | App developer, per listener |
@@ -551,7 +551,7 @@ tighter, inside them.
 | `ORDO_DENY_ALERT_THRESHOLD` | Denials from one person in one tenant that raise the alert | 50 | built | sets | | could be exposed | | secevent/alert.rs:89,113 |
 | `ORDO_DENY_ALERT_WINDOW_SECS` | Window for that count | 300 s | built | sets | | could be exposed | | secevent/alert.rs:91,114 |
 | `ORDO_DEPLOYMENT_SECLOG_RETENTION_DAYS` | How long the deployment's own security stream is kept | 90 days | built | sets | | | | secevent/store.rs:482-490 |
-| `ORDO_FN_LOG_BLOCKED` | Writes each backend function's blocked outbound call to the deployment's security stream as `egress-blocked`: the tenant, the function, the host and port (never the path or query), the reason word (`host_not_allowed`, `host_denied`, `secret_host_mismatch`), a count, and the first and last time. Recorded even when the function's code caught the refusal. Repeats in one run are one entry. Runs fold into one entry while the stream's collapse window (60 s, below) is open on that replica. Off writes nothing there; the run's own record (`ordo fn log`) keeps the blocked calls either way. A switch, read as above (owner, 2026-12-24) | on | built | sets | | | | host/functions.rs (`FnSettings`, `keep_run`); secevent/recorder.rs (`egress_blocked`) |
+| `ORDO_FN_LOG_BLOCKED` | Writes each backend function's blocked outbound call to the deployment's security stream as `egress-blocked`: the tenant, the function, the host and port (never the path or query), the reason word (`host_not_allowed`, `host_denied`, `secret_host_mismatch`), a count, and the first and last time. Recorded even when the function's code caught the refusal. Repeats in one run are one entry. Runs fold into one entry while the stream's collapse window (`ORDO_SECLOG_COLLAPSE_SECS`, 60 s) is open on that replica. Off writes nothing there; the run's own record (`ordo fn log`) keeps the blocked calls either way. A switch, read as above (owner, 2026-12-24) | on | built | sets | | | | host/functions.rs (`FnSettings`, `keep_run`); secevent/recorder.rs (`egress_blocked`) |
 | Tenant security stream retention | How long a tenant's stream is kept | 90 days | hardcoded | could be exposed | could be exposed | could be exposed | | secevent/store.rs:490; host/secdrain.rs:283 |
 | `ORDO_WORKER_PRUNE` | Turns automatic command log pruning on | off | built | sets | | | | host/runtime.rs:4099 |
 | Command log undo horizon | Fine-grained revert reaches back this far | 90 days | hardcoded | could be exposed | could be exposed | could be exposed | | exec/cadence.rs:117 |
@@ -559,7 +559,8 @@ tighter, inside them.
 | Command log checkpoint interval | Time between signed anchors | 30 days | hardcoded | could be exposed | could be exposed | | | exec/cadence.rs:114,118 |
 | Command log attest cadence | Signed head every N commands or T | 1000 or 1 h | hardcoded | could be exposed | could be exposed | | | exec/cadence.rs:119-120 |
 | Command log consumer stall | Idle mirror cursor leaves the prune floor after this | 30 days | hardcoded | could be exposed | could be exposed | | | exec/cadence.rs:121 |
-| Security event collapse | Window and cap for merging repeated events | 60 s, 256 | hardcoded | could be exposed | | | | secevent/collapse.rs:89,97 |
+| `ORDO_SECLOG_COLLAPSE_SECS` | Seconds over which repeated security events (denials, failed sign-ins, a function's blocked outbound calls) fold into one entry with a count, the first time and the last. The window opens at the first event in a scope and closes this many seconds later, on each replica. Floor 10: a shorter window lets a flood of refusals write up to 256 entries per scope each second and push other tenants' entries out of the outbox. Cap 3600: an open window is not yet recorded, so a restart loses it and a reader sees the burst late. Outside 10 to 3600 refuses the boot and names this setting (owner, 2026-12-24) | 60 s | built | sets | | | | secevent/collapse.rs (`window_secs_from`); host/runtime/assemble.rs |
+| Security event collapse cap | Distinct entries per scope per window before the rest are counted as suppressed | 256 | hardcoded | could be exposed | | | | secevent/collapse.rs (`DEFAULT_CAP`) |
 | Security checkpoint period | Time between signed security checkpoints | 1 h | hardcoded | could be exposed | | | | exec/secevent.rs:1020 |
 | Attestation destination (`std.space.attestTo`) | Owner-signed address that receives signed heads | none | built | | | sets | | host/attest_ops.rs:77; host/platform_ops.rs:1121 |
 | `ORDO_EGRESS_DENY_CIDRS` | Extra address ranges outbound delivery must never reach. Also covers outside sign-in providers | none | built | sets | | | | host/attest_ops.rs:487; host/runtime.rs:3988 |

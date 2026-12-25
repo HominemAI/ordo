@@ -104,6 +104,40 @@ struct Window {
 /// prober cannot make one entry per request by pacing themselves.
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
 
+/// The setting that sets the collapse window, in seconds (owner,
+/// 2026-12-24: a number in the code is a setting, with a documented floor
+/// and cap where a value would be unsafe).
+pub const WINDOW_SECS_ENV: &str = "ORDO_SECLOG_COLLAPSE_SECS";
+
+/// The shortest window: 10 s. A shorter one closes a window per burst
+/// second, so a flood of refusals (many need no token) becomes up to
+/// [`DEFAULT_CAP`] entries per scope every second and fills the outbox,
+/// pushing out other tenants' evidence: the failure the collapse exists to
+/// prevent (security audit 2026-11-05, M1). 0 would record every refusal
+/// as its own entry.
+pub const MIN_WINDOW_SECS: u64 = 10;
+
+/// The longest window: 1 h. Nothing is hashed while a window is open, so a
+/// longer one holds refusals in memory, unrecorded, for longer: a restart
+/// loses them, and a reader sees a burst an hour late.
+pub const MAX_WINDOW_SECS: u64 = 3600;
+
+/// [`WINDOW_SECS_ENV`] from a value: unset or empty is
+/// [`DEFAULT_WINDOW_SECS`], [`MIN_WINDOW_SECS`] to [`MAX_WINDOW_SECS`] is
+/// that many seconds, anything else is refused with the range.
+pub fn window_secs_from(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_WINDOW_SECS);
+    };
+    match raw.parse::<u64>() {
+        Ok(n) if (MIN_WINDOW_SECS..=MAX_WINDOW_SECS).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "`{raw}` is not a number of seconds from {MIN_WINDOW_SECS} to {MAX_WINDOW_SECS}; \
+             unset, repeated security events collapse over {DEFAULT_WINDOW_SECS} s"
+        )),
+    }
+}
+
 /// The default per-scope per-window entry cap.
 ///
 /// A cap on distinct `(subject, op)` pairs, not on observations: a single

@@ -32,6 +32,7 @@ ordo-door-client = { path = "../ordo-door-client" }
 # The serving version (`versions`) and the deployment ops' client slot
 # (`deployment_ops`).
 ordo-evolution = { path = "../ordo-evolution" }
+ordo-fault = { path = "../ordo-fault" }
 ordo-exec = { path = "../ordo-exec" }
 ordo-identity = { path = "../ordo-identity" }
 # This build's Ordo release, which each side tells the other.

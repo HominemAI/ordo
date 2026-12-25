@@ -1520,7 +1520,17 @@ impl RunMove<'_> {
             },
         )
         .await
-        .map_err(|why| cx.err(tenant, &plan.from, &plan.to, "execute_failed", why, false))?;
+        .map_err(|why| {
+            let busy = why.store().is_some_and(|f| f.is_busy());
+            cx.err(
+                tenant,
+                &plan.from,
+                &plan.to,
+                "execute_failed",
+                why.to_string(),
+                busy,
+            )
+        })?;
         Ok(())
     }
 
@@ -2569,9 +2579,17 @@ impl Closing<'_> {
     async fn land_after(&self, overlay: &Value, what: &str) -> Result<(), EvolveRefusal> {
         let (tenant, actor, m, target) = (self.tenant, self.actor, self.m, self.target);
         let run_err = |class: &'static str, why: String| self.run_err(class, why);
-        let landed = existing_constraints(target, overlay)
-            .await
-            .map_err(|e| run_err("internal", e))?;
+        let landed = existing_constraints(target, overlay).await.map_err(|e| {
+            // A busy database may answer next time.
+            self.cx.err(
+                tenant,
+                &m.from,
+                &m.to,
+                "internal",
+                e.to_string(),
+                e.is_busy(),
+            )
+        })?;
         let after: Vec<sa::Step> = overlay["after"]
             .as_array()
             .into_iter()
@@ -3091,7 +3109,10 @@ async fn drop_held_indexes(target: &Pool, overlay: &Value) -> Result<(), ordo_ex
 
 /// The held constraints the database already has, by name, and the
 /// references landed at the switch ([`land_uniques`]).
-async fn existing_constraints(target: &Pool, overlay: &Value) -> Result<Vec<String>, String> {
+async fn existing_constraints(
+    target: &Pool,
+    overlay: &Value,
+) -> Result<Vec<String>, ordo_exec::PoolError> {
     let names: Vec<String> = held_in(overlay)
         .into_iter()
         .map(|h| h.name)
@@ -3113,8 +3134,7 @@ async fn existing_constraints(target: &Pool, overlay: &Value) -> Result<Vec<Stri
         .rows(&format!(
             "SELECT conname::text FROM pg_constraint WHERE conname IN ({list})"
         ))
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     Ok(rows
         .into_iter()
         .filter_map(|r| r.into_iter().next().flatten())
@@ -3136,7 +3156,11 @@ fn after_of(overlay: &Value) -> impl Iterator<Item = &str> {
 /// (`sa::link_reference_name`): the version after's load gate reads
 /// through it, and the copy has filled both tables. Once there, a later
 /// switch on the same database finds it and sends nothing.
-async fn land_uniques(target: &Pool, overlay: &Value, sent: &sa::Sent<'_>) -> Result<(), String> {
+async fn land_uniques(
+    target: &Pool,
+    overlay: &Value,
+    sent: &sa::Sent<'_>,
+) -> Result<(), sa::SchemaFail> {
     let landed = existing_constraints(target, overlay).await?;
     let steps: Vec<sa::Step> = held_in(overlay)
         .into_iter()
@@ -3161,7 +3185,7 @@ async fn land_uniques(target: &Pool, overlay: &Value, sent: &sa::Sent<'_>) -> Re
     sa::execute_recorded(target, &steps, sent)
         .await
         .map(|_| ())
-        .map_err(|f| f.to_string())
+        .map_err(|f| sa::SchemaFail::Refused(f.to_string()))
 }
 
 /// The tenants in the deployment's own database, with their versions:

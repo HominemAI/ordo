@@ -1738,6 +1738,7 @@ dependencies = [
  "ordo-env",
  "ordo-evolution",
  "ordo-exec",
+ "ordo-fault",
  "ordo-identity",
  "ordo-plan",
  "ordo-schema",

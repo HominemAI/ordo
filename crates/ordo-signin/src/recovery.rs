@@ -2745,7 +2745,7 @@ impl Recovery {
         let now = self.now();
         let gone = dir
             .purge_retired(Timestamp(now))
-            .map_err(|e| e.to_string())?;
+            .map_err(IntoFault::fault)?;
         for c in self.store.close_expired(now)? {
             self.record(
                 "closed",

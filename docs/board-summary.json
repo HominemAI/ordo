@@ -1,6 +1,6 @@
 {
- "date": "2026-12-13",
- "text": "PR 205 is merged and proven on bleeding: 'consumer' is now 'grantee', pairing with 'granter' ([[federation-ordo-deployments-share-data-through]]). Old settings, flags and tables are still read, so a running deployment needs no change. No pull request is open. Waiting on you: evolution ask 2 at size L and asks 1 and 3 ([[evolution-3-refusals-still-in-place]]); whether the service-calls plan stays parked ([[federation-service-calls-past-own-space]]).",
+ "date": "2026-12-25",
+ "text": "2026-12-24. 8 pull requests are open, green and held until this work is complete: federation 214, 217; renames 216, 218; rule 9 219 to 222. Ask 11 is built in 217. Building: the federation example and e2e, and rule 9's last 47 sites. Waiting on you: the routine's syntax words ([[federation-service-calls-past-own-space]] ask 12), approvals for agents ([[renames-a-guest-share-stops-working]] ask 3), 3 fixed limits ([[rule-9-the-database-error-loses]] ask 4).",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,16 @@
  ],
  "look": [
   {
-   "id": "evolution-3-refusals-still-in-place",
-   "why": "3 asks"
+   "id": "federation-service-calls-past-own-space",
+   "why": "ask 12"
   },
   {
-   "id": "federation-service-calls-past-own-space",
-   "why": "asks 1 and 3"
+   "id": "renames-a-guest-share-stops-working",
+   "why": "ask 3"
+  },
+  {
+   "id": "rule-9-the-database-error-loses",
+   "why": "ask 4"
   }
  ]
 }

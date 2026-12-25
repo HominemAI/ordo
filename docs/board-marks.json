@@ -1387,6 +1387,26 @@
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
  },
+ "function-egress-log-every-blocked-outbound:1": {
+  "mark": "done",
+  "at": "2026-12-25T05:10:51+00:00"
+ },
+ "function-egress-wildcard-hosts-in-the:1": {
+  "mark": "done",
+  "at": "2026-12-25T05:09:38+00:00"
+ },
+ "function-egress-wildcard-hosts-in-the:2": {
+  "mark": "done",
+  "at": "2026-12-25T05:09:37+00:00"
+ },
+ "function-egress-wildcard-hosts-in-the:3": {
+  "mark": "done",
+  "at": "2026-12-25T05:07:56+00:00"
+ },
+ "function-egress-wildcard-hosts-in-the:4": {
+  "mark": "done",
+  "at": "2026-12-25T05:07:47+00:00"
+ },
  "grant-pinning:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
@@ -2228,8 +2248,8 @@
   "at": "2026-12-23T05:37:06+00:00"
  },
  "renames-a-guest-share-stops-working:3": {
-  "mark": "questions",
-  "at": "2026-12-23T05:37:39+00:00"
+  "mark": "done",
+  "at": "2026-12-25T05:06:47+00:00"
  },
  "replica-engine:1": {
   "mark": "done",
@@ -2294,6 +2314,10 @@
  "row-bound-paging:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
+ },
+ "rule-9-the-database-error-loses:4": {
+  "mark": "done",
+  "at": "2026-12-25T05:06:42+00:00"
  },
  "runtime:1": {
   "mark": "done",

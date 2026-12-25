@@ -1,6 +1,6 @@
 {
  "date": "2026-12-25",
- "text": "2026-12-24. 13 pull requests are open, green and held until this work is complete: federation 214, 217, 224; renames 216, 218, 227; rule 9 219 to 223, 225; function egress 226. Building: the console's Grantees screen with the let-in ops implicit in a grant ([[federation-service-calls-past-own-space]]), and a small crate for host matching ([[function-egress-wildcard-hosts-in-the]]). Queued for after the merge: [[cdk-catch-up]], [[firefox-in-every-browser-test]]. Nothing waits on you.",
+ "text": "2026-12-25. The evolution, federation, rule 9 and function egress work is merged to bleeding: PR 228, 226 and 227, carrying PR 216 to 225. PR 214 is closed, its content is in. Federation e2e on bleeding: 18 passed. 1 test broke at the merge and is fixed ([[renames-a-guest-share-stops-working]]). Left on rule 9: 26 text sites and 9 fixed numbers ([[rule-9-the-database-error-loses]]). Next: [[cdk-catch-up]], [[firefox-in-every-browser-test]]. Nothing waits on you.",
  "tiles": [
   [
    "4,060",
@@ -8,7 +8,7 @@
    "ok"
   ],
   [
-   "20",
+   "21",
    "Crates",
    ""
   ],
@@ -53,5 +53,22 @@
    "warn"
   ]
  ],
- "look": []
+ "look": [
+  {
+   "id": "federation-service-calls-past-own-space",
+   "why": "merged, all increments"
+  },
+  {
+   "id": "rule-9-the-database-error-loses",
+   "why": "what is left"
+  },
+  {
+   "id": "cdk-catch-up",
+   "why": "next"
+  },
+  {
+   "id": "firefox-in-every-browser-test",
+   "why": "next"
+  }
+ ]
 }

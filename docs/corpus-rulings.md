@@ -12490,3 +12490,9 @@ to be the most common. That is ask 14 on the same task.
   reading: yes, on the condition that the crate has 1 responsibility
   (deciding whether a host name matches a pattern), no dependencies, and
   that both crates depend on it and it on neither.
+
+- **2026-12-24, `federation-service-calls-past-own-space`, ask 14
+  (board).** Asked whether `as itself` stays an opt-in on a grant, given
+  that calls with no person are expected to be the most common, the owner
+  answered *"ok"*. It stays an opt-in: a grant written without it serves
+  only signed-in people.

@@ -12457,3 +12457,28 @@ the end to flesh it out"*.
 
 The same message: *"10 s is not fast"*, about the example routine
 `readPins` in PR 224 that runs every 10 seconds. The interval stays.
+
+## 2026-12-24: managing the let-in list comes with the grant
+
+`federation-service-calls-past-own-space`, ask 13 (conversation). The
+owner asked: *"are these implicit requirements for having a peer to begin
+with? if so they should be implicit by defining the peer."* Claude answered
+that they are not needed for a call made for a person, and are needed once
+a granter serves calls with no person; and said its reading back: when a
+granter writes a grant `as itself`, (1) the grantee may relay "let in" and
+"turn off" for that grant with no extra line in the grant block, and (2)
+the console at the granter may show the list and turn rows on or off with
+no separate decision. A grant without `as itself` gets neither. The owner
+answered: *"Calls with no person are expected to be had. As a matter of
+fact, it is likely to be the most common call. Make it implicit."*
+
+- `std.space.setGrantee` no longer has to be named in a grant block
+  written `as itself`. It comes with the grant.
+- The console may read a tenant's let-in list and turn a row on or off.
+  The second check is unchanged: the deployment owner must hold a role in
+  that tenant, manager or owner to read, owner to change.
+- Unchanged: a tenant's owner decides who is let in.
+
+Not ruled, and not to be read into this: whether `as itself` should stop
+being an opt-in on the grant, given that calls with no person are expected
+to be the most common. That is ask 14 on the same task.

@@ -84,7 +84,13 @@ pub enum DoorError {
     /// address held. Worth retrying.
     Unreachable { url: String, cause: std::io::Error },
     /// The call did not finish within its time, `secs`. Worth retrying.
-    TimedOut { url: String, secs: u64 },
+    /// `setting` is the setting that holds the time, when the caller named
+    /// one ([`DoorClient::with_limit_settings`], [`DoorError::naming_timeout`]).
+    TimedOut {
+        url: String,
+        secs: u64,
+        setting: Option<String>,
+    },
     /// TLS could not be set up with the address. A setting or a
     /// certificate to fix, not a retry.
     Tls {
@@ -134,7 +140,13 @@ pub enum DoorError {
         why: String,
     },
     /// The answer was longer than the most this reads, `max` bytes.
-    TooLarge { url: String, max: usize },
+    /// `setting` is the setting that holds the limit, when the caller
+    /// named one.
+    TooLarge {
+        url: String,
+        max: usize,
+        setting: Option<String>,
+    },
     /// The HTTP exchange broke part way.
     Protocol {
         url: String,
@@ -231,9 +243,22 @@ impl DoorError {
         match self {
             DoorError::Busy { setting, .. }
             | DoorError::Refused { setting, .. }
-            | DoorError::Failed { setting, .. } => setting.as_deref(),
+            | DoorError::Failed { setting, .. }
+            | DoorError::TimedOut { setting, .. }
+            | DoorError::TooLarge { setting, .. } => setting.as_deref(),
             _ => None,
         }
+    }
+
+    /// This error, with `name` as the setting that holds the time it ran
+    /// past. Only a [`DoorError::TimedOut`] takes it; any other error comes
+    /// back as it was. A caller that allows a call more time than its
+    /// client's default names the setting that holds that time here.
+    pub fn naming_timeout(mut self, name: &str) -> DoorError {
+        if let DoorError::TimedOut { setting, .. } = &mut self {
+            *setting = Some(name.to_string());
+        }
+        self
     }
 
     /// The door's own `retry` word, when its answer carried one.
@@ -285,10 +310,16 @@ impl fmt::Display for DoorError {
             DoorError::Unreachable { url, cause } => {
                 write!(f, "the deployment is not answering at {url}: {cause}")
             }
-            DoorError::TimedOut { url, secs } => write!(
-                f,
-                "the deployment at {url} did not answer within {secs} seconds"
-            ),
+            DoorError::TimedOut { url, secs, setting } => {
+                write!(
+                    f,
+                    "the deployment at {url} did not answer within {secs} seconds"
+                )?;
+                match setting {
+                    Some(s) => write!(f, "; to wait longer, raise {s} (now {secs} seconds)"),
+                    None => Ok(()),
+                }
+            }
             DoorError::Tls { url, cause } => write!(
                 f,
                 "a TLS connection to {url} could not be made ({cause}); check the address \
@@ -336,10 +367,16 @@ impl fmt::Display for DoorError {
             DoorError::Unreadable { url, status, why } => {
                 write!(f, "the deployment at {url} answered {status} {why}")
             }
-            DoorError::TooLarge { url, max } => write!(
-                f,
-                "the deployment at {url} answered more than {max} bytes, the most this reads"
-            ),
+            DoorError::TooLarge { url, max, setting } => {
+                write!(
+                    f,
+                    "the deployment at {url} answered more than {max} bytes, the most this reads"
+                )?;
+                match setting {
+                    Some(s) => write!(f, "; to read more, raise {s} (now {max} bytes)"),
+                    None => Ok(()),
+                }
+            }
             DoorError::Protocol { url, cause } => {
                 write!(f, "the exchange with {url} broke off: {cause}")
             }
@@ -586,6 +623,19 @@ pub fn op_rows(url: &DoorUrl, name: &str, answer: &Value) -> Result<Vec<Value>, 
 
 // ── one request ───────────────────────────────────────────────────────────
 
+/// How long a call may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timeout {
+    /// The client's own ([`DoorClient::with_call_timeout`], else
+    /// [`CALL_TIMEOUT`]).
+    Client,
+    /// This long.
+    Within(Duration),
+    /// No bound, as a caller that sets its own (the CLI's
+    /// `--door-timeout-secs`) chooses when it sets none.
+    Unbounded,
+}
+
 /// One call to a door.
 #[derive(Debug, Clone)]
 pub struct DoorRequest<'a> {
@@ -595,10 +645,8 @@ pub struct DoorRequest<'a> {
     pub bearer: Option<&'a str>,
     pub space: Option<&'a str>,
     pub body: Option<&'a Value>,
-    /// How long the call may take, connect to last byte. `None`: no bound,
-    /// as a caller that sets its own (the CLI's `--door-timeout-secs`)
-    /// chooses when it sets none.
-    pub timeout: Option<Duration>,
+    /// How long the call may take, connect to last byte.
+    pub timeout: Timeout,
     /// A 2xx answer is one JSON record a line (`/usage`), gathered into an
     /// array.
     pub lines: bool,
@@ -612,7 +660,7 @@ impl<'a> DoorRequest<'a> {
             bearer: None,
             space: None,
             body: None,
-            timeout: Some(CALL_TIMEOUT),
+            timeout: Timeout::Client,
             lines: false,
         }
     }
@@ -638,13 +686,16 @@ impl<'a> DoorRequest<'a> {
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.timeout = Timeout::Within(timeout);
         self
     }
 
     /// The bound given, or none at all.
     pub fn timeout_or_none(mut self, timeout: Option<Duration>) -> Self {
-        self.timeout = timeout;
+        self.timeout = match timeout {
+            Some(t) => Timeout::Within(t),
+            None => Timeout::Unbounded,
+        };
         self
     }
 }
@@ -658,6 +709,10 @@ pub struct DoorClient {
     tls: Option<Arc<rustls::ClientConfig>>,
     idempotency_key: Option<String>,
     max_answer: usize,
+    call_timeout: Duration,
+    /// The settings a client-side limit names when it is hit.
+    timeout_setting: Option<String>,
+    answer_setting: Option<String>,
 }
 
 impl fmt::Debug for DoorClient {
@@ -689,6 +744,9 @@ impl DoorClient {
             tls,
             idempotency_key: None,
             max_answer: MAX_ANSWER_BYTES,
+            call_timeout: CALL_TIMEOUT,
+            timeout_setting: None,
+            answer_setting: None,
         }
     }
 
@@ -706,8 +764,49 @@ impl DoorClient {
         self
     }
 
+    /// This client giving each call that names no time of its own `timeout`
+    /// rather than [`CALL_TIMEOUT`].
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// This client naming `timeout` and `answer`, the settings that hold
+    /// its call time and its answer size, in the error a call that hits
+    /// either limit returns. The client reads no environment: its caller
+    /// reads the settings and says here what they are called.
+    pub fn with_limit_settings(mut self, timeout: &str, answer: &str) -> Self {
+        self.timeout_setting = Some(timeout.to_string());
+        self.answer_setting = Some(answer.to_string());
+        self
+    }
+
     pub fn url(&self) -> &DoorUrl {
         &self.url
+    }
+
+    /// The time a call gets when it names none.
+    pub fn call_timeout(&self) -> Duration {
+        self.call_timeout
+    }
+
+    /// A limit this client hit, naming the setting that holds it.
+    fn named(&self, e: DoorError) -> DoorError {
+        match &e {
+            DoorError::TimedOut { .. } => match &self.timeout_setting {
+                Some(s) => e.naming_timeout(s),
+                None => e,
+            },
+            DoorError::TooLarge { url, max, .. } => match &self.answer_setting {
+                Some(s) => DoorError::TooLarge {
+                    url: url.clone(),
+                    max: *max,
+                    setting: Some(s.clone()),
+                },
+                None => e,
+            },
+            _ => e,
+        }
     }
 
     /// `POST <path>` with a JSON body, and the bearer when there is one.
@@ -748,11 +847,11 @@ impl DoorClient {
         read: bool,
         params: &Value,
     ) -> Result<Vec<Value>, DoorError> {
-        self.op_within(name, space, bearer, read, params, CALL_TIMEOUT)
+        self.op_within(name, space, bearer, read, params, self.call_timeout)
             .await
     }
 
-    /// [`DoorClient::op`], allowed `timeout` rather than [`CALL_TIMEOUT`].
+    /// [`DoorClient::op`], allowed `timeout` rather than the client's own.
     pub async fn op_within(
         &self,
         name: &str,
@@ -846,7 +945,17 @@ impl DoorClient {
                 url: shown.clone(),
                 cause,
             })?;
-        let (status, headers, raw) = self.timed(&shown, req, r.timeout).await?;
+        let (status, headers, raw) = self
+            .timed(
+                &shown,
+                req,
+                match r.timeout {
+                    Timeout::Client => Some(self.call_timeout),
+                    Timeout::Within(t) => Some(t),
+                    Timeout::Unbounded => None,
+                },
+            )
+            .await?;
         let retry_after = headers
             .get(hyper::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
@@ -910,16 +1019,18 @@ impl DoorClient {
         timeout: Option<Duration>,
     ) -> Result<(u16, hyper::HeaderMap, Bytes), DoorError> {
         let exchange = self.exchange(shown, req);
-        match timeout {
+        let answer = match timeout {
             None => exchange.await,
             Some(limit) => match tokio::time::timeout(limit, exchange).await {
                 Ok(answer) => answer,
                 Err(_) => Err(DoorError::TimedOut {
                     url: shown.to_string(),
                     secs: limit.as_secs(),
+                    setting: None,
                 }),
             },
-        }
+        };
+        answer.map_err(|e| self.named(e))
     }
 
     async fn exchange(
@@ -1016,6 +1127,7 @@ where
         Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(DoorError::TooLarge {
             url: shown.to_string(),
             max,
+            setting: None,
         }),
         Err(e) => Err(protocol(e)),
     }
@@ -1330,5 +1442,96 @@ mod tests {
             read_answer("u", 204, None, b"", false).unwrap(),
             Value::Null
         );
+    }
+    /// A server that reads a request, waits `wait`, then answers `body`.
+    async fn slow_server(wait: Duration, body: String) -> DoorUrl {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(wait).await;
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                                 connection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        DoorUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_call_time_the_caller_sets_applies_and_a_limit_hit_names_its_setting() {
+        let url = slow_server(Duration::from_millis(1500), "{}".into()).await;
+        assert_eq!(DoorClient::new(url.clone()).call_timeout(), CALL_TIMEOUT);
+        let tight = DoorClient::new(url.clone())
+            .with_call_timeout(Duration::from_secs(1))
+            .with_limit_settings("X_TIMEOUT_SETTING", "X_MAX_BYTES_SETTING");
+        let e = tight.get("/p", None, None).await.unwrap_err();
+        assert!(matches!(e, DoorError::TimedOut { secs: 1, .. }), "{e}");
+        assert_eq!(e.setting(), Some("X_TIMEOUT_SETTING"));
+        assert!(
+            e.to_string()
+                .ends_with("raise X_TIMEOUT_SETTING (now 1 seconds)"),
+            "{e}"
+        );
+        // A client that names nothing says nothing.
+        let bare = DoorClient::new(url.clone()).with_call_timeout(Duration::from_secs(1));
+        let e = bare.get("/p", None, None).await.unwrap_err();
+        assert_eq!(e.setting(), None);
+        // A raised time lets the same call through.
+        let roomy = DoorClient::new(url.clone()).with_call_timeout(Duration::from_secs(5));
+        roomy.get("/p", None, None).await.unwrap();
+        // A request's own time outranks the client's, and a caller names
+        // the setting that holds it.
+        let e = roomy
+            .send(DoorRequest::get("/p").timeout(Duration::from_secs(1)))
+            .await
+            .unwrap_err()
+            .naming_timeout("Y_TIMEOUT_SETTING");
+        assert_eq!(e.setting(), Some("Y_TIMEOUT_SETTING"));
+        // No bound at all.
+        roomy
+            .send(DoorRequest::get("/p").timeout_or_none(None))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_cap_names_its_setting_and_a_raised_cap_reads_it() {
+        let big = format!("\"{}\"", "x".repeat(2000));
+        let url = slow_server(Duration::ZERO, big).await;
+        let capped = DoorClient::new(url.clone())
+            .with_max_answer(1000)
+            .with_limit_settings("X_TIMEOUT_SETTING", "X_MAX_BYTES_SETTING");
+        let e = capped.get("/p", None, None).await.unwrap_err();
+        assert!(matches!(e, DoorError::TooLarge { max: 1000, .. }), "{e}");
+        assert_eq!(e.setting(), Some("X_MAX_BYTES_SETTING"));
+        assert!(
+            e.to_string()
+                .ends_with("raise X_MAX_BYTES_SETTING (now 1000 bytes)"),
+            "{e}"
+        );
+        let raised = DoorClient::new(url).with_max_answer(4000);
+        assert!(raised.get("/p", None, None).await.unwrap().is_string());
+        // Naming a timeout leaves a size error alone.
+        let e = DoorError::TooLarge {
+            url: "u".into(),
+            max: 1,
+            setting: None,
+        }
+        .naming_timeout("Y_SETTING");
+        assert_eq!(e.setting(), None);
     }
 }

@@ -158,7 +158,9 @@ fn usage() -> ! {
          security log (a `deploy` event, act `direct-cli`) at the next boot.\n\
          A call to the door has no time limit unless one is set:\n\
          `--door-timeout-secs <n>`, or ORDO_DOOR_TIMEOUT_SECS, bounds each\n\
-         call on any command that takes `--host`.\n\
+         call on any command that takes `--host`. An answer is read up to 4 MiB;\n\
+         `--door-max-answer-bytes <n>`, or ORDO_DOOR_MAX_ANSWER_BYTES, sets it\n\
+         (64 KiB to 1 GiB).\n\
          `deploys`, `usage`, `triggers`, `prune`, `revert` and `checkpoint`\n\
          still open the database (`--db <name>`, no `--direct`);\n         they move to the door next.\n  \
          ordo apply     <dir|file.ordo> --host <h> | --direct [--as <actor>] [--no-activate]\n                \

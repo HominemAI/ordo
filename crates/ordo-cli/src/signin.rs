@@ -81,10 +81,139 @@ pub const SESSIONS_FILE: &str = "sessions.json";
 pub const REFRESH_MARGIN_SECS: u64 = 60;
 /// How long `ordo login` waits for the browser by default.
 pub const DEFAULT_WAIT_SECS: u64 = 300;
-/// How long one call to the identity service may take.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// The largest answer from the identity service this reads.
-const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+/// How long one call to the identity service may take, in whole seconds.
+pub const IDENTITY_TIMEOUT_ENV: &str = "ORDO_IDENTITY_TIMEOUT_SECS";
+/// The flag form of [`IDENTITY_TIMEOUT_ENV`], on `login`, `logout`,
+/// `whoami` and `people`.
+pub const IDENTITY_TIMEOUT_FLAG: &str = "--identity-timeout-secs";
+/// The largest answer from the identity service this reads, in bytes.
+pub const IDENTITY_MAX_ANSWER_ENV: &str = "ORDO_IDENTITY_MAX_ANSWER_BYTES";
+/// The flag form of [`IDENTITY_MAX_ANSWER_ENV`].
+pub const IDENTITY_MAX_ANSWER_FLAG: &str = "--identity-max-answer-bytes";
+
+/// A limit's default, floor and cap.
+#[derive(Debug, Clone, Copy)]
+pub struct Bounds {
+    pub default: u64,
+    pub min: u64,
+    pub max: u64,
+}
+/// 30 seconds, 1 to 600. 0 would refuse every call; past 10 minutes a
+/// stuck call looks like a hung command.
+pub const IDENTITY_TIMEOUT_SECS: Bounds = Bounds {
+    default: 30,
+    min: 1,
+    max: 600,
+};
+/// 1 MiB, 4 KiB to 64 MiB. Below 4 KiB a people list no longer fits; above
+/// 64 MiB the cap no longer protects this process's memory.
+pub const IDENTITY_MAX_ANSWER_BYTES: Bounds = Bounds {
+    default: 1024 * 1024,
+    min: 4 * 1024,
+    max: 64 * 1024 * 1024,
+};
+
+/// This CLI's limits on a call to the identity service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityLimits {
+    pub timeout: Duration,
+    pub max_answer: usize,
+}
+
+impl Default for IdentityLimits {
+    fn default() -> IdentityLimits {
+        IdentityLimits {
+            timeout: Duration::from_secs(IDENTITY_TIMEOUT_SECS.default),
+            max_answer: IDENTITY_MAX_ANSWER_BYTES.default as usize,
+        }
+    }
+}
+
+/// What the limit flags said, taken out of a command's arguments.
+#[derive(Debug, Clone, Default)]
+pub struct LimitFlags {
+    pub timeout: Option<String>,
+    pub max_answer: Option<String>,
+}
+
+impl LimitFlags {
+    /// The two limit flags and their values out of `args`; the rest back.
+    pub fn take(args: &[String]) -> Result<(LimitFlags, Vec<String>), String> {
+        let mut flags = LimitFlags::default();
+        let mut rest = Vec::with_capacity(args.len());
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let slot = match a.as_str() {
+                IDENTITY_TIMEOUT_FLAG => &mut flags.timeout,
+                IDENTITY_MAX_ANSWER_FLAG => &mut flags.max_answer,
+                _ => {
+                    rest.push(a.clone());
+                    continue;
+                }
+            };
+            *slot = Some(
+                it.next()
+                    .ok_or_else(|| format!("`{a}` needs a value"))?
+                    .clone(),
+            );
+        }
+        Ok((flags, rest))
+    }
+}
+
+/// One limit: the flag, then the environment, else the default. Anything
+/// outside the bounds refuses, naming the setting, the value and the range.
+fn limit_from(
+    flag: Option<&str>,
+    env: Option<String>,
+    names: (&'static str, &'static str),
+    b: Bounds,
+    unit: &str,
+) -> Result<u64, SignInError> {
+    let (raw, from) = match flag {
+        Some(v) => (v.to_string(), names.0),
+        None => match env.filter(|v| !v.trim().is_empty()) {
+            Some(v) => (v, names.1),
+            None => return Ok(b.default),
+        },
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(n) if (b.min..=b.max).contains(&n) => Ok(n),
+        _ => Err(SignInError::Setting {
+            setting: from,
+            problem: format!(
+                "is `{raw}`, which is not a whole number of {unit} from {} to {}",
+                b.min, b.max
+            ),
+            fix: format!(
+                "set {} or {} to {} to {} {unit}, or leave both unset for {}",
+                names.0, names.1, b.min, b.max, b.default
+            ),
+        }),
+    }
+}
+
+/// The limits for this command, from its flags and the environment.
+pub fn identity_limits(ctx: &Ctx) -> Result<IdentityLimits, SignInError> {
+    let secs = limit_from(
+        ctx.limit_flags.timeout.as_deref(),
+        ctx.var(IDENTITY_TIMEOUT_ENV),
+        (IDENTITY_TIMEOUT_FLAG, IDENTITY_TIMEOUT_ENV),
+        IDENTITY_TIMEOUT_SECS,
+        "seconds",
+    )?;
+    let bytes = limit_from(
+        ctx.limit_flags.max_answer.as_deref(),
+        ctx.var(IDENTITY_MAX_ANSWER_ENV),
+        (IDENTITY_MAX_ANSWER_FLAG, IDENTITY_MAX_ANSWER_ENV),
+        IDENTITY_MAX_ANSWER_BYTES,
+        "bytes",
+    )?;
+    Ok(IdentityLimits {
+        timeout: Duration::from_secs(secs),
+        max_answer: bytes as usize,
+    })
+}
 /// The prefix of a machine key's secret form.
 const MACHINE_KEY_PREFIX: &str = "ordo-mk-v1";
 
@@ -170,7 +299,17 @@ impl SignInError {
             ),
             SignInError::Service { origin, error } => match error.door_code() {
                 Some(code) => refusal_next(code, origin, error.retryable()),
+                None if matches!(error, DoorError::TooLarge { .. })
+                    && error.setting().is_some() =>
+                {
+                    "raise the limit named above, or ask for less".into()
+                }
                 None if reached(error) => NOT_THE_SERVICE.into(),
+                None if matches!(error, DoorError::TimedOut { .. })
+                    && error.setting().is_some() =>
+                {
+                    "run it again, or give it more time with the limit named above".into()
+                }
                 None => format!(
                     "check the address and try again; it comes from {IDENTITY_URL_ENV} or \
                      `ordo login <url>`"
@@ -305,21 +444,41 @@ fn service_text(f: &mut fmt::Formatter<'_>, origin: &str, error: &DoorError) -> 
             status, message, ..
         } => unreadable(f, &format_args!("{status}: {message}")),
         DoorError::Unreadable { status, why, .. } => unreadable(f, &format_args!("{status} {why}")),
-        DoorError::TooLarge { max, .. } => {
+        DoorError::TooLarge { max, setting, .. } => {
             const MIB: usize = 1024 * 1024;
-            if *max >= MIB && *max % MIB == 0 {
-                unreadable(f, &format_args!("an answer over {} MiB", *max / MIB))
+            let size = if *max >= MIB && *max % MIB == 0 {
+                format!("{} MiB", *max / MIB)
             } else {
-                unreadable(f, &format_args!("an answer over {max} bytes"))
-            }
+                format!("{max} bytes")
+            };
+            let raise = match setting.as_deref() {
+                Some(IDENTITY_MAX_ANSWER_ENV) => format!(
+                    "; to read more, raise {IDENTITY_MAX_ANSWER_FLAG} or \
+                     {IDENTITY_MAX_ANSWER_ENV} (now {size})"
+                ),
+                Some(other) => format!("; to read more, raise {other} (now {size})"),
+                None => String::new(),
+            };
+            unreadable(f, &format_args!("an answer over {size}{raise}"))
         }
         DoorError::Unreachable { url, cause } => {
             write!(f, "the identity service at {url} did not answer: {cause}")
         }
-        DoorError::TimedOut { url, secs } => write!(
-            f,
-            "the identity service at {url} did not answer: no answer in {secs} seconds"
-        ),
+        DoorError::TimedOut { url, secs, setting } => {
+            write!(
+                f,
+                "the identity service at {url} did not answer: no answer in {secs} seconds"
+            )?;
+            match setting.as_deref() {
+                Some(IDENTITY_TIMEOUT_ENV) => write!(
+                    f,
+                    "; to wait longer, raise {IDENTITY_TIMEOUT_FLAG} or {IDENTITY_TIMEOUT_ENV} \
+                     (now {secs} seconds)"
+                ),
+                Some(other) => write!(f, "; to wait longer, raise {other} (now {secs} seconds)"),
+                None => Ok(()),
+            }
+        }
         DoorError::Tls { url, cause } => write!(
             f,
             "the identity service at {url} did not answer: TLS could not be set up ({cause})"
@@ -366,6 +525,9 @@ pub struct Ctx {
     /// A person is at a terminal (stdin and stdout both). Only then does a
     /// `presence_required` run the touch flow itself (plan 5.5 step 5).
     pub interactive: bool,
+    /// What `--identity-timeout-secs` and `--identity-max-answer-bytes`
+    /// said, when given.
+    pub limit_flags: LimitFlags,
 }
 
 impl Ctx {
@@ -379,6 +541,7 @@ impl Ctx {
                 use std::io::IsTerminal as _;
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
             },
+            limit_flags: LimitFlags::default(),
         }
     }
 
@@ -555,17 +718,21 @@ pub fn origin_text(url: &DoorUrl) -> String {
 // ───────────────────────────── the client ─────────────────────────────
 
 /// The one client to the identity service: the shared [`DoorClient`], with
-/// this CLI's bounds on a call (30 seconds, 1 MiB).
+/// this CLI's bounds on a call ([`IdentityLimits`], 30 seconds and
+/// 1 MiB unless the flags or the environment say otherwise).
 pub struct IdentityClient {
     origin: String,
     client: DoorClient,
 }
 
 impl IdentityClient {
-    pub fn new(url: DoorUrl) -> IdentityClient {
+    pub fn new(url: DoorUrl, limits: IdentityLimits) -> IdentityClient {
         IdentityClient {
             origin: origin_text(&url),
-            client: DoorClient::new(url).with_max_answer(MAX_ANSWER_BYTES),
+            client: DoorClient::new(url)
+                .with_max_answer(limits.max_answer)
+                .with_call_timeout(limits.timeout)
+                .with_limit_settings(IDENTITY_TIMEOUT_ENV, IDENTITY_MAX_ANSWER_ENV),
         }
     }
 
@@ -580,14 +747,14 @@ impl IdentityClient {
         body: Value,
         bearer: Option<&str>,
     ) -> Result<Value, SignInError> {
-        let mut r = DoorRequest::post(path, &body).timeout(CALL_TIMEOUT);
+        let mut r = DoorRequest::post(path, &body);
         r.bearer = bearer;
         self.send(r).await
     }
 
     /// `GET path` with a bearer.
     pub async fn get(&self, path: &str, bearer: Option<&str>) -> Result<Value, SignInError> {
-        let mut r = DoorRequest::get(path).timeout(CALL_TIMEOUT);
+        let mut r = DoorRequest::get(path);
         r.bearer = bearer;
         self.send(r).await
     }
@@ -1013,16 +1180,25 @@ usage: ordo login [<identity url>] [--deployment <handle>] [--touch] [--no-brows
   --touch            confirm with your passkey again, for writes. Keeps the session.
   --no-browser       only print the link, for a browser on another screen.
   --wait-secs <n>    how long to wait for the browser. Default 300.
+  It also takes --identity-timeout-secs <n> (1 to 600, default 30) and
+  --identity-max-answer-bytes <n> (4096 to 67108864, default 1048576), or ORDO_IDENTITY_TIMEOUT_SECS
+  and ORDO_IDENTITY_MAX_ANSWER_BYTES.
 ";
 
 pub const LOGOUT_USAGE: &str = "\
 usage: ordo logout [<identity url>]
   Ends this computer's session at the identity service and deletes it here.
+  It also takes --identity-timeout-secs <n> (1 to 600, default 30) and
+  --identity-max-answer-bytes <n> (4096 to 67108864, default 1048576), or ORDO_IDENTITY_TIMEOUT_SECS
+  and ORDO_IDENTITY_MAX_ANSWER_BYTES.
 ";
 
 pub const WHOAMI_USAGE: &str = "\
 usage: ordo whoami [<identity url>]
   Says who the next command acts as, and until when.
+  It also takes --identity-timeout-secs <n> (1 to 600, default 30) and
+  --identity-max-answer-bytes <n> (4096 to 67108864, default 1048576), or ORDO_IDENTITY_TIMEOUT_SECS
+  and ORDO_IDENTITY_MAX_ANSWER_BYTES.
 ";
 
 /// `ordo login | logout | whoami | people …`, from `main`.
@@ -1039,6 +1215,13 @@ pub fn run(cmd: &str, args: &[String]) -> Outcome {
 
 /// The same, with a context a test can build.
 pub async fn run_with(ctx: &Ctx, cmd: &str, args: &[String]) -> Outcome {
+    let (limit_flags, args) = match LimitFlags::take(args) {
+        Ok(taken) => taken,
+        Err(e) => return Outcome::usage(format!("{e}\n")),
+    };
+    let mut with_flags = ctx.clone();
+    with_flags.limit_flags = limit_flags;
+    let (ctx, args) = (&with_flags, args.as_slice());
     let r = match cmd {
         "login" => login(ctx, args).await,
         "logout" => logout(ctx, args).await,
@@ -1130,7 +1313,7 @@ async fn login(ctx: &Ctx, args: &[String]) -> Result<Outcome, SignInError> {
             origin: Some(origin.clone()),
         });
     }
-    let client = IdentityClient::new(identity_url(&origin, true)?);
+    let client = IdentityClient::new(identity_url(&origin, true)?, identity_limits(ctx)?);
 
     let pkce = Pkce::new();
     let state = new_state();
@@ -1215,7 +1398,7 @@ async fn logout(ctx: &Ctx, args: &[String]) -> Result<Outcome, SignInError> {
     let named = named_origin(ctx, arg)?;
     let mut file = SessionFile::load(&ctx.dir()?)?;
     let s = file.pick(named.as_deref())?.clone();
-    let client = IdentityClient::new(identity_url(&s.origin, true)?);
+    let client = IdentityClient::new(identity_url(&s.origin, true)?, identity_limits(ctx)?);
     match client
         .post("/sessions/end", json!({ "session": s.session }), None)
         .await
@@ -1379,7 +1562,7 @@ pub async fn credential(
             problem: format!("is unset, and {MACHINE_KEY_ENV} needs it"),
             fix: format!("set {IDENTITY_URL_ENV} to the identity service's address"),
         })?;
-        let client = IdentityClient::new(identity_url(&origin, true)?);
+        let client = IdentityClient::new(identity_url(&origin, true)?, identity_limits(ctx)?);
         let token = machine_token(&client, &secret).await?;
         return Ok(Credential {
             token,
@@ -1390,7 +1573,7 @@ pub async fn credential(
     }
     let mut file = SessionFile::load(&ctx.dir()?)?;
     let mut s = file.pick(named.as_deref())?.clone();
-    let client = IdentityClient::new(identity_url(&s.origin, true)?);
+    let client = IdentityClient::new(identity_url(&s.origin, true)?, identity_limits(ctx)?);
     let now = ctx.clock.now();
     let fresh = s.token.is_some() && s.token_exp > now + REFRESH_MARGIN_SECS;
     if !fresh {
@@ -1416,7 +1599,7 @@ pub async fn token_for_deployment(ctx: &Ctx, handle: &str) -> Result<String, Sig
     let named = named_origin(ctx, None)?;
     let file = SessionFile::load(&ctx.dir()?)?;
     let s = file.pick(named.as_deref())?;
-    let client = IdentityClient::new(identity_url(&s.origin, true)?);
+    let client = IdentityClient::new(identity_url(&s.origin, true)?, identity_limits(ctx)?);
     let answer = client
         .post(
             "/token",
@@ -1746,6 +1929,7 @@ mod tests {
         let t = service(DoorError::TimedOut {
             url: "https://id.example.com/token".into(),
             secs: 30,
+            setting: None,
         });
         assert!(t
             .to_string()
@@ -1787,7 +1971,7 @@ mod tests {
             r#"{"error":"wrong_audience","message":"m","retry":false,"setting":"ORDO_IDENTITY_DEPLOYMENT"}"#,
         ))
         .await;
-        let e = IdentityClient::new(url)
+        let e = IdentityClient::new(url, IdentityLimits::default())
             .post("/token", json!({}), None)
             .await
             .unwrap_err();
@@ -1796,9 +1980,9 @@ mod tests {
         assert!(!e.may_retry());
         assert!(e.render().contains("setting: ORDO_IDENTITY_DEPLOYMENT"));
 
-        let big = format!("\"{}\"", "x".repeat(MAX_ANSWER_BYTES));
+        let big = format!("\"{}\"", "x".repeat(IdentityLimits::default().max_answer));
         let url = stub(json_answer("200 OK", &big)).await;
-        let e = IdentityClient::new(url)
+        let e = IdentityClient::new(url, IdentityLimits::default())
             .get("/people", None)
             .await
             .unwrap_err();
@@ -1812,15 +1996,203 @@ mod tests {
     fn an_answer_too_large_is_not_read() {
         let e = service(DoorError::TooLarge {
             url: "https://id.example.com/people".into(),
-            max: MAX_ANSWER_BYTES,
+            max: IdentityLimits::default().max_answer,
+            setting: Some(IDENTITY_MAX_ANSWER_ENV.into()),
         });
         assert!(!e.may_retry());
         assert_eq!(
             e.render(),
             "REFUSED  https://id.example.com answered something this CLI cannot read: an \
-             answer over 1 MiB\n         next: check that the address is the identity \
-             service, not the deployment or the console\n"
+             answer over 1 MiB; to read more, raise --identity-max-answer-bytes or \
+             ORDO_IDENTITY_MAX_ANSWER_BYTES (now 1 MiB)\n         next: raise the limit named \
+             above, or ask for less\n         setting: ORDO_IDENTITY_MAX_ANSWER_BYTES\n"
         );
+    }
+
+    fn ctx_with(vars: &[(&str, &str)], flags: LimitFlags) -> Ctx {
+        let vars: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Ctx {
+            vars: Arc::new(move |k| vars.get(k).cloned()),
+            clock: Clock::system(),
+            config_dir: None,
+            opener: Arc::new(|_| Ok(())),
+            interactive: false,
+            limit_flags: flags,
+        }
+    }
+
+    #[test]
+    fn the_limits_default_to_what_they_were_and_read_the_flag_then_the_environment() {
+        let none = ctx_with(&[], LimitFlags::default());
+        assert_eq!(
+            identity_limits(&none).unwrap(),
+            IdentityLimits {
+                timeout: Duration::from_secs(30),
+                max_answer: 1024 * 1024
+            }
+        );
+        let env = ctx_with(
+            &[
+                (IDENTITY_TIMEOUT_ENV, "45"),
+                (IDENTITY_MAX_ANSWER_ENV, "2097152"),
+            ],
+            LimitFlags::default(),
+        );
+        let l = identity_limits(&env).unwrap();
+        assert_eq!(l.timeout, Duration::from_secs(45));
+        assert_eq!(l.max_answer, 2 * 1024 * 1024);
+        let flagged = ctx_with(
+            &[(IDENTITY_TIMEOUT_ENV, "45")],
+            LimitFlags {
+                timeout: Some("7".into()),
+                max_answer: Some("8192".into()),
+            },
+        );
+        let l = identity_limits(&flagged).unwrap();
+        assert_eq!(l.timeout, Duration::from_secs(7));
+        assert_eq!(l.max_answer, 8192);
+    }
+
+    #[test]
+    fn a_limit_outside_its_range_refuses_naming_the_setting_the_value_and_the_range() {
+        for (env, flag, bad, range) in [
+            (
+                IDENTITY_TIMEOUT_ENV,
+                IDENTITY_TIMEOUT_FLAG,
+                "0",
+                "from 1 to 600",
+            ),
+            (
+                IDENTITY_TIMEOUT_ENV,
+                IDENTITY_TIMEOUT_FLAG,
+                "601",
+                "from 1 to 600",
+            ),
+            (
+                IDENTITY_TIMEOUT_ENV,
+                IDENTITY_TIMEOUT_FLAG,
+                "soon",
+                "from 1 to 600",
+            ),
+            (
+                IDENTITY_MAX_ANSWER_ENV,
+                IDENTITY_MAX_ANSWER_FLAG,
+                "4095",
+                "from 4096 to 67108864",
+            ),
+            (
+                IDENTITY_MAX_ANSWER_ENV,
+                IDENTITY_MAX_ANSWER_FLAG,
+                "67108865",
+                "from 4096 to 67108864",
+            ),
+        ] {
+            let by_env =
+                identity_limits(&ctx_with(&[(env, bad)], LimitFlags::default())).unwrap_err();
+            assert_eq!(by_env.setting(), Some(env), "{bad}");
+            let text = by_env.render();
+            assert!(
+                text.contains(&format!("`{bad}`")) && text.contains(range),
+                "{text}"
+            );
+            assert!(text.contains(flag), "{text}");
+            let flags = if env == IDENTITY_TIMEOUT_ENV {
+                LimitFlags {
+                    timeout: Some(bad.into()),
+                    max_answer: None,
+                }
+            } else {
+                LimitFlags {
+                    timeout: None,
+                    max_answer: Some(bad.into()),
+                }
+            };
+            let by_flag = identity_limits(&ctx_with(&[], flags)).unwrap_err();
+            assert_eq!(by_flag.setting(), Some(flag), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_limit_flags_come_out_of_the_arguments() {
+        let args: Vec<String> = ["login", "--identity-timeout-secs", "9", "https://x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (flags, rest) = LimitFlags::take(&args).unwrap();
+        assert_eq!(flags.timeout.as_deref(), Some("9"));
+        assert_eq!(rest, ["login", "https://x"]);
+        assert!(LimitFlags::take(&[IDENTITY_MAX_ANSWER_FLAG.to_string()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_raised_answer_limit_reads_what_the_default_refused() {
+        let body = format!("\"{}\"", "x".repeat(IdentityLimits::default().max_answer));
+        let url = stub(json_answer("200 OK", &body)).await;
+        let refused = IdentityClient::new(url.clone(), IdentityLimits::default())
+            .get("/people", None)
+            .await
+            .unwrap_err();
+        let text = refused.render();
+        assert!(
+            text.contains(IDENTITY_MAX_ANSWER_FLAG) && text.contains(IDENTITY_MAX_ANSWER_ENV),
+            "{text}"
+        );
+        let raised = IdentityLimits {
+            max_answer: 2 * 1024 * 1024,
+            ..IdentityLimits::default()
+        };
+        let read = IdentityClient::new(url, raised)
+            .get("/people", None)
+            .await
+            .unwrap();
+        assert!(read.is_string());
+    }
+
+    #[tokio::test]
+    async fn a_call_past_its_time_names_the_setting_and_a_longer_time_waits() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt as _;
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b).await;
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    use tokio::io::AsyncWriteExt as _;
+                    let _ = s.write_all(&json_answer("200 OK", "{\"ok\":true}")).await;
+                });
+            }
+        });
+        let url = DoorUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let short = IdentityLimits {
+            timeout: Duration::from_secs(1),
+            ..IdentityLimits::default()
+        };
+        let e = IdentityClient::new(url.clone(), short)
+            .get("/people", None)
+            .await
+            .unwrap_err();
+        let text = e.render();
+        assert!(
+            text.contains("no answer in 1 seconds")
+                && text.contains(IDENTITY_TIMEOUT_FLAG)
+                && text.contains(IDENTITY_TIMEOUT_ENV)
+                && text.contains("(now 1 seconds)"),
+            "{text}"
+        );
+        let longer = IdentityLimits {
+            timeout: Duration::from_secs(5),
+            ..IdentityLimits::default()
+        };
+        let ok = IdentityClient::new(url, longer)
+            .get("/people", None)
+            .await
+            .unwrap();
+        assert_eq!(ok["ok"], true);
     }
 
     #[test]

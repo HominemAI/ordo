@@ -29,6 +29,8 @@ usage:
   ordo people machine-key list          every machine key
   ordo people machine-key end <m_id>    end a machine key now
   Each takes [--identity <url>]. Default: ORDO_IDENTITY_URL, or the one you are signed in to.
+  Each also takes --identity-timeout-secs <n> and --identity-max-answer-bytes <n>
+  (ORDO_IDENTITY_TIMEOUT_SECS, ORDO_IDENTITY_MAX_ANSWER_BYTES).
 ";
 
 pub async fn run(ctx: &Ctx, args: &[String]) -> Outcome {
@@ -82,7 +84,10 @@ async fn act(ctx: &Ctx, a: &Args) -> Result<Outcome, SignInError> {
         problem: "is unset, and a raw token does not say which identity service issued it".into(),
         fix: format!("set {IDENTITY_URL_ENV}, or pass `--identity <url>`"),
     })?;
-    let client = IdentityClient::new(crate::signin::identity_url(&origin, true)?);
+    let client = IdentityClient::new(
+        crate::signin::identity_url(&origin, true)?,
+        crate::signin::identity_limits(ctx)?,
+    );
     let t = Some(cred.token.as_str());
     let now = ctx.clock.now();
     let out = match call {

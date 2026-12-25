@@ -210,6 +210,23 @@ impl ConsoleError {
         }
     }
 
+    /// The setting that holds a call's time or an answer's size, when the
+    /// call hit one of the console's own limits.
+    pub fn limit_setting(&self) -> Option<&str> {
+        match self {
+            ConsoleError::Door(e) | ConsoleError::Identity { error: e, .. }
+                if matches!(
+                    e,
+                    crate::door::DoorError::TimedOut { .. }
+                        | crate::door::DoorError::TooLarge { .. }
+                ) =>
+            {
+                e.setting()
+            }
+            _ => None,
+        }
+    }
+
     /// The one word a page or a script decides by.
     pub fn code(&self) -> &'static str {
         match self {
@@ -549,7 +566,9 @@ impl IntoResponse for ConsoleError {
             "message": message,
             "retry": self.class().may_retry(),
         });
-        if let Some(setting) = self.setting_name() {
+        // The console's own limit on a call (its time, an answer's size)
+        // is named by the client that hit it, and is the one to change.
+        if let Some(setting) = self.limit_setting().or(self.setting_name()) {
             body["setting"] = serde_json::Value::String(setting.to_string());
         }
         if let Some(code) = match &self {
@@ -564,7 +583,7 @@ impl IntoResponse for ConsoleError {
             }
             // The setting the service's own refusal names, beside the
             // console's `setting`, which names the console's.
-            if let Some(setting) = error.setting() {
+            if let Some(setting) = error.setting().filter(|_| error.answered()) {
                 body["identitySetting"] = serde_json::Value::String(setting.to_string());
             }
         }

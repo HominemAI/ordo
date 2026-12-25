@@ -63,6 +63,7 @@ use ordo_identity::origin::Origin;
 use serde_json::Value;
 
 use crate::codes::Clock;
+use crate::config::{bounded, Bounds};
 use crate::error::ConsoleError;
 
 /// Where the console reaches the identity service.
@@ -88,23 +89,103 @@ pub const BASE_PATH_ENV: &str = "ORDO_IDENTITY_BASE_PATH";
 /// service. Unset, it is the host of [`ISSUER_ENV`], the service's own
 /// default.
 pub const RP_ID_ENV: &str = "ORDO_IDENTITY_RP_ID";
-/// The largest request or answer the console passes through.
-pub const MAX_PASS_BYTES: usize = 1024 * 1024;
+/// The largest request or answer the console passes through to the
+/// identity service. Read when [`URL_ENV`] is set.
+pub const PASS_MAX_BYTES_ENV: &str = "ORDO_CONSOLE_IDENTITY_PASS_MAX_BYTES";
+/// [`PASS_MAX_BYTES_ENV`]: 1 MiB, 64 KiB to 64 MiB. Below 64 KiB a sign-in
+/// page's own body may not fit; above 64 MiB one visitor can hold the
+/// console's memory.
+pub const PASS_MAX_BYTES: Bounds = Bounds {
+    default: 1024 * 1024,
+    min: 64 * 1024,
+    max: 64 * 1024 * 1024,
+};
 /// How long one passed-through call may take.
-pub const PASS_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PASS_TIMEOUT_ENV: &str = "ORDO_CONSOLE_IDENTITY_PASS_TIMEOUT_SECS";
+/// [`PASS_TIMEOUT_ENV`]: 30 seconds, 1 to 300.
+pub const PASS_TIMEOUT_SECS: Bounds = Bounds {
+    default: 30,
+    min: 1,
+    max: 300,
+};
 
 /// How often the set is fetched again: the service's `max-age`.
 pub const REFRESH_SECS: u64 = 600;
 /// The least time between two fetches an unknown `kid` causes.
 pub const UNKNOWN_KID_GAP_SECS: u64 = 60;
-/// How long one fetch may take.
-pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// The largest set the console reads.
-pub const MAX_SET_BYTES: usize = 64 * 1024;
+/// How long one key fetch or one management call may take.
+pub const CALL_TIMEOUT_ENV: &str = "ORDO_CONSOLE_IDENTITY_CALL_TIMEOUT_SECS";
+/// [`CALL_TIMEOUT_ENV`]: 5 seconds, 1 to 60. A fetch blocks a sign-in, so
+/// a long wait is a long stall.
+pub const CALL_TIMEOUT_SECS: Bounds = Bounds {
+    default: 5,
+    min: 1,
+    max: 60,
+};
+/// The largest key set the console reads.
+pub const KEY_SET_MAX_BYTES_ENV: &str = "ORDO_CONSOLE_IDENTITY_KEY_SET_MAX_BYTES";
+/// [`KEY_SET_MAX_BYTES_ENV`]: 64 KiB, 1 KiB to 4 MiB.
+pub const KEY_SET_MAX_BYTES: Bounds = Bounds {
+    default: 64 * 1024,
+    min: 1024,
+    max: 4 * 1024 * 1024,
+};
 /// Where the service publishes its token keys.
 pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 /// The largest answer to a management call the console reads.
-pub const MAX_CALL_BYTES: usize = 512 * 1024;
+pub const CALL_MAX_BYTES_ENV: &str = "ORDO_CONSOLE_IDENTITY_CALL_MAX_BYTES";
+/// [`CALL_MAX_BYTES_ENV`]: 512 KiB, 4 KiB to 16 MiB.
+pub const CALL_MAX_BYTES: Bounds = Bounds {
+    default: 512 * 1024,
+    min: 4 * 1024,
+    max: 16 * 1024 * 1024,
+};
+
+/// The console's limits on its calls to the identity service, from the
+/// settings above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityLimits {
+    pub call_timeout: Duration,
+    pub pass_timeout: Duration,
+    pub key_set_max_bytes: usize,
+    pub call_max_bytes: usize,
+    pub pass_max_bytes: usize,
+}
+
+impl Default for IdentityLimits {
+    fn default() -> IdentityLimits {
+        IdentityLimits {
+            call_timeout: Duration::from_secs(CALL_TIMEOUT_SECS.default),
+            pass_timeout: Duration::from_secs(PASS_TIMEOUT_SECS.default),
+            key_set_max_bytes: KEY_SET_MAX_BYTES.default as usize,
+            call_max_bytes: CALL_MAX_BYTES.default as usize,
+            pass_max_bytes: PASS_MAX_BYTES.default as usize,
+        }
+    }
+}
+
+impl IdentityLimits {
+    fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> Result<IdentityLimits, ConsoleError> {
+        Ok(IdentityLimits {
+            call_timeout: Duration::from_secs(bounded(
+                get,
+                CALL_TIMEOUT_ENV,
+                CALL_TIMEOUT_SECS,
+                "seconds",
+            )?),
+            pass_timeout: Duration::from_secs(bounded(
+                get,
+                PASS_TIMEOUT_ENV,
+                PASS_TIMEOUT_SECS,
+                "seconds",
+            )?),
+            key_set_max_bytes: bounded(get, KEY_SET_MAX_BYTES_ENV, KEY_SET_MAX_BYTES, "bytes")?
+                as usize,
+            call_max_bytes: bounded(get, CALL_MAX_BYTES_ENV, CALL_MAX_BYTES, "bytes")? as usize,
+            pass_max_bytes: bounded(get, PASS_MAX_BYTES_ENV, PASS_MAX_BYTES, "bytes")? as usize,
+        })
+    }
+}
 
 // ── settings ─────────────────────────────────────────────────────────────
 
@@ -153,6 +234,8 @@ pub struct IdentitySettings {
     /// The passkeys' relying party id: [`RP_ID_ENV`], lowercased, else the
     /// issuer's host (the service's own rule, `ORDO_IDENTITY_RP_ID`).
     pub rp_id: String,
+    /// The console's limits on its calls to the service.
+    pub limits: IdentityLimits,
 }
 
 impl IdentitySettings {
@@ -243,6 +326,7 @@ impl IdentitySettings {
             rp_id,
             base_path,
             audience: deployment_token::audience(&audience_handle),
+            limits: IdentityLimits::from_vars(get)?,
         }))
     }
 
@@ -280,11 +364,15 @@ pub fn describe(f: &mut fmt::Formatter<'_>, url: &str, error: &DoorError) -> fmt
             "the identity service at {url} could not be reached ({cause}); check that it \
              runs and that {URL_ENV} names it"
         ),
-        DoorError::TimedOut { url, secs } => {
+        DoorError::TimedOut { url, secs, setting } => {
             write!(
                 f,
                 "the identity service at {url} did not answer in {secs} s"
-            )
+            )?;
+            match setting {
+                Some(s) => write!(f, "; to wait longer, raise {s} (now {secs} s)"),
+                None => Ok(()),
+            }
         }
         DoorError::Tls { url, cause } => write!(
             f,
@@ -298,11 +386,17 @@ pub fn describe(f: &mut fmt::Formatter<'_>, url: &str, error: &DoorError) -> fmt
             f,
             "the identity service at {url} answered nothing the console can use ({why})"
         ),
-        DoorError::TooLarge { url, max } => write!(
-            f,
-            "the identity service at {url} answered nothing the console can use (the answer \
-             is larger than {max} bytes)"
-        ),
+        DoorError::TooLarge { url, max, setting } => {
+            write!(
+                f,
+                "the identity service at {url} answered nothing the console can use (the \
+                 answer is larger than {max} bytes)"
+            )?;
+            match setting {
+                Some(s) => write!(f, "; to read more, raise {s} (now {max} bytes)"),
+                None => Ok(()),
+            }
+        }
         other => write!(f, "the identity service at {url}: {other}"),
     }
 }
@@ -413,11 +507,13 @@ impl IdentityClient {
             url: url.clone(),
             error,
         };
+        let limits = &self.settings.limits;
         let set = self
             .client
             .clone()
-            .with_max_answer(MAX_SET_BYTES)
-            .send(DoorRequest::get(JWKS_PATH).timeout(FETCH_TIMEOUT))
+            .with_max_answer(limits.key_set_max_bytes)
+            .with_limit_settings(CALL_TIMEOUT_ENV, KEY_SET_MAX_BYTES_ENV)
+            .send(DoorRequest::get(JWKS_PATH).timeout(limits.call_timeout))
             .await
             .map_err(failed)?;
         let jwks = usable_set(&set).map_err(|why| {
@@ -526,12 +622,13 @@ impl IdentityClient {
     ) -> Result<Value, ConsoleError> {
         let mut r = DoorRequest::new(method, path)
             .bearer(bearer)
-            .timeout(FETCH_TIMEOUT);
+            .timeout(self.settings.limits.call_timeout);
         r.body = body;
         let answer = self
             .client
             .clone()
-            .with_max_answer(MAX_CALL_BYTES)
+            .with_max_answer(self.settings.limits.call_max_bytes)
+            .with_limit_settings(CALL_TIMEOUT_ENV, CALL_MAX_BYTES_ENV)
             .send(r)
             .await
             .map_err(|e| self.failed(path, e))?;
@@ -550,7 +647,7 @@ impl IdentityClient {
 
     /// Pass a browser's request through to the service, as it came: the
     /// method, the path under the base path and its query, the headers but
-    /// the hop-by-hop ones, and the body (at most [`MAX_PASS_BYTES`]).
+    /// the hop-by-hop ones, and the body (at most [`PASS_MAX_BYTES_ENV`]).
     /// `X-Forwarded-For` gains `peer`, the address the console saw, so the
     /// service's guessing limits count each visitor and not the console.
     /// The answer comes back whole, its headers as they are.
@@ -581,8 +678,15 @@ impl IdentityClient {
         }
         self.client
             .clone()
-            .with_max_answer(MAX_PASS_BYTES)
-            .pass(method, path_and_query, &sent, body, PASS_TIMEOUT)
+            .with_max_answer(self.settings.limits.pass_max_bytes)
+            .with_limit_settings(PASS_TIMEOUT_ENV, PASS_MAX_BYTES_ENV)
+            .pass(
+                method,
+                path_and_query,
+                &sent,
+                body,
+                self.settings.limits.pass_timeout,
+            )
             .await
             .map_err(|e| self.failed(path_and_query, e))
     }
@@ -751,6 +855,7 @@ mod tests {
             base_path: String::new(),
             audience: "ordo-deployment:main".into(),
             rp_id: "id.example.com".into(),
+            limits: IdentityLimits::default(),
         };
         IdentityClient::new(settings, Clock::system())
     }
@@ -832,9 +937,127 @@ mod tests {
         assert!(client_at(&url).refresh().await.is_err());
     }
 
+    fn identity_vars(extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let mut pairs = vec![
+            (URL_ENV, "http://127.0.0.1:8082"),
+            (ISSUER_ENV, "https://id.example.com"),
+        ];
+        pairs.extend_from_slice(extra);
+        vars(&pairs)
+    }
+
+    #[test]
+    fn the_identity_limits_default_to_what_they_were_and_are_read() {
+        let l = IdentitySettings::from_vars(&identity_vars(&[]), "main")
+            .unwrap()
+            .unwrap()
+            .limits;
+        assert_eq!(l, IdentityLimits::default());
+        assert_eq!(l.call_timeout, Duration::from_secs(5));
+        assert_eq!(l.pass_timeout, Duration::from_secs(30));
+        assert_eq!(l.key_set_max_bytes, 64 * 1024);
+        assert_eq!(l.call_max_bytes, 512 * 1024);
+        assert_eq!(l.pass_max_bytes, 1024 * 1024);
+        let l = IdentitySettings::from_vars(
+            &identity_vars(&[
+                (CALL_TIMEOUT_ENV, "9"),
+                (PASS_TIMEOUT_ENV, "99"),
+                (KEY_SET_MAX_BYTES_ENV, "2048"),
+                (CALL_MAX_BYTES_ENV, "8192"),
+                (PASS_MAX_BYTES_ENV, "70000"),
+            ]),
+            "main",
+        )
+        .unwrap()
+        .unwrap()
+        .limits;
+        assert_eq!(l.call_timeout, Duration::from_secs(9));
+        assert_eq!(l.pass_timeout, Duration::from_secs(99));
+        assert_eq!(l.key_set_max_bytes, 2048);
+        assert_eq!(l.call_max_bytes, 8192);
+        assert_eq!(l.pass_max_bytes, 70000);
+    }
+
+    #[test]
+    fn each_identity_limit_refuses_outside_its_range_naming_it_and_the_range() {
+        for (name, below, above, range) in [
+            (CALL_TIMEOUT_ENV, "0", "61", "from 1 to 60"),
+            (PASS_TIMEOUT_ENV, "0", "301", "from 1 to 300"),
+            (
+                KEY_SET_MAX_BYTES_ENV,
+                "1023",
+                "4194305",
+                "from 1024 to 4194304",
+            ),
+            (
+                CALL_MAX_BYTES_ENV,
+                "4095",
+                "16777217",
+                "from 4096 to 16777216",
+            ),
+            (
+                PASS_MAX_BYTES_ENV,
+                "65535",
+                "67108865",
+                "from 65536 to 67108864",
+            ),
+        ] {
+            for bad in [below, above, "soon"] {
+                let r = IdentitySettings::from_vars(&identity_vars(&[(name, bad)]), "main");
+                let e = r.unwrap_err();
+                assert_eq!(e.setting_name(), Some(name), "{name}={bad}");
+                let text = e.to_string();
+                assert!(text.contains(&format!("`{bad}`")), "{text}");
+                assert!(text.contains(range), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raised_call_limit_reads_what_the_default_refused() {
+        let big = Value::String("x".repeat(CALL_MAX_BYTES.default as usize + 1));
+        let url = stub(json_answer("200 OK", &big)).await;
+        assert!(client_at(&url)
+            .call("GET", "/people", "t", None)
+            .await
+            .is_err());
+        let mut raised = client_at(&url);
+        raised.settings.limits.call_max_bytes = 1024 * 1024;
+        assert!(raised.call("GET", "/people", "t", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_call_past_its_time_names_the_setting_and_its_value() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    drop(s);
+                });
+            }
+        });
+        let mut c = client_at(&format!("http://127.0.0.1:{port}"));
+        c.settings.limits.call_timeout = Duration::from_secs(1);
+        let e = c.call("GET", "/people", "t", None).await.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains(&format!("raise {CALL_TIMEOUT_ENV} (now 1 s)")),
+            "{e}"
+        );
+        let (status, body) = edge(e).await;
+        assert_eq!(status, 503);
+        assert_eq!(body["retry"], true);
+        assert_eq!(body["setting"], CALL_TIMEOUT_ENV);
+        // The key fetch names the same setting.
+        let e = c.refresh().await.unwrap_err();
+        assert_eq!(e.limit_setting(), Some(CALL_TIMEOUT_ENV));
+    }
+
     #[tokio::test]
     async fn an_answer_too_large_is_not_read() {
-        let big = Value::String("x".repeat(MAX_CALL_BYTES + 1));
+        let big = Value::String("x".repeat(CALL_MAX_BYTES.default as usize + 1));
         let url = stub(json_answer("200 OK", &big)).await;
         let e = client_at(&url)
             .call("GET", "/people", "t", None)
@@ -842,12 +1065,13 @@ mod tests {
             .unwrap_err();
         assert!(
             e.to_string()
-                .contains(&format!("larger than {MAX_CALL_BYTES} bytes")),
+                .contains(&format!("larger than {} bytes", CALL_MAX_BYTES.default)),
             "{e}"
         );
+        assert!(e.to_string().contains(CALL_MAX_BYTES_ENV), "{e}");
         let (status, body) = edge(e).await;
         assert_eq!(status, 502);
         assert_eq!(body["retry"], false);
-        assert_eq!(body["setting"], URL_ENV);
+        assert_eq!(body["setting"], CALL_MAX_BYTES_ENV);
     }
 }

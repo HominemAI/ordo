@@ -792,7 +792,7 @@ impl DoorAs<'_> {
 
     /// The same, for a write that needs presence.
     pub async fn op_present(&self, name: &str, params: &Value) -> Result<Vec<Value>, ConsoleError> {
-        self.op_present_within(name, params, crate::door::CALL_TIMEOUT)
+        self.op_present_within(name, params, self.link.client.call_timeout())
             .await
     }
 

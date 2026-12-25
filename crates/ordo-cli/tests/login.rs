@@ -165,6 +165,7 @@ impl World {
             config_dir: Some(self.dir.clone()),
             // A script, unless a test says a person is at the terminal.
             interactive: false,
+            limit_flags: Default::default(),
             opener: Arc::new(move |url: &str| {
                 seen.lock().unwrap().push(url.to_string());
                 let me = Fake {

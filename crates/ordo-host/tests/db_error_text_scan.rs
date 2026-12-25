@@ -484,3 +484,72 @@ fn the_evolution_keeps_the_store_class() {
         wrong.join("\n")
     );
 }
+
+/// The store sites typed in the rule 9 cleanup stay typed (owner,
+/// 2026-10-23, AGENTS.md rule 9): in these files no error is turned to
+/// text with `map_err(|e| e.to_string())`, and the grant registry's words
+/// are not rebuilt around a flattened error. Across ordo-host, ordo-signin,
+/// ordo-evolution and ordo-peer the flattening left only shrinks: each
+/// remaining one is a worker's or the boot's log line, a CLI path, or not a
+/// store's error at all.
+#[test]
+fn the_typed_store_sites_stay_typed() {
+    let flattened = needle(&["map_err(|e| e.", "to_string())"]);
+    let registry = needle(&["format!(\"the grant registry: ", "{e}\")"]);
+    let typed = [
+        "ordo-evolution/src/schema_apply/planning.rs",
+        "ordo-evolution/src/schema_apply/steps.rs",
+        "ordo-evolution/src/schema_apply/execution.rs",
+        "ordo-evolution/src/schema_apply/conversions.rs",
+        "ordo-evolution/src/grant_kills.rs",
+        "ordo-evolution/src/share_names.rs",
+        "ordo-evolution/src/tenant_erased.rs",
+        "ordo-evolution/src/dual_writes.rs",
+        "ordo-host/src/share_accept.rs",
+        "ordo-host/src/functions.rs",
+        "ordo-host/src/tenant_ops/create.rs",
+        "ordo-peer/src/peer_watch.rs",
+        "ordo-signin/src/recovery.rs",
+    ];
+    // What is left, and may only go down.
+    const LEFT: usize = 40;
+    let sources = sources();
+    let mut wrong = Vec::new();
+    let mut left = 0;
+    for (file, src) in &sources {
+        let in_scope = [
+            "ordo-host/",
+            "ordo-signin/",
+            "ordo-evolution/",
+            "ordo-peer/",
+        ]
+        .iter()
+        .any(|c| file.starts_with(c));
+        for line in code_lines(src) {
+            let hit = line.contains(flattened.as_str());
+            if in_scope && hit {
+                left += 1;
+            }
+            if typed.contains(&file.as_str()) && (hit || line.contains(registry.as_str())) {
+                wrong.push(format!("{file}: {}", line.trim()));
+            }
+        }
+    }
+    for file in typed {
+        assert!(
+            sources.iter().any(|(p, _)| p == file),
+            "{file} is gone; move its check"
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "a store error flattened to text where it was typed; keep it as a \
+         `StoreFault` (`ordo_exec::store_fault(e)`) or `SchemaFail`:\n{}",
+        wrong.join("\n")
+    );
+    assert!(
+        left <= LEFT,
+        "{left} errors flattened to text in ordo-host, ordo-signin, ordo-evolution and \
+         ordo-peer, {LEFT} allowed; type the new one by its store (`StoreFault`)"
+    );
+}

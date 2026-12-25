@@ -7,8 +7,10 @@
 //! answer is read from the error's type, never from its words. One place at
 //! the server's edge turns it into an HTTP answer.
 
+mod fail;
 mod store_fault;
 
+pub use fail::Fail;
 pub use store_fault::StoreFault;
 
 /// What a caller can do about a failure.

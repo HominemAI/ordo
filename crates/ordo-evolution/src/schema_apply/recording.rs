@@ -1,5 +1,5 @@
 use super::execution::{execute, ExecFailure, Executed};
-use super::fail::SchemaFail;
+use super::fail::{store_in, SchemaFail};
 use super::now_ms;
 use super::state::{schema_state, SchemaState};
 use super::statement::Step;
@@ -39,7 +39,7 @@ pub struct Record<'a> {
 pub async fn record(pool: &Pool, r: &Record<'_>) -> Result<(i64, String), SchemaFail> {
     migrate::ensure_migrations_table(pool)
         .await
-        .map_err(|e| SchemaFail::store_in("$migrations", e))?;
+        .map_err(|e| store_in("$migrations", e))?;
     let seq = migrate::record_migration(
         pool,
         &migrate::MigrationRecord {
@@ -56,7 +56,7 @@ pub async fn record(pool: &Pool, r: &Record<'_>) -> Result<(i64, String), Schema
         },
     )
     .await
-    .map_err(|e| SchemaFail::store_in("$migrations", e))?;
+    .map_err(|e| store_in("$migrations", e))?;
 
     let recorder = ordo_secevent::Recorder::default();
     recorder.observe(

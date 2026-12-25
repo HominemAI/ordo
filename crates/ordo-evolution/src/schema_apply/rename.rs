@@ -1,5 +1,5 @@
 use super::choices::{Choices, FillMapping};
-use super::fail::SchemaFail;
+use super::fail::{store_in, SchemaFail};
 use super::statement::{not_valid_then_validate, Phase, Refused, Step};
 use super::steps::BackfillStep;
 use ordo_exec::{Pool, PoolError};
@@ -485,7 +485,7 @@ pub async fn land_entity_rename(
     {
         Ok(r) => !r.is_empty(),
         Err(e) if e.is_missing_table() => false,
-        Err(e) => return Err(SchemaFail::store_in("$renames", e)),
+        Err(e) => return Err(store_in("$renames", e)),
     };
     if !recorded {
         return Ok(false);
@@ -507,7 +507,7 @@ pub async fn land_entity_rename(
             ordo_exec::sql_lit(&pg)
         ))
         .await
-        .map_err(|e| SchemaFail::store_in(&format!("reading the references of `{from}`"), e))?;
+        .map_err(|e| store_in(&format!("reading the references of `{from}`"), e))?;
     let mut sql = vec![
         "LOCK TABLE \"$renames\" IN EXCLUSIVE MODE".to_string(),
         format!(
@@ -529,7 +529,7 @@ pub async fn land_entity_rename(
             ordo_exec::sql_lit(&pg)
         ))
         .await
-        .map_err(|e| SchemaFail::store_in(&format!("reading the references of `{entity}`"), e))?;
+        .map_err(|e| store_in(&format!("reading the references of `{entity}`"), e))?;
     for name in deferred
         .into_iter()
         .filter_map(|r| r.into_iter().next().flatten())
@@ -575,8 +575,7 @@ pub async fn land_entity_rename(
             ));
         }
     }
-    let fail =
-        |e: PoolError| SchemaFail::store_in(&format!("landing `{from}` renamed `{entity}`"), e);
+    let fail = |e: PoolError| store_in(&format!("landing `{from}` renamed `{entity}`"), e);
     let tx = pool.begin().await.map_err(fail)?;
     for s in &sql {
         if let Err(e) = tx.rows(s).await {
@@ -586,9 +585,9 @@ pub async fn land_entity_rename(
     }
     tx.commit().await.map_err(fail)?;
     for v in validate {
-        pool.rows(&v).await.map_err(|e| {
-            SchemaFail::store_in(&format!("validating a reference into `{entity}`"), e)
-        })?;
+        pool.rows(&v)
+            .await
+            .map_err(|e| store_in(&format!("validating a reference into `{entity}`"), e))?;
     }
     Ok(true)
 }

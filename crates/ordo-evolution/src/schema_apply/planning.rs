@@ -1,7 +1,7 @@
 use super::assessed::{Assessed, Probe};
 use super::choices::Choices;
 use super::conversions::places_check;
-use super::fail::SchemaFail;
+use super::fail::{store_in, SchemaFail};
 use super::map::{map_step, unparsed};
 use super::naming::{deployed_artifact, recompile};
 use super::probes::probe;
@@ -97,7 +97,7 @@ pub async fn plan_with_external(
         .and_then(|a| serde_json::from_str(&a.artifact).ok());
     let live = super::state::live_shape_with_enums(pool)
         .await
-        .map_err(|e| SchemaFail::store_in("reading the live schema", e))?;
+        .map_err(|e| store_in("reading the live schema", e))?;
     let changes = ordo_schema::diff_with(
         &live,
         prior.as_ref(),

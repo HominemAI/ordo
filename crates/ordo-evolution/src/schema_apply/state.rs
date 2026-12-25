@@ -1,4 +1,4 @@
-use super::fail::SchemaFail;
+use super::fail::{store_in, SchemaFail};
 use super::naming::{deployed_artifact, recompile};
 use super::program::Program;
 use super::recording::{record, Record};
@@ -259,7 +259,7 @@ pub async fn create_schema(
                 },
             )
             .await;
-            return Err(SchemaFail::store_in("creating the schema", e));
+            return Err(store_in("creating the schema", e));
         }
     }
     let (migration, event) = record(

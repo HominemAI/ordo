@@ -2065,3 +2065,4 @@
 {"seq": 2067, "item": "function-egress-wildcard-hosts-in-the", "ask": 5, "at": "2026-12-25T07:05:50Z", "status": "open", "text": "As long as we are sticking with SOLID", "source": "page", "read": true}
 {"seq": 2068, "item": "federation-service-calls-past-own-space", "ask": 13, "at": "2026-12-24", "status": "decided", "text": "Calls with no person are expected to be had. As a matter of fact, it is likely to be the most common call. Make it implicit.", "source": "record", "read": true}
 {"seq": 2069, "item": "function-egress-wildcard-hosts-in-the", "ask": 5, "at": "2026-12-24", "status": "decided", "text": "As long as we are sticking with SOLID", "source": "record", "read": true}
+{"seq": 2070, "item": "federation-service-calls-past-own-space", "ask": 14, "at": "2026-12-25T07:09:44Z", "status": "open", "text": "ok", "source": "page", "read": false}

@@ -12499,3 +12499,15 @@ to be the most common. That is ask 14 on the same task.
   The owner added in conversation the same day: *"In the future I may
   argue to make it the default."* So this is the answer for now, and the
   build keeps the default changeable in one place.
+
+- **2026-12-25, `function-egress-log-every-blocked-outbound` and
+  `function-egress-wildcard-hosts-in-the` (conversation).** Claude had
+  said 2 readings back and waited. The owner answered *"good on the 2
+  readings."*
+  - Reading 1: repeated blocked calls become 1 log entry with a count,
+    the first and the last time; a new entry starts after a quiet gap.
+  - Reading 2: a secret bound to a bare `*` is allowed, as ruled, and is
+    shown plainly.
+  What this leaves: PR 226 folds repeats in a fixed window from the first
+  entry (`ORDO_SECLOG_COLLAPSE_SECS`), per replica. The quiet gap is not
+  built and is the remainder of the logging task.

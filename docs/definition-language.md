@@ -4266,6 +4266,9 @@ secret <name>
   the manifest.
 - `egress` lists the hosts `fetch` may reach. A host with a hyphen goes in
   quotes: `"my-model.example.com"`. Any other host is refused before DNS.
+  An entry may be `*.example.com` (every name under it, at any depth, never
+  `example.com` itself) or `*` (any host). Any other `*` is refused. With
+  no `egress` line the function reaches no host.
 - `secrets` lists the secrets the code may use, by name. Each must be a
   declared `secret`. A secret bound to hosts must share one with the
   function's `egress`.
@@ -4284,8 +4287,10 @@ secret <name>
   `uses` a function reaches no op, and its manifest is what it was before
   `uses` existed.
 - `nopause` keeps the function answering while the tenant is paused.
-- `secret name for host, host` binds the value to exact host names. A
-  URL, a port or a wildcard is `invalid_secret_host`.
+- `secret name for host, host` binds the value to hosts: exact names,
+  `*.example.com` or `*`, as on `egress`. The value goes only to a host
+  that matches both lists. A URL, a port or any other `*` is
+  `invalid_secret_host`.
 - `secret name` alone is a signing key. It is bound to no host and is
   never sent. A function uses it only as an HMAC key the host holds
   (`crypto.subtle.importKey("secret", ...)`), so it needs no `egress`.
@@ -4301,7 +4306,7 @@ Refusals:
 |---|---|
 | `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a bad code path, a bad or repeated host, a repeated secret, a limit outside its bounds, a listed secret that is undeclared or not bound to an `egress` host, or a `uses` name that is not one of the program's ops or is listed twice |
 | `duplicate_secret` | two `secret` lines name one secret. Put every host on one line |
-| `invalid_secret_host` | a host that is a URL, has a port or a wildcard, or is not a DNS name |
+| `invalid_secret_host` | a host that is a URL, has a port, has a `*` other than a leading `*.` or the whole `*`, or is not a DNS name |
 
 The page calls a function with `POST /fn/<name>` or the SDK's
 `callFunction`. The body is at most `ORDO_FN_BODY_BYTES` (1 MiB). One call

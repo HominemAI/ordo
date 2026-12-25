@@ -117,6 +117,7 @@
     "crates/ordo-egress/src/deny.rs",
     "crates/ordo-egress/src/dest.rs",
     "crates/ordo-egress/src/function.rs",
+    "crates/ordo-egress/src/host.rs",
     "crates/ordo-egress/src/lib.rs",
     "crates/ordo-egress/src/refusal.rs",
     "crates/ordo-egress/src/sign.rs",

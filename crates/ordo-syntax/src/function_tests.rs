@@ -46,6 +46,31 @@ fn a_page_called_function_parses_with_every_clause() {
     assert!(f.nopause);
 }
 
+/// Owner, 2026-12-24: an `egress` line takes `*.example.com` and `*`. The
+/// form is the schema's to check; the parser reads them as written.
+#[test]
+fn an_egress_line_lexes_both_wildcard_forms() {
+    let f = one("function f {\n\
+           call() -> json\n\
+           code \"fn/f.js\"\n\
+           egress *.example.com, api.other.com, *, \"*.my-model.example.com\"\n\
+           secrets k\n\
+         }\n");
+    let hosts: Vec<&str> = f.egress.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(
+        hosts,
+        [
+            "*.example.com",
+            "api.other.com",
+            "*",
+            "*.my-model.example.com"
+        ]
+    );
+    assert_eq!(f.secrets.len(), 1, "the clause after `*` still parses");
+    let f = one("function g {\n  call() -> json\n  code \"fn/g.js\"\n  egress *\n}\n");
+    assert_eq!(f.egress[0].name, "*");
+}
+
 #[test]
 fn a_minimal_function_defaults_to_member_and_no_limits() {
     let f = one("function hello {\n  call() -> json\n  code \"fn/hello.js\"\n}\n");

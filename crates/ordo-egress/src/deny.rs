@@ -50,6 +50,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::host::{HostPattern, ACCEPTED_FORMS as HOST_FORMS};
+
 /// Which promise a refused address broke. Disclosable to the customer; the
 /// address itself is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,14 +264,15 @@ impl DenyList {
     /// §3.4, §7.6): a mail relay inside the cluster, or Mailpit on the
     /// developer's machine.
     ///
-    /// An entry is an exact host name, an exact IP address or a CIDR range.
-    /// A listed host (or an address in a listed range) may reach loopback,
-    /// RFC1918, unique-local, carrier-grade NAT or this deployment's own
-    /// ranges. It may **never** reach link-local (the metadata endpoint),
-    /// the IPv6 and Alibaba metadata addresses, multicast or reserved space,
-    /// even when a listed range contains them. A host not on the list is
-    /// checked as before. A name matches exactly, ignoring case: no
-    /// wildcard, no suffix. Resolution and pinning are unchanged.
+    /// An entry is a host name, a wildcard (`*.internal`, `*`), an exact IP
+    /// address or a CIDR range. A listed host (or an address in a listed
+    /// range) may reach loopback, RFC1918, unique-local, carrier-grade NAT
+    /// or this deployment's own ranges. It may **never** reach link-local
+    /// (the metadata endpoint), the IPv6 and Alibaba metadata addresses,
+    /// multicast or reserved space, even when a listed range contains them.
+    /// A host not on the list is checked as before. A name is matched by
+    /// [`HostPattern`], the one matcher (owner, 2026-12-24: this setting
+    /// takes wildcards). Resolution and pinning are unchanged.
     ///
     /// Only deployment-scoped egress the app developer configured reads
     /// this list. A space's sinks do not: a tenant must never reach a host
@@ -300,10 +303,10 @@ impl DenyList {
             .with_private_hosts(&hosts))
     }
 
-    /// Parse `ORDO_EGRESS_PRIVATE_HOSTS`: comma-separated exact host names,
-    /// IP addresses or CIDR ranges. Empty is an empty list. A wildcard, a
-    /// port, a scheme or a path is refused, so a typo fails the boot instead
-    /// of widening the list.
+    /// Parse `ORDO_EGRESS_PRIVATE_HOSTS`: comma-separated host names,
+    /// wildcards (`*.internal`, `*`), IP addresses or CIDR ranges. Empty is
+    /// an empty list. Any other `*`, a port, a scheme or a path is refused,
+    /// so a typo fails the boot instead of widening the list.
     pub fn parse_private_hosts(s: &str) -> Result<Vec<PrivateHost>, String> {
         s.split(',')
             .map(str::trim)
@@ -318,21 +321,13 @@ impl DenyList {
                         .map(PrivateHost::Net)
                         .map_err(|e| format!("`{h}` is not a CIDR range ({e})"));
                 }
-                let label_ok = |l: &str| {
-                    !l.is_empty()
-                        && l.len() <= 63
-                        && !l.starts_with('-')
-                        && !l.ends_with('-')
-                        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                };
-                if h.len() <= 253 && h.split('.').all(label_ok) {
-                    Ok(PrivateHost::Name(h.to_ascii_lowercase()))
-                } else {
-                    Err(format!(
-                        "`{h}` is not a host name, IP address or CIDR range (letters, digits, \
-                         `-` and `.` only; no wildcard, port or scheme)"
-                    ))
-                }
+                HostPattern::parse(h).map(PrivateHost::Name).map_err(|_| {
+                    format!(
+                        "`{h}` is not a host name, wildcard, IP address or CIDR range: \
+                         {HOST_FORMS}, or an address or range such as `10.0.0.0/8` (no port \
+                         or scheme)"
+                    )
+                })
             })
             .collect()
     }
@@ -423,8 +418,9 @@ pub const PRIVATE_HOSTS_ENV: &str = "ORDO_EGRESS_PRIVATE_HOSTS";
 /// One `ORDO_EGRESS_PRIVATE_HOSTS` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrivateHost {
-    /// An exact host name, lower case.
-    Name(String),
+    /// A host name or a wildcard (`*.internal`, `*`), read by the one
+    /// matcher, [`HostPattern`].
+    Name(HostPattern),
     /// An IP address (a /32 or /128) or a CIDR range.
     Net(Cidr),
 }
@@ -432,7 +428,7 @@ pub enum PrivateHost {
 impl PrivateHost {
     fn matches(&self, host: &str, ip: IpAddr) -> bool {
         match self {
-            PrivateHost::Name(n) => n.eq_ignore_ascii_case(host),
+            PrivateHost::Name(n) => n.matches(host),
             PrivateHost::Net(c) => c.contains(ip),
         }
     }
@@ -441,7 +437,7 @@ impl PrivateHost {
 impl std::fmt::Display for PrivateHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PrivateHost::Name(n) => f.write_str(n),
+            PrivateHost::Name(n) => write!(f, "{n}"),
             PrivateHost::Net(c) => write!(f, "{}/{}", c.base, c.bits),
         }
     }
@@ -642,8 +638,8 @@ mod tests {
         assert_eq!(
             hosts,
             vec![
-                PrivateHost::Name("mailpit.local".into()),
-                PrivateHost::Name("localhost".into())
+                PrivateHost::Name(HostPattern::Exact("mailpit.local".into())),
+                PrivateHost::Name(HostPattern::Exact("localhost".into()))
             ]
         );
         let deny = DenyList::categories_only()
@@ -669,7 +665,8 @@ mod tests {
             Vec::<PrivateHost>::new()
         );
         for bad in [
-            "*.internal",
+            "api.*.internal",
+            "*internal",
             "localhost:1025",
             "smtp://relay",
             "relay/x",
@@ -680,6 +677,37 @@ mod tests {
         ] {
             assert!(DenyList::parse_private_hosts(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Owner, 2026-12-24: the setting takes wildcards, by the one matcher.
+    /// Metadata stays shut under `*`.
+    #[test]
+    fn a_wildcard_private_host_lets_names_under_it_through() {
+        let hosts = DenyList::parse_private_hosts("*.internal").unwrap();
+        assert_eq!(
+            hosts,
+            vec![PrivateHost::Name(HostPattern::Subdomains(
+                "internal".into()
+            ))]
+        );
+        assert_eq!(hosts[0].to_string(), "*.internal");
+        let deny = DenyList::categories_only().with_private_hosts(&hosts);
+        assert_eq!(deny.check_host("relay.internal", ip("10.0.0.1")), Ok(()));
+        assert_eq!(deny.check_host("a.b.internal", ip("10.0.0.1")), Ok(()));
+        assert!(deny.check_host("internal", ip("10.0.0.1")).is_err());
+        assert!(deny.check_host("relay.example", ip("10.0.0.1")).is_err());
+
+        let any = DenyList::categories_only()
+            .with_private_hosts(&DenyList::parse_private_hosts("*").unwrap());
+        assert_eq!(
+            any.check_host("anything.example", ip("192.168.1.1")),
+            Ok(())
+        );
+        for a in ["169.254.169.254", "fe80::1", "224.0.0.1"] {
+            assert!(any.check_host("anything.example", ip(a)).is_err(), "{a}");
+        }
+        let e = DenyList::parse_private_hosts("api.*.internal").unwrap_err();
+        assert!(e.contains("*.example.com"), "{e}");
     }
 
     #[test]

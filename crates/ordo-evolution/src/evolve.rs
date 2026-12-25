@@ -1452,11 +1452,18 @@ fn function_of(
             format!("add `secrets {s}` to `function {name}`, or drop it from the fill"),
         ));
     }
-    let own_hosts: Vec<&str> = decl.egress.iter().map(|h| h.name.as_str()).collect();
-    if let Some(h) = hosts
+    // A fill reaches no host its function could not: each host it names is
+    // covered by an `egress` entry (`*.example.com` covers `api.example.com`
+    // and `*.eu.example.com`; `*` covers all).
+    let own_hosts: Vec<ordo_syntax::HostPattern> = decl
+        .egress
         .iter()
-        .find(|h| !own_hosts.contains(&h.to_ascii_lowercase().as_str()))
-    {
+        .map(|h| ordo_syntax::HostPattern::lenient(&h.name))
+        .collect();
+    if let Some(h) = hosts.iter().find(|h| {
+        let want = ordo_syntax::HostPattern::lenient(h);
+        !own_hosts.iter().any(|o| o.covers(&want))
+    }) {
         return Err(err(
             format!("the fill declares host `{h}`, which function `{name}` does not declare"),
             format!("add `egress {h}` to `function {name}`, or drop it from the fill"),

@@ -48,8 +48,9 @@ pub const BARE_FIELD_IN_GROUP: &str = "bare_field_in_group";
 pub const DUPLICATE_RELEASE: &str = "duplicate_release";
 /// A second `edition` line (`plan-versions.md` §2.6).
 pub const DUPLICATE_EDITION: &str = "duplicate_edition";
-/// A `secret` bound to something other than an exact host name: a URL, a
-/// port or a wildcard (`plan-backend-functions.md` §5).
+/// A `secret` bound to something other than a host name, `*.example.com`
+/// or `*`: a URL, a port, or a `*` anywhere else (`plan-backend-functions.md`
+/// §5).
 pub const INVALID_SECRET_HOST: &str = "invalid_secret_host";
 /// A second `auth` block. One per program (`plan-configuration-in-the-file.md` §2.2).
 pub const DUPLICATE_AUTH: &str = "duplicate_auth";

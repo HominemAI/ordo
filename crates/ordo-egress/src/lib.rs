@@ -115,6 +115,7 @@ pub mod client;
 pub mod deny;
 pub mod dest;
 pub mod function;
+pub mod host;
 pub mod refusal;
 pub mod sign;
 pub mod smtp;
@@ -130,5 +131,6 @@ pub use function::{
     FnLimits, FnMacAnswer, FnMacRequest, HeaderValue, HeldValue, MacHash, SecretBytes,
     SecretSource, DEFAULT_REQUEST_BODY_CAP, REQUEST_BODY_ENV,
 };
+pub use host::HostPattern;
 pub use refusal::Refusal;
 pub use sign::{SinkSecret, SIGNATURE_HEADER, SIGNATURE_VERSION, TIMESTAMP_HEADER};

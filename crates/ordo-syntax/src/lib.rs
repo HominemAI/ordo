@@ -8,6 +8,13 @@ pub mod ast;
 pub mod auth;
 pub mod decl;
 pub mod declparse;
+/// The one host matcher, compiled from the egress kernel's own file so the
+/// definition language and the kernel read `*.example.com` the same way.
+/// `ordo-egress` may depend on no `ordo-*` crate and this crate may not
+/// depend on the kernel (it builds for the browser), so the file is shared
+/// instead of the crate.
+#[path = "../../ordo-egress/src/host.rs"]
+pub mod host;
 pub mod lexer;
 pub mod numeric;
 pub mod parser;
@@ -38,6 +45,7 @@ pub use declparse::{
     bare_money_sites, is_peer_name, parse_pipeline, parse_program, parse_whole, AggShape,
     AGGREGATE_NAMES, AGGREGATE_SHAPES,
 };
+pub use host::HostPattern;
 pub use lexer::{lex, LexError};
 pub use parser::{
     function_names, functions, parse_condition, parse_expr, ParseError, Parser, ALLOCATE_MODES,

@@ -769,6 +769,8 @@ struct Guest {
     limiter: MemLimiter,
     space: String,
     egress: Vec<String>,
+    /// `egress`, read by the one matcher (`ordo_egress::HostPattern`).
+    allow: ordo_egress::Allowlist,
     secrets: Vec<String>,
     fetch: Option<Arc<dyn FnFetch>>,
     scrub: Option<Arc<dyn Scrub>>,
@@ -818,6 +820,7 @@ impl Guest {
             },
             space: String::new(),
             egress: Vec::new(),
+            allow: ordo_egress::Allowlist::of(&[]),
             secrets: Vec::new(),
             fetch: None,
             scrub: None,
@@ -855,6 +858,7 @@ impl Guest {
         g.limiter.limit = limits.memory_bytes;
         g.space = call.space.clone();
         g.egress = call.egress.iter().map(|h| h.to_ascii_lowercase()).collect();
+        g.allow = ordo_egress::Allowlist::of(&g.egress);
         g.secrets = call.secrets.clone();
         g.fetch = Some(call.fetch.clone());
         g.scrub = Some(call.scrub.clone());
@@ -1165,7 +1169,7 @@ async fn guest_fetch(g: &mut Guest, raw: &[u8], body: Vec<u8>) -> Result<Vec<u8>
             "only https://host/... URLs may be fetched".to_owned(),
         )
     })?;
-    if !g.egress.contains(&host) {
+    if !g.allow.permits(&host) {
         return Err(Refused::new(
             "host_not_allowed",
             format!("{host} is not in this function's egress list"),

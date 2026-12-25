@@ -565,8 +565,21 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
     ) -> Result<(), ordo_conformance::write::WriteFail> {
+        self.serve_peers_at(q, space, &[]).map(|_| ())
+    }
+
+    /// [`Self::serve_peers`], with each row's reads of a peer in `at` made
+    /// in the tenant the row names there (`each -> peer <name> at
+    /// <field>`, owner 2026-12-22, ask 9). Answers the tenants that
+    /// refused ([`peer_reads::serve`]).
+    fn serve_peers_at(
+        &self,
+        q: &mut ordo_sema::ir::Query,
+        space: &ordo_plan::Space,
+        at: &[peer_reads::RowSpace],
+    ) -> Result<Vec<peer_reads::RefusedTenant>, ordo_conformance::write::WriteFail> {
         if !peer_reads::reads_a_door(q) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some((peers, pool)) = &self.peers else {
             return Err(format!(
@@ -585,6 +598,8 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
                 fetch: &*peers.fetch,
                 chain: &peers.chain,
                 spaces: &peers.spaces,
+                routine: peers.routine,
+                at,
             },
             pool,
             peers.caller.as_deref(),
@@ -1602,12 +1617,34 @@ impl Executor {
             + Send
             + 'static,
     {
+        self.platform_write_served(log, None, work).await
+    }
+
+    /// [`Executor::platform_write`], serving the peer reads `work` makes
+    /// through their doors with `peers`, as [`Executor::write_chained_served`]
+    /// serves an op's. A routine's run passes [`peer_reads::PeerWrite::routine`].
+    /// `None` serves none: a read of a peer through its door is refused by
+    /// name.
+    pub async fn platform_write_served<W>(
+        &self,
+        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        peers: Option<peer_reads::PeerWrite>,
+        work: W,
+    ) -> Result<serde_json::Value, ExecFail>
+    where
+        W: FnOnce(
+                &dyn ordo_conformance::write::WriteDb,
+                &mut ordo_conformance::WriteLog,
+            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+            + Send
+            + 'static,
+    {
         self.attempt(
             log,
             None,
             Some(self.chain_space()),
             false,
-            None,
+            peers,
             move |db, log| work(db, log),
         )
         .await

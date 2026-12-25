@@ -134,6 +134,29 @@ pub trait WriteDb {
     fn serve_peers(&self, _q: &mut Query, _space: &ordo_plan::Space) -> Result<(), WriteFail> {
         Ok(())
     }
+
+    /// [`Self::serve_peers`] for an `each` routine's pipeline whose rows
+    /// name the tenant to read at a peer (`each -> peer <name> at
+    /// <field>`): each row's peer reads are made in the tenant its field
+    /// holds. A connection that cannot do that refuses by name rather than
+    /// read every row in the default space. It answers the tenants that
+    /// refused the call: the rows naming them are skipped (owner,
+    /// 2026-12-24).
+    fn serve_peers_at(
+        &self,
+        q: &mut Query,
+        space: &ordo_plan::Space,
+        at: &[ordo_plan::each::RowSpace],
+    ) -> Result<Vec<ordo_plan::each::RefusedTenant>, WriteFail> {
+        if at.is_empty() {
+            return self.serve_peers(q, space).map(|_| Vec::new());
+        }
+        Err(WriteFail::from(format!(
+            "{}: this routine names the tenant to call at peer `{}` per row, and this write \
+             path serves no door reads. Fix: run it through the deployment's runtime",
+            "peer_refused", at[0].peer
+        )))
+    }
 }
 
 /// The psql harness has no typed client error: its failure is the
@@ -242,6 +265,15 @@ impl WriteDb for SpaceAudit<'_> {
 
     fn serve_peers(&self, q: &mut Query, space: &ordo_plan::Space) -> Result<(), WriteFail> {
         self.inner.serve_peers(q, space)
+    }
+
+    fn serve_peers_at(
+        &self,
+        q: &mut Query,
+        space: &ordo_plan::Space,
+        at: &[ordo_plan::each::RowSpace],
+    ) -> Result<Vec<ordo_plan::each::RefusedTenant>, WriteFail> {
+        self.inner.serve_peers_at(q, space, at)
     }
 }
 

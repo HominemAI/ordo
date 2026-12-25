@@ -3904,6 +3904,13 @@
     },
     {
       "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.setGrantee",
+      "symbol": "SET_GRANTEE",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.setGrantee"
+    },
+    {
+      "kind": "operation-candidate",
       "file": "crates/ordo-peer/src/space_grantees.rs",
       "expression": "std.space.setGrantee",
       "symbol": "SET_GRANTEE",

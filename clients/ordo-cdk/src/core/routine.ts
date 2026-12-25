@@ -96,23 +96,39 @@ export interface RoutineOptions<P extends Record<string, TypeSpec>> {
 export class Each {
   readonly pipeline: PipelineNode;
   readonly statements: readonly WriteStmtNode[];
+  readonly peerAt: RoutineNode['peerAt'];
 
-  constructor(pipeline: PipelineNode, statements: readonly WriteStmtNode[]) {
+  constructor(
+    pipeline: PipelineNode,
+    statements: readonly WriteStmtNode[],
+    peerAt: RoutineNode['peerAt'] = [],
+  ) {
     this.pipeline = pipeline;
     this.statements = statements;
+    this.peerAt = peerAt;
   }
+}
+
+export interface EachOptions {
+  /**
+   * `each -> peer <name> at <field>`: by peer name, the row's field that
+   * holds the id of the tenant each row calls at that peer. A peer not
+   * named is called in its default space.
+   */
+  readonly peerAt?: Readonly<Record<string, string>>;
 }
 
 /**
  * `each ->`: run `writes` once for each row `q` produces. Inside the writes'
  * braces, and in an addressed delete's `id`, the names are the row's fields.
  */
-export function each(q: Q, writes: WriteLike | WriteLike[]): Each {
+export function each(q: Q, writes: WriteLike | WriteLike[], options: EachOptions = {}): Each {
   const statements = (Array.isArray(writes) ? writes : [writes]).map((w) => w.node());
   if (statements.length === 0) {
     throw new Error('each: `each ->` needs at least one write to run for each row');
   }
-  return new Each(q.node(), statements);
+  const peerAt = Object.entries(options.peerAt ?? {}).map(([peer, field]) => ({ peer, field }));
+  return new Each(q.node(), statements, peerAt);
 }
 
 /** A routine declaration. Flags chain after it, as on an op. */
@@ -123,6 +139,7 @@ export class Routine {
   readonly trigger: RoutineTrigger;
   readonly params: RoutineNode['params'];
   readonly each: RoutineNode['each'];
+  readonly peerAt: RoutineNode['peerAt'];
   readonly statements: RoutineNode['statements'];
   unboundedFlag = false;
   unguardedFlag = false;
@@ -136,7 +153,9 @@ export class Routine {
     params: RoutineNode['params'],
     statements: RoutineNode['statements'],
     each: RoutineNode['each'] = null,
+    peerAt: RoutineNode['peerAt'] = [],
   ) {
+    this.peerAt = peerAt;
     this.name = name;
     this.domain = domain;
     this.trigger = trigger;
@@ -182,6 +201,7 @@ export class Routine {
         public: false,
       },
       each: this.each,
+      peerAt: this.peerAt,
       statements: this.statements,
     };
   }
@@ -211,6 +231,7 @@ export function routine<P extends Record<string, TypeSpec> = Record<string, neve
       paramNodes,
       built.statements,
       built.pipeline,
+      built.peerAt,
     );
   }
   const statements = (Array.isArray(built) ? built : [built]).map((w) => w.node());

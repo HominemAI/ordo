@@ -17,6 +17,12 @@
  *   `?notesSpace=`, so a reload or a link keeps it. notes v2 decides
  *   whether the person may read the space named, and refuses one they are
  *   not in by name.
+ * - Signed in, the person's teams here are their tenants of note_viewer
+ *   (`GET /auth/spaces`). In a tenant of notes v2 they own, an owner of a
+ *   team lets that team in (`std.peer.setGrantee`) or turns it off, and
+ *   pins public notes for the team (`pinNote`). "Pinned notes" shows the
+ *   team's copy, which the routine `readPins` keeps from notes v2 with
+ *   nobody signed in. The page reads it again every 5 seconds.
  * - A list notes v2 refuses shows the refusal in its own section.
  * - A reload resumes the sign-in through the door's renewal cookie.
  *
@@ -24,21 +30,29 @@
  * the browser is at the service.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { call, type PasskeyEndpoint, type PasskeySession } from '@hominemai/ordo-sdk/auth/passkey.js';
 import { result } from '@hominemai/ordo-sdk/auth/second-step.js';
 import { resumeSession } from '@hominemai/ordo-sdk/auth/resume.js';
 import { signOut } from '@hominemai/ordo-sdk/auth/session.js';
+import { listSpaces, type ListedSpace } from '@hominemai/ordo-sdk/auth/share.js';
 import { OrdoClient } from '@hominemai/ordo-sdk/core/client.js';
 import {
   myNotes,
   mySpaces,
+  pinNote,
+  pinned,
   publicNotes,
+  publicNotesIn,
   type MyNotesRow,
   type MySpacesRow,
+  type PinNoteParams,
+  type PinnedRow,
+  type PublicNotesInRow,
   type PublicNotesRow,
 } from './generated/ops.js';
 import { CONNECTION, DOOR, SPACE } from './config.js';
+import { setGrantee } from './team.js';
 
 const BINDER_KEY = 'ordo-note-viewer.binder';
 const endpoint: PasskeyEndpoint = { baseUrl: DOOR };
@@ -131,6 +145,16 @@ export function App() {
   // The space in notes v2 "Your notes" is read in; null is notes v2's
   // default space (the setting ORDO_PEER_NOTES_SPACE).
   const [notesSpace, setNotesSpace] = useState<string | null>(chosenSpace);
+  // The person's teams here: their tenants of note_viewer. The first one is
+  // the team the page pins for.
+  const [teams, setTeams] = useState<readonly ListedSpace[] | null>(null);
+  const [pins, setPins] = useState<readonly PinnedRow[] | null>(null);
+  const [pinsError, setPinsError] = useState<string | null>(null);
+  // What the last let-in, turn-off or pin answered, for the status line.
+  const [said, setSaid] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const [pinnable, setPinnable] = useState<readonly PublicNotesInRow[] | null>(null);
+  const [pinnableError, setPinnableError] = useState<string | null>(null);
 
   // The public list, with no token.
   useEffect(() => {
@@ -179,6 +203,99 @@ export function App() {
       .rows()
       .then(setSpaces, (e: unknown) => setSpacesError(String(e)));
   }, [signedIn]);
+
+  // Signed in: the person's teams here, read once per sign-in.
+  useEffect(() => {
+    if (!signedIn) {
+      setTeams(null);
+      return;
+    }
+    token()
+      .then((t) => listSpaces(endpoint, t))
+      .then(
+        (rows) => setTeams(rows.filter((r) => r.via === 'member')),
+        (e: unknown) => setPinsError(String(e)),
+      );
+  }, [signedIn]);
+
+  const team = teams?.[0] ?? null;
+  const teamClient = (space: string) => new OrdoClient({ baseUrl: DOOR, space, token });
+
+  // The team's pinned notes, read again every 5 seconds: the routine
+  // writes them with nobody watching.
+  useEffect(() => {
+    if (!team) {
+      setPins(null);
+      return;
+    }
+    let alive = true;
+    pinned(teamClient(team.space))
+      .rows()
+      .then(
+        (rows) => {
+          if (!alive) return;
+          setPins(rows);
+          setPinsError(null);
+        },
+        (e: unknown) => alive && setPinsError(String(e)),
+      );
+    const again = window.setTimeout(() => setTick((n) => n + 1), 5_000);
+    return () => {
+      alive = false;
+      window.clearTimeout(again);
+    };
+  }, [team?.space, tick]);
+
+  async function letIn(on: boolean) {
+    if (!team || !notesSpace) return;
+    setSaid(null);
+    try {
+      await setGrantee(teamClient(team.space), notesSpace, on);
+      setSaid(
+        on
+          ? `${teamName(team)} may now read the public notes of this space.`
+          : `${teamName(team)} no longer reads this space.`,
+      );
+    } catch (e) {
+      setSaid(`Not changed: ${String(e)}`);
+    }
+  }
+
+  // The public notes of the chosen space at notes v2, for the person: what
+  // they may pin. Read again when they pick another space.
+  useEffect(() => {
+    if (!team || !notesSpace) {
+      setPinnable(null);
+      return;
+    }
+    let alive = true;
+    setPinnable(null);
+    setPinnableError(null);
+    publicNotesIn(teamClient(team.space).withPeerSpace('notes', notesSpace))
+      .rows()
+      .then(
+        (rows) => alive && setPinnable(rows),
+        (e: unknown) => alive && setPinnableError(String(e)),
+      );
+    return () => {
+      alive = false;
+    };
+  }, [team?.space, notesSpace]);
+
+  async function pin(note: NoteRow) {
+    if (!team || !notesSpace) return;
+    setSaid(null);
+    try {
+      await pinNote(teamClient(team.space), {
+        tenant: notesSpace,
+        note: note.id as PinNoteParams['note'],
+      }).commit();
+      setSaid(`Pinned ${note.title} for ${teamName(team)}.`);
+      setTick((n) => n + 1);
+    } catch (e) {
+      setSaid(`Not pinned: ${String(e)}`);
+    }
+  }
 
   // Signed in: every note this person may read in the chosen space of notes
   // v2. Read again when the person picks another space.
@@ -274,6 +391,22 @@ export function App() {
             Every note you can read in {notesSpace ? <>the space <code>{notesSpace}</code> of</> : 'the default space of'}{' '}
             notes v2: your own and the ones shared with you.
           </p>
+          {team && notesSpace && (
+            <div role="group" aria-labelledby="letin-heading">
+              <h3 id="letin-heading">Pinning for {teamName(team)}</h3>
+              <p>
+                Let {teamName(team)} read the public notes of this space, with nobody signed in. Every member of the
+                team then sees what is pinned. You must own this space and the team.
+              </p>
+              <button type="button" onClick={() => void letIn(true)}>
+                Let {teamName(team)} in
+              </button>{' '}
+              <button type="button" onClick={() => void letIn(false)}>
+                Turn it off
+              </button>
+            </div>
+          )}
+          <p role="status">{said}</p>
           {mineError ? (
             <p role="alert">{mineError}</p>
           ) : (
@@ -281,14 +414,58 @@ export function App() {
           )}
         </section>
       )}
+
+      {held && team && notesSpace && (
+        <section aria-labelledby="pinnable-heading">
+          <h2 id="pinnable-heading">Public notes to pin</h2>
+          <p>The notes tagged “public” in this space. note_viewer reads only these with nobody signed in.</p>
+          {pinnableError ? (
+            <p role="alert">{pinnableError}</p>
+          ) : (
+            <Notes
+              rows={pinnable}
+              label="Public notes to pin"
+              empty="This space has no public notes."
+              action={(n) => (
+                <button type="button" onClick={() => void pin(n)}>
+                  Pin {n.title} for {teamName(team)}
+                </button>
+              )}
+            />
+          )}
+        </section>
+      )}
+
+      {team && (
+        <section aria-labelledby="pinned-heading">
+          <h2 id="pinned-heading">Pinned notes</h2>
+          <p>
+            {teamName(team)}’s public notes from notes v2, read by note_viewer every 10 seconds. A space that has not
+            let the team in, or turned it off, is not read.
+          </p>
+          {pinsError ? <p role="alert">{pinsError}</p> : <Pins rows={pins} />}
+        </section>
+      )}
     </main>
   );
 }
 
+/** A team's name, or its id when it has none. */
+function teamName(t: ListedSpace): string {
+  return t.name ?? t.space;
+}
+
+interface NoteRow {
+  readonly id: string;
+  readonly title: string;
+  readonly body: string;
+}
+
 function Notes(props: {
-  rows: readonly { id: string; title: string; body: string }[] | null;
+  rows: readonly NoteRow[] | null;
   label: string;
   empty: string;
+  action?: ((n: NoteRow) => ReactNode) | undefined;
 }) {
   if (props.rows === null) return <progress aria-label={`Loading ${props.label.toLowerCase()}`} />;
   if (props.rows.length === 0) return <p>{props.empty}</p>;
@@ -298,6 +475,33 @@ function Notes(props: {
         <li key={n.id}>
           <h3>{n.title}</h3>
           {n.body && <p>{n.body}</p>}
+          {props.action?.(n)}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The team's pinned notes: the copy the routine wrote, and when it read it. */
+function Pins(props: { rows: readonly PinnedRow[] | null }) {
+  if (props.rows === null) return <progress aria-label="Loading pinned notes" />;
+  if (props.rows.length === 0) return <p>Nothing is pinned yet.</p>;
+  return (
+    <ul aria-label="Pinned notes">
+      {props.rows.map((p) => (
+        <li key={p.id}>
+          <h3>{p.title || 'Not read from notes v2 yet'}</h3>
+          {p.body && <p>{p.body}</p>}
+          <p>
+            From <code>{p.tenant}</code>.{' '}
+            {p.seen ? (
+              <>
+                Read at <time dateTime={p.seen}>{p.seen}</time>.
+              </>
+            ) : (
+              'Not read yet.'
+            )}
+          </p>
         </li>
       ))}
     </ul>

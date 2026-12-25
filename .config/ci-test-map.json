@@ -321,6 +321,8 @@
     "crates/ordo-host/src/tenant_erased_ops.rs": [
       "peer_door_check",
       "peer_grantees",
+      "peer_routine_calls",
+      "peer_set_grantee",
       "tenant_create",
       "tenant_delete_replicas"
     ],

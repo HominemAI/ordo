@@ -2742,18 +2742,73 @@ and its tenant spaces, and every peer read is made in one of them (owner,
   (`invalid_param` on `$peerSpace`), before the public cache.
 - A delegated call (an agent acting for a person) names no space either.
   It reaches each peer's default space only.
-- A call made as this deployment itself reaches only the default. Naming
+- A call made as this deployment itself reaches only the default, unless
+  it is a routine's `each` row that names its tenant (below). Naming
   another is refused here, before the granter is asked. The granter
   answers it in its own space, or in a tenant whose owner let this
   deployment's calling space in (`std.space.setGrantee`, above). The
   calling space is the space the call runs in here, never one the call
   names.
+- A routine's call is made as this deployment itself, with nobody in it,
+  and carries the space the routine runs in as its calling space (owner,
+  2026-12-22, ask 8). Which tenant it reaches is an address, and the app
+  provides it, as a page provides `$peerSpace` (asks 9 and 10):
+  - `each -> peer <name> at <field>` names the field of each row that
+    holds the tenant's id at that peer. Each row's reads of the peer
+    through a ref are made in that tenant, sent as `$peerSpace` is;
+  - the granter decides, as for any call that names a tenant: that
+    tenant's list must let (this deployment, the calling space) in.
+    Otherwise its one answer, `tenant_not_let_in`, the same for a tenant
+    that does not exist. That row is skipped and logged, and the other
+    rows are served (owner, 2026-12-24). A granter that is down, or a
+    refusal of the call as written, still fails the run, which is retried;
+  - a row whose field is null is skipped, and the log says so. It is
+    never read in the default space;
+  - a routine that names none reads the default, as above. The granter
+    never picks a tenant for a call.
+  See "Routines, two tiers" for the form. `examples/note-viewer` uses it
+  for a team's pinned notes:
+
+```
+entity pins {
+  tenant: text
+  note -> published
+  title: text = ""
+  seen: datetime?
+}
+
+routine readPins {
+  trigger every 10s
+  run($now: datetime):
+    pins[id, tenant, t: note.title]
+    each -> peer notes at tenant
+      set pins { id: id, title: t, seen: $now }
+}
+```
+
+  - The page writes `tenant` and `note`. `note` holds an id of the
+    external the routine reads, `published`, so the page takes it from a
+    read of that same external, made for the person in that tenant. An
+    id read through another external of the same table has another
+    prefix and is refused, `not_found`.
+  - The external must be one the granter answers as itself: here notes'
+    `publicNotes`. Its `myNotes` answers nothing as itself.
 - Who makes the call decides how it is made (owner, 2026-12-15, ask 5).
   A person's op calls for that person. A call with nobody signed in is
   made as this deployment itself. No line in the `peer` block changes
   that. So a person's click never makes a call as this deployment, and
   cannot read a tenant there that let this deployment in but gave the
   person no seat.
+- Letting in from the grantee: `std.peer.setGrantee($peer, $space, $on)`,
+  called in space X by a signed-in owner of X, makes 1 call to the
+  granter's `std.space.setGrantee` for that person, in the granter's space
+  `$space`. The granter fills the grantee and calling space from the token
+  and checks the person owns `$space`. This deployment stores nothing.
+  The granter's refusal is the answer, with what a caller can do. A
+  member of X who is not an owner is refused here, and the granter is not
+  asked. It asks a reauth at security level `High` only, as the granter's
+  op does. In the SDK, name it with `withPlatformOps(iface,
+  'std.peer.setGrantee')` and call it with `useCommit`.
 - A backend function's call carries it to every op the function calls as
   the caller (`ctx.op`).
 - Checked here:
@@ -4020,6 +4075,39 @@ All illustrative syntax is **[lean]**: concepts are settled and the file format 
 > log says when more matched. Tier-1 blocks that read `$trigger` in a body
 > stop there: reading `$trigger` is not built. A routine added or retimed by a hot deploy takes effect at the next
 > restart; an edited body takes effect at once. The design text stands.
+>
+> **Built since 2026-12-22: a routine reads a peer through its door.** A
+> body or an `each` pipeline that reads an external from a `peer` is asked
+> of the granter while the run's write is open, outside its transaction.
+> The call is made as this deployment itself, with nobody in it, from the
+> tenant the run is in. It reads the peer's default space
+> (`ORDO_PEER_<NAME>_SPACE`), unless an `each` row names its tenant there:
+>
+> ```
+> routine nightlyUsage in billing {
+>   trigger every day 02:00Z
+>   run($today: date):
+>     accounts(productTenant is not null)[id, productTenant, total: meter.total]
+>     each -> peer product at productTenant
+>       set dailyUsage { account: id, day: $today, total: total }
+> }
+> ```
+>
+> - `peer <name> at <field>` follows `each ->`, once per peer. `<field>` is
+>   a field of the row, `text` (the type `std.person.tenants` answers a
+>   space id as). The file names a field, never a space id.
+> - `meter` is a ref to an external of `product`: each row's `meter.total`
+>   is read in the tenant its `productTenant` names. 2 rows may name 2
+>   tenants. A read of the peer's own rows as the pipeline's source has no
+>   row of this app's to say where, and is refused by name.
+> - A null field skips the row; the log says how many.
+> - Refused at compile (`invalid_routine`): a field the row does not
+>   carry, a field that is not `text`, a peer the file does not declare.
+> - A plain body has no row: the line there is refused, naming `each ->`.
+>   Its peer reads go to the default space.
+> - The granter decides whether that tenant let the calling space in
+>   ("Which space at the granter"). A row whose tenant refuses is skipped;
+>   the log says how many, the peer and the fix.
 
 **Tier 1: rules, written in `.ordo` itself.** Most routines are "query → per
 row → propose," which the language already expresses; one construct added:

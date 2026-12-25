@@ -1,7 +1,109 @@
 {
-  "digest": "77d8005c66734113",
+  "digest": "b95055e3084bb44b",
   "domain": "noteviewer",
   "entities": [
+    {
+      "acl_levels": null,
+      "checks": [],
+      "entity": "pins",
+      "fields": [
+        {
+          "align": "left",
+          "default": null,
+          "enum_values": null,
+          "indexed": false,
+          "name": "tenant",
+          "normalize": null,
+          "optional": false,
+          "owned": false,
+          "places": null,
+          "ref": null,
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "text",
+          "unique": false
+        },
+        {
+          "align": "left",
+          "default": null,
+          "enum_values": null,
+          "indexed": false,
+          "name": "note",
+          "normalize": null,
+          "optional": false,
+          "owned": false,
+          "places": null,
+          "ref": "published",
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "id",
+          "unique": false
+        },
+        {
+          "align": "left",
+          "default": "\"\"",
+          "enum_values": null,
+          "indexed": false,
+          "name": "title",
+          "normalize": null,
+          "optional": false,
+          "owned": false,
+          "places": null,
+          "ref": null,
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "text",
+          "unique": false
+        },
+        {
+          "align": "left",
+          "default": "\"\"",
+          "enum_values": null,
+          "indexed": false,
+          "name": "body",
+          "normalize": null,
+          "optional": false,
+          "owned": false,
+          "places": null,
+          "ref": null,
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "text",
+          "unique": false
+        },
+        {
+          "align": "tabular",
+          "default": null,
+          "enum_values": null,
+          "indexed": false,
+          "name": "seen",
+          "normalize": null,
+          "optional": true,
+          "owned": false,
+          "places": null,
+          "ref": null,
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "datetime",
+          "unique": false
+        }
+      ],
+      "guarded": false,
+      "key": "pins",
+      "referenced_by": [],
+      "tree": false,
+      "unique_keys": []
+    },
     {
       "acl_levels": null,
       "checks": [],
@@ -65,7 +167,13 @@
       ],
       "guarded": false,
       "key": "publ",
-      "referenced_by": [],
+      "referenced_by": [
+        {
+          "entity": "pins",
+          "field": "note",
+          "owned": false
+        }
+      ],
       "tree": false,
       "unique_keys": []
     },
@@ -303,7 +411,77 @@
       ]
     },
     {
-      "actions": [],
+      "actions": [
+        {
+          "kind": "delete",
+          "mode": "deletes",
+          "op": "std.pins.delete",
+          "param": "id",
+          "required": true
+        },
+        {
+          "kind": "write",
+          "mode": "converges",
+          "op": "std.pins.update",
+          "param": "id",
+          "required": true
+        }
+      ],
+      "detail": [
+        {
+          "kind": "read",
+          "mode": null,
+          "op": "std.pins.get",
+          "param": "id",
+          "required": true
+        }
+      ],
+      "entity": "pins",
+      "get": [
+        {
+          "op": "std.pins.get",
+          "param": "id",
+          "single_row": false
+        }
+      ],
+      "key": "pins",
+      "list": [
+        {
+          "op": "pinned",
+          "param": null,
+          "single_row": false
+        },
+        {
+          "op": "std.pins.list",
+          "param": null,
+          "single_row": false
+        }
+      ]
+    },
+    {
+      "actions": [
+        {
+          "kind": "write",
+          "mode": "creates",
+          "op": "pinNote",
+          "param": "note",
+          "required": true
+        },
+        {
+          "kind": "write",
+          "mode": "creates",
+          "op": "std.pins.create",
+          "param": "note",
+          "required": true
+        },
+        {
+          "kind": "write",
+          "mode": "converges",
+          "op": "std.pins.update",
+          "param": "note",
+          "required": true
+        }
+      ],
       "detail": [
         {
           "kind": "read",
@@ -325,6 +503,11 @@
       "list": [
         {
           "op": "publicNotes",
+          "param": null,
+          "single_row": false
+        },
+        {
+          "op": "publicNotesIn",
           "param": null,
           "single_row": false
         },
@@ -580,6 +763,236 @@
     {
       "call": {
         "cas": false,
+        "live": false,
+        "method": "POST",
+        "paged": false,
+        "refinable": false,
+        "terminal": [
+          "commit"
+        ]
+      },
+      "cost": {
+        "class": null,
+        "rows": null
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "write",
+      "mode": "creates",
+      "op": "pinNote",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "tenant"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "tenant",
+          "places": null,
+          "required": true,
+          "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "note"
+          },
+          "filled": false,
+          "id_entity": "published",
+          "max": null,
+          "min": null,
+          "name": "note",
+          "places": null,
+          "required": true,
+          "type": "id"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [],
+        "tier": "none"
+      },
+      "refusals": [
+        "access_denied",
+        "access_guard",
+        "idempotency_in_flight",
+        "idempotency_mismatch",
+        "invalid_param",
+        "log_append_failed",
+        "method_mismatch",
+        "missing_param",
+        "not_found",
+        "serialization_conflict",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": null,
+        "outputs": [],
+        "row_identity": null,
+        "shape": "write_summary",
+        "single_row": false,
+        "sync": {
+          "reason": "not_a_read",
+          "syncable": false
+        },
+        "synthetic_rows": false
+      },
+      "statements": [
+        {
+          "cas_param": null,
+          "entity": "pins",
+          "label": "creates",
+          "summary": {
+            "keys": [
+              "created"
+            ],
+            "value": "id"
+          },
+          "verb": "set"
+        }
+      ],
+      "version": "74019e548ebc1ed1"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "<= 100"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "pinned",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "tenant",
+          "title",
+          "body",
+          "seen"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "pins",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "tenant",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "title",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "body",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "tabular",
+            "id_entity": null,
+            "name": "seen",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "datetime"
+          }
+        ],
+        "row_identity": {
+          "entity": "pins",
+          "key": "pins"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "7f5086d7a96d9668"
+    },
+    {
+      "call": {
+        "cas": false,
         "live": true,
         "method": "GET",
         "paged": true,
@@ -690,6 +1103,125 @@
       },
       "statements": [],
       "version": "341fdfbe30b4b28b"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "<= 100"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "publicNotesIn",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "title",
+          "body",
+          "created"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": true,
+              "path": "created"
+            },
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "published",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "title",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "body",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "tabular",
+            "id_entity": null,
+            "name": "created",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "datetime"
+          }
+        ],
+        "row_identity": {
+          "entity": "published",
+          "key": "publ"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "914e89017e696047"
     },
     {
       "call": {
@@ -1387,6 +1919,810 @@
       },
       "statements": [],
       "version": "d9a28a46487b3cf4"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": false,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "<= 1"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "std.pins.count",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "rev",
+          "tenant",
+          "note",
+          "title",
+          "body",
+          "seen"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": false
+        },
+        "outputs": [
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "n",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          }
+        ],
+        "row_identity": null,
+        "shape": "rows",
+        "single_row": true,
+        "sync": {
+          "reason": "measure",
+          "syncable": false
+        },
+        "synthetic_rows": true
+      },
+      "statements": [],
+      "version": "7ac53b4f3d6310ce"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": false,
+        "method": "POST",
+        "paged": false,
+        "refinable": false,
+        "terminal": [
+          "commit"
+        ]
+      },
+      "cost": {
+        "class": null,
+        "rows": null
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "write",
+      "mode": "creates",
+      "op": "std.pins.create",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "tenant"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "tenant",
+          "places": null,
+          "required": true,
+          "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "note"
+          },
+          "filled": false,
+          "id_entity": "published",
+          "max": null,
+          "min": null,
+          "name": "note",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "title"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "title",
+          "places": null,
+          "required": false,
+          "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "body"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "body",
+          "places": null,
+          "required": false,
+          "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "seen"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "seen",
+          "places": null,
+          "required": false,
+          "type": "datetime"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [],
+        "tier": "none"
+      },
+      "refusals": [
+        "access_denied",
+        "access_guard",
+        "idempotency_in_flight",
+        "idempotency_mismatch",
+        "invalid_param",
+        "log_append_failed",
+        "method_mismatch",
+        "missing_param",
+        "not_found",
+        "serialization_conflict",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": null,
+        "outputs": [],
+        "row_identity": null,
+        "shape": "write_summary",
+        "single_row": false,
+        "sync": {
+          "reason": "not_a_read",
+          "syncable": false
+        },
+        "synthetic_rows": false
+      },
+      "statements": [
+        {
+          "cas_param": null,
+          "entity": "pins",
+          "label": "creates",
+          "summary": {
+            "keys": [
+              "created"
+            ],
+            "value": "id"
+          },
+          "verb": "set"
+        }
+      ],
+      "version": "27b87c3326a7c1f6"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": false,
+        "method": "DELETE",
+        "paged": false,
+        "refinable": false,
+        "terminal": [
+          "commit"
+        ]
+      },
+      "cost": {
+        "class": null,
+        "rows": null
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "delete",
+      "mode": "deletes",
+      "op": "std.pins.delete",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": "pins",
+          "max": null,
+          "min": null,
+          "name": "id",
+          "places": null,
+          "required": true,
+          "type": "id"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [],
+        "tier": "none"
+      },
+      "refusals": [
+        "access_denied",
+        "access_guard",
+        "idempotency_in_flight",
+        "idempotency_mismatch",
+        "invalid_param",
+        "log_append_failed",
+        "method_mismatch",
+        "missing_param",
+        "not_found",
+        "serialization_conflict",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": null,
+        "outputs": [],
+        "row_identity": null,
+        "shape": "write_summary",
+        "single_row": false,
+        "sync": {
+          "reason": "not_a_read",
+          "syncable": false
+        },
+        "synthetic_rows": false
+      },
+      "statements": [
+        {
+          "cas_param": null,
+          "entity": "pins",
+          "label": "deletes",
+          "summary": {
+            "keys": [
+              "deleted"
+            ],
+            "value": "count"
+          },
+          "verb": "del"
+        }
+      ],
+      "version": "75361c49c87ee6dc"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "<= 1"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "std.pins.get",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": "pins",
+          "max": null,
+          "min": null,
+          "name": "id",
+          "places": null,
+          "required": true,
+          "type": "id"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "rev",
+          "tenant",
+          "note",
+          "title",
+          "body",
+          "seen"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_param",
+        "invalid_refinement",
+        "method_mismatch",
+        "missing_param",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "pins",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "rev",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "tenant",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": "published",
+            "name": "note",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "title",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "body",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "tabular",
+            "id_entity": null,
+            "name": "seen",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "datetime"
+          }
+        ],
+        "row_identity": {
+          "entity": "pins",
+          "key": "pins"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "8acdd13e1c65275b"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "unbounded (pageable)"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "std.pins.list",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "rev",
+          "tenant",
+          "note",
+          "title",
+          "body",
+          "seen"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": true,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "pins",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "rev",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "tenant",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": "published",
+            "name": "note",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "title",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "body",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "tabular",
+            "id_entity": null,
+            "name": "seen",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "datetime"
+          }
+        ],
+        "row_identity": {
+          "entity": "pins",
+          "key": "pins"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "db085db626ca84dd"
+    },
+    {
+      "call": {
+        "cas": true,
+        "live": false,
+        "method": "POST",
+        "paged": false,
+        "refinable": false,
+        "terminal": [
+          "commit"
+        ]
+      },
+      "cost": {
+        "class": null,
+        "rows": null
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "write",
+      "mode": "converges",
+      "op": "std.pins.update",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": "pins",
+          "max": null,
+          "min": null,
+          "name": "id",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "rev",
+          "places": null,
+          "required": true,
+          "type": "int"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "tenant"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "tenant",
+          "places": null,
+          "required": true,
+          "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "note"
+          },
+          "filled": false,
+          "id_entity": "published",
+          "max": null,
+          "min": null,
+          "name": "note",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "title"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "title",
+          "places": null,
+          "required": true,
+          "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "body"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "body",
+          "places": null,
+          "required": true,
+          "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "pins",
+            "field": "seen"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "seen",
+          "places": null,
+          "required": true,
+          "type": "datetime"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [],
+        "tier": "none"
+      },
+      "refusals": [
+        "access_denied",
+        "access_guard",
+        "cas_miss",
+        "idempotency_in_flight",
+        "idempotency_mismatch",
+        "invalid_param",
+        "log_append_failed",
+        "method_mismatch",
+        "missing_param",
+        "not_found",
+        "serialization_conflict",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": null,
+        "outputs": [],
+        "row_identity": null,
+        "shape": "write_summary",
+        "single_row": false,
+        "sync": {
+          "reason": "not_a_read",
+          "syncable": false
+        },
+        "synthetic_rows": false
+      },
+      "statements": [
+        {
+          "cas_param": "rev",
+          "entity": "pins",
+          "label": "converges",
+          "summary": {
+            "keys": [
+              "updated"
+            ],
+            "value": "count"
+          },
+          "verb": "set"
+        }
+      ],
+      "version": "9a6a423e4a25af35"
     },
     {
       "call": {

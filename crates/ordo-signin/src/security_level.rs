@@ -238,6 +238,9 @@ pub fn situation_of(op: &str) -> Option<Situation> {
         // registering this deployment's grantee key, and a granter keeping
         // what a grantee calls. The second is reached only through the door
         // for other deployments, which asks no person to touch.
+        // Letting a calling space in through the grantee is the granter's
+        // `setGrantee`, from the grantee's side: it asks as that does.
+        ("std.peer", "setGrantee") => Membership,
         ("std.peer", _) => Deploying,
         // A tenant's own move off a revoked version, when the developer
         // grants it. Like every move it asks no touch (`NO_PRESENCE`).

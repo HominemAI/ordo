@@ -14,18 +14,27 @@ import type { RefusalClass } from '@hominemai/ordo-sdk/core/refusal.js';
 import {
   spec_myNotes,
   spec_mySpaces,
+  spec_pinNote,
+  spec_pinned,
   spec_publicNotes,
+  spec_publicNotesIn,
   spec_std$entries$count,
   spec_std$entries$get,
   spec_std$entries$list,
   spec_std$notesSpaces$count,
   spec_std$notesSpaces$get,
   spec_std$notesSpaces$list,
+  spec_std$pins$count,
+  spec_std$pins$create,
+  spec_std$pins$delete,
+  spec_std$pins$get,
+  spec_std$pins$list,
+  spec_std$pins$update,
   spec_std$published$count,
   spec_std$published$get,
   spec_std$published$list,
 } from './specs.js';
-import { ReadCall, SingleReadCall } from '@hominemai/ordo-sdk/core/call.js';
+import { ReadCall, SingleReadCall, WriteCall } from '@hominemai/ordo-sdk/core/call.js';
 import type { OpenField } from '@hominemai/ordo-sdk/core/refine.js';
 import type { JsonValue } from '@hominemai/ordo-sdk/core/json.js';
 import type * as Ids from './ids.js';
@@ -129,6 +138,94 @@ export function mySpaces(client: OrdoClient): ReadCall<MySpacesRow, MySpacesRefu
 }
 
 /**
+ * The row shape of `pinNote`.
+ *
+ * A write's rows are the summary `api-engine-design.md` §3 describes; the descriptor declares no output shape for it (`outputs: []`), so this is the honest type rather than an invented one.
+ */
+export type PinNoteRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The parameters of `pinNote`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type PinNoteParams = {
+  /** `text` · fills `pins.tenant` */
+  readonly tenant: string;
+  /** `id` · fills `pins.note` */
+  readonly note: Ids.PublishedId;
+};
+
+/**
+ * The refusals `pinNote` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type PinNoteRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `pinNote` — write.
+ *
+ * Mode: **creates**.
+ * Terminates in `.commit()`.
+ */
+export function pinNote(client: OrdoClient, params: PinNoteParams): WriteCall<PinNoteRow, PinNoteRefusal> {
+  return new WriteCall(client, spec_pinNote, params);
+}
+
+/**
+ * One row of `pinned`.
+ *
+ * Row identity: `pins`. `synthetic_rows` is false.
+ */
+export interface PinnedRow {
+  /** `id` */
+  readonly id: Ids.PinsId;
+  /** `text` */
+  readonly tenant: string;
+  /** `text` */
+  readonly title: string;
+  /** `text` */
+  readonly body: string;
+  /** `datetime` */
+  readonly seen: string;
+}
+
+/** `pinned` takes no parameters. */
+export type PinnedParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `pinned` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface PinnedFields {
+  readonly id: OpenField<'id', Ids.PinsId>;
+  readonly tenant: OpenField<'tenant', string>;
+  readonly title: OpenField<'title', string>;
+  readonly body: OpenField<'body', string>;
+  readonly seen: OpenField<'seen', string>;
+}
+
+/**
+ * The refusals `pinned` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type PinnedRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `pinned` — read.
+ * Cost class `sql`, rows: <= 100.
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function pinned(client: OrdoClient): ReadCall<PinnedRow, PinnedRefusal, PinnedFields> {
+  return new ReadCall(client, spec_pinned, {});
+}
+
+/**
  * One row of `publicNotes`.
  *
  * Row identity: `published`. `synthetic_rows` is false.
@@ -175,6 +272,55 @@ export type PublicNotesRefusal = Extract<RefusalClass, 'access_denied' | 'invali
  */
 export function publicNotes(client: OrdoClient): ReadCall<PublicNotesRow, PublicNotesRefusal, PublicNotesFields> {
   return new ReadCall(client, spec_publicNotes, {});
+}
+
+/**
+ * One row of `publicNotesIn`.
+ *
+ * Row identity: `published`. `synthetic_rows` is false.
+ */
+export interface PublicNotesInRow {
+  /** `id` */
+  readonly id: Ids.PublishedId;
+  /** `text` */
+  readonly title: string;
+  /** `text` */
+  readonly body: string;
+  /** `datetime` */
+  readonly created: string;
+}
+
+/** `publicNotesIn` takes no parameters. */
+export type PublicNotesInParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `publicNotesIn` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface PublicNotesInFields {
+  readonly id: OpenField<'id', Ids.PublishedId>;
+  readonly title: OpenField<'title', string>;
+  readonly body: OpenField<'body', string>;
+  readonly created: OpenField<'created', string>;
+}
+
+/**
+ * The refusals `publicNotesIn` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type PublicNotesInRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `publicNotesIn` — read.
+ * Cost class `sql`, rows: <= 100.
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function publicNotesIn(client: OrdoClient): ReadCall<PublicNotesInRow, PublicNotesInRefusal, PublicNotesInFields> {
+  return new ReadCall(client, spec_publicNotesIn, {});
 }
 
 /**
@@ -470,6 +616,287 @@ export function std$notesSpaces$list(client: OrdoClient): ReadCall<StdNotesSpace
 }
 
 /**
+ * One row of `std.pins.count`.
+ */
+export interface StdPinsCountRow {
+  /** `int` */
+  readonly n: number;
+}
+
+/** `std.pins.count` takes no parameters. */
+export type StdPinsCountParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `std.pins.count` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export type StdPinsCountFields = Record<never, never>;
+
+/**
+ * The refusals `std.pins.count` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdPinsCountRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.pins.count` — read.
+ * Cost class `sql`, rows: <= 1.
+ * Terminates in `.fetch()` / `.live()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function std$pins$count(client: OrdoClient): SingleReadCall<StdPinsCountRow, StdPinsCountRefusal, StdPinsCountFields> {
+  return new SingleReadCall(client, spec_std$pins$count, {});
+}
+
+/**
+ * The row shape of `std.pins.create`.
+ *
+ * A write's rows are the summary `api-engine-design.md` §3 describes; the descriptor declares no output shape for it (`outputs: []`), so this is the honest type rather than an invented one.
+ */
+export type StdPinsCreateRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The parameters of `std.pins.create`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdPinsCreateParams = {
+  /** `text` · fills `pins.tenant` */
+  readonly tenant: string;
+  /** `id` · fills `pins.note` */
+  readonly note: Ids.PublishedId;
+  /** `text` · fills `pins.title` · has a default; omit to take it */
+  readonly title?: string;
+  /** `text` · fills `pins.body` · has a default; omit to take it */
+  readonly body?: string;
+  /** `datetime` · fills `pins.seen` · has a default; omit it or pass null to take it */
+  readonly seen?: string | null;
+};
+
+/**
+ * The refusals `std.pins.create` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdPinsCreateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.pins.create` — write.
+ *
+ * Mode: **creates**.
+ * Terminates in `.commit()`.
+ */
+export function std$pins$create(client: OrdoClient, params: StdPinsCreateParams): WriteCall<StdPinsCreateRow, StdPinsCreateRefusal> {
+  return new WriteCall(client, spec_std$pins$create, params);
+}
+
+/**
+ * The row shape of `std.pins.delete`.
+ *
+ * A write's rows are the summary `api-engine-design.md` §3 describes; the descriptor declares no output shape for it (`outputs: []`), so this is the honest type rather than an invented one.
+ */
+export type StdPinsDeleteRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The parameters of `std.pins.delete`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdPinsDeleteParams = {
+  /** `id` */
+  readonly id: Ids.PinsId;
+};
+
+/**
+ * The refusals `std.pins.delete` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdPinsDeleteRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.pins.delete` — delete.
+ *
+ * Mode: **deletes**.
+ * Terminates in `.commit()`.
+ */
+export function std$pins$delete(client: OrdoClient, params: StdPinsDeleteParams): WriteCall<StdPinsDeleteRow, StdPinsDeleteRefusal> {
+  return new WriteCall(client, spec_std$pins$delete, params);
+}
+
+/**
+ * One row of `std.pins.get`.
+ *
+ * Row identity: `pins`. `synthetic_rows` is false.
+ */
+export interface StdPinsGetRow {
+  /** `id` */
+  readonly id: Ids.PinsId;
+  /** `int` */
+  readonly rev: number;
+  /** `text` */
+  readonly tenant: string;
+  /** `id` */
+  readonly note: Ids.PublishedId;
+  /** `text` */
+  readonly title: string;
+  /** `text` */
+  readonly body: string;
+  /** `datetime` */
+  readonly seen: string;
+}
+
+/**
+ * The parameters of `std.pins.get`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdPinsGetParams = {
+  /** `id` */
+  readonly id: Ids.PinsId;
+};
+
+/**
+ * The fields a `.where` on `std.pins.get` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface StdPinsGetFields {
+  readonly id: OpenField<'id', Ids.PinsId>;
+  readonly rev: OpenField<'rev', number>;
+  readonly tenant: OpenField<'tenant', string>;
+  readonly note: OpenField<'note', Ids.PublishedId>;
+  readonly title: OpenField<'title', string>;
+  readonly body: OpenField<'body', string>;
+  readonly seen: OpenField<'seen', string>;
+}
+
+/**
+ * The refusals `std.pins.get` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdPinsGetRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_param' | 'invalid_refinement' | 'method_mismatch' | 'missing_param' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.pins.get` — read.
+ * Cost class `sql`, rows: <= 1.
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function std$pins$get(client: OrdoClient, params: StdPinsGetParams): ReadCall<StdPinsGetRow, StdPinsGetRefusal, StdPinsGetFields> {
+  return new ReadCall(client, spec_std$pins$get, params);
+}
+
+/**
+ * One row of `std.pins.list`.
+ *
+ * Row identity: `pins`. `synthetic_rows` is false.
+ */
+export interface StdPinsListRow {
+  /** `id` */
+  readonly id: Ids.PinsId;
+  /** `int` */
+  readonly rev: number;
+  /** `text` */
+  readonly tenant: string;
+  /** `id` */
+  readonly note: Ids.PublishedId;
+  /** `text` */
+  readonly title: string;
+  /** `text` */
+  readonly body: string;
+  /** `datetime` */
+  readonly seen: string;
+}
+
+/** `std.pins.list` takes no parameters. */
+export type StdPinsListParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `std.pins.list` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface StdPinsListFields {
+  readonly id: OpenField<'id', Ids.PinsId>;
+  readonly rev: OpenField<'rev', number>;
+  readonly tenant: OpenField<'tenant', string>;
+  readonly note: OpenField<'note', Ids.PublishedId>;
+  readonly title: OpenField<'title', string>;
+  readonly body: OpenField<'body', string>;
+  readonly seen: OpenField<'seen', string>;
+}
+
+/**
+ * The refusals `std.pins.list` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdPinsListRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.pins.list` — read.
+ * Cost class `sql`, rows: unbounded (pageable).
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function std$pins$list(client: OrdoClient): ReadCall<StdPinsListRow, StdPinsListRefusal, StdPinsListFields> {
+  return new ReadCall(client, spec_std$pins$list, {});
+}
+
+/**
+ * The row shape of `std.pins.update`.
+ *
+ * A write's rows are the summary `api-engine-design.md` §3 describes; the descriptor declares no output shape for it (`outputs: []`), so this is the honest type rather than an invented one.
+ */
+export type StdPinsUpdateRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The parameters of `std.pins.update`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdPinsUpdateParams = {
+  /** `id` */
+  readonly id: Ids.PinsId;
+  /** `int` */
+  readonly rev: number;
+  /** `text` · fills `pins.tenant` */
+  readonly tenant: string;
+  /** `id` · fills `pins.note` */
+  readonly note: Ids.PublishedId;
+  /** `text` · fills `pins.title` */
+  readonly title: string;
+  /** `text` · fills `pins.body` */
+  readonly body: string;
+  /** `datetime` · fills `pins.seen` */
+  readonly seen: string;
+};
+
+/**
+ * The refusals `std.pins.update` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdPinsUpdateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'cas_miss' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.pins.update` — write.
+ *
+ * Mode: **converges**.
+ * Terminates in `.commit()`.
+ */
+export function std$pins$update(client: OrdoClient, params: StdPinsUpdateParams): WriteCall<StdPinsUpdateRow, StdPinsUpdateRefusal> {
+  return new WriteCall(client, spec_std$pins$update, params);
+}
+
+/**
  * One row of `std.published.count`.
  */
 export interface StdPublishedCountRow {
@@ -618,13 +1045,22 @@ export function std$published$list(client: OrdoClient): ReadCall<StdPublishedLis
 export const ops = {
   myNotes: myNotes,
   mySpaces: mySpaces,
+  pinNote: pinNote,
+  pinned: pinned,
   publicNotes: publicNotes,
+  publicNotesIn: publicNotesIn,
   'std.entries.count': std$entries$count,
   'std.entries.get': std$entries$get,
   'std.entries.list': std$entries$list,
   'std.notesSpaces.count': std$notesSpaces$count,
   'std.notesSpaces.get': std$notesSpaces$get,
   'std.notesSpaces.list': std$notesSpaces$list,
+  'std.pins.count': std$pins$count,
+  'std.pins.create': std$pins$create,
+  'std.pins.delete': std$pins$delete,
+  'std.pins.get': std$pins$get,
+  'std.pins.list': std$pins$list,
+  'std.pins.update': std$pins$update,
   'std.published.count': std$published$count,
   'std.published.get': std$published$get,
   'std.published.list': std$published$list,

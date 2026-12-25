@@ -503,7 +503,7 @@ function printRoutine(r: RoutineNode): string {
       trigger,
       run,
       ...printPipeline(r.each, '    '),
-      '    each ->',
+      '    each ->' + r.peerAt.map((a) => ` peer ${a.peer} at ${a.field}`).join(''),
       ...r.statements.map((w) => '      ' + printEmission(w)),
       '}',
     ].join('\n');

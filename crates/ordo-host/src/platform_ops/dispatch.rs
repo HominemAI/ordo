@@ -135,6 +135,7 @@ impl PlatformOps {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         match op.name.as_str() {
+            crate::peer_ops::SET_GRANTEE => self.peer_set_grantee(space, bound, caller).await,
             name if crate::peer_ops::OPS.contains(&name) => {
                 wired(&self.peer, "the ops between deployments", "for them")?
                     .execute(name, space, bound, caller)
@@ -515,6 +516,65 @@ impl PlatformOps {
             }
         }
         Ok(out)
+    }
+
+    /// `std.peer.setGrantee` (`plan-federation-service-spaces.md` I5). The
+    /// door has already let only an owner of `space` through (`owner_only`).
+    /// The granter is asked once, for that person, from `space`: it checks
+    /// they own the space they name there and writes its row. Nothing is
+    /// written here, and the granter's refusal is the answer.
+    async fn peer_set_grantee(
+        &self,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        let peer = wired(&self.peer, "the ops between deployments", "for them")?;
+        let reads = peer.reads.get().ok_or_else(|| {
+            ordo_peer::peer_client::PeerClientError::Setting {
+                setting: crate::identity_keys::URL_ENV.into(),
+                why: "is unset, or the grantee key could not be derived, so this deployment \
+                      has no client for another deployment's door"
+                    .into(),
+            }
+            .to_exec_error()
+        })?;
+        let text = |k: &str| {
+            bound
+                .0
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+        };
+        let on = bound.0.get("on").and_then(|v| v.as_bool()) == Some(true);
+        if !ordo_identity::principal::well_formed_space(text("space")) {
+            return Err(ExecError::new(
+                ordo_api::ErrorCode::InvalidParam,
+                format!(
+                    "`$space` `{}` is not a space id (letters, digits, `_` and `-`, at most {}). \
+                     Fix: pass the id of the space at the granter, from its `std.person.tenants`",
+                    text("space"),
+                    ordo_identity::principal::MAX_SPACE_LEN
+                ),
+            ));
+        }
+        let principal = person(&self.engine(), space, caller);
+        let answer = reads
+            .set_grantee(
+                &peer.pool,
+                &principal.0,
+                space,
+                text("peer"),
+                text("space"),
+                on,
+            )
+            .await?;
+        Ok(ExecResult {
+            position: None,
+            rows: answer["rows"].as_array().cloned().unwrap_or_default(),
+            next_cursor: None,
+        })
     }
 
     /// `std.person.tenants`. The person is the caller the door proved; there

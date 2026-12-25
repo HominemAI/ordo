@@ -785,7 +785,8 @@ async fn a_grantee_calls_as_itself_only_under_a_grant_marked_as_itself() {
     let why = granter
         .door
         .peer_refused(&t, "elsewhere", "std.journal.list")
-        .expect("named");
+        .expect("named")
+        .why;
     assert!(why.contains("upgrade the identity service"), "{why}");
     // Not in its grant.
     let why = refused(&granter.call(&t, "addEntry").await);

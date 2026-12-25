@@ -907,6 +907,16 @@ impl AccessDecision {
     }
 }
 
+/// Another deployment's call the granter refused by name
+/// ([`AccessChecker::peer_refused`]): the class the door answers, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRefused {
+    /// [`crate::ErrorCode::TenantNotLetIn`] or
+    /// [`crate::ErrorCode::AccessDenied`].
+    pub code: crate::ErrorCode,
+    pub why: String,
+}
+
 /// One check at the door: token + **space** + op → may this principal call
 /// this op *in this space*? Runs before binding, planning, or any executor
 /// work.
@@ -1062,12 +1072,14 @@ pub trait AccessChecker: Send + Sync {
     /// Asked only after [`Self::check`] denied, first: was this another
     /// deployment's call, with a token the identity service signed, that
     /// the granter refused for a reason it names
-    /// (`plan-federation-grants.md` 5, step G3)? The answer is the message:
-    /// which grantee, which op, and the grant line or setting that would
-    /// allow it. The door answers [`crate::ErrorCode::AccessDenied`] with
-    /// it. A token whose signature fails keeps the uniform denial. The
-    /// default is `None`.
-    fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
+    /// (`plan-federation-grants.md` 5, step G3)? The answer is the class
+    /// and the message: which grantee, which op, and the grant line or
+    /// setting that would allow it. The class is
+    /// [`crate::ErrorCode::TenantNotLetIn`] when the tenant named has not
+    /// let the calling space in, else [`crate::ErrorCode::AccessDenied`].
+    /// A token whose signature fails keeps the uniform denial. The default
+    /// is `None`.
+    fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<PeerRefused> {
         None
     }
 

@@ -76,3 +76,54 @@ op myNotes =
   entries[id, title, body, tags, created]
   sort -created
   take 100
+
+# Pinned notes: a team's copy of public notes it keeps from notes v2.
+#
+# A tenant here is a team. An owner of the team pins a public note of one
+# of their tenants at notes v2. `tenant` holds that tenant's id at notes v2:
+# the app writes it from the page, as it writes any field. The file names
+# no space.
+#
+# The routine below reads each pinned note from notes v2 with nobody
+# signed in, as this deployment itself, from the team's own space. notes
+# v2 answers only where an owner of that tenant let the team in
+# (`std.peer.setGrantee`, from the page). So every member of the team
+# reads the copy, a member with no seat at notes v2 too.
+entity pins {
+  tenant: text
+  note -> published
+  title: text = ""
+  body: text = ""
+  # When the routine last read the note from notes v2. Null: not read yet.
+  seen: datetime?
+}
+
+# The public notes of the space at notes v2 the call names, asked for the
+# signed-in person: the notes a team may pin from there. Its rows are
+# `published` rows, so their ids are the ids `pins.note` holds.
+op publicNotesIn =
+  published[id, title, body, created]
+  sort -created
+  take 100
+
+# Pin a public note of the tenant `$tenant` at notes v2 for this team.
+op pinNote($tenant: text, $note: id) =
+  set pins { tenant: $tenant, note: $note }
+
+# The team's pinned notes, as the routine last read them.
+op pinned =
+  pins[id, tenant, title, body, seen]
+  sort id
+  take 100
+
+# Read each pinned note from the tenant its row names (`peer notes at
+# tenant`). A tenant that has not let this team in, or turned it off, is
+# skipped and logged; the other rows are read. Every 10 seconds, in every
+# team: each run costs 1 call to notes v2 per tenant named.
+routine readPins {
+  trigger every 10s
+  run($now: datetime):
+    pins[id, tenant, t: note.title, b: note.body]
+    each -> peer notes at tenant
+      set pins { id: id, title: t, body: b, seen: $now }
+}

@@ -351,6 +351,11 @@ export interface RoutineNode {
   readonly params: readonly ParamNode[];
   readonly flags: OpFlagsNode;
   readonly each: PipelineNode | null;
+  /**
+   * `each -> peer <name> at <field>`: per peer, the row's field that holds
+   * the id of the tenant each row calls there. Empty: the default space.
+   */
+  readonly peerAt: readonly { readonly peer: string; readonly field: string }[];
   readonly statements: readonly WriteStmtNode[];
 }
 

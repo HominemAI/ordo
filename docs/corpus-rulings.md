@@ -12405,3 +12405,40 @@ turning the service off should not stop the rows of the others.
   Claude's reading, not the owner's words: "wherever we log" is the run's
   record and the security log. Whether allowed calls go in the security
   log too is an open ask.
+
+## 2026-12-24: board answers on limits, approvals, egress wildcards and blocked-call logging
+
+- **`rule-9-the-database-error-loses`, ask 4.** Asked whether the door
+  client's 3 fixed limits become console settings, the owner answered:
+  *"These should be configurable, it should not be a question. If number
+  than configurable, but we can set a bare minimum that makes sense for
+  anything that would be unsafe. For instance things like a call that
+  could break the system calling every second is usually a no-no. But
+  these bottoms or maxes need to be documented"*. The principle reaches
+  past this ask: a number in the code is a setting, and that is not asked
+  again. A floor or a cap is allowed where a value would be unsafe, and
+  each one is documented.
+- **`renames-a-guest-share-stops-working`, ask 3: *"Yes"*.** The ask: a
+  person can approve an agent or an integration to call a list of ops;
+  should that list follow a rename as share links do? The recommendation
+  agreed to: yes when only the name changed; if the renamed op also does
+  more, the approval stops and the person is asked again.
+- **`function-egress-wildcard-hosts-in-the`.** Ask 1, *"a bare * should
+  also be allowed"*: against the recommendation, a function may list `*`
+  for any host, beside `*.example.com`. Ask 2, *"Agreed. Document"*:
+  `*.example.com` matches subdomains at any depth and not `example.com`
+  itself. Ask 3, *"Yes"*: a secret may be bound to a wildcard host. Ask
+  4, *"Yes it should allow wild cards."*: against the recommendation,
+  `ORDO_EGRESS_PRIVATE_HOSTS` takes wildcards. The comment: *"Do not get
+  in the way of ease of use. We do not force security standards only give
+  strong defaults and functionality for best practice is the motto."*
+  Leaving the `egress` line out still allows nothing: that is the strong
+  default, and widening it is the app developer's choice.
+- **`function-egress-log-every-blocked-outbound`, ask 1.** *"no. when
+  something is blocked it should  be logged. Possibly a toggle for this,
+  but should be on by default. We should consider collapsing in the log n
+  repeated attempts become one log with a start and end with some space
+  in between."* Only blocked calls are logged. A setting turns it off; it
+  is on by default. Claude's reading of the last sentence, to confirm:
+  repeated blocked attempts at 1 host become 1 entry with a count, the
+  first time and the last time, and a new entry starts after a quiet gap.

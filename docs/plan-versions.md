@@ -623,18 +623,20 @@ tenant on X was pinned to the active version's shape.
   agent or an integration. The same `follow` now rewrites every live
   grant, and the op list of a delegation's request row with it.
   - A token the agent already holds is read at the door through the same
-    `translate`, from the versions the node serves
-    (`grant_names::restater`).
+    `translate` (`grant_names::restater`). A version the node has not
+    read is loaded from the stored versions before the door decides
+    (`grant_names::load_map`), so every replica answers alike, also after
+    a restart. A pruned version is refused as `versions_disagree`.
   - Only the name changes. The pin keeps its consented hash and reach, so
     the renamed op is compared as at a redeploy. More fields, rows or
     entities end the approval until the person approves again, and a
     revert does not bring it back.
   - A redeemed token carries the pins the registry recorded at the yes,
     never pins read again from the deployment.
-  - Not carried: a token minted under a version this node has not mapped
-    since it started; the op list of a request not yet approved.
-  - Tests: `approval_renames.rs` (3), `stored_plans.rs` (approvals counted
-    beside shares).
+  - Not carried: the op list of a request not yet approved.
+  - Tests: `approval_renames.rs` (4), `stored_plans.rs` (approvals counted
+    beside shares), `delegation_consent.rs`
+    (`ordo_consent_an_op_widened_before_the_redeem_is_not_carried_in`).
 - **Other stored names a rename can break** (traced 2026-12-22, not fixed):
   - Unaccepted share tickets: the payload's `ops` and row entities
     (`share_ops.rs`, `std.space.share`). Accept re-validates and refuses

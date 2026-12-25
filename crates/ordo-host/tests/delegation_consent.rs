@@ -55,6 +55,8 @@ struct H {
     events: Arc<ordo_secevent::Recorder>,
     delegations: Arc<PgDelegationRegistry>,
     engine: Arc<AccessEngine>,
+    /// The engine the ceremony reads, swapped by a redeploy.
+    serving: Arc<std::sync::Mutex<Arc<AccessEngine>>>,
     fixture: Arc<Fixture>,
     pg: Pg,
 }
@@ -141,13 +143,15 @@ async fn harness_with(
         Arc::new(move || c.load(Ordering::SeqCst))
     };
     let events = Arc::new(ordo_secevent::Recorder::default());
+    // What the ceremony reads as the deployment: a redeploy swaps it.
+    let serving = Arc::new(std::sync::Mutex::new(engine.clone()));
     let ceremony = Arc::new(Ceremony {
         pool: pool.clone(),
         delegations: delegations.clone(),
         grants: grants.clone(),
         engine: {
-            let e = engine.clone();
-            Arc::new(move || e.clone())
+            let e = serving.clone();
+            Arc::new(move || e.lock().unwrap().clone())
         },
         spaces: spaces.clone(),
         stream: Some(events.clone()),
@@ -211,6 +215,7 @@ async fn harness_with(
         events,
         delegations,
         engine,
+        serving,
         fixture: f,
         pg,
     }
@@ -1009,4 +1014,62 @@ async fn ordo_consent_a_new_approval_replaces_the_old_one() {
         .unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].id.0, r["delegation"].as_str().unwrap());
+}
+
+/// **An op that grows between the yes and the redeem is not carried into
+/// the token as consented** (reported fix, 2026-12-24). Maya approves
+/// `pendingExpenses`; before the agent redeems, a redeploy makes it read
+/// `note` too. The token carries the pin Maya approved, from the grant
+/// registry, so the door refuses the widened op until she approves again.
+///
+/// A regression looks like the redeemed token pinning the widened op
+/// (read again from the deployment at redeem), and the door allowing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ordo_consent_an_op_widened_before_the_redeem_is_not_carried_in() {
+    let h = harness("ordo_consent_widened_redeem").await;
+    let (request, binder) = ask(&h, &["pendingExpenses"], None).await;
+    let (st, b) = approve(&h, MAYA, true, &request).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+
+    // The redeploy: `pendingExpenses` now also reads `note`.
+    let wider = SOURCE.replace(
+        "[id, rev, amount, title, added, submitter: submitter.displayName]",
+        "[id, rev, amount, title, note, added, submitter: submitter.displayName]",
+    );
+    assert_ne!(wider, SOURCE, "the op is widened");
+    let f = Fixture::from_source(&wider, SEED).expect("the wider program compiles");
+    let widened = Arc::new(
+        ordo_host::deployment_engine_delegating(&f, &h.pg, &DelegablePolicy::closed())
+            .expect("engine"),
+    );
+    *h.serving.lock().unwrap() = widened.clone();
+
+    let (st, b) = redeem(&h, &request, &binder).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let token = b["token"].as_str().expect("a token");
+    let claims = ordo_identity::verify(&TokenKey::from_secret(SECRET), token, IStamp(h.now()))
+        .expect("verifies");
+    let pinned = &claims.capability.as_ref().expect("a grant").pins()["pendingExpenses"];
+    let consented = &h.engine.deployed()["pendingExpenses"];
+    assert_eq!(
+        (&pinned.manifest_hash, &pinned.entities),
+        (&consented.manifest_hash, &consented.entities),
+        "the pin Maya approved, not the widened one"
+    );
+    let d = widened.check(
+        &claims,
+        &ISpace(DEFAULT_SPACE.into()),
+        "pendingExpenses",
+        IStamp(h.now()),
+    );
+    assert!(
+        matches!(
+            d,
+            ordo_identity::Decision::Deny {
+                reason: ordo_identity::DenyReason::ManifestChanged,
+                ..
+            }
+        ),
+        "{d:?}"
+    );
 }

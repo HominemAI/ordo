@@ -426,6 +426,126 @@ async fn a_rename_that_also_widens_the_op_ends_the_approval_until_consent_again(
     assert!(calls(&e, &token(again), "std.workstreams.get").is_allow());
 }
 
+/// A node serving `source` alone, the tenant on its version: one that
+/// never served the version before, as after a restart or on another
+/// replica.
+fn node(source: &str, version: &str) -> Arc<AccessEngine> {
+    let f = Fixture::from_source(source, "").expect("compiles");
+    let served = Served {
+        active: Some(version.into()),
+        others: vec![],
+    };
+    let seat = vec![
+        Some(SPACE.into()),
+        Some("mem_ada".into()),
+        Some("owner".into()),
+        Some("active".into()),
+        Some("p_ada".into()),
+        Some("principal".into()),
+    ];
+    let e = ordo_host::engine_from_directory_served(
+        &f,
+        &served,
+        &[seat],
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &ordo_host::delegable::DelegablePolicy::closed(),
+        &ordo_host::access_template::AccessTemplate::none(),
+    )
+    .expect("engine");
+    let v = version.to_string();
+    e.set_tenant_versions(Arc::new(move |_: &SpaceId| Some(v.clone())));
+    Arc::new(e)
+}
+
+/// The door of a node over `engine`, reading stored versions from `pool`.
+fn door(engine: Arc<AccessEngine>, pool: &Pool) -> ordo_host::IdentityAccess {
+    ordo_host::IdentityAccess::sharing(
+        engine,
+        ordo_identity::TokenKey::from_secret(b"approval-renames"),
+        Box::new(|| 2),
+        Arc::new(ordo_host::metrics::Metrics::new()),
+    )
+    .with_names(pool.clone())
+}
+
+/// **A token minted before a rename calls after a restart, and on a second
+/// replica, and not only on the node that saw the move.** Each node here
+/// never served 2.0.0, and the node's maps are forgotten between them as a
+/// restart forgets them. The door reads the renames from the stored
+/// versions when the token names one it has not read. Once 2.0.0 is no
+/// longer stored, the token is refused as `versions_disagree`, naming the
+/// fix (approve again).
+///
+/// A regression looks like the call allowed only where the node served
+/// both versions, or a pruned version answered as anything but the typed
+/// refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_from_before_the_rename_calls_after_a_restart_and_on_2_replicas() {
+    use ordo_api::{AccessChecker, AccessDecision, TokenGate};
+    // Versions of their own, so no other test here reads this map.
+    let (x, y) = (
+        work("2.0.0", "projects", ""),
+        work("2.1.0", "workstreams", ""),
+    );
+    let (_pg, pool) = empty("ordo_approval_renames_restart").await;
+    store(&pool, &x).await;
+    store(&pool, &y).await;
+
+    // The integration's token, minted while the tenant was on 2.0.0.
+    let old = node(&x, "2.0.0");
+    let g = old
+        .grant_for(
+            GrantId("gr_sync".into()),
+            &SpaceId(SPACE.into()),
+            BTreeSet::from(["std.projects.get".to_string()]),
+            Timestamp(ENDS),
+        )
+        .expect("deployed");
+    let token = ordo_identity::token::mint(
+        &ordo_identity::TokenKey::from_secret(b"approval-renames"),
+        &ordo_identity::TokenSpec {
+            principal: PrincipalId(AGENT.into()),
+            expires: Timestamp(ENDS),
+            client: None,
+            user_presence_at: None,
+            capability: Some(g),
+            delegation: None,
+            session: None,
+        },
+    );
+    let op = "std.workstreams.get";
+    let allowed = |d: AccessDecision| matches!(d, AccessDecision::Allow { .. });
+
+    for replica in ["after a restart", "a second replica"] {
+        ordo_host::grant_names::forget_maps();
+        let a = door(node(&y, "2.1.0"), &pool);
+        assert!(
+            !allowed(a.check(&token, SPACE, op)),
+            "{replica}: nothing read yet"
+        );
+        assert_eq!(a.token_gate(&token, op).await, TokenGate::Pass, "{replica}");
+        assert!(allowed(a.check(&token, SPACE, op)), "{replica}");
+    }
+
+    // 2.0.0 pruned: no map can be read, and the refusal is the typed one.
+    pool.rows(
+        "DELETE FROM \"$builds\" WHERE version = '2.0.0'; \
+         DELETE FROM \"$artifacts\" WHERE version = '2.0.0'",
+    )
+    .await
+    .expect("pruned");
+    ordo_host::grant_names::forget_maps();
+    let c = door(node(&y, "2.1.0"), &pool);
+    assert_eq!(c.token_gate(&token, op).await, TokenGate::Pass);
+    assert!(!allowed(c.check(&token, SPACE, op)));
+    let said = c
+        .versions_disagree(&token, SPACE, op)
+        .expect("versions_disagree");
+    assert!(said.contains("approve it again"), "{said}");
+}
+
 /// **A full pool during the follow is busy** (AGENTS.md rule 9): the
 /// approvals are read through the pool, and a busy one keeps its class, so
 /// the caller is told to retry rather than shown a broken registry.
@@ -447,5 +567,30 @@ async fn a_full_pool_during_the_follow_is_busy() {
         .await
         .expect_err("no connection to read the approvals on");
     assert!(e.is_busy(), "{e}");
+
+    // The door reading a token's renames on the same pool: told to retry.
+    let g = node(&work("3.0.0", "projects", ""), "3.0.0")
+        .grant_for(
+            GrantId("gr_busy".into()),
+            &SpaceId(SPACE.into()),
+            BTreeSet::from(["std.projects.get".to_string()]),
+            Timestamp(ENDS),
+        )
+        .expect("deployed");
+    let token = ordo_identity::token::mint(
+        &ordo_identity::TokenKey::from_secret(b"approval-renames"),
+        &ordo_identity::TokenSpec {
+            principal: PrincipalId(AGENT.into()),
+            expires: Timestamp(ENDS),
+            client: None,
+            user_presence_at: None,
+            capability: Some(g),
+            delegation: None,
+            session: None,
+        },
+    );
+    let d = door(node(&work("3.1.0", "workstreams", ""), "3.1.0"), &pool);
+    let gate = ordo_api::AccessChecker::token_gate(&d, &token, "std.workstreams.get").await;
+    assert_eq!(gate, ordo_api::TokenGate::Busy);
     drop(held);
 }

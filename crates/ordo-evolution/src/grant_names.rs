@@ -31,8 +31,11 @@
 //!
 //! A token already in a caller's hands (an agent's, or a guest's window)
 //! carries the names it was minted with. The door reads it through the
-//! same [`translate`], from the versions the node serves ([`restater`],
-//! `ordo_identity::AccessEngine::restated`).
+//! same [`translate`] ([`restater`], `ordo_identity::AccessEngine::restated`).
+//! The map comes from the versions the node serves, or, for a version it
+//! has not read, from the stored versions ([`load_map`]), which the door
+//! reads before it decides. So a token reads the same on every replica and
+//! after a restart.
 //!
 //! A revert is the same call the other way: the map between the two
 //! versions is read backward ([`ordo_schema::prev::NameMap::between`]), so
@@ -48,9 +51,9 @@
 //! consents again. A narrowing applies, as at any redeploy.
 //!
 //! Not carried: a split, a merge, a move or a cast (not a rename); a grant
-//! whose version is not stored here; a token minted under a version this
-//! node has not mapped since it started; and the op list of a delegation
-//! request not yet approved, which names no version.
+//! or a token whose version is no longer stored (pruned), refused as
+//! `versions_disagree`, which names the fix; and the op list of a
+//! delegation request not yet approved, which names no version.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -109,11 +112,22 @@ fn maps() -> &'static Maps {
     MAPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The renames between two stored versions, read from their sources.
-pub async fn map_between(control: &Pool, from: &str, to: &str) -> Option<Arc<NameMap>> {
+/// **The renames between two stored versions, read from their sources**
+/// in the control database's version registry, the same record a revert
+/// reads to go back. Every node can read it, so the answer does not depend
+/// on what a node served since it started. Remembered once read. `None` is
+/// a version no longer stored (pruned) or one that does not compile here:
+/// a grant pinned under it cannot be restated and is refused as before. A
+/// store that did not answer keeps its class (busy or broken) and is not
+/// remembered, so the next call asks again.
+pub async fn load_map(
+    control: &Pool,
+    from: &str,
+    to: &str,
+) -> Result<Option<Arc<NameMap>>, ordo_fault::StoreFault> {
     let key = (from.to_string(), to.to_string());
     if let Some(m) = maps().lock().ok().and_then(|m| m.get(&key).cloned()) {
-        return m;
+        return Ok(m);
     }
     let schema = |source: String| {
         ordo_conformance::Fixture::from_source(&source, "")
@@ -121,18 +135,33 @@ pub async fn map_between(control: &Pool, from: &str, to: &str) -> Option<Arc<Nam
             .map(|f| f.schema)
     };
     let v = crate::versions::Versions::on(control);
-    let read = match (v.get(from).await, v.get(to).await) {
-        (Ok(Some(a)), Ok(Some(b))) => match (schema(a.source), schema(b.source)) {
+    let read = match (
+        v.get(from).await.map_err(ordo_fault::StoreFault::from)?,
+        v.get(to).await.map_err(ordo_fault::StoreFault::from)?,
+    ) {
+        (Some(a), Some(b)) => match (schema(a.source), schema(b.source)) {
             (Some(x), Some(y)) => Some(Arc::new(NameMap::between(&x, &y))),
             _ => None,
         },
-        // A store that did not answer is not remembered: the next call asks
-        // again.
-        (Err(_), _) | (_, Err(_)) => return None,
         _ => None,
     };
     remember(key, read.clone());
-    read
+    Ok(read)
+}
+
+/// [`load_map`], for a caller that treats a store that did not answer as
+/// no map.
+pub async fn map_between(control: &Pool, from: &str, to: &str) -> Option<Arc<NameMap>> {
+    load_map(control, from, to).await.ok().flatten()
+}
+
+/// Forget every map this node read, as a restart does. For tests that
+/// stand up a fresh node in the same process.
+#[doc(hidden)]
+pub fn forget_maps() {
+    if let Ok(mut m) = maps().lock() {
+        m.clear();
+    }
 }
 
 fn remember(key: (String, String), map: Option<Arc<NameMap>>) {
@@ -267,7 +296,7 @@ pub async fn follow(
         let Some(from) = pin.version.as_deref().filter(|v| v != to) else {
             continue;
         };
-        let Some(map) = map_between(control, from, to).await else {
+        let Some(map) = load_map(control, from, to).await? else {
             continue;
         };
         if map.is_empty() {

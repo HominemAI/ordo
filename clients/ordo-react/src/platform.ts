@@ -319,6 +319,20 @@ export interface PlatformRows {
     readonly joined: string | null;
     readonly groups: readonly string[];
   };
+  /**
+   * Let this space in to a space at another Ordo deployment, as the signed-in
+   * owner of this one: `peer` is the `peer` block's name, `space` the id of
+   * the space there (from its `std.person.tenants`), `on` turns the row on or
+   * off. The other deployment's own refusal comes back as the refusal.
+   */
+  readonly 'std.peer.setGrantee': {
+    readonly grantee: string;
+    readonly from: string;
+    readonly on: boolean;
+    readonly by: string;
+    readonly at: number;
+    readonly outcome: string;
+  };
   /** Read what an agent's delegation request would let it do: the disclosure to show. */
   readonly 'std.delegation.review': {
     readonly request: string;
@@ -586,6 +600,16 @@ export const PLATFORM_OPS: { readonly [N in PlatformOpName]: OpDescriptor } = {
     'joined',
     'groups',
   ]),
+  'std.peer.setGrantee': platformOp(
+    'std.peer.setGrantee',
+    'write',
+    [
+      ['peer', TEXT, true],
+      ['space', TEXT, true],
+      ['on', 'bool', true],
+    ],
+    ['grantee', 'from', 'on', 'by', 'at', 'outcome'],
+  ),
   'std.delegation.review': platformOp('std.delegation.review', 'read', [['request', TEXT, true]], [
     'request',
     'tenant',

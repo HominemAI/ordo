@@ -95,6 +95,7 @@ use serde_json::{json, Value};
 
 use crate::schema_apply::{self as sa, Program, SchemaState};
 use crate::versions::{self, Versions};
+use ordo_fault::Faulty;
 
 /// `std.deployment.apply` — apply a program to this deployment.
 ///
@@ -601,7 +602,7 @@ async fn sequence(
     // its changes against the serving version shown.
     let grants = crate::grantee_grants::plan(pool, &program.schema, &program.doc)
         .await
-        .map_err(ApplyRefused::Internal)?;
+        .map_err(ApplyRefused::from)?;
     if !grants.refusals.is_empty() {
         return Err(ApplyRefused::Grant(grants.refusal_lines()));
     }
@@ -646,7 +647,7 @@ async fn sequence(
                 SchemaState::Empty => {
                     let c = sa::create_schema(pool, program, actor, op)
                         .await
-                        .map_err(ApplyRefused::Internal)?;
+                        .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?;
                     SchemaOutcome::Created {
                         tables: c.tables,
                         migration: c.migration,
@@ -697,7 +698,7 @@ async fn sequence(
                     } else {
                         sa::apply_safe(pool, program, actor, op, Some(external.clone()))
                             .await
-                            .map_err(ApplyRefused::Internal)?
+                            .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?
                     };
                     match safe {
                         sa::SafeApply::Applied {
@@ -737,7 +738,7 @@ async fn sequence(
                     ));
                 }
             }
-            Err(e) => return Err(ApplyRefused::Internal(e)),
+            Err(e) => return Err(ApplyRefused::from_fault(e.fault_class(), e)),
         }
     }
 
@@ -807,7 +808,7 @@ async fn sequence(
     let fleet = if behind.is_empty() && activate {
         sa::apply_everywhere_except_default(pools, pool, program, actor, op, lock)
             .await
-            .map_err(ApplyRefused::Internal)?
+            .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?
     } else {
         sa::Forwarded::default()
     };
@@ -1178,33 +1179,44 @@ pub async fn activate_reverting(
     let out = async {
         let own_back = crate::dual_writes::OwnBack::before(pool, version, ctx)
             .await
-            .map_err(|e| ApplyRefused::Internal(format!("nothing was rolled back: {e}")))?;
+            .map_err(|e| {
+                ApplyRefused::from_fault(e.fault_class(), format!("nothing was rolled back: {e}"))
+            })?;
         let a = activate_locked(pool, version, actor).await?;
         let soaks = crate::rollouts::roll_back_soaks(pool, pools, spaces, version, actor)
             .await
             .map_err(|e| {
-                ApplyRefused::Internal(format!(
-                    "{version} is active, and a tenant soaking on a move from it was not put \
+                ApplyRefused::from_fault(
+                    e.fault_class(),
+                    format!(
+                        "{version} is active, and a tenant soaking on a move from it was not put \
                      back: {e}. `ordo evolve --tenant <id> --revert` puts one back"
-                ))
+                    ),
+                )
             })?;
         let pins = crate::every_tenant::rollout_pins_back(pool, version, actor)
             .await
             .map_err(|e| {
-                ApplyRefused::Internal(format!(
-                    "{version} is active, and a tenant an aborted rollout pinned was not \
+                ApplyRefused::from_fault(
+                    e.fault_class(),
+                    format!(
+                        "{version} is active, and a tenant an aborted rollout pinned was not \
                      moved back: {e}. `ordo rollback --version {version} --dry-run` lists \
                      them; `ordo versions pin <tenant> {version}` moves one"
-                ))
+                    ),
+                )
             })?;
         // The activation, or the pins back after an aborted rollout, moved
         // the own space: the last walk over its rows.
         if let (Some(own), Some(ctx)) = (own_back, ctx) {
             own.after(pool, ctx).await.map_err(|e| {
-                ApplyRefused::Internal(format!(
-                    "{version} is active, and the deployment's own space was not put back \
+                ApplyRefused::from_fault(
+                    e.fault_class(),
+                    format!(
+                        "{version} is active, and the deployment's own space was not put back \
                      whole: {e}"
-                ))
+                    ),
+                )
             })?;
         }
         Ok((
@@ -1263,7 +1275,7 @@ async fn restore_kept_indexes(pool: &Pool, version: &str) -> Result<(), ApplyRef
     sa::trade_kept(pool, pool, version)
         .await
         .map(|_| ())
-        .map_err(ApplyRefused::Internal)
+        .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))
 }
 
 /// The load gate an activation passes ([`sa::holds`]), as this door
@@ -1512,6 +1524,10 @@ pub struct Preview {
     pub notes: Vec<String>,
     pub would: Would,
     pub changes: Vec<PreviewChange>,
+    /// The ops and routines the program removes, adds and renames against
+    /// the serving version, with the live guest shares naming each removed
+    /// op ([`crate::op_changes`]). Never a refusal.
+    pub ops: crate::op_changes::OpChanges,
     /// `ORDO_APPLY_SAFE_CHANGES`, as this node reads it.
     pub safe_changes: bool,
 }
@@ -1544,7 +1560,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
         .is_some();
     let plan = sa::plan_with(pool, &program, &sa::Choices::default(), None)
         .await
-        .map_err(ApplyRefused::Internal)?;
+        .map_err(|e| ApplyRefused::from_fault(e.fault_class(), e))?;
     let changes = plan
         .assessed
         .iter()
@@ -1556,10 +1572,21 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
         })
         .collect();
     let safe_changes = sa::safe_changes_enabled();
+    let mut ops = crate::op_changes::OpChanges::between(
+        plan.prior_doc.as_ref(),
+        plan.prior.as_ref(),
+        &program.doc,
+        &program.schema,
+    );
+    if let Err(e) = ops.count_shares(pool, ordo_exec::clock::now_secs()).await {
+        notes.push(format!(
+            "the shares naming a removed op were not counted: {e}"
+        ));
+    }
     notes.extend(plan.external.display_notes());
     let grants = crate::grantee_grants::plan(pool, &program.schema, &program.doc)
         .await
-        .map_err(ApplyRefused::Internal)?;
+        .map_err(ApplyRefused::from)?;
     notes.extend(grants.notes.iter().cloned());
     let would = if !broken.is_empty() {
         Would::Refuse(ApplyRefused::Broken { ops: broken })
@@ -1588,6 +1615,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
         notes,
         would,
         changes,
+        ops,
         safe_changes,
     })
 }
@@ -1621,6 +1649,7 @@ impl Preview {
                 "class": c.class,
                 "refused": c.refused,
             })).collect::<Vec<_>>(),
+            "ops": self.ops.to_json(),
         })
     }
 }

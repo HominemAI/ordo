@@ -121,6 +121,21 @@ pub fn specs() -> Vec<OpSpec> {
             ],
         ),
         spec(
+            SET_GRANTEE,
+            OpKind::Write,
+            vec![
+                text("peer", 63),
+                text("space", ordo_identity::principal::MAX_SPACE_LEN as u32),
+                ParamSpec {
+                    name: "on".to_string(),
+                    ty: ParamTy::Bool,
+                    required: true,
+                    bounds: None,
+                },
+            ],
+            &["grantee", "from", "on", "by", "at", "outcome"],
+        ),
+        spec(
             KEY_STATUS,
             OpKind::Read,
             vec![],
@@ -148,6 +163,9 @@ pub struct PeerOps {
     pub home: String,
     pub door: OnceLock<Arc<crate::peer_door::PeerDoor>>,
     pub client: OnceLock<Arc<PeerClient>>,
+    /// The reads over the client, which also make the call a person's
+    /// `std.peer.setGrantee` is (`crate::peer_reads`).
+    pub reads: OnceLock<Arc<crate::peer_reads::DoorReads>>,
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -158,6 +176,7 @@ impl PeerOps {
             home: home.to_string(),
             door: OnceLock::new(),
             client: OnceLock::new(),
+            reads: OnceLock::new(),
             now,
         })
     }
@@ -180,6 +199,13 @@ impl PeerOps {
             REGISTER_KEY => self.register_key(bound).await?,
             ROTATE_KEY => self.rotate_key(bound).await?,
             KEY_STATUS => self.key_status().await?,
+            // Runs in the space the person is in, so dispatch takes it
+            // before this home-space check.
+            SET_GRANTEE => {
+                return Err(ExecError::internal(
+                    "`std.peer.setGrantee` runs in the space the person is in",
+                ))
+            }
             _ => {
                 let grantee = crate::peer_door::grantee_of(caller).ok_or_else(|| {
                     ExecError::new(
@@ -281,6 +307,9 @@ impl PeerOps {
                 "provider": g.provider,
                 "asItself": g.as_itself,
                 "ops": g.ops,
+                // The ops that came with `as itself`, named or not
+                // (owner, 2026-12-24, ask 13).
+                "comesWithAsItself": g.comes_with_as_itself(),
             })).collect::<Vec<_>>(),
             "ops": ops,
         }))

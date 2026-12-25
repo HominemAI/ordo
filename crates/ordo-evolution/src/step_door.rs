@@ -370,6 +370,8 @@ mod tests {
             status: 403,
             code: "access_denied".into(),
             message: "not an admin".into(),
+            setting: None,
+            retry: None,
         });
         assert!(!e.retryable());
         assert_eq!(
@@ -386,6 +388,8 @@ mod tests {
             retry_after: Some(Duration::from_secs(3)),
             code: "server_busy".into(),
             message: "busy".into(),
+            setting: None,
+            retry: None,
         });
         assert!(e.retryable());
         assert_eq!(

@@ -128,6 +128,17 @@ impl Fixture {
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         self.resolve_blind(&mut q, &[])?;
+        // `each -> peer <name> at <field>`: the row's field is the tenant
+        // its reads of that peer are made in (owner, 2026-12-22, ask 9).
+        let at = ordo_plan::each::row_spaces(routine, &outputs)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        // A read of a peer through its door is asked of the granter here,
+        // as a guard's read inside a write is (`WriteDb::serve_peers`).
+        // Before the run's own limit is set: that limit is this
+        // deployment's, and is not sent to the granter as a `take`.
+        // A tenant a row named that refused the call is answered here, not
+        // failed: its rows are skipped below (owner, 2026-12-24).
+        let refused = db.serve_peers_at(&mut q, &self.plan_space(), &at)?;
         // One more than the limit, so the run can tell "exactly the limit"
         // from "more matched".
         let fetch = each_max.saturating_add(1) as i64;
@@ -147,6 +158,63 @@ impl Fixture {
         self.open_host_values(&mut cells, &plan)?;
         let more = cells.len() > each_max;
         cells.truncate(each_max);
+        // A row that names no tenant at a peer it reads per row is skipped:
+        // it never falls back to the peer's default space.
+        let named: Vec<usize> = at
+            .iter()
+            .map(|a| {
+                outputs
+                    .iter()
+                    .position(|(n, _)| *n == a.output)
+                    .expect("row_spaces names outputs only")
+            })
+            .collect();
+        let before = cells.len();
+        cells.retain(|row| {
+            named
+                .iter()
+                .all(|&i| row.get(i).is_some_and(|v| v.is_some()))
+        });
+        let skipped = before - cells.len();
+        // A row naming a tenant that refused the call is skipped the same
+        // way, and counted by peer: its rows, its tenants, and the granter's
+        // fix (the first tenant's; each names its own the same way).
+        let mut refusals: Vec<(String, u64, std::collections::BTreeSet<String>, String)> =
+            Vec::new();
+        if !refused.is_empty() {
+            let at_output: Vec<(usize, &ordo_plan::each::RefusedTenant)> = refused
+                .iter()
+                .map(|r| {
+                    let i = outputs
+                        .iter()
+                        .position(|(n, _)| *n == r.output)
+                        .expect("a refused tenant names an output of the row");
+                    (i, r)
+                })
+                .collect();
+            cells.retain(|row| {
+                let Some(r) = at_output
+                    .iter()
+                    .find(|(i, r)| row.get(*i).and_then(|v| v.as_deref()) == Some(&r.tenant))
+                    .map(|(_, r)| r)
+                else {
+                    return true;
+                };
+                match refusals.iter_mut().find(|(p, ..)| *p == r.peer) {
+                    Some((_, n, tenants, _)) => {
+                        *n += 1;
+                        tenants.insert(r.tenant.clone());
+                    }
+                    None => refusals.push((
+                        r.peer.clone(),
+                        1,
+                        std::collections::BTreeSet::from([r.tenant.clone()]),
+                        r.why.clone(),
+                    )),
+                }
+                false
+            });
+        }
 
         let names: Vec<String> = outputs.iter().map(|(n, _)| n.clone()).collect();
         let scope = ordo_schema::routine::row_scope(pl, &names);
@@ -186,12 +254,24 @@ impl Fixture {
             log.close_batch();
         }
         out?;
-        Ok(json!({
+        let mut out = json!({
             "routine": routine.name.name,
             "rows": cells.len(),
             "more": more,
             "writes": writes,
-        }))
+        });
+        if !at.is_empty() {
+            out["skipped"] = json!(skipped);
+            out["refused"] = Value::Array(
+                refusals
+                    .into_iter()
+                    .map(|(peer, rows, tenants, why)| {
+                        json!({ "peer": peer, "rows": rows, "tenants": tenants.len(), "why": why })
+                    })
+                    .collect(),
+            );
+        }
+        Ok(out)
     }
 
     /// One row's writes. `None` when the bound left none of them.

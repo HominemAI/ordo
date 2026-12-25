@@ -63,10 +63,13 @@ export default defineConfig({
     // `shares`: the Shares and security screen (step 9), after `people`, so two specs
     // never hold the one door link at once. It links the stack's door afresh with its own passkey.
     { name: 'shares', testMatch: /shares\.spec\.ts/, dependencies: ['people'], use: { ...devices['Desktop Chrome'] } },
+    // `grantees`: the Grantees screen (federation I8), after `shares`, so two
+    // specs never hold the one door link at once. It links the door afresh.
+    { name: 'grantees', testMatch: /grantees\.spec\.ts/, dependencies: ['shares'], use: { ...devices['Desktop Chrome'] } },
     // `windows`: the Maintenance windows screen and the Deploys screen's
-    // revoke (versions 2b), after `shares`, so two specs never hold the one
+    // revoke (versions 2b), after `grantees`, so two specs never hold the one
     // door link at once. It links the stack's door afresh.
-    { name: 'windows', testMatch: /windows\.spec\.ts/, dependencies: ['shares'], use: { ...devices['Desktop Chrome'] } },
+    { name: 'windows', testMatch: /windows\.spec\.ts/, dependencies: ['grantees'], use: { ...devices['Desktop Chrome'] } },
     // `versions`: the Rollouts, Moves and Tenant builds screens (versions
     // increments 7, 10, 11a and 16), after `windows`, against the versions
     // door.spec stored. It links the stack's door afresh.

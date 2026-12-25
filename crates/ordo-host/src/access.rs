@@ -1158,12 +1158,28 @@ impl AccessChecker for IdentityAccess {
 
     /// Another deployment's call refused by name: the grantee, the op, and
     /// the grant line or setting that would allow it (step G3).
-    fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<String> {
+    fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<ordo_api::PeerRefused> {
         if !ordo_identity::peer_token::is_peer_shape(token) {
             return None;
         }
+        let denied = |why: String| ordo_api::PeerRefused {
+            code: ordo_api::ErrorCode::AccessDenied,
+            why,
+        };
         match self.peer_decision(token, space, op) {
-            peer_door::PeerDecision::Refused { why, .. } => why,
+            // The tenant named has not let the calling space in: its own
+            // class, so a routine reading a tenant per row can skip that
+            // row (owner, 2026-12-24). Every other refusal is of the call
+            // as written.
+            peer_door::PeerDecision::Refused {
+                decision: ordo_secevent::RecordedDecision::GranteeNotLetIn,
+                why,
+                ..
+            } => why.map(|why| ordo_api::PeerRefused {
+                code: ordo_api::ErrorCode::TenantNotLetIn,
+                why,
+            }),
+            peer_door::PeerDecision::Refused { why, .. } => why.map(denied),
             // The person may call the op, and it asks for a reauth, which a
             // call made for a person never carries (High, or
             // ORDO_STEP_UP_REQUIRED_OPS). Named, since the engine reaches
@@ -1186,13 +1202,13 @@ impl AccessChecker for IdentityAccess {
                     Decision::Deny {
                         reason: DenyReason::StepUpRequired | DenyReason::StepUpStale { .. },
                         ..
-                    } => Some(format!(
+                    } => Some(denied(format!(
                         "grantee `{grantee}`, op `{op}`: this deployment asks the person to \
                          reauth for this op, and a call made for a person carries no reauth. \
                          Fix: the person does it at this deployment, signed in; or the \
                          deployment owner lowers ORDO_SECURITY_LEVEL from high, or removes \
                          the op from ORDO_STEP_UP_REQUIRED_OPS"
-                    )),
+                    ))),
                     _ => None,
                 }
             }

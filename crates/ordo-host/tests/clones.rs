@@ -51,7 +51,7 @@ use ordo_host::apply_op;
 use ordo_host::clones::{self, CloneAccess, CloneInRequest, CloneOps, CloneRefusal};
 use ordo_host::environments::{Door, Environments};
 use ordo_host::grants::PgGrantRegistry;
-use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
+use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps};
 use ordo_host::provision::{self, FoundingOwner};
 use ordo_host::tenants;
@@ -360,7 +360,7 @@ async fn serve(
     );
     let id_keys = Arc::new(IdentityKeys::new(
         IdentitySettings {
-            url: ServiceUrl::parse(&issuer.url, false).unwrap(),
+            url: ordo_host::identity_keys::service_url(&issuer.url, false).unwrap(),
             issuer: ISS.into(),
             audience: deployment_token::audience(handle),
         },

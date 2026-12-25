@@ -138,6 +138,35 @@ pub const DOOR_TIMEOUT_FLAG: &str = "--door-timeout-secs";
 /// The environment form of [`DOOR_TIMEOUT_FLAG`].
 pub const DOOR_TIMEOUT_ENV: &str = "ORDO_DOOR_TIMEOUT_SECS";
 
+/// The flag that sets the most bytes one door answer may carry.
+pub const DOOR_MAX_ANSWER_FLAG: &str = "--door-max-answer-bytes";
+/// The environment form of [`DOOR_MAX_ANSWER_FLAG`].
+pub const DOOR_MAX_ANSWER_ENV: &str = "ORDO_DOOR_MAX_ANSWER_BYTES";
+/// 4 MiB, 64 KiB to 1 GiB. Below 64 KiB a program or a list no longer
+/// fits; above 1 GiB the cap no longer protects this process's memory.
+pub const DOOR_MAX_ANSWER_BYTES: (u64, u64, u64) = (4 * 1024 * 1024, 64 * 1024, 1 << 30);
+
+/// The most bytes one door answer may carry: the flag, then the
+/// environment, else the default.
+fn door_max_answer_from(flag: Option<&str>, env: Option<String>) -> Result<usize, String> {
+    let (default, min, max) = DOOR_MAX_ANSWER_BYTES;
+    let (raw, from) = match flag {
+        Some(v) => (v.to_string(), DOOR_MAX_ANSWER_FLAG),
+        None => match env.filter(|v| !v.trim().is_empty()) {
+            Some(v) => (v, DOOR_MAX_ANSWER_ENV),
+            None => return Ok(default as usize),
+        },
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n as usize),
+        _ => Err(format!(
+            "{from} `{raw}` is not a whole number of bytes from {min} to {max}; set \
+             {DOOR_MAX_ANSWER_FLAG} or {DOOR_MAX_ANSWER_ENV} to one, or leave both unset \
+             for {default}"
+        )),
+    }
+}
+
 /// The bound on each door call: the flag, then the environment, else none.
 fn door_timeout_from(flag: Option<&str>, env: Option<String>) -> Result<Option<Duration>, String> {
     let (raw, from) = match flag {
@@ -167,6 +196,8 @@ pub struct Host {
     pub url: DoorUrl,
     /// [`DOOR_TIMEOUT_FLAG`]; `None` is no bound.
     pub timeout: Option<Duration>,
+    /// [`DOOR_MAX_ANSWER_FLAG`], in bytes.
+    pub max_answer: usize,
 }
 
 impl Host {
@@ -187,7 +218,11 @@ impl Host {
                  alone, as the op path is the client's"
             ));
         }
-        Ok(Host { url, timeout: None })
+        Ok(Host {
+            url,
+            timeout: None,
+            max_answer: DOOR_MAX_ANSWER_BYTES.0 as usize,
+        })
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -196,7 +231,7 @@ impl Host {
 
     /// The one door client, to this host.
     pub fn client(&self) -> DoorClient {
-        DoorClient::new(self.url.clone())
+        DoorClient::new(self.url.clone()).with_max_answer(self.max_answer)
     }
 
     /// A request to this host, bounded by [`DOOR_TIMEOUT_FLAG`] or not.
@@ -212,6 +247,10 @@ pub(crate) fn not_answered(e: &DoorError) -> String {
         DoorError::TimedOut { .. } => format!(
             "{e}; wait longer with {DOOR_TIMEOUT_FLAG} <n> or {DOOR_TIMEOUT_ENV}, or unset \
              both for no limit"
+        ),
+        DoorError::TooLarge { max, .. } => format!(
+            "{e}; read more with {DOOR_MAX_ANSWER_FLAG} <n> or {DOOR_MAX_ANSWER_ENV} (now {max} \
+             bytes)"
         ),
         _ => e.to_string(),
     }
@@ -262,6 +301,10 @@ pub fn requested(flags: &Flags) -> Option<Result<Host, String>> {
             flags.named_value(DOOR_TIMEOUT_FLAG),
             std::env::var(DOOR_TIMEOUT_ENV).ok(),
         )?;
+        host.max_answer = door_max_answer_from(
+            flags.named_value(DOOR_MAX_ANSWER_FLAG),
+            std::env::var(DOOR_MAX_ANSWER_ENV).ok(),
+        )?;
         Ok(host)
     }))
 }
@@ -272,7 +315,7 @@ pub fn requested(flags: &Flags) -> Option<Result<Host, String>> {
 /// `ORDO_MACHINE_KEY_FILE`, with `ORDO_IDENTITY_URL`), then the session
 /// `ordo login` stored. See [`crate::signin`].
 pub(crate) async fn token(flags: &Flags) -> Result<String, String> {
-    let ctx = crate::signin::Ctx::from_process();
+    let ctx = flags.sign_in_ctx();
     crate::signin::credential(&ctx, flags.named_value("--token"), None)
         .await
         .map(|c| c.token)
@@ -672,7 +715,7 @@ async fn post_touching(
     if first.status() != Some(403) || first.door_code() != Some("presence_required") {
         return Err(failed(first));
     }
-    let ctx = crate::signin::Ctx::from_process();
+    let ctx = flags.sign_in_ctx();
     match crate::signin::touch_if_interactive(&ctx, flags.named_value("--token"), None).await {
         Ok(true) => {
             let token = self::token(flags).await.map_err(Outcome::usage)?;
@@ -1327,11 +1370,28 @@ pub async fn plan_over_the_wire(host: &Host, flags: &Flags, source: &str, path: 
             out.push_str(&format!("      REFUSED  {}\n", r.as_str().unwrap_or("?")));
         }
     }
+    out.push_str(&ops_section(&row["ops"]));
     if refused {
         Outcome::failed(out)
     } else {
         Outcome::ok(out)
     }
+}
+
+/// The plan's OPS section: each op and routine the program removes, adds
+/// or renames, and the live guest shares naming a removed op. Never a
+/// refusal. Empty when nothing changes.
+pub(crate) fn ops_section(ops: &Value) -> String {
+    let lines = ordo_host::op_changes::OpChanges::from_json(ops).lines();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let n = lines.iter().filter(|l| !l.starts_with(' ')).count();
+    let mut out = format!("\nOPS ({n})\n");
+    for l in lines {
+        out.push_str(&format!("  {l}\n"));
+    }
+    out
 }
 
 /// A program version cut to 12 characters for a table.
@@ -1359,6 +1419,8 @@ mod tests {
             status: 403,
             code: "presence_required".into(),
             message: "m".into(),
+            setting: None,
+            retry: None,
         });
         assert!(out.report.contains("ordo login --touch"), "{}", out.report);
     }
@@ -1421,6 +1483,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_door_answer_size_defaults_to_4_mib_and_refuses_outside_its_range() {
+        assert_eq!(door_max_answer_from(None, None), Ok(4 * 1024 * 1024));
+        assert_eq!(
+            door_max_answer_from(None, Some(" ".into())),
+            Ok(4 * 1024 * 1024)
+        );
+        assert_eq!(door_max_answer_from(None, Some("65536".into())), Ok(65536));
+        // The flag wins over the environment.
+        assert_eq!(
+            door_max_answer_from(Some("131072"), Some("65536".into())),
+            Ok(131072)
+        );
+        assert_eq!(
+            door_max_answer_from(None, Some("1073741824".into())),
+            Ok(1 << 30)
+        );
+        for bad in ["65535", "1073741825", "0", "big"] {
+            let e = door_max_answer_from(None, Some(bad.into())).unwrap_err();
+            assert!(
+                e.contains(DOOR_MAX_ANSWER_ENV)
+                    && e.contains(&format!("`{bad}`"))
+                    && e.contains("from 65536 to 1073741824")
+                    && e.contains(DOOR_MAX_ANSWER_FLAG),
+                "{e}"
+            );
+        }
+        let e = door_max_answer_from(Some("1"), None).unwrap_err();
+        assert!(e.starts_with(DOOR_MAX_ANSWER_FLAG), "{e}");
+        // Every command that takes `--host` takes it.
+        let mut flags = crate::operator::Flags::default();
+        flags
+            .named
+            .insert("--host".into(), "http://127.0.0.1:4000".into());
+        flags
+            .named
+            .insert(DOOR_MAX_ANSWER_FLAG.into(), "70000".into());
+        assert_eq!(flags.only(&["--host"]), Ok(()));
+        assert_eq!(requested(&flags).unwrap().unwrap().max_answer, 70000);
+    }
+
+    #[test]
+    fn a_host_command_takes_the_identity_flags_for_its_sign_in() {
+        let mut flags = crate::operator::Flags::default();
+        flags
+            .named
+            .insert("--host".into(), "http://127.0.0.1:4000".into());
+        flags
+            .named
+            .insert(crate::signin::IDENTITY_TIMEOUT_FLAG.into(), "9".into());
+        flags.named.insert(
+            crate::signin::IDENTITY_MAX_ANSWER_FLAG.into(),
+            "8192".into(),
+        );
+        assert_eq!(flags.only(&["--host"]), Ok(()));
+        let ctx = flags.sign_in_ctx();
+        assert_eq!(ctx.limit_flags.timeout.as_deref(), Some("9"));
+        assert_eq!(ctx.limit_flags.max_answer.as_deref(), Some("8192"));
+        let l = crate::signin::identity_limits(&ctx).unwrap();
+        assert_eq!(l.timeout, Duration::from_secs(9));
+        assert_eq!(l.max_answer, 8192);
+        // A command with no door does not take them.
+        assert!(flags.only(&["--db"]).is_err());
+    }
+
+    #[test]
+    fn an_answer_too_large_names_the_flag_and_the_environment() {
+        let out = door_failure(&DoorError::TooLarge {
+            url: "https://h/op/x".into(),
+            max: 4194304,
+            setting: None,
+        });
+        assert!(
+            out.report.contains(DOOR_MAX_ANSWER_FLAG)
+                && out.report.contains(DOOR_MAX_ANSWER_ENV)
+                && out.report.contains("now 4194304 bytes"),
+            "{}",
+            out.report
+        );
+    }
+
     #[tokio::test]
     async fn a_set_limit_ends_a_silent_call_and_names_the_setting() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1449,6 +1592,7 @@ mod tests {
         let out = door_failure(&DoorError::TimedOut {
             url: "https://h/op/x".into(),
             secs: 5,
+            setting: None,
         });
         assert_eq!(
             out.report,
@@ -1460,6 +1604,8 @@ mod tests {
             status: 502,
             code: String::new(),
             message: "bad gateway".into(),
+            setting: None,
+            retry: None,
         });
         assert_eq!(out.report, "REFUSED  502: bad gateway\n");
     }

@@ -1213,6 +1213,21 @@ impl From<PoolError> for RolloutRefusal {
     }
 }
 
+/// A schema step's failure. A database fault with a class (busy,
+/// retryable, refused) keeps its `PoolError` ([`ordo_exec::pool_of`]), so a
+/// busy pool is `server_busy`. A broken one, and the step's own refusal,
+/// keep their words in an unclassed store failure, as before.
+impl From<sa::SchemaFail> for RolloutRefusal {
+    fn from(e: sa::SchemaFail) -> RolloutRefusal {
+        match e {
+            sa::SchemaFail::Store(f) if f.class() != FaultClass::Broken => {
+                RolloutRefusal::Store(ordo_exec::pool_of(&f))
+            }
+            other => RolloutRefusal::Store(PoolError::db(other.to_string())),
+        }
+    }
+}
+
 impl From<VersionRefusal> for RolloutRefusal {
     fn from(e: VersionRefusal) -> RolloutRefusal {
         match e {
@@ -2761,7 +2776,7 @@ impl<'a> Rollouts<'a> {
         // back across B10 reads a whole index on the own database.
         sa::trade_kept(self.pool, self.pool, &r.target)
             .await
-            .map_err(|e| RolloutRefusal::Store(PoolError::db(e)))?;
+            .map_err(RolloutRefusal::from)?;
         Versions::on(self.pool)
             .activate_alone(&r.target, actor, Timestamp(at))
             .await?;

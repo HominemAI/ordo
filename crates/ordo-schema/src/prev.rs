@@ -55,6 +55,9 @@ use std::collections::BTreeMap;
 
 use crate::{Entity, Schema};
 
+mod names;
+pub use names::NameMap;
+
 /// One `prev` mark, as the program declares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrevMark {

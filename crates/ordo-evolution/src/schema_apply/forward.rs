@@ -1,5 +1,6 @@
 use super::applying::{apply, apply_planned, without_drops, Applied, ApplyRefusal};
 use super::choices::Choices;
+use super::fail::SchemaFail;
 use super::naming::{recompile, record_orphans};
 use super::planning::{plan_with, Plan};
 use super::program::Program;
@@ -76,9 +77,9 @@ pub(super) fn forward_refusal(r: ApplyRefusal, plan: &Plan) -> ForwardRefused {
                 .join("; "),
             false,
         ),
-        ApplyRefusal::CreateFailed(e) => ("create_failed", e, true),
+        ApplyRefusal::CreateFailed(e) => ("create_failed", e.to_string(), true),
         ApplyRefusal::ExecFailed(f) => ("execute_failed", f.failure.to_string(), false),
-        ApplyRefusal::Internal(e) => ("internal", e, true),
+        ApplyRefusal::Internal(e) => ("internal", e.to_string(), true),
         ApplyRefusal::VersionTaken(e) => ("version_taken", e, false),
     };
     ForwardRefused {
@@ -192,7 +193,7 @@ pub async fn bring_forward_from(
     };
     let plan = self::plan_with(pool, program, &choices, written.as_ref())
         .await
-        .map_err(internal)?;
+        .map_err(|e| internal(e.to_string()))?;
     // A drop is left pending here as on the deployment's own database.
     let plan = without_drops(&plan).into_owned();
     let statements = match apply_planned(pool, &plan, actor, op).await {
@@ -235,7 +236,7 @@ pub async fn bring_forward_from(
                 },
             )
             .await
-            .map_err(internal)?;
+            .map_err(|e| internal(e.to_string()))?;
         }
         Err(e) => return Err(internal(e.to_string())),
     }
@@ -244,7 +245,7 @@ pub async fn bring_forward_from(
     if let Some(prior) = &written {
         record_orphans(pool, prior, program, before.as_deref(), actor)
             .await
-            .map_err(internal)?;
+            .map_err(|e| internal(e.to_string()))?;
     }
     Ok(Forward::Advanced { statements })
 }
@@ -261,11 +262,8 @@ pub async fn record_version_if_behind(
     program: &Program,
     actor: &str,
     op: &str,
-) -> Result<bool, String> {
-    let before = match ordo_exec::spacedb::recorded_version(pool)
-        .await
-        .map_err(|e| e.to_string())?
-    {
+) -> Result<bool, SchemaFail> {
+    let before = match ordo_exec::spacedb::recorded_version(pool).await? {
         ordo_exec::spacedb::TargetVersion::At(v) if v == program.version => return Ok(false),
         ordo_exec::spacedb::TargetVersion::At(v) => Some(v),
         // Version unknown is not behind, and is not written over: a row
@@ -538,12 +536,12 @@ pub async fn apply_everywhere_except_default(
     // `pg_advisory_xact_lock` on a dedicated connection, so taking it
     // inside a caller that already holds it would block on itself.
     _lock: &crate::change_lock::ChangeLock,
-) -> Result<Forwarded, String> {
+) -> Result<Forwarded, SchemaFail> {
     use futures::StreamExt;
     let targets = resolver
         .targets()
         .await
-        .map_err(|e| format!("could not list the deployment's databases: {e}"))?;
+        .map_err(|e| SchemaFail::store_in("could not list the deployment's databases", e))?;
     let applied = futures::stream::iter(
         targets
             .into_iter()
@@ -570,11 +568,11 @@ pub async fn apply_everywhere(
     // activation too — so it could not live in here even if it were
     // re-entrant. As an argument, no caller can forget it.
     _lock: &crate::change_lock::ChangeLock,
-) -> Result<Everywhere, String> {
+) -> Result<Everywhere, SchemaFail> {
     let targets = resolver
         .targets()
         .await
-        .map_err(|e| format!("could not list the deployment's databases: {e}"))?;
+        .map_err(|e| SchemaFail::store_in("could not list the deployment's databases", e))?;
 
     // Attached first, control last. Stable within each group, so the order
     // is the resolver's beyond the one move this makes.
@@ -590,10 +588,9 @@ pub async fn apply_everywhere(
             // describes that database's shape (R-S2).
             Ok(pool) => self::apply(pool, program, actor, op).await.1,
             // Not reached. An outcome, not a panic.
-            Err(why) => Err(ApplyRefusal::Internal(format!(
-                "target `{}` could not be reached: {why}",
-                target.label
-            ))),
+            Err(why) => Err(ApplyRefusal::Internal(
+                format!("target `{}` could not be reached: {why}", target.label).into(),
+            )),
         };
         // Observed after the apply, from the target itself. Failure to read
         // it is not a failure of the apply: the DDL either landed or it did

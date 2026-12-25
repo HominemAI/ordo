@@ -120,7 +120,7 @@ export function Shares(props: { onSignedOut: () => void }) {
 type Act = (f: () => Promise<void>) => Promise<void>;
 type AtDeployment = <T>(f: () => Promise<T>) => Promise<T>;
 
-function TenantPicker(props: { id: string; tenants: Tenant[]; value: string; onChange: (v: string) => void }) {
+export function TenantPicker(props: { id: string; tenants: Tenant[]; value: string; onChange: (v: string) => void }) {
   return (
     <>
       <label htmlFor={props.id}>Tenant</label>

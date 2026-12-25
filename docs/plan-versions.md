@@ -588,6 +588,60 @@ tenant on X was pinned to the active version's shape.
   on a running node, an old grant is re-recorded at first use, then Ada's
   tenant alone moves to a version sealing `body` and Bo's window is
   refused naming it.
+- **A share's names follow a rename** (owner, 2026-12-22, board task
+  `renames-a-guest-share-stops-working`; `ordo_evolution::share_names`,
+  `ordo_schema::prev::NameMap`). A share grant stores its ops and pins
+  entities, fields and guard walks. A step that renames an entity
+  (`prev`, its `acl` link and back-ref with it) or a field (`prev`)
+  restates each live `shr_` grant of a tenant in the names of the version
+  it now serves: the op (`std.<entity>.<verb>`, the derived
+  `grant`/`revoke`/`set...Level`), each entity, field and walk identifier,
+  and the version stamp. The consented manifest hash is kept, so the door
+  compares the restated pin with the new op as a redeploy is compared.
+  - Keyed on the 2 versions, not on the path. Called at a dual-write
+    switch (before the kills are judged, so a rename alone kills no share),
+    at a revert (the map read backward, giving back the consented row byte
+    for byte), by every node for each tenant whose pin it saw move
+    (`ordo apply`, `--run` then activate, rollouts, `ordo versions pin`),
+    and on opening or closing a window.
+  - Chosen over resolving names at read time: the switch already reads
+    every live grant of the tenant with both versions' sources
+    (`grant_kills`), and the door stays free of schema knowledge. Read time
+    would still need a rewrite once the rename lands and the old version
+    is no longer served. `$renames` is used where rows are: closing a share
+    deletes the guest's acl rows from both names of a table in the middle
+    of a rename, under its `ROW SHARE` lock.
+  - Not carried: a split, merge, move or cast; a walk identifier that is
+    both an entity and a field name, or a field name 2 entities declare
+    (refused as before); a window token already issued, which carries the
+    old names until the guest opens the window again; an unaccepted share
+    ticket (below).
+  - Tests: `share_renames.rs` (2), `ordo-schema` `prev::names` (1),
+    `ordo-evolution` `share_names` (1).
+- **Other stored names a rename can break** (traced 2026-12-22, not fixed):
+  - Unaccepted share tickets: the payload's `ops` and row entities
+    (`share_ops.rs`, `std.space.share`). Accept re-validates and refuses
+    as `share-no-longer-valid`. Fails closed.
+  - App consent grants (`$capabilitygrant`, non-`shr_` ids, and the
+    token's allowlist and pins): refused after the rename, and recorded
+    killed at a dual-write switch (`grant_kills.rs`). Fails closed.
+  - Delegations: `$delegation_request.ops` and `granted_ops`
+    (`signin_ops/consent.rs`), and the delegated token's allowlist.
+    Fails closed.
+  - Settings that name ops: `ORDO_STEP_UP_REQUIRED_OPS`
+    (`presence.rs`), `ORDO_STEP_UP_EXEMPT_OPS` (`presence.rs`),
+    `ORDO_DELEGABLE_OPS` (`delegable.rs`). A renamed derived op no longer
+    matches its entry: a required step-up would stop applying to it.
+    Not verified whether boot refuses an unknown name.
+  - Federation: the peer token's op list (`ordo-peer`). `$granteegrant`
+    is derived per version from the source, so it follows.
+  - History keeps the old name, as it should: the command log body
+    (`$commandlog`), the security stream (`ordo-secevent` `op`),
+    `$routineskips.routine`, `$triggerruns.listener`, `$grant_kills`.
+  - An op the app developer renames by hand has no `prev`: Ordo cannot
+    know it is a rename (no `prev` for ops, not decided). The plan lists
+    it as a removed op and an added one, with the live guest shares naming
+    the removed one per space (built 2026-12-22, §2.3).
 - Left: the dual-write shape during a move and moving share partners
   together.
 - Tests: `ordo-identity` `tests.rs` (6); `notes_app.rs`, a share both
@@ -1097,6 +1151,55 @@ Added by the review of 2026-11-23:
   and, since G8, the check of each `peer` block against its granter
   (`apply_op::check_peers`; it replaced the reader check, corrected 2026-12-10),
   and report them with the rest.
+
+**The ops a version removes and adds** (owner, 2026-12-22: an op renamed
+with no `prev` "would be called out during plan along with any other
+change"; built 2026-12-22, `ordo_evolution::op_changes`):
+
+- Each op and routine the new version removes, adds or renames is listed,
+  hand-written and derived (`std.<entity>.<verb>`, the `acl` link's
+  `grant`, `revoke` and `set...Level`). Read from the 2 artifacts' `ops`
+  and `routines`.
+- A derived op whose name moves with an entity's `prev` rename is listed
+  as renamed (`ordo_schema::prev::NameMap::op`), never as a removal and an
+  addition. A share follows it (§1.7).
+- A removed op shows the live guest shares (`shr_` grants) naming it, a
+  count per space, from one query on the grant registry. Never a row.
+- Never a refusal. Where they show: `ordo plan --host`
+  (`std.deployment.plan`, the `OPS` section), `ordo plan --against`, `ordo
+  evolve` (the `OP` lines, `ops` in its answer) and the receipt file
+  (`ops`, beside `receipt`).
+- **Outside the digest**, as the readers and the warnings are. Inside it,
+  every stored plan whose step adds or drops an entity (and so its derived
+  ops) would re-render to another digest and fail the release check.
+  Pinned by `stored_plans.rs`
+  (`op_changes_are_listed_and_leave_the_digest_as_it_was`): a step with no
+  op change renders to the digest it had before.
+- Not listed: an op whose body changed under the same name. The plan's
+  `GRANTS` section (`ordo plan --against`) counts the grants a moved
+  manifest kills.
+
+**An `acl` level added or removed** (found by PR 216, built 2026-12-22):
+
+- Before: the value-set constraint (`<link>$level$enum`) is keyed by name,
+  so a new version changing only the levels rendered no change, and `ordo
+  apply` stored and activated it over the old constraint. Seen in
+  `acl_levels.rs`: a level added could not be written; a level removed
+  that rows still held was accepted.
+- Now the plan shows it as C3, "`boardsAccess.level`'s value set moves from
+  (read, write) to (read, write, admin)". The live constraint's values are
+  read with the shape (`schema_apply::live_shape_with_enums`), so a set a
+  step already moved reads as moved.
+- A set that only grows is a safe change: `ordo apply` re-pins the
+  constraint in one statement and activates.
+- A set that loses a value rows still hold is refused by the C3 probe,
+  naming the value and its row count; `ordo apply` refuses
+  `not_activated`, naming the change and the fix (map the rows through the
+  app's own ops first). No migration of the rows is designed.
+- The read belongs in `ordo_exec::migrate::live_shape`, beside the
+  constraint names; it sits in `schema_apply` while another change holds
+  that file open.
+- Tests: `acl_levels.rs` (2), `ordo-schema` `enum_sets.rs` (2).
 
 ### 2.4 Every tenant database
 

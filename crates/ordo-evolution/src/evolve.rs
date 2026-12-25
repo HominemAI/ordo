@@ -292,6 +292,18 @@ impl EvolveRefusal {
     }
 }
 
+impl ordo_fault::Faulty for EvolveRefusal {
+    /// The store's class when the refusal is the store's (a busy pool is
+    /// `Busy`); every other refusal is the caller's or the program's.
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        match self {
+            EvolveRefusal::Store(f) => f.class(),
+            EvolveRefusal::Version(e) => e.class(),
+            _ => ordo_fault::FaultClass::Broken,
+        }
+    }
+}
+
 impl std::fmt::Display for EvolveRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -631,6 +643,10 @@ pub struct Rendered {
     /// `prev_stale`: marks whose rename X already has. Warnings, never
     /// refusals, and outside the digest.
     pub warnings: Vec<String>,
+    /// The ops and routines the step removes, adds and renames
+    /// ([`crate::op_changes`]). Never a refusal, and outside the digest, so
+    /// a plan stored before they were listed keeps its digest.
+    pub ops: crate::op_changes::OpChanges,
 }
 
 /// The digest of a receipt: SHA-256 of its canonical bytes, as
@@ -713,6 +729,8 @@ pub async fn render_stored(
     let receipt = receipt_of(&pair, options, &changes, &triaged, &functions);
     let digest = digest_of(&receipt);
     let readers = reader_notices(&x, &y, &changes);
+    let ops =
+        crate::op_changes::OpChanges::between(Some(&x.doc), Some(&x.schema), &y.doc, &y.schema);
     Ok(Rendered {
         from: a.version.clone(),
         to: b.version.clone(),
@@ -721,6 +739,7 @@ pub async fn render_stored(
         digest,
         readers,
         warnings,
+        ops,
     })
 }
 
@@ -1645,6 +1664,37 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
         Change::AddIndex { object, .. } => {
             (vec![format!("DROP INDEX CONCURRENTLY {};", q(object))], None)
         }
+        // A moved set goes back to the old one, not validated: a row the
+        // new version wrote with a value outside it is kept.
+        Change::AddEnum {
+            entity,
+            field,
+            object,
+            from: Some(from),
+            ..
+        } => {
+            let column = x
+                .schema
+                .native(entity)
+                .and_then(|e| e.field(field))
+                .map(|f| f.column())
+                .unwrap_or_else(|| field.clone());
+            let list: Vec<String> = from
+                .iter()
+                .map(|v| format!("'{}'", v.replace('\'', "''")))
+                .collect();
+            (
+                vec![format!(
+                    "ALTER TABLE {t} DROP CONSTRAINT {o}, ADD CONSTRAINT {o} CHECK ({} IN ({})) \
+                     NOT VALID;",
+                    q(&column),
+                    list.join(", "),
+                    t = q(entity),
+                    o = q(object),
+                )],
+                Some("a row the new version wrote with a value outside the old set is kept".into()),
+            )
+        }
         Change::AddUnique { entity, object, .. }
         | Change::AddCompositeUnique { entity, object, .. }
         | Change::AddEnum { entity, object, .. }
@@ -2122,6 +2172,7 @@ impl Evolved {
                 "line": r.line(),
             })).collect::<Vec<_>>(),
             "warnings": self.rendered.warnings,
+            "ops": self.rendered.ops.to_json(),
             "signIn": self.sign_in.as_ref().map(crate::precheck::SignInRemoval::to_json),
         })
     }
@@ -2158,7 +2209,14 @@ pub async fn evolve_approved(
     actor: &str,
     at: u64,
 ) -> Result<Evolved, EvolveRefusal> {
-    let rendered = render(pool, from, to, options).await?;
+    let mut rendered = render(pool, from, to, options).await?;
+    // The live guest shares naming a removed op, per space. Informational:
+    // a registry that cannot be read leaves the op listed with no count.
+    if let Err(e) = rendered.ops.count_shares(pool, at).await {
+        rendered.warnings.push(format!(
+            "the shares naming a removed op were not counted: {e}"
+        ));
+    }
     if let Some(expected) = expect.map(str::trim).filter(|e| !e.is_empty()) {
         if expected != rendered.digest {
             return Err(EvolveRefusal::DigestMismatch {
@@ -2470,7 +2528,7 @@ pub(crate) async fn expand_step(
         Some(&sa::as_kept(&x.schema, &y.schema, &kept)),
     )
     .await
-    .map_err(|e| run_err("internal", e, true))?;
+    .map_err(|e| run_err("internal", e.to_string(), true))?;
     // The step starts from X on every database: X is the baseline its
     // drift is measured against and the version its record says it left.
     p.prior = Some(x.schema.clone());
@@ -3077,7 +3135,7 @@ impl StepRunCx<'_> {
         // orphaned, and `$orphans` records it for erasure, export and pruning.
         sa::record_orphans(target, &x.schema, y, Some(&plan.from), actor)
             .await
-            .map_err(|e| run_err("internal", e, true))?;
+            .map_err(|e| run_err("internal", e.to_string(), true))?;
         Ok(())
     }
 

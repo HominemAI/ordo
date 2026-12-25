@@ -17,7 +17,7 @@ use ordo_host::apply_op::DeploymentOps;
 use ordo_host::auth::AuthState;
 use ordo_host::grantee_grants as cg;
 use ordo_host::grants::PgGrantRegistry;
-use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
+use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
 use ordo_host::metrics::Metrics;
 use ordo_host::peer_client::{Acting, Method, PeerClient, PeerClientError};
 use ordo_host::peer_door::PeerDoor;
@@ -448,7 +448,7 @@ impl Granter {
         };
         let keys = Arc::new(IdentityKeys::new(
             IdentitySettings {
-                url: ServiceUrl::parse(&ids.url, false).unwrap(),
+                url: ordo_host::identity_keys::service_url(&ids.url, false).unwrap(),
                 issuer: ids.issuer.clone(),
                 audience: ordo_identity::deployment_token::audience("notes"),
             },

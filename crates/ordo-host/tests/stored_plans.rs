@@ -743,3 +743,93 @@ async fn a_rollback_dry_run_names_an_external_the_version_can_no_longer_read() {
     );
     assert_eq!(found.active, None, "the dry run activated something");
 }
+
+/// The digest the step from 1.0.0 to 1.1.0 of [`chain`] rendered to before
+/// op changes were listed (base `a7ff7af2`). Pinned: a stored plan the
+/// release check re-renders must keep it.
+const PLAIN_STEP_DIGEST: &str =
+    "sha256:2dbc3a700097919265b7566ba2eca906df68fe1e1706bfdb23bdff389ec7f2b6";
+
+/// **Op changes are listed, outside the digest.** 1.2.0 renames the
+/// hand-written op `allNotes` to `latestNotes`; with no `prev` for ops it
+/// is a removal and an addition, each listed. The live guest share over
+/// `allNotes` in `acme` is counted, never read. The receipt names neither
+/// op, so its digest is its own; a step with no op change keeps the digest
+/// it rendered to before (pinned).
+///
+/// A regression looks like a moved pinned digest (every stored plan would
+/// fail the release check), an op change in the receipt, or a renamed op
+/// the plan says nothing about.
+#[tokio::test(flavor = "multi_thread")]
+async fn op_changes_are_listed_and_leave_the_digest_as_it_was() {
+    use ordo_identity::grants::{GrantRegistry, NewGrant};
+    use ordo_identity::principal::{GrantId, PrincipalId, SpaceId, Timestamp};
+
+    let (pg, pool) = empty("ordo_plans_op_changes").await;
+    let c = chain();
+    store(&pool, &c[0]).await;
+    store(&pool, &c[1]).await;
+    let renamed = c[1]
+        .replace("@ 1.1.0", "@ 1.2.0")
+        .replace("op allNotes", "op latestNotes");
+    store(&pool, &renamed).await;
+
+    let plain = evolve::render(&pool, "1.0.0", "1.1.0", &Choices::default())
+        .await
+        .expect("renders");
+    assert!(plain.ops.is_empty(), "{:?}", plain.ops);
+    assert_eq!(plain.digest, PLAIN_STEP_DIGEST);
+
+    // A live guest share over `allNotes`, and a revoked one, not counted.
+    let grants = ordo_host::grants::PgGrantRegistry::new(pool.clone());
+    grants.ensure_table().await.expect("registry");
+    let fixture = ordo_conformance::Fixture::from_source(&c[1], "").expect("compiles");
+    let pin = ordo_host::op_catalog::op_pin(&fixture, "allNotes").expect("a pin");
+    for id in ["shr_gil", "shr_old"] {
+        grants
+            .record(&NewGrant {
+                id: GrantId(id.into()),
+                space: SpaceId("acme".into()),
+                principal: PrincipalId(format!("p_{id}")),
+                client: None,
+                pins: [("allNotes".to_string(), pin.clone())].into(),
+                granted_at: Timestamp(1),
+                expires: Timestamp(4_000_000_000),
+            })
+            .await
+            .expect("recorded");
+    }
+    pg.exec("UPDATE \"$capabilitygrant\" SET revoked_at = 2 WHERE grant_id = 'shr_old'")
+        .expect("revoked");
+
+    let done = evolve::evolve(
+        &pool,
+        "1.1.0",
+        "1.2.0",
+        &Choices::default(),
+        None,
+        OWNER,
+        10,
+    )
+    .await
+    .expect("the step stores");
+    assert_eq!(
+        done.rendered.ops.lines(),
+        [
+            "op `allNotes` removed: a call to it is refused once this version serves",
+            "    1 live guest share(s) in space `acme` name `allNotes`: the guest's calls to it \
+             are refused once the space serves this version",
+            "op `latestNotes` added",
+        ]
+    );
+    let receipt = ordo_plan::artifact::to_bytes(&done.rendered.receipt);
+    assert!(
+        !receipt.contains("allNotes") && !receipt.contains("latestNotes"),
+        "{receipt}"
+    );
+    assert_eq!(
+        done.rendered.digest,
+        evolve::digest_of(&done.rendered.receipt)
+    );
+    assert_eq!(done.to_json()["ops"]["shares"][0]["shares"], 1);
+}

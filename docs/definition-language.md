@@ -1766,8 +1766,10 @@ Derives, visibly (rendered in the shape summary like ownership):
 
 - A real link entity `projectsAccess { project -> projects owned,
   member -> members owned, level: enum(…), unique (project, member) }`,
-  which is queryable, writable, and extendable like any entity (the hand-rolled escape
-  hatch stays open; `access` clauses remain for custom shapes).
+  which is queryable and writable like any entity. Its shape is fixed: a
+  declared entity of that name is refused as `reserved_derived_name`. An app
+  that needs more fields on its access rows writes its own link entity with
+  `access` clauses.
 - **The derived names are a rule, not an example [settled].** Ops, guards, and
   hand-written queries all have to spell this entity, so it is not allowed to be
   illustrative: the link entity is **`<entity>Access`**, the acl-bearing
@@ -2083,6 +2085,34 @@ entity customers (key: cust, prev: clients) {
   moves: a rename that adds, drops or changes the `acl`
   (`rename_entity_acl`; do it in 2 versions), and one whose new link
   name is an entity of the version serving now (`reserved_derived_name`).
+- **A guest share follows a rename** (built 2026-12-22). A share stores
+  the ops it opens and the entities and fields they reach. When a
+  tenant's version changes, by a move, a revert, an activation or a
+  rollout, its shares are restated in the new version's names
+  (`std.workstreams.get` for `std.projects.get`), and a revert gives the
+  old names back. `plan-versions.md` §1.7 has the detail and what is not
+  carried. An op the app developer renames by hand is a removed op and an
+  added one: no `prev` applies to ops, and a share of the old op is
+  refused.
+- **The plan lists the ops a version removes and adds** (built
+  2026-12-22). `ordo plan` (its `OPS` section), `ordo evolve` (its `OP`
+  lines) and the receipt file list each op and routine the new version
+  removes or adds, hand-written and derived. A removed op shows how many
+  live guest shares name it in each space. A derived op whose name moves
+  with a `prev` rename shows as renamed. None of these refuses the plan.
+  Example, an op renamed by hand from `allNotes` to `latestNotes`:
+
+  ```text
+  OPS (2)
+    op `allNotes` removed: a call to it is refused once this version serves
+        1 live guest share(s) in space `acme` name `allNotes`: ...
+    op `latestNotes` added
+  ```
+- **An `acl` gains or loses a level** (built 2026-12-22). The plan shows
+  it as the level set moving (C3). A level added applies with `ordo
+  apply`. A level removed that rows still hold is refused, listing the
+  value and its row count: map those rows to a level the new version
+  keeps, through the app's own ops, first.
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:
@@ -2712,18 +2742,74 @@ and its tenant spaces, and every peer read is made in one of them (owner,
   (`invalid_param` on `$peerSpace`), before the public cache.
 - A delegated call (an agent acting for a person) names no space either.
   It reaches each peer's default space only.
-- A call made as this deployment itself reaches only the default. Naming
+- A call made as this deployment itself reaches only the default, unless
+  it is a routine's `each` row that names its tenant (below). Naming
   another is refused here, before the granter is asked. The granter
   answers it in its own space, or in a tenant whose owner let this
-  deployment's calling space in (`std.space.setGrantee`, above). The
+  deployment's calling space in (`std.space.setGrantee`, above). That op
+  comes with the granter's grant marked `as itself`; no line names it. The
   calling space is the space the call runs in here, never one the call
   names.
+- A routine's call is made as this deployment itself, with nobody in it,
+  and carries the space the routine runs in as its calling space (owner,
+  2026-12-22, ask 8). Which tenant it reaches is an address, and the app
+  provides it, as a page provides `$peerSpace` (asks 9 and 10):
+  - `each -> peer <name> at <field>` names the field of each row that
+    holds the tenant's id at that peer. Each row's reads of the peer
+    through a ref are made in that tenant, sent as `$peerSpace` is;
+  - the granter decides, as for any call that names a tenant: that
+    tenant's list must let (this deployment, the calling space) in.
+    Otherwise its one answer, `tenant_not_let_in`, the same for a tenant
+    that does not exist. That row is skipped and logged, and the other
+    rows are served (owner, 2026-12-24). A granter that is down, or a
+    refusal of the call as written, still fails the run, which is retried;
+  - a row whose field is null is skipped, and the log says so. It is
+    never read in the default space;
+  - a routine that names none reads the default, as above. The granter
+    never picks a tenant for a call.
+  See "Routines, two tiers" for the form. `examples/note-viewer` uses it
+  for a team's pinned notes:
+
+```
+entity pins {
+  tenant: text
+  note -> published
+  title: text = ""
+  seen: datetime?
+}
+
+routine readPins {
+  trigger every 10s
+  run($now: datetime):
+    pins[id, tenant, t: note.title]
+    each -> peer notes at tenant
+      set pins { id: id, title: t, seen: $now }
+}
+```
+
+  - The page writes `tenant` and `note`. `note` holds an id of the
+    external the routine reads, `published`, so the page takes it from a
+    read of that same external, made for the person in that tenant. An
+    id read through another external of the same table has another
+    prefix and is refused, `not_found`.
+  - The external must be one the granter answers as itself: here notes'
+    `publicNotes`. Its `myNotes` answers nothing as itself.
 - Who makes the call decides how it is made (owner, 2026-12-15, ask 5).
   A person's op calls for that person. A call with nobody signed in is
   made as this deployment itself. No line in the `peer` block changes
   that. So a person's click never makes a call as this deployment, and
   cannot read a tenant there that let this deployment in but gave the
   person no seat.
+- Letting in from the grantee: `std.peer.setGrantee($peer, $space, $on)`,
+  called in space X by a signed-in owner of X, makes 1 call to the
+  granter's `std.space.setGrantee` for that person, in the granter's space
+  `$space`. The granter fills the grantee and calling space from the token
+  and checks the person owns `$space`. This deployment stores nothing.
+  The granter's refusal is the answer, with what a caller can do. A
+  member of X who is not an owner is refused here, and the granter is not
+  asked. It asks a reauth at security level `High` only, as the granter's
+  op does. In the SDK, name it with `withPlatformOps(iface,
+  'std.peer.setGrantee')` and call it with `useCommit`.
 - A backend function's call carries it to every op the function calls as
   the caller (`ctx.op`).
 - Checked here:
@@ -2829,6 +2915,10 @@ grant provider hominem {
   (`grant_block`).
 - Without `as itself`, the grant is used only on behalf of a person. With
   it, calls carrying no person are allowed too.
+- A grant marked `as itself` also grants `std.space.setGrantee`, with no
+  line (owner, 2026-12-24, ask 13). The plan lists it as "comes with
+  `as itself`", and `std.peer.grant` names it in `comesWithAsItself`.
+  Naming it in the block is still legal and means the same.
 - A grantee calls for a person only after that person has signed in to
   the grantee themselves (owner, 2026-12-09). Being on its sign-in list is
   not enough: an admin may add anyone there. Until the person signs in, the
@@ -2856,9 +2946,9 @@ grant provider hominem {
   - `std.person.tenants`, the person's own spaces here (see "Which space
     at the granter");
   - `std.space.setGrantee`, the person letting a calling space in to a
-    space they own here (below). It counts only in a grant marked
-    `as itself`: in a grant for a person only, the door refuses it, naming
-    the line to move.
+    space they own here (below). It comes with a grant marked `as itself`,
+    named or not. In a grant for a person only, naming it opens nothing:
+    the door refuses it, naming the mark to add.
 
 **A tenant's list of calling spaces** [ruled 2026-12-15, I2 and I3 built]
 (`plan-federation-service-spaces.md`; board
@@ -3990,6 +4080,39 @@ All illustrative syntax is **[lean]**: concepts are settled and the file format 
 > log says when more matched. Tier-1 blocks that read `$trigger` in a body
 > stop there: reading `$trigger` is not built. A routine added or retimed by a hot deploy takes effect at the next
 > restart; an edited body takes effect at once. The design text stands.
+>
+> **Built since 2026-12-22: a routine reads a peer through its door.** A
+> body or an `each` pipeline that reads an external from a `peer` is asked
+> of the granter while the run's write is open, outside its transaction.
+> The call is made as this deployment itself, with nobody in it, from the
+> tenant the run is in. It reads the peer's default space
+> (`ORDO_PEER_<NAME>_SPACE`), unless an `each` row names its tenant there:
+>
+> ```
+> routine nightlyUsage in billing {
+>   trigger every day 02:00Z
+>   run($today: date):
+>     accounts(productTenant is not null)[id, productTenant, total: meter.total]
+>     each -> peer product at productTenant
+>       set dailyUsage { account: id, day: $today, total: total }
+> }
+> ```
+>
+> - `peer <name> at <field>` follows `each ->`, once per peer. `<field>` is
+>   a field of the row, `text` (the type `std.person.tenants` answers a
+>   space id as). The file names a field, never a space id.
+> - `meter` is a ref to an external of `product`: each row's `meter.total`
+>   is read in the tenant its `productTenant` names. 2 rows may name 2
+>   tenants. A read of the peer's own rows as the pipeline's source has no
+>   row of this app's to say where, and is refused by name.
+> - A null field skips the row; the log says how many.
+> - Refused at compile (`invalid_routine`): a field the row does not
+>   carry, a field that is not `text`, a peer the file does not declare.
+> - A plain body has no row: the line there is refused, naming `each ->`.
+>   Its peer reads go to the default space.
+> - The granter decides whether that tenant let the calling space in
+>   ("Which space at the granter"). A row whose tenant refuses is skipped;
+>   the log says how many, the peer and the fix.
 
 **Tier 1: rules, written in `.ordo` itself.** Most routines are "query → per
 row → propose," which the language already expresses; one construct added:

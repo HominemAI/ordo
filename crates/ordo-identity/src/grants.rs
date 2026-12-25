@@ -208,6 +208,12 @@ pub trait GrantRegistry: Send + Sync {
 
 // ── share registration ───────────────────────────────────────────────────
 
+/// Every share grant's id starts with this: a window a guest accepted and a
+/// share link. The door consults the grant registry for these and for no
+/// other grant (`plan-sharing.md` §3.5). Here, below the host, so schema
+/// evolution can find a tenant's shares when a step renames what they name.
+pub const SHARE_GRANT_PREFIX: &str = "shr_";
+
 /// Why a share was not registered.
 ///
 /// One variant, because there is one rule. If a second ever appears, ask

@@ -840,6 +840,16 @@ fn routine_decl(p: &mut Parser, src: &str) -> Result<RoutineDecl, ParseError> {
     // `each ->` and the writes to run for each row it produces.
     let each = if starts_write_stmt(p) || matches!(p.peek(), TokenKind::RBrace) {
         None
+    } else if starts_peer_at(p) {
+        // A plain body has no row to take a tenant's id from: its peer
+        // reads go to each peer's default space.
+        return Err(p.err_here(
+            "`peer <name> at <field>` follows `each ->`: it names the field of each row \
+             that holds the id of the tenant to call at that peer. A routine with a plain \
+             body has no row, and its peer reads go to the peer's default space \
+             (ORDO_PEER_<NAME>_SPACE). Fix: read the rows first, \
+             `<pipeline> each -> peer <name> at <field>`, or drop the line",
+        ));
     } else {
         let pl = pipeline(p)?;
         if !p.eat_kw(Keyword::Each) {
@@ -853,6 +863,21 @@ fn routine_decl(p: &mut Parser, src: &str) -> Result<RoutineDecl, ParseError> {
         p.expect(&TokenKind::Arrow, "`->` after `each`")?;
         Some(pl)
     };
+    let mut peer_at: Vec<PeerAt> = Vec::new();
+    while each.is_some() && starts_peer_at(p) {
+        let at = peer_at_clause(p)?;
+        if peer_at.iter().any(|a| a.peer.name == at.peer.name) {
+            return Err(p.err_at(
+                at.span,
+                format!(
+                    "`peer {} at …` is written twice in this routine; a row names one tenant \
+                     at each peer",
+                    at.peer.name
+                ),
+            ));
+        }
+        peer_at.push(at);
+    }
     let mut body = Vec::new();
     while starts_write_stmt(p) {
         body.push(write_stmt(p)?);
@@ -880,9 +905,34 @@ fn routine_decl(p: &mut Parser, src: &str) -> Result<RoutineDecl, ParseError> {
         params,
         flags,
         each,
+        peer_at,
         body,
         notify,
         span: start.to(end.span),
+    })
+}
+
+/// Does a `peer <name> at <field>` line start here? `peer` is an ordinary
+/// name elsewhere, so it is read as the clause only with `at` 2 tokens on.
+fn starts_peer_at(p: &Parser) -> bool {
+    matches!(p.peek(), TokenKind::Ident(w) if w == "peer")
+        && matches!(p.peek_at(1), TokenKind::Ident(_))
+        && matches!(p.peek_at(2), TokenKind::Ident(w) if w == "at")
+}
+
+/// `peer <name> at <field>` (owner, 2026-12-22, ask 9): see [`PeerAt`].
+fn peer_at_clause(p: &mut Parser) -> Result<PeerAt, ParseError> {
+    let start = p.bump().span; // `peer`
+    let peer = ident(p, "the name of a `peer` block")?;
+    p.bump(); // `at`
+    let field = ident(
+        p,
+        "the field of the row that holds the id of the tenant to call at that peer",
+    )?;
+    Ok(PeerAt {
+        span: start.to(field.span),
+        peer,
+        field,
     })
 }
 

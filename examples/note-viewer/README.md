@@ -23,12 +23,35 @@ definition file (`viewer.ordo`) and its own page (`web/`).
 - **A public list.** A note tagged `public` in notes v2 shows to anyone,
   with no sign-in. The external `published` reads notes v2's op
   `publicNotes`, called as this app itself.
+- **Pinned notes, read by a routine.** A tenant of this app is a team. An
+  owner of a team picks a tenant of notes v2 they own, presses "Let the
+  team in", and pins its public notes. The routine `readPins` reads each
+  pin every 10 seconds, with nobody signed in, as this app itself:
+  - `each -> peer notes at tenant`: each `pins` row names its tenant at
+    notes v2 in its own `tenant` field, written by the page;
+  - the call carries the team's space as the calling space;
+  - notes v2 answers only where an owner of that tenant let the team in,
+    with `std.peer.setGrantee`. Its grant is marked `as itself`, and
+    `std.space.setGrantee` comes with that mark;
+  - a row whose tenant never let the team in, or turned it off, is
+    skipped and logged. The other rows are read.
+
+  Every member of the team sees the copy, a member with no seat at notes
+  v2 too. A person's own click never reads as this app: only the routine
+  does.
 
 What it leaves out:
 
 - notes v2 keeps people in its own space here, so `ORDO_PROVISION_SELF_SERVE`
   stays off. A tenant in a database of its own reaches a peer the same way
   (`crates/ordo-host/tests/peer_reads.rs`).
+- The teams here, and the tenants at notes v2, are made by each app's
+  developer (`ordo space create --owner`). Self-serve would start both at
+  sign-up (`docs/plan-federation-service-spaces.md`, section 2.4).
+- The page lets the team in with a press. It does not do it silently on
+  first open, as section 2.4's seamless case does.
+- The page shows what it last asked, not the tenant's list at notes v2:
+  this app's `peer` block does not read `std.space.grantees`.
 
 ## Run both apps locally
 
@@ -129,7 +152,9 @@ After a change to `viewer.ordo`, run `npm run gen` in `web/`.
 ## Tests
 
 `e2e/` is the federation end-to-end suite. `docs/howto-e2e.md`, "Two
-deployments", says what it covers and how to run it.
+deployments", says what it covers and how to run it. Its `service` project
+(`e2e/tests/service`) is pinned notes: let in, a tenant that never let the
+team in, and turned off. It waits for the routine's own clock.
 
 The end-to-end workflow also accepts `coverage: true`. It runs instrumented
 Rust binaries and uploads LCOV data for the example coverage ratchet. See

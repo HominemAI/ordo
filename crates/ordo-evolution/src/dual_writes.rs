@@ -1846,6 +1846,18 @@ pub async fn revert_with(
         .await?;
     raise_fence(&target, tenant, change.epoch).await?;
     cx.take(tenant).await;
+    // The shares go back to the names the version before reads
+    // (`crate::share_names`). The pin is back already: a failure here is
+    // said, and the next window opened or pin read does it again.
+    let back = [(tenant.to_string(), m.from.clone())];
+    if let Err(e) =
+        crate::share_names::follow(cx.control, &back, ordo_exec::clock::now_secs()).await
+    {
+        eprintln!(
+            "revert {tenant}: the shares keep the names of `{}` for now: {e}",
+            m.to
+        );
+    }
     // The last walk: rows the new version wrote while the first ran. It
     // writes no more there. Then each function fill is opened again.
     after_revert(&target, &m, &reverses, &fills, ctx, space)
@@ -2699,7 +2711,7 @@ impl Closing<'_> {
         for (entity, from) in entities_of(overlay) {
             let landed = sa::land_entity_rename(self.target, &y.schema, &entity, &from)
                 .await
-                .map_err(|e| self.run_err("execute_failed", e))?;
+                .map_err(|e| self.run_err("execute_failed", e.to_string()))?;
             if landed {
                 left.push(ordo_exec::orphans::Left {
                     entity: from,
@@ -2822,7 +2834,7 @@ impl Closing<'_> {
         orphaned.extend(
             sa::record_orphans(target, &x.schema, y, Some(&m.from), actor)
                 .await
-                .map_err(|e| run_err("internal", e))?,
+                .map_err(|e| run_err("internal", e.to_string()))?,
         );
         Ok(orphaned)
     }

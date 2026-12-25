@@ -86,8 +86,22 @@ pub const KEY_STATUS: &str = "std.peer.keyStatus";
 /// that removed the use record drops it.
 pub const RECORD_USE: &str = "std.peer.recordUse";
 
+/// The grantee's half of letting a calling space in: a signed-in owner of
+/// a space here asks the granter to let this space in to a space there
+/// (`plan-federation-service-spaces.md` I5). 1 call to the granter's
+/// `std.space.setGrantee`; nothing is stored here. It runs in the space
+/// the person is in, not the deployment's own, and is the owner's of it.
+pub const SET_GRANTEE: &str = "std.peer.setGrantee";
+
 /// Every op of this module.
-pub const OPS: [&str; 5] = [GRANT, RECORD_USE, REGISTER_KEY, ROTATE_KEY, KEY_STATUS];
+pub const OPS: [&str; 6] = [
+    GRANT,
+    RECORD_USE,
+    REGISTER_KEY,
+    ROTATE_KEY,
+    KEY_STATUS,
+    SET_GRANTEE,
+];
 /// The ops another deployment calls, as itself.
 pub const GRANTEE_OPS: [&str; 2] = [GRANT, RECORD_USE];
 
@@ -537,10 +551,22 @@ impl Linked {
                 (false, Some(id)) => format!("grantee `{id}`"),
                 (false, None) => format!("no grantee: {} is not set", client_env(&g.name)),
             };
+            let with = g.comes_with_as_itself();
+            let ops: Vec<String> = g
+                .ops
+                .iter()
+                .map(|op| {
+                    if with.contains(&op.as_str()) {
+                        format!("{op} ({})", crate::grantee_grants::COMES_WITH_AS_ITSELF)
+                    } else {
+                        op.clone()
+                    }
+                })
+                .collect();
             out.push(format!(
                 "  grant     {} to {to}: {}",
                 g.header(),
-                g.ops.join(", ")
+                ops.join(", ")
             ));
         }
         out
@@ -570,6 +596,7 @@ impl Linked {
                 "asItself": g.as_itself,
                 "grantee": tied,
                 "ops": g.ops,
+                "comesWithAsItself": g.comes_with_as_itself(),
             })).collect::<Vec<_>>(),
         })
     }

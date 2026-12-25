@@ -331,6 +331,17 @@ async fn serving_get(
     Ok(Reply::json(who.door(c)?.as_owner("/health/deploy").await?))
 }
 
+/// A call that ran past `ORDO_CONSOLE_DEPLOY_TIMEOUT_SECS` names it, not
+/// the door's ordinary call time.
+fn deploy_limit(e: ConsoleError) -> ConsoleError {
+    match e {
+        ConsoleError::Door(d) => {
+            ConsoleError::Door(d.naming_timeout(crate::config::DEPLOY_TIMEOUT_ENV))
+        }
+        other => other,
+    }
+}
+
 /// What an apply would do, with nothing stored (G3).
 async fn deploys_preview(
     c: &Console,
@@ -345,9 +356,10 @@ async fn deploys_preview(
         .op_present_within(
             PLAN,
             &json!({ "program": program(&req)? }),
-            crate::door::DEPLOY_CALL_TIMEOUT,
+            c.config().deploy_timeout,
         )
-        .await?;
+        .await
+        .map_err(deploy_limit)?;
     let row = first(rows);
     call.detail = format!(
         "version={} would={}",
@@ -372,9 +384,10 @@ async fn deploys_apply(
         .op_present_within(
             APPLY,
             &json!({ "program": program(&req)?, "activate": req.activate }),
-            crate::door::DEPLOY_CALL_TIMEOUT,
+            c.config().deploy_timeout,
         )
-        .await?;
+        .await
+        .map_err(deploy_limit)?;
     let row = first(rows);
     call.detail = format!(
         "version={} activation={}",
@@ -405,9 +418,10 @@ async fn deploys_activate(
         .op_present_within(
             ACTIVATE,
             &json!({ "version": version }),
-            crate::door::DEPLOY_CALL_TIMEOUT,
+            c.config().deploy_timeout,
         )
-        .await?;
+        .await
+        .map_err(deploy_limit)?;
     let row = first(rows);
     call.detail = format!(
         "version={version} state={} from={}",
@@ -454,8 +468,9 @@ async fn deploys_revoke(
     );
     let rows = who
         .door(c)?
-        .op_present_within(REVOKE, &params, crate::door::DEPLOY_CALL_TIMEOUT)
-        .await?;
+        .op_present_within(REVOKE, &params, c.config().deploy_timeout)
+        .await
+        .map_err(deploy_limit)?;
     Ok(Reply::json(first(rows)))
 }
 
@@ -603,4 +618,42 @@ async fn deploys_touch(
         )
         .await?;
     Ok(Reply::json(first(rows)))
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use crate::door::DoorError;
+
+    #[test]
+    fn a_deploy_call_past_its_time_names_the_deploy_setting() {
+        let timed_out = ConsoleError::Door(DoorError::TimedOut {
+            url: "http://d/op/apply".into(),
+            secs: 180,
+            setting: Some(crate::config::DOOR_TIMEOUT_ENV.into()),
+        });
+        let named = deploy_limit(timed_out);
+        assert_eq!(
+            named.limit_setting(),
+            Some(crate::config::DEPLOY_TIMEOUT_ENV)
+        );
+        let text = named.to_string();
+        assert!(
+            text.contains("raise ORDO_CONSOLE_DEPLOY_TIMEOUT_SECS (now 180 seconds)"),
+            "{text}"
+        );
+        // An answer too large keeps its own setting, and other errors pass.
+        let big = deploy_limit(ConsoleError::Door(DoorError::TooLarge {
+            url: "u".into(),
+            max: 5,
+            setting: Some(crate::config::DOOR_MAX_ANSWER_ENV.into()),
+        }));
+        assert_eq!(
+            big.limit_setting(),
+            Some(crate::config::DOOR_MAX_ANSWER_ENV)
+        );
+        assert!(deploy_limit(ConsoleError::NotSignedIn)
+            .limit_setting()
+            .is_none());
+    }
 }

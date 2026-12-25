@@ -115,6 +115,7 @@ you. What asks for a touch depends on `ORDO_SECURITY_LEVEL`.
 | Settings | Every setting, with the value the deployment took and where it came from |
 | Usage | Usage per tenant, quotas, and the slowest ops |
 | Shares | Links and shares in a tenant, and the security log |
+| Grantees | Which other deployments a tenant let in, each from one of its spaces, for calls made with nobody signed in. Each row shows the grantee, the calling space, on or off, who set it and when. A manager of the tenant sees the list. An owner turns any row off or on, whoever set it; turning off asks for a confirmation. A refusal is shown in the deployment's words, with its fix. The list is empty where no grant is marked `as itself` |
 | Deployment people | People and machine keys at the identity service: invite, end access |
 | Owners | Only without the identity service: console owners; invite a second one |
 

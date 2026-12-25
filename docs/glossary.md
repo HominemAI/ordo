@@ -281,7 +281,14 @@ the granter's ops it uses. The name is the
 **peer**, and the address is a setting (`ORDO_PEER_<NAME>_URL`), never the
 file. The apply checks each op against the granter's grant. A call is made
 in the default space of the granter deployment (`ORDO_PEER_<NAME>_SPACE`)
-unless the app names another for a signed-in person. Owned by:
+unless the app names another for a signed-in person.
+
+A call made as the grantee itself, with nobody signed in, reaches a tenant
+of the granter only where an owner of that tenant let the calling space in
+(`std.space.setGrantee`, or `std.peer.setGrantee` from the grantee). The
+calling space is the grantee's space the call runs in. A routine's `each`
+row names the tenant it calls (`peer <name> at <field>`). The example is
+note_viewer's pinned notes (`plan-federation-service-spaces.md`). Owned by:
 `definition-language.md` ("`peer`" and "`grant`") and
 `plan-federation-grants.md`.
 

@@ -73,8 +73,8 @@ pub use spec::{
     AccessChecker, AccessDecision, BoundParams, Bounds, CallerKind, CostClass, DoorRefusal,
     EmailGate, ExecError, ExecOutcome, ExecResult, FieldSpec, FieldTy, Hearing, InvalidationBus,
     InvalidationEvent, NoQuota, NotSyncable, OpCost, OpExecutor, OpKind, OpRegistry, OpSpec,
-    ParamSpec, ParamTy, PublicMode, QuotaDecision, QuotaGate, RefineTier, ReplayLease, SpecError,
-    Subscribing, Subscription, Syncability, TokenGate, ANONYMOUS, PLATFORM_VERSION,
+    ParamSpec, ParamTy, PeerRefused, PublicMode, QuotaDecision, QuotaGate, RefineTier, ReplayLease,
+    SpecError, Subscribing, Subscription, Syncability, TokenGate, ANONYMOUS, PLATFORM_VERSION,
 };
 pub use sync::SyncPacing;
 pub use sync::{

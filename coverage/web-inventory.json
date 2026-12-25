@@ -142,6 +142,7 @@
     "crates/ordo-evolution/src/lib.rs",
     "crates/ordo-evolution/src/name_refusal.rs",
     "crates/ordo-evolution/src/op_catalog.rs",
+    "crates/ordo-evolution/src/op_changes.rs",
     "crates/ordo-evolution/src/orphan_ops.rs",
     "crates/ordo-evolution/src/pin_tables.rs",
     "crates/ordo-evolution/src/precheck.rs",
@@ -156,6 +157,7 @@
     "crates/ordo-evolution/src/schema_apply/choices.rs",
     "crates/ordo-evolution/src/schema_apply/conversions.rs",
     "crates/ordo-evolution/src/schema_apply/execution.rs",
+    "crates/ordo-evolution/src/schema_apply/fail.rs",
     "crates/ordo-evolution/src/schema_apply/forward.rs",
     "crates/ordo-evolution/src/schema_apply/map.rs",
     "crates/ordo-evolution/src/schema_apply/mod.rs",
@@ -171,6 +173,7 @@
     "crates/ordo-evolution/src/schema_apply/statement.rs",
     "crates/ordo-evolution/src/schema_apply/steps.rs",
     "crates/ordo-evolution/src/schema_apply/triaging.rs",
+    "crates/ordo-evolution/src/share_names.rs",
     "crates/ordo-evolution/src/step_context.rs",
     "crates/ordo-evolution/src/step_door.rs",
     "crates/ordo-evolution/src/tenant_builds.rs",
@@ -496,6 +499,7 @@
     "crates/ordo-schema/src/json.rs",
     "crates/ordo-schema/src/lib.rs",
     "crates/ordo-schema/src/prev.rs",
+    "crates/ordo-schema/src/prev/names.rs",
     "crates/ordo-schema/src/routine.rs",
     "crates/ordo-secevent/src/alert.rs",
     "crates/ordo-secevent/src/chain.rs",
@@ -1785,6 +1789,22 @@
       "path": "\"/d/{handle}/api/security\"",
       "handler": "get(security_route)",
       "id": "crates/ordo-console/src/server/shares.rs:route-candidate:\"/d/{handle}/api/security\", get(security_route)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-console/src/server/shares.rs",
+      "expression": "\"/d/{handle}/api/grantees\", get(grantees_route)",
+      "path": "\"/d/{handle}/api/grantees\"",
+      "handler": "get(grantees_route)",
+      "id": "crates/ordo-console/src/server/shares.rs:route-candidate:\"/d/{handle}/api/grantees\", get(grantees_route)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-console/src/server/shares.rs",
+      "expression": "\"/d/{handle}/api/grantees/set\", post(set_grantee_route)",
+      "path": "\"/d/{handle}/api/grantees/set\"",
+      "handler": "post(set_grantee_route)",
+      "id": "crates/ordo-console/src/server/shares.rs:route-candidate:\"/d/{handle}/api/grantees/set\", post(set_grantee_route)"
     },
     {
       "kind": "route-candidate",
@@ -3897,6 +3917,13 @@
       "expression": "std.peer.recordUse",
       "symbol": "RECORD_USE",
       "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.recordUse"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/peer_uses.rs",
+      "expression": "std.peer.setGrantee",
+      "symbol": "SET_GRANTEE",
+      "id": "crates/ordo-peer/src/peer_uses.rs:operation-candidate:std.peer.setGrantee"
     },
     {
       "kind": "operation-candidate",

@@ -32,11 +32,6 @@ pub use ordo_door_client::{
     encode, DoorClient, DoorError, CALL_TIMEOUT, MAX_ANSWER_BYTES, SPACE_HEADER,
 };
 
-/// How long an op that changes the deployment's program may take: an apply
-/// waits up to 30 seconds for another apply's lock, then runs its schema
-/// changes. Only [`DoorClient::op_within`] callers use it.
-pub const DEPLOY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-
 impl From<DoorError> for ConsoleError {
     fn from(e: DoorError) -> ConsoleError {
         ConsoleError::Door(e)

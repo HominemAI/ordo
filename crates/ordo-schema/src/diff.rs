@@ -92,6 +92,12 @@ pub struct LiveTable {
     pub columns: BTreeMap<String, LiveColumn>,
     pub constraints: BTreeSet<String>,
     pub indexes: BTreeSet<String>,
+    /// The values each value-set constraint (`<entity>$<field>$enum`)
+    /// holds, by its name, where the reader asked. The one definition the
+    /// diff reads: an `acl` level added or removed keeps the constraint's
+    /// name and moves its values. A constraint not listed here is judged
+    /// from the two declarations.
+    pub enums: BTreeMap<String, Vec<String>>,
 }
 
 /// What one schema of a live database holds.
@@ -133,6 +139,17 @@ impl LiveShape {
         } else {
             t.indexes.insert(name.to_string());
         }
+    }
+}
+
+impl LiveShape {
+    /// Builder: the values a value-set constraint holds.
+    pub fn enum_values(&mut self, table: &str, name: &str, values: Vec<String>) {
+        self.tables
+            .entry(table.to_string())
+            .or_default()
+            .enums
+            .insert(name.to_string(), values);
     }
 }
 
@@ -353,11 +370,17 @@ pub enum Change {
         key: Vec<String>,
         object: String,
     },
+    /// A value set pinned on a field (C3). `from` is the set the live
+    /// constraint holds when the field was already pinned and the set
+    /// moves (an `acl` gains or loses a level): the constraint is
+    /// re-pinned under its name, and the probe asks for values outside the
+    /// new set, so a value rows still hold is refused by name.
     AddEnum {
         entity: String,
         field: String,
         values: Vec<String>,
         object: String,
+        from: Option<Vec<String>>,
     },
     AddForeignKey {
         entity: String,
@@ -766,9 +789,25 @@ impl std::fmt::Display for Change {
             Change::AddCompositeUnique { key, .. } => {
                 write!(f, "new unique key `{e} ({})`", key.join(", "))
             }
-            Change::AddEnum { field, values, .. } => write!(
+            Change::AddEnum {
+                field,
+                values,
+                from: None,
+                ..
+            } => write!(
                 f,
                 "`{e}.{field}` is pinned to the value set ({})",
+                values.join(", ")
+            ),
+            Change::AddEnum {
+                field,
+                values,
+                from: Some(from),
+                ..
+            } => write!(
+                f,
+                "`{e}.{field}`'s value set moves from ({}) to ({})",
+                from.join(", "),
                 values.join(", ")
             ),
             Change::AddForeignKey { field, target, .. } => {
@@ -1365,6 +1404,16 @@ fn entity_objects(
                         field: f.name.clone(),
                         values: values.clone(),
                         object,
+                        from: None,
+                    });
+                } else if let Some(live) = t.enums.get(&object).filter(|l| *l != values) {
+                    // The live constraint holds another set: it moves.
+                    out.push(Change::AddEnum {
+                        entity: e.name.clone(),
+                        field: f.name.clone(),
+                        values: values.clone(),
+                        from: Some(live.clone()),
+                        object,
                     });
                 }
             }
@@ -1471,6 +1520,25 @@ fn dropped_objects(
                     entity: p.name.clone(),
                     field: f.name.clone(),
                     object,
+                });
+            }
+        }
+        // A value set that moves (an `acl` level added or removed): the
+        // constraint keeps its name whatever its values. Where the reader
+        // did not say what the live constraint holds (`added_objects`
+        // judges it when it did), the two declarations tell.
+        if let (Some(was), Some(now)) = (
+            f.enum_values.as_ref().filter(|v| !v.is_empty()),
+            still.and_then(|n| n.enum_values.as_ref().filter(|v| !v.is_empty())),
+        ) {
+            let object = enum_name(&p.name, &f.name);
+            if was != now && deployed(&object) && !t.enums.contains_key(&object) {
+                out.push(Change::AddEnum {
+                    entity: p.name.clone(),
+                    field: f.name.clone(),
+                    values: now.clone(),
+                    object,
+                    from: Some(was.clone()),
                 });
             }
         }

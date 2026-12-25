@@ -187,6 +187,7 @@ const GROUP_OF: Record<string, string> = {
   Tenants: 'Deployment',
   People: 'Deployment',
   Shares: 'Deployment',
+  Grantees: 'Deployment',
   Usage: 'Deployment',
   Owners: 'Deployment',
   'Deployment people': 'Deployment',

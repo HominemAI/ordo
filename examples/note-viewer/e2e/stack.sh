@@ -153,11 +153,13 @@ for role in notes_app viewer_app; do
   as_admin postgres "DO \$\$ BEGIN CREATE ROLE $role LOGIN PASSWORD '$role_password';
     EXCEPTION WHEN duplicate_object THEN ALTER ROLE $role LOGIN PASSWORD '$role_password'; END \$\$"
 done
-# notes v2 makes tenants (tests/spaces): each is a database of its own,
+# Both make tenants: notes v2 in tests/spaces and tests/service,
+# note_viewer a team in tests/service. Each tenant is a database of its own,
 # which its role creates and owns. A rerun on the same server drops the
 # last run's first.
 as_admin postgres "ALTER ROLE notes_app CREATEDB"
-for d in $(PGPASSWORD="$admin_password" "$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -tAc     "SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = 'notes_app'"); do
+as_admin postgres "ALTER ROLE viewer_app CREATEDB"
+for d in $(PGPASSWORD="$admin_password" "$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -tAc     "SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname IN ('notes_app', 'viewer_app')"); do
   as_admin postgres "drop database if exists \"$d\" with (force)"
 done
 as_admin "$db" "CREATE SCHEMA notes AUTHORIZATION notes_app; CREATE SCHEMA viewer AUTHORIZATION viewer_app;

@@ -22,8 +22,11 @@
 //! Permission is never space to space: the granter checks the token, its
 //! grant, and that space's own rules for the person, as for a direct call.
 //! A call as itself reaches only the default, and naming another is
-//! refused by name. A person refused a named space hears the granter's
-//! answer for a stranger, with the fix.
+//! refused by name, with 1 exception: a routine's `each` row may name its
+//! tenant at the peer (`peer <name> at <field>`, [`Fetch::routine`]; owner,
+//! 2026-12-22, asks 9 and 10). The granter then decides whether that
+//! tenant let this calling space in. A person refused a named space hears
+//! the granter's answer for a stranger, with the fix.
 //!
 //! Failures keep their [`PeerClientError`] and answer by what a caller can
 //! do: a granter that is down, slow (`ORDO_PEER_TIMEOUT_SECS`) or busy is
@@ -49,10 +52,12 @@
 
 use std::sync::Arc;
 
+use ordo_api::{ErrorCode, ExecError};
 use ordo_exec::peer_reads::{Fetch, PeerFetch, PeerReadFail};
 use ordo_exec::Pool;
 use serde_json::{json, Map, Value};
 
+use crate::grantee_grants::SET_GRANTEE;
 use crate::peer_client::{Acting, Action, Method, PeerClient, PeerClientError, Settings};
 
 /// `ORDO_PEER_READ_MAX_ROWS`: the most rows one read takes from a granter
@@ -112,22 +117,6 @@ impl DoorReads {
     /// The person's id at the identity service, from their sign-in link
     /// here through the connection to the service.
     async fn subject(&self, pool: &Pool, member: &str) -> Result<String, PeerReadFail> {
-        let settings =
-            crate::peer_settings::PeerSettings::from_vars(&*self.var).map_err(|why| {
-                PeerReadFail::refused(format!(
-                "a peer read for a person needs this deployment's sign-in connection to Ordo's \
-                 identity service: {why}"
-            ))
-            })?;
-        let prefix = format!("oidc:{}:", settings.connection);
-        let busy = |e: ordo_exec::PoolError| PeerReadFail {
-            code: if e.is_busy() {
-                "server_busy"
-            } else {
-                PeerReadFail::UNAVAILABLE
-            },
-            message: format!("reading who the caller is at the identity service: {e}"),
-        };
         // The member, in the tenant's database; their links, in the
         // deployment's own. 2 reads, since the 2 may be 2 databases.
         let principal = pool
@@ -140,6 +129,24 @@ impl DoorReads {
             .map_err(busy)?
             .into_iter()
             .find_map(|r| r.into_iter().next().flatten());
+        self.subject_of(pool, principal).await
+    }
+
+    /// [`Self::subject`] for a person already known by their principal:
+    /// their links are read from the directory, or from `pool` with none.
+    async fn subject_of(
+        &self,
+        pool: &Pool,
+        principal: Option<String>,
+    ) -> Result<String, PeerReadFail> {
+        let settings =
+            crate::peer_settings::PeerSettings::from_vars(&*self.var).map_err(|why| {
+                PeerReadFail::refused(format!(
+                "a peer read for a person needs this deployment's sign-in connection to Ordo's \
+                 identity service: {why}"
+            ))
+            })?;
+        let prefix = format!("oidc:{}:", settings.connection);
         let rows = match &principal {
             None => Vec::new(),
             Some(p) => self
@@ -176,6 +183,66 @@ impl DoorReads {
                 settings.connection
             ))),
         }
+    }
+
+    /// `std.peer.setGrantee`, the grantee's half of letting a calling space
+    /// in (`plan-federation-service-spaces.md` I5): 1 call to the granter's
+    /// `std.space.setGrantee`, for the person with `principal`, in the
+    /// granter's space `space`, from `from`, the space here the person is
+    /// in. The granter checks the person is an owner of `space`, and takes
+    /// the grantee and the calling space from the token. Nothing is stored
+    /// here. A refusal is the granter's, as the one [`PeerClientError`].
+    pub async fn set_grantee(
+        &self,
+        directory: &Pool,
+        principal: &str,
+        from: &str,
+        peer: &str,
+        space: &str,
+        on: bool,
+    ) -> Result<Value, ExecError> {
+        let sub = self
+            .subject_of(directory, Some(principal.to_string()))
+            .await
+            .map_err(|e| {
+                ExecError::new(
+                    if e.code == PeerReadFail::UNAVAILABLE {
+                        ErrorCode::ServerBusy
+                    } else {
+                        ErrorCode::ApplyRefused
+                    },
+                    e.message,
+                )
+            })?;
+        let mut granter = self.client.granter(peer).map_err(|e| e.to_exec_error())?;
+        granter.space = space.to_string();
+        let token = self
+            .client
+            .token_from(
+                &granter.handle,
+                Acting::ForPerson { subject: &sub },
+                &[],
+                from,
+            )
+            .await
+            .map_err(|e| e.to_exec_error())?;
+        let grantee = self.client.handle().unwrap_or_default().to_string();
+        let params = json!({ "grantee": grantee, "from": from, "on": on });
+        self.client
+            .call_with(&granter, &token, SET_GRANTEE, Method::Write, &params)
+            .await
+            .map_err(|e| e.to_exec_error())
+    }
+}
+
+fn busy(e: ordo_exec::PoolError) -> PeerReadFail {
+    PeerReadFail {
+        code: if e.is_busy() {
+            "server_busy"
+        } else {
+            PeerReadFail::UNAVAILABLE
+        },
+        message: format!("reading who the caller is at the identity service: {e}"),
     }
 }
 
@@ -216,6 +283,37 @@ fn in_named_space(
     out
 }
 
+/// A refusal of a routine's read made in the tenant its row named at the
+/// granter (`each -> peer <name> at <field>`): the granter's one answer
+/// for a tenant that did not let this calling space in, turned it off, or
+/// does not exist (`tenant_not_let_in`), with the fix. None of the 3 is
+/// told apart here either. It keeps its own code, so the run skips the row
+/// (owner, 2026-12-24); any other refusal is of the call as written.
+fn in_row_space(
+    mut out: PeerReadFail,
+    e: &PeerClientError,
+    peer: &str,
+    named: Option<&str>,
+    from: &str,
+) -> PeerReadFail {
+    let not_let_in = matches!(
+        e,
+        PeerClientError::GranterRefused { status: 403, code, .. }
+            if code == ordo_api::ErrorCode::TenantNotLetIn.as_str()
+    );
+    if let (true, Some(space)) = (not_let_in, named) {
+        out.code = PeerReadFail::TENANT_NOT_LET_IN;
+        out.message = format!(
+            "{}. This routine's read was made in tenant `{space}` at peer `{peer}`, named by \
+             its row (`peer {peer} at …`), from calling space `{from}`. Fix: an owner of that \
+             tenant lets `{from}` in (`std.peer.setGrantee`, or at that deployment), or the \
+             row holds the id of a tenant that did",
+            out.message
+        );
+    }
+    out
+}
+
 #[async_trait::async_trait]
 impl PeerFetch for DoorReads {
     async fn fetch(
@@ -238,7 +336,11 @@ impl PeerFetch for DoorReads {
         // decides whether the person may read it; this only carries it.
         let named = f.space.as_ref().filter(|s| **s != granter.space).cloned();
         if let Some(space) = &named {
-            if subject.is_none() {
+            // A routine's `each` row may name its tenant at the peer
+            // (`peer <name> at <field>`, owner 2026-12-22, ask 9): the
+            // granter then decides whether that tenant let this calling
+            // space in. No other call as itself names a space.
+            if subject.is_none() && !f.routine {
                 return Err(PeerReadFail::refused(format!(
                     "this call names space `{space}` at peer `{}`, and nobody is signed in, so \
                      it would be made as this deployment itself, which reaches only that \
@@ -279,7 +381,17 @@ impl PeerFetch for DoorReads {
                 .client
                 .call_with(&granter, &token, &op, Method::Read, &params)
                 .await
-                .map_err(|e| in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref()))?;
+                .map_err(|e| match subject {
+                    // The tenant the row named, even the default's id.
+                    None if f.routine => in_row_space(
+                        fail(e.clone()),
+                        &e,
+                        &f.peer,
+                        f.space.as_deref(),
+                        &f.from_space,
+                    ),
+                    _ => in_named_space(fail(e.clone()), &e, &f.peer, named.as_deref()),
+                })?;
             let before = rows.len();
             rows.extend(
                 answer["rows"]

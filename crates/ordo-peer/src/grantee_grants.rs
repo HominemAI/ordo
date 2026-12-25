@@ -105,10 +105,20 @@ pub fn tied_client(
 pub const PERSON_TENANTS: &str = "std.person.tenants";
 
 /// `std.space.setGrantee`: a tenant's owner lets a calling space of a
-/// grantee in (`crate::space_grantees`). The granter's file opens it to a
-/// grantee with this line in a grant marked `as itself`
-/// (`plan-federation-service-spaces.md` 2.1).
+/// grantee in (`crate::space_grantees`). It comes with every grant marked
+/// `as itself`, with no line ([`WITH_AS_ITSELF`]).
 pub const SET_GRANTEE: &str = crate::space_grantees::SET_GRANTEE;
+
+/// The ops a grant marked `as itself` grants with no line naming them
+/// (owner, 2026-12-24, ask 13: "Make it implicit"): letting a calling space
+/// in, and turning it off. A grant without `as itself` never gets them.
+/// Naming one in such a grant is still legal and means the same.
+/// [`expand`] is the one place they are added.
+pub const WITH_AS_ITSELF: [&str; 1] = [SET_GRANTEE];
+
+/// What the plan says decided an op in [`WITH_AS_ITSELF`] that no line
+/// names.
+pub const COMES_WITH_AS_ITSELF: &str = "comes with `as itself`";
 
 /// The platform ops a grant may name, besides the program's own. Each is
 /// called by a grantee for a person only, and acts for that person alone:
@@ -119,7 +129,8 @@ pub const SET_GRANTEE: &str = crate::space_grantees::SET_GRANTEE;
 /// - `std.space.setGrantee`, a write: the person, as owner of the space,
 ///   lets in the calling space they call from (owner, 2026-12-15,
 ///   `federation-service-calls-past-own-space` asks 1 and 7). The door
-///   takes it only from a grant marked `as itself`.
+///   takes it only from a grant marked `as itself`, which grants it with
+///   no line ([`WITH_AS_ITSELF`]).
 ///
 /// Only a line that names one exactly grants it: a pattern, `*` included,
 /// matches the program's own ops only, so no grant written before gains
@@ -169,6 +180,17 @@ impl Expanded {
             (true, _) => format!("grant provider {}", self.name),
             (false, true) => format!("grant {} as itself", self.name),
             (false, false) => format!("grant {}", self.name),
+        }
+    }
+
+    /// The ops this grant holds because it is marked `as itself`
+    /// ([`WITH_AS_ITSELF`]), named or not: what each disclosure of a grant
+    /// marks as coming with the mark.
+    pub fn comes_with_as_itself(&self) -> Vec<&'static str> {
+        if self.as_itself && !self.provider {
+            WITH_AS_ITSELF.to_vec()
+        } else {
+            Vec::new()
         }
     }
 
@@ -300,16 +322,24 @@ pub fn expand(g: &GrantDecl, ops: &[String]) -> Result<Expansion, Vec<Refusal>> 
     if !refusals.is_empty() {
         return Err(refusals);
     }
-    let by = all
+    let mut by: BTreeMap<String, String> = all
         .iter()
         .map(|(op, i)| (op.clone(), g.lines[*i].text()))
         .collect();
+    // A grant marked `as itself` brings the let-in op with it, named or
+    // not (owner, 2026-12-24, ask 13). The one place it is added.
+    if g.as_itself && !g.provider {
+        for op in WITH_AS_ITSELF {
+            by.entry(op.to_string())
+                .or_insert_with(|| COMES_WITH_AS_ITSELF.to_string());
+        }
+    }
     Ok(Expansion {
         grant: Expanded {
             name: g.name.name.clone(),
             provider: g.provider,
             as_itself: g.as_itself,
-            ops: all.into_keys().collect(),
+            ops: by.keys().cloned().collect(),
         },
         by,
         warnings,
@@ -459,10 +489,18 @@ pub fn check(
         } else {
             "on behalf of a person"
         };
+        let listed: Vec<String> = e
+            .ops
+            .iter()
+            .map(|op| match x.by.get(op).map(String::as_str) {
+                Some(COMES_WITH_AS_ITSELF) => format!("{op} ({COMES_WITH_AS_ITSELF})"),
+                _ => op.clone(),
+            })
+            .collect();
         r.notes.push(format!(
             "grant       {label}: {} op(s), {who}: {}",
             e.ops.len(),
-            e.ops.join(", ")
+            listed.join(", ")
         ));
         match before.get(&e.key()) {
             None => r.notes.push(format!("grant       {label}: new")),
@@ -473,6 +511,8 @@ pub fn check(
                     let line = x.by.get(*op).cloned().unwrap_or_default();
                     let how = if line == **op {
                         "named".to_string()
+                    } else if line == COMES_WITH_AS_ITSELF {
+                        line
                     } else {
                         format!("matches {line}")
                     };
@@ -574,14 +614,14 @@ pub async fn stored(pool: &Pool, version: &str) -> Result<Vec<Expanded>, PoolErr
 
 /// The expanded grants of the version serving now. None when nothing
 /// serves or it stored none.
-pub async fn serving(pool: &Pool) -> Result<Vec<Expanded>, String> {
+pub async fn serving(pool: &Pool) -> Result<Vec<Expanded>, PoolError> {
     let active = ordo_evolution::versions::Versions::on(pool)
         .active_version()
         .await
         .ok()
         .flatten();
     match active {
-        Some(v) => stored(pool, &v).await.map_err(|e| e.to_string()),
+        Some(v) => stored(pool, &v).await,
         None => Ok(Vec::new()),
     }
 }
@@ -620,7 +660,7 @@ pub async fn plan(
     pool: &Pool,
     schema: &ordo_schema::Schema,
     doc: &Value,
-) -> Result<GrantReport, String> {
+) -> Result<GrantReport, PoolError> {
     plan_with(pool, schema, doc, &|k| std::env::var(k).ok()).await
 }
 
@@ -630,7 +670,7 @@ pub async fn plan_with(
     schema: &ordo_schema::Schema,
     doc: &Value,
     var: &(dyn Fn(&str) -> Option<String> + Sync),
-) -> Result<GrantReport, String> {
+) -> Result<GrantReport, PoolError> {
     let serving = serving(pool).await?;
     let ops = program_ops(doc);
     let mut report = check(&schema.grants, &ops, &serving, var);
@@ -676,6 +716,25 @@ mod tests {
         "std.notes.list",
         "std.notesAccess.get",
     ];
+
+    /// A grant marked `as itself` brings the let-in op with no line; naming
+    /// it means the same; a grant without the mark, or a provider grant,
+    /// never gets it unnamed (owner, 2026-12-24, ask 13).
+    #[test]
+    fn the_let_in_op_comes_with_as_itself_and_naming_it_means_the_same() {
+        let x = |src: &str| expand(&grants(src)[0], &ops(OPS)).expect("expands");
+        let implicit = x("grant v as itself {\n  addNote\n}\n");
+        assert_eq!(implicit.grant.ops, ["addNote", SET_GRANTEE]);
+        assert_eq!(implicit.by[SET_GRANTEE], COMES_WITH_AS_ITSELF);
+        assert!(implicit.warnings.is_empty(), "{:?}", implicit.warnings);
+        let named = x("grant v as itself {\n  addNote\n  std.space.setGrantee\n}\n");
+        assert_eq!(named.grant.ops, implicit.grant.ops);
+        assert_eq!(named.by[SET_GRANTEE], SET_GRANTEE);
+        assert!(named.warnings.is_empty(), "{:?}", named.warnings);
+        for src in ["grant v {\n  addNote\n}\n", "grant v {\n  *\n}\n"] {
+            assert!(!x(src).grant.ops.iter().any(|o| o == SET_GRANTEE), "{src}");
+        }
+    }
 
     /// A platform op is granted by a line naming it, never by a pattern:
     /// not by `*`, and not by `*` after a `!` line naming it, which once

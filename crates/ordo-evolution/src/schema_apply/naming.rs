@@ -1,3 +1,4 @@
+use super::fail::SchemaFail;
 use super::program::Program;
 use super::rename::land_entity_rename;
 use crate::name_refusal::NameRefusal;
@@ -200,10 +201,10 @@ pub async fn record_orphans(
     program: &Program,
     from: Option<&str>,
     actor: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SchemaFail> {
     let live = migrate::live_shape(pool, pool.schema())
         .await
-        .map_err(|e| format!("reading the live schema: {e}"))?;
+        .map_err(|e| SchemaFail::store_in("reading the live schema", e))?;
     let mut left: Vec<ordo_exec::orphans::Left> = Vec::new();
     for c in ordo_schema::diff(&live, Some(prior), &program.schema) {
         match c {
@@ -326,7 +327,7 @@ pub async fn record_orphans(
             .is_some_and(|e| field.is_empty() || e.field(field).is_some())
     })
     .await
-    .map_err(|e| format!("$orphans: {e}"))?;
+    .map_err(|e| SchemaFail::store_in("$orphans", e))?;
     let names: Vec<String> = left
         .iter()
         .map(|l| match &l.field {
@@ -343,7 +344,7 @@ pub async fn record_orphans(
         ordo_exec::clock::now_secs(),
     )
     .await
-    .map_err(|e| format!("$orphans: {e}"))?;
+    .map_err(|e| SchemaFail::store_in("$orphans", e))?;
     Ok(if written == 0 { Vec::new() } else { names })
 }
 

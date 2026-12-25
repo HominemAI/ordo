@@ -454,7 +454,7 @@ impl AccessChecker for SwappableAccess {
         self.current().grant_killed(token, space, op)
     }
 
-    fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<String> {
+    fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<ordo_api::PeerRefused> {
         self.current().peer_refused(token, space, op)
     }
 

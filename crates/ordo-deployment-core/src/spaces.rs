@@ -1267,7 +1267,7 @@ impl Spaces {
             let traded =
                 ordo_evolution::schema_apply::restore_kept_indexes(pool, schema, None, fence)
                     .await
-                    .map_err(unfit)?;
+                    .map_err(|e| unfit(e.to_string()))?;
             if !traded.is_empty() {
                 println!(
                     "space {space}: the blind index kept for version {} traded in on its \

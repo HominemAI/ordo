@@ -569,8 +569,16 @@ pub(super) fn add_enum_steps(
         return Err(format!("`{}.{field}` is not declared", e.name));
     };
     let clause = ordo_schema::ddl::enum_constraint(e, f).unwrap_or_default();
+    // A set that moves drops the constraint on the old set and adds the
+    // new one in one statement, so no write lands between them unpinned.
+    let drop = match c {
+        Change::AddEnum { from: Some(_), .. } => {
+            format!("DROP CONSTRAINT {}, ", ordo_schema::ddl::q(object))
+        }
+        _ => String::new(),
+    };
     let sql = format!(
-        "ALTER TABLE {} ADD {clause};\n",
+        "ALTER TABLE {} {drop}ADD {clause};\n",
         ordo_schema::ddl::q(&e.name)
     );
     out.steps

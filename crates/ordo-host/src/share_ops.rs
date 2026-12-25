@@ -587,6 +587,67 @@ impl ShareOps {
     }
 }
 
+/// **A guest seat's acl rows, deleted from each `<entity>Access` the
+/// share's ops touched**, in one transaction, under `$renames` in `ROW SHARE`
+/// mode as every write takes it. A table in the middle of a rename is
+/// written under both names (`$renames`, an entity rename's row): while a
+/// tenant soaks on the new version both hold the seat's rows, and a row
+/// left under one name would come back to the seat if it were shared
+/// again. So each table's other name is deleted from too. Returns how many
+/// rows went, counted once per row id.
+async fn take_back_rows(
+    pool: &ordo_exec::Pool,
+    space: &str,
+    seat: &str,
+    entities: &std::collections::BTreeSet<String>,
+) -> Result<usize, ExecError> {
+    let addressable = |e: &str| e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut tables: std::collections::BTreeSet<String> = entities
+        .iter()
+        .filter(|e| addressable(e))
+        .map(|e| format!("{e}Access"))
+        .collect();
+    if tables.is_empty() {
+        return Ok(0);
+    }
+    let tx = pool.begin().await.map_err(unavailable)?;
+    if tx.table_exists("$renames").await.map_err(unavailable)? {
+        let renames = ordo_exec::overlay::renames_in(&tx)
+            .await
+            .map_err(unavailable)?;
+        let mut more = Vec::new();
+        for r in renames.iter().filter(|r| r.is_entity()) {
+            if tables.contains(&r.entity) {
+                more.push(r.from.clone());
+            }
+            if tables.contains(&r.from) {
+                more.push(r.entity.clone());
+            }
+        }
+        tables.extend(more.into_iter().filter(|t| addressable(t)));
+    }
+    let mut gone: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for table in &tables {
+        if !tx.table_exists(table).await.map_err(unavailable)? {
+            continue;
+        }
+        let rows = tx
+            .rows(&format!(
+                r#"DELETE FROM "{table}" WHERE "$space" = {} AND "member" = {} RETURNING "id""#,
+                sql_lit(space),
+                sql_lit(seat)
+            ))
+            .await
+            .map_err(unavailable)?;
+        gone.extend(
+            rows.into_iter()
+                .filter_map(|r| r.into_iter().next().flatten()),
+        );
+    }
+    tx.commit().await.map_err(unavailable)?;
+    Ok(gone.len())
+}
+
 /// What closing a window did, for the answer and the record.
 pub(crate) struct Closed {
     pub(crate) grants: usize,
@@ -768,6 +829,26 @@ impl ShareOps {
         Ok((cell(0), cell(1).is_empty()))
     }
 
+    /// The tenant's share grants in the names of the version it serves now
+    /// ([`crate::share_names::follow`]), before a window is opened or
+    /// closed: a node that has not read the tenant's new pin yet still
+    /// reads current names. A store error is said and leaves the names as
+    /// they were: the door then refuses the old ones, nothing more.
+    pub(crate) async fn follow_names(&self, space: &str) {
+        let Some(engine) = self.accept.as_ref().map(|w| (w.engine)()) else {
+            return;
+        };
+        let Some(version) = engine.version_of(&SpaceId(space.to_string())) else {
+            return;
+        };
+        let tenant = [(space.to_string(), version)];
+        if let Err(e) =
+            crate::share_names::follow(&self.members.control, &tenant, (self.now)()).await
+        {
+            eprintln!("share: tenant {space}'s shares keep their names for now: {e}");
+        }
+    }
+
     pub(crate) async fn close(
         &self,
         space: &str,
@@ -777,6 +858,7 @@ impl ShareOps {
         caller: &str,
     ) -> Result<Closed, ExecError> {
         let ispace = SpaceId(space.to_string());
+        self.follow_names(space).await;
         let now = (self.now)();
         let held = self
             .grants
@@ -807,29 +889,14 @@ impl ShareOps {
                 .map_err(unavailable)?;
         }
         let pool = self.members.pool_of(space).await?;
-        let mut acl_rows = 0;
         // Only a seat with no role has its acl rows taken back. A member may
         // hold rows in those tables by ordinary means, and until a share
         // records which rows it wrote (G3) there is no telling them apart.
-        for entity in entities
-            .iter()
-            .filter(|_| guest)
-            .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        {
-            let table = format!("{entity}Access");
-            if !pool.table_exists(&table).await.map_err(unavailable)? {
-                continue;
-            }
-            let gone = pool
-                .rows(&format!(
-                    r#"DELETE FROM "{table}" WHERE "$space" = {} AND "member" = {} RETURNING "id""#,
-                    sql_lit(space),
-                    sql_lit(seat)
-                ))
-                .await
-                .map_err(unavailable)?;
-            acl_rows += gone.len();
-        }
+        let acl_rows = if guest {
+            take_back_rows(&pool, space, seat, &entities).await?
+        } else {
+            0
+        };
         let mut door = String::from("membership kept");
         let mut suspended = false;
         if guest {

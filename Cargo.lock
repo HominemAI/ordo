@@ -1417,9 +1417,6 @@ dependencies = [
  "axum",
  "ed25519-dalek",
  "getrandom 0.2.17",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ordo-api",
  "ordo-door-client",
  "ordo-env",
@@ -1430,14 +1427,11 @@ dependencies = [
  "ordo-secevent",
  "ordo-supervisor",
  "rustix",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-rustls",
  "tower",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -1859,6 +1853,7 @@ dependencies = [
  "ordo-commandlog",
  "ordo-conformance",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-egress",
  "ordo-env",
  "ordo-evolution",

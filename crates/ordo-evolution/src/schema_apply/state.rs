@@ -1,3 +1,4 @@
+use super::fail::SchemaFail;
 use super::naming::{deployed_artifact, recompile};
 use super::program::Program;
 use super::recording::{record, Record};
@@ -5,6 +6,66 @@ use ordo_exec::migrate;
 use ordo_exec::Pool;
 use ordo_schema::diff::Change;
 use ordo_schema::Schema;
+
+// ── the live shape, with what each value set holds ──────────────────────
+
+/// The live shape of `pool`'s schema ([`migrate::live_shape`]), with the
+/// values each value-set constraint holds (`LiveTable::enums`), so an
+/// `acl` level added or removed is seen against the database and not only
+/// against the serving version's declaration: a set already moved by a
+/// stored step reads as moved.
+///
+/// Read here rather than in `migrate::live_shape`, which another change
+/// holds open; it belongs there, beside the constraint names it reads.
+pub async fn live_shape_with_enums(
+    pool: &Pool,
+) -> Result<ordo_schema::LiveShape, ordo_exec::PoolError> {
+    let mut live = migrate::live_shape(pool, pool.schema()).await?;
+    let rows = pool
+        .rows(&format!(
+            "SELECT t.relname, c.conname, pg_get_constraintdef(c.oid) FROM pg_constraint c \
+             JOIN pg_class t ON t.oid = c.conrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = {} AND c.contype = 'c' AND c.conname LIKE '%$enum'",
+            ordo_exec::sql_lit(pool.schema())
+        ))
+        .await?;
+    for r in rows {
+        let g = |i: usize| r.get(i).cloned().flatten();
+        let (Some(table), Some(name), Some(def)) = (g(0), g(1), g(2)) else {
+            continue;
+        };
+        live.enum_values(&table, &name, quoted_values(&def));
+    }
+    Ok(live)
+}
+
+/// The quoted literals of a constraint's definition, in order:
+/// `CHECK ((level = ANY (ARRAY['read'::text, 'write'::text])))` gives
+/// `read`, `write`. A doubled quote is one quote.
+fn quoted_values(def: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = def.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue;
+        }
+        let mut v = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    v.push('\'');
+                    continue;
+                }
+                break;
+            }
+            v.push(c);
+        }
+        out.push(v);
+    }
+    out
+}
 
 // ── the target's state ──────────────────────────────────────────────────
 
@@ -34,7 +95,7 @@ pub async fn schema_state(
     pool: &Pool,
     schema: &Schema,
 ) -> Result<SchemaState, ordo_fault::StoreFault> {
-    let live = migrate::live_shape(pool, pool.schema())
+    let live = live_shape_with_enums(pool)
         .await
         .map_err(|e| ordo_exec::store_fault_in("reading the live schema", e))?;
     let deployed = deployed_artifact(pool).await;
@@ -165,7 +226,7 @@ pub async fn create_schema(
     program: &Program,
     actor: &str,
     op: &str,
-) -> Result<Created, String> {
+) -> Result<Created, SchemaFail> {
     let changes = program
         .schema
         .entities
@@ -176,11 +237,11 @@ pub async fn create_schema(
     match ordo_exec::spacedb::apply_schema(pool, &program.ddl).await {
         Ok(true) => {}
         Ok(false) => {
-            return Err(
+            return Err(SchemaFail::Refused(
                 "`members` already exists, so the schema was not created; the target is \
                  not empty in the way `apply_schema` measures it"
                     .into(),
-            )
+            ))
         }
         Err(e) => {
             let _ = record(
@@ -198,7 +259,7 @@ pub async fn create_schema(
                 },
             )
             .await;
-            return Err(format!("creating the schema: {e}"));
+            return Err(SchemaFail::store_in("creating the schema", e));
         }
     }
     let (migration, event) = record(

@@ -425,7 +425,7 @@ impl Replica<'_> {
         let now = self.now.clone();
         let keys = Arc::new(IdentityKeys::new(
             IdentitySettings {
-                url: ServiceUrl::parse(self.ids_url, false).unwrap(),
+                url: ordo_host::identity_keys::service_url(self.ids_url, false).unwrap(),
                 issuer: self.ids_issuer.to_string(),
                 audience: ordo_identity::deployment_token::audience("notes"),
             },

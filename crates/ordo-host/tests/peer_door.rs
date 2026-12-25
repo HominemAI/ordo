@@ -45,7 +45,7 @@ use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
 use ordo_exec::PoolConfig;
 use ordo_host::auth::AuthState;
 use ordo_host::grantee_grants as cg;
-use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings, ServiceUrl};
+use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
 use ordo_host::metrics::Metrics;
 use ordo_host::peer_door::PeerDoor;
 use ordo_host::principal_directory::PgDirectoryStore;
@@ -509,7 +509,7 @@ impl Granter {
         let now: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || read.load(Ordering::SeqCst));
         let keys = Arc::new(IdentityKeys::new(
             IdentitySettings {
-                url: ServiceUrl::parse(&ids.url, false).unwrap(),
+                url: ordo_host::identity_keys::service_url(&ids.url, false).unwrap(),
                 issuer: ids.issuer.clone(),
                 audience: ordo_identity::deployment_token::audience("notes"),
             },
@@ -785,7 +785,8 @@ async fn a_grantee_calls_as_itself_only_under_a_grant_marked_as_itself() {
     let why = granter
         .door
         .peer_refused(&t, "elsewhere", "std.journal.list")
-        .expect("named");
+        .expect("named")
+        .why;
     assert!(why.contains("upgrade the identity service"), "{why}");
     // Not in its grant.
     let why = refused(&granter.call(&t, "addEntry").await);

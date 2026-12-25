@@ -210,14 +210,29 @@ impl Flags {
         self.switches.iter().any(|s| s == name)
     }
 
+    /// The context for a sign-in this command makes, with the identity
+    /// limit flags it was given (`--identity-timeout-secs`,
+    /// `--identity-max-answer-bytes`).
+    pub(crate) fn sign_in_ctx(&self) -> crate::signin::Ctx {
+        crate::signin::Ctx::from_process_with(crate::signin::LimitFlags::from_reader(&|n| {
+            self.named_value(n).map(str::to_string)
+        }))
+    }
+
     /// Refuse anything this command does not understand.
     /// Refuse any flag not in `allowed`. A command that takes `--host`
     /// talks to the door, so it takes the door's bound too
-    /// (`--door-timeout-secs`, [`crate::wire::DOOR_TIMEOUT_FLAG`]).
+    /// (`--door-timeout-secs`, [`crate::wire::DOOR_TIMEOUT_FLAG`]) and its
+    /// answer size (`--door-max-answer-bytes`).
     pub(crate) fn only(&self, allowed: &[&str]) -> Result<(), String> {
         let door = allowed.contains(&"--host");
         for k in self.named.keys().chain(self.switches.iter()) {
-            if door && k == crate::wire::DOOR_TIMEOUT_FLAG {
+            if door
+                && (k == crate::wire::DOOR_TIMEOUT_FLAG
+                    || k == crate::wire::DOOR_MAX_ANSWER_FLAG
+                    || k == crate::signin::IDENTITY_TIMEOUT_FLAG
+                    || k == crate::signin::IDENTITY_MAX_ANSWER_FLAG)
+            {
                 continue;
             }
             if !allowed.contains(&k.as_str()) {
@@ -3547,7 +3562,7 @@ async fn clone_source_token(
             ordo_host::environments::door_command(from)
         )));
     };
-    let ctx = crate::signin::Ctx::from_process();
+    let ctx = flags.sign_in_ctx();
     crate::signin::token_for_deployment(&ctx, &handle)
         .await
         .map_err(|e| {
@@ -3874,7 +3889,7 @@ async fn promote_cmd(flags: Flags) -> Outcome {
                     ordo_host::environments::door_command(&before.name)
                 ));
             };
-            let ctx = crate::signin::Ctx::from_process();
+            let ctx = flags.sign_in_ctx();
             match crate::signin::token_for_deployment(&ctx, &handle).await {
                 Ok(t) => t,
                 Err(e) => {

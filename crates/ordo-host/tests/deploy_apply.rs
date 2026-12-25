@@ -610,6 +610,91 @@ async fn a_full_pool_at_the_lock_is_a_busy_pool_error() {
     );
 }
 
+/// **A full pool in the schema step answers `server_busy`** (AGENTS.md
+/// rule 9): the plan, the create, the safe apply, the orphan record and the
+/// kept-index trade keep the pool's class (`SchemaFail`), so the apply
+/// answers 503 with `Retry-After` where it answered 500 `internal`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_in_the_schema_step_answers_server_busy() {
+    use ordo_fault::{FaultClass, Faulty};
+    use ordo_host::schema_apply as sa;
+    let pg = Pg::scoped("ordo_dapply_schema_busy");
+    Fixture::load()
+        .expect("fixture")
+        .reset(&pg)
+        .expect("seeded");
+    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+        db: pg.db.clone(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..ordo_exec::PoolConfig::from_env()
+    })
+    .await
+    .expect("pool");
+    let program = sa::Program::compile(V1).expect("compile");
+    let held = pool.begin().await.expect("the one connection");
+
+    let busy = |what: &str, e: sa::SchemaFail| {
+        assert_eq!(e.fault_class(), FaultClass::Busy, "{what}: {e}");
+        let refused = apply_op::ApplyRefused::from_fault(e.fault_class(), e);
+        assert_eq!(refused.code(), ordo_api::ErrorCode::ServerBusy, "{what}");
+    };
+    busy(
+        "plan",
+        sa::plan_with(&pool, &program, &sa::Choices::default(), None)
+            .await
+            .expect_err("no connection to plan on"),
+    );
+    busy(
+        "create",
+        sa::create_schema(&pool, &program, "test", "test")
+            .await
+            .expect_err("no connection to create on"),
+    );
+    busy(
+        "safe apply",
+        sa::apply_safe(&pool, &program, "test", "test", None)
+            .await
+            .expect_err("no connection to apply on"),
+    );
+    busy(
+        "orphans",
+        sa::record_orphans(&pool, &program.schema, &program, None, "test")
+            .await
+            .expect_err("no connection to record on"),
+    );
+    busy(
+        "trade",
+        sa::trade_kept(&pool, &pool, &program.version)
+            .await
+            .expect_err("no connection to read the registry on"),
+    );
+
+    // Through the op's own path: the preview plans first, so its answer is
+    // the plan's, and the edge answers it 503 with `Retry-After`.
+    let refused = apply_op::preview(&pool, V1)
+        .await
+        .expect_err("no connection to preview on");
+    assert_eq!(refused.code(), ordo_api::ErrorCode::ServerBusy, "{refused}");
+    let response = axum::response::IntoResponse::into_response(ordo_api::ApiError::new(
+        refused.code(),
+        refused.to_string(),
+    ));
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .is_some());
+
+    drop(held);
+    assert!(
+        sa::plan_with(&pool, &program, &sa::Choices::default(), None)
+            .await
+            .is_ok(),
+        "planned once the connection is back"
+    );
+}
+
 // ── the refusal classes ──────────────────────────────────────────────────
 
 /// A program the load gate would refuse over this database comes back as

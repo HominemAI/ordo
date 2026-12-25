@@ -35,6 +35,10 @@ domain notes @ 0.2.1
 # - As itself, with nobody signed in there, `publicNotes` answers the notes
 #   tagged `public`. `myNotes` answers nothing as itself: no acl row names a
 #   deployment.
+# - `std.space.setGrantee` comes with `as itself`, with no line: an owner of
+#   a tenant here lets a team of note_viewer in, so its routine reads that
+#   tenant's public notes as itself. Each tenant keeps its own list; the
+#   owner turns it off there or from note_viewer's page.
 grant note_viewer as itself {
   myNotes
   publicNotes

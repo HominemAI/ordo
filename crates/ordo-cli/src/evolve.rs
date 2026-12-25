@@ -205,6 +205,9 @@ pub(crate) async fn run(flags: Flags) -> Outcome {
             r["line"].as_str().unwrap_or("?")
         ));
     }
+    for line in ordo_host::op_changes::OpChanges::from_json(&row["ops"]).lines() {
+        out.push_str(&format!("OP         {line}\n"));
+    }
     for w in row["warnings"].as_array().into_iter().flatten() {
         out.push_str(&format!("WARNING    {}\n", w.as_str().unwrap_or("?")));
     }
@@ -401,9 +404,12 @@ fn write_receipt(dir: &str, row: &serde_json::Value) -> Result<String, String> {
         safe(row["from"].as_str().unwrap_or("from")),
         safe(row["to"].as_str().unwrap_or("to"))
     ));
+    // The op changes beside the receipt, not in it: the digest is the
+    // receipt's alone.
     let body = serde_json::json!({
         "digest": row["digest"],
         "receipt": row["receipt"],
+        "ops": row["ops"],
     });
     std::fs::write(&path, ordo_plan::artifact::to_bytes(&body))
         .map_err(|e| format!("{}: {e}", path.display()))?;

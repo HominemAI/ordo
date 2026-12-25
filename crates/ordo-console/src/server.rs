@@ -506,7 +506,13 @@ impl Console {
             DoorLink::new(
                 &cfg.deployment,
                 &cfg.door_space,
-                DoorClient::new(url),
+                DoorClient::new(url)
+                    .with_call_timeout(cfg.door_timeout)
+                    .with_max_answer(cfg.door_max_answer)
+                    .with_limit_settings(
+                        crate::config::DOOR_TIMEOUT_ENV,
+                        crate::config::DOOR_MAX_ANSWER_ENV,
+                    ),
                 store.clone(),
                 sealing.clone(),
                 opts.clock.clone(),
@@ -1087,12 +1093,14 @@ async fn identity_passthrough(State(c): State<Console>, req: axum::extract::Requ
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
         .collect();
-    let body = match axum::body::to_bytes(req.into_body(), crate::identity::MAX_PASS_BYTES).await {
+    let max = client.settings().limits.pass_max_bytes;
+    let body = match axum::body::to_bytes(req.into_body(), max).await {
         Ok(b) => b.to_vec(),
         Err(_) => {
             return ConsoleError::BadRequest(format!(
-                "a request to the identity service is at most {} bytes",
-                crate::identity::MAX_PASS_BYTES
+                "a request to the identity service is at most {max} bytes; to allow more, \
+                 raise {} (now {max} bytes)",
+                crate::identity::PASS_MAX_BYTES_ENV
             ))
             .into_response()
         }
@@ -1114,7 +1122,7 @@ async fn identity_passthrough(State(c): State<Console>, req: axum::extract::Requ
             }
             res
         }
-        Err(e) => ConsoleError::Identity(e).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 

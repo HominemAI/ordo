@@ -36,19 +36,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-# The one client to the deployment's door and its typed error, shared with
-# the CLI, the step door and the peer client (`door.rs`).
+# The one client and its typed error, shared with the CLI, the step door and
+# the peer client: to the deployment's door (`door.rs`) and to the identity
+# service (`identity.rs`).
 ordo-door-client = { path = "../ordo-door-client" }
-# The client to the identity service (`identity.rs`): HTTP/1.1 over a plain
-# socket to loopback, or TLS (rustls, TLS 1.2 and up, the web PKI roots) to
-# anywhere else. All already in the tree: hyper through axum, rustls through
-# `ordo-egress`.
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-webpki-roots = "0.26"
 # The console key (G14): an Ed25519 pair the console makes and signs its
 # sign-in challenges with. The private half is sealed in the console database.
 ed25519-dalek = "3"

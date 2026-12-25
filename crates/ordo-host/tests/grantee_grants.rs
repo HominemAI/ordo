@@ -116,7 +116,8 @@ async fn a_grant_is_expanded_last_match_wins_and_stored_with_the_version() {
     assert!(
         has(
             &r.notes,
-            "billing: 1 op(s), on behalf of a person or as itself: archiveNote"
+            "billing: 2 op(s), on behalf of a person or as itself: archiveNote, \
+             std.space.setGrantee (comes with `as itself`)"
         ),
         "{:#?}",
         r.notes
@@ -131,7 +132,8 @@ async fn a_grant_is_expanded_last_match_wins_and_stored_with_the_version() {
                 name: "billing".into(),
                 provider: false,
                 as_itself: true,
-                ops: vec!["archiveNote".into()],
+                // Named by no line: it comes with `as itself` (ask 13).
+                ops: vec!["archiveNote".into(), "std.space.setGrantee".into()],
             },
             Expanded {
                 name: "note_viewer".into(),
@@ -395,11 +397,26 @@ fn notes_v2_with_a_grant_to_note_viewer_compiles_and_expands() {
     let own = cg::expand(&program.schema.grants[0], &ops).expect("expands");
     assert_eq!(
         own.grant.ops,
-        ["myNotes", "publicNotes", "std.person.tenants"]
+        [
+            "myNotes",
+            "publicNotes",
+            "std.person.tenants",
+            "std.space.setGrantee"
+        ]
     );
     assert!(own.grant.as_itself);
+    // notes v2 names no `std.space.setGrantee`: it comes with `as itself`.
+    assert_eq!(
+        own.by.get("std.space.setGrantee").map(String::as_str),
+        Some(cg::COMES_WITH_AS_ITSELF)
+    );
     let x = cg::expand(&program.schema.grants[1], &ops).expect("expands");
     let granted = &x.grant.ops;
+    // A grant without `as itself` never gets it.
+    assert!(
+        !granted.iter().any(|o| o == "std.space.setGrantee"),
+        "{granted:?}"
+    );
     for want in [
         "std.notes.get",
         "std.notes.list",

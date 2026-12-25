@@ -106,6 +106,7 @@ mod assessed;
 mod choices;
 mod conversions;
 mod execution;
+mod fail;
 mod forward;
 mod map;
 mod naming;
@@ -132,6 +133,7 @@ pub use execution::{
     execute, execute_with, ExecFailure, Executed, LockPolicy, LOCK_BACKOFF_MS, LOCK_RETRIES,
     LOCK_TIMEOUT_MS,
 };
+pub use fail::SchemaFail;
 pub use forward::{
     apply_everywhere, apply_everywhere_except_default, bring_forward, bring_forward_from,
     forward_target, record_version_if_behind, Everywhere, Forward, ForwardRefused, Forwarded,

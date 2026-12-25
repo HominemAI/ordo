@@ -89,6 +89,7 @@ export const REFUSAL_CLASSES = [
   'space_unavailable',
   'peer_unavailable',
   'peer_refused',
+  'tenant_not_let_in',
   'statement_timeout',
   'tenant_refused',
   'tenant_not_ready',
@@ -229,6 +230,9 @@ const DISPOSITIONS: Partial<Record<DoorCode, Disposition>> = {
   access_guard: 'denied',
   // The other deployment refused the read; it decides what it opens.
   peer_refused: 'denied',
+  // The tenant named at another deployment has not let this calling space
+  // in; an owner of that tenant lets it in.
+  tenant_not_let_in: 'denied',
   delegation_required: 'denied',
   caller_supplied: 'denied',
   // The app developer requires a verified email address and the person has

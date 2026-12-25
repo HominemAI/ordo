@@ -9,12 +9,21 @@
 //! console's client, which already held the rule, and moved here so the
 //! other three stop carrying their own.
 //!
+//! The identity service speaks the same wire (JSON and the house error
+//! envelope), so the CLI's `ordo login`, `whoami` and `people` and the
+//! console's key fetch, relayed calls and pass-through reach it through
+//! this client too. [`DoorClient::pass`] is the pass-through: a request
+//! sent as it came, its answer kept whole.
+//!
 //! Every failure is one [`DoorError`]. It keeps the door's error code, the
-//! HTTP status, the `Retry-After` the door sent and the cause underneath,
-//! and says what a caller can do: [`DoorError::action`] (retry, refuse,
-//! fix input) and [`DoorError::class`] (the house [`FaultClass`]). Each
-//! caller turns it into its own answer at one edge: an HTTP answer in the
-//! console, a printed refusal in the CLI, a refusal line in promotion.
+//! HTTP status, the `Retry-After` the door sent, the setting a refusal
+//! names, the door's own `retry` word and the cause underneath, and says
+//! what a caller can do: [`DoorError::action`] (retry, refuse, fix input)
+//! and [`DoorError::class`] (the house [`FaultClass`]). Each caller turns
+//! it into its own answer at one edge: an HTTP answer in the console, a
+//! printed refusal in the CLI, a refusal line in promotion. Its `Display`
+//! speaks of "the deployment"; a caller of another service writes its own
+//! words from the case.
 //!
 //! # What it does not do
 //!
@@ -28,8 +37,9 @@
 //!
 //! Whether a plain `http://` address is taken is each caller's setting
 //! (`ORDO_CONSOLE_DOOR_PLAIN_HTTP`, `ORDO_PROMOTION_PLAIN_HTTP`,
-//! `ORDO_PEER_PLAIN_HTTP`), so [`DoorUrl::parse`] only parses and
-//! [`DoorUrl::plain_to_remote`] says when a caller's rule applies.
+//! `ORDO_PEER_PLAIN_HTTP`, `ORDO_IDENTITY_PLAIN_HTTP`), so
+//! [`DoorUrl::parse`] only parses and [`DoorUrl::plain_to_remote`] says
+//! when a caller's rule applies.
 
 use std::fmt;
 use std::sync::Arc;
@@ -74,7 +84,13 @@ pub enum DoorError {
     /// address held. Worth retrying.
     Unreachable { url: String, cause: std::io::Error },
     /// The call did not finish within its time, `secs`. Worth retrying.
-    TimedOut { url: String, secs: u64 },
+    /// `setting` is the setting that holds the time, when the caller named
+    /// one ([`DoorClient::with_limit_settings`], [`DoorError::naming_timeout`]).
+    TimedOut {
+        url: String,
+        secs: u64,
+        setting: Option<String>,
+    },
     /// TLS could not be set up with the address. A setting or a
     /// certificate to fix, not a retry.
     Tls {
@@ -93,20 +109,28 @@ pub enum DoorError {
         retry_after: Option<Duration>,
         code: String,
         message: String,
+        setting: Option<String>,
+        retry: Option<bool>,
     },
     /// The door answered with a refusal (another 4xx). `code` is the
     /// door's own word (empty when the answer carried none), `message` its
-    /// sentence.
+    /// sentence, `setting` the setting it names to change, and `retry` its
+    /// own word on whether the same call can succeed later (the identity
+    /// service and the console send one; a door does not).
     Refused {
         status: u16,
         code: String,
         message: String,
+        setting: Option<String>,
+        retry: Option<bool>,
     },
     /// The door answered with a failure of its own (5xx).
     Failed {
         status: u16,
         code: String,
         message: String,
+        setting: Option<String>,
+        retry: Option<bool>,
     },
     /// The door answered something this client cannot read: a success
     /// that is not JSON, or an op's answer without rows.
@@ -116,7 +140,13 @@ pub enum DoorError {
         why: String,
     },
     /// The answer was longer than the most this reads, `max` bytes.
-    TooLarge { url: String, max: usize },
+    /// `setting` is the setting that holds the limit, when the caller
+    /// named one.
+    TooLarge {
+        url: String,
+        max: usize,
+        setting: Option<String>,
+    },
     /// The HTTP exchange broke part way.
     Protocol {
         url: String,
@@ -126,7 +156,13 @@ pub enum DoorError {
 
 impl DoorError {
     /// What a caller can do about it, from the case and never the words.
+    /// An answer that carried the door's own `retry` word goes by it.
     pub fn action(&self) -> Action {
+        match self.retry_word() {
+            Some(true) => return Action::Retry,
+            Some(false) => return Action::Refuse,
+            None => {}
+        }
         match self {
             DoorError::Unreachable { .. }
             | DoorError::TimedOut { .. }
@@ -140,8 +176,15 @@ impl DoorError {
         }
     }
 
-    /// The house class of it: busy, retryable, refused, broken.
+    /// The house class of it: busy, retryable, refused, broken. A refusal
+    /// the door itself says is worth retrying is retryable.
     pub fn class(&self) -> FaultClass {
+        if let DoorError::Refused {
+            retry: Some(true), ..
+        } = self
+        {
+            return FaultClass::Retryable;
+        }
         match self {
             DoorError::Unreachable { .. }
             | DoorError::TimedOut { .. }
@@ -195,6 +238,39 @@ impl DoorError {
         }
     }
 
+    /// The setting the door's refusal names to change, when it named one.
+    pub fn setting(&self) -> Option<&str> {
+        match self {
+            DoorError::Busy { setting, .. }
+            | DoorError::Refused { setting, .. }
+            | DoorError::Failed { setting, .. }
+            | DoorError::TimedOut { setting, .. }
+            | DoorError::TooLarge { setting, .. } => setting.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// This error, with `name` as the setting that holds the time it ran
+    /// past. Only a [`DoorError::TimedOut`] takes it; any other error comes
+    /// back as it was. A caller that allows a call more time than its
+    /// client's default names the setting that holds that time here.
+    pub fn naming_timeout(mut self, name: &str) -> DoorError {
+        if let DoorError::TimedOut { setting, .. } = &mut self {
+            *setting = Some(name.to_string());
+        }
+        self
+    }
+
+    /// The door's own `retry` word, when its answer carried one.
+    pub fn retry_word(&self) -> Option<bool> {
+        match self {
+            DoorError::Busy { retry, .. }
+            | DoorError::Refused { retry, .. }
+            | DoorError::Failed { retry, .. } => *retry,
+            _ => None,
+        }
+    }
+
     /// The wait the door asked for, when it sent `Retry-After` in seconds.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -234,10 +310,16 @@ impl fmt::Display for DoorError {
             DoorError::Unreachable { url, cause } => {
                 write!(f, "the deployment is not answering at {url}: {cause}")
             }
-            DoorError::TimedOut { url, secs } => write!(
-                f,
-                "the deployment at {url} did not answer within {secs} seconds"
-            ),
+            DoorError::TimedOut { url, secs, setting } => {
+                write!(
+                    f,
+                    "the deployment at {url} did not answer within {secs} seconds"
+                )?;
+                match setting {
+                    Some(s) => write!(f, "; to wait longer, raise {s} (now {secs} seconds)"),
+                    None => Ok(()),
+                }
+            }
             DoorError::Tls { url, cause } => write!(
                 f,
                 "a TLS connection to {url} could not be made ({cause}); check the address \
@@ -266,6 +348,7 @@ impl fmt::Display for DoorError {
                 status,
                 code,
                 message,
+                ..
             } => write!(
                 f,
                 "the deployment refused ({}): {message}",
@@ -275,6 +358,7 @@ impl fmt::Display for DoorError {
                 status,
                 code,
                 message,
+                ..
             } => write!(
                 f,
                 "the deployment failed ({}): {message}",
@@ -283,10 +367,16 @@ impl fmt::Display for DoorError {
             DoorError::Unreadable { url, status, why } => {
                 write!(f, "the deployment at {url} answered {status} {why}")
             }
-            DoorError::TooLarge { url, max } => write!(
-                f,
-                "the deployment at {url} answered more than {max} bytes, the most this reads"
-            ),
+            DoorError::TooLarge { url, max, setting } => {
+                write!(
+                    f,
+                    "the deployment at {url} answered more than {max} bytes, the most this reads"
+                )?;
+                match setting {
+                    Some(s) => write!(f, "; to read more, raise {s} (now {max} bytes)"),
+                    None => Ok(()),
+                }
+            }
             DoorError::Protocol { url, cause } => {
                 write!(f, "the exchange with {url} broke off: {cause}")
             }
@@ -533,6 +623,19 @@ pub fn op_rows(url: &DoorUrl, name: &str, answer: &Value) -> Result<Vec<Value>, 
 
 // ── one request ───────────────────────────────────────────────────────────
 
+/// How long a call may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timeout {
+    /// The client's own ([`DoorClient::with_call_timeout`], else
+    /// [`CALL_TIMEOUT`]).
+    Client,
+    /// This long.
+    Within(Duration),
+    /// No bound, as a caller that sets its own (the CLI's
+    /// `--door-timeout-secs`) chooses when it sets none.
+    Unbounded,
+}
+
 /// One call to a door.
 #[derive(Debug, Clone)]
 pub struct DoorRequest<'a> {
@@ -542,10 +645,8 @@ pub struct DoorRequest<'a> {
     pub bearer: Option<&'a str>,
     pub space: Option<&'a str>,
     pub body: Option<&'a Value>,
-    /// How long the call may take, connect to last byte. `None`: no bound,
-    /// as a caller that sets its own (the CLI's `--door-timeout-secs`)
-    /// chooses when it sets none.
-    pub timeout: Option<Duration>,
+    /// How long the call may take, connect to last byte.
+    pub timeout: Timeout,
     /// A 2xx answer is one JSON record a line (`/usage`), gathered into an
     /// array.
     pub lines: bool,
@@ -559,7 +660,7 @@ impl<'a> DoorRequest<'a> {
             bearer: None,
             space: None,
             body: None,
-            timeout: Some(CALL_TIMEOUT),
+            timeout: Timeout::Client,
             lines: false,
         }
     }
@@ -585,13 +686,16 @@ impl<'a> DoorRequest<'a> {
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.timeout = Timeout::Within(timeout);
         self
     }
 
     /// The bound given, or none at all.
     pub fn timeout_or_none(mut self, timeout: Option<Duration>) -> Self {
-        self.timeout = timeout;
+        self.timeout = match timeout {
+            Some(t) => Timeout::Within(t),
+            None => Timeout::Unbounded,
+        };
         self
     }
 }
@@ -605,6 +709,10 @@ pub struct DoorClient {
     tls: Option<Arc<rustls::ClientConfig>>,
     idempotency_key: Option<String>,
     max_answer: usize,
+    call_timeout: Duration,
+    /// The settings a client-side limit names when it is hit.
+    timeout_setting: Option<String>,
+    answer_setting: Option<String>,
 }
 
 impl fmt::Debug for DoorClient {
@@ -636,6 +744,9 @@ impl DoorClient {
             tls,
             idempotency_key: None,
             max_answer: MAX_ANSWER_BYTES,
+            call_timeout: CALL_TIMEOUT,
+            timeout_setting: None,
+            answer_setting: None,
         }
     }
 
@@ -653,8 +764,49 @@ impl DoorClient {
         self
     }
 
+    /// This client giving each call that names no time of its own `timeout`
+    /// rather than [`CALL_TIMEOUT`].
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// This client naming `timeout` and `answer`, the settings that hold
+    /// its call time and its answer size, in the error a call that hits
+    /// either limit returns. The client reads no environment: its caller
+    /// reads the settings and says here what they are called.
+    pub fn with_limit_settings(mut self, timeout: &str, answer: &str) -> Self {
+        self.timeout_setting = Some(timeout.to_string());
+        self.answer_setting = Some(answer.to_string());
+        self
+    }
+
     pub fn url(&self) -> &DoorUrl {
         &self.url
+    }
+
+    /// The time a call gets when it names none.
+    pub fn call_timeout(&self) -> Duration {
+        self.call_timeout
+    }
+
+    /// A limit this client hit, naming the setting that holds it.
+    fn named(&self, e: DoorError) -> DoorError {
+        match &e {
+            DoorError::TimedOut { .. } => match &self.timeout_setting {
+                Some(s) => e.naming_timeout(s),
+                None => e,
+            },
+            DoorError::TooLarge { url, max, .. } => match &self.answer_setting {
+                Some(s) => DoorError::TooLarge {
+                    url: url.clone(),
+                    max: *max,
+                    setting: Some(s.clone()),
+                },
+                None => e,
+            },
+            _ => e,
+        }
     }
 
     /// `POST <path>` with a JSON body, and the bearer when there is one.
@@ -695,11 +847,11 @@ impl DoorClient {
         read: bool,
         params: &Value,
     ) -> Result<Vec<Value>, DoorError> {
-        self.op_within(name, space, bearer, read, params, CALL_TIMEOUT)
+        self.op_within(name, space, bearer, read, params, self.call_timeout)
             .await
     }
 
-    /// [`DoorClient::op`], allowed `timeout` rather than [`CALL_TIMEOUT`].
+    /// [`DoorClient::op`], allowed `timeout` rather than the client's own.
     pub async fn op_within(
         &self,
         name: &str,
@@ -793,27 +945,99 @@ impl DoorClient {
                 url: shown.clone(),
                 cause,
             })?;
-        let exchange = self.exchange(&shown, req);
-        let (status, retry_after, raw) = match r.timeout {
-            None => exchange.await?,
+        let (status, headers, raw) = self
+            .timed(
+                &shown,
+                req,
+                match r.timeout {
+                    Timeout::Client => Some(self.call_timeout),
+                    Timeout::Within(t) => Some(t),
+                    Timeout::Unbounded => None,
+                },
+            )
+            .await?;
+        let retry_after = headers
+            .get(hyper::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        read_answer(&shown, status, retry_after, &raw, r.lines)
+    }
+
+    /// Pass a request through as it came: `method`, `path_and_query` under
+    /// the address's prefix, `headers` but the hop-by-hop ones and `Host`,
+    /// and `body`. The answer comes back whole, whatever its status, with
+    /// its headers but the hop-by-hop ones and `Content-Length`. Only a
+    /// failure to get an answer is a [`DoorError`]; `timeout` bounds the
+    /// whole exchange.
+    pub async fn pass(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(String, Vec<u8>)],
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Passed, DoorError> {
+        let shown = self
+            .url
+            .url(path_and_query.split('?').next().unwrap_or(path_and_query));
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(format!("{}{path_and_query}", self.url.prefix))
+            .header(hyper::header::HOST, self.url.authority());
+        for (k, v) in headers {
+            let name = k.to_ascii_lowercase();
+            if HOP_BY_HOP.contains(&name.as_str()) || name == "host" {
+                continue;
+            }
+            req = req.header(k.as_str(), v.as_slice());
+        }
+        let req = req
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|cause| DoorError::Request {
+                url: shown.clone(),
+                cause,
+            })?;
+        let (status, headers, raw) = self.timed(&shown, req, Some(timeout)).await?;
+        let headers = headers
+            .iter()
+            .filter(|(k, _)| !HOP_BY_HOP.contains(&k.as_str()) && k.as_str() != "content-length")
+            .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
+            .collect();
+        Ok(Passed {
+            status,
+            headers,
+            body: raw.to_vec(),
+        })
+    }
+
+    /// One exchange, bounded by `timeout` when there is one.
+    async fn timed(
+        &self,
+        shown: &str,
+        req: hyper::Request<Full<Bytes>>,
+        timeout: Option<Duration>,
+    ) -> Result<(u16, hyper::HeaderMap, Bytes), DoorError> {
+        let exchange = self.exchange(shown, req);
+        let answer = match timeout {
+            None => exchange.await,
             Some(limit) => match tokio::time::timeout(limit, exchange).await {
-                Ok(answer) => answer?,
-                Err(_) => {
-                    return Err(DoorError::TimedOut {
-                        url: shown,
-                        secs: limit.as_secs(),
-                    })
-                }
+                Ok(answer) => answer,
+                Err(_) => Err(DoorError::TimedOut {
+                    url: shown.to_string(),
+                    secs: limit.as_secs(),
+                    setting: None,
+                }),
             },
         };
-        read_answer(&shown, status, retry_after, &raw, r.lines)
+        answer.map_err(|e| self.named(e))
     }
 
     async fn exchange(
         &self,
         shown: &str,
         req: hyper::Request<Full<Bytes>>,
-    ) -> Result<(u16, Option<Duration>, Bytes), DoorError> {
+    ) -> Result<(u16, hyper::HeaderMap, Bytes), DoorError> {
         let tcp = tokio::net::TcpStream::connect((self.url.host.as_str(), self.url.port))
             .await
             .map_err(|cause| DoorError::Unreachable {
@@ -844,12 +1068,32 @@ impl DoorClient {
     }
 }
 
+/// One request passed through ([`DoorClient::pass`]): the answer whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passed {
+    pub status: u16,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+/// Headers that belong to one connection, never passed on.
+const HOP_BY_HOP: [&str; 8] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
 async fn drive<T>(
     io: T,
     req: hyper::Request<Full<Bytes>>,
     shown: &str,
     max: usize,
-) -> Result<(u16, Option<Duration>, Bytes), DoorError>
+) -> Result<(u16, hyper::HeaderMap, Bytes), DoorError>
 where
     T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -875,19 +1119,15 @@ where
         }
     };
     let status = res.status().as_u16();
-    let retry_after = res
-        .headers()
-        .get(hyper::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs);
-    let body = Limited::new(res.into_body(), max).collect().await;
+    let (parts, body) = res.into_parts();
+    let body = Limited::new(body, max).collect().await;
     driver.abort();
     match body {
-        Ok(b) => Ok((status, retry_after, b.to_bytes())),
+        Ok(b) => Ok((status, parts.headers, b.to_bytes())),
         Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(DoorError::TooLarge {
             url: shown.to_string(),
             max,
+            setting: None,
         }),
         Err(e) => Err(protocol(e)),
     }
@@ -946,37 +1186,70 @@ fn read_answer(
             why: format!("with something that is not JSON ({e}): {}", shown_text(raw)),
         });
     }
-    let (code, message) = envelope(raw);
+    let Envelope {
+        code,
+        message,
+        setting,
+        retry,
+    } = envelope(raw);
     Err(match status {
         429 | 503 => DoorError::Busy {
             status,
             retry_after,
             code,
             message,
+            setting,
+            retry,
         },
         400..=499 => DoorError::Refused {
             status,
             code,
             message,
+            setting,
+            retry,
         },
         _ => DoorError::Failed {
             status,
             code,
             message,
+            setting,
+            retry,
         },
     })
 }
 
+/// What an error answer says: the door's code, its sentence, the setting
+/// it names and its own `retry` word.
+struct Envelope {
+    code: String,
+    message: String,
+    setting: Option<String>,
+    retry: Option<bool>,
+}
+
 /// The door's error code and message, from either of its two envelopes
-/// (`{"error": {"code", "message"}}` and `{"error": "code", "message"}`).
-/// An answer in neither keeps no code, and its text as the message.
-fn envelope(raw: &[u8]) -> (String, String) {
+/// (`{"error": {"code", "message"}}` and `{"error": "code", "message"}`),
+/// and the `setting` and `retry` either may carry, inside `error` or
+/// beside it. An answer in neither keeps no code, and its text as the
+/// message.
+fn envelope(raw: &[u8]) -> Envelope {
     let json: Value = match serde_json::from_slice(raw) {
         Ok(v) => v,
-        Err(_) => return (String::new(), shown_text(raw)),
+        Err(_) => {
+            return Envelope {
+                code: String::new(),
+                message: shown_text(raw),
+                setting: None,
+                retry: None,
+            }
+        }
     };
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
-    match json.get("error") {
+    let inner = json.get("error").and_then(Value::as_object);
+    let either = |k: &str| inner.and_then(|o| o.get(k)).or_else(|| json.get(k));
+    let setting = text(either("setting")).filter(|s| !s.is_empty());
+    let retry = either("retry").and_then(Value::as_bool);
+    let (code, message) = match json.get("error") {
         Some(Value::Object(o)) => (
             text(o.get("code")).unwrap_or_default(),
             text(o.get("message"))
@@ -993,6 +1266,12 @@ fn envelope(raw: &[u8]) -> (String, String) {
             String::new(),
             text(json.get("message")).unwrap_or_else(|| json.to_string()),
         ),
+    };
+    Envelope {
+        code,
+        message,
+        setting,
+        retry,
     }
 }
 
@@ -1029,6 +1308,52 @@ mod tests {
         ] {
             assert_eq!(DoorUrl::parse(bad).unwrap_err().fault, fault, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pass_keeps_the_answer_whole_and_drops_hop_by_hop_headers() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(
+                b"HTTP/1.1 418 I'm a teapot\r\nx-kept: 1\r\nconnection: close\r\n\
+                  content-length: 2\r\n\r\nno",
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        });
+        let client =
+            DoorClient::new(DoorUrl::parse(&format!("http://127.0.0.1:{port}/id")).unwrap());
+        let p = client
+            .pass(
+                "POST",
+                "/cli/redeem?x=1",
+                &[
+                    ("Upgrade".into(), b"h2c".to_vec()),
+                    ("x-sent".into(), b"yes".to_vec()),
+                ],
+                b"{}".to_vec(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!((p.status, p.body.as_slice()), (418, b"no".as_slice()));
+        assert!(p.headers.iter().any(|(k, _)| k == "x-kept"));
+        assert!(!p
+            .headers
+            .iter()
+            .any(|(k, _)| k == "connection" || k == "content-length"));
+        let req = seen.await.unwrap();
+        assert!(req.starts_with("post /id/cli/redeem?x=1 "), "{req}");
+        assert!(
+            req.contains("x-sent: yes") && !req.contains("upgrade"),
+            "{req}"
+        );
     }
 
     #[test]
@@ -1073,11 +1398,140 @@ mod tests {
         assert_eq!(e.door_message(), Some("<html>bad gateway</html>"));
         assert_eq!(e.action(), Action::Retry);
 
+        // A door's envelope with a setting inside `error`; no retry word, so
+        // the case decides.
+        let e = read_answer(
+            "u",
+            409,
+            None,
+            br#"{"error":{"code":"link_locked","message":"m","setting":"S"}}"#,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(e.setting(), Some("S"));
+        assert_eq!(e.retry_word(), None);
+        assert_eq!(e.action(), Action::Refuse);
+
+        // The identity service's envelope: `retry` and `setting` beside
+        // `error`, and its word decides.
+        let e = read_answer(
+            "u",
+            500,
+            None,
+            br#"{"error":"setting_refused","message":"m","retry":false,"setting":"ORDO_SECURITY_LEVEL"}"#,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(e.setting(), Some("ORDO_SECURITY_LEVEL"));
+        assert_eq!(e.action(), Action::Refuse);
+        assert!(!e.retryable());
+        let e = read_answer(
+            "u",
+            409,
+            None,
+            br#"{"error":"try_again","message":"m","retry":true}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.retryable());
+        assert_eq!(e.class(), FaultClass::Retryable);
+
         let e = read_answer("u", 200, None, b"nope", false).unwrap_err();
         assert!(matches!(e, DoorError::Unreadable { status: 200, .. }));
         assert_eq!(
             read_answer("u", 204, None, b"", false).unwrap(),
             Value::Null
         );
+    }
+    /// A server that reads a request, waits `wait`, then answers `body`.
+    async fn slow_server(wait: Duration, body: String) -> DoorUrl {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(wait).await;
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                                 connection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        DoorUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_call_time_the_caller_sets_applies_and_a_limit_hit_names_its_setting() {
+        let url = slow_server(Duration::from_millis(1500), "{}".into()).await;
+        assert_eq!(DoorClient::new(url.clone()).call_timeout(), CALL_TIMEOUT);
+        let tight = DoorClient::new(url.clone())
+            .with_call_timeout(Duration::from_secs(1))
+            .with_limit_settings("X_TIMEOUT_SETTING", "X_MAX_BYTES_SETTING");
+        let e = tight.get("/p", None, None).await.unwrap_err();
+        assert!(matches!(e, DoorError::TimedOut { secs: 1, .. }), "{e}");
+        assert_eq!(e.setting(), Some("X_TIMEOUT_SETTING"));
+        assert!(
+            e.to_string()
+                .ends_with("raise X_TIMEOUT_SETTING (now 1 seconds)"),
+            "{e}"
+        );
+        // A client that names nothing says nothing.
+        let bare = DoorClient::new(url.clone()).with_call_timeout(Duration::from_secs(1));
+        let e = bare.get("/p", None, None).await.unwrap_err();
+        assert_eq!(e.setting(), None);
+        // A raised time lets the same call through.
+        let roomy = DoorClient::new(url.clone()).with_call_timeout(Duration::from_secs(5));
+        roomy.get("/p", None, None).await.unwrap();
+        // A request's own time outranks the client's, and a caller names
+        // the setting that holds it.
+        let e = roomy
+            .send(DoorRequest::get("/p").timeout(Duration::from_secs(1)))
+            .await
+            .unwrap_err()
+            .naming_timeout("Y_TIMEOUT_SETTING");
+        assert_eq!(e.setting(), Some("Y_TIMEOUT_SETTING"));
+        // No bound at all.
+        roomy
+            .send(DoorRequest::get("/p").timeout_or_none(None))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_cap_names_its_setting_and_a_raised_cap_reads_it() {
+        let big = format!("\"{}\"", "x".repeat(2000));
+        let url = slow_server(Duration::ZERO, big).await;
+        let capped = DoorClient::new(url.clone())
+            .with_max_answer(1000)
+            .with_limit_settings("X_TIMEOUT_SETTING", "X_MAX_BYTES_SETTING");
+        let e = capped.get("/p", None, None).await.unwrap_err();
+        assert!(matches!(e, DoorError::TooLarge { max: 1000, .. }), "{e}");
+        assert_eq!(e.setting(), Some("X_MAX_BYTES_SETTING"));
+        assert!(
+            e.to_string()
+                .ends_with("raise X_MAX_BYTES_SETTING (now 1000 bytes)"),
+            "{e}"
+        );
+        let raised = DoorClient::new(url).with_max_answer(4000);
+        assert!(raised.get("/p", None, None).await.unwrap().is_string());
+        // Naming a timeout leaves a size error alone.
+        let e = DoorError::TooLarge {
+            url: "u".into(),
+            max: 1,
+            setting: None,
+        }
+        .naming_timeout("Y_SETTING");
+        assert_eq!(e.setting(), None);
     }
 }

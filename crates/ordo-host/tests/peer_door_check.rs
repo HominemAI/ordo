@@ -138,9 +138,11 @@ async fn the_own_space_needs_no_row_and_a_tenant_admits_only_the_calling_space_i
     }
     records(&g.door());
 
-    // A tenant with no row: refused, recorded `GranteeNotLetIn`.
+    // A tenant with no row: refused, recorded `GranteeNotLetIn`, and
+    // answered as its own class (owner, 2026-12-24).
     let (s, v) = call(&g.app, &from_x, ACME, LIST, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["code"], "tenant_not_let_in", "{v}");
     assert!(
         v.to_string()
             .contains("has not let in calling space `spc_x`"),
@@ -248,7 +250,7 @@ async fn no_row_another_calling_space_an_erased_space_and_no_such_space_answer_a
     }
     assert_eq!(answers[0].0, StatusCode::FORBIDDEN);
     assert_eq!(
-        answers[0].1["error"]["code"], "access_denied",
+        answers[0].1["error"]["code"], "tenant_not_let_in",
         "{answers:?}"
     );
     let recorded = records(&g.door());

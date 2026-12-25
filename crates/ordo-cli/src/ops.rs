@@ -90,6 +90,7 @@ pub const APP_PLATFORM_OPS: &[&str] = &[
     "std.delegation.mine",
     "std.delegation.review",
     "std.delegation.revoke",
+    "std.peer.setGrantee",
     "std.space.addToGroup",
     "std.space.admit",
     "std.space.createGroup",

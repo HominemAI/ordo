@@ -66,6 +66,44 @@ pub const KEY_ROTATE_DAYS_ENV: &str = "ORDO_CONSOLE_KEY_ROTATE_DAYS";
 pub const DEFAULT_KEY_ROTATE_DAYS: u64 = 30;
 /// The longest a deployment owner may set: a year.
 pub const MAX_KEY_ROTATE_DAYS: u64 = 365;
+/// How long one call to the deployment's door may take, connect to last
+/// byte. Raise it for a deployment whose reads are slow.
+pub const DOOR_TIMEOUT_ENV: &str = "ORDO_CONSOLE_DOOR_TIMEOUT_SECS";
+/// How long a call that changes the deployment's program may take (apply,
+/// activate, revoke). An apply waits up to 30 seconds for another apply's
+/// lock before it runs its schema changes.
+pub const DEPLOY_TIMEOUT_ENV: &str = "ORDO_CONSOLE_DEPLOY_TIMEOUT_SECS";
+/// The most bytes the console reads in one answer from the door.
+pub const DOOR_MAX_ANSWER_ENV: &str = "ORDO_CONSOLE_DOOR_MAX_ANSWER_BYTES";
+/// A bounded setting: its default, floor and cap, in the unit it names.
+#[derive(Debug, Clone, Copy)]
+pub struct Bounds {
+    pub default: u64,
+    pub min: u64,
+    pub max: u64,
+}
+/// [`DOOR_TIMEOUT_ENV`]: 15 seconds, 1 to 3600. A timeout of 0 refuses every
+/// call; past an hour a stuck call holds its connection and its page.
+pub const DOOR_TIMEOUT_SECS: Bounds = Bounds {
+    default: 15,
+    min: 1,
+    max: 3600,
+};
+/// [`DEPLOY_TIMEOUT_ENV`]: 180 seconds, 30 to 3600. Below 30 an apply that
+/// waits for the lock is cut off by design.
+pub const DEPLOY_TIMEOUT_SECS: Bounds = Bounds {
+    default: 180,
+    min: 30,
+    max: 3600,
+};
+/// [`DOOR_MAX_ANSWER_ENV`]: 4 MiB, 64 KiB to 256 MiB. Below 64 KiB a
+/// program or a list of versions no longer fits; above 256 MiB the cap no
+/// longer protects the console's memory.
+pub const DOOR_MAX_ANSWER_BYTES: Bounds = Bounds {
+    default: 4 * 1024 * 1024,
+    min: 64 * 1024,
+    max: 256 * 1024 * 1024,
+};
 /// The console's sealing key: managed secrets are sealed with it.
 pub const KEY_FILE_ENV: &str = "ORDO_CONSOLE_KEY_FILE";
 
@@ -250,6 +288,12 @@ pub struct ConsoleConfig {
     pub session_max_secs: u64,
     /// [`KEY_ROTATE_DAYS_ENV`].
     pub key_rotate_days: u64,
+    /// [`DOOR_TIMEOUT_ENV`].
+    pub door_timeout: std::time::Duration,
+    /// [`DEPLOY_TIMEOUT_ENV`].
+    pub deploy_timeout: std::time::Duration,
+    /// [`DOOR_MAX_ANSWER_ENV`], in bytes.
+    pub door_max_answer: usize,
     pub mode: Mode,
     pub runtime: RuntimeSettings,
 }
@@ -342,6 +386,9 @@ impl ConsoleConfig {
                 }
             },
         };
+        let door_timeout = bounded(get, DOOR_TIMEOUT_ENV, DOOR_TIMEOUT_SECS, "seconds")?;
+        let deploy_timeout = bounded(get, DEPLOY_TIMEOUT_ENV, DEPLOY_TIMEOUT_SECS, "seconds")?;
+        let door_max_answer = bounded(get, DOOR_MAX_ANSWER_ENV, DOOR_MAX_ANSWER_BYTES, "bytes")?;
         // The one place the mode is settled: the supervisor's socket.
         let socket = get(SUPERVISOR_SOCKET_ENV)
             .map(|v| v.trim().to_string())
@@ -404,6 +451,9 @@ impl ConsoleConfig {
             session_idle_secs,
             session_max_secs,
             key_rotate_days,
+            door_timeout: std::time::Duration::from_secs(door_timeout),
+            deploy_timeout: std::time::Duration::from_secs(deploy_timeout),
+            door_max_answer: door_max_answer as usize,
             mode,
             runtime,
         })
@@ -433,6 +483,34 @@ fn secs(
                 ),
             )),
         },
+    }
+}
+
+/// A whole number from `b.min` to `b.max` in `unit`, or `b.default` when
+/// unset. Anything else refuses, naming the setting, the value and the
+/// range.
+pub(crate) fn bounded(
+    get: &dyn Fn(&str) -> Option<String>,
+    var: &'static str,
+    b: Bounds,
+    unit: &str,
+) -> Result<u64, ConsoleError> {
+    let Some(v) = get(var).filter(|v| !v.trim().is_empty()) else {
+        return Ok(b.default);
+    };
+    match v.trim().parse::<u64>() {
+        Ok(n) if (b.min..=b.max).contains(&n) => Ok(n),
+        _ => Err(ConsoleError::setting(
+            var,
+            format!(
+                "is `{v}`, which is not a whole number of {unit} from {} to {}",
+                b.min, b.max
+            ),
+            format!(
+                "Set {var} to {} to {} {unit}, or unset it for {}",
+                b.min, b.max, b.default
+            ),
+        )),
     }
 }
 
@@ -548,6 +626,57 @@ mod tests {
         assert_eq!(empty.setting_name(), Some(DATABASE_URL_FILE_ENV));
         let missing = db(&[(DATABASE_URL_FILE_ENV, "/nonexistent/url")], &[]).unwrap_err();
         assert_eq!(missing.setting_name(), Some(DATABASE_URL_FILE_ENV));
+    }
+
+    fn with_var(name: &'static str, value: Option<&str>) -> Result<ConsoleConfig, ConsoleError> {
+        let vars = std::collections::HashMap::from([
+            (DATABASE_URL_ENV, "host=/tmp user=console dbname=c"),
+            (ORIGIN_ENV, "https://console.example.com"),
+        ]);
+        ConsoleConfig::from_vars(&|k| {
+            if k == name {
+                return value.map(str::to_string);
+            }
+            vars.get(k).map(|v| v.to_string())
+        })
+    }
+
+    #[test]
+    fn the_door_limits_default_to_what_they_were() {
+        let c = with_var(DOOR_TIMEOUT_ENV, None).unwrap();
+        assert_eq!(c.door_timeout, ordo_door_client::CALL_TIMEOUT);
+        assert_eq!(c.deploy_timeout.as_secs(), 180);
+        assert_eq!(c.door_max_answer, ordo_door_client::MAX_ANSWER_BYTES);
+    }
+
+    #[test]
+    fn each_door_limit_is_read_and_refuses_outside_its_range_naming_it() {
+        for (name, ok, floor_below, cap_above) in [
+            (DOOR_TIMEOUT_ENV, "20", "0", "3601"),
+            (DEPLOY_TIMEOUT_ENV, "300", "29", "3601"),
+            (DOOR_MAX_ANSWER_ENV, "1048576", "65535", "268435457"),
+        ] {
+            let c = with_var(name, Some(ok)).unwrap();
+            let got = match name {
+                DOOR_TIMEOUT_ENV => c.door_timeout.as_secs(),
+                DEPLOY_TIMEOUT_ENV => c.deploy_timeout.as_secs(),
+                _ => c.door_max_answer as u64,
+            };
+            assert_eq!(got.to_string(), ok, "{name}");
+            for bad in [floor_below, cap_above, "soon", "-1"] {
+                let e = with_var(name, Some(bad)).unwrap_err();
+                assert_eq!(e.setting_name(), Some(name), "{name}={bad}");
+                let text = e.to_string();
+                assert!(text.contains(&format!("`{bad}`")), "{text}");
+                assert!(text.contains(" to "), "{text}");
+            }
+        }
+        // The range is in the words.
+        let e = with_var(DEPLOY_TIMEOUT_ENV, Some("5"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("from 30 to 3600"), "{e}");
+        assert!(e.contains("or unset it for 180"), "{e}");
     }
 
     #[test]

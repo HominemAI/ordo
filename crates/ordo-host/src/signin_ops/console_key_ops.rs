@@ -34,6 +34,10 @@ pub use never_exempt::NEVER_EXEMPT;
 ///   access profile and a member's own access; read and set admission; a
 ///   tenant's recovery of a member it created, its approval, and its
 ///   recovery settings.
+/// - Federation I8 (owner, 2026-12-24, ask 13): the tenant's list of the
+///   calling spaces it let in, and turning a row on or off. The list is
+///   the same at every deployment; with no grant marked `as itself` it is
+///   empty.
 ///
 /// The door still asks whether the deployment owner holds a role there
 /// that may call the op: the owner role for the exit, bucket, membership
@@ -41,7 +45,7 @@ pub use never_exempt::NEVER_EXEMPT;
 /// owner holds no role answers nothing. Owner succession
 /// (`std.space.succeedOwner`) answers in the deployment's own space, so it
 /// is not listed here.
-pub const TENANT_OPS_OPEN: [&str; 35] = [
+pub const TENANT_OPS_OPEN: [&str; 37] = [
     crate::exit_ops::EXPORT,
     crate::exit_ops::DELETE,
     crate::bucket_ops::ATTACH_BUCKET,
@@ -78,6 +82,9 @@ pub const TENANT_OPS_OPEN: [&str; 35] = [
     crate::identity_ops::RECOVER_MEMBER,
     crate::identity_ops::APPROVE_MEMBER_RECOVERY,
     crate::identity_ops::SET_RECOVERY_POLICY,
+    // Federation I8: the Grantees screen.
+    crate::space_grantees::GRANTEES,
+    crate::space_grantees::SET_GRANTEE,
 ];
 
 /// The one check of where a console key session may go: the relayed touch

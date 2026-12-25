@@ -704,6 +704,10 @@ pub struct ExecError {
     /// `space_paused` honours it, and only for 4xx and 503: the pause
     /// answers the app developer set (2026-10-06). The class does not change.
     pub status: Option<u16>,
+    /// `Retry-After`, in seconds, when the refusal comes from a service
+    /// that named its own wait (a granter's busy answer). `None` leaves the
+    /// class's own wait.
+    pub retry_after: Option<u64>,
 }
 
 impl ExecError {
@@ -712,7 +716,14 @@ impl ExecError {
             code,
             message: message.into(),
             status: None,
+            retry_after: None,
         }
+    }
+
+    /// The wait the service that refused asked for, in seconds.
+    pub fn with_retry_after(mut self, secs: Option<u64>) -> Self {
+        self.retry_after = secs;
+        self
     }
 
     /// The executor's own failures — a bug, a disagreement it must not
@@ -896,6 +907,16 @@ impl AccessDecision {
     }
 }
 
+/// Another deployment's call the granter refused by name
+/// ([`AccessChecker::peer_refused`]): the class the door answers, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRefused {
+    /// [`crate::ErrorCode::TenantNotLetIn`] or
+    /// [`crate::ErrorCode::AccessDenied`].
+    pub code: crate::ErrorCode,
+    pub why: String,
+}
+
 /// One check at the door: token + **space** + op → may this principal call
 /// this op *in this space*? Runs before binding, planning, or any executor
 /// work.
@@ -1051,12 +1072,14 @@ pub trait AccessChecker: Send + Sync {
     /// Asked only after [`Self::check`] denied, first: was this another
     /// deployment's call, with a token the identity service signed, that
     /// the granter refused for a reason it names
-    /// (`plan-federation-grants.md` 5, step G3)? The answer is the message:
-    /// which grantee, which op, and the grant line or setting that would
-    /// allow it. The door answers [`crate::ErrorCode::AccessDenied`] with
-    /// it. A token whose signature fails keeps the uniform denial. The
-    /// default is `None`.
-    fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
+    /// (`plan-federation-grants.md` 5, step G3)? The answer is the class
+    /// and the message: which grantee, which op, and the grant line or
+    /// setting that would allow it. The class is
+    /// [`crate::ErrorCode::TenantNotLetIn`] when the tenant named has not
+    /// let the calling space in, else [`crate::ErrorCode::AccessDenied`].
+    /// A token whose signature fails keeps the uniform denial. The default
+    /// is `None`.
+    fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<PeerRefused> {
         None
     }
 

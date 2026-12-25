@@ -293,6 +293,10 @@ pub async fn clone_in(
             .await
             .map(Storage::Own)
             .map_err(|why| {
+                // A busy store refuses nothing: the clone is asked again.
+                if why.is_busy() {
+                    return CloneRefusal::Store(ordo_exec::pool_of(&why));
+                }
                 CloneRefusal::Data(format!("the clone's own database could not be made: {why}"))
             }),
         (true, _) => Ok(Storage::NotGiven),

@@ -211,7 +211,11 @@ struct Recorder {
 }
 
 impl RunHandler for Recorder {
-    fn handle<'a>(&'a self, run: &'a Run, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), String>> {
+    fn handle<'a>(
+        &'a self,
+        run: &'a Run,
+        _ctx: &'a WorkerCtx,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
             self.seen.lock().expect("seen").push(run.clone());
             Ok(())

@@ -270,7 +270,7 @@ impl PeerOps {
         let (version, grants) = door
             .grants_for(grantee)
             .await
-            .map_err(|e| ExecError::new(ErrorCode::ServerBusy, e))?;
+            .map_err(crate::op_store_unavailable)?;
         let open: BTreeSet<&str> = grants
             .iter()
             .flat_map(|g| g.ops.iter().map(String::as_str))

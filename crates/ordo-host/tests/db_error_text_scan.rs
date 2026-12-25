@@ -510,12 +510,89 @@ fn the_typed_store_sites_stay_typed() {
         "ordo-host/src/tenant_ops/create.rs",
         "ordo-peer/src/peer_watch.rs",
         "ordo-signin/src/recovery.rs",
+        "ordo-host/src/peer_door.rs",
+        "ordo-host/src/signin_ops/consent.rs",
+        "ordo-signin/src/session_policy.rs",
+        "ordo-signin/src/tenant_origins.rs",
     ];
-    // What is left, and may only go down.
-    const LEFT: usize = 40;
+    // What is left, by file, and why. A count may only go down, and a file
+    // whose count reaches 0 comes off the list.
+    const LEFT: &[(&str, usize, &str)] = &[
+        // Not a store's error.
+        (
+            "ordo-evolution/src/rollout_strategies.rs",
+            2,
+            "a mail address and job, not a store",
+        ),
+        (
+            "ordo-evolution/src/schema_apply/program.rs",
+            1,
+            "a peer resolve, not a store",
+        ),
+        (
+            "ordo-host/src/evolution_ops/promotion_ops.rs",
+            1,
+            "a stored code map's parse, not a store",
+        ),
+        ("ordo-host/src/routines.rs", 1, "a mail job, not a store"),
+        (
+            "ordo-host/src/runtime/assemble.rs",
+            1,
+            "a file read at boot, not a store",
+        ),
+        (
+            "ordo-host/src/runtime/config.rs",
+            2,
+            "file reads at boot, not a store",
+        ),
+        (
+            "ordo-peer/src/peer_client.rs",
+            1,
+            "a key derivation, not a store",
+        ),
+        (
+            "ordo-signin/src/tenant_providers.rs",
+            4,
+            "a connection's checks and build, not a store",
+        ),
+        // A store's error that refuses the boot or a CLI command in words.
+        (
+            "ordo-host/src/supervisor.rs",
+            3,
+            "the schedule seed at start refuses the boot",
+        ),
+        (
+            "ordo-signin/src/federation.rs",
+            3,
+            "the fingerprint check refuses the boot",
+        ),
+        (
+            "ordo-host/src/tenant_ops/release_check.rs",
+            1,
+            "the CLI override prints it",
+        ),
+        // A store's error only logged, through text by design: the access
+        // rebuild answers its space `server_busy` whatever the class, and
+        // `WorkerError` is text nothing branches on (`worker.rs`).
+        (
+            "ordo-host/src/directory.rs",
+            5,
+            "the access rebuild's reads; logged as BootRefusal::Engine",
+        ),
+        (
+            "ordo-host/src/runtime/door.rs",
+            1,
+            "the access rebuild hook; callers test is_ok or log",
+        ),
+        (
+            "ordo-host/src/workers.rs",
+            3,
+            "the sign-in sweeps' WorkerError, logged",
+        ),
+    ];
     let sources = sources();
     let mut wrong = Vec::new();
-    let mut left = 0;
+    let mut left: Vec<(&str, usize)> = Vec::new();
     for (file, src) in &sources {
         let in_scope = [
             "ordo-host/",
@@ -528,7 +605,10 @@ fn the_typed_store_sites_stay_typed() {
         for line in code_lines(src) {
             let hit = line.contains(flattened.as_str());
             if in_scope && hit {
-                left += 1;
+                match left.iter_mut().find(|(f, _)| f == file) {
+                    Some(l) => l.1 += 1,
+                    None => left.push((file.as_str(), 1)),
+                }
             }
             if typed.contains(&file.as_str()) && (hit || line.contains(registry.as_str())) {
                 wrong.push(format!("{file}: {}", line.trim()));
@@ -547,9 +627,26 @@ fn the_typed_store_sites_stay_typed() {
          `StoreFault` (`ordo_exec::store_fault(e)`) or `SchemaFail`:\n{}",
         wrong.join("\n")
     );
+    let mut over = Vec::new();
+    for (file, n) in &left {
+        let may = LEFT
+            .iter()
+            .find(|(f, _, _)| f == file)
+            .map_or(0, |(_, may, _)| *may);
+        if *n > may {
+            over.push(format!("{file}: {n}, {may} allowed"));
+        }
+    }
+    for (file, may, _) in LEFT {
+        let n = left.iter().find(|(f, _)| f == file).map_or(0, |(_, n)| *n);
+        if n < *may {
+            over.push(format!("{file}: {n}, {may} listed; lower its count to {n}"));
+        }
+    }
     assert!(
-        left <= LEFT,
-        "{left} errors flattened to text in ordo-host, ordo-signin, ordo-evolution and \
-         ordo-peer, {LEFT} allowed; type the new one by its store (`StoreFault`)"
+        over.is_empty(),
+        "errors flattened to text in ordo-host, ordo-signin, ordo-evolution and ordo-peer \
+         differ from the list; type a new one by its store (`StoreFault`):\n{}",
+        over.join("\n")
     );
 }

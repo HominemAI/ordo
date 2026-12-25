@@ -1182,3 +1182,52 @@ async fn a_flood_of_bad_tokens_does_not_cost_a_caller_its_admission() {
     let got = granter.call(&t, "std.journal.list").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 }
+
+/// **A full pool at the peer door is busy** (AGENTS.md rule 9): the
+/// serving version and its grants are read through the pool, and a busy
+/// read keeps its class. `std.peer.grant` answers it `server_busy`, and the
+/// token gate answers `Busy`, never a denial.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_at_the_peer_door_is_busy() {
+    let pg = Pg::scoped("ordo_peer_door_busy");
+    pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .expect("reset");
+    let pool = ordo_exec::Pool::connect(PoolConfig {
+        db: pg.db.clone(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("a pool");
+    let now: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| NOW);
+    let keys = Arc::new(IdentityKeys::new(
+        IdentitySettings {
+            url: ordo_host::identity_keys::service_url("https://ids.invalid", false).unwrap(),
+            issuer: "https://ids.invalid".into(),
+            audience: ordo_identity::deployment_token::audience("notes"),
+        },
+        IdentityKeyStore::memory(),
+        now.clone(),
+    ));
+    let peer = PeerDoor::new(
+        keys,
+        None,
+        Some(pool.clone()),
+        Arc::new(|_: &str| None),
+        now,
+    );
+    let held = pool.begin().await.expect("the one connection");
+    let e = peer
+        .grants_for("billing")
+        .await
+        .expect_err("no connection to read the grants on");
+    assert!(e.is_busy(), "{e}");
+    let answer = ordo_host::op_store_unavailable(e);
+    assert_eq!(answer.code, ordo_api::ErrorCode::ServerBusy, "{answer:?}");
+    assert!(matches!(
+        peer.admit("any token", Some("std.journal.list")).await,
+        ordo_api::TokenGate::Busy
+    ));
+    drop(held);
+}

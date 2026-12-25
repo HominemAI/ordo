@@ -1261,7 +1261,7 @@ impl RoutineRunner {
         pool: &Pool,
         active: &str,
         clock: &(dyn Fn() -> u64 + Send + Sync),
-    ) -> Result<(), String> {
+    ) -> Result<(), ordo_fault::Fail> {
         // **The tenant's own version** (`plan-versions.md` §1.10): the
         // run executes under the version its tenant is pinned to, and
         // runs a routine only that version declares the same way. The
@@ -1278,7 +1278,7 @@ impl RoutineRunner {
             );
             record_skip(pool, run, &run.listener, SKIP_DELETED, clock())
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(ordo_exec::store_fault)?;
             return Ok(());
         }
         let bound = self
@@ -1306,7 +1306,7 @@ impl RoutineRunner {
             );
             record_skip(pool, run, &run.listener, SKIP_UNDECLARED, now)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(ordo_exec::store_fault)?;
             return Ok(());
         };
         let name = routine.name.name.clone();
@@ -1317,7 +1317,7 @@ impl RoutineRunner {
             );
             record_skip(pool, run, &name, SKIP_PAUSED, now)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(ordo_exec::store_fault)?;
             return Ok(());
         }
         let fixture = bound.view.fixture.clone();
@@ -1433,7 +1433,11 @@ impl RoutineRunner {
                 if matches!(e.pool_error(), Some(ordo_exec::PoolError::PinMoved { .. })) {
                     self.spaces.reload_pin(&run.space.0).await;
                 }
-                return Err(format!("routine {name} in {}: {e}", run.space.0));
+                let context = format!("routine {name} in {}", run.space.0);
+                return Err(match e {
+                    ordo_exec::ExecFail::Pool(p) => ordo_exec::store_fault_in(&context, p).into(),
+                    other => format!("{context}: {other}").into(),
+                });
             }
         }
         if let Some(n) = *more.lock().expect("more is not poisoned") {
@@ -1475,7 +1479,11 @@ impl RoutineRunner {
 }
 
 impl RunHandler for RoutineRunner {
-    fn handle<'a>(&'a self, run: &'a Run, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), String>> {
+    fn handle<'a>(
+        &'a self,
+        run: &'a Run,
+        ctx: &'a WorkerCtx,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
             let active = ctx.deployment.current().version.clone();
             self.run(run, &ctx.pool, &active, &|| ctx.now()).await

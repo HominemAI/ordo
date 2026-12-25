@@ -588,9 +588,9 @@ fn op_name_ok(op: &str) -> bool {
 
 impl Ceremony {
     /// Create the request table. Called at boot beside the others.
-    pub async fn ensure_table(pool: &Pool) -> Result<(), String> {
+    pub async fn ensure_table(pool: &Pool) -> Result<(), ordo_exec::PoolError> {
         for ddl in [REQUEST_DDL, REQUEST_INDEX_DDL, REQUEST_AGENT_INDEX_DDL] {
-            pool.rows(ddl).await.map_err(|e| e.to_string())?;
+            pool.rows(ddl).await?;
         }
         Ok(())
     }

@@ -785,7 +785,8 @@ async fn op_changes_are_listed_and_leave_the_digest_as_it_was() {
     grants.ensure_table().await.expect("registry");
     let fixture = ordo_conformance::Fixture::from_source(&c[1], "").expect("compiles");
     let pin = ordo_host::op_catalog::op_pin(&fixture, "allNotes").expect("a pin");
-    for id in ["shr_gil", "shr_old"] {
+    // An agent's approval over it too, counted beside the share.
+    for id in ["shr_gil", "shr_old", "gr_dlg_ann"] {
         grants
             .record(&NewGrant {
                 id: GrantId(id.into()),
@@ -817,8 +818,9 @@ async fn op_changes_are_listed_and_leave_the_digest_as_it_was() {
         done.rendered.ops.lines(),
         [
             "op `allNotes` removed: a call to it is refused once this version serves",
-            "    1 live guest share(s) in space `acme` name `allNotes`: the guest's calls to it \
-             are refused once the space serves this version",
+            "    1 live guest share(s) and 1 live approval(s) for an agent or integration in \
+             space `acme` name `allNotes`: their calls to it are refused once the space serves \
+             this version",
             "op `latestNotes` added",
         ]
     );
@@ -832,4 +834,5 @@ async fn op_changes_are_listed_and_leave_the_digest_as_it_was() {
         evolve::digest_of(&done.rendered.receipt)
     );
     assert_eq!(done.to_json()["ops"]["shares"][0]["shares"], 1);
+    assert_eq!(done.to_json()["ops"]["shares"][0]["approvals"], 1);
 }

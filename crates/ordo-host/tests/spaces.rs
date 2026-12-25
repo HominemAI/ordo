@@ -205,6 +205,7 @@ async fn harness_with(
         delegations: None,
         revocations: None,
         shares: None,
+        names: None,
         second_step: Default::default(),
         console_home: Default::default(),
         deployment: Default::default(),

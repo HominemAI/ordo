@@ -155,6 +155,7 @@ async fn harness(db: &str) -> Harness {
         delegations: None,
         revocations: None,
         shares: None,
+        names: None,
         second_step: Default::default(),
         console_home: Default::default(),
         deployment: Default::default(),

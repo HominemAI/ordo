@@ -830,7 +830,7 @@ impl ShareOps {
     }
 
     /// The tenant's share grants in the names of the version it serves now
-    /// ([`crate::share_names::follow`]), before a window is opened or
+    /// ([`crate::grant_names::follow`]), before a window is opened or
     /// closed: a node that has not read the tenant's new pin yet still
     /// reads current names. A store error is said and leaves the names as
     /// they were: the door then refuses the old ones, nothing more.
@@ -843,7 +843,7 @@ impl ShareOps {
         };
         let tenant = [(space.to_string(), version)];
         if let Err(e) =
-            crate::share_names::follow(&self.members.control, &tenant, (self.now)()).await
+            crate::grant_names::follow(&self.members.control, &tenant, (self.now)()).await
         {
             eprintln!("share: tenant {space}'s shares keep their names for now: {e}");
         }

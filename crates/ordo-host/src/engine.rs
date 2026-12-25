@@ -517,13 +517,19 @@ fn served_specs<'f>(
     if let Some(active) = &served.active {
         let named =
             std::iter::once((active, f)).chain(served.others.iter().map(|(v, o)| (v, o.as_ref())));
+        let mut schemas = Vec::new();
         for (version, fx) in named {
             for s in build_specs(fx) {
                 if let Some(pin) = op_pin(fx, &s.name) {
                     engine.deploy_op_in(version, &s.name, pin);
                 }
             }
+            schemas.push((version.clone(), &fx.schema));
         }
+        // A token made before a rename is read in the names its tenant's
+        // version uses, as a stored grant is rewritten
+        // (`crate::grant_names`).
+        engine.set_restate(crate::grant_names::restater(&schemas));
     }
     specs
 }

@@ -124,6 +124,12 @@ pub struct IdentityAccess {
     /// else. Ordinary capability grants keep the rule that the registry is
     /// never consulted to admit a request.
     pub shares: Option<Arc<dyn ordo_identity::grants::GrantRegistry>>,
+    /// Where the door reads stored program versions to learn the renames
+    /// between the version a token was minted under and the one serving
+    /// its tenant (`crate::grant_names::load_map`), when this node has not
+    /// read them yet: after a restart, or on a replica that never served
+    /// the old version. `None` restates only what the node served.
+    pub names: Option<ordo_exec::Pool>,
     /// What each tenant requires of a session's second step, and what the
     /// deployment does (`plan-second-factor.md` §5.4). Set once, from the
     /// object the sign-in gate and the admission op share, so a level an owner
@@ -330,6 +336,7 @@ impl IdentityAccess {
             delegations: None,
             revocations: None,
             shares: None,
+            names: None,
             second_step: std::sync::OnceLock::new(),
             console_home: std::sync::OnceLock::new(),
             clones: std::sync::OnceLock::new(),
@@ -337,6 +344,39 @@ impl IdentityAccess {
             peer: std::sync::OnceLock::new(),
             custody: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Give the door the database its stored versions are read from, for
+    /// a token minted before a rename ([`IdentityAccess::names`]).
+    pub fn with_names(mut self, control: ordo_exec::Pool) -> IdentityAccess {
+        self.names = Some(control);
+        self
+    }
+
+    /// The renames each of a token's pins needs, loaded into the node's
+    /// maps ([`crate::grant_names::load_map`]). Nothing for a token with no
+    /// grant, a tenant whose version the engine does not know, or a door
+    /// with no database to read.
+    async fn learn_names(
+        &self,
+        claims: &ordo_identity::TokenClaims,
+    ) -> Result<(), ordo_fault::StoreFault> {
+        let (Some(grant), Some(control)) = (claims.capability.as_ref(), self.names.as_ref()) else {
+            return Ok(());
+        };
+        let Some(serving) = self.engine.version_of(grant.space()) else {
+            return Ok(());
+        };
+        let pinned: std::collections::BTreeSet<&str> = grant
+            .pins()
+            .values()
+            .filter_map(|p| p.version.as_deref())
+            .filter(|v| *v != serving)
+            .collect();
+        for from in pinned {
+            crate::grant_names::load_map(control, from, &serving).await?;
+        }
+        Ok(())
     }
 
     /// Give the door the registry it asks about share grants. Builder-shaped
@@ -799,6 +839,17 @@ impl AccessChecker for IdentityAccess {
         let Ok(claims) = ordo_identity::verify(&self.key, token, now) else {
             return ordo_api::TokenGate::Pass;
         };
+        // A grant made before a rename: the renames between its version and
+        // the serving one, read from the stored versions when this node has
+        // not read them, so `check` reads the token in today's names on
+        // every replica and after a restart. A version no longer stored is
+        // refused at `check` as `versions_disagree`.
+        if let Err(e) = self.learn_names(&claims).await {
+            if e.is_busy() {
+                return ordo_api::TokenGate::Busy;
+            }
+            eprintln!("door: the renames a token needs were not read ({e})");
+        }
         // A share grant is asked about first, whatever else the token claims.
         if let Some(grant) = claims
             .capability
@@ -1261,7 +1312,8 @@ impl AccessChecker for IdentityAccess {
         Some(format!(
             "`{op}`: this share or grant was made under version {pinned} of the program and \
              the space is now on {serving}; the two disagree{on} for `{listed}` ({detail}). Ask \
-             the person who shared it to share it again (std.space.share), or pin the space back \
+             the person who shared it to share it again (std.space.share), or who approved an \
+             agent to approve it again, or pin the space back \
              to {pinned} (ordo versions pin)"
         ))
     }

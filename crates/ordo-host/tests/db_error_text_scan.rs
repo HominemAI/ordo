@@ -502,7 +502,7 @@ fn the_typed_store_sites_stay_typed() {
         "ordo-evolution/src/schema_apply/execution.rs",
         "ordo-evolution/src/schema_apply/conversions.rs",
         "ordo-evolution/src/grant_kills.rs",
-        "ordo-evolution/src/share_names.rs",
+        "ordo-evolution/src/grant_names.rs",
         "ordo-evolution/src/tenant_erased.rs",
         "ordo-evolution/src/dual_writes.rs",
         "ordo-host/src/share_accept.rs",

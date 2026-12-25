@@ -301,7 +301,9 @@ Synthetic callers never inherit role defaults: the token carries an explicit
 **op-name allowlist** enumerated by a human at consent time, a pinned **scope
 hash** of exactly those ops' manifests, and a **mandatory expiry**. If any
 listed op's manifest expands, the hash mismatches and the grant is dead until
-re-consent; narrowing applies silently, audit-noted. Capability tokens can
+re-consent; narrowing applies silently, audit-noted. A rename alone keeps
+the grant: its op names follow the new version, and the renamed op is
+compared by what it reaches. Capability tokens can
 never satisfy step-up, so step-up ops are structurally human-only. Owned by:
 `security-logging-design.md` §5 and `definition-language.md` §8 (Access model,
 layer 3). Ignorable until you connect an agent or integration.

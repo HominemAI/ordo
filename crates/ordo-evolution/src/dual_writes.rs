@@ -1856,15 +1856,16 @@ pub async fn revert_with(
         .await?;
     raise_fence(&target, tenant, change.epoch).await?;
     cx.take(tenant).await;
-    // The shares go back to the names the version before reads
-    // (`crate::share_names`). The pin is back already: a failure here is
-    // said, and the next window opened or pin read does it again.
+    // The grants (shares and approvals) go back to the names the version
+    // before reads (`crate::grant_names`). The pin is back already: a
+    // failure here is said, and the next window opened or pin read does it
+    // again.
     let back = [(tenant.to_string(), m.from.clone())];
     if let Err(e) =
-        crate::share_names::follow(cx.control, &back, ordo_exec::clock::now_secs()).await
+        crate::grant_names::follow(cx.control, &back, ordo_exec::clock::now_secs()).await
     {
         eprintln!(
-            "revert {tenant}: the shares keep the names of `{}` for now: {e}",
+            "revert {tenant}: the grants keep the names of `{}` for now: {e}",
             m.to
         );
     }

@@ -89,6 +89,9 @@ pub(super) fn door_from(
     .with_delegations(delegations);
     // G5: the door asks the grant registry whether a share grant is live.
     door = door.with_shares(Arc::new(crate::grants::PgGrantRegistry::new(pool.clone())));
+    // A token minted before a rename is read in today's names on every
+    // replica: the renames come from the stored versions here.
+    door = door.with_names(pool.clone());
     // The **same** deny list the routes write, so a logout the routes
     // recorded is a logout this door refuses. Two lists would be a logout
     // nothing hears about.

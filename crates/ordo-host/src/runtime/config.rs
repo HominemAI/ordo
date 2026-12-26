@@ -492,8 +492,9 @@ fn sync_pacing_from(
 }
 
 /// The fixed limits that are settings: how long an outside provider's
-/// hand-off lives, how long one provider request may take, and the mail
-/// subject and text caps. Read at every boot and installed before any
+/// hand-off lives, how long one provider request may take, the mail
+/// subject and text caps, the door's identity key fetch and the step
+/// door's reads and clones. Read at every boot and installed before any
 /// request is served. (Turnstile's timeout and the recovery settings are read
 /// where those are built.)
 fn install_limits(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BootRefusal> {
@@ -525,7 +526,60 @@ fn install_limits(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BootRefusa
         1024,
         1024 * 1024,
     )?;
+    // The door's identity key fetch (ORDO_IDENTITY_*) and the step door
+    // (ORDO_PROMOTION_*): owner, 2026-12-24, a fixed number is a setting.
+    let key_refresh = bounded_setting(
+        env,
+        "ORDO_IDENTITY_REFRESH_SECS",
+        crate::identity_keys::REFRESH_SECS,
+        60,
+        86_400,
+    )?;
+    let key_gap = bounded_setting(
+        env,
+        "ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS",
+        crate::identity_keys::UNKNOWN_KID_GAP_SECS,
+        10,
+        3600,
+    )?;
+    let key_fetch = bounded_setting(
+        env,
+        "ORDO_IDENTITY_FETCH_TIMEOUT_SECS",
+        crate::identity_keys::FETCH_TIMEOUT.as_secs(),
+        1,
+        60,
+    )?;
+    let key_bytes = bounded_setting(
+        env,
+        "ORDO_IDENTITY_KEY_SET_MAX_BYTES",
+        crate::identity_keys::MAX_SET_BYTES as u64,
+        1024,
+        4 * 1024 * 1024,
+    )?;
+    let step_bytes = bounded_setting(
+        env,
+        "ORDO_PROMOTION_MAX_ANSWER_BYTES",
+        crate::step_door::MAX_ANSWER_BYTES as u64,
+        64 * 1024,
+        256 * 1024 * 1024,
+    )?;
+    let step_read = bounded_setting(
+        env,
+        "ORDO_PROMOTION_READ_TIMEOUT_SECS",
+        crate::step_door::READ_SECS,
+        1,
+        3600,
+    )?;
+    let step_clone = bounded_setting(
+        env,
+        "ORDO_PROMOTION_CLONE_TIMEOUT_SECS",
+        crate::step_door::CLONE_SECS,
+        30,
+        3600,
+    )?;
     ordo_identity::set_handoff_ttl_secs(handoff);
+    crate::identity_keys::set_limits(key_refresh, key_gap, key_fetch, key_bytes);
+    crate::step_door::set_limits(step_bytes, step_read, step_clone);
     crate::federation::set_fetch_timeout_secs(request);
     ordo_egress::smtp::set_caps(subject as usize, text as usize);
     Ok(())
@@ -2163,5 +2217,80 @@ mod provider_roots_tests {
             refused_by_name(with(Some("/empty"), Ok(b"not a cert".to_vec())))
                 .contains("no PEM CERTIFICATE")
         );
+    }
+}
+
+/// Owner, 2026-12-24: the door's identity key fetch and the step door's
+/// limits are settings with a documented floor and cap.
+#[cfg(test)]
+mod fetch_limit_tests {
+    use super::*;
+
+    fn read_one(var: &str, value: &str) -> Result<(), BootRefusal> {
+        let (var, value) = (var.to_string(), value.to_string());
+        install_limits(&move |k: &str| (k == var).then(|| value.clone()))
+    }
+
+    /// One test, because the limits are process-wide.
+    fn unset_installs_the_defaults() {
+        install_limits(&|_: &str| None).unwrap();
+        assert_eq!(crate::identity_keys::refresh_secs(), 600);
+        assert_eq!(crate::identity_keys::unknown_kid_gap_secs(), 60);
+        assert_eq!(crate::identity_keys::fetch_timeout().as_secs(), 5);
+        assert_eq!(crate::identity_keys::max_set_bytes(), 64 * 1024);
+        assert_eq!(crate::step_door::max_answer_bytes(), 4 * 1024 * 1024);
+        assert_eq!(crate::step_door::read_secs(), 30);
+        assert_eq!(crate::step_door::clone_secs(), 300);
+    }
+
+    #[test]
+    fn each_is_refused_outside_its_range_naming_the_setting() {
+        for (var, floor_ok, below, cap_ok, above) in [
+            ("ORDO_IDENTITY_REFRESH_SECS", "60", "59", "86400", "86401"),
+            (
+                "ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS",
+                "10",
+                "9",
+                "3600",
+                "3601",
+            ),
+            ("ORDO_IDENTITY_FETCH_TIMEOUT_SECS", "1", "0", "60", "61"),
+            (
+                "ORDO_IDENTITY_KEY_SET_MAX_BYTES",
+                "1024",
+                "1023",
+                "4194304",
+                "4194305",
+            ),
+            (
+                "ORDO_PROMOTION_MAX_ANSWER_BYTES",
+                "65536",
+                "65535",
+                "268435456",
+                "268435457",
+            ),
+            ("ORDO_PROMOTION_READ_TIMEOUT_SECS", "1", "0", "3600", "3601"),
+            (
+                "ORDO_PROMOTION_CLONE_TIMEOUT_SECS",
+                "30",
+                "29",
+                "3600",
+                "3601",
+            ),
+        ] {
+            read_one(var, floor_ok).unwrap();
+            read_one(var, cap_ok).unwrap();
+            for bad in [below, above, "soon", "-1"] {
+                match read_one(var, bad) {
+                    Err(BootRefusal::Invalid { var: got, detail }) => {
+                        assert_eq!(got, var, "{bad}");
+                        assert!(detail.contains(" to "), "{detail}");
+                    }
+                    other => panic!("{var}={bad}: {other:?}"),
+                }
+            }
+        }
+        // The defaults put back for the tests that share this process.
+        unset_installs_the_defaults();
     }
 }

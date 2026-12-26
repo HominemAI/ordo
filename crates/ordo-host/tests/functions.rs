@@ -192,7 +192,7 @@ async fn door_files(
     ordo_plan::artifact::bind_function_code(&mut doc, &hashes).unwrap();
     let ddl = ordo_schema::ddl_for(&f.schema).unwrap();
     let version = ordo_plan::artifact::program_version(&doc, &ddl);
-    let table = FnTable::load(&pool, &f.schema, &doc, &version)
+    let table = FnTable::load(&pool, &f.schema, &doc, &version, &Default::default())
         .await
         .expect("the functions load");
     assert!(table.by_name.contains_key("suggestTitle"));
@@ -1072,7 +1072,7 @@ async fn a_full_pool_under_the_function_table_is_busy() {
     .expect("pool");
     let doc = ordo_plan::artifact::program_artifact(&f.schema, &f.registry).unwrap();
     let held = pool.begin().await.expect("the one connection");
-    let Err(e) = FnTable::load(&pool, &f.schema, &doc, "v1").await else {
+    let Err(e) = FnTable::load(&pool, &f.schema, &doc, "v1", &Default::default()).await else {
         panic!("no connection to read `$fncode` on");
     };
     assert!(e.is_busy(), "{e}");

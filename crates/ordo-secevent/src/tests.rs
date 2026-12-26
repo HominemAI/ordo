@@ -57,6 +57,133 @@ fn the_collapse_window_is_a_setting_with_a_floor_and_a_cap() {
     }
 }
 
+/// Owner, 2026-12-24 and 2026-12-25: the maximum length of one entry is a
+/// setting with a floor and a cap, refused by range like the gap.
+#[test]
+fn the_longest_open_entry_is_a_setting_with_a_floor_and_a_cap() {
+    use crate::{max_open_secs_from, MAX_MAX_OPEN_SECS, MIN_MAX_OPEN_SECS};
+    assert_eq!(max_open_secs_from(None), Ok(600));
+    assert_eq!(max_open_secs_from(Some(" ")), Ok(600));
+    assert_eq!(max_open_secs_from(Some("60")), Ok(MIN_MAX_OPEN_SECS));
+    assert_eq!(max_open_secs_from(Some("86400")), Ok(MAX_MAX_OPEN_SECS));
+    for bad in ["0", "59", "86401", "1h", "-5"] {
+        let e = max_open_secs_from(Some(bad)).unwrap_err();
+        assert!(e.contains("60 to 86400"), "{bad}: {e}");
+    }
+}
+
+fn blocked_key(host: &str) -> crate::CollapseKey {
+    crate::CollapseKey {
+        scope: Scope::Deployment,
+        about: Some(SpaceId("spc_tenant".into())),
+        subject: Subject::platform("fn"),
+        op: "fetchPrices".into(),
+        failed: None,
+        blocked: Some((host.into(), "host_not_allowed".into())),
+    }
+}
+
+/// Repeats inside the gap extend one entry: count, and its last time.
+/// An entry stays open while repeats keep coming, however long the burst.
+#[test]
+fn repeats_inside_the_gap_extend_one_entry() {
+    let mut c = Collapser::with_max_open(60, 3600, 8);
+    // 10 calls, 50 s apart: each inside the gap of the one before.
+    for n in 0..10u64 {
+        let at = Timestamp(1_000 + n * 50);
+        c.observe_blocked(blocked_key("a.example"), at, at, 1, cor(n as u32));
+        assert!(c.close_due(at).is_empty(), "repeat {n} keeps it open");
+    }
+    // 49 s after the last repeat (1_450) it is still open.
+    assert!(c.close_due(Timestamp(1_499)).is_empty());
+    let out = c.close_due(Timestamp(1_510));
+    assert_eq!(out.len(), 1, "one entry for the whole run");
+    assert_eq!(out[0].count, 10);
+    assert_eq!(out[0].first_at, Timestamp(1_000));
+    assert_eq!(out[0].last_at, Timestamp(1_450));
+}
+
+/// A quiet gap closes the entry; the next attempt starts a new one.
+#[test]
+fn a_quiet_gap_starts_a_new_entry() {
+    let mut c = Collapser::new(60, 8);
+    c.observe_blocked(
+        blocked_key("a.example"),
+        Timestamp(1_000),
+        Timestamp(1_000),
+        1,
+        cor(1),
+    );
+    c.observe_blocked(
+        blocked_key("a.example"),
+        Timestamp(1_010),
+        Timestamp(1_010),
+        2,
+        cor(2),
+    );
+    let first = c.close_due(Timestamp(1_070));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].count, 3);
+    assert_eq!(first[0].first_at, Timestamp(1_000));
+    assert_eq!(first[0].last_at, Timestamp(1_010));
+    assert_eq!(c.open_windows(), 0);
+    // After the gap: a new entry, not a continuation.
+    c.observe_blocked(
+        blocked_key("a.example"),
+        Timestamp(2_000),
+        Timestamp(2_000),
+        1,
+        cor(3),
+    );
+    let second = c.close_all();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].count, 1);
+    assert_eq!(second[0].first_at, Timestamp(2_000));
+    // Another host is its own entry with its own gap.
+    c.observe_blocked(
+        blocked_key("a.example"),
+        Timestamp(3_000),
+        Timestamp(3_000),
+        1,
+        cor(4),
+    );
+    c.observe_blocked(
+        blocked_key("b.example"),
+        Timestamp(3_040),
+        Timestamp(3_040),
+        1,
+        cor(5),
+    );
+    let out = c.close_due(Timestamp(3_061));
+    assert_eq!(out.len(), 1, "a.example went quiet, b.example has not");
+    assert_eq!(c.open_windows(), 1);
+}
+
+/// A steady stream never goes quiet; the maximum length closes its entry
+/// and the next repeat opens another, so the log still sees it.
+#[test]
+fn the_maximum_length_closes_an_entry_under_a_steady_stream() {
+    let mut c = Collapser::with_max_open(60, 300, 8);
+    let mut entries = Vec::new();
+    for t in (1_000..=1_700u64).step_by(10) {
+        c.observe_blocked(
+            blocked_key("a.example"),
+            Timestamp(t),
+            Timestamp(t),
+            1,
+            cor(1),
+        );
+        entries.extend(c.close_due(Timestamp(t)));
+    }
+    entries.extend(c.close_all());
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(entries[0].first_at, Timestamp(1_000));
+    assert_eq!(entries[0].last_at, Timestamp(1_300));
+    assert_eq!(entries.iter().map(|e| e.count).sum::<u64>(), 71);
+    // The maximum is never below the gap.
+    assert_eq!(Collapser::with_max_open(120, 60, 8).max_open_secs(), 120);
+}
+
 fn deny_entry(n: u32, decision: RecordedDecision) -> StreamEntry {
     StreamEntry::single(
         Scope::Space(space()),
@@ -288,7 +415,7 @@ fn blocked_calls_from_several_runs_collapse_into_one_entry() {
         r.drain_ready(Timestamp(1_030)).is_empty(),
         "the window is open"
     );
-    let out = r.drain_ready(Timestamp(1_060));
+    let out = r.drain_ready(Timestamp(1_075));
     assert_eq!(out.len(), 3, "{out:?}");
     let e = &out[0];
     assert_eq!(e.scope, Scope::Deployment);
@@ -733,7 +860,7 @@ fn a_flood_of_failed_presentations_collapses_and_one_scope_cannot_starve_another
         (0, 0),
         "folded into a window, not queued one by one"
     );
-    let out = recorder.drain_ready(Timestamp(1_060));
+    let out = recorder.drain_ready(Timestamp(1_075));
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].count, 10_000);
     assert_eq!(
@@ -1013,7 +1140,9 @@ fn a_window_collapses_by_space_principal_op_and_hashes_once() {
         "window still open"
     );
 
-    let mut out = c.close_due(Timestamp(1_100));
+    // Quiet for the 60 s gap since the last repeat at 1_052.
+    assert!(c.close_due(Timestamp(1_109)).is_empty());
+    let mut out = c.close_due(Timestamp(1_112));
     out.sort_by_key(|e| (e.op.clone(), e.subject.render(), e.count));
     assert_eq!(out.len(), 3);
     let main = out

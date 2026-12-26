@@ -67,14 +67,54 @@ pub const PLAIN_HTTP_ENV: &str = "ORDO_IDENTITY_PLAIN_HTTP";
 /// service's `main`.
 pub const DEFAULT_DEPLOYMENT: &str = "main";
 
-/// How often the set is fetched again: the service's `max-age`.
+/// How often the set is fetched again by default: the service's `max-age`
+/// (`ORDO_IDENTITY_REFRESH_SECS`, 60 to 86400).
 pub const REFRESH_SECS: u64 = 600;
-/// The least time between two fetches an unknown `kid` causes.
+/// The least time between two fetches an unknown `kid` causes, by default
+/// (`ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS`, 10 to 3600).
 pub const UNKNOWN_KID_GAP_SECS: u64 = 60;
-/// How long one fetch may take.
+/// How long one fetch may take, by default
+/// (`ORDO_IDENTITY_FETCH_TIMEOUT_SECS`, 1 to 60).
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// The largest set the door reads. A real one is well under 2 KiB.
+/// The largest set the door reads, by default. A real one is well under
+/// 2 KiB (`ORDO_IDENTITY_KEY_SET_MAX_BYTES`, 1 KiB to 4 MiB).
 pub const MAX_SET_BYTES: usize = 64 * 1024;
+
+static REFRESH: AtomicU64 = AtomicU64::new(REFRESH_SECS);
+static KID_GAP: AtomicU64 = AtomicU64::new(UNKNOWN_KID_GAP_SECS);
+static FETCH_SECS: AtomicU64 = AtomicU64::new(FETCH_TIMEOUT.as_secs());
+static SET_BYTES: AtomicU64 = AtomicU64::new(MAX_SET_BYTES as u64);
+
+/// Set the four fetch limits from the deployment's settings: the refresh
+/// period, the gap between fetches an unknown `kid` causes, the time one
+/// fetch may take and the largest set read. Called once at boot, like
+/// `federation::set_fetch_timeout_secs`; the host checks the ranges.
+pub fn set_limits(refresh_secs: u64, unknown_kid_gap_secs: u64, fetch_secs: u64, max_bytes: u64) {
+    REFRESH.store(refresh_secs, Ordering::Relaxed);
+    KID_GAP.store(unknown_kid_gap_secs, Ordering::Relaxed);
+    FETCH_SECS.store(fetch_secs, Ordering::Relaxed);
+    SET_BYTES.store(max_bytes, Ordering::Relaxed);
+}
+
+/// The refresh period in force, in seconds.
+pub fn refresh_secs() -> u64 {
+    REFRESH.load(Ordering::Relaxed)
+}
+
+/// The gap in force between fetches an unknown `kid` causes, in seconds.
+pub fn unknown_kid_gap_secs() -> u64 {
+    KID_GAP.load(Ordering::Relaxed)
+}
+
+/// The fetch time limit in force.
+pub fn fetch_timeout() -> Duration {
+    Duration::from_secs(FETCH_SECS.load(Ordering::Relaxed))
+}
+
+/// The largest set in force, in bytes.
+pub fn max_set_bytes() -> usize {
+    SET_BYTES.load(Ordering::Relaxed) as usize
+}
 /// The path the service publishes its token keys at.
 pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 
@@ -545,7 +585,7 @@ impl IdentityKeys {
             }
             if held
                 .last_kid_fetch
-                .is_some_and(|t| now < t.saturating_add(UNKNOWN_KID_GAP_SECS))
+                .is_some_and(|t| now < t.saturating_add(unknown_kid_gap_secs()))
             {
                 return;
             }
@@ -605,7 +645,7 @@ impl IdentityKeys {
     pub fn spawn_refresher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let keys = self.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(REFRESH_SECS));
+            let mut tick = tokio::time::interval(Duration::from_secs(refresh_secs()));
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -630,12 +670,13 @@ impl IdentityKeys {
                 why: "the request could not be built",
             })?;
         let exchange = self.exchange(&shown, req);
-        let (status, body) = match tokio::time::timeout(FETCH_TIMEOUT, exchange).await {
+        let limit = fetch_timeout();
+        let (status, body) = match tokio::time::timeout(limit, exchange).await {
             Ok(r) => r?,
             Err(_) => {
                 return Err(IdentityKeysError::TimedOut {
                     url: shown,
-                    secs: FETCH_TIMEOUT.as_secs(),
+                    secs: limit.as_secs(),
                 })
             }
         };
@@ -644,7 +685,7 @@ impl IdentityKeys {
         }
         body.ok_or(IdentityKeysError::Unusable {
             url: shown,
-            why: "the answer is larger than 64 KiB",
+            why: "the answer is larger than ORDO_IDENTITY_KEY_SET_MAX_BYTES",
         })
     }
 
@@ -684,7 +725,7 @@ impl IdentityKeys {
     }
 }
 
-/// One HTTP/1.1 exchange. The body is `None` past [`MAX_SET_BYTES`].
+/// One HTTP/1.1 exchange. The body is `None` past [`max_set_bytes`].
 async fn drive<T>(
     io: T,
     req: hyper::Request<Full<Bytes>>,
@@ -698,7 +739,7 @@ where
     });
     let res = sender.send_request(req).await?;
     let status = res.status().as_u16();
-    let body = Limited::new(res.into_body(), MAX_SET_BYTES)
+    let body = Limited::new(res.into_body(), max_set_bytes())
         .collect()
         .await
         .ok()

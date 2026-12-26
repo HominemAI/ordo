@@ -150,8 +150,9 @@ pub use chain::{
     DecodeError,
 };
 pub use collapse::{
-    window_secs_from, CollapseKey, Collapser, DEFAULT_CAP, DEFAULT_WINDOW_SECS, MAX_WINDOW_SECS,
-    MIN_WINDOW_SECS, WINDOW_SECS_ENV,
+    max_open_secs_from, window_secs_from, CollapseKey, Collapser, DEFAULT_CAP,
+    DEFAULT_MAX_OPEN_SECS, DEFAULT_WINDOW_SECS, MAX_MAX_OPEN_SECS, MAX_OPEN_SECS_ENV,
+    MAX_WINDOW_SECS, MIN_MAX_OPEN_SECS, MIN_WINDOW_SECS, WINDOW_SECS_ENV,
 };
 pub use event::{
     sanitize_host, sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry,

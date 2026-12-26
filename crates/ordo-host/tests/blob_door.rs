@@ -3571,8 +3571,15 @@ async fn a_function_reads_a_file_as_its_caller_and_the_row_guard_holds() {
     ordo_plan::artifact::bind_function_code(&mut doc, &hashes).unwrap();
     let mut code = std::collections::BTreeMap::new();
     code.insert(hash, READER_CODE.as_bytes().to_vec());
-    let table = ordo_host::functions::FnTable::build(&h.fixture.schema, &doc, "v1", &code)
-        .expect("the function loads");
+    let table = ordo_host::functions::FnTable::build(
+        &h.fixture.schema,
+        &doc,
+        "v1",
+        &code,
+        &Default::default(),
+        true,
+    )
+    .expect("the function loads");
     ordo_host::functions::ensure_tables(&h.pool).await.unwrap();
     let ocr = Arc::new(Ocr {
         bodies: Mutex::new(Vec::new()),

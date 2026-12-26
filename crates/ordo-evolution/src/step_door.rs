@@ -27,7 +27,7 @@
 //! Staging reaches production through the same client for a clone
 //! (`plan-versions.md` §3.4): one `POST /op/std.deployment.cloneOut`, as the
 //! person cloning, with their own token for production. That answer carries
-//! the sealed bundle and is bounded to [`MAX_CLONE_BYTES`].
+//! the sealed bundle and is bounded by `clone.max_size`.
 //!
 //! Production reads staging's signed rehearsal of a step the same way
 //! (`crate::rehearsals`): one `GET /op/std.deployment.rehearsals`, as the
@@ -63,19 +63,49 @@ pub const CLONE_OUT: &str = "std.deployment.cloneOut";
 /// (`crate::rehearsals`, which re-exports it).
 pub const REHEARSALS: &str = "std.deployment.rehearsals";
 
-/// The largest answer read from the step before.
+/// The largest answer read from the step before, by default
+/// (`ORDO_PROMOTION_MAX_ANSWER_BYTES`, 64 KiB to 256 MiB).
 pub const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
-/// How long one read may take, connect to last byte.
+/// How long one read may take by default, connect to last byte
+/// (`ORDO_PROMOTION_READ_TIMEOUT_SECS`, 1 to 3600).
 pub const READ_SECS: u64 = 30;
 
-/// The largest clone answer read from production unless `clone.max_size`
-/// says otherwise: the sealed bundle, base64, with its record.
-pub const MAX_CLONE_BYTES: usize = 64 * 1024 * 1024;
-
-/// How long a clone may take, connect to last byte: production masks and
-/// seals the whole tenant before it answers.
+/// How long a clone may take by default, connect to last byte: production
+/// masks and seals the whole tenant before it answers
+/// (`ORDO_PROMOTION_CLONE_TIMEOUT_SECS`, 30 to 3600).
 pub const CLONE_SECS: u64 = 300;
+
+static ANSWER_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(MAX_ANSWER_BYTES as u64);
+static READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(READ_SECS);
+static CLONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(CLONE_SECS);
+
+/// Set the step door's limits from the deployment's settings: the largest
+/// answer, how long a read may take and how long a clone may take. Called
+/// once at boot, like `ordo_signin::federation::set_fetch_timeout_secs`;
+/// the host checks the ranges.
+pub fn set_limits(max_answer_bytes: u64, read_secs: u64, clone_secs: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ANSWER_BYTES.store(max_answer_bytes, Relaxed);
+    READ.store(read_secs, Relaxed);
+    CLONE.store(clone_secs, Relaxed);
+}
+
+/// The largest answer in force, in bytes.
+pub fn max_answer_bytes() -> usize {
+    ANSWER_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize
+}
+
+/// How long one read may take, in force.
+pub fn read_secs() -> u64 {
+    READ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How long a clone may take, in force.
+pub fn clone_secs() -> u64 {
+    CLONE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether `ORDO_PROMOTION_PLAIN_HTTP=on` in this process.
 pub fn plain_http_allowed() -> bool {
@@ -257,7 +287,7 @@ impl StepDoor {
         let path =
             ordo_door_client::op_path(VERSION_SOURCE, &serde_json::json!({ "version": version }));
         let r = DoorRequest::get(path).bearer(bearer).space(space);
-        self.first_row(r, READ_SECS, MAX_ANSWER_BYTES).await
+        self.first_row(r, read_secs(), max_answer_bytes()).await
     }
 
     /// **Ask production for a masked, sealed clone of one tenant**, as the
@@ -275,7 +305,7 @@ impl StepDoor {
         let r = DoorRequest::post(format!("/op/{CLONE_OUT}"), &body)
             .bearer(bearer)
             .space(space);
-        self.first_row(r, CLONE_SECS, max).await
+        self.first_row(r, clone_secs(), max).await
     }
 
     /// **Read staging's signed rehearsals of one step** as the person
@@ -291,16 +321,16 @@ impl StepDoor {
         let path =
             ordo_door_client::op_path(REHEARSALS, &serde_json::json!({ "from": from, "to": to }));
         let r = DoorRequest::get(path).bearer(bearer).space(space);
-        self.first_row(r, READ_SECS, MAX_ANSWER_BYTES).await
+        self.first_row(r, read_secs(), max_answer_bytes()).await
     }
 
     /// **Whether the step before answers at all**: `GET /health/live`, no
     /// sign-in. The status when it answers below 500. An error when it
-    /// cannot be reached in [`READ_SECS`], or answers 500 or more.
+    /// cannot be reached in [`read_secs`], or answers 500 or more.
     /// Break-glass (`crate::rehearsals`, §3.2 item 6) runs only when staging
     /// is down.
     pub async fn live(&self) -> Result<u16, StepDoorError> {
-        let r = DoorRequest::get("/health/live").timeout(Duration::from_secs(READ_SECS));
+        let r = DoorRequest::get("/health/live").timeout(Duration::from_secs(read_secs()));
         match self.client.send(r).await {
             Ok(_) => Ok(200),
             Err(e) => match e.status() {

@@ -194,9 +194,27 @@ impl FnTable {
         doc: &Value,
         version: &str,
         code: &BTreeMap<String, Vec<u8>>,
+        ceilings: &ordo_schema::function::FnCeilings,
+        accepting: bool,
     ) -> Result<FnTable, String> {
         let mut by_name = BTreeMap::new();
         for f in &schema.functions {
+            // The one limit check (`ordo check` runs it too), against this
+            // deployment's ceilings. A version being accepted (`accepting`:
+            // apply and the release check) is refused when no ceiling
+            // allows a limit, naming the setting to raise. A version
+            // already accepted loads either way: a ceiling lowered since
+            // holds the function under it when it runs
+            // (`Limits::within`), and the log says so.
+            if let Err(e) = ordo_schema::function::check_limits(f, ceilings) {
+                if accepting {
+                    return Err(e.message);
+                }
+                eprintln!(
+                    "function `{}` of version {version} is held under this deployment's ceiling: {}",
+                    f.name.name, e.message
+                );
+            }
             let hash = code_hash_in(doc, &f.name.name).ok_or_else(|| {
                 format!(
                     "function `{}` has no code hash in version {version}: apply it with \
@@ -232,6 +250,7 @@ impl FnTable {
         schema: &Schema,
         doc: &Value,
         version: &str,
+        ceilings: &ordo_schema::function::FnCeilings,
     ) -> Result<FnTable, StoreFault> {
         if schema.functions.is_empty() {
             return Ok(FnTable::default());
@@ -245,7 +264,8 @@ impl FnTable {
                 }
             }
         }
-        FnTable::build(schema, doc, version, &code).map_err(StoreFault::unavailable)
+        FnTable::build(schema, doc, version, &code, ceilings, false)
+            .map_err(StoreFault::unavailable)
     }
 }
 
@@ -473,7 +493,31 @@ pub struct FnSettings {
     /// `ORDO_FN_FETCHES_CEILING`: the most `ORDO_FN_FETCHES` may be, and
     /// what a function's own value would be held to.
     pub fetches_ceiling: u32,
+    /// `ORDO_FN_MEMORY_BYTES`: memory a function gets without a `limit`.
+    pub memory_bytes: u64,
+    /// `ORDO_FN_MEMORY_CEILING_BYTES`: what a function's own `limit` is
+    /// held to.
+    pub memory_ceiling_bytes: u64,
+    /// `ORDO_FN_CPU_SECS`: CPU time a function gets without a `limit`.
+    pub cpu_secs: u64,
+    /// `ORDO_FN_CPU_CEILING_SECS`.
+    pub cpu_ceiling_secs: u64,
+    /// `ORDO_FN_WALL_SECS`: wall time a function gets without a `limit`.
+    pub wall_secs: u64,
+    /// `ORDO_FN_WALL_CEILING_SECS`.
+    pub wall_ceiling_secs: u64,
 }
+
+/// A function's memory, CPU and wall time, by default and at most (owner,
+/// 2026-12-24: a number is a setting). The ceilings may be raised to the
+/// caps in `ordo_schema::function` (`CAP_*`). A `limit` over the ceiling
+/// is refused at apply (`FnTable::build`), naming the setting.
+pub const MEMORY_ENV: &str = "ORDO_FN_MEMORY_BYTES";
+pub const MEMORY_CEILING_ENV: &str = "ORDO_FN_MEMORY_CEILING_BYTES";
+pub const CPU_ENV: &str = "ORDO_FN_CPU_SECS";
+pub const CPU_CEILING_ENV: &str = "ORDO_FN_CPU_CEILING_SECS";
+pub const WALL_ENV: &str = "ORDO_FN_WALL_SECS";
+pub const WALL_CEILING_ENV: &str = "ORDO_FN_WALL_CEILING_SECS";
 
 /// Outbound calls one function call may make (owner, 2026-12-24: a number
 /// is a setting).
@@ -500,6 +544,12 @@ impl Default for FnSettings {
             log_blocked: true,
             fetches: ordo_fn::DEFAULT_MAX_FETCHES,
             fetches_ceiling: ordo_fn::MAX_FETCHES_CEILING,
+            memory_bytes: Limits::default().memory_bytes as u64,
+            memory_ceiling_bytes: ordo_schema::function::MAX_MEMORY_BYTES,
+            cpu_secs: Limits::default().cpu.as_secs(),
+            cpu_ceiling_secs: ordo_schema::function::MAX_CPU_MS / 1000,
+            wall_secs: Limits::default().wall.as_secs(),
+            wall_ceiling_secs: ordo_schema::function::MAX_WALL_MS / 1000,
         }
     }
 }
@@ -571,7 +621,67 @@ impl FnSettings {
             1,
             fetches_ceiling,
         )?;
+        // A whole number from `min` to `max`; the refusal names the range
+        // and the default.
+        let whole = |var: &'static str, default: u64, min: u64, max: u64| match get(var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            None => Ok(default),
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) if (min..=max).contains(&n) => Ok(n),
+                _ => Err((
+                    var,
+                    format!(
+                        "`{v}` is not a whole number from {min} to {max}; the default is {default}"
+                    ),
+                )),
+            },
+        };
+        let min_memory = ordo_schema::function::MIN_MEMORY_BYTES;
+        let memory_ceiling_bytes = whole(
+            MEMORY_CEILING_ENV,
+            d.memory_ceiling_bytes,
+            min_memory,
+            ordo_schema::function::CAP_MEMORY_BYTES,
+        )?;
+        let memory_bytes = whole(
+            MEMORY_ENV,
+            d.memory_bytes.min(memory_ceiling_bytes),
+            min_memory,
+            memory_ceiling_bytes,
+        )?;
+        let cpu_ceiling_secs = whole(
+            CPU_CEILING_ENV,
+            d.cpu_ceiling_secs,
+            1,
+            ordo_schema::function::CAP_CPU_MS / 1000,
+        )?;
+        let cpu_secs = whole(
+            CPU_ENV,
+            d.cpu_secs.min(cpu_ceiling_secs),
+            1,
+            cpu_ceiling_secs,
+        )?;
+        let wall_ceiling_secs = whole(
+            WALL_CEILING_ENV,
+            d.wall_ceiling_secs,
+            1,
+            ordo_schema::function::CAP_WALL_MS / 1000,
+        )?;
+        let wall_secs = whole(
+            WALL_ENV,
+            d.wall_secs.min(wall_ceiling_secs),
+            1,
+            wall_ceiling_secs,
+        )?;
         Ok(FnSettings {
+            memory_bytes,
+            memory_ceiling_bytes,
+            cpu_secs,
+            cpu_ceiling_secs,
+            wall_secs,
+            wall_ceiling_secs,
             body_bytes: body as usize,
             blob_bytes: blob,
             fetch_body_bytes: fetch as usize,
@@ -591,11 +701,43 @@ impl FnSettings {
 
     /// What a function's own limits may reach, with this deployment's
     /// outbound-call ceiling.
+    pub fn schema_ceilings(&self) -> ordo_schema::function::FnCeilings {
+        ordo_schema::function::FnCeilings {
+            wall_ms: self.wall_ceiling_secs * 1000,
+            cpu_ms: self.cpu_ceiling_secs * 1000,
+            memory_bytes: self.memory_ceiling_bytes,
+        }
+    }
+
     pub fn ceilings(&self) -> Limits {
         Limits {
             max_fetches: self.fetches_ceiling,
+            memory_bytes: self.memory_ceiling_bytes as usize,
+            cpu: Duration::from_secs(self.cpu_ceiling_secs),
+            wall: Duration::from_secs(self.wall_ceiling_secs),
             ..Limits::ceilings()
         }
+    }
+
+    /// One function's limits: its own `limit` where it has one, else this
+    /// deployment's defaults, then [`FnSettings::apply`].
+    pub fn limits_of(&self, entry: &FnEntry) -> Limits {
+        let mut l = Limits {
+            memory_bytes: self.memory_bytes as usize,
+            cpu: Duration::from_secs(self.cpu_secs),
+            wall: Duration::from_secs(self.wall_secs),
+            ..Limits::default()
+        };
+        if let Some(ms) = entry.decl.limits.wall_ms {
+            l.wall = Duration::from_millis(ms);
+        }
+        if let Some(ms) = entry.decl.limits.cpu_ms {
+            l.cpu = Duration::from_millis(ms);
+        }
+        if let Some(b) = entry.decl.limits.memory_bytes {
+            l.memory_bytes = b as usize;
+        }
+        self.apply(l)
     }
 
     /// The egress kernel's limits for functions, with this request cap.
@@ -681,6 +823,133 @@ mod settings_tests {
         let (got, why) = read(&[(N, "30"), (CEIL, "20")]).unwrap_err();
         assert_eq!(got, N);
         assert!(why.contains("from 1 to 20"), "{why}");
+    }
+
+    /// Owner, 2026-12-24: a function's memory, CPU and wall time, by
+    /// default and at most, are settings with the language's maximum as cap.
+    #[test]
+    fn a_functions_memory_cpu_and_wall_time_are_settings() {
+        use super::{
+            CPU_CEILING_ENV, CPU_ENV, MEMORY_CEILING_ENV, MEMORY_ENV, WALL_CEILING_ENV, WALL_ENV,
+        };
+        let d = read(&[]).unwrap();
+        assert_eq!(d.memory_bytes, 128 * 1024 * 1024);
+        assert_eq!((d.cpu_secs, d.wall_secs), (10, 60));
+        let c = d.ceilings();
+        assert_eq!(c.memory_bytes, 512 * 1024 * 1024);
+        assert_eq!(c.cpu.as_secs(), 60);
+        assert_eq!(c.wall.as_secs(), 900);
+        let s = read(&[
+            (MEMORY_ENV, "67108864"),
+            (CPU_ENV, "5"),
+            (WALL_ENV, "30"),
+            (WALL_CEILING_ENV, "120"),
+            (CPU_CEILING_ENV, "20"),
+            (MEMORY_CEILING_ENV, "268435456"),
+        ])
+        .unwrap();
+        let c = s.ceilings();
+        assert_eq!(c.wall.as_secs(), 120);
+        assert_eq!(c.cpu.as_secs(), 20);
+        assert_eq!(c.memory_bytes, 256 * 1024 * 1024);
+        // A lower ceiling holds the default under it.
+        let low = read(&[(WALL_CEILING_ENV, "30")]).unwrap();
+        assert_eq!(low.wall_secs, 30);
+        for (var, v) in [
+            (MEMORY_ENV, "1048576"),
+            (MEMORY_CEILING_ENV, "4294967297"),
+            (MEMORY_CEILING_ENV, "1048576"),
+            (CPU_ENV, "0"),
+            (CPU_CEILING_ENV, "86401"),
+            (WALL_ENV, "0"),
+            (WALL_CEILING_ENV, "86401"),
+            (WALL_ENV, "soon"),
+        ] {
+            let (got, why) = read(&[(var, v)]).unwrap_err();
+            assert_eq!(got, var, "{v}");
+            assert!(
+                why.contains("whole number") && why.contains(" to "),
+                "{why}"
+            );
+        }
+        // Over a ceiling the deployment set, the refusal names the default.
+        let (got, why) = read(&[(WALL_ENV, "100"), (WALL_CEILING_ENV, "90")]).unwrap_err();
+        assert_eq!(got, WALL_ENV);
+        assert!(why.contains("from 1 to 90"), "{why}");
+    }
+
+    /// Owner, 2026-12-24: the deployment's ceiling is the bound. A `limit`
+    /// over it is refused when the table is built (apply and the release
+    /// check), naming the setting. With the ceiling raised it applies and
+    /// runs under the raised limit.
+    #[test]
+    fn a_limit_over_the_ceiling_is_refused_until_the_ceiling_is_raised() {
+        use super::{FnTable, WALL_CEILING_ENV};
+        let src = "domain notes\nentity notes { title: text }\n\
+            function suggestTitle in notes {\n  call($text: text) -> json\n  \
+            code \"fn/s.js\"\n  limit wall 20m\n}\n";
+        let program = ordo_syntax::parse_program(src).unwrap();
+        let schema = ordo_schema::build_with_ceilings(
+            &program,
+            &ordo_schema::KeyTable::default(),
+            &ordo_schema::function::FnCeilings::caps(),
+        )
+        .unwrap();
+        let doc = serde_json::json!({"functions": [{"name": "suggestTitle", "code_hash": "h"}]});
+        let code = std::collections::BTreeMap::from([("h".to_string(), b"x".to_vec())]);
+        let by_default = read(&[]).unwrap();
+        let Err(why) = FnTable::build(
+            &schema,
+            &doc,
+            "v1",
+            &code,
+            &by_default.schema_ceilings(),
+            true,
+        ) else {
+            panic!("20m is over the default ceiling of 15m");
+        };
+        assert!(why.contains("ORDO_FN_WALL_CEILING_SECS"), "{why}");
+        assert!(why.contains("ceiling of 15m"), "{why}");
+        let raised = read(&[(WALL_CEILING_ENV, "1800")]).unwrap();
+        let table =
+            FnTable::build(&schema, &doc, "v1", &code, &raised.schema_ceilings(), true).unwrap();
+        let entry = &table.by_name["suggestTitle"];
+        assert_eq!(raised.limits_of(entry).wall.as_secs(), 1200);
+        // The run holds it to the ceiling in force, which now allows it.
+        let held = raised.limits_of(entry).within(&raised.ceilings());
+        assert_eq!(held.wall.as_secs(), 1200);
+        let held = by_default.limits_of(entry).within(&by_default.ceilings());
+        assert_eq!(held.wall.as_secs(), 900);
+        // The ceiling is lowered after the apply: the version still loads,
+        // and the run is held to the ceiling.
+        let lowered = read(&[(WALL_CEILING_ENV, "600")]).unwrap();
+        let table = FnTable::build(
+            &schema,
+            &doc,
+            "v1",
+            &code,
+            &lowered.schema_ceilings(),
+            false,
+        )
+        .unwrap();
+        let entry = &table.by_name["suggestTitle"];
+        assert_eq!(entry.limits().wall.as_secs(), 1200, "its own limit is kept");
+        let held = lowered.limits_of(entry).within(&lowered.ceilings());
+        assert_eq!(held.wall.as_secs(), 600);
+        // A new version over the lowered ceiling is still refused.
+        let Err(why) = FnTable::build(&schema, &doc, "v2", &code, &lowered.schema_ceilings(), true)
+        else {
+            panic!("a new version over the ceiling is refused");
+        };
+        assert!(why.contains("ORDO_FN_WALL_CEILING_SECS"), "{why}");
+        // Each ceiling's cap is accepted.
+        for (var, cap) in [
+            (super::MEMORY_CEILING_ENV, "4294967296"),
+            (super::CPU_CEILING_ENV, "86400"),
+            (WALL_CEILING_ENV, "86400"),
+        ] {
+            assert!(read(&[(var, cap)]).is_ok(), "{var}");
+        }
     }
 
     /// Owner, 2026-12-24: blocked calls go to the security log, "on by
@@ -1002,7 +1271,7 @@ impl HostFunctions {
         version: &str,
         schema: &Schema,
     ) -> Result<usize, StoreFault> {
-        let (table, outcome) = match Self::read_table(pool, version, schema).await {
+        let (table, outcome) = match self.read_table(pool, version, schema).await {
             Ok(t) => {
                 let n = t.by_name.len();
                 (t, Ok(n))
@@ -1024,6 +1293,7 @@ impl HostFunctions {
 
     /// One version's table, read from the registry and `$fncode`.
     async fn read_table(
+        &self,
         pool: &Pool,
         version: &str,
         schema: &Schema,
@@ -1040,7 +1310,14 @@ impl HostFunctions {
             })?;
         let doc: Value = serde_json::from_str(&stored.artifact)
             .map_err(|e| StoreFault::unavailable(e.to_string()))?;
-        FnTable::load(pool, schema, &doc, version).await
+        FnTable::load(
+            pool,
+            schema,
+            &doc,
+            version,
+            &self.settings.schema_ceilings(),
+        )
+        .await
     }
 
     /// **One table per served version** (`plan-versions.md` §1.10): read
@@ -1062,7 +1339,9 @@ impl HostFunctions {
             if held {
                 continue;
             }
-            let table = match Self::read_table(pool, &loaded.version, &loaded.fixture.schema).await
+            let table = match self
+                .read_table(pool, &loaded.version, &loaded.fixture.schema)
+                .await
             {
                 Ok(t) => {
                     if !t.by_name.is_empty() {
@@ -1229,7 +1508,7 @@ impl FunctionRunner for HostFunctions {
                 }),
                 None => Arc::new(NoBlobs),
             };
-            let limits = self.settings.apply(entry.limits());
+            let limits = self.settings.limits_of(&entry);
             let uses: Vec<String> = entry.decl.uses.iter().map(|u| u.name.clone()).collect();
             // A function without `uses` reaches no op, and pays for no
             // delegation.
@@ -1320,7 +1599,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 let program = crate::schema_apply::Program::from_artifact(&stored)
                     .map_err(FunctionFailure::Unavailable)?;
                 let t = Arc::new(
-                    Self::read_table(&self.control, &chunk.version, &program.schema)
+                    self.read_table(&self.control, &chunk.version, &program.schema)
                         .await
                         .map_err(fill_failure)?,
                 );
@@ -1354,7 +1633,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 input: chunk.input,
                 egress: chunk.hosts,
                 secrets: chunk.secrets,
-                limits: self.settings.apply(entry.limits()),
+                limits: self.settings.limits_of(&entry),
                 fetch: self.fetch.clone(),
                 scrub,
                 blobs: Arc::new(NoBlobs),

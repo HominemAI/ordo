@@ -32,7 +32,8 @@
 //! checks — and, more importantly, for what it does not.
 
 use ordo_plan::artifact::{program_artifact, to_bytes};
-use ordo_schema::{build_with_keys, FieldTy, KeyTable, Schema};
+use ordo_schema::function::FnCeilings;
+use ordo_schema::{build_with_ceilings, FieldTy, KeyTable, Schema};
 use ordo_sema::Registry;
 use ordo_syntax::parse_program;
 
@@ -166,7 +167,11 @@ pub fn load_sources_diag(src: &Sources) -> Result<(Schema, Registry), LoadDiagno
         .gate(src.text(), &program)
         .map_err(LoadDiagnostic::Parse)?;
     let keys = KeyTable::from_env().map_err(LoadDiagnostic::Env)?;
-    let schema = build_with_keys(&program, &keys).map_err(LoadDiagnostic::Schema)?;
+    // No deployment to ask here: refuse only a function `limit` no
+    // deployment could take. The deployment's own ceilings are checked at
+    // apply (`FnTable::build`).
+    let schema = build_with_ceilings(&program, &keys, &FnCeilings::caps())
+        .map_err(LoadDiagnostic::Schema)?;
     // What `ordo apply` will print must be printable now. A default the DDL
     // cannot lower (`created: datetime = now`) used to pass here and fail
     // when the schema was applied, which is a program `check` called good

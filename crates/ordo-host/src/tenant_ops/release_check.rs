@@ -788,9 +788,18 @@ pub async fn check_version(
                 Err(e) => failures.push(fail("functions", format!("not read: {e}"))),
             }
         }
-        if let Err(why) =
-            crate::functions::FnTable::build(&gated.schema, &doc, &stored.version, &code)
-        {
+        // The ceilings are this process's settings, as at boot.
+        let ceilings = crate::functions::FnSettings::from_vars(&|k| std::env::var(k).ok())
+            .map(|s| s.schema_ceilings())
+            .unwrap_or_default();
+        if let Err(why) = crate::functions::FnTable::build(
+            &gated.schema,
+            &doc,
+            &stored.version,
+            &code,
+            &ceilings,
+            true,
+        ) {
             failures.push(fail("functions", why));
         }
     }

@@ -745,9 +745,13 @@ export default {
 
 - The answer is not kept. The run's `$fnruns` row says `wake` `trigger` and
   holds the outcome, the log and any blocked call, as a page call's does.
-- A run that fails (it throws, times out, a call fails) is retried after 1,
-  2, 4, 8 and 16 seconds, then dead-lettered. Runs are at least once, so
+- A run that fails (it throws, times out, a call fails) is retried after 2,
+  4, 8 and 16 seconds, then dead-lettered at its 5th attempt. Runs are at least once, so
   make the code safe to run twice.
+- A run has the same limits as a call: 60 seconds of wall time unless the
+  function's `limit` or `ORDO_FN_WALL_SECS` says otherwise. A replica runs
+  its routines and triggered functions one after another, so a slow function
+  delays the runs behind it.
 - In a paused tenant the run is skipped and written to `$routineskips`.
   Write `nopause` to run it anyway.
 - The page cannot call it: `POST /fn/nightlyDigest` answers as for a

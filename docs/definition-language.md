@@ -4354,8 +4354,8 @@ secret <name>
   `coalesce`. Its pattern is checked as a routine's: this program's domain,
   a declared entity, not a wildcard, not an external one. The trigger
   engine routines use runs it: one run per tenant for a schedule, one per
-  batch of changes for a change. A failed run is retried with backoff (1,
-  2, 4, 8, 16 s) and dead-lettered at its 5th attempt. In a paused tenant
+  batch of changes for a change. A failed run is retried with backoff (2,
+  4, 8, 16 s) and dead-lettered at its 5th attempt. In a paused tenant
   the run is skipped and written to `$routineskips`, unless the function
   says `nopause`. Runs are at least once, so the code must be safe to run
   twice; `ctx.runId` is the same on every attempt.

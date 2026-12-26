@@ -1084,12 +1084,27 @@ impl LiveRoutines {
     }
 }
 
-/// One line for `ordo check` and the startup log.
+/// One line for the startup log and a switch: the routines, then the
+/// triggered functions the same engine wakes.
 pub fn describe(schema: &ordo_schema::Schema) -> String {
-    if schema.routines.is_empty() {
+    let functions = schema.functions.iter().filter_map(|f| {
+        let (trigger, _) = f.trigger.as_ref()?;
+        let paused = if f.nopause { ", runs while paused" } else { "" };
+        Some(format!(
+            "function {} ({}{paused})",
+            f.name.name,
+            trigger.render()
+        ))
+    });
+    let each: Vec<String> = schema
+        .routines
+        .iter()
+        .map(describe_one)
+        .chain(functions)
+        .collect();
+    if each.is_empty() {
         return "none declared".into();
     }
-    let each: Vec<String> = schema.routines.iter().map(describe_one).collect();
     format!("{} declared: {}", each.len(), each.join("; "))
 }
 
@@ -1098,18 +1113,11 @@ pub fn describe(schema: &ordo_schema::Schema) -> String {
 pub fn describe_one(r: &RoutineDecl) -> String {
     let mut notes: Vec<String> = Vec::new();
     match &r.trigger {
-        RoutineTrigger::Clock(s) => notes.push(s.render()),
-        RoutineTrigger::Change { pattern, modifiers } => {
-            let m = modifiers.render();
-            notes.push(if m.is_empty() {
-                format!("when {}", pattern.render())
-            } else {
-                format!("when {} {m}", pattern.render())
-            });
-            if !r.flags.unguarded {
-                notes.push("bounded to the changed rows".into());
-            }
+        RoutineTrigger::Change { .. } if !r.flags.unguarded => {
+            notes.push(r.trigger.render());
+            notes.push("bounded to the changed rows".into());
         }
+        t => notes.push(t.render()),
     }
     if let Some(pl) = &r.each {
         let sources: Vec<&str> = pl.sources.iter().map(|s| s.name.name.as_str()).collect();

@@ -614,6 +614,15 @@ Each ships alone and is useful alone.
   narrowed to the changed rows. `ctx.trigger` reads `"call"` (the engine's
   prelude is prebuilt); the trigger is in the input. The CDK's `fn(...)`
   with `trigger`.
+- **Open, for the owner.** (1) §9 gives a schedule or change run 15 minutes
+  of wall time; as built it gets `ORDO_FN_WALL_SECS` (60 s), as a page call
+  does, unless its `limit` says more. (2) A replica takes up to 16 runs and
+  does them one after another, so a slow function delays every tenant's
+  runs behind it. (3) A run is marked claimed with no lease. A replica that
+  stops mid-run leaves its claimed runs claimed, so they are never retried,
+  and a `coalesce` listener in that tenant waits on them. Routines share
+  (2) and (3); a function makes them likelier because it waits on the
+  network.
 
 **The smallest first increment that moves a real ellanor function is 1.** It
 is large because a function with no secret or no egress is useless to these

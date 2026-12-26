@@ -1454,6 +1454,11 @@ async fn a_triggered_function_runs_on_its_schedule_and_on_a_change() {
         1,
         "the function's listener is wired"
     );
+    // The startup line names them, though the program has no routine.
+    assert_eq!(
+        ordo_host::routines::describe(&rt.deployment.current().fixture.schema),
+        "2 declared: function digest (every 2s); function onOrder (when shop.orders.created)"
+    );
     load_functions(&rt).await;
     use ordo_api::functions::FunctionRunner as _;
     assert!(

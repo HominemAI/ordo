@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26, resumed. PR 234 fixes the notes e2e ([[notes-e2e-groups-broken-unseen]]), all 4 groups pass, waits on your go. After PR 231's merge: identity, federation, console e2e pass on bleeding; 1 marketing-site test failed and is being rerun. Running: [[cdk-catch-up]] (the fx rename onto PR 233, then pull request 2), [[firefox-in-every-browser-test]] (passkey spike), [[backend-functions-started-by-a-schedule]] (review, then a draft). The no-I/O wording is in the spec: [[spec-does-a-routine-reading-a]].",
+ "text": "2026-12-26. Waiting on your go: PR 234 (notes e2e fix, [[notes-e2e-groups-broken-unseen]]). Function triggers are draft PR 235, reviewed ([[backend-functions-started-by-a-schedule]]): 1 ask, and parts still owed. The review found a defect in the routine engine, confirmed in code: [[a-routine-run-claimed-by-a]], 1 ask. Running: [[cdk-catch-up]] (the fx rename onto PR 233, then pull request 2) and [[firefox-in-every-browser-test]] (passkey spike). 1 marketing-site test failed on bleeding and is being rerun.",
  "tiles": [
   [
    "4,060",
@@ -59,16 +59,20 @@
    "why": "PR 234 waits on your go"
   },
   {
+   "id": "a-routine-run-claimed-by-a",
+   "why": "1 ask: fix before triggers merge"
+  },
+  {
+   "id": "backend-functions-started-by-a-schedule",
+   "why": "1 ask: runs side by side"
+  },
+  {
    "id": "cdk-catch-up",
    "why": "rename going onto PR 233"
   },
   {
    "id": "firefox-in-every-browser-test",
    "why": "passkey spike running"
-  },
-  {
-   "id": "backend-functions-started-by-a-schedule",
-   "why": "increment 5 under review"
   },
   {
    "id": "function-code-store-deadlock",

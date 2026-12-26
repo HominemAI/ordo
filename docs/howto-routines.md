@@ -233,6 +233,7 @@ See `howto-pause.md` for what a pause is.
 - `ordo check` prints a ROUTINES section.
 - The startup log prints a `routines` line.
 - A skipped run is a row in `$routineskips`.
+- A row skipped because the peer's tenant refused the call (`peer <name> at <field>`) is recorded in `$routineskips` too. There is one entry for each routine and peer, with the `peer`, a `count` of rows skipped so far, the latest reason and time. A refusal that repeats every run raises the count and adds no row. The table holds at most one such entry for each routine and peer in a tenant, so it needs no cap.
 - A program with no routines runs the `triggers.*` workers idle, so a later version that adds one starts it with no restart. Idle costs no query.
 - A Rust embedding that sets its own wiring (`Runtime::with_triggers`) keeps it across switches. With none, the workers are disabled and the log says "the program declares no routine".
 

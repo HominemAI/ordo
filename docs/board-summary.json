@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26. Running: [[cdk-catch-up]] pull request 1 of 3 (the gap list is on the task: 13 gaps), [[firefox-in-every-browser-test]], and ask 15 of [[federation-service-calls-past-own-space]]. [[backend-functions-started-by-a-schedule]] starts when the ask 15 pull request is open. Built: [[board-change-a-retired-word-in]]. 2 asks for you: the CDK builder's name, and [[spec-does-a-routine-reading-a]], put again with the direction stated.",
+ "text": "2026-12-26, paused for a restart. Merged: PR 231 (ask 15); its e2e runs on bleeding are dispatched, not yet counted. Every branch is pushed. To resume: [[cdk-catch-up]] (finish the fx rename, then PR 233 and pull request 2), [[backend-functions-started-by-a-schedule]] (open the draft), [[notes-e2e-groups-broken-unseen]] (count the run, open the pull request), [[firefox-in-every-browser-test]] (ruled: try Playwright's credentials API). New: [[function-code-store-deadlock]].",
  "tiles": [
   [
    "4,060",
@@ -56,23 +56,27 @@
  "look": [
   {
    "id": "cdk-catch-up",
-   "why": "1 ask: the builder's name"
-  },
-  {
-   "id": "spec-does-a-routine-reading-a",
-   "why": "1 ask, put again"
-  },
-  {
-   "id": "firefox-in-every-browser-test",
-   "why": "building"
-  },
-  {
-   "id": "federation-service-calls-past-own-space",
-   "why": "ask 15 building"
+   "why": "rename unfinished"
   },
   {
    "id": "backend-functions-started-by-a-schedule",
-   "why": "queued behind ask 15"
+   "why": "increment 5 built, no pull request"
+  },
+  {
+   "id": "notes-e2e-groups-broken-unseen",
+   "why": "fix on a branch"
+  },
+  {
+   "id": "firefox-in-every-browser-test",
+   "why": "credentials API spike, not started"
+  },
+  {
+   "id": "function-code-store-deadlock",
+   "why": "seen once, not fixed"
+  },
+  {
+   "id": "spec-does-a-routine-reading-a",
+   "why": "wording not started"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

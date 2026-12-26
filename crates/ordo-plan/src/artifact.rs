@@ -285,6 +285,10 @@ fn function_artifacts(schema: &Schema) -> Vec<Value> {
                 m["wake"] = json!("trigger");
                 m["trigger"] = json!(t.render());
             }
+            // Written only when said, for the same reason.
+            if f.unguarded {
+                m["unguarded"] = json!(true);
+            }
             m
         })
         .collect()

@@ -470,7 +470,7 @@ pub(crate) fn segment(p: &mut Parser, what: &str) -> Result<Ident, ParseError> {
 // ── backend functions ────────────────────────────────────────────────────
 
 /// `function name [in domain] { call(...) -> json [by member] | trigger …
-///   code "..." [egress host, …] [secrets name, …] [uses op, …] [limit …] [nopause] }`
+///   code "..." [egress host, …] [secrets name, …] [uses op, …] [limit …] [nopause] [unguarded] }`
 /// (`plan-backend-functions.md` §4.1). Inside the braces the lexer emits no
 /// line breaks, so each clause is found by its leading word.
 fn function_decl(p: &mut Parser, src: &str) -> Result<crate::decl::FunctionDecl, ParseError> {
@@ -491,6 +491,7 @@ fn function_decl(p: &mut Parser, src: &str) -> Result<crate::decl::FunctionDecl,
     let mut uses: Vec<Ident> = Vec::new();
     let mut limits = FunctionLimits::default();
     let mut nopause = false;
+    let mut unguarded = false;
     let mut trigger: Option<(RoutineTrigger, Span)> = None;
 
     loop {
@@ -500,6 +501,10 @@ fn function_decl(p: &mut Parser, src: &str) -> Result<crate::decl::FunctionDecl,
             TokenKind::Keyword(Keyword::Nopause) => {
                 p.bump();
                 nopause = true;
+            }
+            TokenKind::Keyword(Keyword::Unguarded) => {
+                p.bump();
+                unguarded = true;
             }
             TokenKind::Keyword(Keyword::Trigger) => {
                 p.bump();
@@ -637,14 +642,14 @@ fn function_decl(p: &mut Parser, src: &str) -> Result<crate::decl::FunctionDecl,
                 _ => {
                     return Err(p.err_here(format!(
                         "expected a function clause (`call`, `trigger`, `code`, `egress`, \
-                         `secrets`, `uses`, `limit`, `nopause`), found `{w}`"
+                         `secrets`, `uses`, `limit`, `nopause`, `unguarded`), found `{w}`"
                     )))
                 }
             },
             other => {
                 return Err(p.err_here(format!(
                     "expected a function clause (`call`, `trigger`, `code`, `egress`, \
-                     `secrets`, `uses`, `limit`, `nopause`), found {}",
+                     `secrets`, `uses`, `limit`, `nopause`, `unguarded`), found {}",
                     describe(&other)
                 )))
             }
@@ -711,6 +716,7 @@ fn function_decl(p: &mut Parser, src: &str) -> Result<crate::decl::FunctionDecl,
         uses,
         limits,
         nopause,
+        unguarded,
         trigger,
         call_span,
         span: start.to(end.span),
@@ -728,7 +734,9 @@ fn function_trigger(p: &mut Parser, src: &str) -> Result<(RoutineTrigger, Span),
         !after_dot
             && match tok {
                 TokenKind::Ident(w) => CLAUSES.contains(&w.as_str()),
-                TokenKind::Keyword(Keyword::Nopause | Keyword::Trigger) => true,
+                TokenKind::Keyword(Keyword::Nopause | Keyword::Unguarded | Keyword::Trigger) => {
+                    true
+                }
                 _ => false,
             }
     })

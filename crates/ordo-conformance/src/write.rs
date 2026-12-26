@@ -387,12 +387,13 @@ pub struct WriteLog {
     /// caller under a delegation. Set by [`WriteLog::act_for`] on an
     /// attempt, never inherited: each attempt is one request's.
     agent: Option<String>,
-    /// The routine this attempt's write is made by (checklist 12a), as
-    /// `<name>@<version>`. Set by [`WriteLog::act_as_routine`] on an
-    /// attempt, never inherited. When set, the group names
-    /// `routine:<name>@<version>` and no user (DL §8, "Its attribution is
+    /// What a trigger woke, when it makes this attempt's write with no
+    /// person: a routine (checklist 12a) or a triggered function. Set by
+    /// [`WriteLog::act_as_woken`] on an attempt, never inherited. When set,
+    /// the group names `routine:<name>@<version>` or
+    /// `function:<name>@<version>` and no user (DL §8, "Its attribution is
     /// its third [constraint]").
-    routine: Option<String>,
+    woken: Option<Actor>,
 }
 
 /// How a [`WriteLog`] mints the ids and times a write stamps.
@@ -420,7 +421,7 @@ impl WriteLog {
             payloads: Vec::new(),
             batch: None,
             agent: None,
-            routine: None,
+            woken: None,
         }
     }
 
@@ -473,7 +474,7 @@ impl WriteLog {
             // One request's agent. An attempt cut for another request must
             // not carry it, so it starts empty and the executor sets it.
             agent: None,
-            routine: None,
+            woken: None,
         }
     }
 
@@ -487,11 +488,11 @@ impl WriteLog {
         self.agent = agent;
     }
 
-    /// Record this attempt's writes as made by a routine, `<name>@<version>`
-    /// (checklist 12a). The command group names `routine:<name>@<version>`,
-    /// which is the producer `Actor::Routine` had been waiting for (12e).
-    pub fn act_as_routine(&mut self, routine: Option<String>) {
-        self.routine = routine;
+    /// Record this attempt's writes as made by `actor`, which a trigger
+    /// woke with no person: [`Actor::Routine`] (checklist 12a) or
+    /// [`Actor::Function`]. The one producer of both (12e).
+    pub fn act_as_woken(&mut self, actor: Actor) {
+        self.woken = Some(actor);
     }
 
     /// The actor a group built by this log names for `caller`:
@@ -499,8 +500,8 @@ impl WriteLog {
     /// `user:<caller>` otherwise. The one place an op write's actor is
     /// built, so the two forms cannot drift apart.
     pub fn actor_for(&self, caller: &str) -> Actor {
-        if let Some(routine) = &self.routine {
-            return Actor::Routine(routine.clone());
+        if let Some(actor) = &self.woken {
+            return actor.clone();
         }
         match &self.agent {
             Some(agent) => Actor::AgentOnBehalfOf {

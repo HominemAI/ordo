@@ -341,7 +341,8 @@
       function: c.function,
       version: c.version,
       runId: c.runId,
-      trigger: "call",
+      // How the run was started: "call", "schedule" or "change".
+      trigger: c.trigger,
       secret(name) {
         return new SecretHandle(name, "{}");
       },

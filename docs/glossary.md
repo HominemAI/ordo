@@ -185,7 +185,7 @@ a token), **source** (write-only outsiders: webhooks, sensors, camera hubs),
 and **client** (an authenticating app shell, e.g. a PWA). Only
 externally-originating kinds (agent, source, client) are declared in IaC;
 everything platform-born is implicit. Every command in the log names its
-principal (`user:<id>`, `routine:<name>`, `agent:<name> on behalf of
+principal (`user:<id>`, `routine:<name>`, `function:<name>`, `agent:<name> on behalf of
 user:<id>`, `source:<name>`, `system:<component>`). Principals can be
 collected into **groups** and granted as a set (see **group**), and the routine
 kind has its own entry because it behaves differently from the rest (see
@@ -674,7 +674,8 @@ platform runs for an app is a backend function (`howto-functions.md`): a
 JavaScript file, run inside WebAssembly, that a page calls or a `trigger`
 wakes, with declared egress and limits. A routine's body does not call one: a
 function carries its own `trigger`, and the engine that runs routines runs it,
-as `function:<name>@<version>`. Owned by:
+as `function:<name>@<version>`. The ops it calls then run by a
+routine's rules. Owned by:
 `definition-language.md` §8 (Routines, two tiers). Ignorable until your app
 needs to act on its own. Routine names are ordinary identifiers and therefore
 lowerCamel (`thirstCheck`, never `thirst-check`, because a hyphen lexes as

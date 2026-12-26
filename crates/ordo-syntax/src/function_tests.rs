@@ -190,3 +190,15 @@ fn an_unknown_limit_is_refused() {
             .contains("unknown limit `disk`")
     );
 }
+
+/// `uses` and `unguarded` follow a trigger clause as any clause does.
+#[test]
+fn a_triggered_function_takes_uses_and_unguarded() {
+    let f = one(
+        "function stamp {\n  trigger when notes.tasks.created\n  unguarded\n  \
+                 uses saveStamp, openTasks\n  code \"fn/s.js\"\n}\n",
+    );
+    assert!(f.unguarded && !f.nopause);
+    assert_eq!(f.uses.len(), 2);
+    assert!(!one("function s {\n  trigger every 5m\n  code \"fn/s.js\"\n}\n").unguarded);
+}

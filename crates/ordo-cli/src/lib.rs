@@ -825,6 +825,9 @@ pub fn describe_function(f: &ordo_syntax::FunctionDecl) -> String {
     if f.nopause {
         s.push_str("  (nopause)");
     }
+    if f.unguarded {
+        s.push_str("  (unguarded)");
+    }
     s
 }
 

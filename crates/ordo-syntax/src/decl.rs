@@ -1246,12 +1246,16 @@ pub struct FunctionDecl {
     pub egress: Vec<FunctionHost>,
     /// Secrets it may use, by name. It holds a handle, never the value.
     pub secrets: Vec<Ident>,
-    /// The program's ops it may call with `ctx.op`, as the person calling
-    /// (increment 4). Empty reaches no op.
+    /// The program's ops it may call with `ctx.op`: as the person calling
+    /// (increment 4), or under a trigger by a routine's rules (increment 5).
+    /// Empty reaches no op.
     pub uses: Vec<Ident>,
     pub limits: FunctionLimits,
     /// Runs in a paused tenant, as `nopause` does on an op.
     pub nopause: bool,
+    /// Lifts a change run's bound to the changed rows, as it does on a
+    /// routine's `run` header. Refused on a function the page calls.
+    pub unguarded: bool,
     /// **What wakes it, when not the page** (increment 5): `trigger every
     /// ...` or `trigger when ...`, the routine trigger grammar. A function
     /// has one wake-up: `None` is `call(...)`, from the page. A triggered

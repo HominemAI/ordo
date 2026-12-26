@@ -237,7 +237,8 @@ export default {
   `crypto.subtle` are the Web standard ones.
 - `ctx.secret(name)` returns a handle, never a string (§5).
 - `ctx.op(name, args)` calls an op from `uses` (§7).
-- `ctx.log`, `ctx.usage(quantity, n)`, `ctx.tenant`, `ctx.trigger`.
+- `ctx.log`, `ctx.usage(quantity, n)`, `ctx.tenant`, `ctx.trigger`
+  (`"call"`, `"schedule"` or `"change"`).
 - A small adapter accepts Cloudflare's `onRequest(context)` shape, so a
   Pages Function moves with few edits (§11).
 
@@ -609,14 +610,27 @@ Each ships alone and is useful alone.
   is answered, so retries and dead letters are the engine's.
 - **Who.** `function:<name>@<version>`, `wake` `trigger` in `$fnruns`.
   Blocked calls go through `keep_run`, to the run and the security log.
-- **Not built.** `uses` on a triggered function (refused): an op from a
-  run no person started needs guards to pass, and a change run's ops
-  narrowed to the changed rows. `ctx.trigger` reads `"call"` (the engine's
-  prelude is prebuilt); the trigger is in the input. The CDK's `fn(...)`
-  with `trigger`.
-- **Open, for the owner.** (1) §9 gives a schedule or change run 15 minutes
-  of wall time; as built it gets `ORDO_FN_WALL_SECS` (60 s), as a page call
-  does, unless its `limit` says more. (2) A replica takes up to 16 runs and
+- **Ops** (second pass, 2026-12-26). `uses` works on a triggered function.
+  An op runs through the routine's own path: `Bound` and `run_used_op` in
+  `routines.rs`, `write_woken` and `read_woken` in
+  `ordo-conformance/src/routine.rs`. Guards pass, a change run is bounded
+  to the changed rows and one ref away, and the group's actor is
+  `function:<name>@<version>` (`Actor::Function`). The checks are the
+  routine's too (`ordo_schema::routine::check_used_op`, run by
+  `ordo_plan::cost::check_functions`).
+- **Wall time.** `ORDO_FN_TRIGGER_WALL_SECS`, 900 by default, floor 1, cap
+  `ORDO_FN_WALL_CEILING_SECS`. `limit wall` wins. A dead letter for a
+  timeout names what to raise.
+- **`ctx.trigger`** is `"call"`, `"schedule"` or `"change"`. A backfill's
+  run reads `"call"`, as its `$fnruns` row does.
+- **Not built.** The CDK's `fn(...)` with `trigger` and `unguarded`.
+- **Decided while building, for the owner to confirm.** (a) `unguarded` is
+  a clause of the function; the op's own `unguarded` lifts nothing. (b) A
+  new actor form, `function:`, is in the chain, so an Ordo from before it
+  cannot read a tenant's chain that holds one. (c) A delete op in `uses`
+  needs no `ORDO_DELEGABLE_OPS`, and no quota gate is met, as for a
+  routine.
+- **Open, for the owner.** (2) A replica takes up to 16 runs and
   does them one after another, so a slow function delays every tenant's
   runs behind it. (3) A run is marked claimed with no lease. A replica that
   stops mid-run leaves its claimed runs claimed, so they are never retried,

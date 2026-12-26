@@ -18,6 +18,13 @@
 //! The op the body runs as lives in a registry made for the run, so a
 //! routine is never callable through the door.
 //!
+//! # An op a triggered function calls
+//!
+//! [`Fixture::run_used_op_on`] runs one op from a triggered function's
+//! `uses` (`plan-backend-functions.md` §7). It is a body a trigger woke, so
+//! it goes through the same two halves a routine's does: a write through
+//! `write_woken`, a read through `read_woken`. Only the actor differs.
+//!
 //! # `each ->`
 //!
 //! A routine whose body is `<pipeline> each -> <writes>` first reads: the
@@ -33,8 +40,9 @@
 //! a row out of its selection finishes the rest over the next runs, and
 //! one whose writes leave rows matching meets the same first rows again.
 
+use ordo_commandlog::Actor;
 use ordo_syntax::ast::{Condition, Expr, Ident};
-use ordo_syntax::decl::{OpBody, OpDecl, OpFlags, RoutineDecl, ScalarTy, WriteStmt};
+use ordo_syntax::decl::{OpBody, OpDecl, OpFlags, RoutineDecl, ScalarTy, SourceArg, WriteStmt};
 use serde_json::{json, Value};
 
 use crate::refuse;
@@ -44,6 +52,34 @@ use crate::Fixture;
 /// The rows a change-woken run may touch, per entity. `None` is "guards
 /// pass": a clock run, or a change routine whose header says `unguarded`.
 pub type RoutineRows = Option<std::collections::BTreeMap<String, Vec<String>>>;
+
+/// What one op a triggered function called came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsedOp {
+    /// A read's rows as the database wrote them, sealed fields opened, with
+    /// each output's name and type.
+    Read {
+        cells: Vec<Vec<Option<String>>>,
+        outputs: Vec<(String, ScalarTy)>,
+    },
+    /// A write's summary. It staged a group in the log, unless the bound
+    /// left it nothing to change.
+    Wrote(Value),
+}
+
+/// What a run's rows say about what its reads may see (R-G20).
+fn provenance(rows: &RoutineRows) -> ordo_sema::Provenance {
+    match rows {
+        None => ordo_sema::Provenance::Clock,
+        Some(map) => ordo_sema::Provenance::Listener(ordo_sema::TriggerRows(map.clone())),
+    }
+}
+
+/// The date a run's `since` windows anchor to.
+fn run_clock(now: u64) -> ordo_sema::Clock {
+    let (y, m, d, _, _, _) = civil(now);
+    ordo_sema::Clock::at(y as i32, m as u8, d as u8)
+}
 
 impl Fixture {
     /// Run `routine`'s body once, as `actor` (`<name>@<version>`), at
@@ -69,32 +105,169 @@ impl Fixture {
         if routine.each.is_some() {
             return self.run_each_on(db, log, routine, actor, rows, now, each_max);
         }
-        let mut decl = routine.clone();
-        if let Some(rows) = rows {
-            decl.body = routine
-                .body
-                .iter()
-                .map(|s| bound_stmt(s, rows))
-                .filter_map(Result::transpose)
-                .collect::<Result<_, _>>()?;
-            if decl.body.is_empty() {
-                return Ok(Value::Array(Vec::new()));
+        let actor = Actor::Routine(actor.to_string());
+        log.act_as_woken(actor.clone());
+        self.guards_passed()
+            .write_woken(
+                db,
+                log,
+                ordo_schema::routine::routine_op(routine),
+                &routine_call(routine, now),
+                &actor,
+                rows,
+            )
+            .map(|w| w.unwrap_or_else(|| Value::Array(Vec::new())))
+    }
+
+    /// Run op `name` once for a function a trigger woke, as `actor`
+    /// ([`Actor::Function`]), at `now`. `call` is the call as source, with
+    /// its arguments as literals.
+    ///
+    /// Routine rules hold: guards pass, and with `rows` the op reads and
+    /// writes only the rows the changed ones reach. The op's own
+    /// `unguarded` lifts nothing. A read answers its first `max_rows` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_used_op_on(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        name: &str,
+        call: &str,
+        actor: &Actor,
+        rows: &RoutineRows,
+        now: u64,
+        max_rows: usize,
+    ) -> Result<UsedOp, WriteFail> {
+        let mut op = self
+            .registry
+            .get(name)
+            .ok_or_else(|| format!("unknown_source: no op `{name}`"))?
+            .clone();
+        let pl = ordo_syntax::parse_pipeline(call)
+            .map_err(|e| format!("parse: {} at {}", e.message, e.span))?;
+        let args = pl
+            .sources
+            .first()
+            .map(|s| s.args.as_slice())
+            .unwrap_or_default();
+        if let OpBody::Write(stmts) = &mut op.body {
+            for s in stmts {
+                name_addressed_row(s, args, &op.params);
             }
+            op.flags.unguarded = false;
+            log.act_as_woken(actor.clone());
+            return self
+                .guards_passed()
+                .write_woken(db, log, op, call, actor, rows)
+                .map(|w| UsedOp::Wrote(w.unwrap_or_else(|| Value::Array(Vec::new()))));
         }
-        let op = ordo_schema::routine::routine_op(&decl);
+        let mut q = ordo_sema::bind_woken_op(
+            &self.schema,
+            &self.registry,
+            &op,
+            Some(args),
+            provenance(rows),
+            run_clock(now),
+        )
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        // The row's id rides each row, as on the read path of the door.
+        let _ = ordo_plan::artifact::project_row_key(&mut q);
+        let read = self.read_woken(db, &mut q, &[], max_rows as i64, &format!("op `{name}`"))?;
+        Ok(UsedOp::Read {
+            cells: read.cells,
+            outputs: read.outputs,
+        })
+    }
+
+    /// This fixture with no entity guarded: "guards pass" (R-G20), by their
+    /// not being there, so nothing downstream decides.
+    fn guards_passed(&self) -> Fixture {
         let mut schema = self.schema.clone();
         for e in &mut schema.entities {
             e.guards = None;
         }
-        let mut view = self.with_schema(schema);
-        view.registry.extend_from(&ordo_syntax::Program {
+        self.with_schema(schema)
+    }
+}
+
+/// What a woken read answered.
+struct WokenRead {
+    cells: Vec<Vec<Option<String>>>,
+    outputs: Vec<(String, ScalarTy)>,
+    /// The tenants at a peer that refused the call (`peer <name> at`).
+    refused: Vec<ordo_plan::each::RefusedTenant>,
+}
+
+/// **The two halves of a body a trigger woke**, a routine's or an op's that
+/// a triggered function calls. Every such write and read goes through here.
+impl Fixture {
+    /// Run `op`'s writes as `actor`, each narrowed to `rows` first. Called
+    /// on [`Fixture::guards_passed`]'s view, whose registry is this run's
+    /// own. `None` when the bound left no statement.
+    fn write_woken(
+        &mut self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        mut op: OpDecl,
+        call: &str,
+        actor: &Actor,
+        rows: &RoutineRows,
+    ) -> Result<Option<Value>, WriteFail> {
+        if let (Some(reach), OpBody::Write(stmts)) = (rows, &mut op.body) {
+            *stmts = stmts
+                .iter()
+                .map(|s| bound_stmt(s, reach))
+                .filter_map(Result::transpose)
+                .collect::<Result<_, _>>()?;
+            if stmts.is_empty() {
+                return Ok(None);
+            }
+        }
+        self.registry.replace_from(&ordo_syntax::Program {
             ops: vec![op],
             ..ordo_syntax::Program::default()
         });
-        let call = routine_call(&decl, now);
-        log.act_as_routine(Some(actor.to_string()));
-        let caller = format!("routine:{actor}");
-        view.run_write_on(db, log, &call, Some(&caller))
+        self.run_write_on(db, log, call, Some(&actor.to_string()))
+            .map(Some)
+    }
+
+    /// Run the bound read `q`, at most `fetch` rows of it. `at` names the
+    /// row fields that hold the tenant to read at a peer. `what` names the
+    /// body in a refusal.
+    fn read_woken(
+        &self,
+        db: &dyn WriteDb,
+        q: &mut ordo_sema::Query,
+        at: &[ordo_plan::each::RowSpace],
+        fetch: i64,
+        what: &str,
+    ) -> Result<WokenRead, WriteFail> {
+        self.resolve_blind(q, &[])?;
+        // A read of a peer through its door is asked of the granter here,
+        // as a guard's read inside a write is (`WriteDb::serve_peers`).
+        // Before the run's own limit is set: that limit is this
+        // deployment's, and is not sent to the granter as a `take`.
+        // A tenant a row named that refused the call is answered here, not
+        // failed: its rows are skipped by the caller (owner, 2026-12-24).
+        let refused = db.serve_peers_at(q, &self.plan_space(), at)?;
+        let keep = q.limit.as_ref().and_then(|l| l.at_most());
+        if keep.is_none_or(|n| n > fetch) {
+            q.limit = Some(ordo_sema::ir::Limit::Lit(fetch));
+        }
+        let plan = ordo_plan::plan(q, &self.plan_space()).map_err(|e| format!("plan: {e}"))?;
+        if !plan.params.is_empty() {
+            return Err(refuse!(
+                "{what}: unbound parameters remain: {:?}",
+                plan.params
+            ));
+        }
+        let mut cells = db.rows(&plan.sql)?;
+        self.open_host_values(&mut cells, &plan)?;
+        Ok(WokenRead {
+            cells,
+            outputs: plan.outputs,
+            refused,
+        })
     }
 }
 
@@ -112,50 +285,32 @@ impl Fixture {
         each_max: usize,
     ) -> Result<Value, WriteFail> {
         let pl = routine.each.as_ref().expect("an each routine");
-        let (y, m, d, _, _, _) = civil(now);
         let params = routine_params(routine, now);
-        let provenance = match rows {
-            None => ordo_sema::Provenance::Clock,
-            Some(map) => ordo_sema::Provenance::Listener(ordo_sema::TriggerRows(map.clone())),
-        };
         let (mut q, outputs) = ordo_plan::each::bind_each(
             &self.schema,
             &self.registry,
             routine,
             &params,
-            provenance,
-            ordo_sema::Clock::at(y as i32, m as u8, d as u8),
+            provenance(rows),
+            run_clock(now),
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-        self.resolve_blind(&mut q, &[])?;
         // `each -> peer <name> at <field>`: the row's field is the tenant
         // its reads of that peer are made in (owner, 2026-12-22, ask 9).
         let at = ordo_plan::each::row_spaces(routine, &outputs)
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
-        // A read of a peer through its door is asked of the granter here,
-        // as a guard's read inside a write is (`WriteDb::serve_peers`).
-        // Before the run's own limit is set: that limit is this
-        // deployment's, and is not sent to the granter as a `take`.
-        // A tenant a row named that refused the call is answered here, not
-        // failed: its rows are skipped below (owner, 2026-12-24).
-        let refused = db.serve_peers_at(&mut q, &self.plan_space(), &at)?;
         // One more than the limit, so the run can tell "exactly the limit"
         // from "more matched".
         let fetch = each_max.saturating_add(1) as i64;
-        let keep = q.limit.as_ref().and_then(|l| l.at_most());
-        if keep.is_none_or(|n| n > fetch) {
-            q.limit = Some(ordo_sema::ir::Limit::Lit(fetch));
-        }
-        let plan = ordo_plan::plan(&q, &self.plan_space()).map_err(|e| format!("plan: {e}"))?;
-        if !plan.params.is_empty() {
-            return Err(refuse!(
-                "routine `{}`: unbound parameters remain: {:?}",
-                routine.name.name,
-                plan.params
-            ));
-        }
-        let mut cells = db.rows(&plan.sql)?;
-        self.open_host_values(&mut cells, &plan)?;
+        let WokenRead {
+            mut cells, refused, ..
+        } = self.read_woken(
+            db,
+            &mut q,
+            &at,
+            fetch,
+            &format!("routine `{}`", routine.name.name),
+        )?;
         let more = cells.len() > each_max;
         cells.truncate(each_max);
         // A row that names no tenant at a peer it reads per row is skipped:
@@ -219,14 +374,10 @@ impl Fixture {
         let names: Vec<String> = outputs.iter().map(|(n, _)| n.clone()).collect();
         let scope = ordo_schema::routine::row_scope(pl, &names);
 
-        let mut schema = self.schema.clone();
-        for e in &mut schema.entities {
-            e.guards = None;
-        }
-        let mut view = self.with_schema(schema);
+        let mut view = self.guards_passed();
         let call = routine_call(routine, now);
-        let caller = format!("routine:{actor}");
-        log.act_as_routine(Some(actor.to_string()));
+        let actor = Actor::Routine(actor.to_string());
+        log.act_as_woken(actor.clone());
         // One group for the run. Opened here and closed on every path out,
         // as a leave does (`run_release_on`), so a refusal does not leave
         // the attempt's log batching.
@@ -239,7 +390,7 @@ impl Fixture {
         let mut out = Ok(());
         for row in &cells {
             let r = self.each_row(
-                db, log, &mut view, routine, &call, &caller, rows, &scope, &outputs, row,
+                db, log, &mut view, routine, &call, &actor, rows, &scope, &outputs, row,
             );
             match r {
                 Ok(Some(v)) => writes.push(v),
@@ -283,7 +434,7 @@ impl Fixture {
         view: &mut Fixture,
         routine: &RoutineDecl,
         call: &str,
-        caller: &str,
+        actor: &Actor,
         rows: &RoutineRows,
         scope: &std::collections::BTreeMap<String, String>,
         outputs: &[(String, ScalarTy)],
@@ -302,35 +453,21 @@ impl Fixture {
             row_value(row.get(i).cloned().flatten(), outputs[i].1, rn.span)
         })
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-        let stmts: Vec<WriteStmt> = match rows {
-            None => stmts,
-            Some(reach) => stmts
-                .iter()
-                .map(|s| bound_stmt(s, reach))
-                .filter_map(Result::transpose)
-                .collect::<Result<_, _>>()?,
+        let op = OpDecl {
+            name: routine.name.clone(),
+            params: routine.params.clone(),
+            flags: OpFlags {
+                unbounded: routine.flags.unbounded,
+                reproducible: routine.flags.reproducible,
+                unguarded: false,
+                nopause: false,
+                public: false,
+                download: false,
+            },
+            body: OpBody::Write(stmts),
+            span: routine.span,
         };
-        if stmts.is_empty() {
-            return Ok(None);
-        }
-        view.registry.replace_from(&ordo_syntax::Program {
-            ops: vec![OpDecl {
-                name: routine.name.clone(),
-                params: routine.params.clone(),
-                flags: OpFlags {
-                    unbounded: routine.flags.unbounded,
-                    reproducible: routine.flags.reproducible,
-                    unguarded: false,
-                    nopause: false,
-                    public: false,
-                    download: false,
-                },
-                body: OpBody::Write(stmts),
-                span: routine.span,
-            }],
-            ..ordo_syntax::Program::default()
-        });
-        view.run_write_on(db, log, call, Some(caller)).map(Some)
+        view.write_woken(db, log, op, call, actor, rows)
     }
 }
 
@@ -532,6 +669,40 @@ pub fn routine_call(r: &RoutineDecl, now: u64) -> String {
     format!("{}({})", r.name.name, args.join(", "))
 }
 
+/// `set e { id: $x, … }` in an op a function calls: `$x` as the literal the
+/// call gives it (its default when the call names none), so [`bound_stmt`]
+/// can check the row against the changed ones, as it does a routine's.
+fn name_addressed_row(
+    stmt: &mut WriteStmt,
+    args: &[SourceArg],
+    params: &[ordo_syntax::decl::ParamDecl],
+) {
+    let WriteStmt::Set {
+        cond: None, fields, ..
+    } = stmt
+    else {
+        return;
+    };
+    for (_, v) in fields.iter_mut().filter(|(f, _)| f.name == "id") {
+        let Expr::Param { name: p, .. } = &*v else {
+            continue;
+        };
+        let given = args.iter().find_map(|a| match a {
+            SourceArg::Named { name, value, .. } if name.name == *p => Some(value.clone()),
+            _ => None,
+        });
+        let default = || {
+            params
+                .iter()
+                .find(|d| d.name.name == *p)
+                .and_then(|d| d.default.clone())
+        };
+        if let Some(value) = given.or_else(default) {
+            *v = value;
+        }
+    }
+}
+
 /// Narrow one statement to the rows a change-woken run may touch. `None`
 /// is a statement the bound leaves nothing to do: an addressed converge
 /// (`set e { id: "…", … }`) of a row the changed rows do not reach, which
@@ -597,7 +768,7 @@ fn bound_stmt(
                 }
                 Some(Expr::NullLit { .. }) => Ok(None),
                 _ => Err(format!(
-                    "routine_out_of_bound: `set {} {{ id: … }}` in a routine woken by a \
+                    "routine_out_of_bound: `set {} {{ id: … }}` in a run woken by a \
                      change addresses a row by a value the run cannot check against the \
                      changed rows",
                     entity.name
@@ -608,7 +779,7 @@ fn bound_stmt(
         // too, so a program compiled by an older checker cannot reach it.
         WriteStmt::Set { cond: None, .. } => {
             return Err(format!(
-                "routine_out_of_bound: `set {} {{ … }}` with no condition, in a routine \
+                "routine_out_of_bound: `set {} {{ … }}` with no condition, in a run \
                  woken by a change",
                 entity.name
             ))

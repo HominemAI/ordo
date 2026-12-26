@@ -92,6 +92,7 @@ fn call(code: &str, input: Value, blobs: Arc<dyn FnBlobs>, ocr: Arc<Ocr>) -> FnC
         function: "extractDocument".into(),
         version: "v1".into(),
         run_id: "run-1".into(),
+        wake: ordo_fn::Wake::Call,
         code: Arc::from(code.as_bytes()),
         input,
         egress: vec!["api.mistral.ai".into()],

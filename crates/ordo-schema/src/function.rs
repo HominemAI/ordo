@@ -8,7 +8,11 @@
 //!
 //! | Class | Refused |
 //! |---|---|
-//! | `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a code path that is absolute, climbs out with `..` or is not `.js`/`.mjs`, a host that is not a DNS name, `*.example.com` or `*`, or is listed twice, a secret listed twice, a `uses` name that is not one of the program's ops or is listed twice, a limit outside the deployment's ceilings, a `trigger` that could never fire (as a routine's), `uses` on a triggered function |
+//! | `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a code path that is absolute, climbs out with `..` or is not `.js`/`.mjs`, a host that is not a DNS name, `*.example.com` or `*`, or is listed twice, a secret listed twice, a `uses` name that is not one of the program's ops or is listed twice, a limit outside the deployment's ceilings, a `trigger` that could never fire (as a routine's), `unguarded` on a page function |
+//!
+//! An op a triggered function lists is held to a routine's rules by
+//! [`crate::routine::check_used_op`], which the registration gate runs
+//! (`ordo_plan::cost::check_functions`): it needs the ops `acl` derives.
 //!
 //! **`uses`** (increment 4) names the ops `ctx.op` may call: the program's
 //! own `op` declarations and the ops `acl` derives. A platform op
@@ -198,25 +202,33 @@ fn check_call(f: &FunctionDecl) -> Result<(), SchemaError> {
 }
 
 /// **A triggered function** (increment 5): its clause is checked as a
-/// routine's is, by the one check. It calls no op yet: an op from a run no
-/// person started runs under routine rules, which are not built for ops.
+/// routine's is, by the one check. `unguarded` lifts a change run's row
+/// bound, so a function the page calls has nothing for it to lift.
 fn check_trigger(schema: &Schema, f: &FunctionDecl) -> Result<(), SchemaError> {
+    let what = format!("function `{}`", f.name.name);
     let Some((trigger, span)) = &f.trigger else {
+        if f.unguarded {
+            return Err(refuse(
+                f.name.span,
+                format!(
+                    "{what} is `unguarded` and called from the page: it runs as the person \
+                     calling, and no word lifts their guards. `unguarded` goes with `trigger \
+                     when ...`, where it lifts the bound to the changed rows"
+                ),
+            ));
+        }
         return Ok(());
     };
-    let what = format!("function `{}`", f.name.name);
-    crate::routine::check_trigger_clause(schema, "invalid_function", &what, trigger, *span)?;
-    if let Some(u) = f.uses.first() {
-        return Err(refuse(
-            u.span,
-            format!(
-                "{what} is woken by `trigger` and lists `uses`: an op called from a run no \
-                 person started is not built yet. Call it from the page with `call(...)`, or \
-                 write the change as a `routine`"
-            ),
-        ));
-    }
-    Ok(())
+    crate::routine::check_trigger_clause(schema, "invalid_function", &what, trigger, *span)
+}
+
+/// Is every op `f` calls bounded to the rows of the change that woke it
+/// (R-G20)? A schedule run's are not, nor an `unguarded` function's.
+pub fn bounded(f: &FunctionDecl) -> bool {
+    matches!(
+        f.trigger,
+        Some((ordo_syntax::RoutineTrigger::Change { .. }, _))
+    ) && !f.unguarded
 }
 
 /// The code path is relative to the program's root and stays inside it.
@@ -645,7 +657,7 @@ mod tests {
     }
 
     /// Increment 5: a triggered function's clause is checked as a
-    /// routine's, and it lists no `uses` yet.
+    /// routine's, `uses` may be listed, and `unguarded` needs a trigger.
     #[test]
     fn a_triggered_function_checks_its_trigger_as_a_routine_does() {
         let every = OK.replace("call($text: text) -> json", "trigger every day 07:00Z");
@@ -683,9 +695,12 @@ mod tests {
         }
         let src = every.replace("  secrets llmKey\n", "  secrets llmKey\n  uses allNotes\n")
             + "op allNotes = notes[title]\n";
-        let e = check(&src).unwrap_err();
+        check(&src).unwrap();
+        check(&when.replace("  secrets llmKey\n", "  secrets llmKey\n  unguarded\n")).unwrap();
+        let e = check(&OK.replace("  secrets llmKey\n", "  secrets llmKey\n  unguarded\n"))
+            .unwrap_err();
         assert!(
-            e.contains("not built yet") && e.contains("`routine`"),
+            e.contains("called from the page") && e.contains("`trigger when ...`"),
             "{e}"
         );
     }

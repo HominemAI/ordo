@@ -35,6 +35,12 @@
 //! `agent:function:<name>@<version> on behalf of user:<id>`: the existing
 //! delegation form, so a chain written now reads in any earlier Ordo.
 //!
+//! **Ops from a triggered function** (increment 5). No person is calling, so
+//! there is no delegation. [`WokenOps`] runs each op by a routine's rules,
+//! through the routine's own path ([`crate::routines::run_used_op`]): guards
+//! pass, and a change run reaches only the rows of the change unless the
+//! function is `unguarded`. Each write lands as `function:<name>@<version>`.
+//!
 //! **Files in** (increment 2). A `$file: blob` argument is a handle from
 //! the blob door. [`CallerBlobs`] reads it through the blob door's own
 //! port ([`BlobPort`]) as that same person: the row guard runs, and a file
@@ -57,7 +63,7 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_fault::StoreFault;
 use ordo_fn::{
     BlobError, FnBlob, FnBlobs, FnCall, FnError, FnFetch, FnHost, FnOpAnswer, FnOps, HostConfig,
-    Limits, NoBlobs, NoOps, OpError, Scrub, BLOB_BYTES_ENV,
+    Limits, NoBlobs, NoOps, OpError, Scrub, Wake, BLOB_BYTES_ENV,
 };
 use ordo_schema::Schema;
 use ordo_syntax::{FunctionDecl, ScalarTy};
@@ -509,6 +515,9 @@ pub struct FnSettings {
     pub cpu_ceiling_secs: u64,
     /// `ORDO_FN_WALL_SECS`: wall time a function gets without a `limit`.
     pub wall_secs: u64,
+    /// `ORDO_FN_TRIGGER_WALL_SECS`: the same, for a function a schedule or
+    /// a change wakes (`plan-backend-functions.md` §9).
+    pub trigger_wall_secs: u64,
     /// `ORDO_FN_WALL_CEILING_SECS`.
     pub wall_ceiling_secs: u64,
 }
@@ -522,6 +531,7 @@ pub const MEMORY_CEILING_ENV: &str = "ORDO_FN_MEMORY_CEILING_BYTES";
 pub const CPU_ENV: &str = "ORDO_FN_CPU_SECS";
 pub const CPU_CEILING_ENV: &str = "ORDO_FN_CPU_CEILING_SECS";
 pub const WALL_ENV: &str = "ORDO_FN_WALL_SECS";
+pub const TRIGGER_WALL_ENV: &str = "ORDO_FN_TRIGGER_WALL_SECS";
 pub const WALL_CEILING_ENV: &str = "ORDO_FN_WALL_CEILING_SECS";
 
 /// Outbound calls one function call may make (owner, 2026-12-24: a number
@@ -554,10 +564,15 @@ impl Default for FnSettings {
             cpu_secs: Limits::default().cpu.as_secs(),
             cpu_ceiling_secs: ordo_schema::function::MAX_CPU_MS / 1000,
             wall_secs: Limits::default().wall.as_secs(),
+            trigger_wall_secs: DEFAULT_TRIGGER_WALL_SECS,
             wall_ceiling_secs: ordo_schema::function::MAX_WALL_MS / 1000,
         }
     }
 }
+
+/// The default of [`TRIGGER_WALL_ENV`]: 15 minutes. No one waits on the
+/// answer.
+pub const DEFAULT_TRIGGER_WALL_SECS: u64 = 900;
 
 /// The largest `ORDO_FN_FETCH_BODY_BYTES`: the body is held in memory whole.
 pub const MAX_FETCH_BODY_BYTES: u64 = 256 * 1024 * 1024;
@@ -680,12 +695,19 @@ impl FnSettings {
             1,
             wall_ceiling_secs,
         )?;
+        let trigger_wall_secs = whole(
+            TRIGGER_WALL_ENV,
+            d.trigger_wall_secs.min(wall_ceiling_secs),
+            1,
+            wall_ceiling_secs,
+        )?;
         Ok(FnSettings {
             memory_bytes,
             memory_ceiling_bytes,
             cpu_secs,
             cpu_ceiling_secs,
             wall_secs,
+            trigger_wall_secs,
             wall_ceiling_secs,
             body_bytes: body as usize,
             blob_bytes: blob,
@@ -725,12 +747,17 @@ impl FnSettings {
     }
 
     /// One function's limits: its own `limit` where it has one, else this
-    /// deployment's defaults, then [`FnSettings::apply`].
+    /// deployment's defaults, then [`FnSettings::apply`]. The wall time
+    /// default follows what wakes it.
     pub fn limits_of(&self, entry: &FnEntry) -> Limits {
+        let wall = match &entry.decl.trigger {
+            Some(_) => self.trigger_wall_secs,
+            None => self.wall_secs,
+        };
         let mut l = Limits {
             memory_bytes: self.memory_bytes as usize,
             cpu: Duration::from_secs(self.cpu_secs),
-            wall: Duration::from_secs(self.wall_secs),
+            wall: Duration::from_secs(wall),
             ..Limits::default()
         };
         if let Some(ms) = entry.decl.limits.wall_ms {
@@ -743,6 +770,23 @@ impl FnSettings {
             l.memory_bytes = b as usize;
         }
         self.apply(l)
+    }
+
+    /// What gives a triggered function that ran out of wall time more of it,
+    /// for its dead letter: the function's own `limit wall`, or the setting
+    /// its default came from, and the ceiling over both.
+    fn wall_fix(&self, entry: &FnEntry) -> String {
+        let own = match entry.decl.limits.wall_ms {
+            Some(_) => "Raise its `limit wall`".to_string(),
+            None => format!(
+                "Give it a `limit wall`, or raise {TRIGGER_WALL_ENV} ({})",
+                self.trigger_wall_secs
+            ),
+        };
+        format!(
+            ". {own}. Neither goes over {WALL_CEILING_ENV} ({})",
+            self.wall_ceiling_secs
+        )
     }
 
     /// The egress kernel's limits for functions, with this request cap.
@@ -881,6 +925,66 @@ mod settings_tests {
         let (got, why) = read(&[(WALL_ENV, "100"), (WALL_CEILING_ENV, "90")]).unwrap_err();
         assert_eq!(got, WALL_ENV);
         assert!(why.contains("from 1 to 90"), "{why}");
+    }
+
+    /// A function a schedule or a change wakes gets 15 minutes by default
+    /// (plan §9), under its own setting; its `limit wall` still wins, and
+    /// the ceiling holds both.
+    #[test]
+    fn a_triggered_function_has_its_own_wall_time_default() {
+        use super::{FnEntry, TRIGGER_WALL_ENV, WALL_CEILING_ENV, WALL_ENV};
+        let entry = |clauses: &str| {
+            let src = format!("function f {{\n  {clauses}\n  code \"fn/f.js\"\n}}\n");
+            let decl = ordo_syntax::parse_program(&src)
+                .unwrap()
+                .functions
+                .remove(0);
+            FnEntry {
+                spec: super::door_spec(&decl, "v1", "h"),
+                decl,
+                version: "v1".into(),
+                code_hash: "h".into(),
+                code: std::sync::Arc::from(&b"x"[..]),
+            }
+        };
+        let page = entry("call() -> json");
+        let every = entry("trigger every 5m");
+        let when = entry("trigger when shop.orders.created");
+        let limited = entry("trigger every 5m\n  limit wall 30s");
+        let wall =
+            |s: &FnSettings, e: &FnEntry| s.limits_of(e).within(&s.ceilings()).wall.as_secs();
+
+        let d = read(&[]).unwrap();
+        assert_eq!((wall(&d, &page), d.trigger_wall_secs), (60, 900));
+        assert_eq!((wall(&d, &every), wall(&d, &when)), (900, 900));
+        assert_eq!(wall(&d, &limited), 30, "its own `limit wall` wins");
+        // Each setting moves its own kind of start.
+        let s = read(&[(TRIGGER_WALL_ENV, "120"), (WALL_ENV, "20")]).unwrap();
+        assert_eq!((wall(&s, &page), wall(&s, &every)), (20, 120));
+        assert_eq!(wall(&s, &limited), 30);
+        // A lower ceiling holds the default under it; a raised one is the cap.
+        let low = read(&[(WALL_CEILING_ENV, "300")]).unwrap();
+        assert_eq!(wall(&low, &every), 300);
+        let high = read(&[(TRIGGER_WALL_ENV, "3600"), (WALL_CEILING_ENV, "3600")]).unwrap();
+        assert_eq!(wall(&high, &every), 3600);
+        // Floor 1, cap the ceiling; a refusal names the setting and range.
+        assert_eq!(
+            read(&[(TRIGGER_WALL_ENV, "1")]).unwrap().trigger_wall_secs,
+            1
+        );
+        for v in ["0", "901", "soon"] {
+            let (var, why) = read(&[(TRIGGER_WALL_ENV, v)]).unwrap_err();
+            assert_eq!(var, TRIGGER_WALL_ENV, "{v}");
+            assert!(why.contains("from 1 to 900"), "{why}");
+        }
+        // A run out of time names what gives it more.
+        let fix = d.wall_fix(&every);
+        assert!(
+            fix.contains("ORDO_FN_TRIGGER_WALL_SECS (900)")
+                && fix.contains("ORDO_FN_WALL_CEILING_SECS (900)"),
+            "{fix}"
+        );
+        assert!(d.wall_fix(&limited).contains("Raise its `limit wall`"));
     }
 
     /// Owner, 2026-12-24: the deployment's ceiling is the bound. A `limit`
@@ -1071,24 +1175,88 @@ impl FnBlobs for CallerBlobs {
     }
 }
 
-/// The one-call delegation a function's `ctx.op` runs through: the person
-/// calling, bounded by the function's `uses`, alive until the call ends.
-/// See the module notes for every check, in order.
-pub struct CallerOps {
-    door: Option<CallerDoor>,
+/// What every op call from a function passes, whoever the run is for: the
+/// call it was made for is still running, `uses` lists the op, and the
+/// tenant is not paused.
+struct OpGate {
     uses: Vec<String>,
-    /// Who the chain names as acting: `function:<name>@<version>`, and
-    /// `via <agent>` when the caller was itself a delegated token.
-    acting: String,
     spaces: Arc<Spaces>,
     space: String,
     live: AtomicBool,
 }
 
+impl OpGate {
+    fn new(entry: &FnEntry, spaces: &Arc<Spaces>, space: &str) -> OpGate {
+        OpGate {
+            uses: entry.decl.uses.iter().map(|u| u.name.clone()).collect(),
+            spaces: spaces.clone(),
+            space: space.to_string(),
+            live: AtomicBool::new(true),
+        }
+    }
+
+    fn end(&self) {
+        self.live.store(false, Ordering::SeqCst);
+    }
+
+    fn admit(&self, op: &str) -> Result<(), OpError> {
+        if !self.live.load(Ordering::SeqCst) {
+            return Err(OpError::Ended);
+        }
+        if !self.uses.iter().any(|u| u == op) {
+            return Err(OpError::NotUsed { op: op.to_string() });
+        }
+        Ok(())
+    }
+
+    fn paused(&self, op: &str) -> Result<(), OpError> {
+        crate::pause::gate(&self.spaces, op, &self.space).map_err(|e| OpError::Refused {
+            op: op.to_string(),
+            code: e.code.as_str().to_string(),
+            message: e.message,
+            retry: false,
+        })
+    }
+}
+
+fn no_such_op(op: &str) -> OpError {
+    OpError::Refused {
+        op: op.to_string(),
+        code: ErrorCode::UnknownOp.as_str().to_string(),
+        message: "the serving program has no such op".into(),
+        retry: false,
+    }
+}
+
+/// An op's rows, with the names of its sealed fields: the function gets a
+/// handle for each.
+fn op_answer(spec: &OpSpec, rows: Vec<Value>) -> FnOpAnswer {
+    FnOpAnswer {
+        rows,
+        sealed: spec
+            .output_fields
+            .iter()
+            .filter(|f| f.sealed)
+            .map(|f| f.name.clone())
+            .collect(),
+    }
+}
+
+/// The one-call delegation a function's `ctx.op` runs through: the person
+/// calling, bounded by the function's `uses`, alive until the call ends.
+/// See the module notes for every check, in order.
+pub struct CallerOps {
+    door: Option<CallerDoor>,
+    gate: OpGate,
+    /// Who the chain names as acting: `function:<name>@<version>`, and
+    /// `via <agent>` when the caller was itself a delegated token.
+    acting: String,
+}
+
 impl CallerOps {
     /// End the delegation. Every later op call is [`OpError::Ended`].
     pub fn end(&self) {
-        self.live.store(false, Ordering::SeqCst);
+        self.gate.end();
     }
 
     /// Who the chain names as acting for the person.
@@ -1118,23 +1286,13 @@ impl FnOps for CallerOps {
         op: &str,
         args: serde_json::Map<String, Value>,
     ) -> Result<FnOpAnswer, OpError> {
-        if !self.live.load(Ordering::SeqCst) {
-            return Err(OpError::Ended);
-        }
-        if !self.uses.iter().any(|u| u == op) {
-            return Err(OpError::NotUsed { op: op.to_string() });
-        }
+        self.gate.admit(op)?;
         // A call with no token to bind cannot act for anyone.
         let Some(door) = &self.door else {
             return Err(OpError::Denied { op: op.to_string() });
         };
         let Some(spec) = door.spec(op) else {
-            return Err(OpError::Refused {
-                op: op.to_string(),
-                code: ErrorCode::UnknownOp.as_str().to_string(),
-                message: "the serving program has no such op".into(),
-                retry: false,
-            });
+            return Err(no_such_op(op));
         };
         // SH-20, as for every caller acting for a person: a delete is
         // closed unless the app developer named it.
@@ -1144,27 +1302,90 @@ impl FnOps for CallerOps {
                 setting: crate::delegable::ENV,
             });
         }
-        if let Err(e) = crate::pause::gate(&self.spaces, op, &self.space) {
-            return Err(OpError::Refused {
-                op: op.to_string(),
-                code: e.code.as_str().to_string(),
-                message: e.message,
-                retry: false,
-            });
-        }
+        self.gate.paused(op)?;
         let rows = door
             .run(&spec, &args, &self.acting)
             .await
             .map_err(|e| op_error(op, e))?;
-        Ok(FnOpAnswer {
-            rows,
-            sealed: spec
-                .output_fields
-                .iter()
-                .filter(|f| f.sealed)
-                .map(|f| f.name.clone())
-                .collect(),
-        })
+        Ok(op_answer(&spec, rows))
+    }
+}
+
+/// The ops of a run its trigger woke: no person, a routine's rules, alive
+/// until the run ends.
+///
+/// A delete is not closed to it as to a delegated caller: no person's
+/// authority is lent, and a routine deletes too. What it may do is its
+/// `uses`, and under a change the rows [`crate::routines::Bound`] reaches.
+struct WokenOps {
+    gate: OpGate,
+    /// `nopause` on the function, as on a routine: its ops run in a paused
+    /// tenant too.
+    nopause: bool,
+    /// The version the function belongs to. Its ops are that version's.
+    version: String,
+    /// `<name>@<version>`: who the chain names.
+    actor: String,
+    bound_by: crate::routines::Bound,
+    /// The run's own instant, in seconds.
+    at: u64,
+}
+
+#[async_trait::async_trait]
+impl FnOps for WokenOps {
+    async fn call(
+        &self,
+        op: &str,
+        args: serde_json::Map<String, Value>,
+    ) -> Result<FnOpAnswer, OpError> {
+        self.gate.admit(op)?;
+        if !self.nopause {
+            self.gate.paused(op)?;
+        }
+        let refused = |e: ExecError| OpError::Refused {
+            op: op.to_string(),
+            retry: matches!(e.code, ErrorCode::ServerBusy | ErrorCode::SpaceUnavailable),
+            code: e.code.as_str().to_string(),
+            message: e.message,
+        };
+        let bound = self
+            .gate
+            .spaces
+            .resolve(&self.gate.space)
+            .await
+            .map_err(|e| refused(crate::executor::space_refusal(e)))?;
+        // The tenant moved to another version while the function ran. The
+        // chain would name a version that did not write, so the run ends
+        // and its retry runs whole under the new one.
+        if bound.live.version != self.version {
+            return Err(refused(ExecError::new(
+                ErrorCode::SpaceUnavailable,
+                format!(
+                    "the tenant moved to version {} while this function of version {} ran",
+                    bound.live.version, self.version
+                ),
+            )));
+        }
+        let spec = bound.live.specs.get(op).ok_or_else(|| no_such_op(op))?;
+        let params = ordo_api::bind::bind_params(&spec, &args).map_err(|e| op_error(op, e))?;
+        let call = crate::FixtureExecutor::call_source(&spec, &params).map_err(refused)?;
+        let rows = crate::routines::run_used_op(
+            &self.gate.spaces,
+            &bound,
+            op,
+            call,
+            ordo_commandlog::Actor::Function(self.actor.clone()),
+            self.bound_by.clone(),
+            self.at,
+        )
+        .await
+        .map_err(|e| {
+            op_error(
+                op,
+                ordo_api::ApiError::from_exec(&spec, crate::executor::exec_failure(e)),
+            )
+        })?;
+        Ok(op_answer(&spec, rows))
     }
 }
 
@@ -1468,11 +1689,8 @@ impl HostFunctions {
         }
         Some(Arc::new(CallerOps {
             door: call.door.clone(),
-            uses: entry.decl.uses.iter().map(|u| u.name.clone()).collect(),
+            gate: OpGate::new(&entry, &self.spaces, &call.space),
             acting,
-            spaces: self.spaces.clone(),
-            space: call.space.clone(),
-            live: AtomicBool::new(true),
         }))
     }
 }
@@ -1485,7 +1703,8 @@ impl HostFunctions {
     /// skipped it unless the function is `nopause`.
     ///
     /// It runs as `function:<name>@<version>`, with no person: no file is
-    /// read and no op is called. `ctx.runId` is the run's key, the same on
+    /// read, and an op in its `uses` runs by a routine's rules
+    /// ([`WokenOps`]). `ctx.runId` is the run's key, the same on
     /// every attempt. The input is the trigger: what woke it, the changed
     /// row ids and events for a change, the attempt and the time. A
     /// failure is answered, so the engine retries it and dead-letters it
@@ -1509,14 +1728,23 @@ impl HostFunctions {
             .ok_or_else(|| {
                 format!("no triggered function `{name}` is loaded for tenant {space} on this node")
             })?;
-        let trigger = entry
-            .decl
-            .trigger
-            .as_ref()
-            .map(|(t, _)| t.render())
-            .unwrap_or_default();
+        let Some((trigger, _)) = &entry.decl.trigger else {
+            return Err(format!("function `{name}` has no trigger"));
+        };
+        let wake = match trigger {
+            ordo_syntax::RoutineTrigger::Clock(_) => Wake::Schedule,
+            ordo_syntax::RoutineTrigger::Change { .. } => Wake::Change,
+        };
+        let ops = Arc::new(WokenOps {
+            gate: OpGate::new(&entry, &self.spaces, space),
+            nopause: entry.decl.nopause,
+            version: entry.version.clone(),
+            actor: format!("{name}@{}", entry.version),
+            bound_by: crate::routines::Bound::of(trigger, entry.decl.unguarded, &run.ids),
+            at,
+        });
         let input = serde_json::json!({
-            "trigger": trigger,
+            "trigger": trigger.render(),
             "runKey": run.run_key,
             "attempt": run.attempts,
             "ids": run.ids,
@@ -1537,6 +1765,7 @@ impl HostFunctions {
                 function: entry.decl.name.name.clone(),
                 version: entry.version.clone(),
                 run_id: run.run_key.clone(),
+                wake,
                 code: entry.code.clone(),
                 input,
                 egress: entry.decl.egress.iter().map(|h| h.name.clone()).collect(),
@@ -1546,18 +1775,30 @@ impl HostFunctions {
                 scrub,
                 blobs: Arc::new(NoBlobs),
                 blob_args: Vec::new(),
-                uses: Vec::new(),
-                ops: Arc::new(NoOps),
+                uses: ops.gate.uses.clone(),
+                ops: ops.clone(),
                 held: Vec::new(),
                 sealed_fields: Vec::new(),
             })
             .await;
+        // Its ops last this one run.
+        ops.gate.end();
         self.keep_run(&entry, space, RunBy::Trigger, started_at, &out)
             .await;
         let class = out.class().to_string();
-        out.outcome
-            .map(|_| ())
-            .map_err(|e| format!("function {name}@{} in {space}: {class}: {e}", entry.version))
+        out.outcome.map(|_| ()).map_err(|e| {
+            let fix = match &e {
+                FnError::Timeout {
+                    limit: ordo_fn::Limit::Wall,
+                    ..
+                } => self.settings.wall_fix(&entry),
+                _ => String::new(),
+            };
+            format!(
+                "function {name}@{} in {space}: {class}: {e}{fix}",
+                entry.version
+            )
+        })
     }
 }
 
@@ -1655,6 +1896,7 @@ impl FunctionRunner for HostFunctions {
                     function: entry.decl.name.name.clone(),
                     version: entry.version.clone(),
                     run_id,
+                    wake: Wake::Call,
                     code: entry.code.clone(),
                     input: Value::Object(call.args.clone()),
                     egress: entry.decl.egress.iter().map(|h| h.name.clone()).collect(),
@@ -1763,6 +2005,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 function: entry.decl.name.name.clone(),
                 version: entry.version.clone(),
                 run_id: fresh_run_id(),
+                wake: Wake::Call,
                 code: entry.code.clone(),
                 input: chunk.input,
                 egress: chunk.hosts,

@@ -4343,6 +4343,7 @@ clause = call(<param>, ...) -> json [by member]
        | uses <op>, <op>, ...
        | limit <wall|cpu> <duration> | memory <size>, ...
        | nopause
+       | unguarded
 secret <name> for <host>, <host>, ...
 secret <name>
 ```
@@ -4369,8 +4370,21 @@ secret <name>
   schedule). Its answer is not kept; the run's outcome is its `$fnruns`
   row, `wake` `trigger`. It has no door: `POST /fn/<name>` answers it as a
   function the program lacks, and no role is granted it. It reads no file.
-  `uses` on a triggered function is `invalid_function`, not built yet: an op
-  from a run no person started needs routine rules for ops.
+- An op a triggered function calls runs by a routine's rules (§8, R-G20):
+  - It runs as `function:<name>@<version>`, which is the actor of its
+    command group. Entity guards pass.
+  - On a change run it reads and writes only the changed rows and the rows
+    one ref away from them. `unguarded` on the function lifts that bound.
+    `unguarded` on the op lifts nothing here.
+  - A schedule run has no such bound.
+  - `ordo check` refuses, as `invalid_function`, an op that reads `$caller`
+    or composes an op whose guards read it. It refuses, as
+    `routine_out_of_bound`, a create on a change run that is not
+    `unguarded`.
+  - Each op call is its own transaction. A run that fails keeps the writes
+    it made, and its retry runs the code again.
+- `unguarded` needs `trigger`. On a function the page calls it is
+  `invalid_function`.
 - A `call` parameter may be `blob`: `call($file: blob)`. An op parameter
   may not (`blob_parameter`). The page uploads the file to the blob door
   first and passes its handle, 32 hex characters. The code reads it with
@@ -4391,18 +4405,18 @@ secret <name>
   declared `secret`. A secret bound to hosts must share one with the
   function's `egress`.
 - `limit` takes `wall` and `cpu` (durations such as `30s` or `500ms`) and
-  `memory` (a size with a space, `64 mb`). Defaults: wall 60 s, cpu 10 s,
-  memory 128 MB. Default ceilings: 15 min, 60 s, 512 MB. A deployment owner
+  `memory` (a size with a space, `64 mb`). Defaults: wall 60 s for a page
+  call and 15 min for a triggered run, cpu 10 s, memory 128 MB. Default ceilings: 15 min, 60 s, 512 MB. A deployment owner
   sets the defaults and the ceilings (`ORDO_FN_WALL_SECS`,
-  `ORDO_FN_WALL_CEILING_SECS` and the same for CPU and memory), up to a
+  `ORDO_FN_TRIGGER_WALL_SECS`, `ORDO_FN_WALL_CEILING_SECS` and the same for CPU and memory), up to a
   day of wall time, a day of CPU time and 4 GiB. A `limit` over the
   deployment's ceiling is refused at apply, naming the setting. `ordo check`
   has no deployment, so it refuses only a `limit` over those caps. Memory
   under 8 mb and a zero `wall` or `cpu` are refused.
 - `uses` lists the ops the code may call with `ctx.op(name, args)`. Each
   is an `op` the program declares, or one `acl` derives, listed once. A
-  platform op cannot be named, and a function is not an op. Each call runs
-  as the person who called the function, through the door's own checks, so
+  platform op cannot be named, and a function is not an op. From a page
+  call each op runs as the person who called the function, through the door's own checks, so
   the function reaches `uses` intersected with what that person may do. The
   chain records `agent:function:<name>@<version> on behalf of user:<id>`.
   A sealed field an op answers reaches the code only as a handle;
@@ -4421,14 +4435,15 @@ secret <name>
   quoted. The value is never in the program. The deployment owner sets it
   with `ordo secret set`, from standard input.
 - `webhook` on a function is not built. The parser refuses it and says so.
-  `ctx.trigger` still reads `"call"` in every run; the trigger is in the
-  input.
+- `ctx.trigger` says how the run was started: `"call"`, `"schedule"` or
+  `"change"`. A backfill's run reads `"call"`.
 
 Refusals:
 
 | Class | When |
 |---|---|
-| `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a bad code path, a bad or repeated host, a repeated secret, a limit outside its bounds, a listed secret that is undeclared or not bound to an `egress` host, a `uses` name that is not one of the program's ops or is listed twice, a `trigger` that could never fire, or `uses` on a triggered function |
+| `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a bad code path, a bad or repeated host, a repeated secret, a limit outside its bounds, a listed secret that is undeclared or not bound to an `egress` host, a `uses` name that is not one of the program's ops or is listed twice, a `trigger` that could never fire, `unguarded` without `trigger`, or an op in a triggered function's `uses` that needs `$caller` |
+| `routine_out_of_bound` | an op in the `uses` of a function woken by a change creates a row, and the function is not `unguarded` |
 | `duplicate_secret` | two `secret` lines name one secret. Put every host on one line |
 | `invalid_secret_host` | a host that is a URL, has a port, has a `*` other than a leading `*.` or the whole `*`, or is not a DNS name |
 

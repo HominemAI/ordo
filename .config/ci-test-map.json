@@ -229,6 +229,7 @@
       "provision_own",
       "refine_audit",
       "refine_door",
+      "routines",
       "runtime",
       "secrets_pg",
       "share_links",

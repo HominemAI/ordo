@@ -44,7 +44,7 @@ use crate::{count_pair, refine_call, spaces};
 /// - [`spaces::SpaceRefusal::NoCustody`] is the same shape: a space the
 ///   door authorized and the platform cannot serve, which is a repair
 ///   rather than a wait.
-fn space_refusal(e: spaces::SpaceRefusal) -> ExecError {
+pub(crate) fn space_refusal(e: spaces::SpaceRefusal) -> ExecError {
     match e {
         // The database answered and this deployment's pool for it was full
         // (25z). Reachable, so not `space_unavailable`.
@@ -143,6 +143,9 @@ pub struct FixtureExecutor {
     pub page_size: i64,
 }
 
+/// The page size of the serving binary's door.
+pub const PAGE_ROWS: i64 = 50;
+
 impl FixtureExecutor {
     /// `$caller` arrives in the bound params (router-inserted from the
     /// access decision — a reserved key no op parameter can shadow).
@@ -238,7 +241,7 @@ impl FixtureExecutor {
         ))
     }
 
-    fn call_source(op: &OpSpec, bound: &BoundParams) -> Result<String, ExecError> {
+    pub(crate) fn call_source(op: &OpSpec, bound: &BoundParams) -> Result<String, ExecError> {
         let mut args = Vec::new();
         for p in &op.params {
             let Some(v) = bound.0.get(&p.name) else {

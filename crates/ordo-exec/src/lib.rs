@@ -849,23 +849,33 @@ impl Executor {
         append_to: Option<ordo_commandlog::SpaceId>,
         peers: Option<peer_reads::PeerWrite>,
     ) -> Result<Option<serde_json::Value>, ExecFail> {
+        self.retrying(|alone| {
+            self.write_attempt(
+                fixture.clone(),
+                log.clone(),
+                call.clone(),
+                caller.clone(),
+                agent.clone(),
+                lease.clone(),
+                append_to.clone(),
+                alone,
+                peers.clone(),
+            )
+        })
+        .await
+    }
+
+    /// Try one write until it lands, meets a failure a retry cannot fix, or
+    /// is out of attempts. `one` is told when its try takes a turn alone.
+    async fn retrying<F, Fut>(&self, one: F) -> Result<Option<serde_json::Value>, ExecFail>
+    where
+        F: Fn(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<serde_json::Value>, ExecFail>>,
+    {
         let attempts = self.pool.write_attempts();
         let mut last = None;
         for attempt in 1..=attempts {
-            let out = self
-                .write_attempt(
-                    fixture.clone(),
-                    log.clone(),
-                    call.clone(),
-                    caller.clone(),
-                    agent.clone(),
-                    lease.clone(),
-                    append_to.clone(),
-                    runs_alone(attempt, attempts),
-                    peers.clone(),
-                )
-                .await;
-            match out {
+            match one(runs_alone(attempt, attempts)).await {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
                     last = Some(e);
                     self.pool.lost_race(&self.space.0, attempt, attempts).await;
@@ -1647,6 +1657,39 @@ impl Executor {
             peers,
             move |db, log| work(db, log),
         )
+        .await
+        .map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
+    }
+
+    /// [`Executor::platform_write_served`], tried again when it loses a race
+    /// to another write, as an op's write is. For a caller that cannot
+    /// start over itself: a function that has already called the network.
+    pub async fn platform_write_retrying<W>(
+        &self,
+        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        peers: Option<peer_reads::PeerWrite>,
+        work: W,
+    ) -> Result<serde_json::Value, ExecFail>
+    where
+        W: FnOnce(
+                &dyn ordo_conformance::write::WriteDb,
+                &mut ordo_conformance::WriteLog,
+            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+            + Clone
+            + Send
+            + 'static,
+    {
+        self.retrying(|alone| {
+            let work = work.clone();
+            self.attempt(
+                log.clone(),
+                None,
+                Some(self.chain_space()),
+                alone,
+                peers.clone(),
+                move |db, log| work(db, log),
+            )
+        })
         .await
         .map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
     }

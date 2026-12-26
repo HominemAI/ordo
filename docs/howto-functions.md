@@ -172,7 +172,8 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 |---|---|---|---|
 | Memory | 128 MB (`ORDO_FN_MEMORY_BYTES`) | 512 MB (`ORDO_FN_MEMORY_CEILING_BYTES`) | `function_oom` |
 | CPU | 10 s (`ORDO_FN_CPU_SECS`) | 60 s (`ORDO_FN_CPU_CEILING_SECS`) | `function_timeout` |
-| Wall time | 60 s (`ORDO_FN_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
+| Wall time, called from the page | 60 s (`ORDO_FN_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
+| Wall time, woken by `trigger` | 15 min (`ORDO_FN_TRIGGER_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
 | Calls at once, per tenant | 10 | | `function_busy` (429) |
 | Calls at once, per server | 100 | | `function_busy` (429) |
 | Outbound calls per call | 50 (`ORDO_FN_FETCHES`) | 500 (`ORDO_FN_FETCHES_CEILING`) | the `fetch` rejects |
@@ -730,8 +731,10 @@ function onNote in notes {
 - A function has one wake-up: `call` or `trigger`, never both.
 - A schedule runs once per tenant. A change runs per batch of changes, in
   the tenant they landed in.
-- The run is `function:nightlyDigest@<version>`. No person is calling: no
-  file is read, and `uses` is refused for now.
+- The run is `function:nightlyDigest@<version>`. No person is calling, and
+  no file is read.
+- `ctx.trigger` is `"schedule"` or `"change"`. In a page call it is
+  `"call"`.
 - The input is the trigger:
 
 ```js
@@ -748,14 +751,52 @@ export default {
 - A run that fails (it throws, times out, a call fails) is retried after 2,
   4, 8 and 16 seconds, then dead-lettered at its 5th attempt. Runs are at least once, so
   make the code safe to run twice.
-- A run has the same limits as a call: 60 seconds of wall time unless the
-  function's `limit` or `ORDO_FN_WALL_SECS` says otherwise. A replica runs
+- A run gets 15 minutes of wall time unless the function's `limit wall` or
+  `ORDO_FN_TRIGGER_WALL_SECS` says otherwise. Its other limits are a page
+  call's. A replica runs
   its routines and triggered functions one after another, so a slow function
   delays the runs behind it.
 - In a paused tenant the run is skipped and written to `$routineskips`.
   Write `nopause` to run it anyway.
 - The page cannot call it: `POST /fn/nightlyDigest` answers as for a
   function the program lacks.
+
+### Ops from a triggered function
+
+List them in `uses` and call them with `ctx.op`, as from the page:
+
+```ordo
+op markSeen($id: id) = set notes { id: $id, seen: true }
+
+function onNote in notes {
+  trigger when notes.notes.created debounce 60s
+  code "fn/on-note.js"
+  uses markSeen
+}
+```
+
+No person is calling, so the ops run by a routine's rules:
+
+- **Who.** A write lands as `function:onNote@<version>`.
+- **Guards pass.** The op reaches rows no matter whose they are. What the
+  function may do is its `uses`.
+- **A change run is bounded.** Its ops read and write the changed rows and
+  the rows one ref away from them. Naming another row by its `id` changes
+  nothing.
+- **`unguarded` lifts the bound.** Write it as a clause of the function. An
+  op that creates a row needs it on a change run; `ordo check` refuses it
+  otherwise.
+- **A schedule run has no bound.**
+- An op that reads `$caller` is refused by `ordo check`.
+- Its writes are changes like any other. An op that updates the entity a
+  `when ... updated` function listens to wakes that function again. Give the
+  op a condition that stops matching once it has run.
+- A read answers its first page, 50 rows.
+- Each op call is its own transaction. A run that fails keeps what it
+  wrote, and the retry runs the code again. Write ops that are safe to
+  repeat.
+- A paused tenant refuses the op unless the function or the op is
+  `nopause`.
 
 ## Runs and logs
 

@@ -2253,7 +2253,7 @@ fn share_acl(boot: &Boot<'_>, pg: &PoolConfig) -> Arc<dyn crate::share_accept::A
                 db: pg.db.clone(),
                 ..ordo_conformance::Pg::default()
             },
-            page_size: 50,
+            page_size: crate::executor::PAGE_ROWS,
         }),
         registry: deployment.clone(),
     })
@@ -2747,7 +2747,7 @@ fn dispatch_executor(
                             db: pg.db.clone(),
                             ..ordo_conformance::Pg::default()
                         },
-                        page_size: 50,
+                        page_size: crate::executor::PAGE_ROWS,
                     }),
                     platform_ops,
                 )),

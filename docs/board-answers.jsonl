@@ -2076,3 +2076,4 @@
 {"seq": 2078, "item": "backend-functions-started-by-a-schedule", "ask": 0, "at": "2026-12-26T00:48:24Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2079, "item": "federation-service-calls-past-own-space", "ask": 15, "at": "2026-12-25", "status": "decided", "text": "yes, consider compaction", "source": "record", "read": true}
 {"seq": 2080, "item": "backend-functions-started-by-a-schedule", "ask": 1, "at": "2026-12-25", "status": "decided", "text": "We will do this in parallel with fable.", "source": "record", "read": true}
+{"seq": 2081, "item": "federation-service-calls-past-own-space", "ask": 15, "at": "2026-12-25", "status": "decided", "text": "ask 15 - that is the correct reading. (The reading, as Claude put it: a refusal that repeats every run folds into 1 entry with a count and does not add a row each time.)", "source": "record", "read": true}

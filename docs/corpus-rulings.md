@@ -12535,10 +12535,11 @@ to be the most common. That is ask 14 on the same task.
   compaction"*.
   - Ruled: the skip is recorded durably. Claude's recommendation was the
     table `$routineskips`, with the peer, the count and the reason.
-  - Claude's reading of "consider compaction", not the owner's words: a
-    refusal that repeats on every run must not add a row each time; repeats
-    fold into 1 entry with a count, as blocked calls do. The build states
-    how it bounds the table.
+  - Claude's reading of "consider compaction": a refusal that repeats on
+    every run must not add a row each time; repeats fold into 1 entry with
+    a count, as blocked calls do. The build states how it bounds the table.
+    The owner confirmed it the same day, in conversation: *"ask 15 - that
+    is the correct reading."*
 
 - **2026-12-25, `backend-functions-started-by-a-schedule`, ask 1
   (board).** Asked whether to build a function's `trigger` (schedule and

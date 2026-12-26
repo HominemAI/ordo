@@ -35,6 +35,10 @@ pub enum Actor {
     User(String),
     /// `routine:spend-watch` — a platform-born routine.
     Routine(String),
+    /// `function:nightlyDigest@1.2.0`: a backend function its `trigger` woke,
+    /// with no person (`plan-backend-functions.md` §7). A function a person
+    /// calls is [`Actor::AgentOnBehalfOf`] them.
+    Function(String),
     /// `agent:ellanor on behalf of user:usr_…` — delegation, both named.
     AgentOnBehalfOf { agent: String, user: String },
     /// `source:camera-hub` — a write-only outsider (mail slot).
@@ -51,7 +55,7 @@ impl Actor {
     /// The delegation form is parsed longest-marker-first: an agent name
     /// cannot contain `" on behalf of user:"` without the split being
     /// ambiguous, so the **last** occurrence is the separator and everything
-    /// before it is the agent. Anything that is not one of the five forms is
+    /// before it is the agent. Anything that is not one of the six forms is
     /// refused rather than guessed — an unattributable entry in the audit
     /// spine is worse than a loud decode failure.
     pub fn parse(s: &str) -> Result<Actor, crate::chain::DecodeError> {
@@ -73,6 +77,7 @@ impl Actor {
         match tag {
             "user" => Ok(Actor::User(rest.to_string())),
             "routine" => Ok(Actor::Routine(rest.to_string())),
+            "function" => Ok(Actor::Function(rest.to_string())),
             "source" => Ok(Actor::Source(rest.to_string())),
             "system" => Ok(Actor::System(rest.to_string())),
             _ => Err(bad()),
@@ -85,6 +90,7 @@ impl std::fmt::Display for Actor {
         match self {
             Actor::User(id) => write!(f, "user:{id}"),
             Actor::Routine(name) => write!(f, "routine:{name}"),
+            Actor::Function(name) => write!(f, "function:{name}"),
             Actor::AgentOnBehalfOf { agent, user } => {
                 write!(f, "agent:{agent} on behalf of user:{user}")
             }

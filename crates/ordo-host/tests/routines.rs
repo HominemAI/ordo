@@ -138,6 +138,12 @@ op addCounter($n: int, $d: int) =
 /// A deployment of `SHAPES` plus `routines`, applied and activated the way
 /// `ordo apply` does it, under a master key this suite holds.
 async fn deploy(db: &str, routines: &str) -> Pool {
+    deploy_with_code(db, routines, &[]).await
+}
+
+/// [`deploy`], with the code files of the program's functions (`path`,
+/// source), stored by hash as `ordo apply` stores them.
+async fn deploy_with_code(db: &str, routines: &str, code: &[(&str, &str)]) -> Pool {
     let source = format!("{SHAPES}\n{routines}");
     let admin = Pg {
         db: "postgres".into(),
@@ -169,7 +175,17 @@ async fn deploy(db: &str, routines: &str) -> Pool {
     ordo_exec::registry::ensure_tables(&pool)
         .await
         .expect("registry");
-    let doc = ordo_plan::artifact::program_artifact(&f.schema, &f.registry).expect("artifact");
+    let mut doc = ordo_plan::artifact::program_artifact(&f.schema, &f.registry).expect("artifact");
+    if !code.is_empty() {
+        let mut hashes = std::collections::BTreeMap::new();
+        for (path, text) in code {
+            let h = ordo_host::functions::store_code(&pool, text.as_bytes())
+                .await
+                .expect("the code is stored");
+            hashes.insert(path.to_string(), h);
+        }
+        ordo_plan::artifact::bind_function_code(&mut doc, &hashes).expect("the code is bound");
+    }
     let ddl = f.ddl.clone();
     let art = ordo_exec::registry::Artifact {
         version: ordo_plan::artifact::program_version(&doc, &ddl),
@@ -1358,4 +1374,537 @@ async fn a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_hear
         "a deleted tenant is still listed for routines: {after:?}"
     );
     assert!(after.contains(&SPACE.to_string()), "{after:?}");
+}
+
+// ── triggered functions (plan-backend-functions.md increment 5) ─────────
+
+/// The serving version's functions, loaded as the deploy listener loads
+/// them when the door starts.
+async fn load_functions(rt: &runtime::Runtime) {
+    let live = rt.deployment.current();
+    rt.functions
+        .reload(&rt.pool, &live.version, &live.fixture.schema)
+        .await
+        .expect("the functions load");
+}
+
+/// Every `$fnruns` row of `function`: wake, principal, outcome, logs and
+/// blocked calls, oldest first.
+async fn fn_runs(pool: &Pool, function: &str) -> Vec<Vec<String>> {
+    match pool
+        .rows(&format!(
+            "SELECT \"wake\", \"principal\", \"outcome\", \"logs\", \"blocked\" FROM \"$fnruns\" \
+             WHERE \"function\" = '{function}' ORDER BY \"seq\""
+        ))
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+const DIGEST_FNS: &str = "function digest in shop {
+  trigger every 2s
+  code \"fn/digest.js\"
+}
+
+function onOrder in shop {
+  trigger when shop.orders.created
+  code \"fn/on-order.js\"
+}";
+
+const DIGEST_CODE: &[(&str, &str)] = &[
+    (
+        "fn/digest.js",
+        "export default { async call(input, ctx) {
+           console.log(`woken ${input.trigger} attempt ${input.attempt} run ${ctx.runId}`);
+           try { await fetch(\"https://not-listed.example.com/digest\"); }
+           catch (e) { console.log(\"refused\"); }
+           return { sent: false };
+         } };",
+    ),
+    (
+        "fn/on-order.js",
+        "export default { async call(input, ctx) {
+           console.log(`woken ${input.trigger} ids ${input.ids.join(\",\")}`);
+           return null;
+         } };",
+    ),
+];
+
+/// A function on a schedule runs per tenant as `function:<name>@<version>`
+/// with the trigger as its input, and a call to a host it does not list is
+/// refused and kept on the run. A function woken by a change runs for the
+/// changed row. Neither is reachable from the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggered_function_runs_on_its_schedule_and_on_a_change() {
+    const DB: &str = "ordo_rt_fn_triggered";
+    let pool = deploy_with_code(DB, DIGEST_FNS, DIGEST_CODE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    assert_eq!(
+        rt.triggers.clock.len(),
+        1,
+        "the function's schedule is wired"
+    );
+    assert_eq!(
+        rt.triggers.listeners.len(),
+        1,
+        "the function's listener is wired"
+    );
+    // The startup line names them, though the program has no routine.
+    assert_eq!(
+        ordo_host::routines::describe(&rt.deployment.current().fixture.schema),
+        "2 declared: function digest (every 2s); function onOrder (when shop.orders.created)"
+    );
+    load_functions(&rt).await;
+    use ordo_api::functions::FunctionRunner as _;
+    assert!(
+        rt.functions.spec("digest").is_none(),
+        "a triggered function has no door"
+    );
+    let version = rt.deployment.current().version.clone();
+    let sup = rt.start_workers().await.expect("starts");
+
+    let ran = wait_until(Duration::from_secs(25), || async {
+        !fn_runs(&pool, "digest").await.is_empty()
+    })
+    .await;
+    assert!(
+        ran,
+        "the scheduled function never ran; census: {}",
+        sup.health()
+    );
+    let run = &fn_runs(&pool, "digest").await[0];
+    assert_eq!(run[0], "trigger");
+    assert_eq!(run[1], format!("function:digest@{version}"));
+    assert_eq!(run[2], "ok", "{run:?}");
+    assert!(
+        run[3].contains("woken every 2s attempt 1 run "),
+        "{}",
+        run[3]
+    );
+    assert!(run[3].contains("refused"), "{}", run[3]);
+    assert!(
+        run[4].contains("not-listed.example.com"),
+        "the refused call is kept on the run: {}",
+        run[4]
+    );
+
+    call(&rt, "placeOrder($placed: \"2026-01-02T00:00:00Z\")").await;
+    let id = column(&pool, "SELECT \"id\" FROM \"orders\"").await;
+    let fired = wait_until(Duration::from_secs(25), || async {
+        !fn_runs(&pool, "onOrder").await.is_empty()
+    })
+    .await;
+    assert!(
+        fired,
+        "the change never woke the function; census: {}",
+        sup.health()
+    );
+    let run = &fn_runs(&pool, "onOrder").await[0];
+    assert_eq!(run[1], format!("function:onOrder@{version}"));
+    assert!(
+        run[3].contains(&format!("woken when shop.orders.created ids {}", id[0])),
+        "{}",
+        run[3]
+    );
+    stop(sup).await;
+}
+
+/// A function that throws is retried with backoff and dead-lettered at its
+/// last attempt, by the same code a routine's run goes through. Each
+/// attempt is a `$fnruns` row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_triggered_function_is_retried_then_dead_lettered() {
+    const DB: &str = "ordo_rt_fn_failing";
+    let pool = deploy_with_code(
+        DB,
+        "function flaky in shop {\n  trigger every 1s\n  code \"fn/flaky.js\"\n}",
+        &[(
+            "fn/flaky.js",
+            "export default { async call() { throw new Error(\"the far end is down\"); } };",
+        )],
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    load_functions(&rt).await;
+    let sup = rt.start_workers().await.expect("starts");
+    let attempts = "SELECT coalesce(max(\"attempts\"), 0) FROM \"$triggerruns\"";
+    let retried = wait_until(Duration::from_secs(25), || async {
+        column(&pool, attempts)
+            .await
+            .first()
+            .and_then(|a| a.parse::<i64>().ok())
+            .unwrap_or(0)
+            >= 2
+    })
+    .await;
+    assert!(
+        retried,
+        "the failing run was not retried; census: {}",
+        sup.health()
+    );
+    // Skip the rest of the backoff: the next failure is the last attempt.
+    pool.rows(&format!(
+        "UPDATE \"$triggerruns\" SET \"attempts\" = {}, \"next_attempt\" = 0 WHERE NOT \"claimed\"",
+        ordo_exec::triggers::MAX_ATTEMPTS - 1
+    ))
+    .await
+    .expect("fast-forward");
+    let dead = wait_until(Duration::from_secs(25), || async {
+        !ordo_exec::triggers::dead_letters(&pool, &ordo_commandlog::SpaceId(SPACE.into()))
+            .await
+            .unwrap_or_default()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        dead,
+        "the run was never dead-lettered; census: {}",
+        sup.health()
+    );
+    let letters = ordo_exec::triggers::dead_letters(&pool, &ordo_commandlog::SpaceId(SPACE.into()))
+        .await
+        .expect("dead letters");
+    assert!(
+        letters[0].reason.contains("function flaky")
+            && letters[0].reason.contains("the far end is down"),
+        "{letters:?}"
+    );
+    let runs = fn_runs(&pool, "flaky").await;
+    assert!(runs.len() >= 2, "{runs:?}");
+    assert!(runs.iter().all(|r| r[2] == "function_error"), "{runs:?}");
+    stop(sup).await;
+}
+
+/// A paused tenant's function runs are skipped and recorded as a routine's
+/// are, unless the function says `nopause`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_tenants_triggered_function_is_skipped_and_the_skip_recorded() {
+    const DB: &str = "ordo_rt_fn_paused";
+    const QUIET: &str = "export default { async call() { return null; } };";
+    let pool = deploy_with_code(
+        DB,
+        "function tick in shop {\n  trigger every 1s\n  code \"fn/tick.js\"\n}\n\n\
+         function tickAnyway in shop {\n  trigger every 1s\n  code \"fn/tick.js\"\n  nopause\n}",
+        &[("fn/tick.js", QUIET)],
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    load_functions(&rt).await;
+    use ordo_host::tenants;
+    tenants::ensure_table(&pool).await.expect("registry");
+    tenants::reserve(&pool, SPACE, "acme", "operator:routines", 1, None)
+        .await
+        .expect("reserve");
+    tenants::activate(&pool, SPACE, 2).await.expect("activate");
+    tenants::pause(
+        &pool,
+        SPACE,
+        tenants::PAUSED_BY_DEPLOYMENT,
+        "maintenance",
+        3,
+    )
+    .await
+    .expect("pause");
+    rt.spaces.hold_paused(ordo_host::pause::PauseRecord {
+        space: SPACE.into(),
+        at: 3,
+        by: tenants::PAUSED_BY_DEPLOYMENT.into(),
+        note: "maintenance".into(),
+    });
+    let sup = rt.start_workers().await.expect("starts");
+    let skipped = wait_until(Duration::from_secs(20), || async {
+        ordo_host::routines::skips(&pool, SPACE)
+            .await
+            .map(|s| {
+                s.iter()
+                    .any(|k| k.routine == "tick" && k.reason == "paused")
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(skipped, "no skip was recorded; census: {}", sup.health());
+    let anyway = wait_until(Duration::from_secs(20), || async {
+        !fn_runs(&pool, "tickAnyway").await.is_empty()
+    })
+    .await;
+    assert!(
+        anyway,
+        "the nopause function did not run in the paused tenant"
+    );
+    assert!(
+        fn_runs(&pool, "tick").await.is_empty(),
+        "the paused tenant's function ran"
+    );
+    let dead = ordo_exec::triggers::dead_letters(&pool, &ordo_commandlog::SpaceId(SPACE.into()))
+        .await
+        .expect("dead letters");
+    assert!(dead.is_empty(), "{dead:?}");
+    stop(sup).await;
+}
+
+/// The ops, and the functions that call them. `diary` is guarded: only the
+/// person in `who` may read or write a row.
+const OPS_FNS: &str = "entity diary {
+  who:  text
+  body: text
+  access read  who == $caller
+  access write who == $caller
+}
+
+op writeDiary($who: text, $body: text) =
+  set diary { who: $who, body: $body }
+
+op pages =
+  diary[id, who, body] sort body
+
+op redact =
+  set diary(body != \"\") { body: \"redacted\" }
+
+op review =
+  set orders(reviewed == false) { reviewed: true }
+
+op archive($id: id) =
+  set orders { id: $id, archived: true }
+
+op freshen =
+  set lines(stale == true) { stale: false }
+
+op bump =
+  set counters(n >= 0) { n: 100 }
+
+op allOrders =
+  orders[id, status] sort id
+
+op allCounters =
+  counters[id, n] sort n
+
+function nightly in shop {
+  trigger every 1h
+  code \"fn/nightly.js\"
+  uses writeDiary, pages, redact
+}
+
+function onOrder in shop {
+  trigger when shop.orders.created
+  code \"fn/on-order.js\"
+  uses review, archive, freshen, bump, allOrders, allCounters
+}
+
+function onOrderWide in shop {
+  trigger when shop.orders.created
+  code \"fn/wide.js\"
+  uses review, addCounter
+  unguarded
+}
+
+function slow in shop {
+  trigger every 1h
+  code \"fn/slow.js\"
+  limit wall 1s
+}";
+
+const OPS_CODE: &[(&str, &str)] = &[
+    (
+        "fn/nightly.js",
+        "export default { async call(input, ctx) {
+           await ctx.op(\"writeDiary\", { who: \"ana\", body: \"digest\" });
+           const rows = await ctx.op(\"pages\", {});
+           console.log(`${ctx.trigger} read ${rows.map((r) => r.body).join(\",\")}`);
+           try { await ctx.op(\"placeOrder\", { placed: \"2026-01-01T00:00:00Z\" }); }
+           catch (e) { console.log(`refused ${e.code}`); }
+           await ctx.op(\"redact\", {});
+         } };",
+    ),
+    (
+        "fn/on-order.js",
+        "export default { async call(input, ctx) {
+           await ctx.op(\"review\", {});
+           for (const id of (await ctx.op(\"allOrders\", {})).map((r) => r.id)) {
+             console.log(`saw ${id}`);
+             await ctx.op(\"archive\", { id });
+           }
+           // An order the change did not touch, named by its id.
+           const other = \"OTHER\";
+           await ctx.op(\"archive\", { id: other });
+           await ctx.op(\"freshen\", {});
+           await ctx.op(\"bump\", {});
+           console.log(`${ctx.trigger} counters ${(await ctx.op(\"allCounters\", {})).length}`);
+         } };",
+    ),
+    (
+        "fn/wide.js",
+        "export default { async call(input, ctx) {
+           await ctx.op(\"review\", {});
+           await ctx.op(\"addCounter\", { n: 7, d: 7 });
+         } };",
+    ),
+    (
+        "fn/slow.js",
+        "export default { async call() { for (;;) {} } };",
+    ),
+];
+
+/// One run of `function`, handed to the runner as the worker hands it, for
+/// the rows `ids`.
+async fn run_function(rt: &runtime::Runtime, function: &str, ids: &[String]) -> Result<(), String> {
+    use ordo_host::routines::{trigger_key, FunctionSlot, RoutineRunner};
+    let live = rt.deployment.current();
+    let decl = live
+        .fixture
+        .schema
+        .functions
+        .iter()
+        .find(|f| f.name.name == function)
+        .expect("declared");
+    let (trigger, _) = decl.trigger.as_ref().expect("a trigger");
+    let slot = FunctionSlot::default();
+    assert!(slot.set(rt.functions.clone()).is_ok());
+    let runner = RoutineRunner {
+        spaces: rt.spaces.clone(),
+        each_max: 500,
+        mail: false,
+        functions: slot,
+    };
+    let run = ordo_exec::triggers::Run {
+        space: ordo_commandlog::SpaceId(SPACE.into()),
+        run_key: format!("run-{function}"),
+        listener: trigger_key(function, trigger, "shop", &live.version),
+        attempts: 1,
+        batch: String::new(),
+        ids: ids.to_vec(),
+        events: Vec::new(),
+    };
+    runner
+        .run(&run, &rt.pool, &live.version, &|| 1_800_000_000)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Every command group in the tenant's chain made by `function` itself.
+async fn function_groups(pool: &Pool, function: &str) -> Vec<ordo_commandlog::CommandGroup> {
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    store
+        .try_entries(&ordo_commandlog::SpaceId(SPACE.into()), 0, 10_000)
+        .await
+        .expect("the chain reads")
+        .into_iter()
+        .map(|e| e.group)
+        .filter(|g| {
+            g.actor
+                .to_string()
+                .starts_with(&format!("function:{function}@"))
+        })
+        .collect()
+}
+
+/// A function on a schedule writes and reads through the ops in its `uses`
+/// as `function:<name>@<version>`, with guards passing: it reads and
+/// changes a row only `ana` may touch, holding no person's authority. An op
+/// not in `uses` is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_function_writes_through_its_ops_as_itself() {
+    const DB: &str = "ordo_rt_fn_ops_clock";
+    let pool = deploy_with_code(DB, OPS_FNS, OPS_CODE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    load_functions(&rt).await;
+    run_function(&rt, "nightly", &[]).await.expect("it runs");
+
+    let run = &fn_runs(&pool, "nightly").await[0];
+    let version = rt.deployment.current().version.clone();
+    assert_eq!(run[1], format!("function:nightly@{version}"));
+    assert_eq!(run[2], "ok", "{run:?}");
+    assert!(run[3].contains("schedule read digest"), "{}", run[3]);
+    assert!(run[3].contains("refused op_not_in_uses"), "{}", run[3]);
+    assert_eq!(
+        column(&pool, "SELECT \"body\" FROM \"diary\"").await,
+        ["redacted"]
+    );
+    assert!(column(&pool, "SELECT \"id\" FROM \"orders\"")
+        .await
+        .is_empty());
+    let groups = function_groups(&pool, "nightly").await;
+    assert_eq!(groups.len(), 2, "one group per write: {groups:?}");
+    assert!(groups
+        .iter()
+        .all(|g| g.actor == Actor::Function(format!("nightly@{version}"))));
+}
+
+/// A function woken by a change reaches, through its ops, the changed rows
+/// and one ref away: not another order that matches the op's condition,
+/// not one named by its id, and not an entity the change does not lead to.
+/// `unguarded` lifts that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_functions_ops_reach_only_the_changed_rows() {
+    const DB: &str = "ordo_rt_fn_ops_change";
+    // The code names the untouched order, so it is stored after the seed.
+    let pool = deploy_with_code(DB, OPS_FNS, OPS_CODE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let place = "placeOrder($placed: \"2026-01-02T00:00:00Z\")";
+    let made = |v: serde_json::Value| v[0]["created"].as_str().expect("a create").to_string();
+    let old = made(call(&rt, place).await);
+    let new = made(call(&rt, place).await);
+    for order in [&old, &new] {
+        call(&rt, &format!("addLine($order: \"{order}\", $qty: 1)")).await;
+    }
+    call(&rt, "addCounter($n: 1, $d: 1)").await;
+    pool.rows(&format!(
+        "UPDATE \"$fncode\" SET \"code\" = replace(\"code\", 'OTHER', '{old}')"
+    ))
+    .await
+    .expect("the code names the old order");
+    load_functions(&rt).await;
+
+    run_function(&rt, "onOrder", std::slice::from_ref(&new))
+        .await
+        .expect("it runs");
+    let run = &fn_runs(&pool, "onOrder").await[0];
+    assert_eq!(run[2], "ok", "{run:?}");
+    assert!(run[3].contains(&format!("saw {new}")), "{}", run[3]);
+    assert!(!run[3].contains(&format!("saw {old}")), "{}", run[3]);
+    assert!(run[3].contains("change counters 0"), "{}", run[3]);
+    let changed = "SELECT \"id\" FROM \"orders\" WHERE \"reviewed\" AND \"archived\"";
+    let touched = "SELECT \"id\" FROM \"orders\" WHERE \"reviewed\" OR \"archived\"";
+    assert_eq!(column(&pool, changed).await, std::slice::from_ref(&new));
+    assert_eq!(column(&pool, touched).await, std::slice::from_ref(&new));
+    // One ref away: the changed order's line, and not the other's.
+    assert_eq!(
+        column(&pool, "SELECT \"order\" FROM \"lines\" WHERE NOT \"stale\"").await,
+        std::slice::from_ref(&new)
+    );
+    assert_eq!(column(&pool, "SELECT \"n\" FROM \"counters\"").await, ["1"]);
+
+    // The same change, with the bound lifted on purpose.
+    run_function(&rt, "onOrderWide", std::slice::from_ref(&new))
+        .await
+        .expect("it runs");
+    assert_eq!(
+        column(&pool, "SELECT count(*) FROM \"orders\" WHERE \"reviewed\"").await,
+        ["2"]
+    );
+    assert_eq!(
+        column(&pool, "SELECT \"n\" FROM \"counters\" ORDER BY \"n\"").await,
+        ["1", "7"]
+    );
+}
+
+/// A triggered function over its own `limit wall` ends as
+/// `function_timeout`, and the failure the engine keeps says what to raise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggered_function_over_its_wall_time_names_what_to_raise() {
+    const DB: &str = "ordo_rt_fn_ops_wall";
+    let pool = deploy_with_code(DB, OPS_FNS, OPS_CODE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    load_functions(&rt).await;
+    let e = run_function(&rt, "slow", &[]).await.expect_err("it loops");
+    assert!(
+        e.contains("wall time of 1000 ms") && e.contains("`limit wall`"),
+        "{e}"
+    );
+    assert_eq!(fn_runs(&pool, "slow").await[0][2], "function_timeout");
 }

@@ -15,6 +15,13 @@
 //!   tenant; a change is drained from each tenant's own chain.
 //! - [`RoutineRunner`] is the `RunHandler`: it runs the body through the
 //!   write protocol in the run's tenant, as `routine:<name>@<version>`.
+//! - **A triggered function** (`plan-backend-functions.md` increment 5) is
+//!   wired and gated the same way: a listener or a schedule keyed by
+//!   [`trigger_key`], the same deleted-tenant, undeclared and pause checks,
+//!   then [`crate::functions::HostFunctions::run_triggered`] in place of a
+//!   body, as `function:<name>@<version>`. An op it calls runs as a
+//!   routine's body does ([`crate::woken::run_used_op`]), under the same [`RowBound`]. Its failure is the run's, so the
+//!   engine's retries and dead letters are its own too.
 //!
 //! # A paused tenant's runs are skipped, and the skip is written down
 //!
@@ -36,6 +43,7 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_syntax::{RoutineDecl, RoutineTrigger};
 
 use crate::spaces::Spaces;
+use crate::woken::{settle, woken_peers, RowBound, NOTHING_CHANGED};
 use crate::worker::{BoxFut, RunHandler, WorkerCtx};
 
 /// The skip record. One row per run that was not executed, keyed like the
@@ -793,9 +801,16 @@ impl Tenants {
 /// The listener key and the clock key a routine's runs carry, so the
 /// handler can find the routine a run is for.
 pub fn run_keys(r: &RoutineDecl, domain: &str, version: &str) -> String {
-    match &r.trigger {
+    trigger_key(&r.name.name, &r.trigger, domain, version)
+}
+
+/// The key the runs of whatever `trigger` wakes carry: a routine, or a
+/// triggered function (increment 5). Names are unique across both
+/// (`invalid_function`), so one key finds one of them.
+pub fn trigger_key(name: &str, trigger: &RoutineTrigger, domain: &str, version: &str) -> String {
+    match trigger {
         RoutineTrigger::Clock(schedule) => ClockRoutine {
-            routine: r.name.name.clone(),
+            routine: name.to_string(),
             version: version.to_string(),
             schedule: *schedule,
         }
@@ -803,13 +818,33 @@ pub fn run_keys(r: &RoutineDecl, domain: &str, version: &str) -> String {
         RoutineTrigger::Change { pattern, modifiers } => Listener {
             domain: domain.to_string(),
             pattern: pattern.clone(),
-            routine: r.name.name.clone(),
+            routine: name.to_string(),
             version: version.to_string(),
             modifiers: *modifiers,
         }
         .key(),
     }
 }
+
+/// Everything a trigger wakes in `schema`, by name: its routines, then its
+/// triggered functions (increment 5).
+fn triggered(schema: &ordo_schema::Schema) -> impl Iterator<Item = (&str, &RoutineTrigger)> {
+    schema
+        .routines
+        .iter()
+        .map(|r| (r.name.name.as_str(), &r.trigger))
+        .chain(
+            schema
+                .functions
+                .iter()
+                .filter_map(|f| f.trigger.as_ref().map(|(t, _)| (f.name.name.as_str(), t))),
+        )
+}
+
+/// The function runner a triggered function's run goes to. Set once the
+/// runtime has built it, after the trigger wiring: a run taken before then
+/// fails and is retried.
+pub type FunctionSlot = Arc<std::sync::OnceLock<Arc<crate::functions::HostFunctions>>>;
 
 /// The trigger wiring the live program declares.
 ///
@@ -821,8 +856,9 @@ pub fn wiring(
     spaces: Arc<Spaces>,
     boot: &str,
     mail: bool,
+    functions: &FunctionSlot,
 ) -> TriggerWiring {
-    wiring_served(&[(version, schema)], spaces, boot, mail)
+    wiring_served(&[(version, schema)], spaces, boot, mail, functions)
 }
 
 /// **The union over served versions** (`plan-versions.md` §1.10): every
@@ -837,8 +873,9 @@ pub fn wiring_served(
     spaces: Arc<Spaces>,
     boot: &str,
     mail: bool,
+    functions: &FunctionSlot,
 ) -> TriggerWiring {
-    if versions.iter().all(|(_, s)| s.routines.is_empty()) {
+    if versions.iter().all(|(_, s)| triggered(s).next().is_none()) {
         return TriggerWiring::default();
     }
     let mut listeners: Vec<Listener> = Vec::new();
@@ -847,11 +884,11 @@ pub fn wiring_served(
     for (version, schema) in versions {
         let domain = schema.domain.clone().unwrap_or_default();
         let keys = declared.entry(version.to_string()).or_default();
-        for r in &schema.routines {
-            match &r.trigger {
+        for (name, trigger) in triggered(schema) {
+            match trigger {
                 RoutineTrigger::Clock(schedule) => {
                     let c = ClockRoutine {
-                        routine: r.name.name.clone(),
+                        routine: name.to_string(),
                         version: version.to_string(),
                         schedule: *schedule,
                     };
@@ -864,7 +901,7 @@ pub fn wiring_served(
                     let l = Listener {
                         domain: domain.clone(),
                         pattern: pattern.clone(),
-                        routine: r.name.name.clone(),
+                        routine: name.to_string(),
                         version: version.to_string(),
                         modifiers: *modifiers,
                     };
@@ -889,6 +926,7 @@ pub fn wiring_served(
             spaces,
             each_max: ordo_plan::each::each_max_rows_from_env(),
             mail,
+            functions: functions.clone(),
         })),
         tenants: Some(tenants),
     }
@@ -912,6 +950,8 @@ pub struct LiveRoutines {
     spaces: Arc<Spaces>,
     boot: String,
     mail: bool,
+    /// Where each wiring's triggered functions run.
+    functions: FunctionSlot,
 }
 
 impl LiveRoutines {
@@ -921,6 +961,7 @@ impl LiveRoutines {
         spaces: Arc<Spaces>,
         boot: String,
         mail: bool,
+        functions: FunctionSlot,
     ) -> LiveRoutines {
         LiveRoutines {
             current: std::sync::RwLock::new(Arc::new(boot_wiring)),
@@ -928,6 +969,7 @@ impl LiveRoutines {
             spaces,
             boot,
             mail,
+            functions,
         }
     }
 
@@ -939,6 +981,7 @@ impl LiveRoutines {
             spaces,
             boot: String::new(),
             mail: false,
+            functions: FunctionSlot::default(),
         }
     }
 
@@ -977,7 +1020,14 @@ impl LiveRoutines {
         if !self.follows_program {
             return Ok("routines: fixed by the embedding; not switched".into());
         }
-        let next = wiring(schema, version, self.spaces.clone(), &self.boot, self.mail);
+        let next = wiring(
+            schema,
+            version,
+            self.spaces.clone(),
+            &self.boot,
+            self.mail,
+            &self.functions,
+        );
         self.put(control, next).await?;
         Ok(format!(
             "routines: {} (version {version})",
@@ -1003,7 +1053,13 @@ impl LiveRoutines {
         for l in &others {
             all.push((l.version.as_str(), &l.fixture.schema));
         }
-        let next = wiring_served(&all, self.spaces.clone(), &self.boot, self.mail);
+        let next = wiring_served(
+            &all,
+            self.spaces.clone(),
+            &self.boot,
+            self.mail,
+            &self.functions,
+        );
         let lines: Vec<String> = all
             .iter()
             .map(|(v, s)| format!("{} (version {v})", describe(s)))
@@ -1030,12 +1086,36 @@ impl LiveRoutines {
     }
 }
 
-/// One line for `ordo check` and the startup log.
+/// One line for the startup log and a switch: the routines, then the
+/// triggered functions the same engine wakes.
 pub fn describe(schema: &ordo_schema::Schema) -> String {
-    if schema.routines.is_empty() {
+    let functions = schema.functions.iter().filter_map(|f| {
+        let (trigger, _) = f.trigger.as_ref()?;
+        let mut notes = vec![trigger.render()];
+        if !f.uses.is_empty() {
+            let ops: Vec<&str> = f.uses.iter().map(|u| u.name.as_str()).collect();
+            notes.push(format!("uses {}", ops.join(" ")));
+            if ordo_schema::function::bounded(f) {
+                notes.push("bounded to the changed rows".into());
+            }
+        }
+        if f.unguarded {
+            notes.push("unguarded".into());
+        }
+        if f.nopause {
+            notes.push("runs while paused".into());
+        }
+        Some(format!("function {} ({})", f.name.name, notes.join(", ")))
+    });
+    let each: Vec<String> = schema
+        .routines
+        .iter()
+        .map(describe_one)
+        .chain(functions)
+        .collect();
+    if each.is_empty() {
         return "none declared".into();
     }
-    let each: Vec<String> = schema.routines.iter().map(describe_one).collect();
     format!("{} declared: {}", each.len(), each.join("; "))
 }
 
@@ -1044,18 +1124,11 @@ pub fn describe(schema: &ordo_schema::Schema) -> String {
 pub fn describe_one(r: &RoutineDecl) -> String {
     let mut notes: Vec<String> = Vec::new();
     match &r.trigger {
-        RoutineTrigger::Clock(s) => notes.push(s.render()),
-        RoutineTrigger::Change { pattern, modifiers } => {
-            let m = modifiers.render();
-            notes.push(if m.is_empty() {
-                format!("when {}", pattern.render())
-            } else {
-                format!("when {} {m}", pattern.render())
-            });
-            if !r.flags.unguarded {
-                notes.push("bounded to the changed rows".into());
-            }
+        RoutineTrigger::Change { .. } if !r.flags.unguarded => {
+            notes.push(r.trigger.render());
+            notes.push("bounded to the changed rows".into());
         }
+        t => notes.push(t.render()),
     }
     if let Some(pl) = &r.each {
         let sources: Vec<&str> = pl.sources.iter().map(|s| s.name.name.as_str()).collect();
@@ -1234,12 +1307,6 @@ pub async fn sink_notices(
 
 // ── the run handler ──────────────────────────────────────────────────────
 
-/// What a routine's run comes to when nothing needed changing. The write
-/// protocol builds no group for a statement that matched no rows, and the
-/// executor refuses to commit a write without one, so the attempt is rolled
-/// back (it wrote nothing) and the run is finished.
-const NOTHING_CHANGED: &str = "routine_nothing_changed";
-
 /// Runs a routine's body in the run's tenant.
 pub struct RoutineRunner {
     pub spaces: Arc<Spaces>,
@@ -1250,6 +1317,10 @@ pub struct RoutineRunner {
     /// Whether the deployment can send mail (`ORDO_MAIL_KIND` is set). A
     /// routine that says `notify` queues nothing without it, and says so.
     pub mail: bool,
+    /// Where a triggered function's run goes (increment 5). Its runs pass
+    /// the same gate as a routine's first: a deleted tenant, a version
+    /// that no longer declares it, a pause.
+    pub functions: FunctionSlot,
 }
 
 /// **Tell the people a committed run names**: queue each a notice, or, in a
@@ -1307,6 +1378,30 @@ pub async fn tell(
 }
 
 impl RoutineRunner {
+    /// **The pause gate** every run passes, a routine's or a function's: in
+    /// a paused tenant the run is recorded in `$routineskips` and not run,
+    /// unless `nopause`. Answers whether it was skipped.
+    async fn skip_paused(
+        &self,
+        pool: &Pool,
+        run: &Run,
+        name: &str,
+        nopause: bool,
+        now: u64,
+    ) -> Result<bool, ordo_fault::Fail> {
+        if nopause || self.spaces.paused_record(&run.space.0).is_none() {
+            return Ok(false);
+        }
+        eprintln!(
+            "routine {name}: skipped in tenant {}: the tenant is paused (run {})",
+            run.space.0, run.run_key
+        );
+        record_skip(pool, run, name, SKIP_PAUSED, now)
+            .await
+            .map_err(ordo_exec::store_fault)?;
+        Ok(true)
+    }
+
     /// One run of a routine in its tenant: what the supervisor's worker
     /// does with each run it takes ([`RunHandler::handle`]). `active` is
     /// the version the door serves; `pool` is the deployment's database,
@@ -1354,6 +1449,33 @@ impl RoutineRunner {
             })
             .cloned();
         let now = clock();
+        // A triggered function (increment 5): the same gate, then its run.
+        let function = match &found {
+            Some(_) => None,
+            None => schema.functions.iter().find(|f| {
+                f.trigger.as_ref().is_some_and(|(t, _)| {
+                    trigger_key(&f.name.name, t, &domain, active) == run.listener
+                        || trigger_key(&f.name.name, t, &domain, &live.version) == run.listener
+                })
+            }),
+        };
+        if let Some(f) = function {
+            let name = f.name.name.clone();
+            if self.skip_paused(pool, run, &name, f.nopause, now).await? {
+                return Ok(());
+            }
+            let Some(functions) = self.functions.get() else {
+                return Err(format!(
+                    "function {name} in {}: this node runs no functions yet",
+                    run.space.0
+                )
+                .into());
+            };
+            return functions
+                .run_triggered(&run.space.0, &name, run, now)
+                .await
+                .map_err(Into::into);
+        }
         let Some(routine) = found else {
             eprintln!(
                 "routine run {} in {}: the tenant's version {} declares no routine for \
@@ -1366,30 +1488,15 @@ impl RoutineRunner {
             return Ok(());
         };
         let name = routine.name.name.clone();
-        if self.spaces.paused_record(&run.space.0).is_some() && !routine.flags.nopause {
-            eprintln!(
-                "routine {name}: skipped in tenant {}: the tenant is paused (run {})",
-                run.space.0, run.run_key
-            );
-            record_skip(pool, run, &name, SKIP_PAUSED, now)
-                .await
-                .map_err(ordo_exec::store_fault)?;
+        if self
+            .skip_paused(pool, run, &name, routine.flags.nopause, now)
+            .await?
+        {
             return Ok(());
         }
         let fixture = bound.view.fixture.clone();
         let actor = format!("{name}@{}", live.version);
-        let woken = match &routine.trigger {
-            RoutineTrigger::Change { pattern, .. } if !routine.flags.unguarded => {
-                match &pattern.entity {
-                    ordo_syntax::Pos::Named(e) => Some(e.clone()),
-                    // `ordo check` refuses a wildcard entity; a run for
-                    // one can reach nothing.
-                    ordo_syntax::Pos::Any => Some(String::new()),
-                }
-            }
-            _ => None,
-        };
-        let ids = run.ids.clone();
+        let bound_by = RowBound::of(&routine.trigger, routine.flags.unguarded, &run.ids);
         let each_max = self.each_max;
         let more = Arc::new(Mutex::new(None::<u64>));
         let seen = more.clone();
@@ -1405,13 +1512,11 @@ impl RoutineRunner {
         let telling = told.clone();
         let work = move |db: &dyn ordo_conformance::write::WriteDb,
                          log: &mut ordo_conformance::WriteLog| {
-            let rows = match &woken {
-                None => None,
-                Some(entity) => {
-                    let wanted = ordo_schema::routine::touched_entities(&fixture.schema, &routine);
-                    Some(triggers::reachable(db, &fixture.schema, entity, &ids, &wanted)?.0)
-                }
-            };
+            let rows = bound_by.rows(
+                db,
+                &fixture.schema,
+                &ordo_schema::routine::touched_entities(&fixture.schema, &routine),
+            )?;
             let out = fixture.run_routine_on(db, log, &routine, &actor, &rows, now, each_max)?;
             // Rows that named no tenant at a peer they read per row
             // (`peer <name> at <field>`), or one that refused the call
@@ -1456,22 +1561,13 @@ impl RoutineRunner {
             }
             Ok(out)
         };
-        // A read of a peer is served with no person, as this deployment
-        // itself, from the tenant the run is in (owner, 2026-12-22, ask 8).
-        // It reads the peer's default space, unless an `each` row names its
-        // tenant there (`peer <name> at <field>`, asks 9 and 10).
-        let peers = self
-            .spaces
-            .deployment()
-            .peer_reads()
-            .map(|f| ordo_exec::peer_reads::PeerWrite::routine(f.clone()));
-        match bound
+        let done = bound
             .view
             .exec
-            .platform_write_served(bound.log.clone(), peers, work)
-            .await
-        {
-            Ok(_) => {
+            .platform_write_served(bound.log.clone(), woken_peers(&self.spaces), work)
+            .await;
+        match settle(&self.spaces, &run.space.0, done).await {
+            Ok(true) => {
                 // After the commit, so a run that rolled back tells
                 // nobody. A committed run is not run again (its run is
                 // finished, and a body that marks its rows no longer
@@ -1482,13 +1578,8 @@ impl RoutineRunner {
                     tell(pool, self.mail, &name, &run.space.0, &who, &n.text, clock()).await;
                 }
             }
-            Err(ordo_exec::ExecFail::Compile(m)) if m == NOTHING_CHANGED => {}
+            Ok(false) => {}
             Err(e) => {
-                // The tenant's pin moved under this node: read it again,
-                // so the retry runs under the version it names now.
-                if matches!(e.pool_error(), Some(ordo_exec::PoolError::PinMoved { .. })) {
-                    self.spaces.reload_pin(&run.space.0).await;
-                }
                 let context = format!("routine {name} in {}", run.space.0);
                 return Err(match e {
                     ordo_exec::ExecFail::Pool(p) => ordo_exec::store_fault_in(&context, p).into(),

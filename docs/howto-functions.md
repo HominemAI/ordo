@@ -6,9 +6,10 @@ It can call outside APIs through `fetch`, use a secret by name, call the
 program's own ops as the person calling, and log. It holds no database
 URL, no service key and no secret value.
 
-What is built is one kind: a function the page calls, JSON in and JSON
-out, with files in through `blob` parameters and ops through `uses`.
-Schedules, change triggers and webhooks come later
+Two kinds are built. A function the page calls: JSON in and JSON out,
+with files in through `blob` parameters and ops through `uses`. And a
+function a schedule or a change wakes, through `trigger` (see "Woken by a
+schedule or a change"). Webhooks come later
 (`plan-backend-functions.md` §12).
 
 The worked examples are `suggestTitle` and `titleNote` in
@@ -171,7 +172,8 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 |---|---|---|---|
 | Memory | 128 MB (`ORDO_FN_MEMORY_BYTES`) | 512 MB (`ORDO_FN_MEMORY_CEILING_BYTES`) | `function_oom` |
 | CPU | 10 s (`ORDO_FN_CPU_SECS`) | 60 s (`ORDO_FN_CPU_CEILING_SECS`) | `function_timeout` |
-| Wall time | 60 s (`ORDO_FN_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
+| Wall time, called from the page | 60 s (`ORDO_FN_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
+| Wall time, woken by `trigger` | 15 min (`ORDO_FN_TRIGGER_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
 | Calls at once, per tenant | 10 | | `function_busy` (429) |
 | Calls at once, per server | 100 | | `function_busy` (429) |
 | Outbound calls per call | 50 (`ORDO_FN_FETCHES`) | 500 (`ORDO_FN_FETCHES_CEILING`) | the `fetch` rejects |
@@ -704,6 +706,97 @@ Catch it to handle it. Uncaught, it ends the call:
 | `op_limit` | 500 `function_error` | more than 50 op calls in one call |
 | `delegation_ended` | 500 `function_error` | the call this delegation was made for has ended |
 | the op's own class | the same | `not_found`, `conflict`, `invalid_param` and the rest, as the page would get |
+
+## Woken by a schedule or a change
+
+A function can be woken by the trigger engine that runs routines, in place
+of the page:
+
+```ordo
+function nightlyDigest in notes {
+  trigger every day 07:00Z
+  code "fn/digest.js"
+  egress api.anthropic.com
+  secrets llmKey
+}
+
+function onNote in notes {
+  trigger when notes.notes.created debounce 60s
+  code "fn/on-note.js"
+}
+```
+
+- `trigger` takes what a routine's does: `every 5m`, `every day 07:00Z`, or
+  `when <domain>.<entity>.<kind>` with `debounce` and `coalesce`.
+- A function has one wake-up: `call` or `trigger`, never both.
+- A schedule runs once per tenant. A change runs per batch of changes, in
+  the tenant they landed in.
+- The run is `function:nightlyDigest@<version>`. No person is calling, and
+  no file is read.
+- `ctx.trigger` is `"schedule"` or `"change"`. In a page call it is
+  `"call"`.
+- The input is the trigger:
+
+```js
+export default {
+  async call(input, ctx) {
+    // input: { trigger: "every day 07:00Z", runKey, attempt, ids, events, at }
+    // ctx.runId === input.runKey on every attempt: use it as an idempotency key.
+  },
+};
+```
+
+- The answer is not kept. The run's `$fnruns` row says `wake` `trigger` and
+  holds the outcome, the log and any blocked call, as a page call's does.
+- A run that fails (it throws, times out, a call fails) is retried after 2,
+  4, 8 and 16 seconds, then dead-lettered at its 5th attempt. Runs are at least once, so
+  make the code safe to run twice.
+- A run gets 15 minutes of wall time unless the function's `limit wall` or
+  `ORDO_FN_TRIGGER_WALL_SECS` says otherwise. Its other limits are a page
+  call's. A replica runs
+  its routines and triggered functions one after another, so a slow function
+  delays the runs behind it.
+- In a paused tenant the run is skipped and written to `$routineskips`.
+  Write `nopause` to run it anyway.
+- The page cannot call it: `POST /fn/nightlyDigest` answers as for a
+  function the program lacks.
+
+### Ops from a triggered function
+
+List them in `uses` and call them with `ctx.op`, as from the page:
+
+```ordo
+op markSeen($id: id) = set notes { id: $id, seen: true }
+
+function onNote in notes {
+  trigger when notes.notes.created debounce 60s
+  code "fn/on-note.js"
+  uses markSeen
+}
+```
+
+No person is calling, so the ops run by a routine's rules:
+
+- **Who.** A write lands as `function:onNote@<version>`.
+- **Guards pass.** The op reaches rows no matter whose they are. What the
+  function may do is its `uses`.
+- **A change run is bounded.** Its ops read and write the changed rows and
+  the rows one ref away from them. Naming another row by its `id` changes
+  nothing.
+- **`unguarded` lifts the bound.** Write it as a clause of the function. An
+  op that creates a row needs it on a change run; `ordo check` refuses it
+  otherwise.
+- **A schedule run has no bound.**
+- An op that reads `$caller` is refused by `ordo check`.
+- Its writes are changes like any other. An op that updates the entity a
+  `when ... updated` function listens to wakes that function again. Give the
+  op a condition that stops matching once it has run.
+- A read answers its first page, 50 rows.
+- Each op call is its own transaction. A run that fails keeps what it
+  wrote, and the retry runs the code again. Write ops that are safe to
+  repeat.
+- A paused tenant refuses the op unless the function or the op is
+  `nopause`.
 
 ## Runs and logs
 

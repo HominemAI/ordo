@@ -587,7 +587,8 @@ fn grant_functions(
     // through the binary.
     let mut funcs: Vec<&String> = Vec::new();
     for fx in std::iter::once(f).chain(served.others.iter().map(|(_, o)| o.as_ref())) {
-        for func in &fx.schema.functions {
+        // A triggered function has no door, so no role is granted it.
+        for func in fx.schema.functions.iter().filter(|f| f.trigger.is_none()) {
             if !funcs.contains(&&func.name.name) {
                 funcs.push(&func.name.name);
             }

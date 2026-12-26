@@ -799,14 +799,17 @@ pub fn describe_function(f: &ordo_syntax::FunctionDecl) -> String {
         .iter()
         .map(|p| format!("${}: {}", p.name.name, p.ty.spelled()))
         .collect();
-    let mut s = format!(
-        "{}({}) -> {} by {}  code {}",
-        f.name.name,
-        params.join(", "),
-        f.returns.name,
-        f.by.name,
-        f.code
-    );
+    let mut s = match &f.trigger {
+        Some((t, _)) => format!("{} (trigger {})  code {}", f.name.name, t.render(), f.code),
+        None => format!(
+            "{}({}) -> {} by {}  code {}",
+            f.name.name,
+            params.join(", "),
+            f.returns.name,
+            f.by.name,
+            f.code
+        ),
+    };
     if !f.egress.is_empty() {
         let hosts: Vec<&str> = f.egress.iter().map(|h| h.name.as_str()).collect();
         s.push_str(&format!("  egress {}", hosts.join(", ")));
@@ -821,6 +824,9 @@ pub fn describe_function(f: &ordo_syntax::FunctionDecl) -> String {
     }
     if f.nopause {
         s.push_str("  (nopause)");
+    }
+    if f.unguarded {
+        s.push_str("  (unguarded)");
     }
     s
 }

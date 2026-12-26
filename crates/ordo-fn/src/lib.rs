@@ -173,6 +173,28 @@ pub struct EngineStart {
     pub write: CacheWrite,
 }
 
+/// What started a run: `ctx.trigger`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// The page called it, or a backfill did.
+    Call,
+    /// `trigger every ...`
+    Schedule,
+    /// `trigger when ...`
+    Change,
+}
+
+impl Wake {
+    /// The word the function reads.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Wake::Call => "call",
+            Wake::Schedule => "schedule",
+            Wake::Change => "change",
+        }
+    }
+}
+
 /// One call to run.
 pub struct FnCall {
     pub space: String,
@@ -181,6 +203,8 @@ pub struct FnCall {
     pub version: String,
     /// Stable across retries; the function may use it as an idempotency key.
     pub run_id: String,
+    /// What started it, as the function reads it in `ctx.trigger`.
+    pub wake: Wake,
     /// The bundled ES module.
     pub code: Arc<[u8]>,
     pub input: Value,
@@ -593,6 +617,13 @@ impl FnHost {
                 limit: Limit::Cpu,
                 after: limits.cpu,
             },
+            // The trap knows which limit stopped it, not how long that was.
+            FnError::Timeout {
+                limit: Limit::Wall, ..
+            } => FnError::Timeout {
+                limit: Limit::Wall,
+                after: wall,
+            },
             FnError::Threw { message, stack } => FnError::Threw {
                 message: scrub.scrub(&space, &message),
                 stack: scrub.scrub(&space, &stack),
@@ -640,6 +671,7 @@ async fn run_in(
             "function": call.function,
             "version": call.version,
             "runId": call.run_id,
+            "trigger": call.wake.as_str(),
         }
     })
     .to_string();

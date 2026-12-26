@@ -58,6 +58,7 @@ async fn run(body: &str, secrets: &[&str], input: Value) -> FnRun {
         function: "f".into(),
         version: "v1".into(),
         run_id: "run-1".into(),
+        wake: ordo_fn::Wake::Call,
         code: Arc::from(code.as_bytes()),
         input,
         egress: vec![],

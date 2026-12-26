@@ -1762,6 +1762,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to ORDO_FN_WALL_CEILING_SECS"#,
     ),
     s(
+        "ORDO_FN_TRIGGER_WALL_SECS",
+        "Storage and blobs",
+        r#"900"#,
+        r#"1 to ORDO_FN_WALL_CEILING_SECS"#,
+    ),
+    s(
         "ORDO_FN_WALL_CEILING_SECS",
         "Storage and blobs",
         r#"900"#,

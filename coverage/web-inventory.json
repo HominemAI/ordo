@@ -380,6 +380,7 @@
     "crates/ordo-host/src/tenant_touches.rs",
     "crates/ordo-host/src/tenant_touches/op_names.rs",
     "crates/ordo-host/src/tightened.rs",
+    "crates/ordo-host/src/woken.rs",
     "crates/ordo-host/src/worker.rs",
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-hostpattern/src/lib.rs",

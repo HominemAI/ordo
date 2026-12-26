@@ -330,7 +330,7 @@ function suggestTitle in studio {
 secret llmKey for api.anthropic.com
 ```
 
-- `call` and `code` are required. `by member` is the only caller. It
+- `code` is required, and one of `call` and `trigger`. `by member` is the only caller. It
   answers `json`.
 - `egress` lists the hosts `fetch` may reach. A hyphenated host is quoted.
 - `secret name for host, host` binds a value to exact hosts. The deployment
@@ -356,7 +356,11 @@ secret llmKey for api.anthropic.com
   refused unless `ORDO_DELEGABLE_OPS` names it.
 - A sealed field an op answers arrives as a handle. `ctx.sealed(row.token)`
   puts it in a header for an `egress` host; the code never holds the value.
-- The page calls it by name (`client.callFunction`, `useFunction`).
+- `trigger every 5m`, `trigger every day 07:00Z` or `trigger when
+  <domain>.<entity>.<kind>` in place of `call` wakes it as a routine is
+  woken. It runs as `function:<name>@<version>`, takes the trigger as its
+  input, may run twice, and may not list `uses`. The page cannot call it.
+- The page calls the others by name (`client.callFunction`, `useFunction`).
   The body is at most `ORDO_FN_BODY_BYTES` (1 MiB).
   `ordo fn runs` and `ordo fn log` show what happened.
 

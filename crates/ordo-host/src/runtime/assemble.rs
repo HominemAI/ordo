@@ -490,7 +490,8 @@ async fn assemble_program(
         catchup,
         node_status,
     } = track_node(&wired, &apply_for_backfills)?;
-    let Routines { triggers, routines } = routine_wiring(&boot, &space, &cfg.mail);
+    let function_slot = crate::routines::FunctionSlot::default();
+    let Routines { triggers, routines } = routine_wiring(&boot, &space, &cfg.mail, &function_slot);
     if cfg.mail.is_some() {
         crate::mail::ensure_table(&pool)
             .await
@@ -550,12 +551,17 @@ async fn assemble_program(
         usage_rollup,
         catchup,
         node_status,
-        functions: build_functions(
-            function_parts,
-            &spaces,
-            &apply_for_backfills,
-            functions_stream,
-        ),
+        functions: {
+            let functions = build_functions(
+                function_parts,
+                &spaces,
+                &apply_for_backfills,
+                functions_stream,
+            );
+            // Triggered functions run here (increment 5).
+            let _ = function_slot.set(functions.clone());
+            functions
+        },
         spaces,
         quotas,
         secrets,
@@ -2247,7 +2253,7 @@ fn share_acl(boot: &Boot<'_>, pg: &PoolConfig) -> Arc<dyn crate::share_accept::A
                 db: pg.db.clone(),
                 ..ordo_conformance::Pg::default()
             },
-            page_size: 50,
+            page_size: crate::executor::PAGE_ROWS,
         }),
         registry: deployment.clone(),
     })
@@ -2741,7 +2747,7 @@ fn dispatch_executor(
                             db: pg.db.clone(),
                             ..ordo_conformance::Pg::default()
                         },
-                        page_size: 50,
+                        page_size: crate::executor::PAGE_ROWS,
                     }),
                     platform_ops,
                 )),
@@ -3132,6 +3138,7 @@ fn routine_wiring(
     boot: &Boot<'_>,
     space: &SpaceId,
     mail: &Option<crate::mail::MailChannel>,
+    functions: &crate::routines::FunctionSlot,
 ) -> Routines {
     let Boot {
         deployment, spaces, ..
@@ -3146,6 +3153,7 @@ fn routine_wiring(
             spaces.clone(),
             &space.0,
             mail.is_some(),
+            functions,
         )
     };
     let routines = Arc::new(crate::routines::LiveRoutines::following(
@@ -3153,6 +3161,7 @@ fn routine_wiring(
         spaces.clone(),
         space.0.clone(),
         mail.is_some(),
+        functions.clone(),
     ));
     Routines { triggers, routines }
 }

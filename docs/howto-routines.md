@@ -215,7 +215,7 @@ See `howto-pause.md` for what a pause is.
 ## Failures and retries
 
 - Runs are at-least-once. Write bodies that give the same result when run twice.
-- A failing run retries after 1s, 2s, 4s, 8s and 16s.
+- A failing run retries after 2s, 4s, 8s and 16s.
 - After 5 attempts it is dead-lettered.
 - The server keeps serving.
 - The reason is in the log.

@@ -414,9 +414,9 @@ impl Registry {
 
     /// Put ops in place of any of the same name. Never reached by a program.
     ///
-    /// The one caller is the routine runner, which keeps a registry of its own
-    /// for the length of a run and swaps in a routine's per-row op as each row
-    /// is bound (`ordo-conformance`, `each_row`). That registry is never a
+    /// The one caller is the runner of a body a trigger woke, which keeps a registry of its own
+    /// for the length of a run and swaps in the body it runs, a routine's per
+    /// row (`ordo-conformance`, `routine.rs`). That registry is never a
     /// deployed one and no request reaches it. Everything else goes through
     /// `extend_from`, which refuses to replace.
     pub fn replace_from(&mut self, p: &Program) {
@@ -2259,13 +2259,69 @@ pub fn bind_routine(
         })?;
         env.insert(name.clone(), BExpr::Lit { value, ty });
     }
-    let mut b = Binder {
+    woken_binder(schema, registry, provenance, flags.unguarded, clock)
+        .pipeline(pl, &env)
+        .map(|q| pruned(q, schema))
+}
+
+/// Bind read op `op` as **the body a trigger woke**: an op a triggered
+/// function calls (`plan-backend-functions.md` §7). The same binder and the
+/// same bound as [`bind_routine`], so R-G20 is decided in one place.
+///
+/// The op's own pipeline is the woken body, so its sources are bounded as a
+/// routine's `each` pipeline is. An op it composes keeps its own guards, as
+/// under a routine. The op's `unguarded` lifts nothing: only the function's
+/// does, and the runtime hands [`Provenance::Clock`] then.
+///
+/// `args` are the call's, typed to the op's parameters as every call's are.
+/// `None` leaves each parameter a slot, for the registration gate.
+pub fn bind_woken_op(
+    schema: &Schema,
+    registry: &Registry,
+    op: &OpDecl,
+    args: Option<&[SourceArg]>,
+    provenance: Provenance,
+    clock: Clock,
+) -> Result<Query, SemaError> {
+    let pl = op.read_pipeline().ok_or_else(|| {
+        err(
+            "unsupported",
+            op.span,
+            format!("`{}` is a write op", op.name.name),
+        )
+    })?;
+    let mut b = woken_binder(schema, registry, provenance, false, clock);
+    let env = match args {
+        Some(args) => b.param_env_with(op, args, &ParamEnv::new(), op.name.span)?,
+        None => op
+            .params
+            .iter()
+            .map(|p| {
+                let name = p.name.name.clone();
+                (name.clone(), BExpr::Param { name, ty: p.ty })
+            })
+            .collect(),
+    };
+    b.stack.push(op.name.name.clone());
+    b.pipeline(pl, &env).map(|q| pruned(q, schema))
+}
+
+/// The binder of a body a trigger woke: [`bind_routine`]'s and
+/// [`bind_woken_op`]'s.
+fn woken_binder<'a>(
+    schema: &'a Schema,
+    registry: &'a Registry,
+    provenance: Provenance,
+    unguarded: bool,
+    clock: Clock,
+) -> Binder<'a> {
+    Binder {
         schema,
         registry,
         alias_n: 0,
         stack: Vec::new(),
         lets: Vec::new(),
-        unguarded: flags.unguarded,
+        unguarded,
         body_only: false,
         provenance,
         // A routine binds no `$caller` — it has no members row. That is a
@@ -2276,8 +2332,7 @@ pub fn bind_routine(
         // guard false", and no arm of `Provenance` wants that.
         caller: Caller::Slot,
         clock: clock.0,
-    };
-    b.pipeline(pl, &env).map(|q| pruned(q, schema))
+    }
 }
 
 /// Bind with an explicit caller: `Some(id)` binds `$caller` to that

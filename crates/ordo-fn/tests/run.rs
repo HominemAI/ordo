@@ -63,6 +63,7 @@ fn call(code: &str, input: Value, fetch: Arc<dyn FnFetch>) -> FnCall {
         function: "f".into(),
         version: "v1".into(),
         run_id: "run-1".into(),
+        wake: ordo_fn::Wake::Call,
         code: Arc::from(code.as_bytes()),
         input,
         egress: vec!["api.example.com".into()],
@@ -476,4 +477,21 @@ async fn fuel_rate_is_measured() {
         el,
         run.report.fuel / (el.as_millis().max(1) as u64)
     );
+}
+
+/// `ctx.trigger` says how the run was started.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_trigger_names_what_started_the_run() {
+    use ordo_fn::Wake;
+    let h = host().await;
+    for (wake, word) in [
+        (Wake::Call, "call"),
+        (Wake::Schedule, "schedule"),
+        (Wake::Change, "change"),
+    ] {
+        let code = "export default { call(input, ctx) { return ctx.trigger; } };";
+        let mut c = call(code, json!(null), Double::new(json!({})));
+        c.wake = wake;
+        assert_eq!(h.call(c).await.outcome.unwrap(), json!(word));
+    }
 }

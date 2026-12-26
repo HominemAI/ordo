@@ -28,7 +28,12 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
-  projects: [{ name: 'browser', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: 'browser', use: { ...devices['Desktop Chrome'] } },
+    // Firefox runs the same spec after Chromium. The spec's virtual passkey is
+    // CDP WebAuthn, Chromium only, so its passkey steps cannot pass here as written.
+    { name: 'firefox', dependencies: ['browser'], use: { ...devices['Desktop Firefox'] } },
+  ],
   webServer: {
     command: 'bash stack.sh',
     url: `${origin}/health/ready`,

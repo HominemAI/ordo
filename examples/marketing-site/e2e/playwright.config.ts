@@ -7,6 +7,7 @@ export default defineConfig({
   projects: [
     { name: 'api', testMatch: /api\/.*\.spec\.ts/ },
     { name: 'browser', testMatch: /browser\/.*\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
+    { name: 'firefox', testMatch: /browser\/.*\.spec\.ts/, dependencies: ['browser'], use: { ...devices['Desktop Firefox'] } },
   ],
   webServer: [{
     command: 'bash stack.sh', url: page, reuseExistingServer: false, timeout: 300_000,

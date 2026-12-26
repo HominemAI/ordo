@@ -189,12 +189,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('clients/ordo-console-web/e2e/package-lock.json') }}
+          key: playwright-${{ runner.os }}-chromium-firefox-${{ hashFiles('clients/ordo-console-web/e2e/package-lock.json') }}
 
-      - name: Install Chromium
+      - name: Install Chromium and Firefox
         if: env.REACHED == 'true'
         working-directory: clients/ordo-console-web/e2e
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox
 
       # Playwright starts the stack (stack.sh) and stops it at the end.
       - name: Run the use cases

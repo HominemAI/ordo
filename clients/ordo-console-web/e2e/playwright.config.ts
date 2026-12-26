@@ -77,6 +77,10 @@ export default defineConfig({
     // `identity`: the console on the identity service (identity plan, step
     // 6), against its own stack (stack-identity.sh, the second web server).
     { name: 'identity', testMatch: /identity\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
+    // `firefox`: the sign-in flows (console.spec.ts) in Firefox, after every
+    // Chromium project. The virtual passkey is CDP WebAuthn, Chromium only, so
+    // the passkey steps cannot pass here as written.
+    { name: 'firefox', testMatch: /console\.spec\.ts/, dependencies: ['versions', 'identity'], use: { ...devices['Desktop Firefox'] } },
   ],
   webServer: [
     {

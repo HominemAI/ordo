@@ -65,6 +65,14 @@ export default defineConfig({
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
       },
     },
+    // The same browser flows in Firefox. Firefox has no flag to trust the
+    // fixture leaf, and the virtual passkey is CDP (Chromium only).
+    {
+      name: 'firefox',
+      testMatch: /browser\/.*\.spec\.ts/,
+      dependencies: ['browser'],
+      use: { ...devices['Desktop Firefox'] },
+    },
     // A call names the space at notes v2 (plan-federation-grants.md §8,
     // G11): the person's spaces listed, one picked, one refused. It makes
     // tenants at notes v2 and changes no program, so it runs before v3.
@@ -95,7 +103,7 @@ export default defineConfig({
     {
       name: 'v3',
       testMatch: /v3\/.*\.spec\.ts/,
-      dependencies: ['api', 'browser', 'spaces', 'service'],
+      dependencies: ['api', 'browser', 'firefox', 'spaces', 'service'],
       use: {
         ...devices['Desktop Chrome'],
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },

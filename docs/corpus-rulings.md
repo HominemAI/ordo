@@ -12527,3 +12527,22 @@ to be the most common. That is ask 14 on the same task.
     proposed raising a busy database to a log and asked for thoughts.
     Claude answered in conversation; nothing is built on that part until
     the owner decides.
+
+- **2026-12-25, `federation-service-calls-past-own-space`, ask 15
+  (board).** Asked whether a routine's row that is skipped because the
+  peer's tenant refused the call should be recorded durably, and not only
+  as a line in the node's log, the owner answered: *"yes, consider
+  compaction"*.
+  - Ruled: the skip is recorded durably. Claude's recommendation was the
+    table `$routineskips`, with the peer, the count and the reason.
+  - Claude's reading of "consider compaction", not the owner's words: a
+    refusal that repeats on every run must not add a row each time; repeats
+    fold into 1 entry with a count, as blocked calls do. The build states
+    how it bounds the table.
+
+- **2026-12-25, `backend-functions-started-by-a-schedule`, ask 1
+  (board).** Asked whether to build a function's `trigger` (schedule and
+  change, increment 5) and then inbound `webhook` (increment 6) now, the
+  owner answered: *"We will do this in parallel with fable."* Read as a go
+  to build, in sessions run in parallel. The design is
+  `docs/plan-backend-functions.md` sections 7 and 12.

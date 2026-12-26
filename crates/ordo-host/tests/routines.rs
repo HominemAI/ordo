@@ -1194,6 +1194,42 @@ async fn triggers_hold_position_through_a_pause() {
     stop(sup).await;
 }
 
+/// A `$routineskips` made before the peer and count columns is upgraded in
+/// place: its rows stay, with an empty peer and a count of 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_skip_table_gains_its_peer_and_count_columns() {
+    const DB: &str = "ordo_rt_routine_skips_upgrade";
+    let admin = Pg {
+        db: "postgres".into(),
+        ..Pg::default()
+    };
+    let _ = admin.exec(&format!("CREATE DATABASE {DB}"));
+    let pg = Pg {
+        db: DB.to_string(),
+        ..Pg::default()
+    };
+    pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .expect("clean");
+    pg.exec(
+        "CREATE TABLE \"$routineskips\" (\"space\" text NOT NULL, \"run_key\" text NOT NULL, \
+         \"routine\" text NOT NULL, \"reason\" text NOT NULL, \"at\" bigint NOT NULL, \
+         PRIMARY KEY (\"space\", \"run_key\")); \
+         INSERT INTO \"$routineskips\" VALUES ('spc_old', 'k1', 'r', 'paused', 7)",
+    )
+    .expect("the old table");
+    let pool = Pool::connect(pg_cfg(DB)).await.expect("pool");
+    ordo_host::routines::ensure_tables(&pool)
+        .await
+        .expect("upgrades");
+    ordo_host::routines::ensure_tables(&pool)
+        .await
+        .expect("twice");
+    let rows = ordo_host::routines::skips(&pool, "spc_old").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].peer.as_str(), rows[0].count), ("", 1));
+    assert_eq!(rows[0].reason, "paused");
+}
+
 /// §5: a clock routine's tick during a pause is skipped and written down,
 /// one `$routineskips` row per tick with the reason `paused`, and is not
 /// caught up on the resume. The first tick after the resume runs.

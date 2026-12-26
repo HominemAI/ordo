@@ -12547,3 +12547,65 @@ to be the most common. That is ask 14 on the same task.
   owner answered: *"We will do this in parallel with fable."* Read as a go
   to build, in sessions run in parallel. The design is
   `docs/plan-backend-functions.md` sections 7 and 12.
+
+- **2026-12-26, `board-change-a-retired-word-in`, ask 1 (board).** Asked
+  whether to add a board command that swaps a retired word in ruled asks
+  and keeps their answers closed, the owner answered: *"Yes"*.
+  - Built the same day: `board.py reword`. "consumer" became "grantee" in
+    2 built federation tasks, 36 mentions; no ask reopened.
+  - Claude's reasoning: a word swap is not a new question, so the answers
+    still fit. The ask named "consumer" only; "holder" was not changed.
+
+- **2026-12-26, `spec-does-a-routine-reading-a`, ask 1 (board).** First
+  asked whether the spec's "the language has no I/O" should be reworded
+  now that a routine reads a peer, the owner answered: *"Confirm the
+  reading of peer deployment here. There is ambiguity that could indicate
+  the a granter routine could read from a grantee deployment and that
+  should not be the case."* Confirmed in code
+  (`crates/ordo-schema/src/routine.rs`: a routine may name only a `peer`
+  block of its own file, and only a grantee has one). Asked again with the
+  direction stated, the owner answered: *"This should be an inherited
+  implication but if needed we can add the redundancy for now."*
+  - Ruled: a granter's routine never reads a grantee.
+  - Claude's reading: the reworded line may say so, as a redundancy; the
+    direction already follows from who holds a `peer` block. The wording
+    change is queued behind PR 231, which edits the same glossary
+    paragraph.
+
+- **2026-12-26, `cdk-catch-up`, ask 1 (board and conversation).** The plan
+  named the CDK builder for a backend function `fn(...)`, and the CDK
+  already used `fn` for the language's built-in expression functions
+  (`fn.month(...)`). Claude recommended `backendFunction`. The owner asked
+  what an expression function is, then in conversation proposed renaming
+  the built-ins' namespace so that `fn` is free, and weighed whether the
+  concept needs another word (system call, procedure). On the concept:
+  *"okay we'll keep function."* On the namespace he turned down `x` (*"x is
+  that standard var"*), found `expr` verbose, and asked about `xp`, `ex` and
+  `fx`. Asked "Shall I record `fx` and `fn` as your decision and have the
+  rename made in PR 233?", he answered: *"yes record it"*.
+  - Ruled: the concept stays "function" (backend function in prose).
+  - Ruled: in the CDK, the built-in expression functions are `fx`
+    (`fx.month(...)`), and a backend function is built with `fn(...)`, as
+    the CLI, the tables and the code path already say.
+  - Claude's reasoning for `fx`: a spreadsheet's formula bar is labelled fx
+    and lists its built-in functions; no habitual variable is named `fx`.
+    Its cost: FX also reads as foreign exchange beside the `money` type.
+  - This breaks CDK files that say `fn.month(...)`; they change to `fx`.
+
+- **2026-12-26, `firefox-in-every-browser-test`, asks 1 and 2 (board and
+  conversation).** Ask 2, whether the token benchmark suite stays on
+  Chromium alone: *"yes"*. Ask 1 recommended that Firefox sign in by
+  emailed code, since every Firefox test failed on the Chromium-only test
+  passkey. The owner asked on the board *"Why can we not add passkey
+  testing for chromium?"*, then in conversation: *"The whole point is to
+  make sure all functionality is consistent accross firefox and chromium.
+  Firefoxes passkey implementation is different than chromiums if I
+  understand correctly."* Told that Playwright 1.61 added a `credentials`
+  API said to work in Firefox, with the caveat that it may stand in for
+  the browser's own WebAuthn, he answered: *"update the board to try the
+  credentials API."*
+  - Ruled: passkey tests are to run in Firefox; try Playwright's
+    `credentials` API first. The emailed-code recommendation is withdrawn.
+  - Claude's earlier statement that Playwright has no test passkey for
+    Firefox was out of date. Nothing has been run yet; the spike reports
+    whether the API drives Firefox's real WebAuthn.

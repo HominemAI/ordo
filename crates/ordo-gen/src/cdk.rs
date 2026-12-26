@@ -645,6 +645,15 @@ fn types_block() -> String {
                 sc.wire,
                 ts::str_lit(ordo),
             ));
+        } else if ctor == "text" {
+            // `text(64)`: the bound rides beside the type, as the AST keeps it.
+            s.push_str(&format!(
+                "  /** `{ordo}` — {}. `t.text(64)` declares the bound, in characters. */\n  \
+                 {ctor}: (max?: number): TypeSpec =>\n    \
+                 new TypeSpec({{ k: 'scalar', ty: {{ name: {} }} }}, max),\n",
+                sc.wire,
+                ts::str_lit(ordo),
+            ));
         } else if ctor == "duration" {
             s.push_str(&format!(
                 "  /** `{ordo}(<unit>)` — the unit is part of the type; nothing converts between two. */\n  \

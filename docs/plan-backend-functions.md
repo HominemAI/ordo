@@ -215,6 +215,9 @@ function githubPush in repos {
 - **`limit`** sets limits within the deployment's ceilings.
 - `nopause` works as it does on ops and routines.
 - The CDK gets `fn(...)` with the same fields, synthesising the same text.
+  In the CDK it is `backendFunction(...)`, beside `secret(...)`, because
+  `fn` is the CDK's expression-function namespace. The name is before the
+  owner (`clients/ordo-cdk/README.md`).
 
 ### 4.2 The code
 

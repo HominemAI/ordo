@@ -342,8 +342,9 @@ export function cond(
  * type has a constructor, `t.decimal(places)` included since 27ak.
  */
 export const t = {
-  /** `text` — JSON string; longer than a declared `text(n)` is `bound_violation` */
-  text: (): TypeSpec => new TypeSpec({ k: 'scalar', ty: { name: 'text' } }),
+  /** `text` — JSON string; longer than a declared `text(n)` is `bound_violation`. `t.text(64)` declares the bound, in characters. */
+  text: (max?: number): TypeSpec =>
+    new TypeSpec({ k: 'scalar', ty: { name: 'text' } }, max),
   /** `int` — JSON integer */
   int: (): TypeSpec => new TypeSpec({ k: 'scalar', ty: { name: 'int' } }),
   /** `money(<places>)` — exact decimal string (`"-12.50"`) — never a float, never a number The places are the currency's: `t.money(2)` stores cents and is written `29.99`. Omitted, they are 0. */

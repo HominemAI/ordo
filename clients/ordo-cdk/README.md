@@ -139,9 +139,10 @@ wrote it thought of; a walk that matches every AST enum exhaustively cannot
 skip one silently. A node kind with no builder spelling either fails the
 build or is reported by name.
 
-**Score: 42 of 42 corpus programs round-trip, with no builder misses.** The
-corpus is both conformance fixtures (`market`, `wide`), an `external` fixture
-(`crates/ordo-gen/tests/fixtures/external.ordo`) and every fenced block of
+**Score: 46 of 46 corpus programs round-trip, with no builder misses.** The
+corpus is both conformance fixtures (`market`, `wide`), the `auth` block, the
+fixtures in `crates/ordo-gen/tests/fixtures` (`external`, `grant`,
+`function`) and every fenced block of
 `docs/syntax-examples.md` that `parse_program` accepts.
 
 **"Canonical".** The plan says `synth` emits canonical `.ordo` *via
@@ -310,6 +311,49 @@ const signIn = auth({
 });
 synth(domain('hal', '1.0.0'), signIn, ...rest);
 ```
+
+**Covered: backend functions and secrets** (`plan-backend-functions.md` §4.1
+and §5). `secret(name, hosts)` prints `secret name for host, …`.
+`secret(name)` with no hosts prints the bare `secret name`, a signing key that
+is sent nowhere. `backendFunction(name, options)` prints the `function`
+block. The builder is not called `fn`, because `fn` is the expression-function
+namespace. Its name is before the owner, and it is spelled in
+`src/core/function.ts` and `crates/ordo-gen/src/emit.rs` only.
+
+```ts
+const llmKey = secret('llmKey', ['api.anthropic.com', '*.example.com']);
+const suggestTitle = backendFunction('suggestTitle', {
+  in: 'notes',
+  call: { text: t.text(20000), file: t.blob() },
+  code: 'fn/suggest-title.js',
+  egress: ['api.anthropic.com', '*.example.com'],
+  secrets: [llmKey],
+  uses: [oneNote, 'retitleNote'],
+  limit: { wall: '30s', cpu: '2s', memory: '64 mb' },
+  nopause: true,
+});
+synth(domain('notes'), llmKey, notes, oneNote, suggestTitle);
+```
+
+- `call` takes parameters as an op does, and a `blob` too. An op still
+  refuses a `blob` parameter.
+- It answers `json` and is called by a signed-in member. Those are the only
+  forms built, so they are not options.
+- A host is an exact name, `*.example.com` (every name under it) or `*`. A
+  host with a hyphen prints in quotes. Both read back the same.
+- `wall` and `cpu` take `ms`, `s`, `m` or `h`. `memory` takes a number, a
+  space, then `kb`, `mb` or `gb`.
+- The refusals are the parser's and the schema's line checks, worded the
+  same: a URL, a port or a bad wildcard on a secret, a bad or repeated
+  `egress` host, a bad unit, a zero limit, a missing `call` or `code`.
+- What needs the whole program is left to `ordo check`: a secret that is not
+  declared, an op in `uses` that does not exist, a limit over the
+  deployment's ceiling.
+- `trigger` and `webhook` are not in the language yet, so they are not here.
+
+`t.text(64)` prints `text(64)`, on a field or a parameter. The bound is a
+positive whole number. On an external field the parser drops the bound, so
+`.column()` drops it too.
 
 ## Divergences from the demo page's sketch
 

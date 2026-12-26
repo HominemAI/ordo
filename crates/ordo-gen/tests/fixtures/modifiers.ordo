@@ -1,0 +1,36 @@
+# The small declarations and modifiers (`cdk-catch-up`, PR 2): the
+# `edition` line, the field `index`, the entity line `std sealed`, a
+# `filled` parameter, and the evolution marks `prev(...)` on a field (a
+# rename, a merge and a move) and `(prev: x)` on an entity.
+
+domain shop
+
+edition 2
+
+entity clients {
+  name: text
+  region: text index
+}
+
+entity customers (key: cust, prev: clients) {
+  fullName: text prev(name)
+  label: text prev(firstName, lastName)
+  shippingNote: text? prev(orders.note)
+  email: text sealed indexed
+  code: text unique index
+  std sealed
+}
+
+entity orders (prev: purchases) {
+  customer -> customers owned
+  placed: date index
+  total: int
+  seenAt: datetime?
+}
+
+op dueToday($today: date filled, $limit: int <= 50) =
+  orders(placed == $today)[id, total]
+  take $limit
+
+op seenBy($now: datetime filled) =
+  orders(seenAt <= $now)[id, placed]

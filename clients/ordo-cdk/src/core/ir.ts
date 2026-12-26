@@ -82,6 +82,8 @@ export interface FieldNode {
   readonly textMax?: number;
   readonly default: ExprNode | null;
   readonly unique: boolean;
+  /** `index` — a plain single-column index, the one-field form of `index (a, b)`. */
+  readonly index: boolean;
   readonly sealed: boolean;
   readonly indexed: boolean;
   /** `public` — this field may be served by a public op. */
@@ -139,6 +141,8 @@ export interface EntityNode {
   readonly uniqueKeys: readonly (readonly string[])[];
   readonly indexes: readonly (readonly string[])[];
   readonly checks: readonly CondNode[];
+  /** `std sealed`: the derived std ops include the sealed fields. */
+  readonly stdSealed: boolean;
 }
 
 /** The key column's base type on an external's `id` line. */
@@ -258,6 +262,8 @@ export interface ParamNode {
   readonly max: ExprNode | null;
   /** `$t: text(64)`: the length bound in characters. */
   readonly textMax?: number;
+  /** `$today: date filled`: the generated client fills it when the caller does not. */
+  readonly filled?: boolean;
   readonly default: ExprNode | null;
 }
 
@@ -289,6 +295,12 @@ export interface DomainNode {
   readonly kind: 'domain';
   readonly name: string;
   readonly version: string | null;
+}
+
+/** `edition 2`: the language edition the source is written in. Absent is edition 1. */
+export interface EditionNode {
+  readonly kind: 'edition';
+  readonly number: number;
 }
 
 /**
@@ -361,6 +373,12 @@ export interface RoutineNode {
    */
   readonly peerAt: readonly { readonly peer: string; readonly field: string }[];
   readonly statements: readonly WriteStmtNode[];
+  /**
+   * `notify admin "A reminder is due"`, between the trigger and `run`: after
+   * a run commits, the holders of `level` on each row it wrote get `text`
+   * by email. `null` is no line.
+   */
+  readonly notify: { readonly level: string; readonly text: string } | null;
 }
 
 /** `provider <name> preset <p>` or `kind <k>`, `[, label "…"]`. */
@@ -469,6 +487,7 @@ export interface FunctionNode {
 /** Anything `synth()` accepts, in written order. */
 export type Declaration =
   | DomainNode
+  | EditionNode
   | PeerNode
   | GrantNode
   | EntityNode

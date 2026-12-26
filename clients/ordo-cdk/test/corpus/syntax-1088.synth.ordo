@@ -1,0 +1,25 @@
+grant note_viewer {
+  std.notes.list
+  /add.*/
+  !addAdmin
+}
+
+grant billing as itself {
+  markPaid
+}
+
+entity notes {
+  title: text
+  owner -> members?
+  access read owner == $caller
+  access write owner == $caller
+}
+
+op addNote($title: text) =
+  set notes { title: $title, owner: $caller }
+
+op addAdmin($title: text) =
+  set notes { title: $title }
+
+op markPaid($title: text) =
+  set notes { title: $title }

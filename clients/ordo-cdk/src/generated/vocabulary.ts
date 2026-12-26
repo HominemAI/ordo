@@ -87,7 +87,7 @@ export const KEYWORDS: readonly Word[] = [
   { word: 'reproducible', tag: 'offered', note: '.reproducible' },
   { word: 'nopause', tag: 'offered', note: '.nopause' },
   { word: 'public', tag: 'offered', note: '.public' },
-  { word: 'filled', tag: 'out-of-scope', note: '`filled` parses on a parameter (`$today: date filled`) and the builder does not offer it yet' },
+  { word: 'filled', tag: 'offered', note: '.filled' },
   { word: 'cond', tag: 'offered', note: 'cond' },
 ] as const;
 

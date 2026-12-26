@@ -1,0 +1,32 @@
+# In the file of the granter.
+grant note_viewer {
+  std.notes.list
+  /add.*/                                    # every op whose name matches
+  !addAdmin                                  # but this one
+}
+
+# Calls with no person behind them.
+grant billing as itself {
+  markPaid
+}
+
+entity notes {
+  title: text
+  owner -> members?
+  access read owner == $caller
+  access write owner == $caller
+}
+
+op addNote($title: text) =
+  set notes { title: $title, owner: $caller }
+
+op addAdmin($title: text) =
+  set notes { title: $title }
+
+op markPaid($title: text) =
+  set notes { title: $title }
+# `note_viewer` is a local nickname. The deployment owner ties it to that
+# deployment's id at the identity service with
+# ORDO_GRANTEE_NOTE_VIEWER_CLIENT. Lines are read top to bottom and the last
+# that matches an op decides. The door refuses every op no grant opens, by
+# name. Nothing here opens a table: another deployment reads through ops.

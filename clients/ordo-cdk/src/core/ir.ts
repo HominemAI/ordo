@@ -78,6 +78,8 @@ export interface FieldNode {
   readonly name: string;
   readonly kind: FieldKindNode;
   readonly optional: boolean;
+  /** `text(64)`: the length bound in characters, beside the type as the AST keeps it. */
+  readonly textMax?: number;
   readonly default: ExprNode | null;
   readonly unique: boolean;
   readonly sealed: boolean;
@@ -254,6 +256,8 @@ export interface ParamNode {
   readonly name: string;
   readonly ty: ScalarType;
   readonly max: ExprNode | null;
+  /** `$t: text(64)`: the length bound in characters. */
+  readonly textMax?: number;
   readonly default: ExprNode | null;
 }
 
@@ -422,6 +426,46 @@ export interface GrantNode {
   readonly lines: readonly string[];
 }
 
+/**
+ * `secret llmKey for api.anthropic.com, *.example.com`: an app secret the
+ * deployment owner sets, and the hosts it may be sent to. No hosts is a
+ * signing key (`secret hookKey`), sent nowhere. Hosts are lowercased.
+ */
+export interface SecretNode {
+  readonly kind: 'secret';
+  readonly name: string;
+  readonly hosts: readonly string[];
+}
+
+/**
+ * `limit wall 30s, cpu 2s, memory 64 mb`, kept as written. `null` is a
+ * limit not written: the deployment's default.
+ */
+export interface FunctionLimitsNode {
+  readonly wall: string | null;
+  readonly cpu: string | null;
+  readonly memory: string | null;
+}
+
+/**
+ * `function name [in domain] { call(...) -> json  code "fn/x.js" … }`
+ * (`plan-backend-functions.md` §4.1). It answers `json` and is called by a
+ * member, the only forms built.
+ */
+export interface FunctionNode {
+  readonly kind: 'function';
+  readonly name: string;
+  readonly domain: string | null;
+  readonly params: readonly ParamNode[];
+  readonly code: string;
+  /** Exact hosts, `*.example.com` or `*`, lowercased. */
+  readonly egress: readonly string[];
+  readonly secrets: readonly string[];
+  readonly uses: readonly string[];
+  readonly limits: FunctionLimitsNode;
+  readonly nopause: boolean;
+}
+
 /** Anything `synth()` accepts, in written order. */
 export type Declaration =
   | DomainNode
@@ -432,4 +476,6 @@ export type Declaration =
   | OpNode
   | RoutineNode
   | ReleaseNode
-  | AuthNode;
+  | AuthNode
+  | SecretNode
+  | FunctionNode;

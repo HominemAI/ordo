@@ -60,6 +60,7 @@ const SYNTAX: &str = include_str!("../../../docs/syntax-examples.md");
 const MARKET: &str = include_str!("../../../crates/ordo-conformance/fixtures/market.ordo");
 const EXTERNAL: &str = include_str!("fixtures/external.ordo");
 const GRANT: &str = include_str!("fixtures/grant.ordo");
+const FUNCTION: &str = include_str!("fixtures/function.ordo");
 const WIDE: &str = include_str!("../../../crates/ordo-conformance/fixtures/wide.ordo");
 
 /// The `auth` block, every clause written
@@ -202,6 +203,12 @@ fn candidates() -> Vec<Candidate> {
             name: "fixture-grant".into(),
             source: GRANT.to_string(),
         },
+        // And backend functions, both `secret` forms and `text(n)`
+        // (`plan-backend-functions.md` §4.1, §5).
+        Candidate {
+            name: "fixture-function".into(),
+            source: FUNCTION.to_string(),
+        },
     ];
     for (line, text) in blocks(SYNTAX) {
         let head = lead_word(&text);
@@ -236,12 +243,22 @@ fn candidates() -> Vec<Candidate> {
 /// shape and there are twenty AST types that carry one; a rewrite would be
 /// twenty visitors that could each forget a field, and forgetting one would
 /// make the test *pass* more often.
+/// The field names that hold a `Span`.
+const SPAN_KEYS: &[&str] = &["span", "trigger_span", "call_span", "code_span"];
+
 fn strip_spans(program: &Program) -> String {
     let text = format!("{program:#?}");
     let mut out = String::new();
     let mut skip_until: Option<usize> = None;
+    let mut skip_until_paren: Option<usize> = None;
     for line in text.lines() {
         let indent = line.len() - line.trim_start().len();
+        if let Some(depth) = skip_until_paren {
+            if indent == depth && line.trim_start().starts_with(')') {
+                skip_until_paren = None;
+            }
+            continue;
+        }
         if let Some(depth) = skip_until {
             // The block closes at the same indentation it opened at.
             if indent == depth && line.trim_start().starts_with('}') {
@@ -250,13 +267,27 @@ fn strip_spans(program: &Program) -> String {
             continue;
         }
         let t = line.trim_start();
-        // `trigger_span` is a span too (a routine's trigger clause).
-        if t.starts_with("span: Span {") || t.starts_with("trigger_span: Span {") {
+        // `trigger_span` is a span too (a routine's trigger clause), and so
+        // are a function's `call_span` and `code_span`.
+        if SPAN_KEYS
+            .iter()
+            .any(|k| t.starts_with(&format!("{k}: Span {{")))
+        {
             skip_until = Some(indent);
             continue;
         }
         // The one-line form, for a `Span` printed inline.
-        if t.starts_with("span: Span(") || t.starts_with("trigger_span: Span(") {
+        if SPAN_KEYS
+            .iter()
+            .any(|k| t.starts_with(&format!("{k}: Span(")))
+        {
+            continue;
+        }
+        // An optional span (a function's `limit` clause): `Some(` opens a
+        // block that closes with `)` at the same indentation. `None` stays,
+        // so a clause written on one side only still shows.
+        if t.starts_with("span: Some(") {
+            skip_until_paren = Some(indent);
             continue;
         }
         out.push_str(line);

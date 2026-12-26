@@ -32,10 +32,10 @@
 use std::collections::BTreeMap;
 
 use ordo_syntax::decl::{
-    AggDecl, CheckDecl, EntityDecl, ExternalDecl, FieldDecl, FieldKind, GuardAtom, GuardClause,
-    GuardExpr, LetDecl, MatchKind, OpBody, OpDecl, ParamDecl, Pipeline, ProjItem, ReassignTarget,
-    ReleaseDecl, ReleaseEffect, ReleaseMode, RoutineDecl, RoutineTrigger, ScalarTy, Source,
-    SourceArg, Step, TakeCount, WriteStmt,
+    AggDecl, CheckDecl, EntityDecl, ExternalDecl, FieldDecl, FieldKind, FunctionDecl, GuardAtom,
+    GuardClause, GuardExpr, LetDecl, MatchKind, OpBody, OpDecl, ParamDecl, Pipeline, ProjItem,
+    ReassignTarget, ReleaseDecl, ReleaseEffect, ReleaseMode, RoutineDecl, RoutineTrigger, ScalarTy,
+    Source, SourceArg, Step, TakeCount, WriteStmt,
 };
 use ordo_syntax::{AggShape, CondArm, Condition, Expr, Program};
 use ordo_syntax::{AGGREGATE_SHAPES, ALLOCATE_MODES};
@@ -50,6 +50,7 @@ const IMPORTABLE: &[&str] = &[
     "agg",
     "and",
     "as_",
+    FUNCTION_BUILDER,
     "bare",
     "cond",
     "daily",
@@ -69,7 +70,7 @@ const IMPORTABLE: &[&str] = &[
     "grant",
     "grantProvider",
     "f",
-    "fn",
+    "fx",
     "g",
     "key",
     "lit",
@@ -84,6 +85,7 @@ const IMPORTABLE: &[&str] = &[
     "rel",
     "release",
     "routine",
+    "secret",
     "src",
     "star",
     "synth",
@@ -91,20 +93,17 @@ const IMPORTABLE: &[&str] = &[
     "when",
 ];
 
+/// The CDK's builder for a `function` block, `fn(...)` (owner, 2026-12-26).
+/// The expression functions are the `fx` namespace. This and
+/// `clients/ordo-cdk/src/core/function.ts` are the places that spell it.
+const FUNCTION_BUILDER: &str = "fn";
+
 /// Emit a TypeScript module that rebuilds `program` through the builder.
 ///
 /// `import_from` is the module specifier the fixture imports the package
 /// under — a relative path inside the package's own tests, the package name
 /// outside it.
 pub fn emit_program(program: &Program, import_from: &str) -> Result<String, String> {
-    // The CDK has no `secret` builder yet (`plan-backend-functions.md` §12,
-    // increment 9). Refused, so a round trip never drops a binding.
-    if let Some(s) = program.secrets.first() {
-        return Err(format!(
-            "`secret {}` has no CDK form yet; keep secret declarations in the .ordo text",
-            s.name.name
-        ));
-    }
     let mut e = Emitter::default();
     let mut body = String::new();
     let mut synth_args: Vec<String> = Vec::new();
@@ -113,6 +112,8 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
     let needs_peer = !program.peers.is_empty();
     let needs_grant = program.grants.iter().any(|g| !g.provider);
     let needs_grant_provider = program.grants.iter().any(|g| g.provider);
+    let needs_secret = !program.secrets.is_empty();
+    let needs_function = !program.functions.is_empty();
 
     if let Some(d) = &program.domain {
         synth_args.push(match &d.version {
@@ -184,6 +185,21 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
     if let Some(r) = &program.release {
         synth_args.push(e.release(r)?);
     }
+    // `secret name for host, …`, or the bare signing key `secret name`.
+    for sd in &program.secrets {
+        let name = ts::str_lit(&sd.name.name);
+        synth_args.push(if sd.hosts.is_empty() {
+            format!("secret({name})")
+        } else {
+            let hosts: Vec<String> = sd.hosts.iter().map(|h| ts::str_lit(h)).collect();
+            format!("secret({name}, [{}])", hosts.join(", "))
+        });
+    }
+    for f in &program.functions {
+        let bind = e.bind(&f.name.name);
+        body.push_str(&format!("const {bind} = {};\n\n", e.function(f)?));
+        synth_args.push(bind);
+    }
 
     let used: Vec<&str> = IMPORTABLE
         .iter()
@@ -192,7 +208,8 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
             // `key`, `external` and `peer` are also option and field words, so a
             // whole-word mention would import them for nothing, and the
             // package compiles under `noUnusedLocals`. Their uses are calls.
-            let mentioned = mentions(&body, n) || synth_args.iter().any(|a| mentions(a, n));
+            let mentioned = mentions(&code_only(&body), n)
+                || synth_args.iter().any(|a| mentions(&code_only(a), n));
             if *n == "key" {
                 needs_key
             } else if *n == "external" {
@@ -203,6 +220,10 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
                 needs_grant
             } else if *n == "grantProvider" {
                 needs_grant_provider
+            } else if *n == "secret" {
+                needs_secret
+            } else if *n == FUNCTION_BUILDER {
+                needs_function
             } else {
                 mentioned
             }
@@ -227,6 +248,38 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
             .collect::<Vec<_>>()
             .join("\n"),
     ))
+}
+
+/// A `wall` or `cpu` limit in the largest unit that holds it exactly, so
+/// `30s` comes back as `30s` and `1500ms` as `1500ms`.
+fn limit_duration(ms: u64) -> String {
+    if ms > 0 && ms.is_multiple_of(3_600_000) {
+        format!("{}h", ms / 3_600_000)
+    } else if ms > 0 && ms.is_multiple_of(60_000) {
+        format!("{}m", ms / 60_000)
+    } else if ms > 0 && ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+/// A `memory` limit as `<n> kb|mb|gb`, the largest unit that holds it.
+fn limit_size(function: &str, bytes: u64) -> Result<String, String> {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    Ok(if bytes.is_multiple_of(GB) {
+        format!("{} gb", bytes / GB)
+    } else if bytes.is_multiple_of(MB) {
+        format!("{} mb", bytes / MB)
+    } else if bytes.is_multiple_of(KB) {
+        format!("{} kb", bytes / KB)
+    } else {
+        return Err(format!(
+            "function `{function}`: a memory limit of {bytes} bytes is not a whole number of kb"
+        ));
+    })
 }
 
 /// `auth({ … })`: one key per clause written, in `AUTH_CLAUSES` order.
@@ -332,6 +385,36 @@ fn auth_call(a: &ordo_syntax::AuthDecl) -> String {
 }
 
 /// Whole-word mention, so `not` does not match inside `notes`.
+/// `src` with the inside of every `'…'` literal blanked, so a word in a
+/// string (`code: 'fn/x.js'`) is never read as a use of an import.
+fn code_only(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for c in src.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+                out.push(' ');
+            } else if c == '\\' {
+                escaped = true;
+                out.push(' ');
+            } else if c == '\'' {
+                in_str = false;
+                out.push(c);
+            } else {
+                out.push(' ');
+            }
+        } else {
+            if c == '\'' {
+                in_str = true;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn mentions(hay: &str, needle: &str) -> bool {
     let bytes = hay.as_bytes();
     let n = needle.as_bytes();
@@ -509,7 +592,7 @@ impl Emitter {
             // entity being declared, so a binding would be a use-before-init
             // in half the schemas that have one.
             FieldKind::Ref { target, .. } => format!("t.ref({})", ts::str_lit(&target.name)),
-            FieldKind::Scalar(ty) => self.scalar_ctor(*ty)?,
+            FieldKind::Scalar(ty) => self.typed(*ty, f.text_max)?,
         };
         if f.optional {
             s.push_str(".optional()");
@@ -550,6 +633,95 @@ impl Emitter {
             s.push_str(&format!(".default({})", self.expr(d)?));
         }
         Ok(format!("{}: {s}", ts::key(&f.name.name)))
+    }
+
+    /// [`Self::scalar_ctor`], with a `text(64)` bound as `t.text(64)`.
+    fn typed(&self, ty: ScalarTy, text_max: Option<u32>) -> Result<String, String> {
+        match (ty, text_max) {
+            (_, None) => self.scalar_ctor(ty),
+            (ScalarTy::Text, Some(n)) => Ok(format!("t.text({n})")),
+            (other, Some(_)) => Err(format!(
+                "a length bound on `{}`: only `text` takes one",
+                other.as_str()
+            )),
+        }
+    }
+
+    /// `fn('name', { … })`: one key per clause written, in the
+    /// parser's clause order. It answers `json` and is called `by member`,
+    /// the only forms the CDK builds; any other is refused by name.
+    fn function(&mut self, f: &FunctionDecl) -> Result<String, String> {
+        let name = &f.name.name;
+        if f.returns.name != "json" {
+            return Err(format!(
+                "function `{name}` answers `{}`; the CDK builds `-> json`",
+                f.returns.name
+            ));
+        }
+        if f.by.name != "member" {
+            return Err(format!(
+                "function `{name}` is `by {}`; the CDK builds `by member`",
+                f.by.name
+            ));
+        }
+        // No `p.` namespace is in scope: a default naming a parameter is
+        // spelled `param('x')`.
+        self.declared.clear();
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(d) = &f.domain {
+            keys.push(format!("in: {}", ts::str_lit(&d.name)));
+        }
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| self.param(p))
+            .collect::<Result<_, _>>()?;
+        keys.push(if params.is_empty() {
+            "call: {}".to_string()
+        } else {
+            format!("call: {{ {} }}", params.join(", "))
+        });
+        keys.push(format!("code: {}", ts::str_lit(&f.code)));
+        let list = |items: Vec<&str>| {
+            items
+                .iter()
+                .map(|i| ts::str_lit(i))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !f.egress.is_empty() {
+            let hosts = f.egress.iter().map(|h| h.name.as_str()).collect();
+            keys.push(format!("egress: [{}]", list(hosts)));
+        }
+        if !f.secrets.is_empty() {
+            let names = f.secrets.iter().map(|s| s.name.as_str()).collect();
+            keys.push(format!("secrets: [{}]", list(names)));
+        }
+        if !f.uses.is_empty() {
+            let names = f.uses.iter().map(|s| s.name.as_str()).collect();
+            keys.push(format!("uses: [{}]", list(names)));
+        }
+        let mut limits: Vec<String> = Vec::new();
+        if let Some(ms) = f.limits.wall_ms {
+            limits.push(format!("wall: {}", ts::str_lit(&limit_duration(ms))));
+        }
+        if let Some(ms) = f.limits.cpu_ms {
+            limits.push(format!("cpu: {}", ts::str_lit(&limit_duration(ms))));
+        }
+        if let Some(b) = f.limits.memory_bytes {
+            limits.push(format!("memory: {}", ts::str_lit(&limit_size(name, b)?)));
+        }
+        if !limits.is_empty() {
+            keys.push(format!("limit: {{ {} }}", limits.join(", ")));
+        }
+        if f.nopause {
+            keys.push("nopause: true".to_string());
+        }
+        Ok(format!(
+            "{FUNCTION_BUILDER}({}, {{\n  {},\n}})",
+            ts::str_lit(name),
+            keys.join(",\n  ")
+        ))
     }
 
     /// `t.text()`, `t.duration('ms')` — and a loud refusal for the one type
@@ -882,7 +1054,7 @@ impl Emitter {
     }
 
     fn param(&self, p: &ParamDecl) -> Result<String, String> {
-        let mut s = self.scalar_ctor(p.ty)?;
+        let mut s = self.typed(p.ty, p.text_max)?;
         if let Some(m) = &p.max {
             s.push_str(&format!(".max({})", self.expr(m)?));
         }
@@ -1273,7 +1445,7 @@ impl Emitter {
                 return Err(format!("unknown allocation mode `{mode}`"));
             }
             return Ok(format!(
-                "fn.allocate({}, {}, {})",
+                "fx.allocate({}, {}, {})",
                 self.expr(&args[0])?,
                 self.expr(&args[1])?,
                 ts::str_lit(&mode)
@@ -1283,7 +1455,7 @@ impl Emitter {
             .iter()
             .map(|x| self.expr(x))
             .collect::<Result<_, String>>()?;
-        Ok(format!("fn{}({})", ts::access(name), a.join(", ")))
+        Ok(format!("fx{}({})", ts::access(name), a.join(", ")))
     }
 }
 
@@ -1334,7 +1506,7 @@ mod tests {
         assert!(mentions("not(f.x)", "not"));
         assert!(!mentions("f.notes", "not"));
         assert!(mentions("a, f, b", "f"));
-        assert!(!mentions("fn.year(x)", "f"));
+        assert!(!mentions("fx.year(x)", "f"));
     }
 
     #[test]

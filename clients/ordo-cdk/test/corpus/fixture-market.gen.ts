@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, and, asc, bare, dateLit, desc, domain, entity, f, fn, g, lit, named, nul, op, param, src, synth, t } from '../../src/index.js';
+import { agg, and, asc, bare, dateLit, desc, domain, entity, f, fx, g, lit, named, nul, op, param, src, synth, t } from '../../src/index.js';
 
 const vendors = entity('vendors', {
   name: t.text(),
@@ -150,7 +150,7 @@ const spendByCustomer = op('spendByCustomer', { from: t.date() }, (b, p) =>
 const monthlyRevenue = op('monthlyRevenue', { from: t.date() }, (b, p) =>
   b
     .source(src('doneOrders').args(named('from', p.from)).pick('placed', 'total'))
-    .group([fn.month(f.placed)], { revenue: agg.sum(f.total) }))
+    .group([fx.month(f.placed)], { revenue: agg.sum(f.total) }))
   .unbounded();
 
 const productRevenue = op('productRevenue', {}, (b) =>

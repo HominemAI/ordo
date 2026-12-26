@@ -342,8 +342,9 @@ export function cond(
  * type has a constructor, `t.decimal(places)` included since 27ak.
  */
 export const t = {
-  /** `text` — JSON string; longer than a declared `text(n)` is `bound_violation` */
-  text: (): TypeSpec => new TypeSpec({ k: 'scalar', ty: { name: 'text' } }),
+  /** `text` — JSON string; longer than a declared `text(n)` is `bound_violation`. `t.text(64)` declares the bound, in characters. */
+  text: (max?: number): TypeSpec =>
+    new TypeSpec({ k: 'scalar', ty: { name: 'text' } }, max),
   /** `int` — JSON integer */
   int: (): TypeSpec => new TypeSpec({ k: 'scalar', ty: { name: 'int' } }),
   /** `money(<places>)` — exact decimal string (`"-12.50"`) — never a float, never a number The places are the currency's: `t.money(2)` stores cents and is written `29.99`. Omitted, they are 0. */
@@ -374,11 +375,11 @@ export const t = {
 } as const;
 
 /**
- * `fn` — the closed expression-function set, at the arities the parser 
+ * `fx` — the closed expression-function set, at the arities the parser 
  * checks. An unknown function is not a run-time error here; it is a 
  * name that does not exist.
  */
-export const fn = {
+export const fx = {
   /** `year(…)` — 1..1 argument(s). */
   year: (a0: Value): Value => new Val({ k: 'call', name: 'year', args: [a0.node] }),
   /** `month(…)` — 1..1 argument(s). */

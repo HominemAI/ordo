@@ -244,6 +244,13 @@ jobs:
         working-directory: examples/note-viewer/e2e
         run: npx playwright test
 
+      - name: Run the browser flows in Firefox, on a fresh stack
+        if: ${{ !cancelled() && env.REACHED == 'true' }}
+        working-directory: examples/note-viewer/e2e
+        env:
+          E2E_BROWSER: firefox
+        run: npx playwright test
+
       - name: Report example coverage
         if: ${{ always() && inputs.coverage && env.BASH_ENV != '' }}
         run: bash scripts/e2e-coverage.sh report federation

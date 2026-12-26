@@ -202,6 +202,13 @@ jobs:
         working-directory: clients/ordo-console-web/e2e
         run: npx playwright test
 
+      - name: Run the sign-in flows in Firefox, on a fresh stack
+        if: ${{ !cancelled() && env.REACHED == 'true' }}
+        working-directory: clients/ordo-console-web/e2e
+        env:
+          E2E_BROWSER: firefox
+        run: npx playwright test
+
       # Postgres's view after a failed run, beside the door's log in the
       # report (store-pool-held-blocks-signin). The stack also writes one as
       # it stops, while the door still runs (.stack/pg-at-stop.log).

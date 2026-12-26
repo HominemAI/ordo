@@ -216,7 +216,7 @@ impl Reader {
 
     /// One run of `routine` in `space`, as the supervisor's worker makes
     /// it, for the rows `ids` a change wrote.
-    async fn run(&self, routine: &str, space: &str, ids: &[&str]) -> Result<(), String> {
+    async fn run(&self, routine: &str, space: &str, ids: &[&str]) -> Result<(), ordo_fault::Fail> {
         let active = self.runner.spaces.deployment().current().version.clone();
         let schema = &self.fixture.schema;
         let r = schema
@@ -674,9 +674,51 @@ async fn a_granter_that_is_down_still_fails_the_run() {
     let why = reader
         .run("nameAccounts", X, &[])
         .await
-        .expect_err("a granter that is down fails the run");
+        .expect_err("a granter that is down fails the run")
+        .to_string();
     assert!(why.contains("peer_unavailable"), "{why}");
     assert_eq!(reader.accounts(X), ["acc_a=-"]);
+}
+
+/// **A full pool under a run is busy** (AGENTS.md rule 9): a run whose
+/// routine the tenant's version does not declare is recorded as skipped,
+/// and when that record finds the pool full the run fails with its store's
+/// class kept, busy, so the worker tries it again and logs it as busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_under_a_run_is_busy() {
+    let ids = Ids::start("r_busy").await;
+    ada_at_the_grantee(&ids, 88).await;
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        format!("http://{}", l.local_addr().expect("its address"))
+    };
+    let reader = Reader::start_at("busy", &ids, &closed).await;
+    let full = Pool::connect(PoolConfig {
+        db: reader.pg.db.clone(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_millis(200),
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("a pool");
+    let held = full.begin().await.expect("the one connection");
+    let active = reader.runner.spaces.deployment().current().version.clone();
+    let run = Run {
+        space: ordo_commandlog::SpaceId(X.into()),
+        run_key: "run_undeclared".into(),
+        listener: format!("undeclared@{active}"),
+        attempts: 0,
+        batch: "cg_test".into(),
+        ids: Vec::new(),
+        events: Vec::new(),
+    };
+    let e = reader
+        .runner
+        .run(&run, &full, &active, &*reader.now)
+        .await
+        .expect_err("no connection to record the skip on");
+    assert_eq!(e.store_class(), Some(ordo_fault::FaultClass::Busy), "{e}");
+    drop(held);
 }
 
 /// The granter's program with the list granted for people only: a call as
@@ -717,7 +759,8 @@ async fn a_refusal_of_the_whole_call_still_fails_the_run() {
     let why = reader
         .run("nameAccounts", X, &[])
         .await
-        .expect_err("the grant does not cover the call as itself");
+        .expect_err("the grant does not cover the call as itself")
+        .to_string();
     assert!(why.contains("peer_refused"), "{why}");
     assert!(why.contains("access_denied"), "{why}");
     assert!(!why.contains("tenant_not_let_in"), "{why}");

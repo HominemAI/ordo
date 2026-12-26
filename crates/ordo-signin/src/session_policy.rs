@@ -923,8 +923,8 @@ impl SessionPolicies {
         }
     }
 
-    /// Drop sessions past their ceiling.
-    pub async fn sweep(&self, now: u64) -> Result<(), String> {
+    /// Drop sessions past their ceiling. A store that failed keeps its class.
+    pub async fn sweep(&self, now: u64) -> Result<(), ordo_fault::StoreFault> {
         match &self.backing {
             Backing::Memory(m) => {
                 m.lock()
@@ -939,7 +939,7 @@ impl SessionPolicies {
                 ))
                 .await
                 .map(|_| ())
-                .map_err(|e| e.to_string()),
+                .map_err(ordo_exec::store_fault),
         }
     }
 

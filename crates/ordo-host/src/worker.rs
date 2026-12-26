@@ -200,6 +200,13 @@ impl Cancel {
 /// `Run::context(at)` already builds the `$trigger` a body would receive
 /// and `triggers::reachable` already resolves `$trigger.ids` into the row
 /// bound R-G20 requires. The handler is the one thing missing.
+///
+/// A run that failed answers why as a [`ordo_fault::Fail`]: refused in
+/// words, or its store's fault with the class kept (AGENTS.md rule 9).
 pub trait RunHandler: Send + Sync + 'static {
-    fn handle<'a>(&'a self, run: &'a Run, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), String>>;
+    fn handle<'a>(
+        &'a self,
+        run: &'a Run,
+        ctx: &'a WorkerCtx,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>>;
 }

@@ -266,22 +266,19 @@ impl PeerDoor {
     }
 
     /// Read the serving version and, when it changed, its grants. A failed
-    /// read keeps what is held and says so.
-    async fn refresh_grants(&self) -> Result<(), String> {
+    /// read keeps what is held and says so, its store's class kept.
+    async fn refresh_grants(&self) -> Result<(), ordo_fault::StoreFault> {
         let Some(pool) = &self.pool else {
             return Ok(());
         };
-        let active = crate::versions::Versions::on(pool)
-            .active_version()
-            .await
-            .map_err(|e| e.to_string())?;
+        let active = crate::versions::Versions::on(pool).active_version().await?;
         if self.grants.read().expect("peer grants").0 == active {
             return Ok(());
         }
         let grants = match &active {
             Some(v) => grantee_grants::stored(pool, v)
                 .await
-                .map_err(|e| e.to_string())?,
+                .map_err(ordo_exec::store_fault)?,
             None => Vec::new(),
         };
         self.hold(active, grants);
@@ -344,7 +341,10 @@ impl PeerDoor {
     pub async fn admit(&self, token: &str, op: Option<&str>) -> ordo_api::TokenGate {
         let now = (self.now)();
         if let Err(e) = self.refresh_grants().await {
-            eprintln!("peer door: the serving grants could not be read: {e}");
+            eprintln!(
+                "peer door: the serving grants could not be read ({}): {e}",
+                e.class()
+            );
             return ordo_api::TokenGate::Busy;
         }
         match self.remembered(token, now) {
@@ -620,7 +620,7 @@ impl PeerDoor {
     pub async fn grants_for(
         &self,
         grantee: &str,
-    ) -> Result<(Option<String>, Vec<Expanded>), String> {
+    ) -> Result<(Option<String>, Vec<Expanded>), ordo_fault::StoreFault> {
         self.refresh_grants().await?;
         let version = self.grants.read().expect("peer grants").0.clone();
         Ok((version, self.grants_of(grantee, true)))

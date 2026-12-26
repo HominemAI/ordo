@@ -217,12 +217,18 @@ impl Worker for TriggersRunner {
                         // A failing body is the run's failure, not this
                         // worker's: it is retried on the backoff and
                         // dead-lettered after MAX_ATTEMPTS. The reason is
-                        // logged so an operator sees it before the dead
-                        // letter does.
+                        // logged so the deployment owner sees it before the
+                        // dead letter does, with its store's class when the
+                        // store is what failed.
+                        let class = why
+                            .store_class()
+                            .map(|c| format!(", store {c}"))
+                            .unwrap_or_default();
                         eprintln!(
-                            "worker triggers.runner: run {} in {} failed (attempt {}): {why}",
+                            "worker triggers.runner: run {} in {} failed (attempt {}{class}): {why}",
                             run.run_key, run.space.0, run.attempts
                         );
+                        let why = why.to_string();
                         let what = triggers::fail_run(&tx, run, &why, ctx.now()).await?;
                         if matches!(what, triggers::Failed::DeadLettered) {
                             ctx.metrics.incr(
@@ -1509,7 +1515,12 @@ impl Worker for TenantOriginsRefresh {
     }
     fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let n = self.origins.load().await.map_err(WorkerError)?;
+            let n = self.origins.load().await.map_err(|e| {
+                WorkerError(format!(
+                    "the tenants' origins could not be read (store {}): {e}",
+                    e.class()
+                ))
+            })?;
             Ok(Progress {
                 units: n as u64,
                 more: false,
@@ -1788,7 +1799,10 @@ impl Worker for SessionsRefresh {
                     .sweep(crate::runtime::now_secs())
                     .await
                     .map_err(|e| {
-                        WorkerError(format!("ended sessions could not be dropped: {e}"))
+                        WorkerError(format!(
+                            "ended sessions could not be dropped (store {}): {e}",
+                            e.class()
+                        ))
                     })?;
             }
             Ok(Progress {

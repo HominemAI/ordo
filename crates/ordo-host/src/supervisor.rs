@@ -936,7 +936,11 @@ async fn worker_loop(
                 }
                 Ok(true) => {}
                 Err(e) => {
-                    fail(&ctx, &status, name, "error", &e, &cancel, tick).await;
+                    let what = format!(
+                        "the schedule could not be claimed (store {}): {e}",
+                        e.class()
+                    );
+                    fail(&ctx, &status, name, "error", &what, &cancel, tick).await;
                     continue;
                 }
             }
@@ -1015,13 +1019,19 @@ fn resolve_tick(cadence: Cadence, override_ms: Option<Duration>) -> Duration {
     }
 }
 
-async fn claim(ctx: &WorkerCtx, name: &str, period: Duration) -> Result<bool, String> {
-    let tx = ctx.pool.begin().await.map_err(|e| e.to_string())?;
+/// Claim `name`'s schedule when it is due. A store that failed keeps its
+/// class, so the log says whether it was busy.
+async fn claim(
+    ctx: &WorkerCtx,
+    name: &str,
+    period: Duration,
+) -> Result<bool, ordo_fault::StoreFault> {
+    let tx = ctx.pool.begin().await.map_err(ordo_exec::store_fault)?;
     let due = tx
         .claim_schedule(name, ctx.now() as i64, period.as_secs() as i64)
         .await
-        .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+        .map_err(ordo_exec::store_fault)?;
+    tx.commit().await.map_err(ordo_exec::store_fault)?;
     Ok(due)
 }
 

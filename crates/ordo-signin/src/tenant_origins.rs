@@ -130,13 +130,14 @@ impl TenantOriginMap {
 
     /// Re-read every list. A list stored when the setting was higher keeps
     /// only as many origins as the setting allows now, so lowering it takes
-    /// effect without anyone editing a tenant.
-    pub async fn load(&self) -> Result<usize, String> {
+    /// effect without anyone editing a tenant. A store that failed keeps
+    /// its class.
+    pub async fn load(&self) -> Result<usize, ordo_fault::StoreFault> {
         let rows = self
             .pool
             .rows(r#"SELECT "space", "origins" FROM "$spaceorigins" WHERE "origins" <> ''"#)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ordo_exec::store_fault)?;
         let mut next = HashMap::new();
         for row in rows {
             let (Some(space), Some(text)) = (

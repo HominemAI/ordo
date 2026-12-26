@@ -2080,3 +2080,4 @@
 {"seq": 2082, "item": "board-change-a-retired-word-in", "ask": 1, "at": "2026-12-26T12:21:12Z", "status": "open", "text": "Yes", "source": "page", "read": true}
 {"seq": 2083, "item": "board-change-a-retired-word-in", "ask": 0, "at": "2026-12-26T12:21:15Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2084, "item": "spec-does-a-routine-reading-a", "ask": 1, "at": "2026-12-26T12:22:20Z", "status": "open", "text": "Confirm the reading of peer deployment here. There is ambiguity that could indicate the a granter routine could read from a grantee deployment and that should not be the case.", "source": "page", "read": true}
+{"seq": 2085, "item": "board-change-a-retired-word-in", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "Yes", "source": "record", "read": true}

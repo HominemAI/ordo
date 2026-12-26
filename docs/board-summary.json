@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26. 3 streams started: [[cdk-catch-up]] (gap list first), [[firefox-in-every-browser-test]], and ask 15 of [[federation-service-calls-past-own-space]] with 2 owed tests and a glossary fix. [[backend-functions-started-by-a-schedule]] starts when the ask 15 pull request is open. 2 new asks for you: [[spec-does-a-routine-reading-a]] and [[board-change-a-retired-word-in]]. [[workers-a-busy-database-counts-toward]] still waits on you.",
+ "text": "2026-12-26. Running: [[cdk-catch-up]] pull request 1 of 3 (the gap list is on the task: 13 gaps), [[firefox-in-every-browser-test]], and ask 15 of [[federation-service-calls-past-own-space]]. [[backend-functions-started-by-a-schedule]] starts when the ask 15 pull request is open. Built: [[board-change-a-retired-word-in]]. 2 asks for you: the CDK builder's name, and [[spec-does-a-routine-reading-a]], put again with the direction stated.",
  "tiles": [
   [
    "4,060",
@@ -56,7 +56,11 @@
  "look": [
   {
    "id": "cdk-catch-up",
-   "why": "gap list running"
+   "why": "1 ask: the builder's name"
+  },
+  {
+   "id": "spec-does-a-routine-reading-a",
+   "why": "1 ask, put again"
   },
   {
    "id": "firefox-in-every-browser-test",
@@ -69,14 +73,6 @@
   {
    "id": "backend-functions-started-by-a-schedule",
    "why": "queued behind ask 15"
-  },
-  {
-   "id": "spec-does-a-routine-reading-a",
-   "why": "1 ask"
-  },
-  {
-   "id": "board-change-a-retired-word-in",
-   "why": "1 ask"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

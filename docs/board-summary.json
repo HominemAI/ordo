@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26. 2 pull requests are green and wait on your go: PR 231 (ask 15 of [[federation-service-calls-past-own-space]]) and PR 233 ([[cdk-catch-up]], functions and secrets in the CDK; its builder name is still open). Notes e2e is broken on bleeding in 4 groups, fix building: [[notes-e2e-groups-broken-unseen]]. PR 232 [[firefox-in-every-browser-test]] has 2 asks. Building: CDK pull request 2, [[backend-functions-started-by-a-schedule]] increment 5.",
+ "text": "2026-12-26, paused for a terminal restart. Merged: PR 231 (ask 15); its e2e runs on bleeding are dispatched, not yet counted. Every branch is pushed. To resume: [[cdk-catch-up]] (finish the fx rename, then PR 233 and pull request 2), [[backend-functions-started-by-a-schedule]] (open the draft), [[notes-e2e-groups-broken-unseen]] (count the run, open the pull request). New: [[function-code-store-deadlock]]. 1 ask: [[firefox-in-every-browser-test]].",
  "tiles": [
   [
    "4,060",
@@ -55,28 +55,28 @@
  ],
  "look": [
   {
-   "id": "federation-service-calls-past-own-space",
-   "why": "PR 231 waits on your go"
-  },
-  {
    "id": "cdk-catch-up",
-   "why": "PR 233 waits on your go; the name"
-  },
-  {
-   "id": "notes-e2e-groups-broken-unseen",
-   "why": "fix building"
-  },
-  {
-   "id": "firefox-in-every-browser-test",
-   "why": "2 asks"
+   "why": "rename unfinished"
   },
   {
    "id": "backend-functions-started-by-a-schedule",
-   "why": "increment 5 building"
+   "why": "increment 5 built, no pull request"
+  },
+  {
+   "id": "notes-e2e-groups-broken-unseen",
+   "why": "fix on a branch"
+  },
+  {
+   "id": "function-code-store-deadlock",
+   "why": "seen once, not fixed"
+  },
+  {
+   "id": "firefox-in-every-browser-test",
+   "why": "1 ask"
   },
   {
    "id": "spec-does-a-routine-reading-a",
-   "why": "queued behind PR 231"
+   "why": "wording not started"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

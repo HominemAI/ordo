@@ -70,7 +70,7 @@ const IMPORTABLE: &[&str] = &[
     "grant",
     "grantProvider",
     "f",
-    "fn",
+    "fx",
     "g",
     "key",
     "lit",
@@ -93,10 +93,10 @@ const IMPORTABLE: &[&str] = &[
     "when",
 ];
 
-/// The CDK's builder for a `function` block. `fn` is the expression-function
-/// namespace, so it is `backendFunction` until the owner names it; this and
+/// The CDK's builder for a `function` block, `fn(...)` (owner, 2026-12-26).
+/// The expression functions are the `fx` namespace. This and
 /// `clients/ordo-cdk/src/core/function.ts` are the places that spell it.
-const FUNCTION_BUILDER: &str = "backendFunction";
+const FUNCTION_BUILDER: &str = "fn";
 
 /// Emit a TypeScript module that rebuilds `program` through the builder.
 ///
@@ -647,7 +647,7 @@ impl Emitter {
         }
     }
 
-    /// `backendFunction('name', { … })`: one key per clause written, in the
+    /// `fn('name', { … })`: one key per clause written, in the
     /// parser's clause order. It answers `json` and is called `by member`,
     /// the only forms the CDK builds; any other is refused by name.
     fn function(&mut self, f: &FunctionDecl) -> Result<String, String> {
@@ -1445,7 +1445,7 @@ impl Emitter {
                 return Err(format!("unknown allocation mode `{mode}`"));
             }
             return Ok(format!(
-                "fn.allocate({}, {}, {})",
+                "fx.allocate({}, {}, {})",
                 self.expr(&args[0])?,
                 self.expr(&args[1])?,
                 ts::str_lit(&mode)
@@ -1455,7 +1455,7 @@ impl Emitter {
             .iter()
             .map(|x| self.expr(x))
             .collect::<Result<_, String>>()?;
-        Ok(format!("fn{}({})", ts::access(name), a.join(", ")))
+        Ok(format!("fx{}({})", ts::access(name), a.join(", ")))
     }
 }
 
@@ -1506,7 +1506,7 @@ mod tests {
         assert!(mentions("not(f.x)", "not"));
         assert!(!mentions("f.notes", "not"));
         assert!(mentions("a, f, b", "f"));
-        assert!(!mentions("fn.year(x)", "f"));
+        assert!(!mentions("fx.year(x)", "f"));
     }
 
     #[test]

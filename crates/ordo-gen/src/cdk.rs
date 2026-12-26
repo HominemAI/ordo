@@ -294,7 +294,7 @@ fn shape_tag(s: AggShape) -> &'static str {
 
 // ── lang.ts ──────────────────────────────────────────────────────────────
 
-/// The builder's language surface: `Val`'s methods, `t`, `fn`, `agg`, the
+/// The builder's language surface: `Val`'s methods, `t`, `fx`, `agg`, the
 /// literal constructors and the condition combinators.
 ///
 /// Every name in it is a projection of a table in `ordo-syntax`. The *shapes*
@@ -534,7 +534,7 @@ fn lang_file() -> String {
     // ── t ──
     s.push_str(&types_block());
 
-    // ── fn ──
+    // ── fx ──
     s.push_str(&functions_block());
 
     // ── agg ──
@@ -677,14 +677,15 @@ fn types_block() -> String {
     s
 }
 
-/// `fn` — the expression functions, at the arities the parser enforces.
+/// `fx` — the expression functions, at the arities the parser enforces.
+/// Not `fn`: that is the backend function builder (owner, 2026-12-26).
 fn functions_block() -> String {
     let mut s = String::from(
         "/**\n \
-         * `fn` — the closed expression-function set, at the arities the parser \n \
+         * `fx` — the closed expression-function set, at the arities the parser \n \
          * checks. An unknown function is not a run-time error here; it is a \n \
          * name that does not exist.\n \
-         */\nexport const fn = {\n",
+         */\nexport const fx = {\n",
     );
     for (name, min, max) in functions() {
         // `allocate`'s third argument is not an expression: the parser checks

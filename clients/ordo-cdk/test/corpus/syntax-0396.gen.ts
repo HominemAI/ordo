@@ -9,11 +9,11 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, as_, f, fn, lit, op, src, synth, t } from '../../src/index.js';
+import { agg, as_, f, fx, lit, op, src, synth, t } from '../../src/index.js';
 
 const orderCostRollup = op('orderCostRollup', { order: t.id() }, (b, p) =>
   b
-    .source(src('workItems').args(f.workOrder.eq(p.order)).pick('descr', as_('cost', fn.coalesce(f.cost, lit(0)))))
+    .source(src('workItems').args(f.workOrder.eq(p.order)).pick('descr', as_('cost', fx.coalesce(f.cost, lit(0)))))
     .reduce({ items: agg.count(), est: agg.sum(f.cost) }));
 
 export const ordo: string = synth(

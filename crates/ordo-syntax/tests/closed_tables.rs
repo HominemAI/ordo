@@ -54,7 +54,7 @@ fn function_arities_are_the_parser_s() {
                 in_range,
                 "`{src}`: the table says {name} takes {min}..={max} argument(s), \
                  but the parser {} it. One of the two is wrong, and the table is \
-                 what `ordo-gen` generates the CDK's `fn.{name}(…)` signature from.",
+                 what `ordo-gen` generates the CDK's `fx.{name}(…)` signature from.",
                 if parsed { "accepted" } else { "refused" },
             );
         }

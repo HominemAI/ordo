@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { backendFunction, op, secret, synth, t } from '../src/index.js';
+import { fn, op, secret, synth, t } from '../src/index.js';
 
 const base = { call: {}, code: 'fn/f.js' } as const;
 
@@ -43,10 +43,10 @@ describe('secret', () => {
   });
 });
 
-describe('backendFunction', () => {
+describe('fn', () => {
   it('prints every clause in the parser\'s order', () => {
     const one = op('oneNote', {}, (b) => b.source('notes'));
-    const fn = backendFunction('suggest', {
+    const suggest = fn('suggest', {
       in: 'notes',
       call: { text: t.text(20000), file: t.blob() },
       code: 'fn/suggest.js',
@@ -56,7 +56,7 @@ describe('backendFunction', () => {
       limit: { wall: '30s', cpu: '2s', memory: '64 mb' },
       nopause: true,
     });
-    expect(synth(fn)).toBe(
+    expect(synth(suggest)).toBe(
       [
         'function suggest in notes {',
         '  call($text: text(20000), $file: blob) -> json',
@@ -73,24 +73,24 @@ describe('backendFunction', () => {
   });
 
   it('takes a blob in `call`, while an op still refuses one', () => {
-    expect(() => backendFunction('f', { ...base, call: { file: t.blob() } })).not.toThrow();
+    expect(() => fn('f', { ...base, call: { file: t.blob() } })).not.toThrow();
     expect(() => op('o', { file: t.blob() }, (b) => b.source('notes'))).toThrow(
       /not a parameter type/,
     );
   });
 
   it('refuses an egress host the schema refuses', () => {
-    const e = (h: string) => () => backendFunction('f', { ...base, egress: [h] });
+    const e = (h: string) => () => fn('f', { ...base, egress: [h] });
     expect(e('api.*.com')).toThrow(/not an accepted wildcard/);
     expect(e('*example.com')).toThrow(/not an accepted wildcard/);
     expect(e('10.0.0.1')).toThrow(/not a host name/);
     expect(e('https://api.example.com')).toThrow(/not a host name/);
     expect(e('localhost')).toThrow(/not a host name/);
-    expect(() => backendFunction('f', { ...base, egress: ['*', '*'] })).toThrow(/listed twice/);
+    expect(() => fn('f', { ...base, egress: ['*', '*'] })).toThrow(/listed twice/);
   });
 
   it('refuses limits the parser refuses', () => {
-    const l = (limit: object) => () => backendFunction('f', { ...base, limit });
+    const l = (limit: object) => () => fn('f', { ...base, limit });
     expect(l({ wall: '30' })).toThrow(/in ms, s, m or h/);
     expect(l({ cpu: '1d' })).toThrow(/in ms, s, m or h/);
     expect(l({ wall: '0s' })).toThrow(/lets nothing run/);
@@ -101,12 +101,12 @@ describe('backendFunction', () => {
   });
 
   it('needs `call` and `code`', () => {
-    expect(() => backendFunction('f', { code: 'fn/f.js' } as never)).toThrow(/no `call/);
-    expect(() => backendFunction('f', { call: {} } as never)).toThrow(/no `code/);
+    expect(() => fn('f', { code: 'fn/f.js' } as never)).toThrow(/no `call/);
+    expect(() => fn('f', { call: {} } as never)).toThrow(/no `code/);
   });
 
   it('refuses a secret listed twice', () => {
-    expect(() => backendFunction('f', { ...base, secrets: ['k', 'k'] })).toThrow(/listed twice/);
+    expect(() => fn('f', { ...base, secrets: ['k', 'k'] })).toThrow(/listed twice/);
   });
 });
 

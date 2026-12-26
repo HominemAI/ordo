@@ -375,11 +375,11 @@ export const t = {
 } as const;
 
 /**
- * `fn` — the closed expression-function set, at the arities the parser 
+ * `fx` — the closed expression-function set, at the arities the parser 
  * checks. An unknown function is not a run-time error here; it is a 
  * name that does not exist.
  */
-export const fn = {
+export const fx = {
   /** `year(…)` — 1..1 argument(s). */
   year: (a0: Value): Value => new Val({ k: 'call', name: 'year', args: [a0.node] }),
   /** `month(…)` — 1..1 argument(s). */

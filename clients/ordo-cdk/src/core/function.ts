@@ -7,7 +7,7 @@
  * ```ts
  * const llmKey = secret('llmKey', ['api.anthropic.com']);
  * const hookKey = secret('hookKey');
- * const suggestTitle = backendFunction('suggestTitle', {
+ * const suggestTitle = fn('suggestTitle', {
  *   in: 'notes',
  *   call: { text: t.text(20000) },
  *   code: 'fn/suggest-title.js',
@@ -31,10 +31,10 @@ import { paramNode, type Op, type TypeSpec } from './build.js';
 import type { FunctionLimitsNode, FunctionNode, SecretNode } from './ir.js';
 
 /**
- * The builder's name, in one place. `fn` is taken by the expression
- * functions, so this one is `backendFunction` until the owner names it.
+ * The builder's name, in one place: `fn(...)` (owner, 2026-12-26). The
+ * expression functions are the `fx` namespace.
  */
-export const FUNCTION_BUILDER = 'backendFunction';
+export const FUNCTION_BUILDER = 'fn';
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -235,7 +235,7 @@ function names(fn: string, what: string, items: readonly (string | { name: strin
  * `json` and is called by a signed-in member, the only forms built. A
  * schedule (`trigger`) and a `webhook` are not in the language yet.
  */
-export function backendFunction(name: string, options: FunctionOptions): FunctionNode {
+export function fn(name: string, options: FunctionOptions): FunctionNode {
   if (!IDENT.test(name)) throw new Error(`${FUNCTION_BUILDER}: \`${name}\` is not a function name`);
   if (options.in !== undefined && !IDENT.test(options.in)) {
     throw new Error(`function \`${name}\`: \`in ${options.in}\` does not name a domain`);

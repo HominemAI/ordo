@@ -405,7 +405,7 @@ pub const ALL_CMP: &[CmpOp] = &[
 ];
 
 /// Text matching stays in operators, never functions (spec §4) — so these
-/// are methods on a value beside `eq`, not entries in `fn.`.
+/// are methods on a value beside `eq`, not entries in `fx.`.
 pub fn text_op(op: TextOp) -> &'static str {
     match op {
         TextOp::Contains => "contains",

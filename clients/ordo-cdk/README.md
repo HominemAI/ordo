@@ -315,14 +315,12 @@ synth(domain('hal', '1.0.0'), signIn, ...rest);
 **Covered: backend functions and secrets** (`plan-backend-functions.md` §4.1
 and §5). `secret(name, hosts)` prints `secret name for host, …`.
 `secret(name)` with no hosts prints the bare `secret name`, a signing key that
-is sent nowhere. `backendFunction(name, options)` prints the `function`
-block. The builder is not called `fn`, because `fn` is the expression-function
-namespace. Its name is before the owner, and it is spelled in
-`src/core/function.ts` and `crates/ordo-gen/src/emit.rs` only.
+is sent nowhere. `fn(name, options)` prints the `function` block. The
+expression functions are a separate namespace, `fx`: `fx.month(f.issued)`.
 
 ```ts
 const llmKey = secret('llmKey', ['api.anthropic.com', '*.example.com']);
-const suggestTitle = backendFunction('suggestTitle', {
+const suggestTitle = fn('suggestTitle', {
   in: 'notes',
   call: { text: t.text(20000), file: t.blob() },
   code: 'fn/suggest-title.js',

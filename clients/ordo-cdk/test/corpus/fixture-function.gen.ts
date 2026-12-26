@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { backendFunction, domain, entity, f, lit, op, secret, src, synth, t } from '../../src/index.js';
+import { domain, entity, f, fn, lit, op, secret, src, synth, t } from '../../src/index.js';
 
 const notes = entity('notes', {
   title: t.text(200),
@@ -26,7 +26,7 @@ const retitleNote = op('retitleNote', { id: t.id(), title: t.text(200) }, (b, p)
     b.set('notes', { id: p.id, title: p.title }),
   ]);
 
-const suggestTitle = backendFunction('suggestTitle', {
+const suggestTitle = fn('suggestTitle', {
   in: 'notes',
   call: { text: t.text(20000), style: t.text().default(lit('short')) },
   code: 'fn/suggest-title.js',
@@ -37,7 +37,7 @@ const suggestTitle = backendFunction('suggestTitle', {
   nopause: true,
 });
 
-const scan = backendFunction('scan', {
+const scan = fn('scan', {
   call: { file: t.blob(), pages: t.int().max(lit(50)) },
   code: 'fn/scan.mjs',
   egress: ['*'],
@@ -45,7 +45,7 @@ const scan = backendFunction('scan', {
   limit: { wall: '2m', cpu: '1h', memory: '512 kb' },
 });
 
-const ping = backendFunction('ping', {
+const ping = fn('ping', {
   call: {},
   code: 'fn/ping.js',
   limit: { memory: '1 gb' },

@@ -9,12 +9,12 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, desc, f, fn, op, src, synth } from '../../src/index.js';
+import { agg, desc, f, fx, op, src, synth } from '../../src/index.js';
 
 const monthlyMaintenance = op('monthlyMaintenance', {}, (b) =>
   b
     .source(src('invoices').pick('total'))
-    .group([fn.month(f.issued)], { spent: agg.sum(f.total) })
+    .group([fx.month(f.issued)], { spent: agg.sum(f.total) })
     .sort(desc(f.month)))
   .unbounded();
 

@@ -6,9 +6,10 @@ It can call outside APIs through `fetch`, use a secret by name, call the
 program's own ops as the person calling, and log. It holds no database
 URL, no service key and no secret value.
 
-What is built is one kind: a function the page calls, JSON in and JSON
-out, with files in through `blob` parameters and ops through `uses`.
-Schedules, change triggers and webhooks come later
+Two kinds are built. A function the page calls: JSON in and JSON out,
+with files in through `blob` parameters and ops through `uses`. And a
+function a schedule or a change wakes, through `trigger` (see "Woken by a
+schedule or a change"). Webhooks come later
 (`plan-backend-functions.md` §12).
 
 The worked examples are `suggestTitle` and `titleNote` in
@@ -704,6 +705,53 @@ Catch it to handle it. Uncaught, it ends the call:
 | `op_limit` | 500 `function_error` | more than 50 op calls in one call |
 | `delegation_ended` | 500 `function_error` | the call this delegation was made for has ended |
 | the op's own class | the same | `not_found`, `conflict`, `invalid_param` and the rest, as the page would get |
+
+## Woken by a schedule or a change
+
+A function can be woken by the trigger engine that runs routines, in place
+of the page:
+
+```ordo
+function nightlyDigest in notes {
+  trigger every day 07:00Z
+  code "fn/digest.js"
+  egress api.anthropic.com
+  secrets llmKey
+}
+
+function onNote in notes {
+  trigger when notes.notes.created debounce 60s
+  code "fn/on-note.js"
+}
+```
+
+- `trigger` takes what a routine's does: `every 5m`, `every day 07:00Z`, or
+  `when <domain>.<entity>.<kind>` with `debounce` and `coalesce`.
+- A function has one wake-up: `call` or `trigger`, never both.
+- A schedule runs once per tenant. A change runs per batch of changes, in
+  the tenant they landed in.
+- The run is `function:nightlyDigest@<version>`. No person is calling: no
+  file is read, and `uses` is refused for now.
+- The input is the trigger:
+
+```js
+export default {
+  async call(input, ctx) {
+    // input: { trigger: "every day 07:00Z", runKey, attempt, ids, events, at }
+    // ctx.runId === input.runKey on every attempt: use it as an idempotency key.
+  },
+};
+```
+
+- The answer is not kept. The run's `$fnruns` row says `wake` `trigger` and
+  holds the outcome, the log and any blocked call, as a page call's does.
+- A run that fails (it throws, times out, a call fails) is retried after 1,
+  2, 4, 8 and 16 seconds, then dead-lettered. Runs are at least once, so
+  make the code safe to run twice.
+- In a paused tenant the run is skipped and written to `$routineskips`.
+  Write `nopause` to run it anyway.
+- The page cannot call it: `POST /fn/nightlyDigest` answers as for a
+  function the program lacks.
 
 ## Runs and logs
 

@@ -206,6 +206,7 @@ impl Reader {
                 spaces: ordo_host::spaces::Spaces::new(deployment),
                 each_max: 500,
                 mail: false,
+                functions: Default::default(),
             },
             fixture: f,
             pool,

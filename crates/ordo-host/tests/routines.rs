@@ -138,6 +138,12 @@ op addCounter($n: int, $d: int) =
 /// A deployment of `SHAPES` plus `routines`, applied and activated the way
 /// `ordo apply` does it, under a master key this suite holds.
 async fn deploy(db: &str, routines: &str) -> Pool {
+    deploy_with_code(db, routines, &[]).await
+}
+
+/// [`deploy`], with the code files of the program's functions (`path`,
+/// source), stored by hash as `ordo apply` stores them.
+async fn deploy_with_code(db: &str, routines: &str, code: &[(&str, &str)]) -> Pool {
     let source = format!("{SHAPES}\n{routines}");
     let admin = Pg {
         db: "postgres".into(),
@@ -169,7 +175,17 @@ async fn deploy(db: &str, routines: &str) -> Pool {
     ordo_exec::registry::ensure_tables(&pool)
         .await
         .expect("registry");
-    let doc = ordo_plan::artifact::program_artifact(&f.schema, &f.registry).expect("artifact");
+    let mut doc = ordo_plan::artifact::program_artifact(&f.schema, &f.registry).expect("artifact");
+    if !code.is_empty() {
+        let mut hashes = std::collections::BTreeMap::new();
+        for (path, text) in code {
+            let h = ordo_host::functions::store_code(&pool, text.as_bytes())
+                .await
+                .expect("the code is stored");
+            hashes.insert(path.to_string(), h);
+        }
+        ordo_plan::artifact::bind_function_code(&mut doc, &hashes).expect("the code is bound");
+    }
     let ddl = f.ddl.clone();
     let art = ordo_exec::registry::Artifact {
         version: ordo_plan::artifact::program_version(&doc, &ddl),
@@ -1322,4 +1338,270 @@ async fn a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_hear
         "a deleted tenant is still listed for routines: {after:?}"
     );
     assert!(after.contains(&SPACE.to_string()), "{after:?}");
+}
+
+// ── triggered functions (plan-backend-functions.md increment 5) ─────────
+
+/// The serving version's functions, loaded as the deploy listener loads
+/// them when the door starts.
+async fn load_functions(rt: &runtime::Runtime) {
+    let live = rt.deployment.current();
+    rt.functions
+        .reload(&rt.pool, &live.version, &live.fixture.schema)
+        .await
+        .expect("the functions load");
+}
+
+/// Every `$fnruns` row of `function`: wake, principal, outcome, logs and
+/// blocked calls, oldest first.
+async fn fn_runs(pool: &Pool, function: &str) -> Vec<Vec<String>> {
+    match pool
+        .rows(&format!(
+            "SELECT \"wake\", \"principal\", \"outcome\", \"logs\", \"blocked\" FROM \"$fnruns\" \
+             WHERE \"function\" = '{function}' ORDER BY \"seq\""
+        ))
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+const DIGEST_FNS: &str = "function digest in shop {
+  trigger every 2s
+  code \"fn/digest.js\"
+}
+
+function onOrder in shop {
+  trigger when shop.orders.created
+  code \"fn/on-order.js\"
+}";
+
+const DIGEST_CODE: &[(&str, &str)] = &[
+    (
+        "fn/digest.js",
+        "export default { async call(input, ctx) {
+           console.log(`woken ${input.trigger} attempt ${input.attempt} run ${ctx.runId}`);
+           try { await fetch(\"https://not-listed.example.com/digest\"); }
+           catch (e) { console.log(\"refused\"); }
+           return { sent: false };
+         } };",
+    ),
+    (
+        "fn/on-order.js",
+        "export default { async call(input, ctx) {
+           console.log(`woken ${input.trigger} ids ${input.ids.join(\",\")}`);
+           return null;
+         } };",
+    ),
+];
+
+/// A function on a schedule runs per tenant as `function:<name>@<version>`
+/// with the trigger as its input, and a call to a host it does not list is
+/// refused and kept on the run. A function woken by a change runs for the
+/// changed row. Neither is reachable from the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggered_function_runs_on_its_schedule_and_on_a_change() {
+    const DB: &str = "ordo_rt_fn_triggered";
+    let pool = deploy_with_code(DB, DIGEST_FNS, DIGEST_CODE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    assert_eq!(
+        rt.triggers.clock.len(),
+        1,
+        "the function's schedule is wired"
+    );
+    assert_eq!(
+        rt.triggers.listeners.len(),
+        1,
+        "the function's listener is wired"
+    );
+    load_functions(&rt).await;
+    use ordo_api::functions::FunctionRunner as _;
+    assert!(
+        rt.functions.spec("digest").is_none(),
+        "a triggered function has no door"
+    );
+    let version = rt.deployment.current().version.clone();
+    let sup = rt.start_workers().await.expect("starts");
+
+    let ran = wait_until(Duration::from_secs(25), || async {
+        !fn_runs(&pool, "digest").await.is_empty()
+    })
+    .await;
+    assert!(
+        ran,
+        "the scheduled function never ran; census: {}",
+        sup.health()
+    );
+    let run = &fn_runs(&pool, "digest").await[0];
+    assert_eq!(run[0], "trigger");
+    assert_eq!(run[1], format!("function:digest@{version}"));
+    assert_eq!(run[2], "ok", "{run:?}");
+    assert!(
+        run[3].contains("woken every 2s attempt 1 run "),
+        "{}",
+        run[3]
+    );
+    assert!(run[3].contains("refused"), "{}", run[3]);
+    assert!(
+        run[4].contains("not-listed.example.com"),
+        "the refused call is kept on the run: {}",
+        run[4]
+    );
+
+    call(&rt, "placeOrder($placed: \"2026-01-02T00:00:00Z\")").await;
+    let id = column(&pool, "SELECT \"id\" FROM \"orders\"").await;
+    let fired = wait_until(Duration::from_secs(25), || async {
+        !fn_runs(&pool, "onOrder").await.is_empty()
+    })
+    .await;
+    assert!(
+        fired,
+        "the change never woke the function; census: {}",
+        sup.health()
+    );
+    let run = &fn_runs(&pool, "onOrder").await[0];
+    assert_eq!(run[1], format!("function:onOrder@{version}"));
+    assert!(
+        run[3].contains(&format!("woken when shop.orders.created ids {}", id[0])),
+        "{}",
+        run[3]
+    );
+    stop(sup).await;
+}
+
+/// A function that throws is retried with backoff and dead-lettered at its
+/// last attempt, by the same code a routine's run goes through. Each
+/// attempt is a `$fnruns` row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_triggered_function_is_retried_then_dead_lettered() {
+    const DB: &str = "ordo_rt_fn_failing";
+    let pool = deploy_with_code(
+        DB,
+        "function flaky in shop {\n  trigger every 1s\n  code \"fn/flaky.js\"\n}",
+        &[(
+            "fn/flaky.js",
+            "export default { async call() { throw new Error(\"the far end is down\"); } };",
+        )],
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    load_functions(&rt).await;
+    let sup = rt.start_workers().await.expect("starts");
+    let attempts = "SELECT coalesce(max(\"attempts\"), 0) FROM \"$triggerruns\"";
+    let retried = wait_until(Duration::from_secs(25), || async {
+        column(&pool, attempts)
+            .await
+            .first()
+            .and_then(|a| a.parse::<i64>().ok())
+            .unwrap_or(0)
+            >= 2
+    })
+    .await;
+    assert!(
+        retried,
+        "the failing run was not retried; census: {}",
+        sup.health()
+    );
+    // Skip the rest of the backoff: the next failure is the last attempt.
+    pool.rows(&format!(
+        "UPDATE \"$triggerruns\" SET \"attempts\" = {}, \"next_attempt\" = 0 WHERE NOT \"claimed\"",
+        ordo_exec::triggers::MAX_ATTEMPTS - 1
+    ))
+    .await
+    .expect("fast-forward");
+    let dead = wait_until(Duration::from_secs(25), || async {
+        !ordo_exec::triggers::dead_letters(&pool, &ordo_commandlog::SpaceId(SPACE.into()))
+            .await
+            .unwrap_or_default()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        dead,
+        "the run was never dead-lettered; census: {}",
+        sup.health()
+    );
+    let letters = ordo_exec::triggers::dead_letters(&pool, &ordo_commandlog::SpaceId(SPACE.into()))
+        .await
+        .expect("dead letters");
+    assert!(
+        letters[0].reason.contains("function flaky")
+            && letters[0].reason.contains("the far end is down"),
+        "{letters:?}"
+    );
+    let runs = fn_runs(&pool, "flaky").await;
+    assert!(runs.len() >= 2, "{runs:?}");
+    assert!(runs.iter().all(|r| r[2] == "function_error"), "{runs:?}");
+    stop(sup).await;
+}
+
+/// A paused tenant's function runs are skipped and recorded as a routine's
+/// are, unless the function says `nopause`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_tenants_triggered_function_is_skipped_and_the_skip_recorded() {
+    const DB: &str = "ordo_rt_fn_paused";
+    const QUIET: &str = "export default { async call() { return null; } };";
+    let pool = deploy_with_code(
+        DB,
+        "function tick in shop {\n  trigger every 1s\n  code \"fn/tick.js\"\n}\n\n\
+         function tickAnyway in shop {\n  trigger every 1s\n  code \"fn/tick.js\"\n  nopause\n}",
+        &[("fn/tick.js", QUIET)],
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    load_functions(&rt).await;
+    use ordo_host::tenants;
+    tenants::ensure_table(&pool).await.expect("registry");
+    tenants::reserve(&pool, SPACE, "acme", "operator:routines", 1, None)
+        .await
+        .expect("reserve");
+    tenants::activate(&pool, SPACE, 2).await.expect("activate");
+    tenants::pause(
+        &pool,
+        SPACE,
+        tenants::PAUSED_BY_DEPLOYMENT,
+        "maintenance",
+        3,
+    )
+    .await
+    .expect("pause");
+    rt.spaces.hold_paused(ordo_host::pause::PauseRecord {
+        space: SPACE.into(),
+        at: 3,
+        by: tenants::PAUSED_BY_DEPLOYMENT.into(),
+        note: "maintenance".into(),
+    });
+    let sup = rt.start_workers().await.expect("starts");
+    let skipped = wait_until(Duration::from_secs(20), || async {
+        ordo_host::routines::skips(&pool, SPACE)
+            .await
+            .map(|s| {
+                s.iter()
+                    .any(|k| k.routine == "tick" && k.reason == "paused")
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(skipped, "no skip was recorded; census: {}", sup.health());
+    let anyway = wait_until(Duration::from_secs(20), || async {
+        !fn_runs(&pool, "tickAnyway").await.is_empty()
+    })
+    .await;
+    assert!(
+        anyway,
+        "the nopause function did not run in the paused tenant"
+    );
+    assert!(
+        fn_runs(&pool, "tick").await.is_empty(),
+        "the paused tenant's function ran"
+    );
+    let dead = ordo_exec::triggers::dead_letters(&pool, &ordo_commandlog::SpaceId(SPACE.into()))
+        .await
+        .expect("dead letters");
+    assert!(dead.is_empty(), "{dead:?}");
+    stop(sup).await;
 }

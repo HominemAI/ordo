@@ -595,6 +595,26 @@ Each ships alone and is useful alone.
   sealed value passed back into an op. Presence-requiring ops are not
   treated apart; a platform op cannot be listed at all.
 
+**Increment 5, first pass (2026-12-26).**
+
+- **Where.** `trigger` on a function parses in `ordo-syntax` (one reader
+  for a routine's clause and a function's) and is checked by
+  `ordo_schema::routine::check_trigger_clause`, the routine check
+  generalised. The manifest says `"wake": "trigger"` and the clause; a
+  page function's manifest does not move.
+- **The engine.** `crates/ordo-host/src/routines.rs`: `wiring_served` adds a
+  listener or a schedule per triggered function, keyed by `trigger_key`.
+  `RoutineRunner` runs both: the same deleted-tenant, undeclared and pause
+  checks (`skip_paused`), then `HostFunctions::run_triggered`. A failure
+  is answered, so retries and dead letters are the engine's.
+- **Who.** `function:<name>@<version>`, `wake` `trigger` in `$fnruns`.
+  Blocked calls go through `keep_run`, to the run and the security log.
+- **Not built.** `uses` on a triggered function (refused): an op from a
+  run no person started needs guards to pass, and a change run's ops
+  narrowed to the changed rows. `ctx.trigger` reads `"call"` (the engine's
+  prelude is prebuilt); the trigger is in the input. The CDK's `fn(...)`
+  with `trigger`.
+
 **The smallest first increment that moves a real ellanor function is 1.** It
 is large because a function with no secret or no egress is useless to these
 apps. It can be built in three commits inside the increment: the secrets

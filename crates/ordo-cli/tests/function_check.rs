@@ -33,3 +33,41 @@ fn a_secret_bound_to_no_egress_host_is_refused_naming_both() {
         "{e}"
     );
 }
+
+/// Increment 5: a triggered function checks and is listed with what wakes
+/// it, and its manifest says so.
+#[test]
+fn a_triggered_function_is_listed_with_its_trigger() {
+    let src = format!(
+        "{V2}\nfunction nightlyDigest in notes {{\n  trigger every day 07:00Z\n  \
+         code \"fn/digest.js\"\n  egress api.anthropic.com\n  secrets llmKey\n}}\n"
+    );
+    let out = ordo_cli::check(&src).expect("a triggered function checks");
+    assert!(
+        out.contains("nightlyDigest (trigger every day 07:00Z)  code fn/digest.js"),
+        "{out}"
+    );
+    let program = ordo_syntax::parse_program(&src).unwrap();
+    let schema = ordo_schema::build(&program).unwrap();
+    let registry = ordo_sema::Registry::from_program(&program);
+    let doc = ordo_plan::artifact::program_artifact(&schema, &registry).unwrap();
+    let f = doc["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "nightlyDigest")
+        .unwrap();
+    assert_eq!(f["wake"], "trigger");
+    assert_eq!(f["trigger"], "every day 07:00Z");
+    let page = doc["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "suggestTitle")
+        .unwrap();
+    assert_eq!(page["wake"], "call");
+    assert!(
+        page.get("trigger").is_none(),
+        "a page function's manifest is unchanged"
+    );
+}

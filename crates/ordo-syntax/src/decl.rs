@@ -1117,6 +1117,24 @@ pub enum RoutineTrigger {
     },
 }
 
+impl RoutineTrigger {
+    /// The clause as `ordo check` and the manifest show it: `every 5m`,
+    /// `every day 07:00Z`, `when notes.tasks.created debounce 60s`.
+    pub fn render(&self) -> String {
+        match self {
+            RoutineTrigger::Clock(s) => s.render(),
+            RoutineTrigger::Change { pattern, modifiers } => {
+                let m = modifiers.render();
+                if m.is_empty() {
+                    format!("when {}", pattern.render())
+                } else {
+                    format!("when {} {m}", pattern.render())
+                }
+            }
+        }
+    }
+}
+
 /// `routine name [in domain] { trigger … run[(params)] [flags]: <body> }`.
 ///
 /// The body is a write group, the statements a write op takes, or a read
@@ -1234,7 +1252,13 @@ pub struct FunctionDecl {
     pub limits: FunctionLimits,
     /// Runs in a paused tenant, as `nopause` does on an op.
     pub nopause: bool,
-    /// The `call` clause, for diagnostics.
+    /// **What wakes it, when not the page** (increment 5): `trigger every
+    /// ...` or `trigger when ...`, the routine trigger grammar. A function
+    /// has one wake-up: `None` is `call(...)`, from the page. A triggered
+    /// function has no parameters, answers `json` and is called by no one
+    /// through the door.
+    pub trigger: Option<(RoutineTrigger, Span)>,
+    /// The `call` clause, or the `trigger` clause, for diagnostics.
     pub call_span: Span,
     pub span: Span,
 }

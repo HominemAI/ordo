@@ -278,6 +278,13 @@ fn function_artifacts(schema: &Schema) -> Vec<Value> {
             if !f.uses.is_empty() {
                 m["uses"] = json!(f.uses.iter().map(|u| u.name.clone()).collect::<Vec<_>>());
             }
+            // A triggered function (increment 5) says what wakes it. A
+            // page-called one keeps `"wake": "call"` and no `trigger` key,
+            // so its manifest and version are what they were.
+            if let Some((t, _)) = &f.trigger {
+                m["wake"] = json!("trigger");
+                m["trigger"] = json!(t.render());
+            }
             m
         })
         .collect()

@@ -261,16 +261,36 @@ fn check_notify(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
 }
 
 fn check_trigger(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
-    let RoutineTrigger::Change { pattern, .. } = &r.trigger else {
+    check_trigger_clause(
+        schema,
+        "invalid_routine",
+        &format!("routine `{}`", r.name.name),
+        &r.trigger,
+        r.trigger_span,
+    )
+}
+
+/// **A trigger clause that could fire**, for whatever it wakes: a routine,
+/// or a function (`plan-backend-functions.md` increment 5). `what` names
+/// the declaration (`routine `sweep``), `code` is its class. A change
+/// pattern must name this program's domain and one of its entities, and
+/// not an external one.
+pub fn check_trigger_clause(
+    schema: &Schema,
+    code: &'static str,
+    what: &str,
+    trigger: &RoutineTrigger,
+    span: ordo_syntax::Span,
+) -> Result<(), SchemaError> {
+    let RoutineTrigger::Change { pattern, .. } = trigger else {
         return Ok(());
     };
-    let name = &r.name.name;
     if let (Pos::Named(d), None) = (&pattern.domain, &schema.domain) {
         return Err(refuse(
-            "invalid_routine",
-            r.trigger_span,
+            code,
+            span,
             format!(
-                "routine `{name}` listens on domain `{d}`, and this program declares no \
+                "{what} listens on domain `{d}`, and this program declares no \
                  domain, so it would never fire. Write `*` in the first position"
             ),
         ));
@@ -280,10 +300,10 @@ fn check_trigger(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
             // A pattern on another domain's name never matches a row of this
             // program: refused, so it cannot compile and silently never fire.
             return Err(refuse(
-                "invalid_routine",
-                r.trigger_span,
+                code,
+                span,
                 format!(
-                    "routine `{name}` listens on domain `{d}`, and this program is domain \
+                    "{what} listens on domain `{d}`, and this program is domain \
                      `{prog}`, so it would never fire"
                 ),
             ));
@@ -291,26 +311,26 @@ fn check_trigger(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
     }
     match &pattern.entity {
         Pos::Any => Err(refuse(
-            "invalid_routine",
-            r.trigger_span,
+            code,
+            span,
             format!(
-                "routine `{name}`: name the entity the change lands on \
+                "{what}: name the entity the change lands on \
                  (`when <domain>.<entity>.<kind>`). A wildcard entity is not built yet"
             ),
         )),
         Pos::Named(e) if schema.entity(e).is_none() => Err(refuse(
-            "invalid_routine",
-            r.trigger_span,
-            format!("routine `{name}` listens on `{e}`, which this program does not declare"),
+            code,
+            span,
+            format!("{what} listens on `{e}`, which this program does not declare"),
         )),
         // Another system writes an external's table, and nothing tells Ordo
         // when (ruled 2026-11-15, `external-entities`). A routine on it would
         // never wake.
         Pos::Named(e) if schema.is_external(e) => Err(refuse(
             "external_live",
-            r.trigger_span,
+            span,
             format!(
-                "routine `{name}` listens on `{e}`, an external entity. Another system writes \
+                "{what} listens on `{e}`, an external entity. Another system writes \
                  its table, so no change reaches Ordo's log. Run it on a schedule instead: \
                  `trigger every 5m`"
             ),

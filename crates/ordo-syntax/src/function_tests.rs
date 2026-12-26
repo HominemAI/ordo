@@ -97,14 +97,83 @@ fn a_function_sits_beside_ops_and_entities() {
 
 #[test]
 fn a_function_without_call_or_code_is_refused_by_name() {
-    assert!(refused("function f {\n  code \"fn/f.js\"\n}\n").contains("no `call(...) -> json`"));
+    assert!(refused("function f {\n  code \"fn/f.js\"\n}\n").contains("`call(...) -> json`"));
     assert!(refused("function f {\n  call() -> json\n}\n").contains("no `code"));
+    assert!(refused("function f {\n  code \"fn/f.js\"\n}\n").contains("no wake-up"));
 }
 
 #[test]
 fn unbuilt_wake_ups_and_clauses_say_so() {
-    assert!(refused("function f {\n  trigger every 5m\n}\n").contains("not built yet"));
     assert!(refused("function f {\n  call() -> json\n  webhook x\n}\n").contains("not built yet"));
+    assert!(
+        refused("function f {\n  trigger every 5m\n  webhook x\n}\n").contains("not built yet")
+    );
+}
+
+/// Increment 5: a function woken by a schedule or a change, in the
+/// routine trigger grammar, followed by its other clauses.
+#[test]
+fn a_triggered_function_parses_with_a_schedule_or_a_change() {
+    use crate::decl::RoutineTrigger;
+    let f = one("function nightlyDigest in notes {\n\
+           trigger every day 07:00Z\n\
+           code \"fn/digest.js\"\n\
+           egress api.anthropic.com\n\
+           nopause\n\
+         }\n");
+    let (t, _) = f.trigger.as_ref().expect("a trigger");
+    assert_eq!(t.render(), "every day 07:00Z");
+    assert!(f.params.is_empty());
+    assert_eq!(f.returns.name, "json");
+    assert!(f.nopause);
+    assert_eq!(f.egress.len(), 1);
+
+    let f = one(
+        "function stamp {\n  trigger when notes.tasks.created debounce 60s\n  \
+                 code \"fn/s.js\"\n}\n",
+    );
+    let Some((RoutineTrigger::Change { pattern, .. }, _)) = &f.trigger else {
+        panic!("a change trigger");
+    };
+    assert_eq!(pattern.render(), "notes.tasks.created");
+    assert_eq!(
+        f.trigger.as_ref().unwrap().0.render(),
+        "when notes.tasks.created debounce 1m"
+    );
+
+    // A clause word after a `.` is a pattern segment: an entity named `code`.
+    let f = one("function c {\n  trigger when notes.code.created\n  code \"fn/c.js\"\n}\n");
+    assert_eq!(f.trigger.unwrap().0.render(), "when notes.code.created");
+
+    // The clause may come after the others too.
+    let f = one("function late {\n  code \"fn/l.js\"\n  trigger every 15m\n}\n");
+    assert_eq!(f.trigger.unwrap().0.render(), "every 15m");
+
+    // A page-called function has none.
+    assert!(one("function p {\n  call() -> json\n  code \"p.js\"\n}\n")
+        .trigger
+        .is_none());
+}
+
+#[test]
+fn a_function_has_one_wake_up() {
+    assert!(
+        refused("function f {\n  call() -> json\n  trigger every 5m\n  code \"f.js\"\n}\n")
+            .contains("one wake-up")
+    );
+    assert!(
+        refused("function f {\n  trigger every 5m\n  trigger every 10m\n  code \"f.js\"\n}\n")
+            .contains("one `trigger` clause")
+    );
+    assert!(refused("function f {\n  code \"f.js\"\n}\n").contains("no wake-up"));
+    assert!(refused("function f {\n  trigger every 5m\n}\n").contains("no `code"));
+    assert!(
+        refused("function f {\n  trigger\n  code \"f.js\"\n}\n").contains("`every …` or `when …`")
+    );
+    assert!(
+        refused("function f {\n  trigger at noon\n  code \"f.js\"\n}\n")
+            .contains("a trigger is `every …` or `when …`")
+    );
 }
 
 #[test]

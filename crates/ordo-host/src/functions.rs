@@ -1212,11 +1212,11 @@ impl HostFunctions {
         &self,
         entry: &FnEntry,
         space: &str,
-        principal: &str,
+        by: RunBy<'_>,
         started_at: u64,
         run: &ordo_fn::FnRun,
     ) {
-        if let Err(e) = record_run(&self.control, entry, space, principal, started_at, run).await {
+        if let Err(e) = record_run(&self.control, entry, space, by, started_at, run).await {
             eprintln!(
                 "ordo: $fnruns write failed for {}: {e}",
                 entry.decl.name.name
@@ -1443,13 +1443,102 @@ impl HostFunctions {
     }
 }
 
+impl HostFunctions {
+    /// **One run its trigger woke** (increment 5), in `space`, under the
+    /// function `name` of the version that serves the tenant. The trigger
+    /// engine has already gated it ([`crate::routines::RoutineRunner`]):
+    /// the tenant exists, its version declares the function, and a pause
+    /// skipped it unless the function is `nopause`.
+    ///
+    /// It runs as `function:<name>@<version>`, with no person: no file is
+    /// read and no op is called. `ctx.runId` is the run's key, the same on
+    /// every attempt. The input is the trigger: what woke it, the changed
+    /// row ids and events for a change, the attempt and the time. A
+    /// failure is answered, so the engine retries it and dead-letters it
+    /// at its last attempt; the run is a `$fnruns` row on every attempt,
+    /// with its blocked outbound calls, as a call's is.
+    pub async fn run_triggered(
+        &self,
+        space: &str,
+        name: &str,
+        run: &ordo_exec::triggers::Run,
+        at: u64,
+    ) -> Result<(), String> {
+        let table = self
+            .table_for(Some(space))
+            .map_err(|_| format!("tenant {space} is not served on this node right now"))?;
+        let entry = table
+            .by_name
+            .get(name)
+            .filter(|e| e.decl.trigger.is_some())
+            .cloned()
+            .ok_or_else(|| {
+                format!("no triggered function `{name}` is loaded for tenant {space} on this node")
+            })?;
+        let trigger = entry
+            .decl
+            .trigger
+            .as_ref()
+            .map(|(t, _)| t.render())
+            .unwrap_or_default();
+        let input = serde_json::json!({
+            "trigger": trigger,
+            "runKey": run.run_key,
+            "attempt": run.attempts,
+            "ids": run.ids,
+            "events": run.events,
+            "at": at,
+        });
+        let host = self
+            .host
+            .get_or_try_init(|| FnHost::new(self.config.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        let secrets: Vec<String> = entry.decl.secrets.iter().map(|s| s.name.clone()).collect();
+        let scrub = self.scrub.for_call(space, &secrets).await;
+        let started_at = now_secs();
+        let out = host
+            .call(FnCall {
+                space: space.to_string(),
+                function: entry.decl.name.name.clone(),
+                version: entry.version.clone(),
+                run_id: run.run_key.clone(),
+                code: entry.code.clone(),
+                input,
+                egress: entry.decl.egress.iter().map(|h| h.name.clone()).collect(),
+                secrets,
+                limits: self.settings.limits_of(&entry),
+                fetch: self.fetch.clone(),
+                scrub,
+                blobs: Arc::new(NoBlobs),
+                blob_args: Vec::new(),
+                uses: Vec::new(),
+                ops: Arc::new(NoOps),
+                held: Vec::new(),
+                sealed_fields: Vec::new(),
+            })
+            .await;
+        self.keep_run(&entry, space, RunBy::Trigger, started_at, &out)
+            .await;
+        let class = out.class().to_string();
+        out.outcome
+            .map(|_| ())
+            .map_err(|e| format!("function {name}@{} in {space}: {class}: {e}", entry.version))
+    }
+}
+
 impl FunctionRunner for HostFunctions {
+    // A triggered function has no door: its trigger wakes it, never a page.
     fn spec(&self, name: &str) -> Option<OpSpec> {
-        self.entry_in(None, name).map(|e| e.spec)
+        self.entry_in(None, name)
+            .filter(|e| e.decl.trigger.is_none())
+            .map(|e| e.spec)
     }
 
     fn spec_in(&self, space: Option<&str>, name: &str) -> Option<OpSpec> {
-        self.entry_in(space, name).map(|e| e.spec)
+        self.entry_in(space, name)
+            .filter(|e| e.decl.trigger.is_none())
+            .map(|e| e.spec)
     }
 
     fn body_limit(&self) -> usize {
@@ -1469,12 +1558,17 @@ impl FunctionRunner for HostFunctions {
                     "this tenant is not served on this node right now; try again",
                 )
             })?;
-            let entry = table.by_name.get(&call.name).cloned().ok_or_else(|| {
-                ExecError::new(
-                    ErrorCode::AccessDenied,
-                    format!("no function `{}` in this tenant's program", call.name),
-                )
-            })?;
+            let entry = table
+                .by_name
+                .get(&call.name)
+                .filter(|e| e.decl.trigger.is_none())
+                .cloned()
+                .ok_or_else(|| {
+                    ExecError::new(
+                        ErrorCode::AccessDenied,
+                        format!("no function `{}` in this tenant's program", call.name),
+                    )
+                })?;
             // §9: a paused tenant refuses with its pause answer, unless the
             // function says `nopause`. Below the door, as for an op.
             if !entry.decl.nopause {
@@ -1553,8 +1647,14 @@ impl FunctionRunner for HostFunctions {
             // The run record is operational: a failure to write it is
             // reported in the log and never turns a finished call into a
             // failed one.
-            self.keep_run(&entry, &call.space, &principal, started_at, &run)
-                .await;
+            self.keep_run(
+                &entry,
+                &call.space,
+                RunBy::OnBehalfOf(&principal),
+                started_at,
+                &run,
+            )
+            .await;
             run.outcome.map_err(exec_error)
         })
     }
@@ -1644,8 +1744,14 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 sealed_fields: chunk.sealed_fields,
             })
             .await;
-        self.keep_run(&entry, &chunk.space, "system:backfill", started_at, &run)
-            .await;
+        self.keep_run(
+            &entry,
+            &chunk.space,
+            RunBy::OnBehalfOf("system:backfill"),
+            started_at,
+            &run,
+        )
+        .await;
         run.outcome.map_err(backfill_failure)
     }
 }
@@ -1718,15 +1824,31 @@ pub fn exec_error(e: FnError) -> ExecError {
     ExecError::new(code, e.to_string())
 }
 
+/// Who a run was for, as `$fnruns` records it in `wake` and `principal`.
+#[derive(Debug, Clone, Copy)]
+pub enum RunBy<'a> {
+    /// A call: from the page, or a backfill. Recorded as `wake` `call`,
+    /// `function:<name>@<version> on behalf of <principal>`.
+    OnBehalfOf(&'a str),
+    /// A run its `trigger` woke (increment 5). Recorded as `wake`
+    /// `trigger`, `function:<name>@<version>`: no person started it.
+    Trigger,
+}
+
 /// One `$fnruns` row. Never the input, the answer or a body.
 pub async fn record_run(
     pool: &Pool,
     entry: &FnEntry,
     space: &str,
-    principal: &str,
+    by: RunBy<'_>,
     started_at: u64,
     run: &ordo_fn::FnRun,
 ) -> Result<(), PoolError> {
+    let acting = format!("function:{}@{}", entry.decl.name.name, entry.version);
+    let (wake, principal) = match by {
+        RunBy::OnBehalfOf(p) => ("call", format!("{acting} on behalf of {p}")),
+        RunBy::Trigger => ("trigger", acting),
+    };
     let r = &run.report;
     let message = match &run.outcome {
         Ok(_) => String::new(),
@@ -1760,14 +1882,12 @@ pub async fn record_run(
            \"started_at\", \"wall_ms\", \"cpu_ms\", \"peak_memory\", \"fetches\", \"hosts\", \
            \"bytes_out\", \"bytes_in\", \"outcome\", \"message\", \"logs\", \"blocked\", \
            \"blocked_more\") \
-         VALUES ({}, {}, {}, 'call', {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+         VALUES ({}, {}, {}, {}, {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
         sql_lit(&entry.decl.name.name),
         sql_lit(&entry.version),
         sql_lit(space),
-        sql_lit(&format!(
-            "function:{}@{} on behalf of {principal}",
-            entry.decl.name.name, entry.version
-        )),
+        sql_lit(wake),
+        sql_lit(&principal),
         r.wall.as_millis(),
         r.cpu_ms,
         r.peak_memory,

@@ -4306,7 +4306,7 @@ out, egress declared on the consent page. Short code the deployment owns runs
 in the platform as backend functions (next section). Long-running services
 stay outside it until v2.
 
-### Functions and secrets [built, increments 1, 2 and 4]
+### Functions and secrets [built, increments 1, 2, 4 and 5]
 
 A `function` is for what the language cannot express, such as calling an
 outside API. Its code is a JavaScript file bundled with the program. It runs
@@ -4331,6 +4331,8 @@ Grammar:
 ```
 function <name> [in <domain>] { <clause> ... }
 clause = call(<param>, ...) -> json [by member]
+       | trigger every <interval> | trigger every day <HH:MM>Z
+       | trigger when <domain>.<entity>.<kind> [debounce <duration>] [coalesce]
        | code "<path>.js"
        | egress <host>, <host>, ...
        | secrets <name>, <name>, ...
@@ -4344,8 +4346,27 @@ secret <name>
 - `function` and `secret` head a declaration only at the start of a top-level
   line. They are not reserved words, so a field may be named `secret`.
 - Clauses go in any order. Inside the braces a line break ends nothing.
-- `call` and `code` are required, and each appears once. `call` takes typed
+- `code` is required. A function has one wake-up: `call` from the page, or
+  `trigger`, each once. Neither, or both, is refused. `call` takes typed
   parameters like an op, checked at the door. It answers `json`.
+- `trigger` takes the routine trigger grammar (§8): `every 5m`, `every day
+  07:00Z`, or `when <domain>.<entity>.<kind>` with `debounce` and
+  `coalesce`. Its pattern is checked as a routine's: this program's domain,
+  a declared entity, not a wildcard, not an external one. The trigger
+  engine routines use runs it: one run per tenant for a schedule, one per
+  batch of changes for a change. A failed run is retried with backoff (1,
+  2, 4, 8, 16 s) and dead-lettered at its 5th attempt. In a paused tenant
+  the run is skipped and written to `$routineskips`, unless the function
+  says `nopause`. Runs are at least once, so the code must be safe to run
+  twice; `ctx.runId` is the same on every attempt.
+- A triggered function runs as `function:<name>@<version>`, with no person.
+  Its input is the trigger: `{ trigger, runKey, attempt, ids, events, at }`
+  (`ids` and `events` are the changed rows and their kinds; empty for a
+  schedule). Its answer is not kept; the run's outcome is its `$fnruns`
+  row, `wake` `trigger`. It has no door: `POST /fn/<name>` answers it as a
+  function the program lacks, and no role is granted it. It reads no file.
+  `uses` on a triggered function is `invalid_function`, not built yet: an op
+  from a run no person started needs routine rules for ops.
 - A `call` parameter may be `blob`: `call($file: blob)`. An op parameter
   may not (`blob_parameter`). The page uploads the file to the blob door
   first and passes its handle, 32 hex characters. The code reads it with
@@ -4395,14 +4416,15 @@ secret <name>
   `secret name host` without `for` is refused. A host whose first label starts with a digit is
   quoted. The value is never in the program. The deployment owner sets it
   with `ordo secret set`, from standard input.
-- `trigger` and `webhook` on a function are not built. The parser refuses
-  them and says so.
+- `webhook` on a function is not built. The parser refuses it and says so.
+  `ctx.trigger` still reads `"call"` in every run; the trigger is in the
+  input.
 
 Refusals:
 
 | Class | When |
 |---|---|
-| `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a bad code path, a bad or repeated host, a repeated secret, a limit outside its bounds, a listed secret that is undeclared or not bound to an `egress` host, or a `uses` name that is not one of the program's ops or is listed twice |
+| `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a bad code path, a bad or repeated host, a repeated secret, a limit outside its bounds, a listed secret that is undeclared or not bound to an `egress` host, a `uses` name that is not one of the program's ops or is listed twice, a `trigger` that could never fire, or `uses` on a triggered function |
 | `duplicate_secret` | two `secret` lines name one secret. Put every host on one line |
 | `invalid_secret_host` | a host that is a URL, has a port, has a `*` other than a leading `*.` or the whole `*`, or is not a DNS name |
 

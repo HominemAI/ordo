@@ -8,7 +8,7 @@
 //!
 //! | Class | Refused |
 //! |---|---|
-//! | `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a code path that is absolute, climbs out with `..` or is not `.js`/`.mjs`, a host that is not a DNS name, `*.example.com` or `*`, or is listed twice, a secret listed twice, a `uses` name that is not one of the program's ops or is listed twice, a limit outside the deployment's ceilings |
+//! | `invalid_function` | a duplicate name, a name an op or routine has, a domain that is not the program's, an answer other than `json`, a caller other than `member`, a code path that is absolute, climbs out with `..` or is not `.js`/`.mjs`, a host that is not a DNS name, `*.example.com` or `*`, or is listed twice, a secret listed twice, a `uses` name that is not one of the program's ops or is listed twice, a limit outside the deployment's ceilings, a `trigger` that could never fire (as a routine's), `uses` on a triggered function |
 //!
 //! **`uses`** (increment 4) names the ops `ctx.op` may call: the program's
 //! own `op` declarations and the ops `acl` derives. A platform op
@@ -140,6 +140,7 @@ pub fn check_with(
             }
         }
         check_call(f)?;
+        check_trigger(schema, f)?;
         check_code(f)?;
         check_egress(f)?;
         check_secrets(schema, f)?;
@@ -192,6 +193,28 @@ fn check_call(f: &FunctionDecl) -> Result<(), SchemaError> {
             ));
         }
         params.push(&p.name.name);
+    }
+    Ok(())
+}
+
+/// **A triggered function** (increment 5): its clause is checked as a
+/// routine's is, by the one check. It calls no op yet: an op from a run no
+/// person started runs under routine rules, which are not built for ops.
+fn check_trigger(schema: &Schema, f: &FunctionDecl) -> Result<(), SchemaError> {
+    let Some((trigger, span)) = &f.trigger else {
+        return Ok(());
+    };
+    let what = format!("function `{}`", f.name.name);
+    crate::routine::check_trigger_clause(schema, "invalid_function", &what, trigger, *span)?;
+    if let Some(u) = f.uses.first() {
+        return Err(refuse(
+            u.span,
+            format!(
+                "{what} is woken by `trigger` and lists `uses`: an op called from a run no \
+                 person started is not built yet. Call it from the page with `call(...)`, or \
+                 write the change as a `routine`"
+            ),
+        ));
     }
     Ok(())
 }
@@ -619,6 +642,52 @@ mod tests {
                 "  secrets llmKey\n  uses allNotes, grantNotesAccess\n",
             ) + "op allNotes = notes[title]\n";
         check(&src).unwrap();
+    }
+
+    /// Increment 5: a triggered function's clause is checked as a
+    /// routine's, and it lists no `uses` yet.
+    #[test]
+    fn a_triggered_function_checks_its_trigger_as_a_routine_does() {
+        let every = OK.replace("call($text: text) -> json", "trigger every day 07:00Z");
+        check(&every).unwrap();
+        let when = OK.replace(
+            "call($text: text) -> json",
+            "trigger when notes.notes.created",
+        );
+        check(&when).unwrap();
+        for (src, why) in [
+            (
+                OK.replace(
+                    "call($text: text) -> json",
+                    "trigger when other.notes.created",
+                ),
+                "this program is domain `notes`, so it would never fire",
+            ),
+            (
+                OK.replace(
+                    "call($text: text) -> json",
+                    "trigger when notes.nothing.created",
+                ),
+                "which this program does not declare",
+            ),
+            (
+                OK.replace("call($text: text) -> json", "trigger when notes.*.created"),
+                "A wildcard entity is not built yet",
+            ),
+        ] {
+            let e = check(&src).expect_err(&src);
+            assert!(
+                e.contains("function `suggestTitle`") && e.contains(why),
+                "{e}"
+            );
+        }
+        let src = every.replace("  secrets llmKey\n", "  secrets llmKey\n  uses allNotes\n")
+            + "op allNotes = notes[title]\n";
+        let e = check(&src).unwrap_err();
+        assert!(
+            e.contains("not built yet") && e.contains("`routine`"),
+            "{e}"
+        );
     }
 
     #[test]

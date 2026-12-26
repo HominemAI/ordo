@@ -78,7 +78,9 @@ fn parse_program_noting(src: &str) -> Result<(Program, Vec<crate::Span>), ParseE
             TokenKind::Ident(w) if w == "secret" => prog.secrets.push(secret_decl(&mut p, src)?),
             // `function` is contextual the same way: a declaration head
             // only here, so a field or an expression function keeps it.
-            TokenKind::Ident(w) if w == "function" => prog.functions.push(function_decl(&mut p)?),
+            TokenKind::Ident(w) if w == "function" => {
+                prog.functions.push(function_decl(&mut p, src)?)
+            }
             TokenKind::Keyword(Keyword::Auth) => {
                 let a = crate::auth::auth_decl(&mut p)?;
                 if prog.auth.is_some() {
@@ -467,11 +469,11 @@ pub(crate) fn segment(p: &mut Parser, what: &str) -> Result<Ident, ParseError> {
 
 // ── backend functions ────────────────────────────────────────────────────
 
-/// `function name [in domain] { call(...) -> json [by member]  code "..."
-/// [egress host, …] [secrets name, …] [uses op, …] [limit …] [nopause] }`
+/// `function name [in domain] { call(...) -> json [by member] | trigger …
+///   code "..." [egress host, …] [secrets name, …] [uses op, …] [limit …] [nopause] }`
 /// (`plan-backend-functions.md` §4.1). Inside the braces the lexer emits no
 /// line breaks, so each clause is found by its leading word.
-fn function_decl(p: &mut Parser) -> Result<crate::decl::FunctionDecl, ParseError> {
+fn function_decl(p: &mut Parser, src: &str) -> Result<crate::decl::FunctionDecl, ParseError> {
     use crate::decl::{FunctionDecl, FunctionHost, FunctionLimits};
     let start = p.bump().span; // `function`
     let name = ident(p, "a function name")?;
@@ -489,6 +491,7 @@ fn function_decl(p: &mut Parser) -> Result<crate::decl::FunctionDecl, ParseError
     let mut uses: Vec<Ident> = Vec::new();
     let mut limits = FunctionLimits::default();
     let mut nopause = false;
+    let mut trigger: Option<(RoutineTrigger, Span)> = None;
 
     loop {
         let here = p.tok().span;
@@ -499,10 +502,11 @@ fn function_decl(p: &mut Parser) -> Result<crate::decl::FunctionDecl, ParseError
                 nopause = true;
             }
             TokenKind::Keyword(Keyword::Trigger) => {
-                return Err(p.err_here(
-                    "a function woken by a schedule or a change is not built yet; \
-                     increment 1 builds `call(...) -> json`, called from the page",
-                ));
+                p.bump();
+                if trigger.is_some() {
+                    return Err(p.err_at(here, "a function has one `trigger` clause"));
+                }
+                trigger = Some(function_trigger(p, src)?);
             }
             TokenKind::Ident(w) => match w.as_str() {
                 "call" => {
@@ -632,30 +636,58 @@ fn function_decl(p: &mut Parser) -> Result<crate::decl::FunctionDecl, ParseError
                 }
                 _ => {
                     return Err(p.err_here(format!(
-                        "expected a function clause (`call`, `code`, `egress`, `secrets`, \
-                         `uses`, `limit`, `nopause`), found `{w}`"
+                        "expected a function clause (`call`, `trigger`, `code`, `egress`, \
+                         `secrets`, `uses`, `limit`, `nopause`), found `{w}`"
                     )))
                 }
             },
             other => {
                 return Err(p.err_here(format!(
-                    "expected a function clause (`call`, `code`, `egress`, `secrets`, \
-                     `uses`, `limit`, `nopause`), found {}",
+                    "expected a function clause (`call`, `trigger`, `code`, `egress`, \
+                     `secrets`, `uses`, `limit`, `nopause`), found {}",
                     describe(&other)
                 )))
             }
         }
     }
     let end = p.expect(&TokenKind::RBrace, "`}` closing the function")?;
-    let Some((params, returns, by, call_span)) = call else {
-        return Err(p.err_at(
-            start.to(end.span),
-            format!(
-                "function `{}` has no `call(...) -> json` clause: increment 1 functions \
-                 are called from the page",
-                name.name
-            ),
-        ));
+    // One wake-up per function (§4.1): the page's `call`, or a `trigger`.
+    let (params, returns, by, call_span) = match (call, &trigger) {
+        (Some(_), Some((_, at))) => {
+            return Err(p.err_at(
+                *at,
+                format!(
+                    "function `{}` has both `call(...)` and `trigger`: a function has one \
+                     wake-up. Keep `call` for the page, or `trigger` for a schedule or a change",
+                    name.name
+                ),
+            ))
+        }
+        (Some(c), None) => c,
+        // A triggered function takes no parameters and answers `json`,
+        // which is logged as its status; no one calls it through the door.
+        (None, Some((_, at))) => (
+            Vec::new(),
+            Ident {
+                name: "json".into(),
+                span: *at,
+            },
+            Ident {
+                name: "member".into(),
+                span: *at,
+            },
+            *at,
+        ),
+        (None, None) => {
+            return Err(p.err_at(
+                start.to(end.span),
+                format!(
+                    "function `{}` has no wake-up: write `call(...) -> json` for the page, or \
+                     `trigger every 5m` or `trigger when <domain>.<entity>.<kind>`",
+                    name.name
+                ),
+            ))
+        }
     };
     let Some((code, code_span)) = code else {
         return Err(p.err_at(
@@ -679,8 +711,26 @@ fn function_decl(p: &mut Parser) -> Result<crate::decl::FunctionDecl, ParseError
         uses,
         limits,
         nopause,
+        trigger,
         call_span,
         span: start.to(end.span),
+    })
+}
+
+/// A function's `trigger` clause: the routine trigger grammar, ending at
+/// the next function clause. A clause word right after a `.` is a pattern
+/// segment (an entity named `code`), not a clause.
+fn function_trigger(p: &mut Parser, src: &str) -> Result<(RoutineTrigger, Span), ParseError> {
+    const CLAUSES: [&str; 7] = [
+        "call", "code", "egress", "secrets", "uses", "limit", "webhook",
+    ];
+    trigger_clause_until(p, src, &|tok, after_dot| {
+        !after_dot
+            && match tok {
+                TokenKind::Ident(w) => CLAUSES.contains(&w.as_str()),
+                TokenKind::Keyword(Keyword::Nopause | Keyword::Trigger) => true,
+                _ => false,
+            }
     })
 }
 
@@ -1098,18 +1148,35 @@ fn notify_clause(p: &mut Parser) -> Result<Option<crate::decl::RoutineNotify>, P
 /// The tokens from after `trigger` up to the word `run` (or `notify`), read
 /// as the text they were written as.
 fn trigger_clause(p: &mut Parser, src: &str) -> Result<(RoutineTrigger, Span), ParseError> {
+    trigger_clause_until(
+        p,
+        src,
+        &|tok, _| matches!(tok, TokenKind::Ident(w) if w == "run" || w == "notify"),
+    )
+}
+
+/// The trigger clause up to the token `stop` says ends it (given the token
+/// and whether the one before it was a `.`), or a brace. One reader for a
+/// routine's clause and a function's.
+fn trigger_clause_until(
+    p: &mut Parser,
+    src: &str,
+    stop: &dyn Fn(&TokenKind, bool) -> bool,
+) -> Result<(RoutineTrigger, Span), ParseError> {
     let first = p.tok().span;
     let mut last = first;
     let mut n = 0;
+    let mut after_dot = false;
     loop {
-        match p.peek() {
-            TokenKind::Ident(w) if w == "run" || w == "notify" => break,
-            TokenKind::Eof | TokenKind::RBrace | TokenKind::LBrace => break,
-            _ => {
-                last = p.bump().span;
-                n += 1;
-            }
+        let tok = p.peek().clone();
+        if matches!(tok, TokenKind::Eof | TokenKind::RBrace | TokenKind::LBrace)
+            || stop(&tok, after_dot)
+        {
+            break;
         }
+        after_dot = matches!(tok, TokenKind::Dot);
+        last = p.bump().span;
+        n += 1;
     }
     if n == 0 {
         return Err(p.err_at(first, "`trigger` takes `every …` or `when …`"));

@@ -1,11 +1,13 @@
-import { defineConfig, devices } from '@playwright/test';
+import { defineConfig, devices, type Project } from '@playwright/test';
 
 // The two-deployment stack (stack.sh) is Playwright's web server: the
 // identity service, notes v2 and note_viewer, each with its own database
 // role and schema. note_viewer reads notes v2 through notes v2's door.
-// Chromium only: the virtual passkey device (Chrome DevTools' WebAuthn
-// domain) is Chromium's. The flows share the stack's people, so they run in
-// order in one worker.
+// The flows share the stack's people, so they run in order in one worker.
+// Chromium runs every project. `E2E_BROWSER=firefox` runs the browser flows
+// in Firefox on a fresh stack, after `door`, which stays Chromium: in one run
+// they would follow `narrowed`, which leaves the grant narrowed. The passkey
+// device is examples/e2e-shared/passkeys.ts.
 //
 // The identity service is reached over https with the test fixture's
 // `localhost` certificate (tls-front.mjs). Chromium refuses a passkey on a
@@ -19,9 +21,19 @@ import { defineConfig, devices } from '@playwright/test';
 // destroys its own. CI: .github/workflows/federation-e2e.yml.
 const viewerPage = `http://localhost:${process.env['E2E_VIEWER_PAGE_PORT'] ?? '5291'}`;
 const ci = !!process.env['CI'];
+const firefox = process.env['E2E_BROWSER'] === 'firefox';
 
 /** `openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64` of the fixture leaf. */
 const FIXTURE_LEAF_SPKI = 'dmjOrASrxqt8nLqNAaxP7LuJUpdPzc/F+u3D3xlxBMs=';
+
+/** The projects of this run: all of Chromium's, or `door` and Firefox. */
+function only(chromium: Project[]): Project[] {
+  if (!firefox) return chromium;
+  return [
+    ...chromium.filter((p) => p.name === 'door'),
+    { name: 'firefox', testMatch: /browser\/.*\.spec\.ts/, dependencies: ['door'], use: { ...devices['Desktop Firefox'] } },
+  ];
+}
 
 export default defineConfig({
   testDir: 'tests',
@@ -32,12 +44,12 @@ export default defineConfig({
   timeout: 120_000,
   expect: { timeout: 15_000 },
   reporter: [['list']],
-  outputDir: 'test-results',
+  outputDir: firefox ? 'test-results/firefox' : 'test-results',
   use: {
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
-  projects: [
+  projects: only([
     // note_viewer's grantee key, registered by stack.sh from `ordo peers
     // key --direct`, is the one its door shows; its key is registered again
     // with `std.peer.registerKey`, and its apply through its door is checked
@@ -146,7 +158,7 @@ export default defineConfig({
         launchOptions: { args: [`--ignore-certificate-errors-spki-list=${FIXTURE_LEAF_SPKI}`] },
       },
     },
-  ],
+  ]),
   webServer: {
     command: 'bash stack.sh',
     url: viewerPage,

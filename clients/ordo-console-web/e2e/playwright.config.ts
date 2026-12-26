@@ -3,8 +3,10 @@ import { defineConfig, devices } from '@playwright/test';
 // The throwaway console stack (stack.sh) is Playwright's web server. Locally a
 // stack already running on the same port is reused.
 //
-// Two projects, both Chromium: the virtual passkey device (Chrome DevTools'
-// WebAuthn domain) is Chromium only, and every console screen needs a passkey.
+// Chromium runs every project. Firefox runs the sign-in flows on a fresh
+// stack of its own, since the first-run setup happens once:
+// `E2E_BROWSER=firefox npx playwright test`. Every console screen needs a
+// passkey (examples/e2e-shared/passkeys.ts).
 // - `browser`: the sign-in flows on a desktop window.
 // - `runtime`: the supervisor's screens on a desktop window, after `browser`
 //   (it comes in with `ordo console recover`). The stack's deployment is the
@@ -17,6 +19,7 @@ import { defineConfig, devices } from '@playwright/test';
 // the owner the first-run flow made, and come in with `ordo console recover`.
 const consoleUrl = `http://localhost:${process.env['E2E_CONSOLE_PORT'] ?? '4680'}`;
 const ci = !!process.env['CI'];
+const firefox = process.env['E2E_BROWSER'] === 'firefox';
 // The console on the identity service (stack-identity.sh).
 const identityConsoleUrl = `http://localhost:${process.env['E2E_ID_CONSOLE_PORT'] ?? '4683'}`;
 
@@ -30,17 +33,17 @@ export default defineConfig({
   expect: { timeout: 10_000 },
   reporter: [
     ['list'],
-    ['html', { outputFolder: 'report/html', open: 'never' }],
-    ['json', { outputFile: 'report/results.json' }],
+    ['html', { outputFolder: firefox ? 'report/firefox-html' : 'report/html', open: 'never' }],
+    ['json', { outputFile: firefox ? 'report/firefox-results.json' : 'report/results.json' }],
   ],
-  outputDir: 'test-results',
+  outputDir: firefox ? 'test-results/firefox' : 'test-results',
   use: {
     baseURL: consoleUrl,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
   },
-  projects: [
+  projects: firefox ? [{ name: 'firefox', testMatch: /console\.spec\.ts/, use: { ...devices['Desktop Firefox'] } }] : [
     { name: 'browser', testMatch: /console\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
     { name: 'runtime', testMatch: /runtime\.spec\.ts/, dependencies: ['browser'], use: { ...devices['Desktop Chrome'] } },
     { name: 'phone', testMatch: /phone\.spec\.ts/, dependencies: ['runtime'], use: { ...devices['Pixel 7'] } },

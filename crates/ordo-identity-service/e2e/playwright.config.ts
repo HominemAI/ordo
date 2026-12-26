@@ -1,9 +1,9 @@
 import { defineConfig, devices } from '@playwright/test';
 
 // The throwaway identity service (stack.sh) is Playwright's web server.
-// Chromium only: the virtual passkey device (Chrome DevTools' WebAuthn
-// domain) is Chromium's. The flows share one deployment's people, so they
-// run in order in one worker.
+// Chromium and Firefox, with the passkey device of
+// examples/e2e-shared/passkeys.ts. The flows share one deployment's people,
+// so they run in order in one worker.
 //
 // Run: `cargo build -p ordo-identity-service`, `npm install` here (the
 // console e2e's node_modules, linked, works too), then `npx playwright test`.
@@ -28,7 +28,11 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
-  projects: [{ name: 'browser', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: 'browser', use: { ...devices['Desktop Chrome'] } },
+    // Firefox runs the same spec after Chromium, on the same service.
+    { name: 'firefox', dependencies: ['browser'], use: { ...devices['Desktop Firefox'] } },
+  ],
   webServer: {
     command: 'bash stack.sh',
     url: `${origin}/health/ready`,

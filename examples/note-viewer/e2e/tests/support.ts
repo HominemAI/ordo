@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { expect, type Browser, type Page } from '@playwright/test';
+import { passkeyDevice } from '../../../e2e-shared/passkeys.js';
 
 /** What stack.sh wrote to $E2E_STATE/stack.json. */
 export interface Stack {
@@ -61,19 +62,7 @@ export function sqlAs(role: string, statement: string): string {
 export async function person(browser: Browser) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
-  const cdp = await context.newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
-    options: {
-      protocol: 'ctap2',
-      transport: 'internal',
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
-  const passkeys = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length;
+  const { count: passkeys } = await passkeyDevice(context);
   return { context, page, passkeys };
 }
 

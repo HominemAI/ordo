@@ -14,6 +14,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { expect, test, type Browser, type Page } from '@playwright/test';
+import { passkeyDevice } from '../../../../examples/e2e-shared/passkeys.js';
 
 interface Stack {
   origin: string;
@@ -44,39 +45,13 @@ function invite(label: string): string {
 async function person(browser: Browser) {
   const context = await browser.newContext();
   const page = await context.newPage();
-  const cdp = await context.newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
-    options: {
-      protocol: 'ctap2',
-      transport: 'internal',
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
+  const device = await passkeyDevice(context);
   const problems: string[] = [];
   page.on('console', (m) => {
     if (/Content Security Policy|Refused to|TrustedHTML|Trusted Type/i.test(m.text())) problems.push(m.text());
   });
   page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
-  const credentials = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
-  const count = async () => (await credentials()).length;
-  /** Take the device's passkeys off it, as if it were a new device; `back` puts them back. */
-  const setAside = async () => {
-    const held = await credentials();
-    await cdp.send('WebAuthn.clearCredentials', { authenticatorId });
-    return {
-      back: async () => {
-        const now = await credentials();
-        await cdp.send('WebAuthn.clearCredentials', { authenticatorId });
-        for (const credential of held) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
-        return now;
-      },
-    };
-  };
-  return { context, page, problems, count, setAside };
+  return { context, page, problems, count: device.count, setAside: device.setAside };
 }
 
 /** Nothing scrolls sideways, at the current size and at phone width. */
@@ -138,7 +113,10 @@ function passkeyItems(page: Page) {
 test('sign up by link, manage passkeys and codes, sign out and in, recover on a new device', async ({ browser }) => {
   const dana = await person(browser);
   const { page } = dana;
-  const first = readFileSync(`${stack().data}/first-invite`, 'utf8').trim();
+  // The two browser projects share one service: the first start's invite is
+  // Chromium's, and it is spent by the time Firefox runs.
+  const first =
+    test.info().project.name === 'browser' ? readFileSync(`${stack().data}/first-invite`, 'utf8').trim() : invite('Dana');
   let codes = await join(page, first, 'Dana');
 
   await test.step('the account lists one passkey and offers no way to remove it', async () => {
@@ -410,7 +388,9 @@ test('open sign-up makes an account for one app and goes back to it', async ({ b
     // An admin of the service registers `notes` with open sign-up.
     const hal = await person(browser);
     await join(hal.page, invite('Hal'), 'Hal');
-    const registered = await hal.page.evaluate(async (origin) => {
+    // One handle per browser project: they share one service.
+    const handle = `notes-${test.info().project.name}`;
+    const registered = await hal.page.evaluate(async ([origin, handle]) => {
       const call = async (path: string, body: unknown, token?: string) => {
         const res = await fetch(path, {
           method: 'POST',
@@ -423,15 +403,15 @@ test('open sign-up makes an account for one app and goes back to it', async ({ b
       const { token } = await call('/token', { aud: 'ordo-deployment:main' });
       // An app registers where the browser may go back to, and is no
       // client origin of the service.
-      return call('/deployments', { handle: 'notes', returnUrls: [`${origin}/`], signUp: 'open' }, token as string);
-    }, app);
+      return call('/deployments', { handle, returnUrls: [`${origin}/`], signUp: 'open' }, token as string);
+    }, [app, handle] as const);
     expect(registered['signUp']).toBe('open');
     await hal.context.close();
 
     // Someone with no invite makes an account from the app's link.
     const ivy = await person(browser);
     const { page } = ivy;
-    await page.goto(`/sign-up?deployment=notes&return=${encodeURIComponent(`${app}/back`)}`);
+    await page.goto(`/sign-up?deployment=${handle}&return=${encodeURIComponent(`${app}/back`)}`);
     await expect(page.getByRole('heading', { name: 'Create an account' })).toBeVisible();
     await fits(page);
     await page.getByLabel('Your name').fill('Ivy');

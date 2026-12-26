@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { passkeyDevice as virtualDevice } from '../../../../examples/e2e-shared/passkeys.js';
 
 export interface Stack {
   readonly console: string;
@@ -52,9 +53,8 @@ export function recoverCode(): string {
 }
 
 /**
- * A virtual passkey device on this page (Chrome DevTools' WebAuthn domain).
- * It holds discoverable credentials and answers at once, as a person
- * touching the sensor would. `lose()` wipes it: a lost passkey.
+ * The passkey device of this page's context (examples/e2e-shared/passkeys.ts).
+ * `lose()` wipes it: a lost passkey.
  */
 export interface PasskeyDevice {
   lose: () => Promise<void>;
@@ -68,34 +68,18 @@ export interface PasskeyDevice {
 }
 
 export async function passkeyDevice(page: Page): Promise<PasskeyDevice> {
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
-    options: {
-      protocol: 'ctap2',
-      transport: 'internal',
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
+  const device = await virtualDevice(page.context());
   return {
-    lose: async () => {
-      await cdp.send('WebAuthn.clearCredentials', { authenticatorId });
-    },
-    count: async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length,
+    lose: device.clear,
+    count: device.count,
     only: async (id, act) => {
       const b64 = (u: string) => u.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-      const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
-      const others = credentials.filter((c) => b64(c.credentialId) !== b64(id));
-      for (const c of others) {
-        await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: c.credentialId });
-      }
+      const others = (await device.list()).filter((c) => b64(c.id) !== b64(id));
+      await device.remove(others);
       try {
         await act();
       } finally {
-        for (const c of others) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential: c });
+        await device.add(others);
       }
     },
   };

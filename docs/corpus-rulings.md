@@ -12547,3 +12547,27 @@ to be the most common. That is ask 14 on the same task.
   owner answered: *"We will do this in parallel with fable."* Read as a go
   to build, in sessions run in parallel. The design is
   `docs/plan-backend-functions.md` sections 7 and 12.
+
+- **2026-12-26, `board-change-a-retired-word-in`, ask 1 (board).** Asked
+  whether to add a board command that swaps a retired word in ruled asks
+  and keeps their answers closed, the owner answered: *"Yes"*.
+  - Built the same day: `board.py reword`. "consumer" became "grantee" in
+    2 built federation tasks, 36 mentions; no ask reopened.
+  - Claude's reasoning: a word swap is not a new question, so the answers
+    still fit. The ask named "consumer" only; "holder" was not changed.
+
+- **2026-12-26, `spec-does-a-routine-reading-a`, ask 1 (board).** First
+  asked whether the spec's "the language has no I/O" should be reworded
+  now that a routine reads a peer, the owner answered: *"Confirm the
+  reading of peer deployment here. There is ambiguity that could indicate
+  the a granter routine could read from a grantee deployment and that
+  should not be the case."* Confirmed in code
+  (`crates/ordo-schema/src/routine.rs`: a routine may name only a `peer`
+  block of its own file, and only a grantee has one). Asked again with the
+  direction stated, the owner answered: *"This should be an inherited
+  implication but if needed we can add the redundancy for now."*
+  - Ruled: a granter's routine never reads a grantee.
+  - Claude's reading: the reworded line may say so, as a redundancy; the
+    direction already follows from who holds a `peer` block. The wording
+    change is queued behind PR 231, which edits the same glossary
+    paragraph.

@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26. Waiting on your go: PR 234 (notes e2e fix, [[notes-e2e-groups-broken-unseen]]). Function triggers are draft PR 235, reviewed ([[backend-functions-started-by-a-schedule]]): 1 ask, and parts still owed. The review found a defect in the routine engine, confirmed in code: [[a-routine-run-claimed-by-a]], 1 ask. Running: [[cdk-catch-up]] (the fx rename onto PR 233, then pull request 2) and [[firefox-in-every-browser-test]] (passkey spike). 1 marketing-site test failed on bleeding and is being rerun.",
+ "text": "2026-12-26. 2 pull requests are green and wait on your go: PR 234 (notes e2e fix, [[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]], with the fx and fn names); PR 236 follows 233. 2 asks: [[a-routine-run-claimed-by-a]] and [[backend-functions-started-by-a-schedule]] (draft PR 235, its remaining parts building). Running: [[firefox-in-every-browser-test]] (passkey spike). 2 flakes filed: [[marketing-site-lifecycle-flake]], [[sdk-manager-released-row-flake]].",
  "tiles": [
   [
    "4,060",
@@ -59,16 +59,16 @@
    "why": "PR 234 waits on your go"
   },
   {
+   "id": "cdk-catch-up",
+   "why": "PR 233 waits on your go"
+  },
+  {
    "id": "a-routine-run-claimed-by-a",
    "why": "1 ask: fix before triggers merge"
   },
   {
    "id": "backend-functions-started-by-a-schedule",
    "why": "1 ask: runs side by side"
-  },
-  {
-   "id": "cdk-catch-up",
-   "why": "rename going onto PR 233"
   },
   {
    "id": "firefox-in-every-browser-test",

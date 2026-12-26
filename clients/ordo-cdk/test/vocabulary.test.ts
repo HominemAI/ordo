@@ -134,12 +134,12 @@ describe('every absent word says why', () => {
     });
   }
 
-  it('the out-of-scope words are `whole` and `filled`', () => {
+  it('the one out-of-scope word is `whole`', () => {
     // A tripwire, not a rule: `out-of-scope` is a debt, and the moment a
     // second one appears somebody has to decide whether the README's
     // exclusions section still tells the truth.
     const scoped = KEYWORDS.filter((w: Word) => w.tag === 'out-of-scope').map((w) => w.word);
-    expect(scoped).toEqual(['whole', 'filled']);
+    expect(scoped).toEqual(['whole']);
   });
 });
 

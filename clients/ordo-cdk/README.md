@@ -139,10 +139,10 @@ wrote it thought of; a walk that matches every AST enum exhaustively cannot
 skip one silently. A node kind with no builder spelling either fails the
 build or is reported by name.
 
-**Score: 46 of 46 corpus programs round-trip, with no builder misses.** The
+**Score: 49 of 49 corpus programs round-trip, with no builder misses.** The
 corpus is both conformance fixtures (`market`, `wide`), the `auth` block, the
 fixtures in `crates/ordo-gen/tests/fixtures` (`external`, `grant`,
-`function`) and every fenced block of
+`function`, `modifiers`, `routine`) and every fenced block of
 `docs/syntax-examples.md` that `parse_program` accepts.
 
 **"Canonical".** The plan says `synth` emits canonical `.ordo` *via
@@ -166,8 +166,8 @@ grammar moves.
   : `definition-language.md` §8's *"All illustrative syntax [lean]: concepts
   settled, file format not final"*. A declaration form **is** the file format.
 - `app` / `page`: `ui-gen.md` §5, whose block set is explicitly still open.
-- `space`, `filled`: reserved so they cannot head a clause by accident; no
-  declaration form uses them.
+- `space`: reserved so it cannot head a clause by accident; no declaration
+  form uses it.
 - Every **event kind** (`created converged deleted written ingested fed
   reverted`) as a word of its own. They are written inside the `when('…')`
   pattern string, `<domain>.<entity>.<kind>`, and the parser checks them
@@ -179,10 +179,12 @@ grammar moves.
 - **`whole`.** It is a special form, not a pipeline step, and it does not
   compose. A builder for it would be a second skeleton, not vocabulary added
   to this one, and the corpus excludes `whole` blocks by name.
-- **`filled`.** The language accepts it on a parameter since 2026-10-04
-  (`$today: date filled`), and the generated client fills a `date` or
-  `datetime` one. The builder has no way to mark a parameter `filled` yet,
-  so a program that needs one is written in `.ordo`.
+
+**Covered: the small marks.** `edition(2)` prints the `edition` line.
+`.index()` marks one open field; `.indexed()` is the blind index of a sealed
+one. `.stdSealed()` on an entity prints `std sealed`. `.filled()` on a
+parameter prints `$today: date filled`, and the generated client fills it.
+A routine takes `notify: { level: 'admin', text: 'A reminder is due' }`.
 
 **Covered: writes.** `set` and `del` are in the op grammar, so they are here:
 `b.set(entity, fields)`, `b.del(entity, cond)`, `.where()`, `.subtree()`, and

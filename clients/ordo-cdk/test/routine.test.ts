@@ -113,8 +113,61 @@ describe('routine', () => {
   });
 
   it('refuses a malformed trigger and an empty body', () => {
-    expect(() => every('soon')).toThrow(/expected/);
+    expect(() => every('soon')).toThrow(/is not `<number><unit>`/);
     expect(() => daily('09:00')).toThrow(/UTC/);
     expect(() => routine('x', { trigger: every('5m') }, () => [])).toThrow(/at least one/);
+  });
+
+  // Each refusal is the parser's (`trigger.rs`, `duration_secs` and `daily`).
+  it('refuses the periods the parser refuses', () => {
+    expect(() => every('0m')).toThrow(/a period of zero is not a schedule/);
+    expect(() => every('500ms')).toThrow(/below the clock's resolution/);
+    expect(() => every('1mo')).toThrow(/not a fixed number of seconds/);
+    expect(() => every('1y')).toThrow(/not a fixed number of seconds/);
+    expect(() => every('5q')).toThrow(/`q` is not a duration unit/);
+    expect(() => every('5')).toThrow(/is not `<number><unit>`/);
+    expect(() => every('99999999999999999999s')).toThrow(/is not a whole number/);
+    expect(() => every('5 m')).toThrow(/a schedule is/);
+    expect(() => when('a.b.created', { debounce: '0s' })).toThrow(/period of zero/);
+    expect(() => when('a.b.created', { debounce: '10ms' })).toThrow(/resolution/);
+    expect(every('2w')).toEqual({ k: 'clock', schedule: 'every 2w' });
+  });
+
+  it('refuses the daily times the parser refuses', () => {
+    expect(() => daily('99:99Z')).toThrow(/two-digit `HH:MM` in 24-hour UTC/);
+    expect(() => daily('24:00Z')).toThrow(/24-hour UTC/);
+    expect(() => daily('23:60Z')).toThrow(/24-hour UTC/);
+    expect(() => daily('9:00Z')).toThrow(/two-digit/);
+    expect(() => daily('0900Z')).toThrow(/`HH:MM` before the `Z`/);
+    expect(daily('23:59Z')).toEqual({ k: 'clock', schedule: 'every day 23:59Z' });
+  });
+
+  it('prints a notify line between the trigger and run', () => {
+    const r = routine(
+      'remind',
+      { trigger: every('30s'), notify: { level: 'admin', text: 'A "reminder" is due' } },
+      (b) => [b.del('drafts', f.done.eq(lit(true)))],
+    );
+    expect(synth(r)).toBe(
+      [
+        'routine remind {',
+        '  trigger every 30s',
+        '  notify admin "A \\"reminder\\" is due"',
+        '  run:',
+        '    del drafts(done == true)',
+        '}',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('refuses a notify level that is not a name', () => {
+    expect(() =>
+      routine(
+        'x',
+        { trigger: every('5m'), notify: { level: 'site admin', text: 'hi' } },
+        (b) => [b.del('drafts', f.done.eq(lit(true)))],
+      ),
+    ).toThrow(/the acl level whose holders are told/);
   });
 });

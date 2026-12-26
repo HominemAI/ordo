@@ -2085,3 +2085,5 @@
 {"seq": 2087, "item": "cdk-catch-up", "ask": 1, "at": "2026-12-26T12:27:33Z", "status": "open", "text": "what is an expression function? Explain.", "source": "page", "read": true}
 {"seq": 2088, "item": "spec-does-a-routine-reading-a", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "This should be an inherited implication but if needed we can add the redundancy for now.", "source": "record", "read": true}
 {"seq": 2089, "item": "cdk-catch-up", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "yes record it (in conversation, to: fx for the built-in expression functions and fn for backend functions in the CDK, the rename made in PR 233). Earlier the same day: okay we'll keep function.", "source": "record", "read": true}
+{"seq": 2090, "item": "firefox-in-every-browser-test", "ask": 1, "at": "2026-12-26T12:51:37Z", "status": "open", "text": "Why can we not add passkey testing for chromium?", "source": "page", "read": false}
+{"seq": 2091, "item": "firefox-in-every-browser-test", "ask": 2, "at": "2026-12-26T12:51:55Z", "status": "open", "text": "yes", "source": "page", "read": false}

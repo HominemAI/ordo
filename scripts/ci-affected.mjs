@@ -487,8 +487,11 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
       // The federation e2e runs notes v2 beside note_viewer.
       if (app === 'notes-v2' || app === 'notes-v3' || app === 'note-viewer') flags.federationE2e = true;
       if (app === 'teamspace' || app === 'e2e-common') flags.teamspaceE2e = true;
-      // The developer's sign-in, shared by both suites.
-      if (app === 'e2e-shared') flags.notesE2e = flags.federationE2e = true;
+      // The developer's sign-in and the passkey device, shared by the suites.
+      if (app === 'e2e-shared') {
+        flags.notesE2e = flags.federationE2e = flags.consoleE2e = true;
+        flags.identityE2e = flags.marketingSiteE2e = true;
+      }
       reader(f);
       continue;
     }

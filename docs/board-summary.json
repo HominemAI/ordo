@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26. Running: [[cdk-catch-up]] pull request 1 of 3 (the gap list is on the task: 13 gaps), [[firefox-in-every-browser-test]], and ask 15 of [[federation-service-calls-past-own-space]]. [[backend-functions-started-by-a-schedule]] starts when the ask 15 pull request is open. Built: [[board-change-a-retired-word-in]]. 2 asks for you: the CDK builder's name, and [[spec-does-a-routine-reading-a]], put again with the direction stated.",
+ "text": "2026-12-26. Correction: the notes e2e is broken on bleeding in 4 groups; a push never runs them, so the merge's green missed it: [[notes-e2e-groups-broken-unseen]], fix building. PR 231 (ask 15 of [[federation-service-calls-past-own-space]]) is green and waits on your go. PR 232 [[firefox-in-every-browser-test]]: every Firefox test fails for want of a passkey, 2 asks. Building: [[cdk-catch-up]] pull request 1, [[backend-functions-started-by-a-schedule]] increment 5.",
  "tiles": [
   [
    "4,060",
@@ -55,24 +55,28 @@
  ],
  "look": [
   {
+   "id": "notes-e2e-groups-broken-unseen",
+   "why": "fix building"
+  },
+  {
+   "id": "federation-service-calls-past-own-space",
+   "why": "PR 231 waits on your go"
+  },
+  {
+   "id": "firefox-in-every-browser-test",
+   "why": "2 asks"
+  },
+  {
    "id": "cdk-catch-up",
    "why": "1 ask: the builder's name"
   },
   {
-   "id": "spec-does-a-routine-reading-a",
-   "why": "1 ask, put again"
-  },
-  {
-   "id": "firefox-in-every-browser-test",
-   "why": "building"
-  },
-  {
-   "id": "federation-service-calls-past-own-space",
-   "why": "ask 15 building"
-  },
-  {
    "id": "backend-functions-started-by-a-schedule",
-   "why": "queued behind ask 15"
+   "why": "increment 5 building"
+  },
+  {
+   "id": "spec-does-a-routine-reading-a",
+   "why": "queued behind PR 231"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

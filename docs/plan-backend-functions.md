@@ -611,8 +611,8 @@ Each ships alone and is useful alone.
 - **Who.** `function:<name>@<version>`, `wake` `trigger` in `$fnruns`.
   Blocked calls go through `keep_run`, to the run and the security log.
 - **Ops** (second pass, 2026-12-26). `uses` works on a triggered function.
-  An op runs through the routine's own path: `Bound` and `run_used_op` in
-  `routines.rs`, `write_woken` and `read_woken` in
+  An op runs through the routine's own path: `RowBound` and `run_used_op` in
+  `crates/ordo-host/src/woken.rs`, `write_woken` and `read_woken` in
   `ordo-conformance/src/routine.rs`. Guards pass, a change run is bounded
   to the changed rows and one ref away, and the group's actor is
   `function:<name>@<version>` (`Actor::Function`). The checks are the

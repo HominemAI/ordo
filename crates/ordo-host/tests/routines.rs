@@ -1870,12 +1870,12 @@ async fn a_changed_functions_ops_reach_only_the_changed_rows() {
     assert!(run[3].contains("change counters 0"), "{}", run[3]);
     let changed = "SELECT \"id\" FROM \"orders\" WHERE \"reviewed\" AND \"archived\"";
     let touched = "SELECT \"id\" FROM \"orders\" WHERE \"reviewed\" OR \"archived\"";
-    assert_eq!(column(&pool, changed).await, [new.clone()]);
-    assert_eq!(column(&pool, touched).await, [new.clone()]);
+    assert_eq!(column(&pool, changed).await, std::slice::from_ref(&new));
+    assert_eq!(column(&pool, touched).await, std::slice::from_ref(&new));
     // One ref away: the changed order's line, and not the other's.
     assert_eq!(
         column(&pool, "SELECT \"order\" FROM \"lines\" WHERE NOT \"stale\"").await,
-        [new.clone()]
+        std::slice::from_ref(&new)
     );
     assert_eq!(column(&pool, "SELECT \"n\" FROM \"counters\"").await, ["1"]);
 

@@ -95,6 +95,7 @@ pub mod tenant_erased_ops;
 pub mod tenant_ops;
 pub mod tenant_touches;
 pub mod tightened;
+mod woken;
 pub mod worker;
 pub mod workers;
 

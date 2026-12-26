@@ -37,7 +37,7 @@
 //!
 //! **Ops from a triggered function** (increment 5). No person is calling, so
 //! there is no delegation. [`WokenOps`] runs each op by a routine's rules,
-//! through the routine's own path ([`crate::routines::run_used_op`]): guards
+//! through the routine's own path ([`crate::woken::run_used_op`]): guards
 //! pass, and a change run reaches only the rows of the change unless the
 //! function is `unguarded`. Each write lands as `function:<name>@<version>`.
 //!
@@ -1316,7 +1316,7 @@ impl FnOps for CallerOps {
 ///
 /// A delete is not closed to it as to a delegated caller: no person's
 /// authority is lent, and a routine deletes too. What it may do is its
-/// `uses`, and under a change the rows [`crate::routines::Bound`] reaches.
+/// `uses`, and under a change the rows [`crate::woken::RowBound`] reaches.
 struct WokenOps {
     gate: OpGate,
     /// `nopause` on the function, as on a routine: its ops run in a paused
@@ -1326,7 +1326,7 @@ struct WokenOps {
     version: String,
     /// `<name>@<version>`: who the chain names.
     actor: String,
-    bound_by: crate::routines::Bound,
+    bound_by: crate::woken::RowBound,
     /// The run's own instant, in seconds.
     at: u64,
 }
@@ -1369,7 +1369,7 @@ impl FnOps for WokenOps {
         let spec = bound.live.specs.get(op).ok_or_else(|| no_such_op(op))?;
         let params = ordo_api::bind::bind_params(&spec, &args).map_err(|e| op_error(op, e))?;
         let call = crate::FixtureExecutor::call_source(&spec, &params).map_err(refused)?;
-        let rows = crate::routines::run_used_op(
+        let rows = crate::woken::run_used_op(
             &self.gate.spaces,
             &bound,
             op,
@@ -1740,7 +1740,7 @@ impl HostFunctions {
             nopause: entry.decl.nopause,
             version: entry.version.clone(),
             actor: format!("{name}@{}", entry.version),
-            bound_by: crate::routines::Bound::of(trigger, entry.decl.unguarded, &run.ids),
+            bound_by: crate::woken::RowBound::of(trigger, entry.decl.unguarded, &run.ids),
             at,
         });
         let input = serde_json::json!({

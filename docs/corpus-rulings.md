@@ -12571,3 +12571,23 @@ to be the most common. That is ask 14 on the same task.
     direction already follows from who holds a `peer` block. The wording
     change is queued behind PR 231, which edits the same glossary
     paragraph.
+
+- **2026-12-26, `cdk-catch-up`, ask 1 (board and conversation).** The plan
+  named the CDK builder for a backend function `fn(...)`, and the CDK
+  already used `fn` for the language's built-in expression functions
+  (`fn.month(...)`). Claude recommended `backendFunction`. The owner asked
+  what an expression function is, then in conversation proposed renaming
+  the built-ins' namespace so that `fn` is free, and weighed whether the
+  concept needs another word (system call, procedure). On the concept:
+  *"okay we'll keep function."* On the namespace he turned down `x` (*"x is
+  that standard var"*), found `expr` verbose, and asked about `xp`, `ex` and
+  `fx`. Asked "Shall I record `fx` and `fn` as your decision and have the
+  rename made in PR 233?", he answered: *"yes record it"*.
+  - Ruled: the concept stays "function" (backend function in prose).
+  - Ruled: in the CDK, the built-in expression functions are `fx`
+    (`fx.month(...)`), and a backend function is built with `fn(...)`, as
+    the CLI, the tables and the code path already say.
+  - Claude's reasoning for `fx`: a spreadsheet's formula bar is labelled fx
+    and lists its built-in functions; no habitual variable is named `fx`.
+    Its cost: FX also reads as foreign exchange beside the `money` type.
+  - This breaks CDK files that say `fn.month(...)`; they change to `fx`.

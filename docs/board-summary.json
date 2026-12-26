@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26, paused for a restart. Merged: PR 231 (ask 15); its e2e runs on bleeding are dispatched, not yet counted. Every branch is pushed. To resume: [[cdk-catch-up]] (finish the fx rename, then PR 233 and pull request 2), [[backend-functions-started-by-a-schedule]] (open the draft), [[notes-e2e-groups-broken-unseen]] (count the run, open the pull request), [[firefox-in-every-browser-test]] (ruled: try Playwright's credentials API). New: [[function-code-store-deadlock]].",
+ "text": "2026-12-26, resumed. PR 234 fixes the notes e2e ([[notes-e2e-groups-broken-unseen]]), all 4 groups pass, waits on your go. After PR 231's merge: identity, federation, console e2e pass on bleeding; 1 marketing-site test failed and is being rerun. Running: [[cdk-catch-up]] (the fx rename onto PR 233, then pull request 2), [[firefox-in-every-browser-test]] (passkey spike), [[backend-functions-started-by-a-schedule]] (review, then a draft). The no-I/O wording is in the spec: [[spec-does-a-routine-reading-a]].",
  "tiles": [
   [
    "4,060",
@@ -55,28 +55,24 @@
  ],
  "look": [
   {
-   "id": "cdk-catch-up",
-   "why": "rename unfinished"
-  },
-  {
-   "id": "backend-functions-started-by-a-schedule",
-   "why": "increment 5 built, no pull request"
-  },
-  {
    "id": "notes-e2e-groups-broken-unseen",
-   "why": "fix on a branch"
+   "why": "PR 234 waits on your go"
+  },
+  {
+   "id": "cdk-catch-up",
+   "why": "rename going onto PR 233"
   },
   {
    "id": "firefox-in-every-browser-test",
-   "why": "credentials API spike, not started"
+   "why": "passkey spike running"
+  },
+  {
+   "id": "backend-functions-started-by-a-schedule",
+   "why": "increment 5 under review"
   },
   {
    "id": "function-code-store-deadlock",
    "why": "seen once, not fixed"
-  },
-  {
-   "id": "spec-does-a-routine-reading-a",
-   "why": "wording not started"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

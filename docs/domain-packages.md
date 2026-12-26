@@ -87,8 +87,8 @@ Never ships (**the IaC boundary, extended** [settled]):
   shapes can be restructured in a minor version; exports are the compatibility
   surface semver speaks about. Compile-checked at build; a dependent binding
   to a non-exported name fails loudly.
-- **No runtime sandbox, because none is needed** [settled]: the language has
-  no I/O primitives, so a package's routines cannot phone home, read files,
+- **No runtime sandbox, because none is needed** [settled]: a rule names
+  no host, file or socket, so a package's routines cannot phone home, read files,
   or touch anything their compiled scope manifests don't name. Isolation is
   **namespace + manifest**, enforced by the same machinery as everything
   else. The dangerous grain (LLM calls, external APIs) stays in tier-2

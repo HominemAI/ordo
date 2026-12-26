@@ -3926,7 +3926,8 @@ groups. Routine proposal batches apply identically.
 - **Quotas/limits**: counter field + `check` invariant (above), inside one
   atomic group.
 - **External effects ("call Stripe, write the result") use the outbox
-  pattern**: the language has no I/O, so an effect is *data first*. The
+  pattern**: a rule names no host, file or socket, so an effect is *data
+  first*. The
   domain op writes an **intent row** (an ordinary entity: kind, payload
   fields, `status = "pending"`, unique idempotency fields) atomically with
   its domain state in one command group, so intent and cause commit or abort
@@ -4132,8 +4133,11 @@ routine leaseExpiry in estate {
 
 Consequences: compiled once per version like every op; **scopes are derived**
 from the ops the body uses (no hand-declared reads/writes to drift); sandboxing
-is moot because the language has no I/O primitives, so a rule cannot misbehave; and
-user-authored automations are just rules (same grammar, same limits). Retained
+is moot because a rule names no host, file or socket, so a rule cannot misbehave; and
+user-authored automations are just rules (same grammar, same limits). A rule
+reaches its own data and, in a grantee, the ops a granter granted it through
+Ordo (`each -> peer`). A granter's routine reaches nothing in a grantee
+(owner, 2026-12-26). Retained
 `state` may still be declared (enumerated, user-visible, deletable,
 re-derivable).
 

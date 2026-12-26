@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26. 2 pull requests are green and wait on your go: PR 234 (notes e2e fix, [[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]], with the fx and fn names); PR 236 follows 233. 2 asks: [[a-routine-run-claimed-by-a]] and [[backend-functions-started-by-a-schedule]] (draft PR 235, its remaining parts building). Running: [[firefox-in-every-browser-test]] (passkey spike). 2 flakes filed: [[marketing-site-lifecycle-flake]], [[sdk-manager-released-row-flake]].",
+ "text": "2026-12-26. 2 pull requests are green and wait on your go: PR 234 (notes e2e fix, [[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]]); PR 236 follows 233. The Firefox passkey try is back: Playwright's API is a stand-in, not Firefox's passkey code, 2 asks on [[firefox-in-every-browser-test]]. 2 more asks: [[a-routine-run-claimed-by-a]] and [[backend-functions-started-by-a-schedule]] (draft PR 235, its remaining parts building).",
  "tiles": [
   [
    "4,060",
@@ -63,16 +63,16 @@
    "why": "PR 233 waits on your go"
   },
   {
+   "id": "firefox-in-every-browser-test",
+   "why": "2 asks: the stand-in, and Firefox's own passkey"
+  },
+  {
    "id": "a-routine-run-claimed-by-a",
    "why": "1 ask: fix before triggers merge"
   },
   {
    "id": "backend-functions-started-by-a-schedule",
    "why": "1 ask: runs side by side"
-  },
-  {
-   "id": "firefox-in-every-browser-test",
-   "why": "passkey spike running"
   },
   {
    "id": "function-code-store-deadlock",

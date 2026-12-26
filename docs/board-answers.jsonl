@@ -2088,3 +2088,4 @@
 {"seq": 2090, "item": "firefox-in-every-browser-test", "ask": 1, "at": "2026-12-26T12:51:37Z", "status": "open", "text": "Why can we not add passkey testing for chromium?", "source": "page", "read": true}
 {"seq": 2091, "item": "firefox-in-every-browser-test", "ask": 2, "at": "2026-12-26T12:51:55Z", "status": "open", "text": "yes", "source": "page", "read": true}
 {"seq": 2092, "item": "firefox-in-every-browser-test", "ask": 2, "at": "2026-12-26", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2093, "item": "firefox-in-every-browser-test", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "The whole point is to make sure all functionality is consistent accross firefox and chromium. [...] update the board to try the credentials API.", "source": "record", "read": true}

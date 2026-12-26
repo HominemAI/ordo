@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26, paused for a terminal restart. Merged: PR 231 (ask 15); its e2e runs on bleeding are dispatched, not yet counted. Every branch is pushed. To resume: [[cdk-catch-up]] (finish the fx rename, then PR 233 and pull request 2), [[backend-functions-started-by-a-schedule]] (open the draft), [[notes-e2e-groups-broken-unseen]] (count the run, open the pull request). New: [[function-code-store-deadlock]]. 1 ask: [[firefox-in-every-browser-test]].",
+ "text": "2026-12-26, paused for a restart. Merged: PR 231 (ask 15); its e2e runs on bleeding are dispatched, not yet counted. Every branch is pushed. To resume: [[cdk-catch-up]] (finish the fx rename, then PR 233 and pull request 2), [[backend-functions-started-by-a-schedule]] (open the draft), [[notes-e2e-groups-broken-unseen]] (count the run, open the pull request), [[firefox-in-every-browser-test]] (ruled: try Playwright's credentials API). New: [[function-code-store-deadlock]].",
  "tiles": [
   [
    "4,060",
@@ -67,12 +67,12 @@
    "why": "fix on a branch"
   },
   {
-   "id": "function-code-store-deadlock",
-   "why": "seen once, not fixed"
+   "id": "firefox-in-every-browser-test",
+   "why": "credentials API spike, not started"
   },
   {
-   "id": "firefox-in-every-browser-test",
-   "why": "1 ask"
+   "id": "function-code-store-deadlock",
+   "why": "seen once, not fixed"
   },
   {
    "id": "spec-does-a-routine-reading-a",

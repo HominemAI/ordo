@@ -12591,3 +12591,21 @@ to be the most common. That is ask 14 on the same task.
     and lists its built-in functions; no habitual variable is named `fx`.
     Its cost: FX also reads as foreign exchange beside the `money` type.
   - This breaks CDK files that say `fn.month(...)`; they change to `fx`.
+
+- **2026-12-26, `firefox-in-every-browser-test`, asks 1 and 2 (board and
+  conversation).** Ask 2, whether the token benchmark suite stays on
+  Chromium alone: *"yes"*. Ask 1 recommended that Firefox sign in by
+  emailed code, since every Firefox test failed on the Chromium-only test
+  passkey. The owner asked on the board *"Why can we not add passkey
+  testing for chromium?"*, then in conversation: *"The whole point is to
+  make sure all functionality is consistent accross firefox and chromium.
+  Firefoxes passkey implementation is different than chromiums if I
+  understand correctly."* Told that Playwright 1.61 added a `credentials`
+  API said to work in Firefox, with the caveat that it may stand in for
+  the browser's own WebAuthn, he answered: *"update the board to try the
+  credentials API."*
+  - Ruled: passkey tests are to run in Firefox; try Playwright's
+    `credentials` API first. The emailed-code recommendation is withdrawn.
+  - Claude's earlier statement that Playwright has no test passkey for
+    Firefox was out of date. Nothing has been run yet; the spike reports
+    whether the API drives Firefox's real WebAuthn.

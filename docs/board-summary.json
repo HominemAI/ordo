@@ -1,6 +1,6 @@
 {
- "date": "2026-12-25",
- "text": "2026-12-25. The evolution, federation, rule 9 and function egress work is merged to bleeding: PR 228, 226 and 227, carrying PR 216 to 225. PR 214 is closed, its content is in. Federation e2e on bleeding: 18 passed. 1 test broke at the merge and is fixed ([[renames-a-guest-share-stops-working]]). Left on rule 9: 26 text sites and 9 fixed numbers ([[rule-9-the-database-error-loses]]). Next: [[cdk-catch-up]], [[firefox-in-every-browser-test]]. Nothing waits on you.",
+ "date": "2026-12-26",
+ "text": "2026-12-25. PR 229 and PR 230 are merged to bleeding: the blocked-call log's quiet gap, 14 fixed numbers as settings, and the last rule 9 store sites ([[rule-9-the-database-error-loses]]). CI and the e2e suites on the merge are running. 3 asks wait on you: [[workers-a-busy-database-counts-toward]], ask 15 of [[federation-service-calls-past-own-space]], [[backend-functions-started-by-a-schedule]]. Next: [[cdk-catch-up]], [[firefox-in-every-browser-test]].",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,16 @@
  ],
  "look": [
   {
-   "id": "federation-service-calls-past-own-space",
-   "why": "merged, all increments"
+   "id": "workers-a-busy-database-counts-toward",
+   "why": "which log, and whether the cap goes"
   },
   {
-   "id": "rule-9-the-database-error-loses",
-   "why": "what is left"
+   "id": "federation-service-calls-past-own-space",
+   "why": "ask 15"
+  },
+  {
+   "id": "backend-functions-started-by-a-schedule",
+   "why": "1 ask"
   },
   {
    "id": "cdk-catch-up",

@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-25. PR 229 and PR 230 are merged to bleeding: the blocked-call log's quiet gap, 14 fixed numbers as settings, and the last rule 9 store sites ([[rule-9-the-database-error-loses]]). CI and the e2e suites on the merge are running. 3 asks wait on you: [[workers-a-busy-database-counts-toward]], ask 15 of [[federation-service-calls-past-own-space]], [[backend-functions-started-by-a-schedule]]. Next: [[cdk-catch-up]], [[firefox-in-every-browser-test]].",
+ "text": "2026-12-25. PR 229 and PR 230 are merged to bleeding and the merge is green: CI, notes e2e, and the 4 e2e suites dispatched by hand. Work is paused for clean sessions run in parallel. Queued: [[cdk-catch-up]], [[firefox-in-every-browser-test]], [[backend-functions-started-by-a-schedule]], ask 15 of [[federation-service-calls-past-own-space]]. 1 task waits on you: [[workers-a-busy-database-counts-toward]].",
  "tiles": [
   [
    "4,060",
@@ -55,24 +55,24 @@
  ],
  "look": [
   {
-   "id": "workers-a-busy-database-counts-toward",
-   "why": "which log, and whether the cap goes"
-  },
-  {
-   "id": "federation-service-calls-past-own-space",
-   "why": "ask 15"
-  },
-  {
-   "id": "backend-functions-started-by-a-schedule",
-   "why": "1 ask"
-  },
-  {
    "id": "cdk-catch-up",
-   "why": "next"
+   "why": "queued"
   },
   {
    "id": "firefox-in-every-browser-test",
-   "why": "next"
+   "why": "queued"
+  },
+  {
+   "id": "backend-functions-started-by-a-schedule",
+   "why": "queued, increment 5 then 6"
+  },
+  {
+   "id": "federation-service-calls-past-own-space",
+   "why": "ask 15 queued"
+  },
+  {
+   "id": "workers-a-busy-database-counts-toward",
+   "why": "which log, and whether the cap goes"
   }
  ]
 }

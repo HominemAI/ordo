@@ -177,7 +177,7 @@ Each is 1 autocommit statement that ends `AND "attempts" = <n> AND "claimed_by" 
 
 ### 5.6 Running, and the one rule on claiming
 
-Pull request 1 keeps the serial loop. Pull request 2 makes the runner a dispatcher:
+Pull request 1 keeps the serial loop, and claims 1 run at a time: a claim counts the attempt, so 15 runs claimed to wait behind one that stops the replica would each lose an attempt and dead-letter without running. Pull request 2 must keep that from happening to a chunk. It makes the runner a dispatcher:
 
 - A pass claims 1 chunk, spawns each run as its own task in a `JoinSet`, and returns. A full chunk returns `more`, so the supervisor re-enters at once (`worker.rs:29-39`).
 - Each task waits on 3 things: the handler, the loss of its claim (the renewal said so, or its local deadline passed), and shutdown. Losing the claim drops the handler. A routine's open transaction rolls back when its `TxConn` is dropped.
@@ -237,7 +237,7 @@ Old replicas name their columns in every statement (`triggers.rs:514-613`, `webh
 | Old replica stops with a row | Adopted, below |
 | Rows stranded before the upgrade | The same rows, the same rule. They run again after the grace. Stalled `coalesce` listeners start again |
 
-**Adoption.** A row with `claimed = true` and `claim_attempt` not equal to `attempts` was claimed the old way. A leader-only worker, every 30 s, stamps such rows:
+**Adoption.** A row with `claimed = true` and `claim_attempt` not equal to `attempts` was claimed the old way. A worker on every replica that has a runner stamps such rows every 30 s:
 
 ```sql
 UPDATE "$triggerruns" SET "claim_attempt" = "attempts", "claimed_by" = 'adopted',
@@ -247,8 +247,11 @@ WHERE "claimed" AND "claim_attempt" IS DISTINCT FROM "attempts"
 
 - The row is then an ordinary lease that nobody renews. It is due when the grace ends.
 - An old replica that is really running it finishes first and deletes it. One that fails it and claims it again raises `attempts`, so the row is adopted afresh with a new grace.
-- The statement is safe to run twice. Leadership only saves work.
+- The statement is safe to run twice, so no replica leads for it. There is 1 leadership for the whole deployment: a process with only the trigger workers must not take it from the one with the clock and the checkpoints, and a leader with no runner would adopt nothing.
 - A row stranded on its last attempt is dead-lettered when claimed, with the reason in 5.3.
+- **The grace covers 1 old run, not an old batch.** An old replica claims 16 rows and runs them one after another. A row that waits in that batch for longer than the grace is run by a new replica, and then by the old one when it gets there. The old finish has no fence and deletes the row, even while the new replica runs it.
+- That is a run executed twice, never a run lost: the old replica deletes a row only after it ran it.
+- It needs 16 old runs that together pass 30 minutes. No released version runs functions from a trigger, and an old routine body takes milliseconds. So the default stays 1800. An old replica left frozen for longer than the grace does the same.
 
 **The numbers during a rollout.** An old replica compares `attempts` alone, so a spared run dead-letters slightly early on an old replica.
 
@@ -263,7 +266,7 @@ Each gets a row in `docs/settings.md` and an entry in `ordo_host::settings::REGI
 | Setting | Meaning | Default | Floor | Cap | PR |
 |---|---|---|---|---|---|
 | `ORDO_TRIGGERS_LEASE_SECS` | How long a claimed run stays hidden without a renewal. Bounds the delay after a replica stops. Renewal is a third of it | 60 | 15 | 3600 | 1 |
-| `ORDO_TRIGGERS_ADOPT_GRACE_SECS` | How long a row claimed the old way is left before it is due. Must exceed `ORDO_FN_WALL_CEILING_SECS` plus 60, or the boot is refused naming both | 1800 | 60 | 90000 | 1 |
+| `ORDO_TRIGGERS_ADOPT_GRACE_SECS` | How long a row claimed the old way is left before it is due. A value set must exceed `ORDO_FN_WALL_CEILING_SECS` plus 60, or the boot is refused naming both | 1800, or that ceiling plus 61 if more | 60 | 90000 | 1 |
 | `ORDO_TRIGGERS_CLAIM_ROWS` | Rows 1 claim statement takes. Replaces `RUN_BATCH = 16` (`workers.rs:23`). Not a limit on running work | 256 | 1 | 4096 | 2 |
 | `ORDO_TRIGGERS_MAX_ATTEMPTS` | Counted attempts before a dead letter. Replaces `MAX_ATTEMPTS = 5` (`triggers.rs:502`) | 5 | 1 | 20 | 2 |
 | `ORDO_TRIGGERS_BACKOFF_MAX_SECS` | Longest wait between attempts. Replaces the 6 in `1 << min(attempts, 6)` (`triggers.rs:505-507`) | 64 | 1 | 86400 | 2 |
@@ -429,7 +432,7 @@ Sizes are in agent sessions (AGENTS.md "Sizing work"). A CI round is about 12 mi
 
 | # | What | Size | Paces it |
 |---|---|---|---|
-| 1 | **Closes the defect.** `ordo_pool::lease` (claim, renew, finish, retry, take, adopt, `Leases`), the columns and 2 indexes on `$triggerruns`, enqueue on the database clock. `triggers.rs` onto it. The runner stays serial with a chunk of 16, but: claims are leases, a renew worker runs, each settle is fenced, autocommit and retried on its own, a lost claim drops the run, the claim past the last attempt dead-letters, `on_shutdown` releases. The adoption worker. `ORDO_TRIGGERS_LEASE_SECS`, `ORDO_TRIGGERS_ADOPT_GRACE_SECS`. Tests 1 to 6, 8 to 15. The "Reported fixes" task | L: 2 sessions, a review between | 2 to 3 CI rounds. The kill tests wait on real leases of a few seconds |
+| 1 | **Closes the defect.** `ordo_pool::lease` (claim, renew, finish, retry, take, adopt, `Leases`), the columns and 2 indexes on `$triggerruns`, enqueue on the database clock. `triggers.rs` onto it. The runner stays serial and claims 1 run at a time, but: claims are leases, a renew worker runs, each settle is fenced, autocommit and retried on its own, a lost claim drops the run, the claim past the last attempt dead-letters, `on_shutdown` releases. The adoption worker. `ORDO_TRIGGERS_LEASE_SECS`, `ORDO_TRIGGERS_ADOPT_GRACE_SECS`. Tests 1 to 6, 8 to 15. The "Reported fixes" task | L: 2 sessions, a review between | 2 to 3 CI rounds. The kill tests wait on real leases of a few seconds |
 | 2 | The parallel runner: the dispatcher, a task per run, the rule against hoarding, `Busy` and `spared` for the pool's refusal, the skip list, the queue pool, the remaining `ORDO_TRIGGERS_*` settings, the shutdown grace. Tests 7, 16 to 22. Fix the stale `ORDO_PG_SPACE_RESERVE` default in the docs | L | A review. A measured run at a few thousand runs a second against the conformance cluster |
 | 3 | The function path keeps its class: `run_triggered` answers `Fail`, `FnError::Busy` keeps its scope, `ORDO_FN_PER_TENANT`, `ORDO_FN_PER_REPLICA`. Needs the function triggers branch merged | S | that merge; owner decision 2 for the defaults |
 | 4 | Attestation deliveries onto the lease. `ORDO_ATTEST_LEASE_SECS`, `ORDO_ATTEST_CLAIM_ROWS` | S to M | 1 CI round |

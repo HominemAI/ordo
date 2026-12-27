@@ -565,6 +565,120 @@ async fn a_routine_run_left_by_a_stopped_replica_is_run_by_this_one() {
     stop(sup).await;
 }
 
+/// A routine's real body loses its claim between two of its statements. It
+/// commits nothing, and it stops at its next statement: the row it had
+/// already written is free although the row it would write next is still
+/// locked by someone else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_body_that_loses_its_claim_commits_nothing_and_frees_its_locks() {
+    use ordo_exec::lease::{BootId, Leases};
+    use ordo_host::supervisor::{Plan, Supervisor};
+    use ordo_host::trigger_runs::{TriggersRenew, TriggersRunner};
+    const DB: &str = "ordo_rt_routine_lost_claim";
+    let pool = deploy(
+        DB,
+        "routine sweep {
+  trigger every 1h
+  run($now: datetime):
+    orders(status == \"new\" and placed < $now)[id]
+    each ->
+      set orders { id: id, status: \"seen\" }
+}",
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    for day in ["01", "02"] {
+        call(
+            &rt,
+            &format!("placeOrder($placed: \"2026-01-{day}T00:00:00Z\")"),
+        )
+        .await;
+    }
+    // Each row locked by a transaction of its own.
+    let mut locks = Vec::new();
+    for id in column(&pool, "SELECT \"id\"::text FROM \"orders\"").await {
+        let tx = pool.begin().await.unwrap();
+        let row = format!("FROM \"orders\" WHERE \"id\"::text = '{id}' FOR UPDATE");
+        tx.rows(&format!("SELECT 1 {row}")).await.unwrap();
+        let pid = tx.rows("SELECT pg_backend_pid()::text").await.unwrap()[0][0].clone();
+        locks.push((pid.unwrap(), row, tx));
+    }
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         VALUES ('{SPACE}', 'due', 'routine:sweep', 'clock-1')"
+    ))
+    .await
+    .unwrap();
+    let leases = Leases::new(
+        ordo_exec::triggers::RUNS,
+        BootId::mint(),
+        Duration::from_secs(6),
+    );
+    let sup = Supervisor::start(
+        rt.pool.clone(),
+        rt.keys.clone(),
+        rt.deployment.clone(),
+        rt.metrics.clone(),
+        rt.space.clone(),
+        rt.pg.clone(),
+        Plan {
+            workers: vec![
+                Arc::new(TriggersRunner::new(rt.routines.clone(), leases.clone())),
+                Arc::new(TriggersRenew::new(leases)),
+            ],
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let blockers = "SELECT unnest(pg_blocking_pids(pid))::text FROM pg_stat_activity \
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    let waits = wait_until(Duration::from_secs(20), || async {
+        !column(&pool, blockers).await.is_empty()
+    })
+    .await;
+    assert!(waits, "the body never reached a locked row");
+    let first = column(&pool, blockers).await[0].clone();
+
+    // Another replica has it. The renewal says so.
+    pool.rows(
+        "UPDATE \"$triggerruns\" SET \"attempts\" = 2, \"claim_attempt\" = 2, \
+         \"claimed_by\" = 'other' WHERE \"run_key\" = 'due'",
+    )
+    .await
+    .unwrap();
+    let lost = wait_until(Duration::from_secs(10), || async {
+        rt.metrics
+            .render_prometheus()
+            .lines()
+            .any(|l| l.starts_with("ordo_trigger_lost_claims_total{") && l.ends_with(" 1"))
+    })
+    .await;
+    assert!(lost, "the claim was not lost");
+
+    let at = locks.iter().position(|(pid, ..)| *pid == first).unwrap();
+    let (_, row, tx) = locks.remove(at);
+    tx.commit().await.unwrap();
+    // The statement it was in gets its lock now, and the body ends there.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let free = wait_until(Duration::from_secs(5), || async {
+        pool.rows(&format!("SELECT 1 {row} NOWAIT")).await.is_ok()
+    })
+    .await;
+    assert!(free, "the dropped body still holds its first row");
+    assert!(column(&pool, blockers).await.is_empty());
+    drop(locks);
+    assert_eq!(
+        column(&pool, "SELECT \"status\" FROM \"orders\"").await,
+        ["new", "new"]
+    );
+    assert_eq!(
+        column(&pool, "SELECT \"claimed_by\" FROM \"$triggerruns\"").await,
+        ["other"]
+    );
+    stop(Arc::new(sup)).await;
+}
+
 /// An `each` routine on a clock reads every matching row and writes each
 /// one, in one command group the chain names the routine for. A row its
 /// pipeline does not match is left alone.

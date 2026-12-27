@@ -225,7 +225,8 @@ See `howto-pause.md` for what a pause is.
 - A server claims a run for `ORDO_TRIGGERS_LEASE_SECS`, 60 s by default, and renews the claim while the run goes on.
 - A server that stops renews nothing. Another server runs the run again within about that long. The attempt counts.
 - A server that is shut down in order gives its unfinished runs back at once. That attempt does not count.
-- A server that cannot renew drops the run and rolls it back. Another server has it, or will.
+- A server that cannot renew drops the run. The run commits nothing, and another server has it, or will.
+- A dropped run stops at its next statement. The statement it is in goes on until it ends, 30 s at most by default, and keeps the run's row locks until then. The other server's run can wait on them.
 - Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over.
 - A run that stops its server every time is dead-lettered after 5 attempts, with the reason "the replica running attempt 5 stopped; no attempt is left".
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.
@@ -234,7 +235,7 @@ See `howto-pause.md` for what a pause is.
 
 - A run an older version claimed and never finished is found by the new one. It runs again after `ORDO_TRIGGERS_ADOPT_GRACE_SECS`, 30 minutes by default.
 - A `coalesce` routine that such a run had stopped starts again then.
-- Old and new servers can run side by side. A run an old server is still working on after the grace can run twice.
+- Old and new servers can run side by side. A run an old server claimed and has not finished when the grace ends can run twice. It is never lost. See `deploying.md`, "Shutdown".
 - The upgrade adds 2 indexes to `$triggerruns`. Writes to that table wait while they are built, which is short unless many runs are queued.
 - After a rollback, runs the new version had claimed at that moment stay claimed until a new version runs again.
 

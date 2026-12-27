@@ -2062,7 +2062,7 @@ pub static REGISTRY: &[Setting] = &[
     s(
         "ORDO_TRIGGERS_ADOPT_GRACE_SECS",
         "Workers and periods",
-        r#"1800 s"#,
+        r#"1800 s, or `ORDO_FN_WALL_CEILING_SECS` + 61 if more"#,
         r#"60 to 90000"#,
     ),
     s("ORDO_NODE_BEAT_SECS", "Workers and periods", r#"5"#, r#""#),

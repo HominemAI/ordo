@@ -391,6 +391,15 @@ close the pool. **`terminationGracePeriodSeconds` must exceed
 `ORDO_SHUTDOWN_GRACE_SECS`**: a platform grace equal to the app's is a
 SIGKILL wearing a rollout's clothes.
 
+**Upgrading from a version without run leases.** Old and new replicas can
+serve side by side during the rollout.
+
+- Do not leave an old replica running, or frozen, for longer than
+  `ORDO_TRIGGERS_ADOPT_GRACE_SECS` (30 minutes by default) beside new ones.
+  An old replica claims 16 routine runs at a time and runs them one after
+  another. Those it has not finished by then are run by a new replica too.
+- Such a run executes twice. None is lost.
+
 **No TLS, in either direction.** The binary serves plain HTTP and expects a
 proxy or an ingress to terminate; `ORDO_HOST_ADDR=0.0.0.0:8080` on a public
 interface with no proxy is serving bearer tokens in the clear. The pool

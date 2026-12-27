@@ -491,6 +491,12 @@ impl Leases {
         self.lease / 3
     }
 
+    /// How soon to call it again after it failed. Together with the bound on
+    /// each call, two more tries fit before the lease ends.
+    pub fn renew_retry(&self) -> Duration {
+        (self.lease / 15).min(Duration::from_secs(1))
+    }
+
     fn entries(&self) -> MutexGuard<'_, HashMap<Vec<String>, Arc<Entry>>> {
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -544,8 +550,8 @@ impl Leases {
     /// process no longer has. Answers how many were renewed.
     ///
     /// An error changes nothing: the next call tries again, and each claim's
-    /// own deadline keeps counting. A call that hangs is cut at
-    /// [`Leases::renew_every`].
+    /// own deadline keeps counting. A call that hangs is cut at a sixth of
+    /// the lease; see [`Leases::renew_retry`].
     pub async fn renew(&self, pool: &Pool) -> Result<usize, PoolError> {
         let sent = self.working();
         if sent.is_empty() {
@@ -554,7 +560,7 @@ impl Leases {
         let claims: Vec<Claim> = sent.iter().map(|e| e.claim.clone()).collect();
         let deadline = Instant::now() + self.lease;
         let kept = bounded(
-            self.renew_every(),
+            self.lease / 6,
             "the renewal",
             renew(pool, &self.queue, &self.by, self.lease.as_secs(), &claims),
         )
@@ -586,7 +592,16 @@ impl Leases {
         while !self.working().is_empty() && Instant::now() < stop {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let claims: Vec<Claim> = ending.iter().map(|e| e.claim.clone()).collect();
+        // Work that ended while it was being told is settling: its row is
+        // finished, not given back to run again.
+        let claims: Vec<Claim> = ending
+            .iter()
+            .filter(|e| !e.settling.load(Ordering::SeqCst))
+            .map(|e| e.claim.clone())
+            .collect();
+        if claims.is_empty() {
+            return Ok(0);
+        }
         self.release(pool, &claims).await
     }
 

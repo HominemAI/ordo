@@ -519,6 +519,50 @@ async fn a_process_renews_only_the_claims_it_has_and_hears_of_the_lost_ones() {
     assert_eq!((a.attempts, a.spared, a.counted()), (2, 1, 1));
 }
 
+/// A shutdown that meets a run which has just ended leaves its row to the
+/// settle. The settle waits for a connection here, so the release gets to the
+/// database first; given back, the finished run would run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_leaves_a_run_that_is_settling_to_its_settle() {
+    const DB: &str = "ordo_leases_release_settle";
+    let pool = pool(DB).await;
+    let narrow = Pool::connect_without_ddl(PoolConfig {
+        db: DB.to_string(),
+        size: 1,
+        acquire_timeout: Duration::from_secs(10),
+        ..PoolConfig::from_env()
+    })
+    .await
+    .unwrap();
+    enqueue(&pool, ["ended".to_string(), "going".to_string()]).await;
+    let leases = Leases::new(RUNS, BootId::mint(), Duration::from_secs(60));
+    let mut got = leases.claim(&pool, 2).await.unwrap();
+    let (going, _) = got.pop().unwrap();
+    let (ended, _) = got.pop().unwrap();
+    let [ended_key, going_key] = [&ended, &going].map(|l| l.claim().key[1].clone());
+
+    let busy = narrow.begin().await.unwrap();
+    let release = {
+        let (leases, pool) = (leases.clone(), pool.clone());
+        tokio::spawn(async move { leases.release_all(&pool, Duration::from_millis(500)).await })
+    };
+    // Told, and still its own to settle.
+    ended.lost().await;
+    let settle = tokio::spawn({
+        let narrow = narrow.clone();
+        async move { ended.settle(&narrow, &Settle::Finish).await }
+    });
+    assert_eq!(
+        release.await.unwrap().unwrap(),
+        1,
+        "only the unfinished run"
+    );
+    busy.commit().await.unwrap();
+    assert_eq!(settle.await.unwrap().unwrap(), Settled::Done);
+    assert_eq!(row(&pool, &ended_key).await, "");
+    assert!(!row(&pool, &going_key).await.is_empty());
+}
+
 /// A claim nobody renews is given up by the process's own clock, a lease
 /// after it was sent. The row comes due later than that.
 #[tokio::test(flavor = "multi_thread")]

@@ -19,7 +19,9 @@ use ordo_exec::triggers::{self, Listener, Run};
 use ordo_exec::{sql_lit, Pool, PoolConfig};
 use ordo_host::metrics::Metrics;
 use ordo_host::routines::{LiveRoutines, TriggerWiring};
-use ordo_host::supervisor::{BoxFut, Plan, RunHandler, Supervisor, Worker, WorkerCtx};
+use ordo_host::supervisor::{
+    BoxFut, Cadence, Plan, Progress, RunHandler, Supervisor, Worker, WorkerCtx, WorkerError,
+};
 use ordo_host::trigger_runs::{TriggersAdopt, TriggersRenew, TriggersRunner};
 use ordo_host::workers::TriggersBatch;
 
@@ -38,7 +40,8 @@ async fn database(db: &str) -> Pool {
     let _ = ordo_conformance::Pg::named(db);
     let pool = Pool::connect(pg_cfg(db)).await.expect("pool");
     for t in ["$triggerruns", "$triggerbatches", "$deadletters"] {
-        pool.rows(&format!("DELETE FROM \"{t}\"")).await.unwrap();
+        // Not a DELETE: a test that failed can leave its row trigger behind.
+        pool.rows(&format!("TRUNCATE \"{t}\"")).await.unwrap();
     }
     pool
 }
@@ -141,6 +144,8 @@ struct With {
     /// How long it leaves runs an older version claimed.
     adopts: Option<u64>,
     listeners: Vec<Listener>,
+    /// Workers beside the trigger ones.
+    others: Vec<Arc<dyn Worker>>,
 }
 
 impl With {
@@ -151,6 +156,7 @@ impl With {
             renews: true,
             adopts: None,
             listeners: Vec::new(),
+            others: Vec::new(),
         }
     }
 }
@@ -201,8 +207,9 @@ impl Replica {
                     Arc::new(TriggersRunner::new(live, leases.clone())),
                 ];
                 if with.renews {
-                    workers.push(Arc::new(TriggersRenew { leases }));
+                    workers.push(Arc::new(TriggersRenew::new(leases)));
                 }
+                workers.extend(with.others);
                 if let Some(grace_secs) = with.adopts {
                     workers.push(Arc::new(TriggersAdopt {
                         grace_secs,
@@ -399,6 +406,98 @@ async fn a_run_stranded_by_an_older_version_is_adopted_and_its_listener_starts_a
     assert_eq!(b.began()[0].1, 2, "the stranded attempt stays counted");
 }
 
+/// A worker only the leader runs, as the clock and the checkpoints are.
+#[derive(Default)]
+struct LeaderOnly(AtomicUsize);
+
+impl Worker for LeaderOnly {
+    fn name(&self) -> &'static str {
+        "leader.only"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(100))
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Progress::idle()) })
+    }
+}
+
+/// A process that runs only the trigger workers adopts, and never takes the
+/// deployment's one leadership from the process that has the other workers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_with_only_the_runner_adopts_and_never_leads() {
+    const DB: &str = "ordo_claims_leader";
+    let pool = database(DB).await;
+    let strand = "UPDATE \"$triggerruns\" SET \"claimed\" = true, \"attempts\" = 1";
+    enqueue(&pool, "before").await;
+    pool.rows(strand).await.unwrap();
+    let runner = Replica::start(
+        DB,
+        With {
+            adopts: Some(1),
+            ..With::new(finishes(), 30)
+        },
+    )
+    .await;
+    // Alone, with nobody to lead, it adopts and runs.
+    runner.has_begun(1).await;
+    assert!(!runner.sup.is_leader(), "{}", runner.sup.overview());
+
+    // The full process starts second and still leads. Its own list has no
+    // adoption, and the runner's goes on beside it.
+    let clock = Arc::new(LeaderOnly::default());
+    let full = Replica::start(
+        DB,
+        With {
+            others: vec![clock.clone()],
+            ..With::new(hangs(), 30)
+        },
+    )
+    .await;
+    until(Duration::from_secs(15), "the full one leads", || async {
+        clock.0.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    assert!(full.sup.is_leader() && !runner.sup.is_leader());
+    full.kill();
+    enqueue(&pool, "after").await;
+    pool.rows(&format!("{strand} WHERE \"run_key\" = 'after'"))
+        .await
+        .unwrap();
+    until(Duration::from_secs(10), "the second finishes", || async {
+        queued(&pool).await == 0
+    })
+    .await;
+    assert!(!runner.sup.is_leader());
+}
+
+/// One renewal that hangs does not cost the run. The table is locked from
+/// before the first renewal (4 s) until after a bound of a third of the
+/// lease would have cut it (8 s); trying again a third later would be at
+/// the deadline (12 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_that_hangs_once_does_not_lose_the_run() {
+    const DB: &str = "ordo_claims_hung_renewal";
+    let pool = database(DB).await;
+    enqueue(&pool, "r").await;
+    let a = Replica::start(DB, With::new(hangs(), 12)).await;
+    a.has_begun(1).await;
+    let began = Instant::now();
+    let tx = pool.begin().await.unwrap();
+    tx.rows("LOCK TABLE \"$triggerruns\" IN EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(8300).saturating_sub(began.elapsed())).await;
+    tx.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(14_000).saturating_sub(began.elapsed())).await;
+    assert_eq!((a.cut(), a.lost_claims()), (0, 0));
+    assert_eq!(a.began().len(), 1);
+}
+
 /// Test 13. A replica that renews nothing for a lease, as a frozen one does,
 /// loses its run to another. It drops the body, changes nothing in the
 /// queue, counts the loss, and goes on.
@@ -569,8 +668,52 @@ async fn a_run_that_stops_its_replica_every_time_is_dead_lettered() {
     );
 }
 
+/// The runs behind one that stops its replica every time are not claimed
+/// with it, so none of them loses an attempt to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_behind_one_that_stops_its_replica_keep_their_attempts() {
+    const DB: &str = "ordo_claims_behind_poison";
+    let pool = database(DB).await;
+    enqueue(&pool, "a_poison").await;
+    for n in 0..15 {
+        enqueue(&pool, &format!("b{n:02}")).await;
+    }
+    let act: Act = Arc::new(|run, _| {
+        let poison = run.run_key == "a_poison";
+        Box::pin(async move {
+            if poison {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    });
+    let mut others = Vec::new();
+    for attempt in 1..=triggers::MAX_ATTEMPTS {
+        let r = Replica::start(DB, With::new(act.clone(), 1)).await;
+        let poison = ("a_poison".to_string(), attempt);
+        until(Duration::from_secs(20), "the poison begins", || async {
+            r.began().contains(&poison)
+        })
+        .await;
+        others.extend(r.began().into_iter().filter(|b| *b != poison));
+        r.kill();
+    }
+    let last = Replica::start(DB, With::new(act, 1)).await;
+    until(Duration::from_secs(20), "the queue empties", || async {
+        queued(&pool).await == 0
+    })
+    .await;
+    others.extend(last.began());
+    others.sort();
+    let once: Vec<_> = (0..15).map(|n| (format!("b{n:02}"), 1)).collect();
+    assert_eq!(others, once, "each ran once, at its first attempt");
+    let dead = dead(&pool).await;
+    assert_eq!(dead.len(), 1, "only the poison dead-letters");
+}
+
 /// A shutdown cuts what did not end in its grace and gives everything it had
-/// claimed back at once, with no attempt counted. The lease is a minute, so
+/// claimed back at once, with no attempt counted. What waited behind it was
+/// never claimed. The lease is a minute, so
 /// only the release explains the next replica having the runs in seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_gives_unfinished_runs_back_at_once() {
@@ -583,13 +726,10 @@ async fn a_shutdown_gives_unfinished_runs_back_at_once() {
     a.stop(Duration::from_millis(300)).await;
     assert_eq!(a.cut(), 1);
     assert_eq!(a.lost_claims(), 0, "a release is not a lost claim");
-    let given_back = cell(
-        &pool,
-        "SELECT count(*) FROM \"$triggerruns\" WHERE NOT \"claimed\" \
-         AND \"claimed_by\" IS NULL AND \"attempts\" = 1 AND \"spared\" = 1",
-    )
-    .await;
-    assert_eq!(given_back, "2");
+    let left = "SELECT string_agg(\"run_key\" || \"attempts\" || \"spared\", ' ' \
+                ORDER BY \"run_key\") FROM \"$triggerruns\" \
+                WHERE NOT \"claimed\" AND \"claimed_by\" IS NULL";
+    assert_eq!(cell(&pool, left).await, "a11 b00");
     let b = Replica::start(DB, With::new(finishes(), 60)).await;
     until(Duration::from_secs(5), "both finish", || async {
         queued(&pool).await == 0

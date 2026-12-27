@@ -6,6 +6,7 @@
 //! nothing, so its runs come due again within one lease and any replica
 //! runs them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,11 +21,13 @@ use crate::worker::{
     TRIGGER_LOST_CLAIMS,
 };
 
-/// How many runs one `triggers.runner` pass claims. They run one after
-/// another, so a larger claim would hide runs from a replica that has room.
-const RUN_BATCH: i64 = 16;
+/// How many runs one `triggers.runner` pass claims: the one it runs now.
+/// A claim counts the attempt, so a run claimed to wait behind another would
+/// lose one each time that other stopped the replica, and could be
+/// dead-lettered having never run.
+const CLAIM_ROWS: i64 = 1;
 
-/// How often the leader looks for runs an older version claimed.
+/// How often a replica looks for runs an older version claimed.
 const ADOPT_EVERY: Duration = Duration::from_secs(30);
 
 /// How long shutdown waits for a run it has cut to stop, and then for
@@ -48,7 +51,8 @@ pub struct ClaimSettings {
     /// without a renewal.
     pub lease_secs: u64,
     /// `ORDO_TRIGGERS_ADOPT_GRACE_SECS`: how long a run an older version
-    /// claimed is left before it is due again.
+    /// claimed is left before it is due again. Unset, 1800 or the longest a
+    /// function may run plus 61, whichever is more.
     pub adopt_grace_secs: u64,
 }
 
@@ -88,16 +92,19 @@ impl ClaimSettings {
             },
         };
         let lease_secs = whole(LEASE_ENV, d.lease_secs, 15, 3600)?;
-        let adopt_grace_secs = whole(ADOPT_GRACE_ENV, d.adopt_grace_secs, 60, 90_000)?;
         let longest = fn_wall_ceiling_secs + 60;
+        // Unset, it follows the ceiling, so a deployment that raised the
+        // ceiling before this setting existed still boots.
+        let follows = d.adopt_grace_secs.max(longest + 1);
+        let adopt_grace_secs = whole(ADOPT_GRACE_ENV, follows, 60, 90_000)?;
         if adopt_grace_secs <= longest {
             return Err((
                 ADOPT_GRACE_ENV,
                 format!(
                     "{adopt_grace_secs} s is not over {longest} s, which is {} \
                      ({fn_wall_ceiling_secs}) plus 60: a function an older replica is still \
-                     running would be run again. Set {ADOPT_GRACE_ENV} to {} or more, or lower \
-                     {}",
+                     running would be run again. Set {ADOPT_GRACE_ENV} to {} or more, unset it, or \
+                     lower {}",
                     crate::functions::WALL_CEILING_ENV,
                     longest + 1,
                     crate::functions::WALL_CEILING_ENV,
@@ -139,7 +146,7 @@ pub fn workers(
     );
     [
         Arc::new(TriggersRunner::new(live, leases.clone())),
-        Arc::new(TriggersRenew { leases }),
+        Arc::new(TriggersRenew::new(leases)),
         Arc::new(TriggersAdopt {
             grace_secs: settings.adopt_grace_secs,
             every: ADOPT_EVERY,
@@ -235,88 +242,78 @@ impl Worker for TriggersRunner {
             let Some(handler) = self.live.current().handler.clone() else {
                 return Ok(Progress::idle());
             };
-            let runs = triggers::claim_runs(&self.leases, &ctx.pool, RUN_BATCH).await?;
-            let claimed = runs.len();
-            let mut done = 0;
-            for (run, lease) in runs {
-                if ctx.cancel.is_cancelled() {
-                    // Not started, and this process is stopping: another
-                    // replica takes it now. If this fails, the lease ends.
-                    let _ = lease.release(&ctx.pool).await;
-                    continue;
-                }
-                let how = if let Some(why) = triggers::past_last_attempt(lease.claim()) {
-                    eprintln!(
-                        "worker {RUNNER}: run {} in {} dead-letters without running: {why}",
-                        run.run_key, run.space.0
-                    );
-                    triggers::settle_failed(lease.claim(), &why)
-                } else if let Some(why) = lease.gone() {
-                    // It waited behind a slow run while its lease ended.
-                    lost(&ctx.metrics, &run, &why.to_string());
-                    continue;
-                } else {
-                    // Losing the claim drops the handler, and a routine's
-                    // open transaction rolls back with it.
-                    let outcome = tokio::select! {
-                        biased;
-                        out = handler.handle(&run, ctx) => Ok(out),
-                        why = lease.lost() => Err(why),
-                    };
-                    // 17n M1a: an attempt executed a body whichever way it
-                    // ended, so it is counted on every arm.
-                    ctx.metrics.usage_worker_run(&run.space.0);
-                    match outcome {
-                        Ok(Ok(())) => Settle::Finish,
-                        Ok(Err(why)) => {
-                            // A failing body is the run's failure, not this
-                            // worker's. The reason is logged so the
-                            // deployment owner sees it before the dead
-                            // letter does, with its store's class when the
-                            // store is what failed.
-                            let class = why
-                                .store_class()
-                                .map(|c| format!(", store {c}"))
-                                .unwrap_or_default();
-                            eprintln!(
-                                "worker {RUNNER}: run {} in {} failed \
-                                 (attempt {}{class}): {why}",
-                                run.run_key, run.space.0, run.attempts
-                            );
-                            triggers::settle_failed(lease.claim(), &why.to_string())
-                        }
-                        Err(Gone::Released) => {
-                            eprintln!(
-                                "worker {RUNNER}: run {} in {} was cut by the shutdown \
-                                 and given back",
-                                run.run_key, run.space.0
-                            );
-                            continue;
-                        }
-                        Err(why) => {
-                            lost(&ctx.metrics, &run, &why.to_string());
-                            continue;
-                        }
-                    }
+            let mut runs = triggers::claim_runs(&self.leases, &ctx.pool, CLAIM_ROWS).await?;
+            let Some((run, lease)) = runs.pop() else {
+                return Ok(Progress::idle());
+            };
+            // One was due, so another may be.
+            let ended = |units| Ok(Progress { units, more: true });
+            if ctx.cancel.is_cancelled() {
+                // Not started, and this process is stopping: another replica
+                // takes it now. If this fails, the lease ends.
+                let _ = lease.release(&ctx.pool).await;
+                return ended(0);
+            }
+            let how = if let Some(why) = triggers::past_last_attempt(lease.claim()) {
+                eprintln!(
+                    "worker {RUNNER}: run {} in {} dead-letters without running: {why}",
+                    run.run_key, run.space.0
+                );
+                triggers::settle_failed(lease.claim(), &why)
+            } else {
+                // Losing the claim drops the handler, and a routine's open
+                // transaction never commits.
+                let outcome = tokio::select! {
+                    biased;
+                    out = handler.handle(&run, ctx) => Ok(out),
+                    why = lease.lost() => Err(why),
                 };
-                match lease.settle(&ctx.pool, &how).await {
-                    Ok(landed) => done += u64::from(settled(&ctx.metrics, &run, &how, landed)),
-                    Err(e) => {
+                // 17n M1a: an attempt executed a body whichever way it
+                // ended, so it is counted on every arm.
+                ctx.metrics.usage_worker_run(&run.space.0);
+                match outcome {
+                    Ok(Ok(())) => Settle::Finish,
+                    Ok(Err(why)) => {
+                        // A failing body is the run's failure, not this
+                        // worker's. The reason is logged so the deployment
+                        // owner sees it before the dead letter does, with
+                        // its store's class when the store is what failed.
+                        let class = why
+                            .store_class()
+                            .map(|c| format!(", store {c}"))
+                            .unwrap_or_default();
                         eprintln!(
-                            "worker {RUNNER}: run {} in {} was not settled, trying \
-                             again: {e}",
+                            "worker {RUNNER}: run {} in {} failed (attempt {}{class}): {why}",
+                            run.run_key, run.space.0, run.attempts
+                        );
+                        triggers::settle_failed(lease.claim(), &why.to_string())
+                    }
+                    Err(Gone::Released) => {
+                        eprintln!(
+                            "worker {RUNNER}: run {} in {} was cut by the shutdown and given back",
                             run.run_key, run.space.0
                         );
-                        let again =
-                            settle_again(ctx.pool.clone(), ctx.metrics.clone(), run, lease, how);
-                        self.settling().spawn(again);
+                        return ended(0);
+                    }
+                    Err(why) => {
+                        lost(&ctx.metrics, &run, &why.to_string());
+                        return ended(0);
                     }
                 }
+            };
+            match lease.settle(&ctx.pool, &how).await {
+                Ok(landed) => ended(u64::from(settled(&ctx.metrics, &run, &how, landed))),
+                Err(e) => {
+                    eprintln!(
+                        "worker {RUNNER}: run {} in {} was not settled, trying again: {e}",
+                        run.run_key, run.space.0
+                    );
+                    let (pool, metrics) = (ctx.pool.clone(), ctx.metrics.clone());
+                    self.settling()
+                        .spawn(settle_again(pool, metrics, run, lease, how));
+                    ended(0)
+                }
             }
-            Ok(Progress {
-                units: done,
-                more: claimed as i64 == RUN_BATCH,
-            })
         })
     }
     /// Runs that did not end within the shutdown's grace are given back,
@@ -344,13 +341,25 @@ impl Worker for TriggersRunner {
 ///
 /// **A renewal that fails is not this worker's failure.** Ten in a row
 /// would quarantine it, and a runner whose claims nobody renews drops every
-/// long run for the life of the process. It is logged and tried at the next
-/// turn; each run's own deadline is what keeps it correct meanwhile.
+/// long run for the life of the process. It is logged and tried again within
+/// a second, so one that hangs does not cost the lease; each run's own
+/// deadline is what keeps it correct meanwhile.
 ///
 /// `Continuous`, because its period follows from the lease: a tick
 /// override longer than the lease would drop every long run.
 pub struct TriggersRenew {
-    pub leases: Arc<Leases>,
+    leases: Arc<Leases>,
+    /// The last renewal failed.
+    failed: AtomicBool,
+}
+
+impl TriggersRenew {
+    pub fn new(leases: Arc<Leases>) -> TriggersRenew {
+        TriggersRenew {
+            leases,
+            failed: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Worker for TriggersRenew {
@@ -362,8 +371,15 @@ impl Worker for TriggersRenew {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            ctx.cancel.sleep(self.leases.renew_every()).await;
-            match self.leases.renew(&ctx.pool).await {
+            let wait = if self.failed.load(Ordering::Relaxed) {
+                self.leases.renew_retry()
+            } else {
+                self.leases.renew_every()
+            };
+            ctx.cancel.sleep(wait).await;
+            let renewed = self.leases.renew(&ctx.pool).await;
+            self.failed.store(renewed.is_err(), Ordering::Relaxed);
+            match renewed {
                 Ok(n) => Ok(Progress::did(n as u64)),
                 Err(e) => {
                     eprintln!("worker {RENEW}: the claims were not renewed, trying again: {e}");
@@ -377,8 +393,13 @@ impl Worker for TriggersRenew {
 // ── triggers.adopt ───────────────────────────────────────────────────────
 
 /// Give an end to runs claimed by a version older than leases, so the ones
-/// whose replica stopped run again. Leadership only saves work.
+/// whose replica stopped run again.
 ///
+/// Every replica with a runner does this, and none leads for it: the
+/// statement is safe to run twice, and reads an index that is empty after a
+/// rollout. There is one leadership for the whole deployment. A process that
+/// runs only the trigger workers must not take it from the one that has the
+/// clock and the checkpoints, and a leader with no runner would adopt nothing.
 /// Goes one release after the lease does, with `$triggerruns_old_claims`.
 pub struct TriggersAdopt {
     pub grace_secs: u64,
@@ -391,9 +412,6 @@ impl Worker for TriggersAdopt {
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
-    }
-    fn requires_leadership(&self) -> bool {
-        true
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
@@ -455,13 +473,16 @@ mod tests {
 
     #[test]
     fn the_adoption_grace_outlasts_the_longest_function() {
-        let (var, why) = read(&[], 1740).unwrap_err();
+        // Unset, it follows a raised ceiling.
+        for (ceiling, grace) in [(900, 1800), (1739, 1800), (1800, 1861), (86_400, 86_461)] {
+            assert_eq!(read(&[], ceiling).unwrap().adopt_grace_secs, grace);
+        }
+        // Set too low, it is refused, naming both and the value to set.
+        let (var, why) = read(&[(ADOPT_GRACE_ENV, "1800")], 1800).unwrap_err();
         assert_eq!(var, ADOPT_GRACE_ENV);
-        assert!(
-            why.contains("ORDO_FN_WALL_CEILING_SECS") && why.contains("1801"),
-            "{why}"
-        );
-        assert!(read(&[], 1739).is_ok());
+        for part in [ADOPT_GRACE_ENV, "ORDO_FN_WALL_CEILING_SECS", "1861"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
         // The highest ceiling leaves room under the cap.
         assert!(read(&[(ADOPT_GRACE_ENV, "90000")], 86_400).is_ok());
     }

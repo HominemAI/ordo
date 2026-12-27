@@ -306,18 +306,26 @@ pub async fn reconcile(pool: &Pool) -> Result<(String, bool), String> {
         .map_err(|e| e.to_string())?;
     let mut seen = Seen::default();
     let mut read = 0usize;
+    let mut unread = 0usize;
     loop {
         let batch = store
-            .try_entries(&scope, read, 500)
+            .try_rows(&scope, read, 500)
             .await
             .map_err(|e| e.to_string())?;
         if batch.is_empty() {
             break;
         }
         read += batch.len();
-        for c in batch {
+        for row in batch {
             use ordo_secevent::EventKind as K;
-            match c.entry.kind {
+            let entry = match ordo_secevent::read_entry(&row.body).map_err(|e| e.to_string())? {
+                ordo_secevent::StoredEntry::Known(entry) => entry,
+                ordo_secevent::StoredEntry::Opaque(_) => {
+                    unread += 1;
+                    continue;
+                }
+            };
+            match entry.kind {
                 K::AuthenticatorLinked { added, .. } => {
                     seen.linked.insert(added);
                 }
@@ -333,7 +341,7 @@ pub async fn reconcile(pool: &Pool) -> Result<(String, bool), String> {
                         seen.password_given.insert(p.to_string());
                     }
                 }
-                K::PrincipalOnboarded => seen.onboarded.push(c.entry.subject.render()),
+                K::PrincipalOnboarded => seen.onboarded.push(entry.subject.render()),
                 _ => {}
             }
         }
@@ -372,6 +380,13 @@ pub async fn reconcile(pool: &Pool) -> Result<(String, bool), String> {
         out.push_str(&format!(
             "retained  the stream is kept from position {base}, so a link made before it shows \
              as unexplained\n"
+        ));
+    }
+    if unread > 0 {
+        out.push_str(&format!(
+            "note      {unread} of those entries were written by a newer Ordo and not read, so a \
+             link one of them records shows as unexplained. Run that version of Ordo or a later \
+             one\n"
         ));
     }
     if unexplained.is_empty() {

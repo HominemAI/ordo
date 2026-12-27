@@ -263,6 +263,13 @@ See `howto-pause.md` for what a pause is.
 - Entries an older version wrote for a routine have a `cg_` correlation and name no run.
 - So has the entry of a run an older version queued with a key that 2 runs can share. Such a run is not refused, and can write twice.
 
+### When a routine waits at an entry from a newer Ordo
+
+- After an image rollback, the log can hold an entry this Ordo cannot read. A triggered routine waits there and skips nothing.
+- `/health/deep` shows it as `waits_on_newer_entry` under `triggers.drain`, and so does the gauge `ordo_newer_entry_waits`. The log names the routine.
+- Run the newer Ordo again and the routine goes on.
+- A run whose own entry is in a newer form has committed. Its correlation says so. It is not run again, dead-lettered or recorded as skipped.
+
 ### Upgrading from a version without leases
 
 - A run an older version claimed and never finished is found by the new one. It runs again after `ORDO_TRIGGERS_ADOPT_GRACE_SECS`, 30 minutes by default.

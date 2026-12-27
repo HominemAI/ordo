@@ -1001,3 +1001,51 @@ async fn an_attestation_and_a_checkpoint_share_signed_bytes_and_nothing_else() {
         .await
         .unwrap();
 }
+
+/// An entry a newer Ordo wrote has an age this one cannot read. The prune
+/// removes what is before it, keeps it and all after it, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prune_by_age_stops_at_an_entry_a_newer_ordo_wrote() {
+    let pool = fresh("ordo_5f_prune_newer").await;
+    let policy = LogPolicy {
+        undo_horizon: Duration::from_secs(10),
+        ..LogPolicy::DEFAULT
+    };
+    append_n(&pool, 4, 1_000).await;
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        "spc_alpha",
+        3,
+    ))
+    .await
+    .unwrap();
+    append_n2(&pool, 4..7, 1_000).await;
+    for upto in [3, 6] {
+        let cp = signed_checkpoint(&pool, upto).await;
+        let tx = pool.begin().await.unwrap();
+        tx.put_checkpoint(&cp).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Past the horizon by far, every one of them.
+    let floor = prune::floor(&pool, &space(), &policy, 9_999_999)
+        .await
+        .unwrap();
+    assert_eq!(floor.live_bound, 3);
+    assert_eq!(floor.holder, prune::FloorHolder::NewerForm { index: 3 });
+    assert!(floor.holder.to_string().contains("newer Ordo"));
+
+    prune::prune(&pool, &space(), &signer().verifier(), &policy, 9_999_999)
+        .await
+        .expect("the entries before it are pruned");
+    let kept = pool
+        .rows("SELECT \"idx\" FROM \"$commandlog\" ORDER BY \"idx\"")
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.iter()
+            .map(|r| r[0].clone().unwrap())
+            .collect::<Vec<_>>(),
+        ["3", "4", "5", "6"]
+    );
+}

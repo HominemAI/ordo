@@ -1241,33 +1241,47 @@ async fn secevents_route(
     // retained, so a request for a position already pruned reads from the
     // start of the tail rather than silently skipping into the middle of it.
     let offset = from.saturating_sub(base);
-    let entries = match store.try_entries(&scope, offset, limit).await {
+    let entries = match store.try_rows(&scope, offset, limit).await {
         Ok(entries) => entries,
         Err(e) => return secevents_unreadable(&e.to_string()),
     };
     let next = base + offset + entries.len();
+    let entries: Result<Vec<_>, _> = entries
+        .iter()
+        .map(|row| ordo_secevent::read_entry(&row.body))
+        .collect();
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(e) => return secevents_unreadable(&e.to_string()),
+    };
     let rows: Vec<Value> = entries
         .iter()
         .enumerate()
-        .map(|(i, e)| {
+        .map(|(i, stored)| {
+            let entry = match stored {
+                ordo_secevent::StoredEntry::Known(entry) => entry,
+                ordo_secevent::StoredEntry::Opaque(o) => {
+                    return crate::security_record::unread_row(base + offset + i, o)
+                }
+            };
             json!({
                 "index": base + offset + i,
                 // The canonical rendering, the same string a command group
                 // is attributed with, so an owner can join a denial to the
                 // write it was about without a translation table.
-                "subject": e.entry.subject.render(),
-                "subjectKind": e.entry.subject.kind_str(),
-                "op": e.entry.op,
-                "kind": e.entry.kind.label(),
-                "firstAt": e.entry.first_at.0,
-                "lastAt": e.entry.last_at.0,
+                "subject": entry.subject.render(),
+                "subjectKind": entry.subject.kind_str(),
+                "op": entry.op,
+                "kind": entry.kind.label(),
+                "firstAt": entry.first_at.0,
+                "lastAt": entry.last_at.0,
                 // A collapsed window is one entry covering `count`
                 // occurrences, so a reader who assumed one row per event
                 // would under-report a scanner by orders of magnitude.
-                "count": e.entry.count,
+                "count": entry.count,
                 // A bounded sample, not the whole set: the entry carries
                 // at most `CORRELATION_SAMPLE` of them by design.
-                "correlations": e.entry.correlations.iter().map(|c| c.0.clone())
+                "correlations": entry.correlations.iter().map(|c| c.0.clone())
                     .collect::<Vec<_>>(),
             })
         })

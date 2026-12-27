@@ -354,6 +354,81 @@ async fn put_cursor_back(pool: &Pool, l: &Listener, to: u64) {
     .unwrap();
 }
 
+/// A replica that has read the cursor and the log, and waits for its 1
+/// connection to the batches, which the first value holds.
+async fn held_up_drain(
+    pool: &Pool,
+    l: &Listener,
+) -> (
+    ordo_exec::TxConn,
+    tokio::task::JoinHandle<Result<usize, ordo_exec::PoolError>>,
+) {
+    let narrow = Pool::connect(PoolConfig {
+        size: 1,
+        acquire_timeout: Duration::from_secs(30),
+        ..pool.config().clone()
+    })
+    .await
+    .unwrap();
+    let gate = narrow.begin().await.unwrap();
+    let (log, l) = (pool.clone(), l.clone());
+    let drain = tokio::spawn(async move {
+        let store = PgStore::new(log.clone(), tokio::runtime::Handle::current());
+        triggers::drain_listener_to(&log, &store, &narrow, &space(), &l, 256, 100).await
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    (gate, drain)
+}
+
+/// A log whose first 4 of 8 entries were pruned, read by 2 replicas around a
+/// fired batch, and once more by one that stopped before it moved the cursor.
+/// Each change owed is in 1 run, whether the cursor is an index or the row
+/// count an older version left, and the drained position is an index too.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_drains_after_a_prune_make_one_run() {
+    // Both cursors name entry 5, which is task_6.
+    for (db, cursor) in [("ordo_trig_cut_index", 5), ("ordo_trig_cut_rows", 1)] {
+        let pool = pool(db).await;
+        let sp = space();
+        let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+        let l = listener("market.tasks.written", "");
+        append_tasks(&store, 1..=8, "cg").await;
+        pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 4")
+            .await
+            .unwrap();
+        triggers::register_listener(&pool, &sp, &l, cursor, 100)
+            .await
+            .unwrap();
+        let (gate, b) = held_up_drain(&pool, &l).await;
+        triggers::drain_listener(&pool, &store, &sp, &l, 256, 100)
+            .await
+            .unwrap();
+        let once = ["task_6", "task_7", "task_8"];
+        assert_eq!(fire(&pool, &l).await, [once], "{db}");
+        gate.commit().await.unwrap();
+        b.await.unwrap().unwrap();
+        assert_eq!(fire(&pool, &l).await, [once], "{db}");
+
+        let position = pool
+            .rows("SELECT \"position\" FROM \"$triggerdrains\"")
+            .await
+            .unwrap();
+        assert_eq!(position[0][0].as_deref(), Some("8"), "{db}");
+        assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 8, "{db}");
+
+        put_cursor_back(&pool, &l, cursor).await;
+        append_tasks(&store, 9..=9, "cg").await;
+        triggers::drain_listener(&pool, &store, &sp, &l, 256, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            fire(&pool, &l).await,
+            [once.to_vec(), vec!["task_9"]],
+            "{db}"
+        );
+    }
+}
+
 /// Replica B reads the cursor and is held up. Replica A reads the same
 /// cursor, batches 2 changes, and the batch fires. B goes on: it adds only
 /// the change A had not read, so each change is in 1 run.
@@ -367,23 +442,7 @@ async fn two_drains_around_a_fired_batch_make_one_run() {
         .unwrap();
     append_tasks(&store, 1..=2, "cg").await;
 
-    // B's way to the batches is 1 connection, and this test holds it.
-    let narrow = Pool::connect(PoolConfig {
-        size: 1,
-        acquire_timeout: Duration::from_secs(30),
-        ..pool.config().clone()
-    })
-    .await
-    .unwrap();
-    let gate = narrow.begin().await.unwrap();
-    let b = tokio::spawn({
-        let (log, l) = (pool.clone(), l.clone());
-        async move {
-            let store = PgStore::new(log.clone(), tokio::runtime::Handle::current());
-            triggers::drain_listener_to(&log, &store, &narrow, &space(), &l, 256, 100).await
-        }
-    });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (gate, b) = held_up_drain(&pool, &l).await;
     let read = triggers::drain_listener(&pool, &store, &space(), &l, 256, 100).await;
     assert_eq!(read.unwrap(), 2);
     assert_eq!(fire(&pool, &l).await, [["task_1", "task_2"]]);
@@ -875,4 +934,127 @@ async fn the_clock_fires_once_per_schedule_at_its_own_cadence() {
         assert!(r.ids.is_empty(), "{}: a clock run names no rows", r.run_key);
         assert!(r.context(at).ids.is_empty());
     }
+}
+
+async fn append(pool: &Pool, row: &str) {
+    let g = group(
+        "tasks",
+        &[(row, CommandKind::Create)],
+        Actor::Source("hub".into()),
+        &format!("cg_{row}"),
+    );
+    let tx = pool.begin().await.unwrap();
+    tx.append_group(&g).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A listener does not pass an entry it cannot read: what is before it is
+/// delivered, the cursor waits at it, and nothing after it is delivered out
+/// of order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_stops_at_an_entry_a_newer_ordo_wrote() {
+    let pool = pool("ordo_trig_newer").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for row in ["task_0", "task_1", "task_2"] {
+        append(&pool, row).await;
+    }
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        "sp_trig",
+        2,
+    ))
+    .await
+    .unwrap();
+    append(&pool, "task_3").await;
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 0, 0)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let e = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+            .await
+            .expect_err("the drain reports the entry");
+        assert!(matches!(e, ordo_exec::PoolError::NewerForm(_)), "{e}");
+        assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 2);
+    }
+    let b = batches(&pool).await;
+    assert_eq!(b.len(), 1);
+    assert!(b[0].1.contains("task_0") && b[0].1.contains("task_1"));
+    assert!(!b[0].1.contains("task_3"), "{b:?}");
+
+    // The same log under an Ordo that reads the entry: it goes on from
+    // there, and nothing was lost.
+    pool.rows(
+        "UPDATE \"$commandlog\" SET \"body\" = substring(\"body\" FOR length(\"body\") - 1) \
+         WHERE \"idx\" = 2",
+    )
+    .await
+    .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 600)
+        .await
+        .expect("readable now");
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 4);
+    let b = batches(&pool).await;
+    assert!(
+        b[0].1.contains("task_2") && b[0].1.contains("task_3"),
+        "{b:?}"
+    );
+}
+
+/// A cursor is a chain index. Once a prune removed a prefix, reading by row
+/// count skipped as many live entries as the prune had removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_after_a_prune_skips_nothing() {
+    let pool = pool("ordo_trig_pruned").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for row in ["task_0", "task_1", "task_2", "task_3"] {
+        append(&pool, row).await;
+    }
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 2, 0)
+        .await
+        .unwrap();
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 2")
+        .await
+        .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+        .await
+        .unwrap();
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 4);
+    let b = batches(&pool).await;
+    assert!(
+        b[0].1.contains("task_2") && b[0].1.contains("task_3"),
+        "{b:?}"
+    );
+}
+
+/// A cursor from before 2026-12-26 that counted rows, below a pruned prefix.
+/// It had delivered 1 of the 3 stored entries, and only the other 2 are
+/// owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_that_counted_rows_is_read_as_one() {
+    let pool = pool("ordo_trig_row_cursor").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for n in 0..7 {
+        append(&pool, &format!("task_{n}")).await;
+    }
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 4")
+        .await
+        .unwrap();
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 1, 0)
+        .await
+        .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+        .await
+        .unwrap();
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 7);
+    let b = batches(&pool).await;
+    assert!(!b[0].1.contains("task_4"), "{b:?}");
 }

@@ -593,3 +593,24 @@ fn show_says_a_committed_run_was_reverted() {
         );
     }
 }
+
+/// An entry in a form a newer Ordo wrote carries the run's correlation, so
+/// the run committed. What cannot be read is said, and nothing is guessed.
+#[test]
+fn show_finds_an_entry_a_newer_ordo_wrote() {
+    let db = "ordo_triggers_show_newer";
+    let pool = seed_runs(db);
+    sql(
+        &pool,
+        &ordo_conformance::newer_entry_sql("$commandlog", SPACE, 1),
+    );
+    let out = show(db, "clock-1:tally@v1");
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report
+            .contains("COMMITTED  at index 1. A newer Ordo wrote"),
+        "{}",
+        out.report
+    );
+    assert!(!out.report.contains("no time"), "{}", out.report);
+}

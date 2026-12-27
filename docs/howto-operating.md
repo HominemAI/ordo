@@ -1307,6 +1307,11 @@ anchor  checkpoint upto 1200 signed by my-key-id
 VERIFIED 47 groups · head index 1246 = abc123def456…
 ```
 
+**With entries a newer Ordo wrote (exit code 4):** the first word is `INTACT`
+and an `UNREAD` line names how many and the first index. Every hash holds, and
+those entries were not read. Upgrade this Ordo and verify again. See
+[Entries a newer Ordo wrote](howto-audit.md#entries-a-newer-ordo-wrote).
+
 **After a recorded restore (exit code 0):**
 ```
 space   myspace
@@ -1375,6 +1380,8 @@ FAILED  tamper at index 20: Unreadable (body cannot be decoded as a command grou
 **Exit codes:**
 - `0`: the chain is clean from the anchor to the head (or the space has no history).
 - `3`: the chain is broken. The message names the index and the tamper kind (`HashMismatch`, `Unreadable`, `LinkBroken`).  This is separate from exit code 1 deliberately: a verification failure pages the security team; a transient database error pages the ops team.
+- `4`: every hash holds, and some entries are from a newer Ordo and were not read. Upgrade this Ordo and verify again. A checkpoint signed over such an entry does not change the answer. 3 wins over 4.
+- `1`: the run failed or was refused, such as a database that could not be reached.
 - `2`: usage error (missing flag, unknown flag, bad flag value).
 
 By default, verification starts from the latest signed checkpoint if one exists and a verifying key is supplied. Use `--from-genesis` to check from the beginning. A checkpoint is signed with the deployment's Ed25519 key; the verifying key and key id must match exactly. Every receiver who has the published key can verify the checkpoint independently. If no checkpoint exists yet or no key is supplied, verification starts from genesis.
@@ -1447,6 +1454,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.
 - `group` is the correlation of the run's entry. `ordo revert --group` takes it.
 - A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
+- An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
 - A key an older version made, `b-<listener>-<second>:...` with no uuid, can name 2 runs. Its entry does not carry it, and the answer is `CANNOT TELL`.
 - Leave `--db` out and the command finds the space's database through the deployment's own, which `--control-db` names. A database of the space's own needs the credentials the deployment uses for it (`ORDO_TENANT_CREDENTIALS`).
 - To name the databases by hand: `--db` for the space's, `--control-db` for the one its runs are queued in. A `--db` that is not where the space is is refused.

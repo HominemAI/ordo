@@ -2125,6 +2125,58 @@ async fn a_committed_run_with_no_attempt_left_is_not_dead_lettered() {
     stop(sup).await;
 }
 
+/// After an image rollback, a run's own entry can be one a newer Ordo wrote.
+/// Its correlation says the run committed: it is not dead-lettered, not
+/// executed into a second write, and not recorded as skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_entry_a_newer_ordo_wrote_has_committed() {
+    use ordo_host::routines::{skips, Ran};
+    const DB: &str = "ordo_rt_proof_newer";
+    let pool = deploy(DB, APPENDS).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    ordo_host::routines::ensure_tables(&pool)
+        .await
+        .expect("the skip table");
+    let run = run_of("tick", "clock-1:tick@v");
+    execute(&rt, &run, false).await.unwrap();
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let last = store.try_end(&run.space).await.unwrap() - 1;
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        SPACE,
+        last,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        execute(&rt, &run, false).await.unwrap(),
+        Ran::AlreadyCommitted
+    );
+    enqueue(&pool, "tick", &run.run_key).await;
+    pool.rows(&format!(
+        "UPDATE \"$triggerruns\" SET \"attempts\" = {}",
+        ordo_exec::triggers::MAX_ATTEMPTS
+    ))
+    .await
+    .unwrap();
+    let sup = rt.start_workers().await.expect("starts");
+    assert!(drained(&pool).await);
+    stop(sup).await;
+    pause_tenant(&pool, &rt, 3).await;
+    assert_eq!(
+        execute(&rt, &run, false).await.unwrap(),
+        Ran::AlreadyCommitted
+    );
+    for table in ["$deadletters", "$routineskips"] {
+        let n = column(&pool, &format!("SELECT count(*) FROM \"{table}\"")).await;
+        assert_eq!(n, ["0"], "{table}");
+    }
+    assert!(skips(&pool, SPACE).await.unwrap().is_empty());
+    let rows = "SELECT count(*) FROM \"counters\"";
+    assert_eq!(column(&pool, rows).await, ["1"]);
+}
+
 /// A run committed, its settle was lost, and its tenant was paused before it
 /// came due again. It did its work, so no skip is recorded for it.
 #[tokio::test(flavor = "multi_thread")]
@@ -2247,4 +2299,114 @@ async fn an_older_function_run_table_gains_its_run_key_and_attempt() {
     let seen = "SELECT coalesce(\"run_key\", '-') || ':' || coalesce(\"attempt\"::text, '-') \
                 FROM \"$fnruns\"";
     assert_eq!(column(&pool, seen).await, ["-:-"]);
+}
+
+/// `space`'s stored entries before `idx`, removed as a prune removes them.
+async fn cut_before(pool: &Pool, idx: u64) {
+    pool.rows(&format!(
+        "DELETE FROM \"$commandlog\" WHERE \"space\" = '{SPACE}' AND \"idx\" < {idx}"
+    ))
+    .await
+    .expect("cut");
+}
+
+/// "The head" is an index. A routine first deployed after a prune was
+/// registered at the number of rows left, and replayed old changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_deployed_after_a_prune_replays_nothing() {
+    const DB: &str = "ordo_rt_routine_pruned";
+    let pool = deploy(DB, REVIEW_ON_CREATE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    for day in ["01", "02", "03", "04", "05"] {
+        call(
+            &rt,
+            &format!("placeOrder($placed: \"2026-01-{day}T00:00:00Z\")"),
+        )
+        .await;
+    }
+    let sp = ordo_commandlog::SpaceId(SPACE.into());
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let end = store.try_end(&sp).await.expect("the end");
+    // More rows stay than were cut, so a row count is still an index that
+    // is stored, and nothing marks it as a count.
+    cut_before(&pool, end - 3).await;
+
+    let version = rt.deployment.current().version.clone();
+    let listeners = rt.triggers.listeners.clone();
+    let t = ordo_host::routines::Tenants::new(rt.spaces.clone(), SPACE.into(), version.clone());
+    t.register(&pool, SPACE, &listeners, true, 0)
+        .await
+        .expect("registers");
+    assert_eq!(
+        ordo_exec::triggers::cursor(&pool, &sp, &listeners[0])
+            .await
+            .expect("cursor"),
+        end
+    );
+    let pass = t
+        .drain_pass(&rt.pool, &listeners, &version, 256, 100)
+        .await
+        .expect("drains");
+    assert_eq!(pass.units, 0, "old changes were delivered again");
+}
+
+/// A listener at an entry a newer Ordo wrote waits, the pass goes on, and
+/// the wait stays on the metrics and `/health/deep` for as long as it lasts,
+/// though an idle tenant is not visited again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_waiting_at_a_newer_entry_shows_in_health() {
+    const DB: &str = "ordo_rt_routine_newer";
+    let pool = deploy(DB, REVIEW_ON_CREATE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let version = rt.deployment.current().version.clone();
+    let listeners = rt.triggers.listeners.clone();
+    let t = ordo_host::routines::Tenants::new(rt.spaces.clone(), SPACE.into(), version.clone());
+    t.register(&pool, SPACE, &listeners, true, 0)
+        .await
+        .expect("registers");
+    call(&rt, "placeOrder($placed: \"2026-01-01T00:00:00Z\")").await;
+    call(&rt, "placeOrder($placed: \"2026-01-02T00:00:00Z\")").await;
+    let sp = ordo_commandlog::SpaceId(SPACE.into());
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let last = store.try_end(&sp).await.expect("the end") - 1;
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        SPACE,
+        last,
+    ))
+    .await
+    .expect("rewrites");
+
+    for now in [100, 101, 102] {
+        let pass = t
+            .drain_pass(&rt.pool, &listeners, &version, 256, now)
+            .await
+            .expect("one waiting listener does not fail the pass");
+        assert_eq!(pass.waiting.len(), 1, "at {now}: {pass:?}");
+        assert!(pass.waiting[0].contains("newer Ordo"), "{pass:?}");
+    }
+    assert_eq!(
+        ordo_exec::triggers::cursor(&pool, &sp, &listeners[0])
+            .await
+            .expect("cursor"),
+        last
+    );
+
+    let sup = rt.start_workers().await.expect("starts");
+    let shown = wait_until(Duration::from_secs(20), || async {
+        sup.health()["triggers.drain"]["waits_on_newer_entry"] == 1
+    })
+    .await;
+    assert!(shown, "{}", sup.health());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let health = sup.health();
+    assert_eq!(health["triggers.drain"]["waits_on_newer_entry"], 1);
+    assert_eq!(health["triggers.drain"]["failures"], 0, "{health}");
+    assert!(rt
+        .metrics
+        .render_prometheus()
+        .contains("ordo_newer_entry_waits{worker=\"triggers.drain\"} 1"));
+    stop(sup).await;
 }

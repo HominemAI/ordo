@@ -83,6 +83,11 @@ impl Worker for TriggersDrain {
                          the routine's new trigger has passed it"
                     );
                 }
+                ctx.newer_entry_waits(
+                    self.name(),
+                    pass.waiting.len() as u64,
+                    &pass.waiting.join("; "),
+                );
                 return Ok(Progress {
                     units: pass.units,
                     more: pass.more,
@@ -93,8 +98,9 @@ impl Worker for TriggersDrain {
             if self.live.paused(&ctx.space.0) {
                 return Ok(Progress::idle());
             }
+            let mut waiting = Vec::new();
             for l in wiring.listeners.iter() {
-                let read = triggers::drain_listener(
+                let drained = triggers::drain_listener(
                     &ctx.pool,
                     &self.store,
                     &LogSpace(ctx.space.0.clone()),
@@ -102,10 +108,21 @@ impl Worker for TriggersDrain {
                     DRAIN_LIMIT,
                     now,
                 )
-                .await?;
+                .await;
+                let read = match drained {
+                    Ok(read) => read,
+                    // This listener waits at an entry a newer Ordo wrote.
+                    // The others go on.
+                    Err(e @ ordo_exec::PoolError::NewerForm(_)) => {
+                        waiting.push(format!("listener `{}`: {e}", l.key()));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 units += read as u64;
                 more |= read == DRAIN_LIMIT;
             }
+            ctx.newer_entry_waits(self.name(), waiting.len() as u64, &waiting.join("; "));
             Ok(Progress { units, more })
         })
     }
@@ -516,15 +533,25 @@ impl Worker for CommandlogPrune {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let space = LogSpace(ctx.space.0.clone());
-            match ordo_exec::prune::prune(
-                &ctx.pool,
-                &space,
-                &self.verifier,
-                &self.policy,
-                ctx.now(),
-            )
-            .await
+            let pruned =
+                ordo_exec::prune::prune(&ctx.pool, &space, &self.verifier, &self.policy, ctx.now())
+                    .await;
+            if let Ok(
+                ordo_exec::prune::Pruned::Removed { floor, .. }
+                | ordo_exec::prune::Pruned::NothingToPrune { floor, .. },
+            ) = &pruned
             {
+                let held = matches!(
+                    floor.holder,
+                    ordo_exec::prune::FloorHolder::NewerForm { .. }
+                );
+                ctx.newer_entry_waits(
+                    self.name(),
+                    held.into(),
+                    &format!("nothing past it is pruned: {}", floor.holder),
+                );
+            }
+            match pruned {
                 Ok(ordo_exec::prune::Pruned::Removed { entries, .. }) => Ok(Progress::did(entries)),
                 // Not a refusal: a space with no qualifying checkpoint is a
                 // space whose anchor has not come round yet.

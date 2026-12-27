@@ -414,7 +414,10 @@ fn usage() -> ! {
          ORDO_SECURITY_CHECKPOINT_KEY_ID/ORDO_SECURITY_CHECKPOINT_PUBKEY.\n      \
          Without them the entries are still recomputed against each other,\n      \
          but nothing proves none was removed from the END of the stream, and\n      \
-         the output says so rather than printing a bare green line.\n  \
+         the output says so rather than printing a bare green line.\n      \
+         Entries a newer Ordo wrote are checked and not read. The report\n      \
+         then says INTACT, how many there are and where the first one is,\n      \
+         and exits 4. Upgrade this Ordo and verify again.\n  \
          ordo verify     --direct --deployment [--control-db <name>]\n                  \
          [--security-key-id <id> --security-public-key <hex>]\n      \
          the deployment's own security stream, which belongs to no space and\n      \
@@ -571,7 +574,9 @@ fn usage() -> ! {
          database: the property that makes crypto-erasure real is the\n\
          property that makes losing key material unrecoverable.\n\
          \n\
-         exit codes: 0 ok · 1 failed or refused · 2 usage · 3 verification failed · 5 cannot tell\n"
+         exit codes: 0 ok · 1 failed or refused · 2 usage · 3 verification failed\n\
+         \x20           4 intact, with entries from a newer Ordo that were not read\n\
+         \x20           5 cannot tell (`ordo triggers show`)\n"
     );
     exit(2);
 }

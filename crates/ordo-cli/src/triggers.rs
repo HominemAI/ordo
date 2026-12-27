@@ -203,24 +203,24 @@ async fn show(flags: Flags) -> Outcome {
         "space   {space}\nrun     {run}\ngroup   {}\n",
         run_correlation(&space, &run).map_or("none".into(), |c| c.0)
     );
-    let when = |at: Option<ordo_commandlog::Timestamp>| {
-        at.map_or("no time".into(), |t| crate::signin::utc(t.0))
+    let written = |e: &ordo_exec::commandlog::EntryPlace| match &e.actor {
+        Some(actor) => format!(
+            "at index {}, {}, by {actor}",
+            e.index,
+            e.at.map_or("no time".into(), |t| crate::signin::utc(t.0))
+        ),
+        None => format!(
+            "at index {}. A newer Ordo wrote the entry, so its time and actor are not read here",
+            e.index
+        ),
     };
     match run_standing(&pool, &control, &space, &run).await {
         Ok(RunStanding::Committed { entry, reverted }) => {
-            let mut out = format!(
-                "{head}COMMITTED  at index {}, {}, by {}\n",
-                entry.index,
-                when(entry.at),
-                entry.actor
-            );
+            let mut out = format!("{head}COMMITTED  {}\n", written(&entry));
             if let Some(r) = reverted {
                 out.push_str(&format!(
-                    "REVERTED   at index {}, {}, by {}. The run committed, and its writes were \
-                     taken back\n",
-                    r.index,
-                    when(r.at),
-                    r.actor
+                    "REVERTED   {}. The run committed, and its writes were taken back\n",
+                    written(&r)
                 ));
             }
             Outcome::ok(out)

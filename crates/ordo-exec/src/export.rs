@@ -124,6 +124,7 @@
 
 use std::collections::BTreeMap;
 
+use ordo_commandlog::{read_group, ChainHash, CommandGroup, RestoreSource, StoredGroup, StoredRow};
 use ordo_crypto::{KeyProvider, Purpose, SpaceId};
 use ordo_schema::ddl::{ColumnRole, PhysicalColumn};
 use ordo_schema::{FieldTy, Schema};
@@ -1494,40 +1495,59 @@ async fn write_commandlog(
     let sid = ordo_commandlog::SpaceId(space.0.clone());
     let store = crate::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
     let mut written = 0u64;
-    let mut from = 0usize;
+    let mut from = 0u64;
     loop {
-        let entries = store.try_entries(&sid, from, PAGE).await?;
-        if entries.is_empty() {
+        let rows = store.try_rows(&sid, from, PAGE).await?;
+        let Some((last, _)) = rows.last() else {
             break;
-        }
-        let n = entries.len();
+        };
+        from = last + 1;
         let mut chunk = String::new();
-        for (i, e) in entries.iter().enumerate() {
+        for (idx, row) in &rows {
+            let stored = read_group(&row.body)
+                .map_err(|e| PoolError::db(format!("chain entry {idx} will not decode: {e}")))?;
             chunk.push_str(
-                &serde_json::to_string(&group_json(from + i, e))
+                &serde_json::to_string(&entry_json(*idx, row, &stored))
                     .expect("a Value always serialises"),
             );
             chunk.push('\n');
         }
         sink.write(&chunk)
             .map_err(|e| PoolError::db(e.to_string()))?;
-        written += n as u64;
-        from += n;
-        if n < PAGE {
+        written += rows.len() as u64;
+        if rows.len() < PAGE {
             break;
         }
     }
     Ok(written)
 }
 
-fn group_json(idx: usize, e: &ordo_commandlog::ChainedGroup) -> serde_json::Value {
+/// One line of `commandlog.jsonl`.
+///
+/// A group a newer Ordo wrote, which this one cannot decode, carries `body`,
+/// its stored bytes in hex, and no `commands`: a reader checks its hash from
+/// those bytes, and an Ordo that knows the form can decode them. An actor
+/// form this Ordo does not know is a string like any other here.
+fn entry_json(idx: u64, row: &StoredRow, stored: &StoredGroup) -> serde_json::Value {
+    let mut out = match stored {
+        StoredGroup::Known(group) => group_json(group),
+        StoredGroup::Opaque(o) => serde_json::json!({
+            "correlation": o.correlation().0,
+            "actor": o.actor(),
+            "body": ordo_crypto::hex(o.bytes()),
+        }),
+    };
+    out["idx"] = idx.into();
+    out["prev"] = row.prev.to_string().into();
+    out["hash"] = row.hash.to_string().into();
+    out
+}
+
+fn group_json(g: &CommandGroup) -> serde_json::Value {
     let mut out = serde_json::json!({
-        "idx": idx,
-        "prev": e.prev.to_string(),
-        "hash": e.hash.to_string(),
-        "correlation": e.group.correlation.0,
-        "actor": e.group.actor.to_string(),
-        "commands": e.group.commands.iter().map(command_json).collect::<Vec<_>>(),
+        "correlation": g.correlation.0,
+        "actor": g.actor.to_string(),
+        "commands": g.commands.iter().map(command_json).collect::<Vec<_>>(),
     });
     // **Not optional decoration.** `plan-export.md` §2.3 promises that a
     // reader holding nothing but `commandlog.jsonl` can recompute
@@ -1542,8 +1562,42 @@ fn group_json(idx: usize, e: &ordo_commandlog::ChainedGroup) -> serde_json::Valu
     // same bytes — and `grep ownerAdministration` over an exported chain is
     // the list of every rule-6 command in it, which is the question an
     // auditor came with.
-    if e.group.owner_administration {
+    //
+    // The other three trailers follow the same rule. Each was missing here
+    // until 2026-12-26, so a restore marker, a backfill record or a revert
+    // flagged `restored_unverified` read as tampering outside.
+    if g.owner_administration {
         out["ownerAdministration"] = serde_json::Value::Bool(true);
+    }
+    if g.restored_unverified {
+        out["restoredUnverified"] = serde_json::Value::Bool(true);
+    }
+    if let Some(m) = &g.restore {
+        let position = |(idx, hash): (u64, ChainHash)| serde_json::json!({ "idx": idx, "hash": hash.to_string() });
+        out["restore"] = serde_json::json!({
+            "space": m.space.0,
+            "restoredFrom": position(m.restored_from),
+            "preRestoreHead": m.pre_restore_head.map(position),
+            "source": match &m.source {
+                RestoreSource::Pitr { at } => serde_json::json!({ "pitr": at.0 }),
+                RestoreSource::Bundle { manifest_sha256 } => {
+                    serde_json::json!({ "bundle": ordo_crypto::hex(manifest_sha256) })
+                }
+            },
+            "recordedBy": m.operator,
+        });
+    }
+    if let Some(r) = &g.backfill {
+        out["backfill"] = serde_json::json!({
+            "space": r.space.0,
+            "kind": r.kind.as_str(),
+            "step": r.step,
+            "entity": r.entity,
+            "field": r.field,
+            "mapping": r.mapping,
+            "rows": r.rows,
+            "content": ordo_crypto::hex(&r.content),
+        });
     }
     out
 }

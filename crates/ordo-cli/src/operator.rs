@@ -38,6 +38,7 @@
 //! | 1 | the operation failed or was refused — unknown group, `access_guard`, `cas_miss`, no database |
 //! | 2 | usage: a missing or unknown flag |
 //! | 3 | **verification failed** — the chain is broken, or could not be read |
+//! | 4 | **intact, and not all of it was read** — every hash holds, and some entries are in a form a newer Ordo wrote |
 //! | 5 | the question could not be answered (`ordo triggers show`): no database, or the record cannot say |
 //!
 //! 3 is separate from 1 on purpose. "The chain at index 41 does not
@@ -49,12 +50,17 @@
 //! too: `security-logging-design.md` is explicit that "I could not check"
 //! and "it checks out" must not be the same value, so an unreadable entry
 //! is a verification failure. The printed line says which kind it was.
+//!
+//! 4 is `ordo verify`'s alone (owner, 2026-12-26). It is not 0, so a script
+//! cannot take "not understood" for "all clear", and not 3, because nothing
+//! was altered. When one half of a run fails and the other is only unread,
+//! the code is 3.
 
 use std::collections::BTreeMap;
 
 use ordo_commandlog::{
     CheckpointVerifier, CommandGroup, CommandKind, CorrelationId, Ed25519Signer, Image,
-    RestoreSource, SpaceId, Timestamp, Value,
+    RestoreSource, SpaceId, Timestamp, UnknownForm, Unread, Value,
 };
 use ordo_exec::secevent::StreamCheckpointed;
 use ordo_exec::undo::{self, Anchor, Checkpointed, Db};
@@ -86,6 +92,68 @@ impl Outcome {
     fn tampered(report: String) -> Outcome {
         Outcome { report, code: 3 }
     }
+}
+
+/// What one part of `ordo verify` found, in rising order: the run's answer
+/// is the highest of its parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Finding {
+    Verified,
+    /// Intact, with entries a newer Ordo wrote that this one did not read.
+    Unread,
+    Failed,
+}
+
+impl Finding {
+    fn of(failed: bool) -> Finding {
+        if failed {
+            Finding::Failed
+        } else {
+            Finding::Verified
+        }
+    }
+
+    fn outcome(self, report: String) -> Outcome {
+        let code = match self {
+            Finding::Verified => 0,
+            Finding::Unread => 4,
+            Finding::Failed => 3,
+        };
+        Outcome { report, code }
+    }
+}
+
+/// The word a part with no failure leads with, its finding, and the lines
+/// that say what was not read. `VERIFIED` only when every entry was.
+///
+/// `covered` of them lie before the checkpoint the run started from.
+fn read_or_not(unread: &Unread, covered: usize) -> (&'static str, Finding, String) {
+    let Some((index, first)) = &unread.first else {
+        return ("VERIFIED", Finding::Verified, String::new());
+    };
+    let form = match &first.form {
+        UnknownForm::Actor(a) => format!("the actor `{a}`"),
+        UnknownForm::Encoding(e) => e.to_string(),
+    };
+    let hashes = if covered == 0 {
+        "Their hashes hold.".to_string()
+    } else {
+        format!(
+            "{covered} of them {} before the checkpoint this run started from: its signature \
+             covers\n          them, and --from-genesis recomputes their hashes.",
+            if covered == 1 { "is" } else { "are" }
+        )
+    };
+    let lines = format!(
+        "UNREAD    {} entr{} from a newer Ordo, the first at index {index} ({form})\n\
+         \x20         {hashes} What they say was not read and is not vouched for.\n\
+         \x20         Upgrade this Ordo to the version that wrote them, or a later one, and \
+         verify again.\n\
+         \x20         If no newer Ordo has written here, treat this as a finding.\n",
+        unread.count,
+        if unread.count == 1 { "y" } else { "ies" },
+    );
+    ("INTACT", Finding::Unread, lines)
 }
 
 /// The three commands' flags, parsed once.
@@ -618,34 +686,30 @@ async fn verify(flags: Flags) -> Outcome {
             Err(o) => return o,
         };
         let scope = ordo_secevent::Scope::Deployment;
-        let mut failed = false;
+        let mut found = Finding::Verified;
         let mut out = String::new();
         match security_report(&security_keys, &pool, &scope).await {
-            Ok((lines, bad)) => {
+            Ok((lines, part)) => {
                 out.push_str(lines.trim_start());
-                failed |= bad;
+                found = found.max(part);
             }
             Err(e) => {
                 out.push_str(&format!("security  {}\nFAILED    {e}\n", scope.key().0));
-                failed = true;
+                found = Finding::Failed;
             }
         }
         out.push('\n');
         match crate::identity::reconcile(&pool).await {
             Ok((lines, bad)) => {
                 out.push_str(&lines);
-                failed |= bad;
+                found = found.max(Finding::of(bad));
             }
             Err(e) => {
                 out.push_str(&format!("identity  FAILED    {e}\n"));
-                failed = true;
+                found = Finding::Failed;
             }
         }
-        return if failed {
-            Outcome::tampered(out)
-        } else {
-            Outcome::ok(out)
-        };
+        return found.outcome(out);
     }
     if flags.has("--deployment") {
         if flags.named.contains_key("--space") {
@@ -661,14 +725,7 @@ async fn verify(flags: Flags) -> Outcome {
         };
         let scope = ordo_secevent::Scope::Deployment;
         return match security_report(&security_keys, &pool, &scope).await {
-            Ok((lines, bad)) => {
-                let text = lines.trim_start().to_string();
-                if bad {
-                    Outcome::tampered(text)
-                } else {
-                    Outcome::ok(text)
-                }
-            }
+            Ok((lines, found)) => found.outcome(lines.trim_start().to_string()),
             Err(e) => Outcome::tampered(format!("security  {}\nFAILED    {e}\n", scope.key().0)),
         };
     }
@@ -735,18 +792,37 @@ async fn verify(flags: Flags) -> Outcome {
     // command chain must not stop the security stream being checked, since
     // the security stream is the artifact you are meant to be able to
     // believe *after* the domain record is in doubt.
-    let mut failed = false;
-    match undo::verify(db, &space, anchor, anchor_hash).await {
-        Ok(v) => {
+    let mut found = Finding::Verified;
+    let covered = match &anchor {
+        Anchor::Genesis => 0,
+        Anchor::Checkpoint { upto, .. } => *upto,
+    };
+    // Counted before the walk moves on from them: the next checkpoint must
+    // not turn "not read" into "all clear".
+    let verified = match undo::unread_before(db, &space, covered).await {
+        Ok(before) => undo::verify(db, &space, anchor, anchor_hash)
+            .await
+            .map(|v| (before, v)),
+        Err(e) => Err(undo::VerifyFailure::Store(e)),
+    };
+    match verified {
+        Ok((before, v)) => {
+            let covered = before.count;
+            let mut unread = before;
+            unread.count += v.unread.count;
+            unread.first = unread.first.or(v.unread.first.clone());
+            let (word, part, lines) = read_or_not(&unread, covered);
+            found = found.max(part);
             match v.head {
                 Some((idx, hash)) => out.push_str(&format!(
-                    "VERIFIED {} group{} · head index {idx} = {hash}{}\n",
+                    "{word} {} group{} · head index {idx} = {hash}{}\n",
                     v.checked,
                     if v.checked == 1 { "" } else { "s" },
                     discontinuity_summary(&v.discontinuities),
                 )),
                 None => out.push_str("VERIFIED 0 groups · this space has no history\n"),
             }
+            out.push_str(&lines);
             // A recorded restore is lawful history, so it exits 0 with the
             // rest of a green run; it is printed, never folded into the
             // summary alone, because the operator's next question is which
@@ -759,7 +835,10 @@ async fn verify(flags: Flags) -> Outcome {
             // markers are re-read here to name which, rather than printing
             // a position and leaving the operator to find the restore.
             if !v.orphaned_checkpoints.is_empty() {
-                let markers = undo::restore_markers(db, &space).await.unwrap_or_default();
+                let markers = undo::read_markers(db, &space)
+                    .await
+                    .unwrap_or_default()
+                    .known;
                 for (upto, head) in &v.orphaned_checkpoints {
                     let by = match undo::explained_by(&markers, *upto) {
                         Some(idx) => format!("explained by restore at index {idx}"),
@@ -777,41 +856,37 @@ async fn verify(flags: Flags) -> Outcome {
             match records_report(db, &flags, &space, &receivers).await {
                 Ok((lines, bad)) => {
                     out.push_str(&lines);
-                    failed |= bad;
+                    found = found.max(Finding::of(bad));
                 }
                 Err(e) => {
                     out.push_str(&format!("FAILED  {e}\n"));
-                    failed = true;
+                    found = Finding::Failed;
                 }
             }
         }
         Err(e) => {
             out.push_str(&format!("FAILED  {e}\n"));
-            failed = true;
+            found = Finding::Failed;
         }
     }
 
     // The second artifact.
     let scope = ordo_secevent::Scope::Space(space.clone());
     match security_report(&security_keys, &pool, &scope).await {
-        Ok((lines, bad)) => {
+        Ok((lines, part)) => {
             out.push_str(&lines);
-            failed |= bad;
+            found = found.max(part);
         }
         Err(e) => {
             out.push_str(&format!("\nsecurity  {}\nFAILED    {e}\n", scope.key().0));
-            failed = true;
+            found = Finding::Failed;
         }
     }
 
-    if failed {
-        Outcome::tampered(out)
-    } else {
-        Outcome::ok(out)
-    }
+    found.outcome(out)
 }
 
-/// The security stream's block of a `verify` report, and whether it failed.
+/// The security stream's block of a `verify` report, and what it found.
 ///
 /// Its own paragraph with its own `VERIFIED`/`FAILED` line, never folded
 /// into the command chain's verdict. The fields it prints are the ones that
@@ -823,7 +898,7 @@ async fn security_report(
     verifiers: &[CheckpointVerifier],
     pool: &Pool,
     scope: &ordo_secevent::Scope,
-) -> Result<(String, bool), String> {
+) -> Result<(String, Finding), String> {
     let store =
         ordo_exec::secevent::PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
     let audit = ordo_exec::secevent::audit_stream(&store, scope, verifiers)
@@ -879,19 +954,21 @@ async fn security_report(
     match (&audit.failure, audit.head) {
         (Some(why), _) => {
             out.push_str(&format!("FAILED    {why}\n"));
-            Ok((out, true))
+            Ok((out, Finding::Failed))
         }
         (None, Some((idx, hash))) => {
+            let (word, part, lines) = read_or_not(&audit.unread, 0);
             out.push_str(&format!(
-                "VERIFIED  {} entr{} · head index {idx} = {hash}\n",
+                "{word:<8}  {} entr{} · head index {idx} = {hash}\n",
                 audit.checked,
                 if audit.checked == 1 { "y" } else { "ies" },
             ));
-            Ok((out, false))
+            out.push_str(&lines);
+            Ok((out, part))
         }
         (None, None) => {
             out.push_str("VERIFIED  0 entries · this scope has recorded nothing\n");
-            Ok((out, false))
+            Ok((out, Finding::Verified))
         }
     }
 }
@@ -1007,8 +1084,12 @@ async fn verify_objects(flags: Flags, space: SpaceId) -> Outcome {
                     u.entity, u.field, u.row_id, u.correlation.0, u.reason,
                 ));
             }
-            out.push_str("VERIFIED every recorded digest against the object that is there\n");
-            Outcome::ok(out)
+            let (word, found, lines) = read_or_not(&v.unread, 0);
+            out.push_str(&format!(
+                "{word} every recorded digest against the object that is there\n"
+            ));
+            out.push_str(&lines);
+            found.outcome(out)
         }
         Err(e) => {
             out.push_str(&format!("FAILED  {e}\n"));

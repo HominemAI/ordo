@@ -147,9 +147,9 @@ async function healthy(site: Site) {
  * 30 s, so release well before that.
  */
 async function holdUpdates(site: Site, table: 'pageEdits' | '$logconsumers') {
-  await sql(`CREATE FUNCTION e2e_hold() RETURNS trigger LANGUAGE plpgsql AS
+  await sql(`CREATE OR REPLACE FUNCTION e2e_hold() RETURNS trigger LANGUAGE plpgsql AS
     'BEGIN PERFORM pg_advisory_xact_lock_shared(${HOLD}); RETURN NEW; END'`, site.space, site.s);
-  await sql(`CREATE TRIGGER e2e_hold BEFORE UPDATE ON "${table}" FOR EACH ROW EXECUTE FUNCTION e2e_hold()`, site.space, site.s);
+  await sql(`CREATE OR REPLACE TRIGGER e2e_hold BEFORE UPDATE ON "${table}" FOR EACH ROW EXECUTE FUNCTION e2e_hold()`, site.space, site.s);
   const { pg, psql } = site.s;
   const holder = spawn(psql, ['-X', '-q', '-h', pg.host, '-p', pg.port, '-U', pg.user, '-d', site.space], {
     stdio: ['pipe', 'ignore', 'inherit'],
@@ -240,7 +240,7 @@ test('one change starts one run while 2 replicas drain together', async ({ reque
 // with 2 batches is a loss on the old code. A second gets 2 batches when the
 // replicas' drains fall at different moments in it: a drain tick of 700 ms
 // moves them about, and edits are written 1 at a time until 3 such seconds are
-// seen, for at most 15 s and 300 edits. The bound matters: a held run is an
+// seen, for at most 15 s and 300 edits a round. The bound matters: a held run is an
 // open serializable transaction, so Postgres keeps the predicate locks of
 // every write made beside it, and enough of them end in "out of shared
 // memory". The test asserts that it saw at least 1, so it cannot pass
@@ -249,32 +249,40 @@ test('changes batched in the same second each get their run', async ({ request }
   test.setTimeout(300_000);
   await withSite(request, info, { ORDO_WORKER_TRIGGERS_DRAIN_TICK_MS: '700', ORDO_WORKER_TRIGGERS_BATCH_TICK_MS: '20' }, async site => {
     const blockers = [await tenant(site), await tenant(site)];
-    const holds: Awaited<ReturnType<typeof holdUpdates>>[] = [];
     const ids: string[] = [];
     const held: [Site, string][] = [];
     let shared = 0;
-    try {
-      for (const blocker of blockers) {
-        const hold = await holdUpdates(blocker, 'pageEdits');
-        holds.push(hold);
-        held.push([blocker, (await edits(blocker, 1))[0]!]);
-        await expect.poll(async () => (await hold.waiting()).length, { message: 'a runner is held' }).toBe(1);
+    // The replicas' phases can stay close for a whole round, so a round that
+    // saw no shared second is run again, at most twice.
+    for (let round = 0; round < 3 && shared === 0; round++) {
+      const holds: Awaited<ReturnType<typeof holdUpdates>>[] = [];
+      try {
+        for (const blocker of blockers) {
+          const hold = await holdUpdates(blocker, 'pageEdits');
+          holds.push(hold);
+          held.push([blocker, (await edits(blocker, 1))[0]!]);
+          await expect.poll(async () => (await hold.waiting()).length, { message: 'a runner is held' }).toBe(1);
+        }
+        const until = Date.now() + 15_000;
+        const from = ids.length;
+        while (shared < 3 && ids.length < from + 300 && Date.now() < until) {
+          ids.push(...await edits(site, 1, [site.doors[ids.length % 2]!]));
+          const seconds = (await queued(site)).map(([key]) => /-(\d{10})-[0-9a-f-]{36}:/.exec(key!)?.[1] ?? key!);
+          shared = seconds.length - new Set(seconds).size;
+        }
+      } finally {
+        for (const hold of holds) await hold.release();
       }
-      const until = Date.now() + 15_000;
-      while (shared < 3 && ids.length < 300 && Date.now() < until) {
-        ids.push(...await edits(site, 1, [site.doors[ids.length % 2]!]));
-        const seconds = (await queued(site)).map(([key]) => /-(\d{10})-[0-9a-f-]{36}:/.exec(key!)?.[1] ?? key!);
-        shared = seconds.length - new Set(seconds).size;
-      }
-    } finally {
-      for (const hold of holds) await hold.release();
+      await drained(site);
+      for (const blocker of blockers) await drained(blocker);
     }
-    await drained(site);
     info.annotations.push({ type: 'same-second', description: `${ids.length} edits, ${shared} batches shared their second` });
     console.log(`same-second: ${ids.length} edits, ${shared} batches shared their second`);
     expect(await stamps(site)).toEqual(once(ids));
     expect(shared, 'no 2 batches opened in the same second, so the case was not tried').toBeGreaterThan(0);
-    for (const [blocker, id] of held) await expect.poll(() => stamps(blocker)).toEqual(once([id]));
+    for (const blocker of blockers) {
+      expect(await stamps(blocker)).toEqual(once(held.filter(([of]) => of === blocker).map(([, id]) => id)));
+    }
     await healthy(site);
   });
 });

@@ -295,15 +295,19 @@ impl BucketOps {
             )
         })?;
         if !self.hosts.allows(&parsed.host) {
+            // The caller is a tenant, who is told one reason and no detail
+            // (D-S6): the setting goes to the deployment owner's log.
             let setting = crate::settings_needed::TENANT_ATTACH_HOSTS;
+            eprintln!(
+                "ordo: a tenant's bucket was refused: its host is not in {}. To allow it, add \
+                 the host there, for example {}",
+                setting.name(),
+                setting.example()
+            );
             return Err(ExecError::new(
                 ErrorCode::BucketRefused,
-                format!(
-                    "that endpoint is not one this deployment may attach a bucket at. Nothing \
-                     was attached. To allow it, add its host to {}, for example {}",
-                    setting.name(),
-                    setting.example()
-                ),
+                "that endpoint is not one this deployment may attach a bucket at. Nothing \
+                 was attached",
             ));
         }
         if !parsed.tls && !self.allow_plaintext {

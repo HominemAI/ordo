@@ -3869,6 +3869,15 @@ pub fn stored_numeric(ty: ScalarTy, e: &Expr) -> Result<Option<Expr>, String> {
             )),
             None => Ok(None),
         },
-        _ => Ok(None),
+        ScalarTy::Text
+        | ScalarTy::Int
+        | ScalarTy::Bool
+        | ScalarTy::Date
+        | ScalarTy::Datetime
+        | ScalarTy::Duration(_)
+        | ScalarTy::Id
+        | ScalarTy::Blob
+        | ScalarTy::Uri
+        | ScalarTy::Json => Ok(None),
     }
 }

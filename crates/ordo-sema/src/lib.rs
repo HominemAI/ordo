@@ -174,10 +174,7 @@ fn doc_side_ty(other: &BExpr, span: Span) -> Result<ScalarTy, SemaError> {
         ));
     }
     match other.ty() {
-        ScalarTy::Text => Ok(ScalarTy::Text),
-        ScalarTy::Int => Ok(ScalarTy::Int),
-        ScalarTy::Decimal(p) => Ok(ScalarTy::Decimal(p)),
-        ScalarTy::Bool => Ok(ScalarTy::Bool),
+        t if t.json_kind().is_some() => Ok(t),
         ScalarTy::Json => Err(err(
             "json_opaque",
             span,
@@ -2107,11 +2104,9 @@ fn create_atom_cond(
                             .field(&path[0].name)
                             .map(|f| f.ty.value_ty())
                             .unwrap_or(ScalarTy::Int);
-                        match ty {
-                            ScalarTy::Money(p) => {
-                                ordo_syntax::numeric::literal_minor_units(l, p) == Ok(*v)
-                            }
-                            _ => {
+                        match ty.minor_unit_places() {
+                            Some(p) => ordo_syntax::numeric::literal_minor_units(l, p) == Ok(*v),
+                            None => {
                                 matches!(l, Expr::IntLit { value, .. } if i128::from(*v) == *value)
                             }
                         }
@@ -7152,6 +7147,8 @@ fn scale_to_money(e: BExpr, p: u8) -> BExpr {
     };
     let scaled_ty = match e.ty() {
         ScalarTy::Decimal(n) => ScalarTy::Decimal(n),
+        // Every other value here is whole: the callers send an `int`, or a
+        // `round` typed as one.
         _ => ScalarTy::Money(p),
     };
     let product = BExpr::Binary {
@@ -7257,10 +7254,7 @@ fn unify_money(l: BExpr, r: BExpr, span: Span) -> Result<(BExpr, BExpr), SemaErr
 ///   refused (DL §2, "Comparisons are not typed slots").
 fn money_footing_all(vals: Vec<BExpr>, span: Span) -> Result<Vec<BExpr>, SemaError> {
     use ScalarTy::*;
-    let Some(p) = vals.iter().find_map(|v| match v.ty() {
-        Money(p) => Some(p),
-        _ => None,
-    }) else {
+    let Some(p) = vals.iter().find_map(|v| v.ty().minor_unit_places()) else {
         return Ok(vals);
     };
     for v in &vals {

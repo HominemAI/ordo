@@ -1308,43 +1308,21 @@ fn to_rows(
 }
 
 /// A value of the door's answer as the text its column is cast from. A
-/// money value comes in major units and is stored in minor ones.
+/// money value comes in major units and is stored in minor ones. One that
+/// is not such an amount goes on as it came, and the cast refuses it.
 fn text_of(v: &Value, ty: Option<ScalarTy>) -> Option<String> {
+    let stored = |s: String| {
+        ty.and_then(ScalarTy::minor_unit_places)
+            .and_then(|places| ordo_syntax::numeric::minor_units(&s, places).ok())
+            .map_or(s, |minor| minor.to_string())
+    };
     match v {
         Value::Null => None,
-        Value::String(s) => Some(match ty {
-            Some(ScalarTy::Money(places)) => minor_units(s, places).unwrap_or_else(|| s.clone()),
-            _ => s.clone(),
-        }),
+        Value::String(s) => Some(stored(s.clone())),
         Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(match ty {
-            Some(ScalarTy::Money(places)) => {
-                minor_units(&n.to_string(), places).unwrap_or_else(|| n.to_string())
-            }
-            _ => n.to_string(),
-        }),
+        Value::Number(n) => Some(stored(n.to_string())),
         other => Some(other.to_string()),
     }
-}
-
-/// `"12.34"` at 2 places is `"1234"`.
-fn minor_units(major: &str, places: u8) -> Option<String> {
-    let (neg, body) = match major.strip_prefix('-') {
-        Some(b) => (true, b),
-        None => (false, major),
-    };
-    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
-    if frac.len() > places as usize
-        || !int.bytes().all(|b| b.is_ascii_digit())
-        || !frac.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut digits = format!("{int}{frac:0<width$}", width = places as usize);
-    while digits.len() > 1 && digits.starts_with('0') {
-        digits.remove(0);
-    }
-    Some(if neg { format!("-{digits}") } else { digits })
 }
 
 #[cfg(test)]
@@ -1353,11 +1331,20 @@ mod tests {
 
     #[test]
     fn money_comes_in_major_units_and_is_read_in_minor_ones() {
-        assert_eq!(minor_units("12.34", 2).as_deref(), Some("1234"));
-        assert_eq!(minor_units("12.3", 2).as_deref(), Some("1230"));
-        assert_eq!(minor_units("-0.05", 2).as_deref(), Some("-5"));
-        assert_eq!(minor_units("7", 0).as_deref(), Some("7"));
-        assert_eq!(minor_units("1.234", 2), None);
+        let money = |v: Value, places| text_of(&v, Some(ScalarTy::Money(places))).unwrap();
+        assert_eq!(money(json!("12.34"), 2), "1234");
+        assert_eq!(money(json!("12.3"), 2), "1230");
+        assert_eq!(money(json!("-0.05"), 2), "-5");
+        assert_eq!(money(json!("7"), 0), "7");
+        assert_eq!(money(json!(12.5), 2), "1250");
+        // Finer than the places: the cast refuses it, nothing rounds.
+        assert_eq!(money(json!("1.234"), 2), "1.234");
+        // No other type is converted.
+        assert_eq!(
+            text_of(&json!("12.34"), Some(ScalarTy::Decimal(2))).as_deref(),
+            Some("12.34")
+        );
+        assert_eq!(text_of(&json!("12.34"), None).as_deref(), Some("12.34"));
     }
 
     #[test]

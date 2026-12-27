@@ -993,6 +993,7 @@ impl Worker for TriggersRunner {
                 while tasks.join_next().await.is_some() {}
             })
             .await;
+            ordo_exec::gave_way(SHUTDOWN_WAIT).await;
             let released = released?;
             if released > 0 {
                 println!("shutdown: {released} unfinished run(s) given back");

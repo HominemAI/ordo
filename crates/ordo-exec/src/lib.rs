@@ -569,7 +569,7 @@ pub struct BlockingTx {
 /// is the async side's, but it would keep its row locks and its connection to
 /// the end of the body. This stops it at its next statement, and in a call to
 /// a peer at once. The statement it is in still ends by itself, or at the
-/// statement timeout, unless it is cancelled ([`give_way`]).
+/// statement timeout, unless it is cancelled ([`Running::give_way`]).
 type Stop = tokio::sync::watch::Sender<()>;
 
 /// A write's calls to peers, left when the write is stopped. Around each call
@@ -608,23 +608,106 @@ const STOPPED: &str = "the write was stopped before it ended";
 /// How long a cancelled body gets to end before it is cancelled again.
 const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// End a write's body that is over its time, and with it its transaction. The
-/// cancel is sent until the body has ended: one can arrive between 2
-/// statements, or not at all. The connection goes with the body and is not
-/// used again, because a late cancel would end someone else's statement.
-async fn give_way<T>(stop: Stop, cancel: &Canceller, mut body: tokio::task::JoinHandle<T>) {
-    drop(stop);
-    loop {
-        if let Err(e) = cancel.cancel().await {
-            eprintln!(
-                "a write over its time still holds up its tenant's others: it could not \
-                 be cancelled, trying again: {e}"
-            );
-        }
-        if tokio::time::timeout(CANCEL_AGAIN, &mut body).await.is_ok() {
-            return;
+/// A write's body on its blocking thread, and what ends it.
+struct Body<T: Send + 'static> {
+    /// `None` once it has ended.
+    running: Option<Running<T>>,
+    /// Whether it holds up its tenant's other writes. If so it is made to
+    /// give way when the write is dropped, by a lost lease or a shutdown.
+    alone: bool,
+}
+
+struct Running<T> {
+    stop: Option<Stop>,
+    cancel: Canceller,
+    task: tokio::task::JoinHandle<T>,
+}
+
+impl<T> Running<T> {
+    /// End the body, and with it its transaction. The cancel is sent until
+    /// the body has ended: one can arrive between 2 statements, or not at
+    /// all. The connection goes with the body and is not used again, because
+    /// a late cancel would end someone else's statement.
+    async fn give_way(&mut self) {
+        self.stop = None;
+        loop {
+            if let Err(e) = self.cancel.cancel().await {
+                eprintln!(
+                    "a write that was stopped still holds up its tenant's others: it could \
+                     not be cancelled, trying again: {e}"
+                );
+            }
+            if tokio::time::timeout(CANCEL_AGAIN, &mut self.task)
+                .await
+                .is_ok()
+            {
+                return;
+            }
         }
     }
+}
+
+impl<T: Send + 'static> Body<T> {
+    /// What the body answered, or `None` when it was over `most` and has
+    /// given way.
+    async fn within(
+        &mut self,
+        most: std::time::Duration,
+    ) -> Option<Result<T, tokio::task::JoinError>> {
+        let running = self.running.as_mut()?;
+        let ended = match tokio::time::timeout(most, &mut running.task).await {
+            Ok(ended) => Some(ended),
+            Err(_) => {
+                running.give_way().await;
+                None
+            }
+        };
+        self.running = None;
+        ended
+    }
+
+    /// What the body answered, however long it takes.
+    async fn ended(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let ended = (&mut self.running.as_mut()?.task).await;
+        self.running = None;
+        Some(ended)
+    }
+}
+
+/// How many dropped writes are being made to give way ([`gave_way`]).
+static GIVING_WAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl<T: Send + 'static> Drop for Body<T> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(mut running) = self.running.take() else {
+            return;
+        };
+        // Also when nothing can be sent any more.
+        running.stop = None;
+        if !self.alone {
+            return;
+        }
+        if let Ok(on) = tokio::runtime::Handle::try_current() {
+            GIVING_WAY.fetch_add(1, SeqCst);
+            on.spawn(async move {
+                running.give_way().await;
+                GIVING_WAY.fetch_sub(1, SeqCst);
+            });
+        }
+    }
+}
+
+/// Wait until every dropped write that held up its tenant has given way, for
+/// at most `wait`. For a process about to end: its cancels end with it, and
+/// the database would go on with the statements.
+pub async fn gave_way(wait: std::time::Duration) {
+    let all = async {
+        while GIVING_WAY.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let _ = tokio::time::timeout(wait, all).await;
 }
 
 impl ordo_conformance::write::WriteDb for BlockingTx {
@@ -1257,7 +1340,7 @@ impl Executor {
             .with_picks(&picks);
         let (stop, stopped): (Stop, _) = tokio::sync::watch::channel(());
         let cancel = tx.canceller();
-        let mut body = tokio::task::spawn_blocking(move || {
+        let task = tokio::task::spawn_blocking(move || {
             let db = BlockingTx {
                 tx,
                 handle,
@@ -1272,30 +1355,34 @@ impl Executor {
             let capture = db.row_capture.into_inner().expect("seal capture");
             (out, db.tx, scratch, capture)
         });
+        let mut body = Body {
+            running: Some(Running {
+                stop: Some(stop),
+                cancel,
+                task,
+            }),
+            alone: gate.is_some(),
+        };
         // What holds up the tenant's writes for a body of any length is a
         // run (`Alone::for_run`). Its limit is on that and not on the run: a
         // try beside the others may take longer.
         let most = self.pool.limits().write_alone_max;
         let ended = match (&gate, alone) {
-            (Some(_), Alone::InTenant) => match tokio::time::timeout(most, &mut body).await {
-                Ok(ended) => ended,
-                Err(_) => {
-                    give_way(stop, &cancel, body).await;
-                    return Err(ExecFail::Pool(PoolError::Serialization(
-                        format!(
-                            "it held up its tenant's other writes for {} s, the most \
-                             {WRITE_ALONE_MAX_ENV} allows, and gave way",
-                            most.as_secs()
-                        )
-                        .into(),
-                    )));
-                }
-            },
-            _ => body.await,
+            (Some(_), Alone::InTenant) => body.within(most).await,
+            _ => body.ended().await,
+        };
+        let Some(ended) = ended else {
+            return Err(ExecFail::Pool(PoolError::Serialization(
+                format!(
+                    "it held up its tenant's other writes for {} s, the most \
+                     {WRITE_ALONE_MAX_ENV} allows, and gave way",
+                    most.as_secs()
+                )
+                .into(),
+            )));
         };
         let (result, tx, mut scratch, mut capture) =
             ended.map_err(|e| ExecFail::Compile(format!("write task: {e}")))?;
-        drop(stop);
         // A refusal that was really a serialization failure is re-typed
         // here, before it reaches the caller as a compile-shaped message.
         // Recovering the class at this seam rather than at the door is the

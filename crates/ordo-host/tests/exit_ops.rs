@@ -46,6 +46,7 @@ const VIEWER: &str = "mem_4";
 
 struct Harness {
     state: ApiState,
+    door: Arc<ordo_host::IdentityAccess>,
     stream: Arc<ordo_secevent::Recorder>,
     engine: Arc<AccessEngine>,
     deployment: Arc<ordo_host::deploy::Deployment>,
@@ -221,7 +222,7 @@ async fn harness_limited(
             }),
             ops,
         )),
-        access,
+        access: access.clone(),
         quota: Arc::new(ordo_api::NoQuota),
         bus: Arc::new(MemoryBus::new()),
         replay: Arc::new(MemoryReplayCache::new()),
@@ -234,6 +235,7 @@ async fn harness_limited(
     };
     Harness {
         state,
+        door: access,
         stream,
         engine,
         deployment,
@@ -244,6 +246,14 @@ async fn harness_limited(
 }
 
 fn token(principal: &str, present: Option<u64>) -> String {
+    token_of(principal, present, None)
+}
+
+fn token_of(
+    principal: &str,
+    present: Option<u64>,
+    session: Option<ordo_identity::SessionClaim>,
+) -> String {
     ordo_identity::mint(
         &TokenKey::from_secret(SECRET),
         &TokenSpec {
@@ -253,7 +263,7 @@ fn token(principal: &str, present: Option<u64>) -> String {
             user_presence_at: present.map(IStamp),
             capability: None,
             delegation: None,
-            session: None,
+            session,
         },
     )
 }
@@ -1273,6 +1283,35 @@ async fn a_deletion_that_stopped_halfway_is_finished_by_sending_it_again() {
     assert_eq!(left_of_the_space(&h).await.0, rows);
 
     let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(left_of_the_space(&h).await, (0, false));
+}
+
+/// The space requires a second step. The owner who finishes a deletion that
+/// stopped halfway still needs one.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_a_deletion_still_needs_the_space_s_second_step() {
+    use ordo_identity::second_step::{DeploymentMode, SecondStepKind, TenantMode};
+    let h = harness("ordo_exp_door_delete_second").await;
+    let levels = Arc::new(ordo_host::second_factors::SecondStepLevels::new(
+        DeploymentMode::Enabled,
+    ));
+    levels.set(DEFAULT_SPACE, TenantMode::Required);
+    h.door.wire_second_step(levels);
+    let keys = h.deployment.current().exec.keys.clone();
+    keys.destroy_space(&ordo_crypto::SpaceId(DEFAULT_SPACE.into()))
+        .expect("the first half");
+    let (rows, _) = left_of_the_space(&h).await;
+
+    let session = ordo_identity::SessionClaim::starting_at(IStamp(NOW));
+    let without = token_of(OWNER, Some(NOW), Some(session.clone()));
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&without)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(left_of_the_space(&h).await.0, rows);
+
+    let with = session.with_second_step(SecondStepKind::Totp);
+    let with = token_of(OWNER, Some(NOW), Some(with));
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&with)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(left_of_the_space(&h).await, (0, false));
 }

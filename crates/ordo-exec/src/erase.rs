@@ -412,6 +412,10 @@ pub async fn erase_space(
     // is the argument** and this function is where the ordering lives —
     // see the block comment at the deletion site.
     blobs: Option<&dyn ordo_blob::StoreResolver>,
+    // Awaited once the keys are gone, and before the files and rows go: tells
+    // the other replicas, which hold the keys in memory and would go on
+    // serving the space for as long as the rest takes, or fails.
+    keys_gone: impl std::future::Future<Output = ()>,
 ) -> Result<Erased, EraseRefusal> {
     // Before the confirmation, deliberately: typing the id back proves
     // intent, and this refusal is not about intent. A system space is not
@@ -444,6 +448,7 @@ pub async fn erase_space(
     // Keys first. See the module doc on why the order is the argument.
     keys.destroy_space(space)
         .map_err(|e| EraseRefusal::Custody(e.to_string()))?;
+    keys_gone.await;
 
     // **Objects before rows**, and this position is load-bearing twice.
     //

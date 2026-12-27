@@ -2097,6 +2097,7 @@ async fn an_erasure_beside_a_run_s_last_try_waits_for_it_and_takes_all() {
         NOW,
         TWIN,
         None,
+        async {},
     )
     .await;
     let run = run.await.unwrap();

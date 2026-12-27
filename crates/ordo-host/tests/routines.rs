@@ -3183,6 +3183,46 @@ async fn a_run_at_its_limit_is_ended_with_no_connection_left() {
     stop(Arc::new(sup)).await;
 }
 
+/// A run is dropped while it holds up its tenant with a statement of 30 s:
+/// first because it lost its lease, then because its server stops. The tenant
+/// is free at once. It was held until the statement ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_dropped_while_it_holds_up_its_tenant_lets_go() {
+    const DB: &str = "ordo_rt_dropped_alone";
+    if !with_retries("a_run_dropped_while_it_holds_up_its_tenant_lets_go", "0") {
+        // That process has stopped its server and ended.
+        let pool = Pool::connect(pg_cfg(DB)).await.unwrap();
+        let free = || async { column(&pool, SOMEONE_ALONE).await == ["0"] };
+        let freed = wait_until(Duration::from_secs(1), free).await;
+        assert!(freed, "a stopped server's run still has the gate");
+        assert_eq!(count_of(&pool, "\"counters\"").await, 0);
+        return;
+    }
+    let pool = deploy(DB, COUNTS).await;
+    pool.rows(&slow_for(30.0)).await.unwrap();
+    let (rt, leases, sup) = runner_on(DB, 4, 8).await;
+    let alone = || async { column(&pool, SOMEONE_ALONE).await != ["0"] };
+    let free = || async { !alone().await };
+    enqueue_counts(&pool, 1).await;
+    assert!(wait_until(Duration::from_secs(20), alone).await, "no hold");
+    pool.rows(
+        "UPDATE \"$triggerruns\" SET \"attempts\" = \"attempts\" + 1, \
+         \"claim_attempt\" = \"attempts\" + 1, \"claimed_by\" = 'other', \
+         \"next_attempt\" = extract(epoch from now())::bigint + 600",
+    )
+    .await
+    .unwrap();
+    leases.renew(&pool).await.unwrap();
+    let freed = wait_until(Duration::from_millis(1500), free).await;
+    assert!(freed, "the run that lost its lease still has the gate");
+
+    pool.rows("DELETE FROM \"$triggerruns\"").await.unwrap();
+    enqueue_counts(&pool, 1).await;
+    assert!(wait_until(Duration::from_secs(20), alone).await, "no hold");
+    drop(rt);
+    sup.shutdown(Duration::from_millis(100)).await;
+}
+
 /// A run that can never finish: its write takes 30 s, and it may hold up its
 /// tenant for 1. It is put back with no attempt counted, and shown. The
 /// server restarts after a round, and the count goes on: at 3 rounds, which is

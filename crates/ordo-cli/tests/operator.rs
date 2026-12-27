@@ -393,7 +393,7 @@ async fn a_deleted_entry_breaks_the_link_at_the_stored_index() {
     };
     assert_eq!(
         t.index, 2,
-        "the missing position is what the operator needs"
+        "the missing position is what the deployment owner needs"
     );
 }
 
@@ -1103,7 +1103,7 @@ async fn a_checkpoint_at_an_orphans_position_is_signed_and_both_rows_are_kept() 
         .as_deref(),
         Some("2"),
         "the orphan is kept beside the current one; deleting it is what a \
-         dishonest operator would do"
+         dishonest deployment owner would do"
     );
 
     let db = Db::Pool(&pool);
@@ -2900,7 +2900,7 @@ async fn the_binary_exits_0_on_a_clean_chain_and_3_on_a_broken_one() {
 /// itself a small proof that the surface is a *program*, not a library
 /// call dressed up as one.
 #[test]
-fn the_three_commands_compose_the_way_an_operator_uses_them() {
+fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (pg, written) = rt.block_on(async {
         let (pool, pg, f, _schema) = seeded("ordo_op_endtoend").await;
@@ -3072,7 +3072,7 @@ fn prune_shows_the_floor_before_it_would_destroy_anything() {
     );
     assert!(
         out.contains("bound   2 — held by the retained tail"),
-        "the holder is named, or the report is one an operator cannot act on: {out}"
+        "the holder is named, or the report is one a deployment owner cannot act on: {out}"
     );
     assert!(
         out.contains("floor   none"),

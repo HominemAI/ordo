@@ -638,6 +638,8 @@ const KEY_ABBREVIATIONS: &[(&str, &str)] = &[
     ("positions", "pos"),
 ];
 
+static INSTALLED_KEYS: std::sync::OnceLock<Result<KeyTable, String>> = std::sync::OnceLock::new();
+
 /// The abbreviation table key derivation consults: the built-ins, with a
 /// user's own words merged over them (user wins).
 #[derive(Debug, Clone, Default)]
@@ -672,16 +674,20 @@ impl KeyTable {
         Ok(KeyTable { user })
     }
 
-    /// Load from the `ORDO_KEY_ABBREVIATIONS` env path, when set.
-    pub fn from_env() -> Result<KeyTable, String> {
-        match std::env::var("ORDO_KEY_ABBREVIATIONS") {
-            Err(_) => Ok(KeyTable::default()),
-            Ok(path) => {
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("ORDO_KEY_ABBREVIATIONS ({path}): {e}"))?;
-                KeyTable::parse(&text)
-            }
-        }
+    /// Give this process its table. The program that owns the setting
+    /// (`ORDO_KEY_ABBREVIATIONS`, a file) reads it and calls this before it
+    /// compiles anything. A table that did not load is kept as its reason,
+    /// and every compile is refused with it. The first call wins.
+    pub fn install(table: Result<KeyTable, String>) {
+        let _ = INSTALLED_KEYS.set(table);
+    }
+
+    /// The table in force: what was installed, or the built-ins alone.
+    pub fn in_force() -> Result<KeyTable, String> {
+        INSTALLED_KEYS
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Ok(KeyTable::default()))
     }
 
     fn lookup(&self, word: &str) -> Option<&str> {
@@ -3863,6 +3869,15 @@ pub fn stored_numeric(ty: ScalarTy, e: &Expr) -> Result<Option<Expr>, String> {
             )),
             None => Ok(None),
         },
-        _ => Ok(None),
+        ScalarTy::Text
+        | ScalarTy::Int
+        | ScalarTy::Bool
+        | ScalarTy::Date
+        | ScalarTy::Datetime
+        | ScalarTy::Duration(_)
+        | ScalarTy::Id
+        | ScalarTy::Blob
+        | ScalarTy::Uri
+        | ScalarTy::Json => Ok(None),
     }
 }

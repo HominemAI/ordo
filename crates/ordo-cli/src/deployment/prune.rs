@@ -28,12 +28,12 @@ use ordo_commandlog::SpaceId;
 /// safety properties silently off. `--dry-run` does not need it, and does
 /// not ask for it.
 ///
-/// # The policy comes from `LogPolicy::DEFAULT`, and that is a stated gap
+/// # The policy is `LogPolicy::DEFAULT`, but for the undo horizon
 ///
 /// `policy commandlog { … }` is a declaration form and parsing it out of
-/// `.ordo` source is not built. Until it is, this command uses the
-/// specification's own defaults and prints them, so a deployment owner can see the
-/// horizon that produced the floor rather than assume theirs was read.
+/// `.ordo` source is not built. The undo horizon is the deployment setting
+/// `ORDO_LOG_UNDO_HORIZON_SECS`; the rest are the specification's defaults.
+/// The report prints what produced the floor.
 pub(super) async fn prune(flags: Flags) -> Outcome {
     if let Err(e) = flags.only(&["--space", "--db", "--key-id", "--public-key", "--dry-run"]) {
         return Outcome::usage(e);
@@ -46,7 +46,10 @@ pub(super) async fn prune(flags: Flags) -> Outcome {
         Ok(v) => v,
         Err(e) => return Outcome::usage(e),
     };
-    let policy = ordo_exec::cadence::LogPolicy::DEFAULT;
+    let policy = match ordo_exec::cadence::LogPolicy::for_pruning() {
+        Ok(p) => p,
+        Err(e) => return Outcome::usage(e.to_string()),
+    };
     let pool = match connect(&flags).await {
         Ok(p) => p,
         Err(o) => return o,
@@ -93,6 +96,15 @@ pub(super) async fn prune(flags: Flags) -> Outcome {
     }
 }
 
+/// The horizon in days when it is whole days, else in seconds.
+fn horizon_text(secs: u64) -> String {
+    if secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// The floor, its holder, and every mirror that stopped holding it.
 ///
 /// Evictions are printed whether or not anything was pruned, because an
@@ -101,11 +113,11 @@ pub(super) async fn prune(flags: Flags) -> Outcome {
 /// finds that out here or not at all.
 fn floor_report(f: &ordo_exec::prune::Floor, policy: &ordo_exec::cadence::LogPolicy) -> String {
     let mut out = format!(
-        "space   {}\npolicy  undoHorizon {}d · consumerStall {}d (defaults: `policy commandlog` \
-         is not yet parsed from source)\nretained from {}\nhorizon at position {}\n\
+        "space   {}\npolicy  undoHorizon {} · consumerStall {}d (`policy commandlog` is not yet \
+         parsed from source)\nretained from {}\nhorizon at position {}\n\
          bound   {} — held by {}\n",
         f.space,
-        policy.undo_horizon.as_secs() / 86_400,
+        horizon_text(policy.undo_horizon.as_secs()),
         policy.consumer_stall.as_secs() / 86_400,
         f.first_stored,
         f.horizon_position,

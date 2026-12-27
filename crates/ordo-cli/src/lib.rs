@@ -159,14 +159,14 @@ impl LoadDiagnostic {
 /// The phase-3 pipeline `plan-dev-loop.md` §1 names as the single canonical
 /// sequence (`Fixture::compile_source` runs the same six calls, plus the
 /// DDL a compile-only caller does not need): `parse_program` →
-/// `KeyTable::from_env` → `build_with_keys` → `Registry::from_program` →
+/// `KeyTable::in_force` → `build_with_keys` → `Registry::from_program` →
 /// `acl_admin_ops` → `std_ops` → `cost::check_registration`.
 pub fn load_sources_diag(src: &Sources) -> Result<(Schema, Registry), LoadDiagnostic> {
     let program = parse_program(src.text()).map_err(LoadDiagnostic::Parse)?;
     ordo_plan::edition::Editions::this_release()
         .gate(src.text(), &program)
         .map_err(LoadDiagnostic::Parse)?;
-    let keys = KeyTable::from_env().map_err(LoadDiagnostic::Env)?;
+    let keys = KeyTable::in_force().map_err(LoadDiagnostic::Env)?;
     // No deployment to ask here: refuse only a function `limit` no
     // deployment could take. The deployment's own ceilings are checked at
     // apply (`FnTable::build`).

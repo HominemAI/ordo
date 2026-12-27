@@ -1243,11 +1243,8 @@ fn entity_columns(
 /// The places a field declares, and whether it is money: `None` for a
 /// field that is neither money nor decimal.
 pub fn declared_places(f: &Field) -> Option<(bool, u8)> {
-    match f.ty {
-        FieldTy::Scalar(crate::ScalarTy::Money(p)) => Some((true, p)),
-        FieldTy::Scalar(crate::ScalarTy::Decimal(p)) => Some((false, p)),
-        _ => None,
-    }
+    let ty = f.ty.value_ty();
+    ty.places().map(|p| (ty.minor_unit_places().is_some(), p))
 }
 
 /// The scale of a live `numeric(precision,scale)` column, as `format_type`

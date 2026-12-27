@@ -37,7 +37,7 @@ use super::{bearer, refused, unconfigured, AuthState, SharedAuth, StoreFailure};
 /// The default lives beside the state that starts with it.
 pub use super::state::DEFAULT_HANDOFF_SECS as DEFAULT_SECS;
 /// The longest `ORDO_AUTH_HANDOFF_SECS` may be.
-pub const MAX_SECS: u64 = 300;
+pub const MAX_SECS: u64 = crate::settings_declared::HANDOFF.cap;
 /// The query parameter the code arrives in.
 pub const PARAM: &str = "handoff_code";
 /// The `via` of a session that came by hand-off.

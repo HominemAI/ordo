@@ -42,10 +42,10 @@ pub const PAGE_DEFAULT: u64 = 50;
 pub const PAGE_MAX: u64 = 500;
 
 /// Days a run and its log are kept.
-pub const RETENTION_ENV: &str = "ORDO_FN_RUN_RETENTION_DAYS";
-pub const DEFAULT_RETENTION_DAYS: u64 = 14;
+pub const RETENTION_ENV: &str = crate::settings_declared::FN_RUN_RETENTION.name;
+pub const DEFAULT_RETENTION_DAYS: u64 = crate::settings_declared::FN_RUN_RETENTION.default();
 /// The longest a deployment may keep runs: ten years.
-pub const MAX_RETENTION_DAYS: u64 = 3650;
+pub const MAX_RETENTION_DAYS: u64 = crate::settings_declared::FN_RUN_RETENTION.cap;
 const DAY_SECS: u64 = 24 * 60 * 60;
 
 /// Runs one sweep pass deletes. The rest are the next pass's, which
@@ -56,21 +56,16 @@ pub const SWEEP_BATCH: u64 = 1000;
 /// [`MAX_RETENTION_DAYS`] is that many days, anything else is refused with
 /// the reason.
 pub fn retention_from(raw: Option<&str>) -> Result<u64, String> {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(DEFAULT_RETENTION_DAYS);
-    };
-    match raw.parse::<u64>() {
-        Ok(n) if (1..=MAX_RETENTION_DAYS).contains(&n) => Ok(n),
-        _ => Err(format!(
-            "`{raw}` is not a number of days from 1 to {MAX_RETENTION_DAYS}; \
-             unset, function runs are kept {DEFAULT_RETENTION_DAYS} days"
-        )),
-    }
+    crate::settings_declared::FN_RUN_RETENTION
+        .from_raw(raw)
+        .map_err(|e| e.detail)
 }
 
 /// [`retention_from`] over the process's environment.
 pub fn retention_from_env() -> Result<u64, String> {
-    retention_from(std::env::var(RETENTION_ENV).ok().as_deref())
+    crate::settings_declared::FN_RUN_RETENTION
+        .read()
+        .map_err(|e| e.detail)
 }
 
 /// One pass: delete up to [`SWEEP_BATCH`] runs that started more than

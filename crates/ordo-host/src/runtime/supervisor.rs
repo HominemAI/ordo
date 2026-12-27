@@ -91,13 +91,7 @@ pub(super) async fn start_supervisor(
             external,
             listeners: listeners.iter().map(|l| l.key()).collect(),
             timing: crate::supervisor::Timing {
-                quarantine_after: super::config::bounded_setting(
-                    &|k| std::env::var(k).ok(),
-                    crate::supervisor::QUARANTINE_AFTER_ENV,
-                    crate::supervisor::QUARANTINE_AFTER,
-                    crate::supervisor::QUARANTINE_AFTER_RANGE.0,
-                    crate::supervisor::QUARANTINE_AFTER_RANGE.1,
-                )?,
+                quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
                 ..Default::default()
             },
             ticks,
@@ -714,7 +708,8 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
         Some(stores) => workers.push(Arc::new(BlobGc {
             spaces: rt.spaces.clone(),
             stores: stores.clone(),
-            policy: rt.checkpoint_policy,
+            // The undo horizon setting is pruning's alone.
+            policy: ordo_exec::cadence::LogPolicy::DEFAULT,
             period: BlobGc::period_from_env(),
             stream: Some(rt.access.recorder.clone()),
         })),

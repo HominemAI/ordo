@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. Merged today: PR 234, 233, 232, 237, 238, 240, 239 and 236. E2e is running on bleeding at 7ee9c22f. PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]), is green after 2 reviews; a third, short review of its last change is running. Building: [[e2e-tests-for-run-defects]]. New defect needing a design: [[slow-run-fills-predicate-locks]]. No asks are open.",
+ "text": "2026-12-27. Merged today: PR 241 (parallel runner, write turn), and from the SOLID audit PR 243, 244 and 245. E2e is running on bleeding at 8b1c2173. Waiting on your go: PR 242 ([[e2e-tests-for-run-defects]]), PR 246 and PR 248 ([[solid-audit-9-findings-3-of]], which also has 1 ask). New defect: [[security-events-deadlock-two-replicas]].",
  "tiles": [
   [
    "4,060",
@@ -55,20 +55,24 @@
  ],
  "look": [
   {
-   "id": "a-routine-run-claimed-by-a",
-   "why": "PR 241: third review running"
+   "id": "e2e-tests-for-run-defects",
+   "why": "PR 242 ready"
   },
   {
-   "id": "e2e-tests-for-run-defects",
-   "why": "building"
+   "id": "solid-audit-9-findings-3-of",
+   "why": "2 ready, 1 ask"
+  },
+  {
+   "id": "security-events-deadlock-two-replicas",
+   "why": "found by the new e2e"
+  },
+  {
+   "id": "healthy-runs-dead-lettered-under-load",
+   "why": "suspected, needs a test"
   },
   {
    "id": "slow-run-fills-predicate-locks",
    "why": "needs a design"
-  },
-  {
-   "id": "host-tests-two-timing-flakes",
-   "why": "2 causes unknown"
   },
   {
    "id": "backend-functions-started-by-a-schedule",

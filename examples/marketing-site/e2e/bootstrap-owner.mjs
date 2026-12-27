@@ -17,6 +17,9 @@ for (const name of ['owner', 'cache-owner']) {
 // A passkey owner for browser workflows, enrolled in the browser under test
 // (E2E_BROWSER) on the passkey device every suite uses. Only that device's
 // credentials are persisted in the private, throwaway stack directory.
+// E2E_NO_BROWSER=1 is a stack for request-level tests only: it launches no
+// browser and has no passkey owner.
+if (process.env.E2E_NO_BROWSER === '1') process.exit(0);
 const playwright = await import('@playwright/test');
 // This runs under plain Node, so the shared TypeScript helper (no imports of
 // its own) is compiled here.

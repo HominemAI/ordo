@@ -112,6 +112,9 @@ pub const ROLLOUT_LOCK_NS: i32 = 0x4F52_524C;
 pub const TICK_ENV: &str = "ORDO_ROLLOUT_TICK_SECS";
 /// Its default.
 pub const TICK_DEFAULT: u64 = 5;
+/// [`TICK_ENV`], declared.
+pub const TICK: ordo_env::Number =
+    ordo_env::Number::new(TICK_ENV, ordo_env::Unit::Secs, TICK_DEFAULT).at_least(1);
 
 /// How many tenants [`Rollouts::status`] lists at most. The counts are
 /// always whole.
@@ -4021,17 +4024,7 @@ async fn by_stored_path(
 /// [`TICK_ENV`], or the default. A value that is not a whole number of
 /// seconds from 1 is refused at boot, naming it.
 pub fn tick_from_env() -> Result<std::time::Duration, String> {
-    match std::env::var(TICK_ENV) {
-        Err(_) => Ok(std::time::Duration::from_secs(TICK_DEFAULT)),
-        Ok(v) if v.trim().is_empty() => Ok(std::time::Duration::from_secs(TICK_DEFAULT)),
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(n) if n >= 1 => Ok(std::time::Duration::from_secs(n)),
-            _ => Err(format!(
-                "{TICK_ENV} is `{v}`: it is a whole number of seconds, 1 or more. Set \
-                 {TICK_ENV}={TICK_DEFAULT}, the default, or unset it"
-            )),
-        },
-    }
+    TICK.read_duration().map_err(|e| e.detail)
 }
 
 // ── the door ─────────────────────────────────────────────────────────────

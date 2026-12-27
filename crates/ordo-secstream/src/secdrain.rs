@@ -343,7 +343,7 @@ impl Default for DrainConfig {
         // ninety days `Retention::default()` already gives it, so landing
         // this read changes nothing until a deployment opts in.
         if let Some(days) = Retention::deployment_days_from_env() {
-            retention.deployment_keep_secs = days * 24 * 60 * 60;
+            retention.deployment_keep_secs = days.saturating_mul(24 * 60 * 60);
         }
         DrainConfig {
             tick: DEFAULT_TICK,

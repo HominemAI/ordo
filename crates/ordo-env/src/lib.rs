@@ -1,4 +1,7 @@
-//! The one reader of a deployment setting that holds a secret.
+//! The one reader of a deployment's settings: a secret ([`secret`]), an
+//! on/off setting ([`switch`]) and a number ([`Number`]).
+//!
+//! # A setting that holds a secret
 //!
 //! A secret setting `<NAME>` can be given two ways:
 //!
@@ -15,8 +18,12 @@
 //! calls [`secret`], so each one takes the file form the same way, and its
 //! own error names the variable to fix.
 
+mod number;
+
 use std::fmt;
 use std::path::Path;
+
+pub use number::{BadSetting, Number, Unit, Unset};
 
 /// The deployment settings that hold a secret: the one list (console step
 /// 2b, review of step 3a). The console seals each in its database and hands

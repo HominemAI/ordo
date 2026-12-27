@@ -54,21 +54,14 @@ use ordo_syntax::{ExternalKeyTy, ScalarTy};
 pub const WATCH_ENV: &str = "ORDO_EXTERNAL_WATCH_SECS";
 /// Five minutes.
 pub const WATCH_DEFAULT_SECS: u64 = 300;
+/// [`WATCH_ENV`], declared.
+pub const WATCH: ordo_env::Number =
+    ordo_env::Number::new(WATCH_ENV, ordo_env::Unit::Secs, WATCH_DEFAULT_SECS).at_least(1);
 
 /// [`WATCH_ENV`], or the default when unset. A value that is not a whole
 /// number of seconds from 1 is refused at boot, naming the setting.
 pub fn watch_interval_from_env() -> Result<Duration, String> {
-    match std::env::var(WATCH_ENV) {
-        Err(_) => Ok(Duration::from_secs(WATCH_DEFAULT_SECS)),
-        Ok(v) if v.trim().is_empty() => Ok(Duration::from_secs(WATCH_DEFAULT_SECS)),
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(n) if n >= 1 => Ok(Duration::from_secs(n)),
-            _ => Err(format!(
-                "{WATCH_ENV} is `{v}`: it is a whole number of seconds, 1 or more. Set \
-                 {WATCH_ENV}={WATCH_DEFAULT_SECS}, the default, or unset it"
-            )),
-        },
-    }
+    WATCH.read_duration().map_err(|e| e.detail)
 }
 
 /// What kind of problem one external has.

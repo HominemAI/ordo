@@ -311,7 +311,7 @@ pub fn parse_idle(value: &str) -> Option<u64> {
         "s" => 1,
         _ => return None,
     };
-    (n > 0).then_some(n * per)
+    (n > 0).then(|| n.checked_mul(per)).flatten()
 }
 
 /// The idle setting from [`IDLE_ENV`] alone: the default a stored value
@@ -320,21 +320,27 @@ pub fn idle_after_from_env() -> u64 {
     idle_from_env().0
 }
 
-/// [`IDLE_ENV`], and what is wrong with it when it does not read (the list
-/// names the setting and the default it used).
+/// [`IDLE_ENV`] over its value: 30 days when unset or empty. `Err` says what
+/// is wrong with one that does not read, and refuses the boot.
+pub fn idle_from(raw: Option<&str>) -> Result<u64, String> {
+    match raw.filter(|v| !v.trim().is_empty()) {
+        None => Ok(IDLE_DEFAULT_SECS),
+        Some(v) => parse_idle(v).ok_or_else(|| {
+            format!("`{v}` is not <n>d, <n>h, <n>m or <n>s, from 1; unset it for the default, 30d")
+        }),
+    }
+}
+
+/// [`IDLE_ENV`], and what is wrong with it when it does not read. A server
+/// does not boot with one that does not; a tool that skipped the check
+/// lists with the default and says so.
 pub fn idle_from_env() -> (u64, Option<String>) {
-    match std::env::var(IDLE_ENV) {
-        Ok(v) if !v.trim().is_empty() => match parse_idle(&v) {
-            Some(secs) => (secs, None),
-            None => (
-                IDLE_DEFAULT_SECS,
-                Some(format!(
-                    "{IDLE_ENV} is `{v}`, which does not read: use <n>d, <n>h, <n>m or <n>s, \
-                     from 1. Listed with the default, 30d"
-                )),
-            ),
-        },
-        _ => (IDLE_DEFAULT_SECS, None),
+    match idle_from(std::env::var(IDLE_ENV).ok().as_deref()) {
+        Ok(secs) => (secs, None),
+        Err(why) => (
+            IDLE_DEFAULT_SECS,
+            Some(format!("{IDLE_ENV}: {why}. Listed with the default")),
+        ),
     }
 }
 

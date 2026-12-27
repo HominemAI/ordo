@@ -19,7 +19,10 @@
 use std::time::{Duration, Instant};
 
 use ordo_conformance::Pg;
-use ordo_evolution::schema_apply::{self as sa, ExecFailure, Executed, LockPolicy, Phase, Step};
+use ordo_evolution::schema_apply::{
+    self as sa, ExecFailure, Executed, LockPolicy, Phase, Step, LOCK_BACKOFF, LOCK_TIMEOUT,
+    LOCK_TRIES,
+};
 use ordo_exec::{migrate, Pool, PoolConfig};
 
 fn cfg(db: &str) -> PoolConfig {
@@ -305,23 +308,17 @@ fn the_policy_reads_its_settings_with_shipped_defaults() {
         shipped,
         "§3.7: 2 s, retried, with backoff"
     );
-    assert_eq!(LockPolicy::parse(None, None, None), shipped);
+    // The declarations carry the same defaults, and refuse a value that is
+    // not a number rather than reading it as unset.
+    assert_eq!(LOCK_TIMEOUT.default(), 2_000);
+    assert_eq!(LOCK_TRIES.default(), 5);
+    assert_eq!(LOCK_BACKOFF.default(), 500);
+    assert_eq!(LOCK_BACKOFF.from_raw(Some(" 10 ")), Ok(10));
+    assert!(LOCK_TIMEOUT.from_raw(Some("2s")).is_err());
+    assert!(LOCK_TRIES.from_raw(Some("many")).is_err());
     assert_eq!(
-        LockPolicy::parse(Some("250"), Some("1"), Some(" 10 ")),
-        LockPolicy {
-            lock_timeout: Duration::from_millis(250),
-            retries: 1,
-            backoff: Duration::from_millis(10),
-        }
-    );
-    assert_eq!(
-        LockPolicy::parse(Some("2s"), Some("many"), Some("")),
-        shipped,
-        "not a number: the default, in the library"
-    );
-    assert_eq!(
-        LockPolicy::parse(None, Some("0"), None).retries,
-        0,
+        LOCK_TRIES.from_raw(Some("0")),
+        Ok(0),
         "0 retries is one attempt, not none"
     );
 }

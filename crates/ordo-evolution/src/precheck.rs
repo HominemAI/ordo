@@ -720,15 +720,15 @@ async fn previews(pool: &Pool, label: &str, p: &sa::Plan, show: bool) -> Vec<Pre
             // the developer wrote the mapping.
             bfs.iter().map(|b| {
                 let sql = b.sql.clone().unwrap_or_else(|| "NULL".into());
-                match e.field(&b.field).map(|f| &f.ty) {
-                    Some(ordo_schema::FieldTy::Scalar(ordo_syntax::ScalarTy::Money(p)))
-                        if *p > 0 =>
-                    {
-                        format!(
-                            "round(({sql})::numeric / 1{}, {p})::text",
-                            "0".repeat(usize::from(*p))
-                        )
-                    }
+                match e
+                    .field(&b.field)
+                    .and_then(|f| f.ty.value_ty().minor_unit_places())
+                {
+                    Some(p) if p > 0 => format!(
+                        "round(({sql})::numeric / 1{}, {p})::text",
+                        "0".repeat(usize::from(p))
+                    ),
+                    // Stored as it is written, or a field that is gone.
                     _ => format!("({sql})::text"),
                 }
             }),

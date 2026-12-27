@@ -76,6 +76,7 @@
 use std::collections::BTreeMap;
 
 use ordo_commandlog::{CorrelationId, SpaceId, Timestamp};
+use ordo_env::{Number, Unit};
 
 use crate::event::{EventKind, Scope, Subject};
 use crate::store::SecurityStore;
@@ -89,6 +90,10 @@ pub const DENIALS_METRIC: &str = "ordo_denials_total";
 pub const THRESHOLD_ENV: &str = "ORDO_DENY_ALERT_THRESHOLD";
 /// Environment variable naming the deployment's evaluation window.
 pub const WINDOW_ENV: &str = "ORDO_DENY_ALERT_WINDOW_SECS";
+/// [`THRESHOLD_ENV`], declared.
+pub const THRESHOLD: Number = Number::new(THRESHOLD_ENV, Unit::Count, 50).at_least(1);
+/// [`WINDOW_ENV`], declared.
+pub const WINDOW: Number = Number::new(WINDOW_ENV, Unit::Secs, 300).at_least(1);
 
 /// The rule: how many denials from one principal in one space, over how
 /// long, before this is an incident.
@@ -110,8 +115,8 @@ impl DenyVolumeRule {
     /// produce fifty from one principal in one space in five minutes, and
     /// every disclosure oracle in the security review is a high-call-count
     /// pattern that produces far more.
-    pub const DEFAULT_THRESHOLD: u64 = 50;
-    pub const DEFAULT_WINDOW_SECS: u64 = 300;
+    pub const DEFAULT_THRESHOLD: u64 = THRESHOLD.default();
+    pub const DEFAULT_WINDOW_SECS: u64 = WINDOW.default();
 
     pub fn new(threshold: u64, window_secs: u64) -> DenyVolumeRule {
         DenyVolumeRule {
@@ -123,10 +128,8 @@ impl DenyVolumeRule {
 
     /// The deployment's rule, or the built-in default marked as such.
     pub fn from_env() -> DenyVolumeRule {
-        let threshold = std::env::var(THRESHOLD_ENV)
-            .ok()
-            .and_then(|v| v.parse().ok());
-        let window = std::env::var(WINDOW_ENV).ok().and_then(|v| v.parse().ok());
+        let threshold = THRESHOLD.checked_given();
+        let window = WINDOW.checked_given();
         match (threshold, window) {
             (None, None) => DenyVolumeRule::default(),
             (t, w) => DenyVolumeRule::new(

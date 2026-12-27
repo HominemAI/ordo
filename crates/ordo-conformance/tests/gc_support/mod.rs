@@ -178,7 +178,7 @@ pub fn schema_with(extra: &str) -> Result<ordo_schema::Schema, String> {
     // — which is how GC077's divergence stayed invisible.
     let program = ordo_syntax::parse_program(&src)
         .map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
-    let keys = ordo_schema::KeyTable::from_env().map_err(|e| format!("keys: {e}"))?;
+    let keys = ordo_schema::KeyTable::in_force().map_err(|e| format!("keys: {e}"))?;
     ordo_schema::build_with_keys(&program, &keys).map_err(|e| format!("{}: {}", e.code, e.message))
 }
 

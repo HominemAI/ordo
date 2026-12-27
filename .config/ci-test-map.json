@@ -315,6 +315,7 @@
     "crates/ordo-host/src/security_key.rs": "all",
     "crates/ordo-host/src/serve.rs": "all",
     "crates/ordo-host/src/settings.rs": "all",
+    "crates/ordo-host/src/settings_declared.rs": "all",
     "crates/ordo-host/src/share_accept.rs": "all",
     "crates/ordo-host/src/share_links.rs": "all",
     "crates/ordo-host/src/share_ops.rs": "all",

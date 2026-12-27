@@ -470,7 +470,7 @@ impl Replica<'_> {
             .with_let_in(peer.let_in());
         grantees.ensure_table().await.expect("$spacegrantees");
         // As a replica reads it at boot and with every access rebuild.
-        peer.reload_let_in().await;
+        peer.reload_held().await;
         let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
             "peer-grantees",
             f.clone(),

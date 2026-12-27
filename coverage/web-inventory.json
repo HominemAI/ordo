@@ -321,6 +321,7 @@
     "crates/ordo-host/src/fleet.rs",
     "crates/ordo-host/src/fn_runs.rs",
     "crates/ordo-host/src/functions.rs",
+    "crates/ordo-host/src/grant_key_browsers.rs",
     "crates/ordo-host/src/grant_key_ops.rs",
     "crates/ordo-host/src/grants.rs",
     "crates/ordo-host/src/lib.rs",

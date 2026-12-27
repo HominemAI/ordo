@@ -1936,13 +1936,28 @@ async fn wire_identity_service(
     // verifies, then fetched. Unset, the door accepts no deployment token.
     // The door for other deployments, kept for the ops that answer them.
     let mut peer_door: Option<Arc<crate::peer_door::PeerDoor>> = None;
+    let var: crate::peer_settings::Settings = Arc::new(|k: &str| std::env::var(k).ok());
     match crate::identity_keys::IdentitySettings::from_env()
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     {
-        None => eprintln!(
-            "  {} is unset: the door accepts no deployment token",
-            crate::identity_keys::URL_ENV
-        ),
+        None => {
+            eprintln!(
+                "  {} is unset: the door accepts no deployment token",
+                crate::identity_keys::URL_ENV
+            );
+            // API keys need no identity service, and the same door proves
+            // them.
+            let peer = Arc::new(crate::peer_door::PeerDoor::new(
+                None::<Arc<crate::identity_keys::IdentityKeys>>,
+                None,
+                Some(pool.clone()),
+                var.clone(),
+                Arc::new(now_secs),
+            ));
+            peer.reload_held().await;
+            peer_door = Some(peer.clone());
+            access.wire_peer(peer);
+        }
         Some(settings) => {
             let store = crate::identity_keys::IdentityKeyStore::pg(pool.clone());
             store
@@ -1971,16 +1986,17 @@ async fn wire_identity_service(
                 keys.clone(),
                 auth.as_ref().map(|(a, _)| a.clone()),
                 Some(pool.clone()),
-                Arc::new(|k: &str| std::env::var(k).ok()),
+                var.clone(),
                 Arc::new(now_secs),
             );
             if let Err(why) = peer.settings() {
                 eprintln!("  {why}");
             }
             let peer = Arc::new(peer);
-            // The calling spaces each tenant let in (I3), before the door
-            // serves; read again with every access rebuild.
-            peer.reload_let_in().await;
+            // The calling spaces each tenant let in (I3), the API keys and
+            // the serving grants, before the door serves; read again with
+            // every access rebuild.
+            peer.reload_held().await;
             peer_door = Some(peer.clone());
             access.wire_peer(peer);
             access.wire_identity_keys(keys);

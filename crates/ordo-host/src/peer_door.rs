@@ -42,6 +42,18 @@
 //!    answer; the door gives an erased space the same
 //!    (`IdentityAccess::peer_decision`).
 //!
+//! # An API key is the second proof
+//!
+//! A program that is no Ordo deployment presents an API key
+//! (`crate::grant_keys`, `design-public-path.md` §7). The proof is the
+//! key's secret, checked against the keys this replica holds in memory
+//! ([`HeldKeys`]); the caller it names is the key, as itself, and
+//! [`PeerDoor::decide`] answers it as it answers a grantee. A key reads no
+//! database on a call: its grants are read again with the keys, on
+//! `ordo.members` and the access refresh tick ([`PeerDoor::reload_held`]).
+//! What only a key has, its narrowing, is
+//! [`PeerDoor::outside_its_narrowing`].
+//!
 //! Then the caller's own access rules decide: on behalf of a person, the
 //! access engine for that person, as for a direct sign-in
 //! (`IdentityAccess::check`).
@@ -59,6 +71,7 @@ use ordo_identity::{AuthenticatorId, PrincipalId, Timestamp};
 use ordo_secevent::{RecordedDecision, Subject, TokenFacts};
 use sha2::{Digest, Sha256};
 
+use crate::grant_keys::{self, HeldKey, HeldKeys, KeyRow};
 use crate::grantee_grants::{self, Expanded};
 use crate::identity_keys::{IdentityKeys, DEPLOYMENT_ENV};
 pub use crate::peer_settings::{
@@ -70,6 +83,12 @@ use crate::space_grantees::LetIn;
 /// What the security record names as the op for a refusal the token gate
 /// decided, before any op is known.
 pub const PEER_GATE_OP: &str = "peer-gate";
+
+/// Does this door decide for `token`: another deployment's, or an API key?
+/// By its shape alone.
+pub fn decides(token: &str) -> bool {
+    ordo_identity::peer_token::is_peer_shape(token) || grant_keys::is_key_shape(token)
+}
 
 /// What the token gate learned about one token.
 #[derive(Debug, Clone)]
@@ -152,7 +171,9 @@ enum PersonRefusal {
 /// to the door that checks it.
 pub struct PeerDoor {
     settings: Result<PeerSettings, String>,
-    keys: Arc<IdentityKeys>,
+    /// The identity service's keys. `None` with no identity service: the
+    /// door then answers API keys and refuses every deployment's token.
+    keys: Option<Arc<IdentityKeys>>,
     auth: Option<Arc<crate::auth::AuthState>>,
     pool: Option<Pool>,
     var: Settings,
@@ -165,13 +186,15 @@ pub struct PeerDoor {
     admitted: Mutex<HashMap<[u8; 32], (u64, Admission)>>,
     /// The calling spaces each tenant let in, held on this replica (I3).
     let_in: Arc<LetIn>,
+    /// The API keys issued here, held on this replica.
+    grant_keys: Arc<HeldKeys>,
 }
 
 impl PeerDoor {
     /// A door over the identity service's `keys`, resolving people through
     /// `auth`'s directory and reading grants from `pool`.
     pub fn new(
-        keys: Arc<IdentityKeys>,
+        keys: impl Into<Option<Arc<IdentityKeys>>>,
         auth: Option<Arc<crate::auth::AuthState>>,
         pool: Option<Pool>,
         var: Settings,
@@ -179,7 +202,7 @@ impl PeerDoor {
     ) -> PeerDoor {
         PeerDoor {
             settings: PeerSettings::from_vars(&*var),
-            keys,
+            keys: keys.into(),
             auth,
             pool,
             var,
@@ -188,7 +211,14 @@ impl PeerDoor {
             changed: std::sync::OnceLock::new(),
             admitted: Mutex::new(HashMap::new()),
             let_in: Arc::new(LetIn::new()),
+            grant_keys: Arc::new(HeldKeys::default()),
         }
+    }
+
+    /// The API keys this replica holds: given to `std.deployment.issueKey`
+    /// and `revokeKey`, so a change written here is held at once.
+    pub fn grant_keys(&self) -> Arc<HeldKeys> {
+        self.grant_keys.clone()
     }
 
     /// The calling spaces let in, as this replica holds them: given to
@@ -197,11 +227,12 @@ impl PeerDoor {
         self.let_in.clone()
     }
 
-    /// Read the list again from the deployment's database: with the
+    /// Read what this door holds again from the deployment's database: the
+    /// calling spaces let in, the API keys and the serving grants. With the
     /// memberships, on `ordo.members` and the access refresh tick, so a row
-    /// another replica turned off refuses here too. A failed read keeps
-    /// what is held and says so.
-    pub async fn reload_let_in(&self) {
+    /// another replica turned off or a key it revoked refuses here too. A
+    /// failed read keeps what is held and says so.
+    pub async fn reload_held(&self) {
         let Some(pool) = &self.pool else {
             return;
         };
@@ -209,6 +240,20 @@ impl PeerDoor {
             eprintln!(
                 "peer door: the calling spaces let in could not be read again ({e}); the \
                  next access refresh tries again"
+            );
+        }
+        if let Err(e) = self.grant_keys.reload(pool).await {
+            eprintln!(
+                "peer door: the API keys could not be read again ({e}); the next access \
+                 refresh tries again"
+            );
+        }
+        // An API key's call reads no database, so its grants come from here.
+        if let Err(e) = self.refresh_grants().await {
+            eprintln!(
+                "peer door: the serving grants could not be read again ({}): {e}; the next \
+                 access refresh tries again",
+                e.class()
             );
         }
     }
@@ -289,11 +334,123 @@ impl PeerDoor {
         Sha256::digest(token.as_bytes()).into()
     }
 
+    /// What the gate knows of `token`: an API key's proof, or a
+    /// deployment's token it admitted.
     fn remembered(&self, token: &str, now: u64) -> Option<Admission> {
+        if grant_keys::is_key_shape(token) {
+            return self.by_key(token, now);
+        }
         let held = self.admitted.lock().expect("peer admissions");
         held.get(&Self::key(token))
             .filter(|(exp, _)| now < *exp)
             .map(|(_, a)| a.clone())
+    }
+
+    /// The admission an API key proves. Read from the held keys on every
+    /// call and never remembered: a remembered admission would outlive a
+    /// revocation. `None`, the uniform denial, for a secret no held key has.
+    fn by_key(&self, token: &str, now: u64) -> Option<Admission> {
+        let key = self.grant_keys.prove(token)?;
+        let row = key.row();
+        let claims = key_claims(row);
+        let ended = match row.state(now) {
+            "live" => {
+                let held = self.grants.read().expect("peer grants").1.clone();
+                let there = held.iter().any(|g| !g.provider && g.name == row.grant);
+                (!there).then(|| {
+                    format!(
+                        "its grant is not in the version serving now. Fix: put `grant {} as \
+                         itself {{ … }}` back in this deployment's file, and apply; or issue a \
+                         key under another grant",
+                        row.grant
+                    )
+                })
+            }
+            state => Some(format!(
+                "it is {state}. Fix: issue another ({})",
+                grant_keys::ISSUE
+            )),
+        };
+        Some(match ended {
+            None => Admission::Caller {
+                claims,
+                person: None,
+            },
+            Some(why) => Admission::Refused {
+                decision: RecordedDecision::GranteeNotGranted,
+                subject: subject_of(&claims, None),
+                why: Some(format!("API key `{}`: {why}", row.name)),
+            },
+        })
+    }
+
+    /// Is this API key sent from a browser where the deployment does not
+    /// allow it (`ORDO_GRANT_KEYS_FROM_BROWSERS`)? Asked only of a request
+    /// with a browser's headers, and `false` for a key that proves nothing:
+    /// it gets the uniform denial.
+    pub fn refuses_from_browser(&self, token: &str) -> bool {
+        let raw = (self.var)(grant_keys::FROM_BROWSERS_ENV);
+        !ordo_env::switch_from(raw.as_deref(), false).unwrap_or(false)
+            && self.grant_keys.prove(token).is_some()
+    }
+
+    /// The refusal of a call its key's narrowing leaves out, by name, or
+    /// `None` for [`PeerDoor::decide`] to answer. It opens nothing. An op
+    /// the grant itself does not open is `decide`'s to refuse, as for any
+    /// grantee. `reads` says whether the op only reads, as the version
+    /// serving `space` declares it.
+    pub fn outside_its_narrowing(
+        &self,
+        token: &str,
+        space: &str,
+        op: &str,
+        reads: impl FnOnce() -> bool,
+    ) -> Option<PeerDecision> {
+        if !grant_keys::is_key_shape(token) {
+            return None;
+        }
+        let key = self.grant_keys.prove(token)?;
+        let row = key.row();
+        if row.state((self.now)()) != "live" {
+            return None;
+        }
+        let refuse = |why: String| {
+            Some(PeerDecision::Refused {
+                decision: RecordedDecision::GranteeNotGranted,
+                subject: subject_of(&key_claims(row), None),
+                why: Some(format!(
+                    "API key `{}`, op `{op}`: {why}. Fix: issue a key without that narrowing ({})",
+                    row.name,
+                    grant_keys::ISSUE
+                )),
+            })
+        };
+        if let Some(tenant) = row.narrowing.tenant.as_ref().filter(|t| *t != space) {
+            return refuse(format!(
+                "the key reaches space `{tenant}` only, and this call named `{space}`"
+            ));
+        }
+        let held = self.grants.read().expect("peer grants").1.clone();
+        let granted = held.iter().any(|g| {
+            !g.provider
+                && g.name == row.grant
+                && g.as_itself
+                && grant_keys::as_itself_ops(g).any(|o| o == op)
+        });
+        if !granted {
+            return None;
+        }
+        if !key.opens(op) {
+            return refuse(format!(
+                "`grant {}` opens it, and the key was narrowed to `{}`",
+                row.grant,
+                row.narrowing.ops.as_deref().unwrap_or_default().join(", ")
+            ));
+        }
+        if row.narrowing.read_only && !reads() {
+            return refuse("the key is read only, and this op writes".into());
+        }
+        None
     }
 
     /// Remember what the gate decided for a token the identity service
@@ -339,6 +496,15 @@ impl PeerDoor {
     /// removal. Those make no record, and `decide` refuses an on-behalf op
     /// until a call naming a covered one comes.
     pub async fn admit(&self, token: &str, op: Option<&str>) -> ordo_api::TokenGate {
+        // An API key is proved in memory by `remembered`, on every call.
+        if grant_keys::is_key_shape(token) {
+            return ordo_api::TokenGate::Pass;
+        }
+        // No identity service, so no deployment's token can be verified:
+        // the uniform denial at `decide`.
+        let Some(keys) = &self.keys else {
+            return ordo_api::TokenGate::Pass;
+        };
         let now = (self.now)();
         if let Err(e) = self.refresh_grants().await {
             eprintln!(
@@ -364,14 +530,14 @@ impl PeerDoor {
             Some(_) => return ordo_api::TokenGate::Pass,
             None => {}
         }
-        self.keys.prepare(token).await;
+        keys.prepare(token).await;
         let settings = match &self.settings {
             Ok(s) => s,
             Err(why) => {
                 // Named only to a caller the service did sign for, and
                 // remembered only then: an unsigned token gets the uniform
                 // denial at `decide`, as one the gate never saw.
-                if self.keys.signature_holds(token) {
+                if keys.signature_holds(token) {
                     let a = Admission::Refused {
                         decision: RecordedDecision::PeerTokenRefused,
                         subject: Subject::Unverified,
@@ -389,7 +555,7 @@ impl PeerDoor {
             leeway_secs: settings.leeway_secs,
             max_chain: settings.max_chain,
         };
-        let claims = match self.keys.verify_peer(token, &expect) {
+        let claims = match keys.verify_peer(token, &expect) {
             Ok(c) => c,
             Err(e) => {
                 // A signature that failed is not remembered: `decide` gives
@@ -409,6 +575,22 @@ impl PeerDoor {
             }
         };
         let subject = subject_of(&claims, None);
+        // A key's name is a key's alone: a deployment of that name would
+        // answer to the key's grant.
+        if grant_keys::is_key_name(&claims.grantee) {
+            let a = Admission::Refused {
+                decision: RecordedDecision::PeerTokenRefused,
+                subject,
+                why: Some(format!(
+                    "grantee `{}`: a name that begins `{}` is an API key's at this \
+                     deployment. Fix: register the calling deployment under another handle",
+                    claims.grantee,
+                    grant_keys::NAME_PREFIX
+                )),
+            };
+            self.remember(token, claims.exp, a);
+            return ordo_api::TokenGate::Pass;
+        }
         if claims.chain.contains(&settings.handle) {
             let shown = claims.chain.join(" → ");
             let a = Admission::Refused {
@@ -628,9 +810,20 @@ impl PeerDoor {
 
     /// The grants that cover `grantee`: each `grant <name>` whose
     /// `ORDO_GRANTEE_<NAME>_CLIENT` is its id, and, on behalf of a person,
-    /// `grant provider <connection>`.
+    /// `grant provider <connection>`. A live API key's name is tied to the
+    /// grant it was issued under, with the ops its narrowing leaves.
     fn grants_of(&self, grantee: &str, on_behalf: bool) -> Vec<Expanded> {
         let held = self.grants.read().expect("peer grants").1.clone();
+        if grant_keys::is_key_name(grantee) {
+            let Some(key) = self.grant_keys.live_named(grantee, (self.now)()) else {
+                return Vec::new();
+            };
+            return held
+                .iter()
+                .filter(|g| !g.provider && g.name == key.row().grant)
+                .map(|g| left_by(&key, g))
+                .collect();
+        }
         let connection = self.settings.as_ref().ok().map(|s| s.connection.as_str());
         held.iter()
             .filter(|g| {
@@ -848,6 +1041,31 @@ impl PeerDoor {
     }
 }
 
+/// What an API key's proof says of its caller: the key, as itself. It came
+/// through no deployment, so its chain is empty and the next deployment sees
+/// this one first.
+fn key_claims(row: &KeyRow) -> PeerClaims {
+    PeerClaims {
+        iss: String::new(),
+        aud: String::new(),
+        sub: row.name.clone(),
+        grantee: row.name.clone(),
+        kind: PeerKind::AsItself,
+        chain: Vec::new(),
+        from: Some(grant_keys::CALLING_SPACE.to_string()),
+        iat: row.created_at,
+        exp: row.expires_at.unwrap_or(u64::MAX),
+        jti: row.id.clone(),
+    }
+}
+
+/// `grant` with the ops `key`'s narrowing leaves it.
+fn left_by(key: &HeldKey, grant: &Expanded) -> Expanded {
+    let mut left = grant.clone();
+    left.ops.retain(|op| key.opens(op));
+    left
+}
+
 /// Why a grantee's call as itself is refused: no grant it holds is marked
 /// `as itself` and opens `op`.
 fn unreachable_as_itself(grants: &[Expanded], op: &str) -> String {
@@ -936,6 +1154,9 @@ fn subject_of(claims: &PeerClaims, person: Option<&PrincipalId>) -> Subject {
                 .unwrap_or_else(|| claims.sub.clone()),
             "peer-person",
         ),
+        PeerKind::AsItself if grant_keys::is_key_name(&claims.grantee) => {
+            (agent(&claims.grantee), "peer-key")
+        }
         PeerKind::AsItself => (agent(&claims.grantee), "peer-client"),
     };
     Subject::deployment(

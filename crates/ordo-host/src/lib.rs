@@ -62,6 +62,7 @@ mod executor;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
+pub mod grant_key_browsers;
 pub mod grant_key_ops;
 pub mod grants;
 pub mod link_password;

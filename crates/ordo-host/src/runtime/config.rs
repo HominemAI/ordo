@@ -334,12 +334,13 @@ pub fn wildcards_from_env() -> Result<bool, BootRefusal> {
 
 /// The on/off settings the boot checks with `ordo_env::switch` before
 /// anything reads them leniently. Each is off by default.
-pub const SWITCH_SETTINGS: [&str; 5] = [
+pub const SWITCH_SETTINGS: [&str; 6] = [
     crate::quotas::LEDGER_ENV,
     crate::metrics::PER_SPACE_ENV,
     "ORDO_WORKER_PRUNE",
     "ORDO_DEV_UNSAFE_BLOB_STORE",
     "ORDO_DEV_UNSAFE_BUCKET_ENDPOINT",
+    crate::grant_keys::FROM_BROWSERS_ENV,
 ];
 
 /// `ORDO_AUTH_TEMPORARY_PASSWORDS`, read with the one on/off reader; off

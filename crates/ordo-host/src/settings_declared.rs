@@ -92,8 +92,9 @@ pub const RESEAL_PAUSE: Number = Number::new("ORDO_RESEAL_PAUSE_MS", Unit::Milli
 pub const BLOB_GC: Number = Number::new("ORDO_BLOB_GC_SECS", Unit::Secs, 3_600).at_least(1);
 pub const BOOTSTRAP_TIMEOUT: Number =
     Number::new("ORDO_BOOTSTRAP_TIMEOUT_SECS", Unit::Secs, 900).at_least(1);
-pub const ACCESS_REFRESH: Number =
-    Number::new("ORDO_ACCESS_REFRESH_SECS", Unit::Secs, 30).at_least(1);
+pub const ACCESS_REFRESH: Number = Number::new("ORDO_ACCESS_REFRESH_SECS", Unit::Secs, 30)
+    .at_least(1)
+    .at_most(DAY);
 pub const SESSION_REFRESH: Number =
     Number::new("ORDO_SESSION_REFRESH_SECS", Unit::Secs, 15).at_least(1);
 pub const TRIGGERS_IDLE_MAX: Number =

@@ -653,6 +653,12 @@ impl IdentityAccess {
         let Some(peer) = self.peer.get() else {
             return peer_door::PeerDecision::Unknown;
         };
+        let ispace = ordo_identity::principal::SpaceId(space.to_string());
+        if let Some(refused) =
+            peer.outside_its_narrowing(token, space, op, || self.engine.reads_in(&ispace, op))
+        {
+            return refused;
+        }
         let decided = peer.decide(
             token,
             space,
@@ -670,7 +676,6 @@ impl IdentityAccess {
         if self.erased(space) {
             return peer_door::not_let_in(&grantee, op, &from, subject);
         }
-        let ispace = ordo_identity::principal::SpaceId(space.to_string());
         let asks_reauth = !matches!(
             self.engine.step_up_in(&ispace, op, None),
             ordo_identity::StepUpRequirement::None
@@ -819,11 +824,12 @@ impl AccessChecker for IdentityAccess {
     async fn token_gate(&self, token: &str, op: &str) -> ordo_api::TokenGate {
         use ordo_secevent::{RecordedDecision, Subject};
 
+        // An API key is proved in memory, so the gate waits for nothing.
         // Another deployment's token: verified, its chain checked and its
         // person resolved here, where the door may wait (`peer_door`),
         // knowing the op, so a person new here is signed up only for an op
         // the grant covers. `check` then decides each op in memory.
-        if ordo_identity::peer_token::is_peer_shape(token) {
+        if peer_door::decides(token) {
             return match self.peer.get() {
                 Some(p) => p.admit(token, Some(op).filter(|o| !o.is_empty())).await,
                 None => ordo_api::TokenGate::Pass,
@@ -985,11 +991,12 @@ impl AccessChecker for IdentityAccess {
             DoorRefusal::UnregisteredOp => RecordedDecision::UnregisteredOp,
             DoorRefusal::DownloadOff => RecordedDecision::DownloadOff,
             DoorRefusal::DownloadNotForCaller => RecordedDecision::DownloadNotForCaller,
+            DoorRefusal::KeyFromBrowser => RecordedDecision::KeyFromBrowser,
         };
         let cspace = space.map(|s| ordo_commandlog::SpaceId(s.to_string()));
         // Another deployment's token: its person and grantee when the gate
         // saw it.
-        if let Some(t) = token.filter(|t| ordo_identity::peer_token::is_peer_shape(t)) {
+        if let Some(t) = token.filter(|t| peer_door::decides(t)) {
             let subject = self
                 .peer
                 .get()
@@ -1214,7 +1221,7 @@ impl AccessChecker for IdentityAccess {
     /// Another deployment's call refused by name: the grantee, the op, and
     /// the grant line or setting that would allow it (step G3).
     fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<ordo_api::PeerRefused> {
-        if !ordo_identity::peer_token::is_peer_shape(token) {
+        if !peer_door::decides(token) {
             return None;
         }
         let denied = |why: String| ordo_api::PeerRefused {
@@ -1274,7 +1281,7 @@ impl AccessChecker for IdentityAccess {
     /// Another deployment's chain, for the peer calls its op makes
     /// (step G5b).
     fn peer_chain(&self, token: &str) -> Vec<String> {
-        if !ordo_identity::peer_token::is_peer_shape(token) {
+        if !peer_door::decides(token) {
             return Vec::new();
         }
         self.peer
@@ -1286,7 +1293,7 @@ impl AccessChecker for IdentityAccess {
     /// Another deployment's calling space, for `std.space.setGrantee`
     /// (`plan-federation-service-spaces.md` I2).
     fn peer_from(&self, token: &str) -> Option<String> {
-        if !ordo_identity::peer_token::is_peer_shape(token) {
+        if !peer_door::decides(token) {
             return None;
         }
         self.peer.get()?.from_of(token)
@@ -1364,7 +1371,7 @@ impl AccessChecker for IdentityAccess {
         // the realm table decides it (`plan-identity-service.md` 4.3). It
         // never reaches the HMAC verifier, and an app token never reaches
         // this branch.
-        if ordo_identity::peer_token::is_peer_shape(token) {
+        if peer_door::decides(token) {
             return self.check_peer(token, space, op, at, &stamp);
         }
         if ordo_identity::deployment_token::is_deployment_shape(token) {

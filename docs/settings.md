@@ -67,7 +67,8 @@ them before an upgrade; `ordo-host check-config` names the first bad one.
 - Databases: `ORDO_PG_TENANT_PORT`, `ORDO_BRANCH_IDLE_LIST_AFTER`. A port of
   `0` is refused too, for `ORDO_PG_PORT` as well.
 - Peers: `ORDO_PEER_READ_MAX_ROWS`, `ORDO_PEER_BATCH_KEYS`,
-  `ORDO_GRANT_KEY_DEFAULT_DAYS`, `ORDO_GRANT_KEYS_MAX_PER_GRANT`.
+  `ORDO_GRANT_KEY_DEFAULT_DAYS`, `ORDO_GRANT_KEYS_MAX_PER_GRANT`,
+  `ORDO_GRANT_KEYS_FROM_BROWSERS`.
 - `ORDO_KEY_ABBREVIATIONS`: a file that cannot be read refuses the boot. It
   was found when a program compiled.
 
@@ -484,6 +485,7 @@ tighter, inside them.
 | `ORDO_GRANTEE_<NAME>_CLIENT` | Ties a `grant <name> { … }` block to the grantee deployment it is for: that deployment's handle at the identity service, the grant name upper-cased (`grant note_viewer` reads `ORDO_GRANTEE_NOTE_VIEWER_CLIENT`; `plan-federation-grants.md` §3). Ids differ per environment, so the tie is a setting, never the file (owner, 2026-11-14). Unset, the plan warns and the door refuses every call that grant would cover, naming the variable. Its earlier name, `ORDO_CONSUMER_<NAME>_CLIENT`, is still read when this one is unset; both set to different ids refuses the plan and the apply, naming both (renamed 2026-12-12) | none | built | sets | | | | peer/grantee_grants.rs `tied_client`; host/peer_door.rs `grants_of`; peer/peer_uses.rs `losses` |
 | `ORDO_GRANT_KEY_DEFAULT_DAYS` | How long an API key lives when its issuer gives no `$expires`, in days. `0` is no end (owner, 2026-12-27; `design-public-path.md` §7). A key already issued keeps the end it was given | 90 days | built | sets | | | | peer/grant_keys.rs `DEFAULT_DAYS` |
 | `ORDO_GRANT_KEYS_MAX_PER_GRANT` | The most live API keys under one `grant <name> as itself` block. An expired or revoked key does not count | 20 | built | sets | | | | peer/grant_keys.rs `MAX_PER_GRANT` |
+| `ORDO_GRANT_KEYS_FROM_BROWSERS` | `on` admits an API key sent from a browser (a request with `Origin` or `Sec-Fetch-Site`). Off, the door refuses it, naming this setting, and records it: every visitor of a page can read a key the page holds (owner, 2026-12-27). Read at each such request | off | built | sets | | | | peer/grant_keys.rs `FROM_BROWSERS_ENV`; host/grant_key_browsers.rs |
 | `ORDO_EXTERNAL_<NAME>_SCHEMA` | Swaps the schema a plain `external` reads, per environment. `<NAME>` is the schema as the file writes it, upper-cased. `ORDO_EXTERNAL_CRM_SCHEMA=crm_dev` reads `crm_dev.customers` where the file says `from crm.customers` (owner, 2026-11-17). Unset, the schema is as written. A bad name refuses the boot naming the variable. A schema written in quotes with anything but lowercase letters, digits and underscores has no variable and is not swapped. A name that is also a `peer` is that peer's door, never a schema | as written | built | sets | | | | exec/peer.rs `resolve`, `external_schema_env` |
 | `ORDO_PG_PASSWORD` and `ORDO_PG_PASSWORD_FILE` | Password, file form preferred. Both set, or an unreadable file, refuses the boot | none | built | sets | | | | exec/lib.rs:131-135 |
 | `ORDO_PG_POOL_SIZE` | Connections in the pool | cores, clamped to 2..8 | built | sets | | | | host/runtime.rs:574; exec/lib.rs:136-152 |
@@ -664,7 +666,7 @@ tighter, inside them.
 |---|---|---|---|---|---|---|---|---|
 | `ORDO_WORKERS` | Which workers this process runs (role by config). `triggers.runner` brings `triggers.renew` and `triggers.adopt`, which keep its claims | all | built | sets | | | | host/runtime.rs:4153; host/supervisor.rs:487 |
 | `ORDO_WORKER_<NAME>_TICK_MS` | Overrides one worker's tick, never a schedule period. `<NAME>` is the worker's name in upper case with `.` written `_`: `ORDO_WORKER_TRIGGERS_DRAIN_TICK_MS` for `triggers.drain`, `ORDO_WORKER_AUTH_CEREMONY_SWEEP_TICK_MS` for `auth.ceremony.sweep`, `ORDO_WORKER_SESSIONS_REFRESH_TICK_MS` for `sessions.refresh`. A whole number of milliseconds above 0; anything else refuses the boot. `triggers.renew` takes none and refuses the boot: its period is a third of `ORDO_TRIGGERS_LEASE_SECS` | each worker's own | built | sets | | | | host/supervisor.rs (`tick_overrides`) |
-| `ORDO_ACCESS_REFRESH_SECS` | Longest a replica keeps serving a removed member | 30 s | built | sets | | | | host/workers.rs:1106-1119 |
+| `ORDO_ACCESS_REFRESH_SECS` | Longest a replica keeps serving a removed member, or an API key another replica revoked. A key's own end is checked on every call. 1 to 86400 | 30 s | built | sets | | | | host/workers.rs:1106-1119 |
 | `ORDO_DOOR_STALE_GRACE_SECS` | How long the door keeps serving a space's last good member list when rebuilding it fails for a passing reason (deadlock, serialization conflict, timeout, full pool). Retried meanwhile. Past it, or on a lasting error, the space is denied. A removed member keeps access at most this long. `0` denies at once. A bad value refuses the boot | 60 s | built | sets | | | | host/directory.rs `stale_grace_from`; host/runtime.rs |
 | `ORDO_SESSION_REFRESH_SECS` | Longest a replica keeps honouring an ended session | 15 s | built | sets | | | | host/workers.rs:1229-1239 |
 | `ORDO_TRIGGERS_IDLE_MAX_SECS` | Longest gap between two `triggers.drain` visits to a tenant whose chain has not moved. 1 or more | 10 s | built | sets | | | | host/routines.rs `idle_max_from_env` |

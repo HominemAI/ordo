@@ -1262,6 +1262,9 @@ pub enum DoorRefusal {
     DownloadOff,
     /// A person's own download, with a token that is not the person's own.
     DownloadNotForCaller,
+    /// A live API key sent from a browser, which the deployment does not
+    /// allow.
+    KeyFromBrowser,
 }
 
 /// Who holds a token.

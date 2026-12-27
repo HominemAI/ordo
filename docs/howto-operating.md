@@ -230,14 +230,17 @@ When any change is refused, nothing is sent. An apply that landed half its chang
 
 **Command:**
 ```
-ordo rollback --version '#3' --host ordo.inf.smg.icu --space ordo-system
-ordo rollback --version '#3' --direct --as rollback-reason:incident-12345   # no host will boot
+ordo rollback --version '#3' --confirm-deployment notes --host ordo.inf.smg.icu --space ordo-system
+ordo rollback --version '#3' --confirm-deployment notes --direct --as rollback-reason:incident-12345   # no host will boot
 ```
+
+The command names the deployment it acts on. In production, `--confirm-deployment` types that name (the program's domain), as `ordo evolve --prune` asks. Without it nothing changes, and the refusal gives the name.
 
 Through the door, the actor recorded is the principal your token proved, so `--as` is refused. With `--direct` it names you, and the use is recorded for the next boot's security log.
 
 **Healthy result:**
 ```
+deployment notes (production)
 rolled back to abc123def456…  (was xyz789…)
 nodes      nudged on `ordo.deploy`
 ```
@@ -1317,7 +1320,7 @@ those entries were not read. Upgrade this Ordo and verify again. See
 space   myspace
 anchor  checkpoint upto=1000 at=1757000000 signed by `my-key-id` (signature verified)
 VERIFIED 48 groups · head index 1047 = 9f2c… · 1 restore discontinuity at index 1000
-restore   index 1000 · restored from 999 = 4b1e… · pitr at 1757003600 · operator ops@example.com · pre-restore head 1299 = c07a…
+restore   index 1000 · restored from 999 = 4b1e… · pitr at 1757003600 · deployment owner ops@example.com · pre-restore head 1299 = c07a…
 orphaned  checkpoint upto 1300 head c07a…, explained by restore at index 1000, kept
 ```
 
@@ -1420,7 +1423,7 @@ The command refuses in three cases. Nothing is changed in any of them.
 - The cursor is not a listener. Mirrors and archives have their own way out.
 - The deployment still serves the listener, or its standing is `unknown`. Removing that cursor would reset the at-least-once guarantee for it. If you are sure the rollout is finished, add `--force`.
 
-**The record.** The delete and the record commit in one transaction. The record is a `CustodyAction` in the space's security stream. Its op is `ordo.triggers.deregister` and its action reads `listener_deregistered position=<n> forced=<true|false> listener=<name>`. It carries the time, the space, the listener, the position the cursor held, and `--as`. `--as` is attribution and not authentication. Unset, it is recorded as `operator:unattributed`. `ordo verify` walks the record like any other entry.
+**The record.** The delete and the record commit in one transaction. The record is a `CustodyAction` in the space's security stream. Its op is `ordo.triggers.deregister` and its action reads `listener_deregistered position=<n> forced=<true|false> listener=<name>`. It carries the time, the space, the listener, the position the cursor held, and `--as`. `--as` is attribution and not authentication. Unset, it is recorded as `deployment-owner:unattributed`. `ordo verify` walks the record like any other entry.
 
 After it runs, `ordo prune --space myspace --dry-run` shows the floor moving to the next holder.
 

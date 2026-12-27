@@ -1401,6 +1401,7 @@ pub async fn plan_over_the_wire(host: &Host, flags: &Flags, source: &str, path: 
     };
     out.push_str(&format!("\nWOULD\n  {verdict}\n"));
     let changes = row["changes"].as_array().cloned().unwrap_or_default();
+    let mut frozen = false;
     out.push_str(&format!("\nCHANGES ({})\n", changes.len()));
     for c in &changes {
         out.push_str(&format!(
@@ -1413,6 +1414,13 @@ pub async fn plan_over_the_wire(host: &Host, flags: &Flags, source: &str, path: 
             refused = true;
             out.push_str(&format!("      REFUSED  {}\n", r.as_str().unwrap_or("?")));
         }
+        if !c["freeze"].is_null() {
+            frozen = true;
+            out.push_str(&format!("      freeze   {}\n", freeze_text(&c["freeze"])));
+        }
+    }
+    if frozen {
+        out.push_str(&format!("  {FREEZE_NOTE}\n"));
     }
     out.push_str(&ops_section(&row["ops"]));
     if refused {
@@ -1421,6 +1429,21 @@ pub async fn plan_over_the_wire(host: &Host, flags: &Flags, source: &str, path: 
         Outcome::ok(out)
     }
 }
+
+/// One freeze estimate, as `ordo plan` and `ordo evolve` print it.
+pub(crate) fn freeze_text(freeze: &Value) -> String {
+    format!(
+        "{} over {} space(s), {} row(s)",
+        freeze["estimate"].as_str().unwrap_or("unknown"),
+        freeze["spaces"].as_i64().unwrap_or(0),
+        freeze["rows"].as_i64().unwrap_or(0),
+    )
+}
+
+/// What a printed freeze estimate is worth.
+pub(crate) const FREEZE_NOTE: &str =
+    "freeze is estimated from a read-only scan, so it is a floor. \
+     A tenant moved with dual writes keeps writing.";
 
 /// The plan's OPS section: each op and routine the program removes, adds
 /// or renames, and the live guest shares naming a removed op. Never a

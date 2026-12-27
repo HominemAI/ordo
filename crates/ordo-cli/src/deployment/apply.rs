@@ -324,7 +324,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
         // Attribution, never authentication — the same rule `revert --as`
         // states. An unset one is recorded as such rather than guessed from
         // a shell variable an audit reader cannot check.
-        "operator:unattributed".to_string()
+        UNATTRIBUTED_OWNER.to_string()
     });
 
     let (mut schema, registry) = match crate::load_sources(&src) {

@@ -1215,7 +1215,7 @@ The rule, in one function, used by every reader that picks a checkpoint:
   `--space --db --as --source pitr|bundle --at <ms> --digest <hex>
   --pre-restore-head <idx>:<hex> --again`. Output block: `space`,
   `continuity before`, `RECORDED marker at index N · restored from
-  (idx, hash) · source … · operator …`, `gap` when non-zero, `audit`
+  (idx, hash) · source … · deployment owner …`, `gap` when non-zero, `audit`
   (recorded or `NOT RECORDED (..)`), `continuity after`. Exit 0 recorded,
   1 refused, 2 usage. `crates/ordo-cli/src/main.rs`: add `"restore"` to the
   dispatch list (`:131`) and to `usage()`, with the line *"restores are

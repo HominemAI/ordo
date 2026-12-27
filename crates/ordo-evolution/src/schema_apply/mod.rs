@@ -126,7 +126,7 @@ pub use applying::{
     all_safe, apply, apply_planned, apply_safe, apply_with, safe_changes_enabled,
     safe_changes_value, Applied, ApplyRefusal, ExecFailed, SafeApply, SAFE_CHANGES_SETTING,
 };
-pub use assessed::{Assessed, Probe};
+pub use assessed::{Assessed, Freeze, Probe};
 pub use choices::{Choices, CorrespondRule, Fill, FillMapping};
 pub use conversions::places_unstated;
 pub use execution::{

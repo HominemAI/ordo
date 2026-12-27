@@ -31,6 +31,7 @@
 
 use ordo_api::{ErrorCode, ExecError};
 use ordo_exec::{sql_lit, Pool, PoolError};
+use ordo_schema::Schema;
 
 // The two promotion settings a rehearsal reads, and the parse of one.
 // Defined here, where the settings are stored, so this module names
@@ -74,6 +75,36 @@ pub const DEFAULT_OWN: &str = "production";
 
 /// The longest environment name, in characters.
 pub const MAX_NAME_CHARS: usize = 32;
+
+/// **The deployment a destructive command acts on.** In production such a
+/// command goes ahead only once the deployment's name is typed back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActsOn {
+    pub deployment: String,
+    pub environment: String,
+}
+
+impl ActsOn {
+    /// The name is the serving version's domain, or `unnamed` when no
+    /// serving version declares one.
+    pub fn new(environment: String, active: Option<&Schema>, unnamed: &str) -> ActsOn {
+        ActsOn {
+            deployment: active
+                .and_then(|s| s.domain.clone())
+                .unwrap_or_else(|| unnamed.to_string()),
+            environment,
+        }
+    }
+
+    pub fn production(&self) -> bool {
+        self.environment == DEFAULT_OWN
+    }
+
+    /// Whether `typed` lets a destructive command go ahead here.
+    pub fn confirmed(&self, typed: Option<&str>) -> bool {
+        !self.production() || typed.map(str::trim) == Some(self.deployment.as_str())
+    }
+}
 
 /// Who the implicit production is registered by.
 pub const SYSTEM: &str = "ordo:environments";
@@ -785,6 +816,14 @@ impl<'a> Environments<'a> {
             .into_iter()
             .find(|e| e.own)
             .unwrap_or_else(implicit))
+    }
+
+    /// The deployment on this database, for a command about to destroy
+    /// something there ([`ActsOn::new`]).
+    pub async fn acts_on(&self, unnamed: &str) -> Result<ActsOn, EnvironmentRefusal> {
+        let own = self.own().await?;
+        let active = crate::schema_apply::active_schema(self.pool).await;
+        Ok(ActsOn::new(own.name, active.as_ref(), unnamed))
     }
 
     /// **The environment `name`, or the refusal that names the command

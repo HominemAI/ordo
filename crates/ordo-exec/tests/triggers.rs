@@ -243,57 +243,68 @@ async fn a_debounced_batch_is_one_run_and_redelivery_is_a_no_op() {
     );
 }
 
-/// 2 changes read in the same second, the first one's batch already fired:
-/// each is a run of its own, with its own rows. The second used to take the
-/// first one's run key. While the first run was queued the second was
-/// dropped, and its change never ran.
-#[tokio::test(flavor = "multi_thread")]
-async fn two_batches_opened_in_one_second_are_two_runs() {
-    let pool = pool("ordo_trig_same_second").await;
+/// 2 changes read in the same second, the first one's batch fired in
+/// between. `finish_first`: its run has ended before the second change is
+/// read. Answers the runs that were handed out.
+async fn two_changes_in_one_second(db: &str, finish_first: bool) -> Vec<triggers::Run> {
+    let pool = pool(db).await;
     let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
-    for (case, finish_first) in [("queued", false), ("finished", true)] {
-        let l = Listener {
-            routine: case.into(),
-            ..listener("market.tasks.written", "")
-        };
-        let head = store.try_len(&space()).await.unwrap() as u64;
-        triggers::register_listener(&pool, &space(), &l, head, 100)
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    let replica = replica();
+    let mut ran = Vec::new();
+    for n in 1..=2 {
+        let g = group(
+            "tasks",
+            &[(&format!("task_{n}"), CommandKind::Converge)],
+            Actor::User("mem_1".into()),
+            &format!("cg_{n}"),
+        );
+        store.try_append(&g).await.unwrap();
+        let read = triggers::drain_listener(&pool, &store, &space(), &l, 256, 100)
             .await
             .unwrap();
-        let replica = replica();
-        let mut ran = Vec::new();
-        for n in 1..=2 {
-            let row = format!("{case}_{n}");
-            let g = group(
-                "tasks",
-                &[(&row, CommandKind::Converge)],
-                Actor::User("mem_1".into()),
-                &format!("cg_{row}"),
-            );
-            store.try_append(&g).await.unwrap();
-            let read = triggers::drain_listener(&pool, &store, &space(), &l, 256, 100)
-                .await
-                .unwrap();
-            assert_eq!(read, 1);
-            let tx = pool.begin().await.unwrap();
-            triggers::fire_due(&tx, std::slice::from_ref(&l), 100)
-                .await
-                .unwrap();
-            tx.commit().await.unwrap();
-            if finish_first || n == 2 {
-                for (run, lease) in triggers::claim_runs(&replica, &pool, 10).await.unwrap() {
-                    let landed = lease.settle(&pool, &Settle::Finish).await.unwrap();
-                    assert_eq!(landed, Settled::Done);
-                    ran.push(run);
-                }
+        assert_eq!(read, 1);
+        let tx = pool.begin().await.unwrap();
+        triggers::fire_due(&tx, std::slice::from_ref(&l), 100)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        if finish_first || n == 2 {
+            for (run, lease) in triggers::claim_runs(&replica, &pool, 10).await.unwrap() {
+                let landed = lease.settle(&pool, &Settle::Finish).await.unwrap();
+                assert_eq!(landed, Settled::Done);
+                ran.push(run);
             }
         }
-        let mut ids: Vec<_> = ran.iter().flat_map(|r| r.ids.clone()).collect();
-        ids.sort();
-        assert_eq!(ids, [format!("{case}_1"), format!("{case}_2")], "{case}");
-        assert_eq!(ran.len(), 2, "{case}");
-        assert_ne!(ran[0].run_key, ran[1].run_key, "{case}");
     }
+    ran
+}
+
+fn each_change_ran_under_a_key_of_its_own(ran: &[triggers::Run]) {
+    let mut ids: Vec<_> = ran.iter().flat_map(|r| r.ids.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, ["task_1", "task_2"], "a change never ran");
+    assert_eq!(ran.len(), 2);
+    assert_ne!(ran[0].run_key, ran[1].run_key);
+}
+
+/// The second batch used to take the first one's run key, and was dropped
+/// while that run was queued: its change never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_opened_in_the_second_of_a_queued_one_still_runs() {
+    let ran = two_changes_in_one_second("ordo_trig_second_queued", false).await;
+    each_change_ran_under_a_key_of_its_own(&ran);
+}
+
+/// The first run has ended, so the second one was queued under the same key.
+/// A run commits once by its key, so its writes would be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_opened_in_the_second_of_a_finished_one_has_its_own_key() {
+    let ran = two_changes_in_one_second("ordo_trig_second_finished", true).await;
+    each_change_ran_under_a_key_of_its_own(&ran);
 }
 
 /// §7: "`coalesce` caps pending runs at one".

@@ -299,6 +299,21 @@ impl std::error::Error for ResealError {
     }
 }
 
+/// The class of what failed under the pass. An object store that turns work
+/// away is retryable here and not busy: busy is read as the database's.
+impl ordo_fault::Faulty for ResealError {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        use ordo_fault::FaultClass;
+        match self {
+            ResealError::Db(e) => e.class(),
+            ResealError::Key(e) => e.class(),
+            ResealError::Store(e) if e.class().is_busy() => FaultClass::Retryable,
+            ResealError::Store(e) => e.class(),
+            _ => FaultClass::Broken,
+        }
+    }
+}
+
 impl From<PoolError> for ResealError {
     fn from(e: PoolError) -> Self {
         ResealError::Db(e)

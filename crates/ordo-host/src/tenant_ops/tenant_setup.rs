@@ -213,11 +213,7 @@ impl Worker for TenantSetupSweep {
 
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let swept = self
-                .ops
-                .sweep_setups(ctx.now())
-                .await
-                .map_err(|e| WorkerError(e.to_string()))?;
+            let swept = self.ops.sweep_setups(ctx.now()).await?;
             ctx.metrics
                 .gauge(IN_PROGRESS_METRIC, &[], swept.in_progress);
             ctx.metrics.gauge(STUCK_METRIC, &[], swept.stuck);

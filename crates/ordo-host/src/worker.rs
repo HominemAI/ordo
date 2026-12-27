@@ -15,8 +15,10 @@ use std::time::Duration;
 use ordo_crypto::{KeyProvider, SpaceId};
 use ordo_exec::lease::{Mark, Settled};
 use ordo_exec::triggers::{self, Run};
-use ordo_exec::Pool;
+use ordo_exec::{Pool, PoolError};
+use ordo_fault::{FaultClass, Faulty, StoreFault};
 
+use crate::busy_database::BusyDatabase;
 use crate::deploy::Deployment;
 use crate::metrics::{Metrics, NEWER_ENTRY_WAITS};
 
@@ -82,15 +84,65 @@ pub enum Cadence {
     Continuous,
 }
 
-/// A worker failed. One shape: the supervisor's policy is the same either
-/// way (count, back off, quarantine), and a taxonomy nothing branches on is
-/// a taxonomy that drifts.
+/// A worker's pass failed: the fault of the store under it, with its class
+/// and its cause (AGENTS.md rule 9).
+///
+/// The supervisor reads the class and nothing else. Busy
+/// ([`WorkerError::is_busy`]) is the database turning the pass away: it is
+/// tried again and never counted (owner, 2026-12-25). Anything else is
+/// counted toward quarantine.
+///
+/// There is no `From<String>`: an owned string is almost always an error
+/// flattened on the way, which lost its class. Keep the error, or make a
+/// [`StoreFault`] with its class.
 #[derive(Debug)]
-pub struct WorkerError(pub String);
+pub struct WorkerError(StoreFault);
 
-impl<E: std::fmt::Display> From<E> for WorkerError {
-    fn from(e: E) -> WorkerError {
-        WorkerError(e.to_string())
+impl WorkerError {
+    /// An error that knows its class, with itself kept as the cause.
+    pub fn of(e: impl Faulty + std::error::Error + Send + Sync + 'static) -> WorkerError {
+        let (class, words, text) = (e.fault_class(), e.words(), e.to_string());
+        WorkerError(StoreFault::caused_by(class, text, e).saying(words))
+    }
+
+    pub fn class(&self) -> FaultClass {
+        self.0.class()
+    }
+
+    /// Was the database busy, and nothing broken?
+    pub fn is_busy(&self) -> bool {
+        self.0.is_busy()
+    }
+}
+
+impl From<StoreFault> for WorkerError {
+    fn from(f: StoreFault) -> WorkerError {
+        WorkerError(f)
+    }
+}
+
+impl From<PoolError> for WorkerError {
+    fn from(e: PoolError) -> WorkerError {
+        WorkerError(ordo_exec::store_fault(e))
+    }
+}
+
+/// A sentence a worker wrote itself. It has no class, so it is broken.
+impl From<&str> for WorkerError {
+    fn from(why: &str) -> WorkerError {
+        WorkerError(StoreFault::from(why))
+    }
+}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for WorkerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.0)
     }
 }
 
@@ -114,6 +166,9 @@ pub struct Timing {
     /// Failures in a row before a worker is quarantined
     /// (`ORDO_WORKER_QUARANTINE_AFTER`).
     pub quarantine_after: u64,
+    /// How long the database may turn a worker away as busy before it is
+    /// raised (`ORDO_WORKER_BUSY_RAISE_SECS`).
+    pub busy_raise_after: Duration,
 }
 
 impl Default for Timing {
@@ -123,6 +178,9 @@ impl Default for Timing {
             leader_tick: Duration::from_secs(5),
             census_every: Duration::from_secs(60),
             quarantine_after: crate::supervisor::QUARANTINE_AFTER,
+            busy_raise_after: Duration::from_secs(
+                crate::settings_declared::WORKER_BUSY_RAISE.default(),
+            ),
         }
     }
 }
@@ -154,6 +212,7 @@ pub struct WorkerCtx {
     pub cancel: Cancel,
     pub(crate) now: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) timing: Timing,
+    pub(crate) busy: Arc<BusyDatabase>,
 }
 
 /// What [`WorkerCtx::newer_entry_waits`] last recorded for `worker`.

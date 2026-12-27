@@ -363,6 +363,11 @@
       "usage",
       "versions_background"
     ],
+    "crates/ordo-host/src/busy_database.rs": [
+      "run_claims",
+      "runtime",
+      "supervisor"
+    ],
     "crates/ordo-host/src/worker.rs": "all",
     "crates/ordo-host/src/workers.rs": "all",
     "crates/ordo-host/src/signin_ops/console_key_ops.rs": "all",

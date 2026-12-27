@@ -12680,3 +12680,4 @@ to be the most common. That is ask 14 on the same task.
 - **A run that changed nothing leaves no record by default, with a setting for a counted summary** (ask 3: "agreed."). It belongs to option B.
 - **Not ruled:** ask 2. The owner: "The deployment itself, i.e. a deployment op against a job id might make sense to confirm against?" Read as a lookup by run id, and put back to him as an ask.
 - **Firefox's own passkey code is tried through geckodriver 0.37 with Selenium** (board `firefox-in-every-browser-test`, ask 5): "Sounds like the research didn't turn back much so we can go ahead and try this."
+- **A lookup by run id is part of option A** (board `runs-proof-that-a-run-was`, ask 2: "yes", 2026-12-26). A command takes a run's id and answers whether that run committed, read from the command log, as a CLI command and a console row. It came from the owner's own idea: "a deployment op against a job id might make sense to confirm against?"

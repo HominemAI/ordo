@@ -2136,5 +2136,6 @@
 {"seq": 2138, "item": "firefox-in-every-browser-test", "ask": 5, "at": "2026-12-26", "status": "decided", "text": "Sounds like the research didn't turn back much so we can go ahead and try this.", "source": "record", "read": true}
 {"seq": 2139, "item": "runs-proof-that-a-run-was", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "Lets proceed with A - no guarantee/no guarantee split - add no guarantee split to roadmap for QOL", "source": "record", "read": true}
 {"seq": 2140, "item": "runs-proof-that-a-run-was", "ask": 3, "at": "2026-12-26", "status": "decided", "text": "agreed.", "source": "record", "read": true}
-{"seq": 2141, "item": "runs-proof-that-a-run-was", "ask": 2, "at": "2026-12-27T04:35:58Z", "status": "open", "text": "yes", "source": "page", "read": false}
-{"seq": 2142, "item": "runs-proof-that-a-run-was", "ask": 0, "at": "2026-12-27T04:36:10Z", "status": "decided", "text": "", "source": "page", "read": false}
+{"seq": 2141, "item": "runs-proof-that-a-run-was", "ask": 2, "at": "2026-12-27T04:35:58Z", "status": "open", "text": "yes", "source": "page", "read": true}
+{"seq": 2142, "item": "runs-proof-that-a-run-was", "ask": 0, "at": "2026-12-27T04:36:10Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2143, "item": "runs-proof-that-a-run-was", "ask": 2, "at": "2026-12-26", "status": "decided", "text": "yes", "source": "record", "read": true}

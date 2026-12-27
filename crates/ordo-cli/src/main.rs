@@ -96,10 +96,10 @@ fn main() {
         usage()
     };
 
-    // The operator commands take flags rather than a bare path, so they are
+    // The deployment commands take flags rather than a bare path, so they are
     // dispatched before the source-loading the compiler commands share.
     if runs == Runs::Deployment {
-        let out = ordo_cli::operator::run(cmd, rest);
+        let out = ordo_cli::deployment::run(cmd, rest);
         if out.code == 0 {
             print!("{}", out.report);
         } else {
@@ -134,11 +134,11 @@ fn main() {
 
     // `plan --against <db>` is a DEPLOYMENT command wearing `plan`'s name,
     // and that is deliberate: §9's engine is `plan` then `apply`, and an
-    // operator asking "what will this deploy do to my database" should not
+    // deployment owner asking "what will this deploy do to my database" should not
     // have to learn a second verb to ask it. It dispatches before the
     // source-loading path because it needs flags, a database and a runtime.
     if cmd == "plan" && rest.iter().any(|a| a == "--against" || a == "--host") {
-        let out = ordo_cli::operator::run("plan", rest);
+        let out = ordo_cli::deployment::run("plan", rest);
         if out.code == 0 {
             print!("{}", out.report);
         } else {

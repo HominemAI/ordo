@@ -26,7 +26,7 @@ use ordo_host::tenant_ops;
 use ordo_host::FixtureExecutor;
 use ordo_identity::principal::{PrincipalId, Timestamp as IStamp};
 use ordo_identity::{TokenKey, TokenSpec};
-use support::operator;
+use support::deployment;
 
 const NOW: u64 = 1_000_000;
 const SECRET: &[u8] = b"wire-space-create-secret";
@@ -48,7 +48,7 @@ fn token(principal: &str) -> String {
             expires: IStamp(NOW + 3_600),
             client: None,
             // Present, so step-up is satisfied. Every platform op requires
-            // it; see `wire.rs`'s module doc on where an operator's token
+            // it; see `wire.rs`'s module doc on where a deployment owner's token
             // comes from.
             user_presence_at: Some(IStamp(NOW)),
             capability: None,
@@ -199,8 +199,8 @@ fn create(
     bound_space: &str,
     name: &str,
     owner: &str,
-) -> operator::Outcome {
-    operator::run(
+) -> deployment::Outcome {
+    deployment::run(
         "space",
         &[
             "create".into(),
@@ -323,7 +323,7 @@ fn an_owner_the_door_cannot_address_is_refused_and_the_message_names_the_rule() 
 /// it is a usage error that says so, and opens no connection.
 #[test]
 fn without_a_host_the_command_says_there_is_no_database_mode() {
-    let out = operator::run(
+    let out = deployment::run(
         "space",
         &[
             "create".into(),
@@ -345,7 +345,7 @@ fn without_a_host_the_command_says_there_is_no_database_mode() {
 /// flag, before a connection is opened.
 #[test]
 fn a_missing_name_is_a_usage_error() {
-    let out = operator::run(
+    let out = deployment::run(
         "space",
         &[
             "create".into(),
@@ -367,7 +367,7 @@ fn a_missing_name_is_a_usage_error() {
 /// that exists.
 #[test]
 fn an_unknown_space_subcommand_is_a_usage_error() {
-    let out = operator::run("space", &["reap".into()]);
+    let out = deployment::run("space", &["reap".into()]);
     assert_eq!(out.code, 2, "{}", out.report);
     assert!(out.report.contains("create"), "{}", out.report);
 }

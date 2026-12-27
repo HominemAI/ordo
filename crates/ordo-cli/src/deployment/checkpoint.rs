@@ -1,0 +1,170 @@
+//! `ordo checkpoint`.
+
+use super::checkpoint_keys::now;
+use super::connect::{connect, witness_for};
+use super::flags::Flags;
+use super::outcome::Outcome;
+use ordo_commandlog::{Ed25519Signer, SpaceId};
+use ordo_exec::secevent::StreamCheckpointed;
+use ordo_exec::undo;
+use ordo_exec::undo::Checkpointed;
+
+// ── checkpoint ───────────────────────────────────────────────────────────
+
+pub(super) async fn checkpoint(flags: Flags) -> Outcome {
+    // **`--security` selects the artifact; it does not add one.** `verify`
+    // walks both chains in one invocation because reading is free and a
+    // merged verdict is the only thing that would be wrong there. Signing is
+    // an act under a specific key, and the two keys are deliberately held by
+    // different people for different reasons (`ordo_secevent::store`'s three
+    // arguments). A deployment owner whose environment holds only the security key
+    // must be able to sign only the security stream, and one signing the
+    // command chain must not silently produce a second signature under a key
+    // they may not even have meant to have in scope.
+    if flags.has("--security") {
+        return security_checkpoint(flags).await;
+    }
+    if let Err(e) = flags.only(&["--space", "--db", "--control-db"]) {
+        return Outcome::usage(e);
+    }
+    let space = match flags.require("--space") {
+        Ok(s) => SpaceId(s.to_string()),
+        Err(e) => return Outcome::usage(e),
+    };
+    // The signing key comes from the deployment, and unset is a refusal
+    // rather than a default — a default checkpoint key means every
+    // deployment can sign every other's history.
+    let signer = match Ed25519Signer::from_env() {
+        Ok(s) => s,
+        Err(e) => return Outcome::failed(e.to_string()),
+    };
+    let pool = match connect(&flags).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let witness = match witness_for(&flags, &pool).await {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    match undo::sign_checkpoint(&pool, &space, &signer, now(), &witness).await {
+        Ok(Checkpointed::Signed(cp)) => Outcome::ok(format!(
+            "space   {space}\nSIGNED  checkpoint upto {} · head {} · at {}\nkey     {}\n\
+             verify  publish this to receivers: {}\n",
+            cp.upto,
+            cp.head,
+            cp.at.0,
+            cp.key_id,
+            signer.verifier().public_hex(),
+        )),
+        Ok(Checkpointed::AlreadyAt(upto)) => Outcome::ok(format!(
+            "space   {space}\nUNCHANGED  the head is already checkpointed at {upto}\n"
+        )),
+        Err(e) => Outcome::failed(format!("space   {space}\nREFUSED {e}\n")),
+    }
+}
+
+/// `ordo checkpoint --security [--space <spc> | --deployment]` — sign a
+/// marker at the head of a **security stream**.
+///
+/// # What this command is for, given that a worker does it on cadence
+///
+/// The same thing `ordo checkpoint` is for, given that
+/// `commandlog.checkpoint` exists: a deployment whose supervisor is not
+/// running, a deployment owner who wants a marker *now* because they are about to
+/// take a backup or hand a stream to an auditor, and — the one that matters
+/// most here — a deployment that has not set
+/// `ORDO_SECURITY_CHECKPOINT_KEY` in its server environment and holds the
+/// key somewhere a deployment owner reaches instead. That last case is not
+/// hypothetical: the argument for the second key is that it is held by
+/// *whoever answers for the deployment*, and a key held only by the process
+/// it is meant to keep honest is a weaker version of the guarantee.
+///
+/// # It refuses far more than it signs, and that is the design
+///
+/// Everything this prints beyond `SIGNED` comes from
+/// `ordo_exec::secevent::checkpoint_scope`, which verifies the stream before
+/// it signs and names every state in which a signature would make matters
+/// worse. The most important of those is an **already truncated** stream:
+/// countersigning a shortened history is the one thing a deployment owner could do
+/// here that a verifier could not later undo.
+async fn security_checkpoint(flags: Flags) -> Outcome {
+    if let Err(e) = flags.only(&["--space", "--db", "--security", "--deployment"]) {
+        return Outcome::usage(e);
+    }
+    // The scope, on `verify --deployment`'s rules and with its wording: the
+    // deployment's stream belongs to no space, so `--space` does not name it
+    // and passing both is a usage error rather than a quiet choice between
+    // two different streams.
+    let scope = match (flags.has("--deployment"), flags.named_value("--space")) {
+        (true, Some(_)) => {
+            return Outcome::usage(
+                "`--deployment` signs the deployment's own security stream, which belongs to \
+                 no space, so `--space` does not apply to it"
+                    .to_string(),
+            )
+        }
+        (true, None) => ordo_secevent::Scope::Deployment,
+        (false, Some(s)) => ordo_secevent::Scope::Space(SpaceId(s.to_string())),
+        (false, None) => {
+            return Outcome::usage(
+                "`ordo checkpoint --security` needs `--space <spc>` or `--deployment`".to_string(),
+            )
+        }
+    };
+    // **A signer that cannot reach its key is an error, never a skip.** The
+    // ruling is `Ed25519Signer::from_env`'s and it is restated here because
+    // the two halves of this command reach the same conclusion by different
+    // routes. For `ordo checkpoint`, unset is a refusal because "a default
+    // checkpoint key means every deployment can sign every other's history".
+    // For a deployment owner invocation it is also simply what was asked: this
+    // command's entire purpose is to sign, so a run that signed nothing and
+    // exited 0 would report success for the one thing it was told to do. The
+    // scheduled half makes the opposite call for the opposite reason — see
+    // `SecurityDrain::start_routed`, where a missing key disables the pass
+    // and says so on `/health/deep`, because a background loop that failed
+    // every tick forever would be an alert nobody could clear.
+    let signer = match ordo_secevent::security_signer_from_env() {
+        Ok(s) => s,
+        Err(e) => return Outcome::failed(format!("{e}\n")),
+    };
+    let pool = match connect(&flags).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let store =
+        ordo_exec::secevent::PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let key = scope.key().0.clone();
+    match ordo_exec::secevent::checkpoint_scope(&store, &scope, &signer, now()).await {
+        Ok(StreamCheckpointed::Signed(cp)) => Outcome::ok(format!(
+            "security  {key}\nSIGNED    checkpoint upto {} · head {} · at {}\nkey       {}\n\
+             verify    give this to whoever verifies: {}\n",
+            cp.upto,
+            cp.head,
+            cp.at.0,
+            cp.key_id,
+            signer.verifier().public_hex(),
+        )),
+        Ok(StreamCheckpointed::AlreadyAt(upto)) => Outcome::ok(format!(
+            "security  {key}\nUNCHANGED the head is already checkpointed at {upto}\n"
+        )),
+        // Exit 0. An empty stream is not a fault and it is not a refusal:
+        // `ordo_secevent::checkpoint` returns `None` for one because a
+        // checkpoint over nothing anchors nothing, and a scope that has
+        // recorded no decisions is the ordinary state of a healthy space.
+        Ok(StreamCheckpointed::EmptyStream) => Outcome::ok(format!(
+            "security  {key}\nUNCHANGED this scope has recorded nothing, and a checkpoint over \
+             nothing anchors nothing\n"
+        )),
+        // Exit 3, the verification-failed code, and not 1. Every refusal
+        // `checkpoint_scope` returns is a statement that this stream is in a
+        // state `ordo verify` would also fail it for — a tamper, a truncation,
+        // an unanchored tail, a marker nothing published signed. The deployment owner
+        // who typed a signing command has just been handed a verification
+        // finding, and the exit code has to be the one their scripts already
+        // watch for that.
+        Ok(StreamCheckpointed::Refused(why)) => {
+            Outcome::tampered(format!("security  {key}\nREFUSED   {why}\n"))
+        }
+        Err(e) => Outcome::failed(format!("security  {key}\nFAILED    {e}\n")),
+    }
+}

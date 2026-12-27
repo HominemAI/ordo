@@ -1651,6 +1651,10 @@
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
  },
+ "live-instance:1": {
+  "mark": "done",
+  "at": "2026-12-27T16:33:07+00:00"
+ },
  "making-the-repository-public:1": {
   "mark": "done",
   "at": "2026-10-31T04:42:10+00:00"
@@ -1707,6 +1711,10 @@
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
  },
+ "measurements:2": {
+  "mark": "done",
+  "at": "2026-12-27T16:32:36+00:00"
+ },
  "medical-billing-example:1": {
   "mark": "done",
   "at": "2026-10-11T03:35:47+00:00"
@@ -1726,6 +1734,10 @@
  "money-types:1": {
   "mark": "done",
   "at": "2026-10-04T23:17:17+00:00"
+ },
+ "money-types:2": {
+  "mark": "questions",
+  "at": "2026-12-27T16:31:19+00:00"
  },
  "move-the-ci-runners-from-a:1": {
   "mark": "done",

@@ -58,7 +58,7 @@ use std::collections::BTreeSet;
 use ordo_commandlog::SpaceId;
 use ordo_exec::prune::{self, ConsumerKind};
 
-use crate::operator::{self, connect, control_pool, Flags, Outcome};
+use crate::deployment::{self, connect, control_pool, Flags, Outcome};
 
 /// The action name the security stream carries. Alerting keys off it, so it
 /// is asserted by a test.
@@ -274,8 +274,8 @@ async fn log_and_queue(
     space: &SpaceId,
 ) -> Result<(ordo_exec::Pool, ordo_exec::Pool), Outcome> {
     let Some(db) = flags.named_value("--db") else {
-        let control = operator::directory_pool(flags).await?;
-        let own = operator::tenant_pool(flags, &control, space)
+        let control = deployment::directory_pool(flags).await?;
+        let own = deployment::tenant_pool(flags, &control, space)
             .await
             .map_err(|o| {
                 Outcome::failed(format!(
@@ -291,7 +291,7 @@ async fn log_and_queue(
     };
     let pool = connect(flags).await?;
     let control = control_pool(flags, &pool).await?;
-    match operator::attachment(&control, space).await? {
+    match deployment::attachment(&control, space).await? {
         Some(a) if a.db != db => Err(Outcome::failed(format!(
             "the space's command log is in database `{}`, not in `{db}`. Name it with --db, and \
              the one its runs are queued in with --control-db, or leave --db out",

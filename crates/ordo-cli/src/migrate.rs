@@ -59,7 +59,7 @@ use ordo_host::schema_apply::{self as sa, Choices, Plan, Probe, Program};
 use ordo_schema::diff::{Change, Class};
 use ordo_schema::Schema;
 
-use crate::operator::{connect, Flags, Outcome};
+use crate::deployment::{connect, Flags, Outcome};
 
 /// `ordo plan <program> --host <h>`: what an apply of the program would do
 /// to the deployment, worked out by the deployment and not done

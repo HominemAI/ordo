@@ -17,11 +17,11 @@
 
 mod support;
 use serde_json::{json, Value};
+use support::deployment;
 use support::fake_door::{refusal, row, serve};
-use support::operator;
 
-fn branches(args: &[String]) -> operator::Outcome {
-    operator::run("branches", args)
+fn branches(args: &[String]) -> deployment::Outcome {
+    deployment::run("branches", args)
 }
 
 fn temp(name: &str) -> std::path::PathBuf {
@@ -214,7 +214,7 @@ fn apply_branch_reports_whether_the_branch_was_made_moved_or_already_there() {
                 row(json!({}))
             }
         });
-        let out = operator::run("apply", &apply_args(&door, &file, &["--label", "try"]));
+        let out = deployment::run("apply", &apply_args(&door, &file, &["--label", "try"]));
         assert_eq!(out.code, 0, "{}", out.report);
         assert!(
             out.report.contains("stored     #5 · 0.1.0"),
@@ -264,7 +264,7 @@ fn a_seed_runs_each_line_through_the_door_on_a_new_branch() {
             row(json!({}))
         }
     });
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &apply_args(&door, &file, &["--seed", seed.to_str().unwrap()]),
     );
@@ -294,7 +294,7 @@ fn a_seed_runs_each_line_through_the_door_on_a_new_branch() {
             row(json!({}))
         }
     });
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &apply_args(&door, &file, &["--seed", seed.to_str().unwrap()]),
     );
@@ -325,7 +325,7 @@ fn a_seed_stops_at_the_first_refused_op_and_says_how_far_it_got() {
         "badOp" => refusal(400, "invalid_input", "no such op"),
         _ => row(json!({})),
     });
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &apply_args(&door, &file, &["--seed", seed.to_str().unwrap()]),
     );
@@ -369,7 +369,7 @@ fn a_seed_waits_out_a_door_that_does_not_serve_the_new_tenant_yet() {
             _ => row(json!({})),
         }
     });
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &apply_args(&door, &file, &["--seed", seed.to_str().unwrap()]),
     );
@@ -399,7 +399,7 @@ fn apply_branch_refusals_name_what_to_change() {
     // A bad seed file refuses the command before anything is applied.
     let bad = dir.join("bad.jsonl");
     std::fs::write(&bad, "{\"op\": \"x\", \"params\": 3}\n").unwrap();
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &apply_args(&door, &file, &["--seed", bad.to_str().unwrap()]),
     );
@@ -410,7 +410,7 @@ fn apply_branch_refusals_name_what_to_change() {
         out.report
     );
     let missing = dir.join("nope.jsonl");
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &apply_args(&door, &file, &["--seed", missing.to_str().unwrap()]),
     );
@@ -418,7 +418,7 @@ fn apply_branch_refusals_name_what_to_change() {
     assert!(out.report.contains("nope.jsonl"), "{}", out.report);
     let notjson = dir.join("notjson.jsonl");
     std::fs::write(&notjson, "{\"op\": \n").unwrap();
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &apply_args(&door, &file, &["--seed", notjson.to_str().unwrap()]),
     );
@@ -432,7 +432,7 @@ fn apply_branch_refusals_name_what_to_change() {
     );
 
     // A report the client cannot read is refused, not guessed at.
-    let out = operator::run("apply", &apply_args(&door, &file, &[]));
+    let out = deployment::run("apply", &apply_args(&door, &file, &[]));
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(
         out.report
@@ -449,7 +449,7 @@ fn apply_branch_refusals_name_what_to_change() {
             row(json!({}))
         }
     });
-    let out = operator::run("apply", &apply_args(&door, &file, &[]));
+    let out = deployment::run("apply", &apply_args(&door, &file, &[]));
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(
         out.report

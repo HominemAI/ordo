@@ -385,7 +385,7 @@ what a provider can make the deployment read) and the group name limit of 120
 | `ORDO_TOKEN_KEY` | 64 hex characters that sign tokens. Or `ORDO_TOKEN_KEY_FILE`, a file holding them; both set refuses the boot. Example: ORDO_TOKEN_KEY_FILE=docker/secrets/token-key (scripts/make-secrets.sh one makes the file) | none, required | built | sets | | | | identity/token.rs:86; host/runtime.rs:787 |
 | `ORDO_PAGE_KEY` | 64 hex characters that sign read cursors. Or `ORDO_PAGE_KEY_FILE`, a file holding them; both set refuses the boot. Example: ORDO_PAGE_KEY_FILE=docker/secrets/page-key (scripts/make-secrets.sh one makes the file) | none, required | built | sets | | | | api/page.rs:112; host/runtime.rs:799 |
 | `ORDO_CHECKPOINT_KEY` and `ORDO_CHECKPOINT_KEY_ID` | Signs command log checkpoints. The key may be given as `ORDO_CHECKPOINT_KEY_FILE`. Unset turns the feature off | none | built | sets | | | | commandlog/sign.rs:107-118; host/runtime.rs:812 |
-| `ORDO_CHECKPOINT_PUBKEY` | Public key the prune worker and CLI verify against | none | built | sets | | | | host/runtime.rs:4110; cli/operator.rs:213 |
+| `ORDO_CHECKPOINT_PUBKEY` | Public key the prune worker and CLI verify against | none | built | sets | | | | host/runtime.rs:4110; cli/deployment/checkpoint_keys.rs |
 | `ORDO_SECURITY_CHECKPOINT_KEY`, `ORDO_SECURITY_CHECKPOINT_KEY_ID`, `ORDO_SECURITY_CHECKPOINT_PUBKEY` | Signs and verifies the security stream. The key may be given as `ORDO_SECURITY_CHECKPOINT_KEY_FILE`. Unset, the first boot makes one, sealed under the master key in `$securitykey`, and prints the key id and public key to verify with; set always wins | none | built | sets | | | | secevent/store.rs:113-127; host/security_key.rs |
 | `ORDO_RESEAL_CHUNK` | Rows re-sealed per step after a key rotation | 256 | built | sets | | | | host/workers.rs:820,829 |
 | `ORDO_RESEAL_PAUSE_MS` | Pause between re-seal steps | 250 ms | built | sets | | | | host/workers.rs:821,834 |
@@ -598,7 +598,7 @@ tighter, inside them.
 | `ORDO_METRICS_PER_SPACE` | Adds a tenant label to some metrics | off | built | sets | | | | host/metrics.rs:388 |
 | `ORDO_OBSERVED_COST_MAX_OPS` | How many ops the observed cost table holds | 4096 | built | sets | | | | host/observed_cost.rs |
 | `ORDO_OBSERVED_COST_MAX_SPACE_ENTRIES` | How many (tenant, op) entries it holds; `0` keeps none | 10000 | built | sets | | | | host/observed_cost.rs |
-| Quota per tenant and quantity | Limit, grace and period, by `ordo quota set` | none | built | sets | | | | host/quotas.rs:43-110; cli/operator.rs:2191 |
+| Quota per tenant and quantity | Limit, grace and period, by `ordo quota set` | none | built | sets | | | | host/quotas.rs:43-110; cli/deployment/quota.rs |
 | Quota quantities | Which quantities can be limited | requests, rows_returned | hardcoded | could be exposed | | | | host/quotas.rs:48 |
 | Limit on writes | A quota on writes | none | planned (18i, after first deployment) | planned | | | | host/quotas.rs:26,46 |
 
@@ -719,7 +719,7 @@ these three (2026-09-29); the other kinds wait for 18z.
 | `ORDO_PG_*` under `ordo dev` | Points the loop at an existing database | own cluster | built | | sets | | | cli/dev.rs:977; cli/dev_db.rs:81-85 |
 | `ORDO_HOST`, `ORDO_TOKEN`, `ORDO_SPACE` (CLI) | Where `ordo apply`, `versions`, `windows`, `fleet`, `quota`, `plan`, `space create` and `import` send the call | `ordo.inf.smg.icu`, none, none | built | | sets | | | cli/wire.rs:33,72,125 |
 | `--as`, `--db`, `--control-db`, `--key-id`, and similar CLI flags | Choose the actor, database or key for one command. None stores a setting. `--db` and the commands that open a database need `--direct` (owner, 2026-11-05); the rest go through `--host` | none | built | sets | | | | cli/operator.rs:99-135 |
-| `ordo quota set` | Writes a quota row (see section 9) | none | built | sets | | | | cli/operator.rs:2191 |
+| `ordo quota set` | Writes a quota row (see section 9) | none | built | sets | | | | cli/deployment/quota.rs |
 | `ORDO_APPLY_WAIT_SECS` | The CLI's `ordo apply` waits this long for every node to serve the new version, then exits 1 and names what each node still does. `--wait-secs` overrides it, `--no-wait` skips the wait. The version stays active | 300 s | built | sets | | | | cli/deploy_wait.rs |
 | `ORDO_DOOR_TIMEOUT_SECS` (CLI) | Bounds each call any `--host` command makes to the door, in whole seconds from 1. `--door-timeout-secs <n>` overrides it. A call past it is refused naming both. Unset, a call has no limit, so a long apply or import is never cut off | none (no limit) | built | sets | | | | cli/wire.rs `door_timeout_from` |
 | `ORDO_DOOR_MAX_ANSWER_BYTES` (CLI) | The most bytes one answer from the door may carry, for any `--host` command. `--door-max-answer-bytes <n>` overrides it. A larger answer is refused naming both and the current value. Floor 65536: below it a program or a list no longer fits. Cap 1073741824 (1 GiB): above it the cap no longer protects the CLI's memory. Outside the range refuses the command, naming the setting, the value and the range. Raising it costs memory, up to the value, per answer | 4194304 (4 MiB) | built | sets | | | | cli/wire.rs `door_max_answer_from` |

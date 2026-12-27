@@ -21,7 +21,7 @@
 //! `migrate` is in no row: it is removed, and refuses before this gate,
 //! naming `ordo evolve` (`crate::migrate::removed`).
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 
 /// The flag that allows a direct database path.
 pub const FLAG: &str = "--direct";

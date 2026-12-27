@@ -10,11 +10,11 @@
 
 mod support;
 use serde_json::json;
+use support::deployment;
 use support::fake_door::{refusal, row, serve, FakeDoor};
-use support::operator;
 
-fn rollout(door: &FakeDoor, rest: &[&str]) -> operator::Outcome {
-    operator::run("rollout", &door.args(rest))
+fn rollout(door: &FakeDoor, rest: &[&str]) -> deployment::Outcome {
+    deployment::run("rollout", &door.args(rest))
 }
 
 #[test]

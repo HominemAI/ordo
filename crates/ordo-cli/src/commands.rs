@@ -11,7 +11,7 @@ pub const USAGE: &str = include_str!("usage.txt");
 /// Which part of `main` runs a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runs {
-    /// `operator::run`: flags, and a deployment or its database.
+    /// `deployment::run`: flags, and a deployment or its database.
     Deployment,
     /// `signin::run`: deployment people, at the identity service.
     SignIn,

@@ -37,7 +37,7 @@ use ordo_host::recovery::{Open, OpenError, Path, PgRecoveryStore, Recovery, Reco
 use ordo_host::tickets::{PgTicketStore, Tickets};
 use ordo_identity::{DirectoryStore, PrincipalId};
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 
 /// The classes of evidence a recovery may name. A closed list: no free text
 /// enters the stream. The same list the door's ops take.

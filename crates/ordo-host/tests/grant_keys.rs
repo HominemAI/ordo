@@ -29,7 +29,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_host::grant_keys::{
     self, GrantKeyOps, GrantKeys, KeySettings, ISSUE, ISSUED, KEYS, REVOKE, REVOKED,
 };

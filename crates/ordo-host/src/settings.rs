@@ -1562,6 +1562,18 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 10000"#,
     ),
     s(
+        "ORDO_WRITE_ALONE_WAIT_MS",
+        "Databases and pools",
+        r#"250 ms"#,
+        r#"10 to 10000"#,
+    ),
+    s(
+        "ORDO_WRITE_ALONE_MAX_SECS",
+        "Databases and pools",
+        r#"20 s"#,
+        r#"1 to 3600"#,
+    ),
+    s(
         "ORDO_APPLY_LOCK_TIMEOUT_MS",
         "Databases and pools",
         r#"2000 ms"#,

@@ -224,9 +224,12 @@ These replace what 5.3, 5.6, 5.7 and section 9 say.
 - **The gate** (`turn::open`, second review). An advisory lock for each tenant, held until the commit. Every write shares it, and a run's last try takes it for itself.
   - The order is `$renames`, the gate, rows, the append lock, for every write. Taking the append lock first turned that order around: a page that had a row and waited for the append lock was in a deadlock with a run that then came to the row, and the run lost each time.
   - A write only looks whether the gate is free. If not, it ends its transaction and looks again later, with no connection in hand. So nothing waits for the gate with a lock another write wants, and no write has a snapshot from before its wait.
-  - A person's write takes it for itself from its third try, if it comes within 250 ms. Only its last try asks for the whole database (`overlay::take_turn`), for 250 ms at most. It waited without a bound before: another tenant's write took 19.9 s beside a run of 10 s.
-  - Writes that do not go through `Executor::attempt` (undo, prune, erase, import) and replicas from before the gate do not take it.
-- **A claim that the database refuses** shows as `ordo_trigger_claims_failing` and as `claims_failing` in the health answer, and quarantines the runner. An outage does neither for good.
+  - A person's write takes it for itself from its third try, if it comes within `ORDO_WRITE_ALONE_WAIT_MS` (250 ms).
+  - Those that want it alone line up in the process first, and the first keeps its place until it has committed. At the gate many at once kept each other out: with 120 people on 1 row the longest write took 1.0 to 1.5 s, and 0.2 to 0.3 s with the line. A session lock would do the same across replicas, and the write path takes none (`implementation.md`).
+  - A run has it for `ORDO_WRITE_ALONE_MAX_SECS` at most (20 s). Its statement is then cancelled, and it is put back uncounted.
+  - Only its last try asks for the whole database (`overlay::take_turn`), for 250 ms at most. It waited without a bound before: another tenant's write took 19.9 s beside a run of 10 s.
+  - Erasing a tenant takes it alone too. Writes that do not go through `Executor::attempt` (undo, prune, import) and replicas from before the gate do not take it.
+- **A claim that the database refuses** shows as `ordo_trigger_claims_failing` and as `claims_failing` in the health answer. It quarantines the runner only when waiting cannot mend it: a table, a column or a permission is missing.
 - **Left:** a step of a schema change (`"$renames"` in `EXCLUSIVE` mode) waits for the writes in flight, and every tenant's new writes wait behind it. Beside a slow run that is as long as the run.
 - **Left:** a long write transaction fills Postgres's table of predicate locks, and then writes in every tenant are refused (`howto-routines.md`).
 

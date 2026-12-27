@@ -423,6 +423,12 @@ pub struct PoolLimits {
     /// write. The pause before try `n` is a random time up to
     /// `min(this, 4 ms * 2^n)`.
     pub write_retry_max: Duration,
+    /// [`WRITE_ALONE_WAIT_ENV`]: how long a request's write that lost to
+    /// others waits to hold them up, before it goes on beside them.
+    pub write_alone_wait: Duration,
+    /// [`WRITE_ALONE_MAX_ENV`]: how long the body of a run's write may hold
+    /// up its tenant's other writes.
+    pub write_alone_max: Duration,
     /// Where the pool reads the time when it asks whether a connection has
     /// sat idle for [`PoolLimits::idle_timeout`]. The system's monotonic
     /// clock unless a test stands it still ([`PoolClock::manual`]).
@@ -496,6 +502,11 @@ impl Eq for PoolClock {}
 pub const WRITE_RETRIES_ENV: &str = "ORDO_WRITE_RETRIES";
 /// The longest pause between two tries of a write, in milliseconds.
 pub const WRITE_RETRY_MAX_ENV: &str = "ORDO_WRITE_RETRY_MAX_MS";
+/// How long a request's write that lost to others waits to be alone, in
+/// milliseconds.
+pub const WRITE_ALONE_WAIT_ENV: &str = "ORDO_WRITE_ALONE_WAIT_MS";
+/// How long a run's write may hold up its tenant's others, in seconds.
+pub const WRITE_ALONE_MAX_ENV: &str = "ORDO_WRITE_ALONE_MAX_SECS";
 
 /// The longest `matches` pattern a statement runs, in characters. A longer
 /// one, and one holding a backreference, is refused before the regex engine
@@ -519,6 +530,12 @@ pub fn regex_max_len() -> usize {
     })
 }
 
+/// `var` as a whole number, clamped to `range`. `None` when it is not one.
+fn whole(var: &str, range: std::ops::RangeInclusive<u64>) -> Option<u64> {
+    let set: u64 = std::env::var(var).ok()?.trim().parse().ok()?;
+    Some(set.clamp(*range.start(), *range.end()))
+}
+
 impl Default for PoolLimits {
     /// A bound rather than none: an unbounded statement is the half of
     /// 20a that costs nothing to fix and hangs a deployment when it is
@@ -531,6 +548,8 @@ impl Default for PoolLimits {
             idle_timeout: Some(PoolLimits::DEFAULT_IDLE),
             write_retries: PoolLimits::DEFAULT_WRITE_RETRIES,
             write_retry_max: PoolLimits::DEFAULT_WRITE_RETRY_MAX,
+            write_alone_wait: PoolLimits::DEFAULT_WRITE_ALONE_WAIT,
+            write_alone_max: PoolLimits::DEFAULT_WRITE_ALONE_MAX,
             clock: PoolClock::SYSTEM,
         }
     }
@@ -554,6 +573,17 @@ impl PoolLimits {
     pub const DEFAULT_WRITE_RETRY_MAX: Duration = Duration::from_millis(250);
     /// The longest ceiling a deployment may set, in milliseconds.
     pub const MAX_WRITE_RETRY_MAX_MS: u64 = 10_000;
+    /// A quarter second: many short writes one after another, and about as
+    /// long as another tenant can wait unnoticed. On a request's last try
+    /// every tenant in the database waits behind it.
+    pub const DEFAULT_WRITE_ALONE_WAIT: Duration = Duration::from_millis(250);
+    /// The range of [`WRITE_ALONE_WAIT_ENV`]. Below 10 ms not even 1 short
+    /// write ends in time.
+    pub const WRITE_ALONE_WAIT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+    /// Under the 30 s a page waits by default, so the page outlasts it.
+    pub const DEFAULT_WRITE_ALONE_MAX: Duration = Duration::from_secs(20);
+    /// The range of [`WRITE_ALONE_MAX_ENV`].
+    pub const WRITE_ALONE_MAX_SECS: std::ops::RangeInclusive<u64> = 1..=3_600;
     /// The idle period when nothing sets it: thirty seconds. Long enough
     /// that a burst of requests reuses the connections it just opened, short
     /// enough that a tenant who stopped using the app stops costing the
@@ -604,6 +634,10 @@ impl PoolLimits {
                 .map_or(PoolLimits::DEFAULT_WRITE_RETRY_MAX, |ms| {
                     Duration::from_millis(ms.clamp(1, PoolLimits::MAX_WRITE_RETRY_MAX_MS))
                 }),
+            write_alone_wait: whole(WRITE_ALONE_WAIT_ENV, PoolLimits::WRITE_ALONE_WAIT_MS)
+                .map_or(PoolLimits::DEFAULT_WRITE_ALONE_WAIT, Duration::from_millis),
+            write_alone_max: whole(WRITE_ALONE_MAX_ENV, PoolLimits::WRITE_ALONE_MAX_SECS)
+                .map_or(PoolLimits::DEFAULT_WRITE_ALONE_MAX, Duration::from_secs),
             clock: PoolClock::SYSTEM,
         }
     }

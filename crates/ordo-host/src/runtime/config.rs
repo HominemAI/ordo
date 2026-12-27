@@ -1544,6 +1544,25 @@ fn check_pool_limits() -> Result<(), BootRefusal> {
         1,
         ordo_exec::PoolLimits::MAX_WRITE_RETRY_MAX_MS,
     )?;
+    // How long a write waits to hold up others, and may do so. The same.
+    let (wait, most) = (
+        ordo_exec::PoolLimits::WRITE_ALONE_WAIT_MS,
+        ordo_exec::PoolLimits::WRITE_ALONE_MAX_SECS,
+    );
+    bounded_setting(
+        &env,
+        ordo_exec::WRITE_ALONE_WAIT_ENV,
+        ordo_exec::PoolLimits::DEFAULT_WRITE_ALONE_WAIT.as_millis() as u64,
+        *wait.start(),
+        *wait.end(),
+    )?;
+    bounded_setting(
+        &env,
+        ordo_exec::WRITE_ALONE_MAX_ENV,
+        ordo_exec::PoolLimits::DEFAULT_WRITE_ALONE_MAX.as_secs(),
+        *most.start(),
+        *most.end(),
+    )?;
     // The door's store pool, read at `assemble_program`. Refused here
     // naming the range.
     store_pool_config(&env, &PoolConfig::from_env())?;

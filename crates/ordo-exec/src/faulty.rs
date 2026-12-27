@@ -18,14 +18,15 @@ impl ordo_fault::Faulty for crate::ExecFail {
 ///
 /// - busy (a full pool or database) and a moved pin: `server_busy`, send
 ///   the same request again shortly;
+/// - a wait for other work that did not end in time: `server_busy` too, and
+///   it says what it waited for;
 /// - a conflict, or a retry budget spent: `serialization_conflict`, send
 ///   it again;
 /// - the request's own data or bound: `arithmetic_error`,
 ///   `check_violation`, `invalid_param`, `statement_timeout`, fix it;
 /// - anything else: `internal`, with the error's words for the log.
 ///
-/// These are the answers the door gave when it read the class back from
-/// the words (`ordo_host::classify`); the words are no longer read.
+/// Read from the variant and never from the words.
 pub fn pool_refusal(e: &PoolError) -> ExecError {
     if e.is_busy() || matches!(e, PoolError::PinMoved { .. }) {
         return ExecError::server_busy();
@@ -38,6 +39,7 @@ pub fn pool_refusal(e: &PoolError) -> ExecError {
         }
         PoolError::StatementTimeout(_) => ErrorCode::StatementTimeout,
         PoolError::InvalidInput(_) => ErrorCode::InvalidParam,
+        PoolError::LockTimeout(_) => ErrorCode::ServerBusy,
         _ => return ExecError::internal(e.to_string()),
     };
     ExecError::new(code, e.sentence().trim())
@@ -47,8 +49,7 @@ pub fn pool_refusal(e: &PoolError) -> ExecError {
 mod tests {
     use super::*;
 
-    /// Each variant answers as the door answered when it parsed the words,
-    /// so no client sees a change.
+    /// Each variant's answer, which is what clients act on.
     #[test]
     fn a_pool_error_answers_by_its_variant() {
         let cases: Vec<(PoolError, ErrorCode)> = vec![
@@ -86,7 +87,7 @@ mod tests {
                 PoolError::InvalidInput("bad".into()),
                 ErrorCode::InvalidParam,
             ),
-            (PoolError::LockTimeout("held".into()), ErrorCode::Internal),
+            (PoolError::LockTimeout("held".into()), ErrorCode::ServerBusy),
             (PoolError::DialWaitExceeded(5), ErrorCode::Internal),
             (PoolError::db("relation gone"), ErrorCode::Internal),
         ];

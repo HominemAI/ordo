@@ -1113,11 +1113,14 @@ async fn fail(
     cancel.sleep(retry_wait(ctx.timing.backoff(n), tick)).await;
 }
 
-/// Whether the deployment's database answers now.
-pub(crate) async fn answers(pool: &Pool) -> bool {
-    tokio::time::timeout(Duration::from_secs(2), pool.rows("SELECT 1"))
+/// Whether the deployment's database answers now, and takes writes. One that
+/// is read-only after a failover fails every worker that writes, and comes
+/// back as one that was away does.
+async fn answers(pool: &Pool) -> bool {
+    let writes = "SELECT 1 WHERE current_setting('transaction_read_only') = 'off'";
+    tokio::time::timeout(Duration::from_secs(2), pool.rows(writes))
         .await
-        .is_ok_and(|r| r.is_ok())
+        .is_ok_and(|r| r.is_ok_and(|rows| !rows.is_empty()))
 }
 
 /// How long a failed worker waits before its next attempt: the backoff,

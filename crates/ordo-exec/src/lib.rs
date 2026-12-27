@@ -1047,10 +1047,14 @@ impl Executor {
         //
         // Then the tenant's gate, before any row: a write that already lost
         // to others holds them up there (`turn::open`).
-        let (tx, turn) = turn::open(&self.pool, alone, append_to.as_ref())
+        let turn::Opened {
+            tx,
+            read,
+            alone: gate,
+        } = turn::open(&self.pool, alone, append_to.as_ref())
             .await
             .map_err(ExecFail::Pool)?;
-        let renames = match turn {
+        let renames = match read {
             Ok(()) => overlay::renames_in(&tx).await,
             Err(e) => Err(e),
         };
@@ -1199,7 +1203,7 @@ impl Executor {
             .with_picks(&picks);
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = StopOnDrop(dropped.clone());
-        let (result, tx, mut scratch, mut capture) = tokio::task::spawn_blocking(move || {
+        let mut body = tokio::task::spawn_blocking(move || {
             let db = BlockingTx {
                 tx,
                 handle,
@@ -1213,9 +1217,35 @@ impl Executor {
             let out = work(&db, &mut scratch);
             let capture = db.row_capture.into_inner().expect("seal capture");
             (out, db.tx, scratch, capture)
-        })
-        .await
-        .map_err(|e| ExecFail::Compile(format!("write task: {e}")))?;
+        });
+        // What holds up the tenant's writes for a body of any length is a
+        // run (`Alone::for_run`). Its limit is on that and not on the run: a
+        // try beside the others may take longer.
+        let most = self.pool.limits().write_alone_max;
+        let ended = match (&gate, alone) {
+            (Some(held), Alone::InTenant) => match tokio::time::timeout(most, &mut body).await {
+                Ok(ended) => ended,
+                Err(_) => {
+                    drop(stop);
+                    // Without the cancel the statement ends by itself, later.
+                    let _ = held.end_statement(&self.pool).await;
+                    if let Ok((_, tx, ..)) = body.await {
+                        let _ = tx.rollback().await;
+                    }
+                    return Err(ExecFail::Pool(PoolError::Serialization(
+                        format!(
+                            "it held up its tenant's other writes for {} s, the most \
+                             {WRITE_ALONE_MAX_ENV} allows, and gave way",
+                            most.as_secs()
+                        )
+                        .into(),
+                    )));
+                }
+            },
+            _ => body.await,
+        };
+        let (result, tx, mut scratch, mut capture) =
+            ended.map_err(|e| ExecFail::Compile(format!("write task: {e}")))?;
         drop(stop);
         // A refusal that was really a serialization failure is re-typed
         // here, before it reaches the caller as a compile-shaped message.

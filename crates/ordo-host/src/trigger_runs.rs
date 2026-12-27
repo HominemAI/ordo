@@ -478,6 +478,15 @@ enum Cut {
     TooLong,
 }
 
+/// Whether the database will refuse the same statement until someone changes
+/// the schema, a grant or the program: SQLSTATE class 42 (a table or column
+/// that is missing, no permission, a statement it cannot read), and a schema
+/// or database that does not exist. Every other refusal can pass by itself.
+fn needs_a_change(e: &PoolError) -> bool {
+    e.sqlstate()
+        .is_some_and(|s| s.starts_with("42") || s == "3F000" || s == "3D000")
+}
+
 /// Whether the run's write lost every one of its tries to other writes, or
 /// stood outside while one of them was alone.
 fn raced(why: &ordo_fault::Fail) -> bool {
@@ -578,10 +587,10 @@ impl Runs {
     /// each time up to [`CLAIM_RETRY_MAX`]. How many failed in a row shows in
     /// the metrics and in the health answer.
     ///
-    /// A database that is away or busy is no fault of this worker's and
-    /// passes, so the supervisor does not hear of it and never quarantines
-    /// the runner for it. One that answers, and refuses the claim, will refuse
-    /// the next one too: that is this worker's failure.
+    /// Most refusals pass: a database that is away, busy, read-only after a
+    /// failover or out of disk. A quarantine lasts until the next restart, so
+    /// the supervisor hears only of what no waiting mends
+    /// ([`needs_a_change`]).
     async fn claim_failed(&self, ctx: &WorkerCtx, e: &PoolError) -> Result<(), WorkerError> {
         let n = self.failed_claims.fetch_add(1, Ordering::Relaxed) + 1;
         ctx.metrics
@@ -589,7 +598,7 @@ impl Runs {
         let wait = LOOK_EVERY
             .saturating_mul(1 << n.min(16))
             .min(CLAIM_RETRY_MAX);
-        if !e.is_passing() && crate::supervisor::answers(&self.queue).await {
+        if needs_a_change(e) {
             ctx.cancel.sleep(wait).await;
             return Err(WorkerError(format!(
                 "the database refused to have runs claimed, {n} in a row: {e}"
@@ -839,7 +848,11 @@ impl Runs {
         let key = (run.space.0.clone(), run.run_key.clone());
         let (n, at) = losing.entry(key).or_insert((0, Instant::now()));
         (*n, *at) = (n.saturating_add(1), Instant::now());
-        let wait_secs = triggers::backoff_secs(*n - 1, self.settings.retries.backoff_max_secs);
+        let wait_secs = match ctx.cancel.is_cancelled() {
+            // Another replica may have it now.
+            true => 0,
+            false => triggers::backoff_secs(*n - 1, self.settings.retries.backoff_max_secs),
+        };
         eprintln!(
             "worker {RUNNER}: run {} in {} lost every try to other writes of its tenant, {n} \
              time(s) in a row, and is tried again in {wait_secs} s: {why}",

@@ -32,8 +32,17 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// What the ones in a line wait for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum For {
+    /// To write, of the tenant's runs.
+    TheTurn,
+    /// To hold up the tenant's other writes ([`open`]).
+    TheGate,
+}
+
 /// The database, by host, port, name and schema, and the tenant in it.
-type Line = (String, u16, String, String, String);
+type Line = (For, String, u16, String, String, String);
 
 /// Held while its owner writes. Dropping it lets the next one write.
 pub struct WriteTurn {
@@ -47,8 +56,13 @@ static LINES: Mutex<Option<HashMap<Line, Weak<tokio::sync::Mutex<()>>>>> = Mutex
 /// at most `wait`. `None` when it did not come in that time. A tenant in
 /// another database, or another tenant in this one, has a line of its own.
 pub async fn write_turn(pool: &Pool, space: &str, wait: Duration) -> Option<WriteTurn> {
+    in_line(For::TheTurn, pool, space, wait).await
+}
+
+async fn in_line(what: For, pool: &Pool, space: &str, wait: Duration) -> Option<WriteTurn> {
     let cfg = pool.config();
-    let key = (cfg.host, cfg.port, cfg.db, cfg.schema, space.to_string());
+    let space = space.to_string();
+    let key = (what, cfg.host, cfg.port, cfg.db, cfg.schema, space);
     let line = {
         let mut lines = LINES.lock().unwrap_or_else(|p| p.into_inner());
         let lines = lines.get_or_insert_with(HashMap::new);
@@ -78,13 +92,13 @@ pub const GATE_LOCK_NS: i32 = 0x4F52_4754;
 pub(crate) enum Alone {
     /// None: it goes through its tenant's gate beside others.
     No,
-    /// Those of its own tenant, if the gate is free within [`GIVES_WAY`].
-    /// Otherwise none.
+    /// Those of its own tenant, if its turn at the gate comes within
+    /// `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise none.
     InTenantSoon,
     /// Those of its own tenant. It waits for the gate.
     InTenant,
     /// Those of every tenant in the database (`overlay::take_turn`), if that
-    /// comes within [`GIVES_WAY`]. Otherwise none.
+    /// comes within `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise none.
     InDatabaseSoon,
 }
 
@@ -115,10 +129,10 @@ impl Alone {
     }
 }
 
-/// How long a person's write waits to be alone before it goes on beside the
-/// others. Not a setting: it is the most that 1 tenant's write can hold up
-/// the writes of every other, and a slow run is what it would wait for.
-const GIVES_WAY: Duration = Duration::from_millis(250);
+/// How long the gate's queue is stood in at once behind something slow. New
+/// writes wait outside for as long, and then go on for as long. Not a
+/// setting: how long that repeats is the caller's bound.
+const STAND: Duration = Duration::from_millis(250);
 
 /// The longest pause before a write looks at a taken gate again: the first,
 /// and what it doubles up to. Not settings: about 1 short write, and then a
@@ -153,30 +167,38 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 /// with looks alone it would find the gate free only when nobody writes at
 /// that instant, which in a busy tenant is never.
 ///
+/// **Only 1 of each replica stands there.** The queue's lock ends with its
+/// transaction, and the look that follows fails while anyone else is queued,
+/// so many at once would keep each other out. They line up in this process
+/// first, and the first has its place until it has committed ([`Opened`]). A
+/// session lock would keep the place in the database, and the write path takes
+/// none: behind a transaction pooler, or after a write dropped halfway, it
+/// would stay with the connection and the tenant could write no more
+/// (`implementation.md`).
+///
 /// A replica of a version before the gate does not take it. Beside one, a
 /// run's last try can lose as any other.
-///
-/// The inner result is the caller's to handle on the transaction it gets.
 pub(crate) async fn open(
     pool: &Pool,
     alone: Alone,
     space: Option<&ordo_commandlog::SpaceId>,
-) -> Result<(TxConn, Result<(), PoolError>), PoolError> {
+) -> Result<Opened, PoolError> {
+    let soon = pool.limits().write_alone_wait;
     if alone == Alone::InDatabaseSoon {
         let tx = begin(pool).await?;
-        match overlay::take_turn(&tx, GIVES_WAY).await {
+        match overlay::take_turn(&tx, soon).await {
             Err(e) if e.is_lock_timeout() => tx.rollback().await?,
-            took => return Ok((tx, took)),
+            took => return Ok(Opened::beside(tx, took)),
         }
     }
     let Some(space) = space else {
-        return Ok((begin(pool).await?, Ok(())));
+        return Ok(Opened::beside(begin(pool).await?, Ok(())));
     };
     let key = format!("{GATE_LOCK_NS}, {}", space_lock_key(space));
     let bound = pool.statement_timeout().unwrap_or(UNBOUNDED);
     let wait = match alone {
         Alone::InTenant => Some(bound),
-        Alone::InTenantSoon => Some(GIVES_WAY),
+        Alone::InTenantSoon => Some(soon),
         Alone::No | Alone::InDatabaseSoon => None,
     };
     if alone == Alone::InTenant {
@@ -186,21 +208,8 @@ pub(crate) async fn open(
         tokio::time::sleep(Duration::from_millis(LOOK_AGAIN_MAX_MS)).await;
     }
     if let Some(wait) = wait {
-        let take = format!("pg_try_advisory_xact_lock({key})");
-        let give_up = Instant::now() + wait;
-        loop {
-            if let Some(there) = look(pool, &take).await? {
-                return Ok(there);
-            }
-            let left = give_up.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            if !queue(pool, &key, left.min(GIVES_WAY)).await? {
-                // Something slow is in flight. The others go on meanwhile.
-                let left = give_up.saturating_duration_since(Instant::now());
-                tokio::time::sleep(left.min(GIVES_WAY)).await;
-            }
+        if let Some(opened) = alone_within(pool, space, &key, wait).await? {
+            return Ok(opened);
         }
         if alone == Alone::InTenant {
             return Err(PoolError::Serialization(
@@ -216,13 +225,14 @@ pub(crate) async fn open(
     let give_up = Instant::now() + bound;
     let mut longest = LOOK_AGAIN_MS;
     loop {
-        if let Some(there) = look(pool, &share).await? {
-            return Ok(there);
+        if let Some((tx, _, read)) = look(pool, &share).await? {
+            return Ok(Opened::beside(tx, read));
         }
         if Instant::now() >= give_up {
             return Err(PoolError::LockTimeout(
                 format!(
-                    "another write of the tenant was alone for all of {} s",
+                    "another write of this tenant held up the others for all of {} s. \
+                     Nothing was written, and the same request can be sent again",
                     bound.as_secs()
                 )
                 .into(),
@@ -234,28 +244,117 @@ pub(crate) async fn open(
     }
 }
 
+/// [`open`], for one that wants the gate for itself. `None` when it did not
+/// get it within `wait`.
+async fn alone_within(
+    pool: &Pool,
+    space: &ordo_commandlog::SpaceId,
+    key: &str,
+    wait: Duration,
+) -> Result<Option<Opened>, PoolError> {
+    let give_up = Instant::now() + wait;
+    let left = || give_up.saturating_duration_since(Instant::now());
+    let Some(place) = in_line(For::TheGate, pool, &space.0, wait).await else {
+        return Ok(None);
+    };
+    let take = format!("pg_try_advisory_xact_lock({key})");
+    loop {
+        if let Some((tx, backend, read)) = look(pool, &take).await? {
+            return Ok(Some(Opened {
+                tx,
+                read,
+                alone: Some(Held {
+                    backend,
+                    key: key.to_string(),
+                    _place: place,
+                }),
+            }));
+        }
+        if left().is_zero() {
+            return Ok(None);
+        }
+        if !queue(pool, key, left().min(STAND)).await? {
+            // Something slow is in flight. The others go on meanwhile.
+            tokio::time::sleep(left().min(STAND)).await;
+        }
+    }
+}
+
+/// A write's transaction, begun.
+pub(crate) struct Opened {
+    pub(crate) tx: TxConn,
+    /// What its first statement said, for the caller to handle on `tx`.
+    pub(crate) read: Result<(), PoolError>,
+    /// Set when it has the tenant's gate for itself. To be kept until `tx`
+    /// has ended.
+    pub(crate) alone: Option<Held>,
+}
+
+impl Opened {
+    fn beside(tx: TxConn, read: Result<(), PoolError>) -> Opened {
+        Opened {
+            tx,
+            read,
+            alone: None,
+        }
+    }
+}
+
+/// A tenant's gate, had alone, and this process's place in front of it.
+pub(crate) struct Held {
+    /// The server process of the transaction that has it.
+    backend: String,
+    key: String,
+    _place: WriteTurn,
+}
+
+impl Held {
+    /// End the statement the transaction is in. Without this a write that is
+    /// over its time holds up its tenant until that statement ends, up to the
+    /// statement timeout. The gate is looked at in the same statement, and
+    /// nobody else of this process can have it before `self` is dropped, so
+    /// this cannot reach another write on the same connection.
+    pub(crate) async fn end_statement(&self, pool: &Pool) -> Result<(), PoolError> {
+        let (ns, key) = self.key.split_once(", ").unwrap_or_default();
+        pool.rows(&format!(
+            "SELECT pg_cancel_backend(pid) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND mode = 'ExclusiveLock' \
+             AND objsubid = 2 AND classid::bigint = {ns} \
+             AND objid::bigint = ({key}::bigint & 4294967295) AND pid = {}",
+            self.backend
+        ))
+        .await
+        .map(drop)
+    }
+}
+
 async fn begin(pool: &Pool) -> Result<TxConn, PoolError> {
     pool.begin_for(crate::OpClass::MultiStatementGroup).await
 }
 
-/// Begin, and see whether the gate is free. `None` when it is not, with
+/// Begin, and see whether the gate is free: the transaction, its server
+/// process, and what the statement said. `None` when it is not free, with
 /// nothing held.
 async fn look(
     pool: &Pool,
     take: &str,
-) -> Result<Option<(TxConn, Result<(), PoolError>)>, PoolError> {
+) -> Result<Option<(TxConn, String, Result<(), PoolError>)>, PoolError> {
     let tx = begin(pool).await?;
     let took = tx
         .rows(&format!(
-            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; SELECT {take}"
+            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; SELECT {take}, pg_backend_pid()"
         ))
         .await;
+    let cell = |rows: &[Vec<Option<String>>], n: usize| {
+        rows.first().and_then(|r| r.get(n)).cloned().flatten()
+    };
     match took {
-        Ok(rows) if rows.first().and_then(|r| r.first()) == Some(&Some("t".into())) => {
-            Ok(Some((tx, Ok(()))))
+        Ok(rows) if cell(&rows, 0).as_deref() == Some("t") => {
+            let backend = cell(&rows, 1).unwrap_or_default();
+            Ok(Some((tx, backend, Ok(()))))
         }
         Ok(_) => tx.rollback().await.map(|()| None),
-        Err(e) => Ok(Some((tx, Err(e)))),
+        Err(e) => Ok(Some((tx, String::new(), Err(e)))),
     }
 }
 

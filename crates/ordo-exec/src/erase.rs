@@ -87,7 +87,7 @@ use crate::cadence::LogPolicy;
 use crate::commandlog::PgStore;
 use crate::commandlog::{space_lock_key, APPEND_LOCK_NS};
 use crate::prune::{Consumer, ConsumerKind};
-use crate::{sql_lit, OpClass, Pool, PoolError};
+use crate::{sql_lit, Pool, PoolError};
 
 /// The space-scoped platform tables an erasure deliberately leaves alone.
 ///
@@ -699,23 +699,26 @@ async fn delete_rows(
         .map(|i| format!("(SELECT count(*) FROM d{i})"))
         .collect();
 
-    // `MultiStatementGroup`: SERIALIZABLE, because the one statement
-    // below is a whole space's disappearance and must not interleave with a
-    // write that read the space a moment earlier.
-    let tx = pool.begin_for(OpClass::MultiStatementGroup).await?;
-    tx.rows(&format!(
-        "SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
-        space_lock_key(&ordo_commandlog::SpaceId(space.0.clone()))
-    ))
-    .await?;
-    let rows = tx
-        .rows(&format!(
-            "WITH {} SELECT {}",
-            ctes.join(", "),
-            counts.join(", ")
-        ))
-        .await?;
-    tx.commit().await?;
+    // SERIALIZABLE, because the one statement below is a whole space's
+    // disappearance and must not interleave with a write that read the space
+    // a moment earlier. So it goes through the space's gate alone
+    // (`turn::open`): the writes in flight have ended, and none begins. It
+    // took the append lock and then rows, the other way round than a write
+    // does, and could be in a deadlock with one. Tried again when it loses to
+    // what does not go through the gate.
+    let delete = format!("WITH {} SELECT {}", ctes.join(", "), counts.join(", "));
+    let attempts = pool.write_attempts();
+    let mut attempt = 1;
+    let rows = loop {
+        match delete_once(pool, space, &delete).await {
+            Err(e) if e.is_retryable() && attempt < attempts => {
+                pool.lost_race(&space.0, attempt, attempts).await;
+                attempt += 1;
+            }
+            Err(e) if e.is_retryable() => return Err(PoolError::exhausted(attempts, Some(e))),
+            done => break done?,
+        }
+    };
 
     let row = rows.first().cloned().unwrap_or_default();
     Ok(tables
@@ -730,6 +733,26 @@ async fn delete_rows(
             (table, n)
         })
         .collect())
+}
+
+async fn delete_once(
+    pool: &Pool,
+    space: &SpaceId,
+    delete: &str,
+) -> Result<Vec<Vec<Option<String>>>, PoolError> {
+    let space = ordo_commandlog::SpaceId(space.0.clone());
+    let gate = crate::turn::open(pool, crate::turn::Alone::InTenant, Some(&space)).await?;
+    gate.read?;
+    // Beside undo, prune and import, which take this and not the gate.
+    gate.tx
+        .rows(&format!(
+            "SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
+            space_lock_key(&space)
+        ))
+        .await?;
+    let rows = gate.tx.rows(delete).await?;
+    gate.tx.commit().await?;
+    Ok(rows)
 }
 
 async fn chain_len(pool: &Pool, space: &SpaceId) -> Result<u64, PoolError> {

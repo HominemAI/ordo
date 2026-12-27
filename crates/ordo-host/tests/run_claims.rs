@@ -1291,6 +1291,33 @@ async fn a_run_that_loses_every_race_is_put_back_uncounted() {
     assert!(dead(&pool).await.is_empty());
 }
 
+/// A run that loses every try while its replica stops is due at once, for
+/// another replica, however often it lost before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_loses_its_round_during_the_shutdown_is_due_at_once() {
+    const DB: &str = "ordo_claims_raced_stop";
+    let pool = database(DB).await;
+    enqueue(&pool, "r").await;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let act: Act = Arc::new(move |_, _| {
+        let nth = tries.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if nth == 2 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            let last = Box::new(PoolError::Serialization("for the test".into()));
+            Err(busy(PoolError::RetryExhausted { attempts: 6, last }))
+        })
+    });
+    let a = Replica::start(DB, With::new(act, LEASE)).await;
+    a.has_begun(3).await;
+    a.stop(Duration::from_secs(5)).await;
+    let due = "SELECT count(*) FROM \"$triggerruns\" WHERE NOT \"claimed\" \
+               AND \"attempts\" = \"spared\" \
+               AND \"next_attempt\" <= extract(epoch from now())::bigint";
+    assert_eq!(pool.rows(due).await.unwrap()[0][0].as_deref(), Some("1"));
+}
+
 /// One tenant's database is away for 10 s, twice as long as 5 attempts a
 /// second apart last. Its runs have not begun, so none is given up on. They
 /// all run once it is back, and another tenant's never waited.
@@ -1390,8 +1417,8 @@ async fn the_runner_goes_on_by_itself_after_the_database_was_away() {
     );
 }
 
-/// A database that answers and refuses every claim is no outage: waiting does
-/// not mend it. The metric and the health answer say so from the first one,
+/// A database that has no such column is no outage: waiting does not mend
+/// it. The metric and the health answer say so from the first one,
 /// and the runner is quarantined as any worker that only fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_the_database_refuses_each_time_shows_and_quarantines_the_runner() {
@@ -1423,6 +1450,56 @@ async fn a_claim_the_database_refuses_each_time_shows_and_quarantines_the_runner
     })
     .await;
     pool.rows(&rename("gone", "claim_attempt")).await.unwrap();
+}
+
+/// The database answers and is read-only for 30 s, as after a failover. That
+/// passes: it shows, far more than 3 claims fail, nothing is quarantined, and
+/// the runner goes on by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_runner_goes_on_by_itself_after_the_database_was_read_only() {
+    const DB: &str = "ordo_claims_read_only";
+    let pool = database(DB).await;
+    let admin = Pool::connect(pg_cfg("postgres")).await.unwrap();
+    let timing = Timing {
+        quarantine_after: 3,
+        ..Default::default()
+    };
+    let with = With {
+        timing,
+        ..With::new(finishes(), LEASE)
+    };
+    let a = Replica::start(DB, with).await;
+    enqueue(&pool, "before").await;
+    drains(&pool, SOON).await;
+    let read_only = |yes: &str| {
+        format!(
+            "ALTER DATABASE {DB} SET default_transaction_read_only = {yes}; \
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{DB}'"
+        )
+    };
+    let runner = || a.sup.health()["triggers.runner"].clone();
+    admin.rows(&read_only("on")).await.unwrap();
+    until(SOON, "it shows", || async {
+        runner()["claims_failing"].as_u64() > Some(1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(
+        runner()["claims_failing"].as_u64() > Some(5),
+        "{}",
+        runner()
+    );
+    admin.rows(&read_only("off")).await.unwrap();
+    until(SOON, "it can be reached", || async {
+        pool.rows("SELECT 1").await.is_ok()
+    })
+    .await;
+    enqueue(&pool, "after").await;
+    drains(&pool, SOON).await;
+    let health = a.sup.health();
+    for w in ["triggers.runner", "triggers.renew"] {
+        assert_eq!(health[w]["quarantined"], false, "{w}: {health}");
+    }
 }
 
 /// A run stops its replica each time while others are running beside it, so

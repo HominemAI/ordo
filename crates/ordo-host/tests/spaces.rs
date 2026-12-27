@@ -109,6 +109,9 @@ entity docs (key: doc) {
   access read   owner == $caller
   access write  owner == $caller
 }
+
+op retitle($doc: id, $title: text) =
+  set docs(id == $doc) { title: $title }
 ";
 
 struct Harness {
@@ -139,6 +142,15 @@ async fn harness_with(
     db: &str,
     route: impl FnOnce(&Pool) -> Option<Arc<dyn PoolResolver>>,
 ) -> Harness {
+    harness_on(db, None, route).await
+}
+
+/// [`harness_with`], on a pool of this size and with these limits.
+async fn harness_on(
+    db: &str,
+    own: Option<(usize, ordo_exec::PoolLimits)>,
+    route: impl FnOnce(&Pool) -> Option<Arc<dyn PoolResolver>>,
+) -> Harness {
     let src = format!("{FIXTURE}\n{DOCS_SCHEMA}");
     let f = Arc::new(Fixture::from_source(&src, SEED).expect("the fixture plus docs compiles"));
     let pg = Pg::named(db);
@@ -146,12 +158,20 @@ async fn harness_with(
 
     // `Pool::connect` runs `ensure_platform_tables`, which is what creates
     // `$blobref`/`$blobtomb`.
-    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+    let mut cfg = ordo_exec::PoolConfig {
         db: db.to_string(),
         ..ordo_exec::PoolConfig::from_env()
-    })
-    .await
-    .expect("pool");
+    };
+    let limits = match own {
+        Some((size, limits)) => {
+            cfg.size = size;
+            limits
+        }
+        None => ordo_exec::PoolLimits::from_env(),
+    };
+    let pool = ordo_exec::Pool::connect_with(cfg, limits)
+        .await
+        .expect("pool");
 
     let deployment = Deployment::pinned(
         "host-spaces-test",
@@ -1874,4 +1894,217 @@ async fn a_dial_error_is_never_returned_to_the_caller() {
     }
 
     let _ = admin.exec(&format!("DROP DATABASE IF EXISTS {TARGET_DB} WITH (FORCE)"));
+}
+
+// ── writes of one tenant that meet, through the door ─────────────────────
+
+/// [`harness_on`] with 1 document in `HERE`, whose title everyone changes.
+async fn one_doc(db: &str, limits: ordo_exec::PoolLimits) -> Arc<Harness> {
+    let h = harness_on(db, Some((8, limits)), |_| None).await;
+    insert_doc(&h.pool, HERE, "doc_1", OWNER).await;
+    Arc::new(h)
+}
+
+/// A new title, as a page sends it. The status, `Retry-After`, the body.
+async fn retitle(h: &Harness, title: &str) -> (u16, Option<String>, Value) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/op/retitle")
+        .header("authorization", format!("Bearer {}", token(OWNER)))
+        .header("x-ordo-space", HERE)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"doc": "doc_1", "title": title}).to_string(),
+        ))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let after = resp.headers().get("retry-after");
+    let after = after.map(|v| v.to_str().unwrap().to_string());
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+    let body = serde_json::from_slice(&bytes.unwrap()).unwrap_or(Value::Null);
+    (status, after, body)
+}
+
+/// A run on its last try, alone in the tenant, whose body sleeps for each of
+/// `naps`, in seconds.
+fn a_run_alone(
+    h: &Arc<Harness>,
+    naps: Vec<f64>,
+) -> tokio::task::JoinHandle<Result<(), ordo_exec::ExecFail>> {
+    let h = h.clone();
+    tokio::spawn(async move {
+        let bound = h.spaces.resolve(HERE).await.expect("resolves");
+        bound
+            .view
+            .exec
+            .platform_write_served(bound.log.clone(), None, None, move |db, _| {
+                for s in &naps {
+                    db.rows(&format!("SELECT pg_sleep({s})"))?;
+                }
+                Ok(Value::Null)
+            })
+            .await
+            .map(drop)
+    })
+}
+
+fn only_try() -> ordo_exec::PoolLimits {
+    ordo_exec::PoolLimits {
+        write_retries: 0,
+        ..Default::default()
+    }
+}
+
+/// A page that waited for as long as it may behind a run is told to send the
+/// same request again, in the answer every client acts on. It was a 500.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_waits_too_long_behind_a_run_is_told_to_try_again() {
+    let limits = ordo_exec::PoolLimits {
+        statement_timeout: Some(std::time::Duration::from_secs(1)),
+        ..only_try()
+    };
+    let h = one_doc("ordo_host_spaces_gate_long", limits).await;
+    assert_eq!(retitle(&h, "before").await.0, 200);
+    let run = a_run_alone(&h, vec![0.5; 6]);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (status, after, body) = retitle(&h, "beside").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    assert!(after.is_some(), "no Retry-After: {body}");
+    run.await.unwrap().expect("the run commits");
+    let (status, _, body) = retitle(&h, "after").await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A run holds up its tenant for `ORDO_WRITE_ALONE_MAX_SECS` at most, also in
+/// the middle of a statement. It then gives way as one that lost a race, and
+/// says which setting that was. The page behind it is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_gives_the_tenant_back_at_its_limit() {
+    let limits = ordo_exec::PoolLimits {
+        write_alone_max: std::time::Duration::from_secs(1),
+        ..only_try()
+    };
+    let h = one_doc("ordo_host_spaces_gate_most", limits).await;
+    assert_eq!(retitle(&h, "before").await.0, 200);
+    let run = a_run_alone(&h, vec![15.0]);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let sent = std::time::Instant::now();
+    let (status, _, body) = retitle(&h, "beside").await;
+    let took = sent.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    let why = run.await.unwrap().expect_err("it gave way");
+    let lost = matches!(
+        &why,
+        ordo_exec::ExecFail::Pool(ordo_exec::PoolError::RetryExhausted { .. })
+    );
+    assert!(lost, "{why}");
+    let said = why.to_string();
+    assert!(said.contains("ORDO_WRITE_ALONE_MAX_SECS"), "{said}");
+}
+
+/// 60 people change the same row at once, 5 times over. Everyone's change
+/// lands and none is refused. Those that want the others held up stand in
+/// front of the tenant's gate 1 at a time: 2 there keep each other out.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_writers_of_one_row_are_all_written() {
+    let h = one_doc("ordo_host_spaces_gate_many", Default::default()).await;
+    assert_eq!(retitle(&h, "before").await.0, 200);
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (looker, until) = (h.pool.clone(), over.clone());
+    let at_the_gate = tokio::spawn(async move {
+        let waiting = format!(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+             AND classid::bigint = {} AND mode = 'ExclusiveLock' \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            ordo_exec::turn::GATE_LOCK_NS
+        );
+        let (mut most, mut looks) = (0, 0);
+        while !until.load(std::sync::atomic::Ordering::SeqCst) {
+            // A look that gets no connection in time says nothing.
+            if let Ok(rows) = looker.rows(&waiting).await {
+                most = most.max(rows[0][0].as_deref().unwrap().parse::<u32>().unwrap());
+                looks += 1;
+            }
+        }
+        (most, looks)
+    });
+    let (mut refused, mut took) = (Vec::new(), Vec::new());
+    for round in 0..5 {
+        let sent: Vec<_> = (0..60)
+            .map(|n| {
+                let h = h.clone();
+                tokio::spawn(async move {
+                    let sent = std::time::Instant::now();
+                    let (status, _, body) = retitle(&h, &format!("{round} {n}")).await;
+                    (status, body, sent.elapsed())
+                })
+            })
+            .collect();
+        for s in sent {
+            let (status, body, t) = s.await.unwrap();
+            took.push(t);
+            if status != 200 {
+                refused.push(format!("{status} {}", body["error"]["code"]));
+            }
+        }
+    }
+    over.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (most, looks) = at_the_gate.await.unwrap();
+    took.sort();
+    let (half, last) = (took[took.len() / 2], took[took.len() - 1]);
+    println!(
+        "MEASURED 60 writers: {} refused, p50 {half:?} longest {last:?}, {most} at the gate in {looks} looks",
+        refused.len()
+    );
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(most <= 1, "{most} stood at the gate at once");
+}
+
+/// A tenant is erased while a run of its own is on its last try, with a row
+/// changed and still to be logged. The erasure waits for the run and takes
+/// everything, the run's writes too. It took the append lock first and then
+/// the rows, so the two were in a deadlock and 1 of them failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_beside_a_run_s_last_try_waits_for_it_and_takes_all() {
+    let h = one_doc("ordo_host_spaces_gate_erase", only_try()).await;
+    insert_doc(&h.pool, TWIN, "doc_t", TWIN_OWNER).await;
+    let bound = h.spaces.resolve(TWIN).await.expect("resolves");
+    let f = bound.view.fixture.clone();
+    let run = tokio::spawn(async move {
+        let call = r#"retitle($doc: "doc_t", $title: "by the run")"#;
+        bound
+            .view
+            .exec
+            .platform_write_served(bound.log.clone(), None, None, move |db, log| {
+                let wrote = f.run_write_on(db, log, call, Some(TWIN_OWNER))?;
+                db.rows("SELECT pg_sleep(1.5)")?;
+                Ok(wrote)
+            })
+            .await
+            .map(drop)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let schema = h.spaces.resolve(HERE).await.expect("resolves");
+    let erased = ordo_exec::erase::erase_space(
+        &h.pool,
+        &SpaceId(TWIN.into()),
+        &schema.view.exec.schema,
+        h.keys.as_ref(),
+        &ordo_exec::cadence::LogPolicy::DEFAULT,
+        NOW,
+        TWIN,
+        None,
+    )
+    .await;
+    let run = run.await.unwrap();
+    assert!(run.is_ok(), "{:?}", run.err());
+    assert!(erased.is_ok(), "{:?}", erased.err());
+    for (table, column) in [("docs", "$space"), ("$commandlog", "space")] {
+        let left = format!("SELECT count(*) FROM \"{table}\" WHERE \"{column}\" = '{TWIN}'");
+        let left = h.pool.rows(&left).await.unwrap();
+        assert_eq!(left[0][0].as_deref(), Some("0"), "{table}");
+    }
 }

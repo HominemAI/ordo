@@ -39,12 +39,13 @@ has, and add 6 reserved words in total.
 | Entity header paren | `(key: proj)` | `(prev: old)` |
 | Op flag: between the params and `=` | `unbounded unguarded reproducible` | `public` |
 | Reserved parameter | `$caller` | `$tenant` |
-| Top-level block | `domain`, `entity`, `op` | `settings { }`, `external … { }`, `apikey … { }` |
+| Top-level block | `domain`, `entity`, `op` | `settings { }`, `external … { }`. `apikey … { }` is proposed for withdrawal (§4, 2026-12-27) |
 
 ### One form for every layered value
 
-Settings, API key quotas and live pacing share one line shape, used inside
-`settings { }` and inside `apikey { }`:
+Settings and live pacing share one line shape, used inside `settings { }`.
+Until 2026-12-27 this said API key quotas used it inside `apikey { }`; a
+key's quota is now a runtime row (§4):
 
 ```
 <name> = <value>  [tenant [bounds]]  [person [bounds]]
@@ -191,8 +192,8 @@ The condition is on `published`, which must itself be `public`
   and does not mention `public`.
 - **With settings (§7)**: the cache and the rate limit of the public path
   are settings (`public.cacheLife`, `public.readRate`), not syntax.
-- **With API keys (§4)**: a key may list a public op; that is harmless and
-  lets a customer's metering see it.
+- **With API keys (§4)**: a `grant` block a key is issued under may list a
+  public op; that is harmless (2026-12-27).
 - **With grants from tenants** (`public-data` ask 7): a tenant's listing
   reaches the public face as a feed copy into the deployment's space, then
   a public op over the copied entity. No syntax; the feed is the mechanism.
@@ -472,111 +473,116 @@ boolean` becomes `rhs: 'caller' | 'tenant' | { root, path } | null`. The
 - **With settings (§7)**: a developer who wants a tenant to opt in to a
   feed from the deployment's space exposes a setting, and the guard tests
   it through `subscriptions`-style data the setting op writes.
-- **With API keys (§4)**: a key issued by a tenant binds `$tenant` to that
-  tenant, so a narrowed deployment entity answers a customer's key the way
-  it answers the tenant's people.
+- **With API keys (§4)**: a key calls as itself, as a grantee deployment
+  does. In a tenant that let it in, `$tenant` is that tenant (2026-12-27).
 
 ---
 
-## 4 · API keys for an app's customers
+## 4 · API keys: no new syntax (rewritten 2026-12-27)
 
-**What it is.** A key the app's customer holds, naming the ops it may call,
-with a quota, default unlimited. Ruled 2026-10-03 (`public-data` asks 13,
-21). An API key is a capability token (glossary): an op allowlist, a pinned
-scope hash, a mandatory expiry.
+**What it is.** A key that a non-Ordo app holds to call this deployment's
+door. Ruled 2026-10-03 (`public-data` asks 13, 21). The runtime design is
+`design-public-path.md` §7, rewritten 2026-12-27 on the owner's direction:
+*"API Key should be an extension of a deployment grant, and should function
+as the deployment - similar to a peer."*
 
-**Declared in the program, or issued at runtime?** Both, split at the IaC
-boundary. The program declares a **key profile**: the ceiling of ops a key
-of that kind may name, and the quota default. Keys are **issued at
-runtime** against a profile, by a tenant owner for the tenant's customers,
-or by the deployment owner for the app's. A key names a subset of the
-profile's ops and never more. Grants stay out of files (DL §9); the app
-developer still decides what a key can ever reach.
-
-### Spelling
+**The `grant` block is the key's declaration.** It is built
+(`definition-language.md`, "`grant`"; `crates/ordo-peer/src/grantee_grants.rs`).
+The file says what a key may ever reach. A key is issued at runtime under
+it.
 
 ```
-apikey storefront {
-  ops   listProducts, getProduct, createOrder, orderStatus
-  quota.requests = 100000 per 1d   tenant <= 100000 per 1d   # omitted: unlimited
+grant billing as itself {
+  std.invoices.list
+  markPaid
 }
 ```
 
-- `ops` lists registered ops. Platform ops (`std.*`) are refused.
-- Every other line is a setting in the shared form (§7), from the `quota`
-  section of the settings catalogue: `quota.requests`, `quota.rowsReturned`.
-  A rate is `<int> per <duration>`; `per` is contextual, legal only after
-  an int in a setting value. No quota line means unlimited, the ruled
-  default.
-- `tenant` lets the issuing tenant set a lower quota per key at issue time.
+- A key is issued only under a grant marked `as itself`.
+- The op lines, patterns and `!` lines mean what they mean for a grantee
+  deployment. A pattern, `*` included, never opens a platform op.
+- A deployment owner who wants a key to reach every op of the program
+  writes `*` in the block. That is the opt-in to the wide reach.
+- **The file never names a key**, its holder, a tenant or a person. Those
+  are runtime data (owner, 2026-11-30).
+- A quota is not written in the block. The block holds op lines only. A
+  key's quota is a row set at runtime, default unlimited (ruled, ask 21).
 
-Runtime:
+Runtime, in `design-public-path.md` §7:
 
 ```
-std.space.issueKey($profile: text, $label: text, $expires: datetime, $ops: list of text?, $quota: …?)
-std.space.revokeKey($key: id)
-std.space.keys
-std.deployment.issueKey(…)         # the deployment owner, for customers that are not tenants
+std.deployment.issueKey($grant: text, $name: text, $label: text, $expires: datetime?)
+std.deployment.keys
+std.deployment.rotateKey($key: id)
+std.deployment.revokeKey($key: id)
+std.space.setGrantee($grantee: text, $from: text, $on: bool)    # exists: a tenant lets a key in
 ```
-
-`issueKey` mints a seat: a members row with `principal` `key_<id>`, role
-null, `displayName` = `$label`, in the issuing tenant. `$caller` binds to
-that seat, `$tenant` to the tenant, so guards and `$caller` conditions work
-unchanged. The key's manifest hash is pinned per op as every capability
-token's is; an op whose manifest expands kills the key until re-issue.
 
 ### CDK
 
-```ts
-const storefront = apikey('storefront', {
-  ops: [listProducts, getProduct, createOrder, orderStatus],
-  quota: { requests: rate(100000, dur(1, 'd')).tenant({ max: rate(100000, dur(1, 'd')) }) },
-});
-```
+Nothing to add (AGENTS.md rule 13). The form exists in
+`clients/ordo-cdk/src/core/build.ts`:
 
-`apikey()` is a new declaration in `core/build.ts`; `ApikeyNode { kind:
-'apikey'; name; ops: string[]; settings: SettingLineNode[] }` joins
-`Declaration`. `rate()` is a new value constructor in `core/value.ts`.
+```ts
+const billing = grant('billing', [listInvoices, markPaid], { asItself: true });
+```
 
 ### Compiler checks
 
-| Class | Refused | Message |
-|---|---|---|
-| `apikey_platform_op` | a `std.*` op in `ops` | a key never calls a platform op. |
-| `apikey_unknown_op` | a name that is not a registered op | `orderStatus` is not an op in this program. |
-| `apikey_step_up_op` | an op that requires step-up | `exportAll` requires presence, which a key cannot give. |
-| `unknown_setting` | a line that is not a `quota.*` setting | `quota.calls` is not a setting; did you mean `quota.requests`? |
-| `apikey_empty` | no `ops` line | a profile names at least one op. |
+None new. The `grant` block's own checks apply (`grant_block`,
+`grant_matches_nothing`, `grant_pattern_invalid`,
+`grant_line_changes_nothing`). At issue time the door refuses a grant that
+is not in the serving version or is not marked `as itself`, by name.
 
-At issue time the door refuses `$ops` outside the profile
-(`key_beyond_profile`) and a quota above the profile's `tenant` bound
-(`setting_out_of_bounds`).
+### What was here before, and why it went
 
-### Alternatives considered
+The 2026-10-04 text proposed a top-level `apikey <name> { ops …; quota.* }`
+block, an `apikey()` CDK declaration, `rate()` for its quota line, 5
+compile classes (`apikey_platform_op`, `apikey_unknown_op`,
+`apikey_step_up_op`, `apikey_empty`, `unknown_setting`) and
+`std.space.issueKey` making a members row `key_<id>` with pinned manifest
+hashes. None of it is built. It is proposed for withdrawal because:
 
-- **No profile: issue any ops at runtime.** Rejected: the app developer
-  would have no say in what a key can reach, and quotas would have no home
-  in the program (18ac wants every setting in the program).
-- **The allowlist itself in the program** (`apikey acme { ops … }` per
-  customer). Rejected: that is a grant in a file.
-- **A `principal` of kind `apiKey`.** The `principal` block is `[lean]` and
-  names one outsider at a time (`cameraHub`). A profile is a template for
-  many; the shape differs.
-- **`client` block.** A client is an OIDC relying party. A key holder never
-  signs in.
+- the `grant` block, built since, already lists the ops an outside caller
+  may reach, with patterns and a plan that shows every change;
+- a key is now a caller under a deployment grant, with no members row, no
+  capability pins and no kind of its own;
+- a second block would say the same thing twice (AGENTS.md rule 11).
+
+The ruling that stands: keys are issued at runtime against a declaration in
+the program (`syntax-additions` ask 8, *"correct"*). The declaration is the
+`grant` block. Whether the word `apikey` is withdrawn is the owner's.
+
+### Open decisions
+
+The full list, with the runtime ones, is in `design-public-path.md` §7.
+The 2 that touch the language:
+
+1. Should the `grant <name> as itself` block be the only declaration a key
+   needs, withdrawing the `apikey` block ruled on 2026-10-04
+   (`syntax-additions` ask 8)?
+   **Recommend: yes, withdraw `apikey`.** The grant block already names
+   the ops a key may ever reach, so a second block would say the same
+   thing twice.
+2. Should a tenant's owner be able to issue keys for the tenant's own
+   space (ruled yes on 2026-10-04, `syntax-additions` ask 9), as the same
+   key type under the deployment's grant, built after the deployment
+   owner's keys?
+   **Recommend: yes, as increment K7.** Letting a deployment's key in is
+   built and covers the first use case, and the tenant's own key is then 1
+   column and 4 thin ops on the same store.
 
 ### Interactions
 
-- **With settings (§7)**: quotas are settings. `tenant` on the quota line
-  is the same word with the same meaning. The individual act (one key's
-  quota) is the `$quota` argument of `issueKey`, checked against the
-  tenant's effective value.
-- **With `$tenant` (§3)**: a key issued by tenant T answers deployment
-  entities narrowed by T's facts.
-- **With `public` (§1)**: a key may list public ops; metering then sees them.
-- **With external entities (§8)**: an op over an external entity may be
-  listed; the customer reads the other system's table through Ordo's door,
-  which is the ruled direction (§7 of that plan).
+- **With settings (§7)**: a key's quota is a runtime row, not a settings
+  line in the file. The key numbers (default life, rotation overlap, keys
+  per grant) are deployment settings.
+- **With `$tenant` (§3)**: a key calls as itself and has no members row. In
+  a tenant that let it in, `$tenant` is that tenant.
+- **With `public` (§1)**: a grant may list a public op; the call is then
+  counted in the space it runs in.
+- **With external entities (§8)**: a grant may list an op over an external
+  entity.
 
 ---
 
@@ -973,8 +979,8 @@ or reset them to the program's value.
 
 ### Interactions
 
-- **With API keys (§4)**: quota lines inside `apikey` are settings lines;
-  the catalogue's `quota` section defines them.
+- **With API keys (§4)**: none in the file since 2026-12-27. A key's quota
+  is a runtime row.
 - **With live pacing (§9)**: `live.refetchPace` is a settings line.
 - **With `public` (§1, §2)**: the public path's cache life and write rate
   are settings.
@@ -1056,7 +1062,8 @@ The classes and messages are in `plan-external-entities.md` §2:
 - **With orphans (§6)**: never orphaned or dropped by Ordo; stops being
   served when undeclared.
 - **With settings (§7)**: `external.checkEvery`.
-- **With API keys (§4)**: a key may list an op over an external entity.
+- **With API keys (§4)**: a `grant` block may list an op over an external
+  entity, and a key under it then calls that op.
 
 ---
 
@@ -1123,7 +1130,7 @@ rule, and the one to build first.
 | Deployment entity | `deployment` | entity line | `cross_space_join`, `deployment_ref_from_tenant` | `.deployment()` |
 | Caller's tenant | `$tenant` | reserved parameter | `tenant_in_public`, G15 extension | `p.tenant`, `g.TENANT` |
 | Caller-side guard atoms | `$caller.<path>`, `$tenant.<path>` | guard walk (G1a) | `invalid_guard_walk`, `guard_on_sealed` | `g.callerIs`, `g.tenantIs`, `g.tenantField` |
-| API key profile | `apikey name { ops …; quota.* }` | top-level block | `apikey_platform_op`, `apikey_unknown_op`, `apikey_step_up_op` | `apikey(name, { ops, quota })` |
+| API key declaration (2026-12-27) | none new: the built `grant name as itself { ops }` block | top-level block | the `grant` block's own (`grant_block`, `grant_matches_nothing`) | `grant(name, lines, { asItself: true })`, exists |
 | Rename, entity | `(prev: old)` | entity header paren | `prev_still_declared`, plan `prev_unresolved` | `{ prev: 'old' }` |
 | Rename, field | `prev(old)`, `prev(entity.old)` | field tail | `prev_self`, `prev_duplicate`, plan `prev_type` | `.prev('old')` |
 | Orphan | omission | the plan reports | plan `orphan_name_reused` | none |
@@ -1141,7 +1148,7 @@ parameter:
 
 | Kind | Words |
 |---|---|
-| Reserved (head a clause or a declaration) | `public`, `deployment`, `prev`, `settings`, `external`, `apikey` |
+| Reserved (head a clause or a declaration) | `public`, `deployment`, `prev`, `settings`, `external`. `apikey` is proposed for withdrawal (§4, 2026-12-27), which makes 5 |
 | Contextual (one position each, never reserved) | `from` (after an external entity's name), `per` (after an int in a setting value); `tenant` and `person` (after a setting value) are also contextual |
 | Token | `<-` |
 | Reserved parameter | `$tenant` |

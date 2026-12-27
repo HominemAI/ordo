@@ -708,7 +708,8 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
         Some(stores) => workers.push(Arc::new(BlobGc {
             spaces: rt.spaces.clone(),
             stores: stores.clone(),
-            policy: rt.checkpoint_policy,
+            // The undo horizon setting is pruning's alone.
+            policy: ordo_exec::cadence::LogPolicy::DEFAULT,
             period: BlobGc::period_from_env(),
             stream: Some(rt.access.recorder.clone()),
         })),

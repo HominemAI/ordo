@@ -4,7 +4,7 @@ import { resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { state, stack, rows, refused, sameRefusal } from '../support.js';
+import { state, stack, rows, refused, sameRefusal, deleteTenant, served } from '../support.js';
 
 test('a tenant exports real data and imports a staged bundle without duplicating it on retry', async ({ ownerPage, request }) => {
   const saved = await ownerPage.evaluate(() => JSON.parse(sessionStorage.getItem('lumen.studio')!));
@@ -21,6 +21,7 @@ test('a tenant exports real data and imports a staged bundle without duplicating
       tenants.push(result[0].space);
     }
     const [source, destination] = tenants;
+    for (const tenant of tenants) await served(request, scoped(tenant));
     const title = `Portable ${randomUUID()}`;
     const created = await rows(await request.post(`${stack().door}/op/createCampaign`, {
       headers: scoped(source), data: { title, brief: 'Portable brief', tags: ['export'], budget: '42.75', due: '2027-02-03',
@@ -160,7 +161,7 @@ test('a tenant exports real data and imports a staged bundle without duplicating
     expect(twice.note).toContain('no record of a bundle');
   } finally {
     for (const tenant of tenants.reverse()) {
-      await rows(await request.delete(`${stack().door}/op/std.space.delete`, { headers: scoped(tenant), params: { confirm: tenant } }));
+      await deleteTenant(request, stack().door, scoped(tenant), tenant);
     }
   }
 });

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused } from '../support.js';
+import { stack, state, rows, refused, deleteTenant, served } from '../support.js';
 
 // The second origin is an actual HTTP page, not a mocked Ordo response.
 test('the browser permits an allowed origin and blocks private calls from an unlisted origin', async ({ ownerPage, context }) => {
@@ -111,6 +111,7 @@ test('tenant origin changes grant and remove actual browser access on both repli
     headers: { ...admin, 'Idempotency-Key': randomUUID() }, data: { name: `Embedded ${randomUUID()}`, owner: principal },
   })))[0].space as string;
   const scoped = { ...admin, 'X-Ordo-Space': tenant };
+  await served(request, scoped);
   const server = createServer((_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end('<!doctype html><title>Tenant embed</title>'); });
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   const address = server.address();
@@ -148,6 +149,6 @@ test('tenant origin changes grant and remove actual browser access on both repli
   } finally {
     await page.close();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-    await rows(await request.delete(`${stack().door}/op/std.space.delete`, { headers: scoped, params: { confirm: tenant } }));
+    await deleteTenant(request, stack().door, scoped, tenant);
   }
 });

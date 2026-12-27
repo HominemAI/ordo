@@ -543,7 +543,12 @@ async fn assemble_program(
         stores,
         triggers,
         routines,
-        checkpoint_policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+        checkpoint_policy: ordo_exec::cadence::LogPolicy::for_pruning().map_err(|e| {
+            BootRefusal::Invalid {
+                var: e.name,
+                detail: e.detail,
+            }
+        })?,
         checkpoint_signer: signer_for_workers,
         replica,
         usage_flush,

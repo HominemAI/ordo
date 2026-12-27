@@ -1,6 +1,6 @@
 {
- "date": "2026-12-26",
- "text": "2026-12-26. 2 pull requests are green and wait on your go: PR 234 (notes e2e fix, [[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]]); PR 236 follows 233. The Firefox passkey try is back: Playwright's API is a stand-in, not Firefox's passkey code, 2 asks on [[firefox-in-every-browser-test]]. 2 more asks: [[a-routine-run-claimed-by-a]] and [[backend-functions-started-by-a-schedule]] (draft PR 235, its remaining parts building).",
+ "date": "2026-12-27",
+ "text": "2026-12-26. Waiting on your go to merge: PR 234 ([[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]]). 3 plans are written with asks: [[command-log-compatibility]] (3), [[opentelemetry-logging-and-observability]] (4), [[a-routine-run-claimed-by-a]] (2, design chosen, pull request 1 building). [[firefox-in-every-browser-test]]: 3 suites pass in both browsers; Firefox's own passkey could not be reached, 1 ask. Draft PR 235 is green ([[backend-functions-started-by-a-schedule]]), its CDK part waits on PR 233.",
  "tiles": [
   [
    "4,060",
@@ -63,20 +63,24 @@
    "why": "PR 233 waits on your go"
   },
   {
-   "id": "firefox-in-every-browser-test",
-   "why": "2 asks: the stand-in, and Firefox's own passkey"
+   "id": "a-routine-run-claimed-by-a",
+   "why": "2 asks; pull request 1 building"
   },
   {
-   "id": "a-routine-run-claimed-by-a",
-   "why": "1 ask: fix before triggers merge"
+   "id": "command-log-compatibility",
+   "why": "3 asks"
+  },
+  {
+   "id": "opentelemetry-logging-and-observability",
+   "why": "4 asks"
+  },
+  {
+   "id": "firefox-in-every-browser-test",
+   "why": "1 ask"
   },
   {
    "id": "backend-functions-started-by-a-schedule",
-   "why": "1 ask: runs side by side"
-  },
-  {
-   "id": "function-code-store-deadlock",
-   "why": "seen once, not fixed"
+   "why": "PR 235 green, CDK part owed"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

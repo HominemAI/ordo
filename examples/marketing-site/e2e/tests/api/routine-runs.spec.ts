@@ -139,16 +139,17 @@ async function healthy(site: Site) {
 }
 
 /**
- * Keep a run of this tenant inside its write. A trigger of the test's own
- * makes an update of `pageEdits` wait for a lock the test holds. The waiting
- * run also keeps later writes of the same tenant waiting, so a test that goes
- * on writing does it in another tenant. A statement waits at most 30 s, so
- * release well before that.
+ * Make every update of `table` in this tenant wait for a lock the test holds,
+ * with a trigger of the test's own. On `pageEdits` it keeps a run inside its
+ * write. That run also keeps later writes of the same tenant waiting, so a
+ * test that goes on writing does it in another tenant. On `$logconsumers` it
+ * keeps a drain from moving its listener's cursor. A statement waits at most
+ * 30 s, so release well before that.
  */
-async function holdRuns(site: Site) {
+async function holdUpdates(site: Site, table: 'pageEdits' | '$logconsumers') {
   await sql(`CREATE FUNCTION e2e_hold() RETURNS trigger LANGUAGE plpgsql AS
     'BEGIN PERFORM pg_advisory_xact_lock_shared(${HOLD}); RETURN NEW; END'`, site.space, site.s);
-  await sql('CREATE TRIGGER e2e_hold BEFORE UPDATE ON "pageEdits" FOR EACH ROW EXECUTE FUNCTION e2e_hold()', site.space, site.s);
+  await sql(`CREATE TRIGGER e2e_hold BEFORE UPDATE ON "${table}" FOR EACH ROW EXECUTE FUNCTION e2e_hold()`, site.space, site.s);
   const { pg, psql } = site.s;
   const holder = spawn(psql, ['-X', '-q', '-h', pg.host, '-p', pg.port, '-U', pg.user, '-d', site.space], {
     stdio: ['pipe', 'ignore', 'inherit'],
@@ -156,21 +157,39 @@ async function holdRuns(site: Site) {
   });
   const exited = new Promise<void>(resolve => holder.once('exit', () => resolve()));
   holder.stdin.write(`SELECT pg_advisory_lock(${HOLD});\n`);
-  const locks = (granted: boolean) => `FROM pg_locks WHERE locktype = 'advisory' AND (classid, objid) = (${HOLD}) AND ${granted ? '' : 'NOT '}granted
-    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
-  await expect.poll(async () => (await sql(`SELECT pid ${locks(true)}`, site.space, site.s)).length).toBe(1);
+  await expect.poll(async () => (await sql(
+    `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND (classid, objid) = (${HOLD}) AND granted
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+    site.space, site.s)).length).toBe(1);
   return {
-    /** The database sessions that wait on the lock. */
-    waiting: async () => (await sql(`SELECT pid ${locks(false)}`, site.space, site.s)).map(row => row[0]!),
+    /**
+     * The sessions of this tenant's database that wait: on the held lock, or
+     * on a row behind the one that does.
+     */
+    waiting: async () => (await sql(
+      `SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+      site.space, site.s)).map(row => row[0]!),
     release: async () => { holder.stdin.end(); await exited; },
   };
 }
 
+/** The host processes: stack.sh writes the bootstrap host, then replica A, then B. */
+async function hosts(): Promise<[number, number, number]> {
+  const pids = (await readFile(`${isolated}/host-pids`, 'utf8')).trim().split('\n').map(Number);
+  expect(pids).toHaveLength(3);
+  return pids as [number, number, number];
+}
+
 // Before the fix (`open_window`, table `$triggerdrains`), 2 replicas that read
 // the same cursor could each batch the same change and start a run for it.
-// Drain and batch ticks of 20 ms make both replicas visit the tenant at the
-// start of the same second, again and again. Still a race, so this test is
-// probabilistic: with the fix taken out it may pass.
+//
+// First the case as it happens: 200 edits with both replicas draining, their
+// ticks at 20 ms so both visit the tenant at the start of the same second.
+// That is a race. With the fix taken out it failed 1 time in 5.
+//
+// Then the same case made certain. The cursor is kept from moving, so replica A
+// batches a first window and waits, with B paused. Once that window has run, B
+// reads the same cursor. With the fix taken out B runs A's changes again.
 test('one change starts one run while 2 replicas drain together', async ({ request }, info) => {
   test.setTimeout(300_000);
   await withSite(request, info, { ORDO_WORKER_TRIGGERS_DRAIN_TICK_MS: '20', ORDO_WORKER_TRIGGERS_BATCH_TICK_MS: '20' }, async site => {
@@ -180,6 +199,32 @@ test('one change starts one run while 2 replicas drain together', async ({ reque
     // A change through each door after the burst, then several more ticks:
     // a late second run of an earlier change would have shown by then.
     for (const door of site.doors) ids.push(...await edits(site, 1, [door]));
+    await drained(site);
+    await ticks(site, 5);
+    await drained(site);
+    expect(await stamps(site)).toEqual(once(ids));
+
+    const [, , b] = await hosts();
+    let paused = false;
+    let hold: Awaited<ReturnType<typeof holdUpdates>> | undefined;
+    try {
+      hold = await holdUpdates(site, '$logconsumers');
+      process.kill(b, 'SIGSTOP');
+      paused = true;
+      const later = await edits(site, 20, [site.s.door]);
+      ids.push(...later);
+      await expect.poll(async () => (await hold!.waiting()).length, { message: 'replica A has batched and waits to move the cursor' }).toBe(1);
+      await expect.poll(async () => ({ ran: later.length > await unstamped(site), queued: (await queued(site)).length }))
+        .toEqual({ ran: true, queued: 0 });
+      process.kill(b, 'SIGCONT');
+      paused = false;
+      await expect.poll(async () => (await hold!.waiting()).length, { message: 'replica B read the same cursor, and waits to move it' }).toBe(2);
+      await expect.poll(async () => ({ unstamped: await unstamped(site), queued: (await queued(site)).length }))
+        .toEqual({ unstamped: 0, queued: 0 });
+    } finally {
+      if (paused) process.kill(b, 'SIGCONT');
+      await hold?.release();
+    }
     await drained(site);
     await ticks(site, 5);
     await drained(site);
@@ -204,13 +249,13 @@ test('changes batched in the same second each get their run', async ({ request }
   test.setTimeout(300_000);
   await withSite(request, info, { ORDO_WORKER_TRIGGERS_DRAIN_TICK_MS: '700', ORDO_WORKER_TRIGGERS_BATCH_TICK_MS: '20' }, async site => {
     const blockers = [await tenant(site), await tenant(site)];
-    const holds: Awaited<ReturnType<typeof holdRuns>>[] = [];
+    const holds: Awaited<ReturnType<typeof holdUpdates>>[] = [];
     const ids: string[] = [];
     const held: [Site, string][] = [];
     let shared = 0;
     try {
       for (const blocker of blockers) {
-        const hold = await holdRuns(blocker);
+        const hold = await holdUpdates(blocker, 'pageEdits');
         holds.push(hold);
         held.push([blocker, (await edits(blocker, 1))[0]!]);
         await expect.poll(async () => (await hold.waiting()).length, { message: 'a runner is held' }).toBe(1);
@@ -240,16 +285,13 @@ test('changes batched in the same second each get their run', async ({ request }
 test('a run held by a replica that is killed is finished by the other, once', async ({ request }, info) => {
   test.setTimeout(300_000);
   await withSite(request, info, { ORDO_TRIGGERS_LEASE_SECS: '15' }, async site => {
-    // stack.sh writes the bootstrap host, then replica A, then replica B.
-    const hosts = (await readFile(`${isolated}/host-pids`, 'utf8')).trim().split('\n').map(Number);
-    expect(hosts).toHaveLength(3);
-    const [first, a, b] = hosts as [number, number, number];
+    const [first, a, b] = await hosts();
     let restarted: ReturnType<typeof spawn> | undefined;
     let ended: Promise<void> | undefined;
     let paused = false;
-    let hold: Awaited<ReturnType<typeof holdRuns>> | undefined;
+    let hold: Awaited<ReturnType<typeof holdUpdates>> | undefined;
     try {
-      hold = await holdRuns(site);
+      hold = await holdUpdates(site, 'pageEdits');
       process.kill(b, 'SIGSTOP');
       paused = true;
       const ids = await edits(site, 1, [site.s.door]);

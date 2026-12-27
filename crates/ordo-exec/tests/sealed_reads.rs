@@ -57,6 +57,9 @@ impl Counting {
 }
 
 impl KeyProvider for Counting {
+    fn name(&self) -> &'static str {
+        "Counting"
+    }
     fn release(
         &self,
         space: &ordo_crypto::SpaceId,

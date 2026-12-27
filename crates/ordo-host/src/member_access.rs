@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use ordo_api::{AccessChecker, AccessDecision};
+use ordo_api::{
+    AccessChecker, AccessDecision, CallerKind, DoorRefusal, EmailGate, PeerRefused, TokenGate,
+};
 use ordo_conformance::{Fixture, Pg};
 
 #[cfg(doc)]
@@ -33,14 +35,23 @@ impl MemberAccess {
     }
 }
 
+/// The person a `member:<id>` token names, when it has that form.
+fn member_id(token: &str) -> Option<&str> {
+    token
+        .strip_prefix("member:")
+        .filter(|id| id.starts_with("mem_") && !id.contains('\''))
+}
+
+/// `check` and `token_known` decide. The conformance tier has no
+/// delegations, share grants, peers, anonymous door, tenants being set up,
+/// step-up, address table or security stream, so each gate about one of
+/// those has nothing to refuse and says so here.
+#[async_trait::async_trait]
 impl AccessChecker for MemberAccess {
     fn check(&self, token: &str, space: &str, _op: &str) -> AccessDecision {
-        let Some(id) = token.strip_prefix("member:") else {
+        let Some(id) = member_id(token) else {
             return AccessDecision::Deny;
         };
-        if !id.starts_with("mem_") || id.contains('\'') {
-            return AccessDecision::Deny;
-        }
         // **The space the request named**, not the one this fixture was
         // built in. This used to compare the space against a constant and
         // deny everything else, which was a single-space host refusing
@@ -63,6 +74,70 @@ impl AccessChecker for MemberAccess {
             AccessDecision::allow(id)
         } else {
             AccessDecision::Deny
+        }
+    }
+
+    /// The form is all this tier issues: a string that is not one holds no
+    /// live stream open.
+    fn token_known(&self, token: &str) -> bool {
+        member_id(token).is_some()
+    }
+
+    async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
+        TokenGate::Pass
+    }
+    fn anonymous_space(&self) -> Option<String> {
+        None
+    }
+    fn caller_kind(&self, _token: &str) -> CallerKind {
+        CallerKind::Person
+    }
+    fn not_ready(&self, _token: &str, _space: &str) -> Option<u64> {
+        None
+    }
+    fn behind(&self, _token: &str, _space: &str) -> bool {
+        false
+    }
+    fn presence_required(&self, _token: &str, _space: &str, _op: &str) -> bool {
+        false
+    }
+    fn versions_disagree(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
+        None
+    }
+    fn grant_killed(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
+        None
+    }
+    fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<PeerRefused> {
+        None
+    }
+    fn peer_chain(&self, _token: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn peer_from(&self, _token: &str) -> Option<String> {
+        None
+    }
+    async fn email_required(&self, _token: &str, _principal: &str, _op: &str) -> Option<EmailGate> {
+        None
+    }
+    fn record_refusal(
+        &self,
+        _token: Option<&str>,
+        _space: Option<&str>,
+        _op: &str,
+        _why: DoorRefusal,
+    ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::member_id;
+
+    #[test]
+    fn only_a_member_token_is_known() {
+        assert_eq!(member_id("member:mem_1"), Some("mem_1"));
+        for t in ["", "forged", "member:", "member:1", "member:mem_' OR 1"] {
+            assert_eq!(member_id(t), None, "{t}");
         }
     }
 }

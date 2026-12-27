@@ -880,6 +880,9 @@ mod own {
     struct RefusesNewSpaces(Arc<dyn ordo_crypto::KeyProvider>);
 
     impl ordo_crypto::KeyProvider for RefusesNewSpaces {
+        fn name(&self) -> &'static str {
+            "RefusesNewSpaces"
+        }
         fn create_space(&self, _s: &ordo_crypto::SpaceId) -> Result<(), ordo_crypto::KeyError> {
             Err(ordo_crypto::KeyError::NotLeased)
         }

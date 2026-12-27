@@ -1011,9 +1011,11 @@ async fn health_deep_is_access_controlled() {
         deep["key_provider"]["reachable"].as_bool().unwrap(),
         "{body}"
     );
-    assert!(
-        deep["key_provider"]["provider"].as_str().is_some(),
-        "deep health must name the KeyProvider — that is why it is gated"
+    // The provider that holds the keys, through the metering wrapper this
+    // deployment puts around it.
+    assert_eq!(
+        deep["key_provider"]["provider"], "TestProvider",
+        "deep health must name the KeyProvider — that is why it is gated: {body}"
     );
     // It publishes the load gate's coverage, so an operator reads it rather
     // than trusting it.

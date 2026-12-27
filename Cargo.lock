@@ -1326,6 +1326,7 @@ dependencies = [
  "axum",
  "base64",
  "futures",
+ "ordo-api",
  "ordo-env",
  "ordo-fault",
  "ordo-identity",
@@ -1852,9 +1853,6 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "getrandom 0.2.17",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ordo-api",
  "ordo-commandlog",
  "ordo-conformance",
@@ -1868,12 +1866,9 @@ dependencies = [
  "ordo-identity",
  "ordo-mail",
  "ordo-secevent",
- "rustls",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-rustls",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]

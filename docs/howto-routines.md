@@ -264,7 +264,7 @@ See `howto-pause.md` for what a pause is.
 - A server that stops renews nothing. Another server runs the run again within about that long. The attempt counts if the run had begun. A run that was still waiting for a connection has lost none.
 - A server that is shut down in order lets its runs go on for `ORDO_WORKER_SHUTDOWN_GRACE_SECS`, 10 s by default, and gives back the ones that did not end. That attempt does not count. A run still waiting for its turn does not begin any more, and is due at once on another server.
 - A server that cannot renew drops the run. The run commits nothing, and another server has it, or will.
-- A dropped run stops at its next statement. The statement it is in goes on until it ends, 30 s at most by default, and keeps the run's row locks until then. The other server's run can wait on them.
+- A dropped run stops at its next statement. The statement it is in goes on until it ends, 30 s at most by default, and keeps the run's row locks until then. The other server's run can wait on them. A run that holds up its tenant's other writes at that moment has its statement cancelled, and lets go at once.
 - Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over. One of them commits. The other writes nothing and the run is finished.
 - A run that stops its server every time is dead-lettered after `ORDO_TRIGGERS_MAX_ATTEMPTS`, 5 by default, with the reason "the replica running attempt 5 stopped; no attempt is left". Runs that had begun beside it on that server lose that attempt too.
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.

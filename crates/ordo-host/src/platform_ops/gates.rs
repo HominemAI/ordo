@@ -104,6 +104,9 @@ pub fn owner_only(name: &str) -> bool {
         // G14. Which consoles may sign in as the deployment owner is the
         // owner's, and the ops answer only in the deployment's own space.
         || crate::console_keys::OPS.contains(&name)
+        // API keys. Who may call the deployment as itself is the deployment
+        // owner's, and the ops answer only in the deployment's own space.
+        || crate::grant_keys::OPS.contains(&name)
         // Backend functions. The app secrets are the deployment owner's, and
         // the ops answer only in the deployment's own space.
         || crate::secrets::OPS.contains(&name)

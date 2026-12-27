@@ -389,6 +389,8 @@ pub static NUMBERS: &[Number] = &[
     ordo_signin::registrations::TTL,
     ordo_peer::peer_reads::MAX_ROWS,
     ordo_peer::peer_reads::BATCH_KEYS,
+    ordo_peer::grant_keys::DEFAULT_DAYS,
+    ordo_peer::grant_keys::MAX_PER_GRANT,
 ];
 
 /// The declaration of `name`, when it has one.

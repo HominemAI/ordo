@@ -77,6 +77,9 @@ impl OpExecutor for PlatformExecutor {
                 .inner
                 .execute_sized(op, space, bound, refine, page, lease, page_rows);
         }
+        if let Err(e) = crate::grant_keys::refuse_replay(&op.name, lease.is_some()) {
+            return Box::pin(async move { Err(e) });
+        }
         Box::pin(async move {
             // `$caller` is router-inserted from the access decision — a
             // reserved key no op parameter can shadow (R-G13). Its absence

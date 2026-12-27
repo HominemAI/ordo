@@ -299,6 +299,20 @@ pub(super) async fn platform_ops_for(
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
     ops = ops.with_space_grantees(Arc::new(grantees));
+    // API keys under a grant (`design-public-path.md` §7, K1).
+    let keys = crate::grant_keys::GrantKeys::new(
+        w.pool.clone(),
+        crate::grant_keys::KeySettings::in_force(),
+    )
+    .with_stream(w.access.recorder.clone());
+    keys.ensure_table()
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    ops = ops.with_grant_keys(Arc::new(crate::grant_keys::GrantKeyOps {
+        keys,
+        home: w.home.0.clone(),
+        now: ctx.now.clone(),
+    }));
     Ok(Arc::new(ops))
 }
 

@@ -4174,7 +4174,7 @@ impl Fixture {
             return Ok(None);
         };
         let blob_digests = self.blob_digests(db, e, &row)?;
-        let mut sink = ConformanceSealSink { fixture: self, log };
+        let mut sink = StagedSealSink { fixture: self, log };
         ordo_schema::image::image_of_row(e, &row, &blob_digests, &mut sink)
             .map(Some)
             .map_err(|err| WriteFail::from(err.to_string()))
@@ -4801,12 +4801,12 @@ impl Fixture {
 /// rather than written immediately (`Fixture::seal_image_ref`'s own doc
 /// explains why staging rather than writing is what makes a payload free
 /// to discard when the write that would have owned it never commits).
-struct ConformanceSealSink<'a> {
+struct StagedSealSink<'a> {
     fixture: &'a Fixture,
     log: &'a mut WriteLog,
 }
 
-impl ordo_schema::image::SealSink for ConformanceSealSink<'_> {
+impl ordo_schema::image::SealSink for StagedSealSink<'_> {
     fn seal_ref(
         &mut self,
         entity: &str,

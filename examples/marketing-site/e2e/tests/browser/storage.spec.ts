@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused } from '../support.js';
+import { stack, state, rows, refused, deleteTenant } from '../support.js';
 const exec = promisify(execFile);
 
 test('file custody changes preserve old files and an S3 outage refuses until the store recovers', async ({ ownerPage, request }) => {
@@ -98,6 +98,6 @@ test('file custody changes preserve old files and an S3 outage refuses until the
     for (const file of [local, remote, returned]) expect(await (await read(stack().door, file)).text()).toBe(file.body);
   } finally {
     if (stopped) await exec('docker', ['start', 'ordo-marketing-s3'], { timeout: 20_000 });
-    await rows(await request.delete(`${stack().door}/op/std.space.delete`, { headers, params: { confirm: tenant } }));
+    await deleteTenant(request, stack().door, headers, tenant);
   }
 });

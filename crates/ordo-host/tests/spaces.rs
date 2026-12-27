@@ -2108,3 +2108,72 @@ async fn an_erasure_beside_a_run_s_last_try_waits_for_it_and_takes_all() {
         assert_eq!(left[0][0].as_deref(), Some("0"), "{table}");
     }
 }
+
+/// 2 replicas each have a run that wants the tenant for itself, and 1 slow
+/// ordinary write is in the way of both. They stand in the gate's queue for
+/// 250 ms at a time, each while the other rests, so pages had no moment to get
+/// in until the slow write ended. The replicas are 2 pools here whose lines
+/// are apart, because each names the server in its own way.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_get_in_while_runs_of_2_replicas_wait_behind_a_slow_write() {
+    let h = one_doc("ordo_host_spaces_gate_stands", only_try()).await;
+    assert_eq!(retitle(&h, "before").await.0, 200);
+    let cfg = h.pool.config();
+    let host = match cfg.host.as_str() {
+        dir if dir.starts_with('/') => format!("{dir}/"),
+        "localhost" => "127.0.0.1".to_string(),
+        _ => "localhost".to_string(),
+    };
+    let other = ordo_exec::Pool::connect_with(ordo_exec::PoolConfig { host, ..cfg }, only_try())
+        .await
+        .expect("the other replica's pool");
+
+    let slow = h.pool.begin().await.unwrap();
+    slow.rows(&format!(
+        "SELECT pg_advisory_xact_lock_shared({}, {})",
+        ordo_exec::turn::GATE_LOCK_NS,
+        ordo_exec::commandlog::space_lock_key(&ordo_commandlog::SpaceId(HERE.into()))
+    ))
+    .await
+    .unwrap();
+    let mut runs = Vec::new();
+    for pool in [h.pool.clone(), other] {
+        let bound = h.spaces.resolve(HERE).await.expect("resolves");
+        let exec = &bound.view.exec;
+        let exec = ordo_exec::Executor {
+            pool,
+            schema: exec.schema.clone(),
+            registry: exec.registry.clone(),
+            keys: exec.keys.clone(),
+            space: exec.space.clone(),
+        };
+        let log = bound.log.clone();
+        runs.push(tokio::spawn(async move {
+            exec.platform_write_served(log, None, None, |_, _| Ok(Value::Null))
+                .await
+                .map(drop)
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let over = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (mut longest, mut n) = (std::time::Duration::ZERO, 0);
+    while std::time::Instant::now() < over {
+        let sent = std::time::Instant::now();
+        let title = format!("beside {n}");
+        let page = retitle(&h, &title);
+        let page = tokio::time::timeout(std::time::Duration::from_secs(8), page).await;
+        let (status, _, body) = page.expect("shut out");
+        assert_eq!(status, 200, "{body}");
+        longest = longest.max(sent.elapsed());
+        n += 1;
+    }
+    println!("MEASURED stands: {n} pages, the longest waited {longest:?}");
+    slow.rollback().await.unwrap();
+    for run in runs {
+        run.await.unwrap().expect("the run commits");
+    }
+    assert!(
+        longest < std::time::Duration::from_millis(1500),
+        "{longest:?}"
+    );
+}

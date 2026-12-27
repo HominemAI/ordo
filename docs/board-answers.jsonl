@@ -2204,3 +2204,4 @@
 {"seq": 2207, "item": "api-keys-a-key-under-a", "ask": 7, "at": "2026-12-27", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 2208, "item": "api-keys-a-key-under-a", "ask": 8, "at": "2026-12-27", "status": "decided", "text": "On by default, can be toggled off - document it. But first see how we'v'e handled things like this previously - we've come accross the reauth decisions a few times. Lets see how in agreement everything is under different circumstances.", "source": "record", "read": true}
 {"seq": 2209, "item": "remove-old-console-key-sign-in", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "console key stays.", "source": "record", "read": true}
+{"seq": 2210, "item": "api-keys-a-key-under-a", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "okay lets proceed with our planned verstion of the API key. which is extending the peer system as I understand?", "source": "record", "read": true}

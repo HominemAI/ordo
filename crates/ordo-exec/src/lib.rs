@@ -175,12 +175,12 @@ impl std::error::Error for ExecFail {
 /// A pool error as a store fault: its class, its words for the owner's
 /// log, and the error itself kept as the cause.
 pub fn store_fault(e: PoolError) -> ordo_fault::StoreFault {
-    ordo_fault::StoreFault::caused_by(e.class(), e.to_string(), e)
+    e.into_fault()
 }
 
 /// [`store_fault`], with what was being done leading its words.
 pub fn store_fault_in(context: &str, e: PoolError) -> ordo_fault::StoreFault {
-    ordo_fault::StoreFault::caused_by(e.class(), format!("{context}: {e}"), e)
+    e.into_fault().within(context)
 }
 
 /// The pool error a store fault was made from ([`pool_cause`]), owned. A

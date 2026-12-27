@@ -287,8 +287,8 @@ impl TenantListOps {
             ));
         }
         let unreadable = |e: PoolError| {
-            ExecError::of_fault(
-                e.class(),
+            ExecError::of_store(
+                &e,
                 ErrorCode::SpaceUnavailable,
                 format!(
                     "the tenant registry could not be read ({e}). Nothing was read, which is \

@@ -243,6 +243,59 @@ async fn a_debounced_batch_is_one_run_and_redelivery_is_a_no_op() {
     );
 }
 
+/// 2 changes read in the same second, the first one's batch already fired:
+/// each is a run of its own, with its own rows. The second used to take the
+/// first one's run key. While the first run was queued the second was
+/// dropped, and its change never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_batches_opened_in_one_second_are_two_runs() {
+    let pool = pool("ordo_trig_same_second").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for (case, finish_first) in [("queued", false), ("finished", true)] {
+        let l = Listener {
+            routine: case.into(),
+            ..listener("market.tasks.written", "")
+        };
+        let head = store.try_len(&space()).await.unwrap() as u64;
+        triggers::register_listener(&pool, &space(), &l, head, 100)
+            .await
+            .unwrap();
+        let replica = replica();
+        let mut ran = Vec::new();
+        for n in 1..=2 {
+            let row = format!("{case}_{n}");
+            let g = group(
+                "tasks",
+                &[(&row, CommandKind::Converge)],
+                Actor::User("mem_1".into()),
+                &format!("cg_{row}"),
+            );
+            store.try_append(&g).await.unwrap();
+            let read = triggers::drain_listener(&pool, &store, &space(), &l, 256, 100)
+                .await
+                .unwrap();
+            assert_eq!(read, 1);
+            let tx = pool.begin().await.unwrap();
+            triggers::fire_due(&tx, std::slice::from_ref(&l), 100)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            if finish_first || n == 2 {
+                for (run, lease) in triggers::claim_runs(&replica, &pool, 10).await.unwrap() {
+                    let landed = lease.settle(&pool, &Settle::Finish).await.unwrap();
+                    assert_eq!(landed, Settled::Done);
+                    ran.push(run);
+                }
+            }
+        }
+        let mut ids: Vec<_> = ran.iter().flat_map(|r| r.ids.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, [format!("{case}_1"), format!("{case}_2")], "{case}");
+        assert_eq!(ran.len(), 2, "{case}");
+        assert_ne!(ran[0].run_key, ran[1].run_key, "{case}");
+    }
+}
+
 /// §7: "`coalesce` caps pending runs at one".
 ///
 /// And the half that matters more: a coalesced batch that cannot fire is

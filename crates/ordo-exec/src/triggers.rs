@@ -266,10 +266,13 @@ pub struct Batch {
 /// publishes work and effect in the same instant. There is no outbox and no
 /// delivery bookkeeping because there is no window for one to cover.
 ///
-/// The batch id is derived from `(space, listener, first_at)` of the batch
-/// it opened — deterministic, so a retried transaction that re-opens the
-/// same batch produces the same run key and §7's "redelivery is a no-op"
-/// holds through a retry as well as through a redelivery.
+/// **The batch id is unique**: `b-<listener>-<opened at>-<uuid>`, drawn as
+/// the batch opens and kept while it is open. The time alone is not enough.
+/// 2 batches opened in the same second had one id and so one run key, and
+/// [`fire_due`] dropped the second while the first run was queued. It is not
+/// derived from the first event either: a replayed window can open with the
+/// same event and carry newer ones. A transaction that is retried rolled its
+/// batch back, so nothing needs the id to come out the same.
 pub async fn accumulate(
     tx: &TxConn,
     listener: &Listener,
@@ -277,11 +280,11 @@ pub async fn accumulate(
     now: u64,
 ) -> Result<(), PoolError> {
     let key = listener.key();
-    let batch = format!("b-{}-{}", key, now);
+    let batch = format!("b-{key}-{now}-");
     tx.rows(&format!(
         "INSERT INTO \"$triggerbatches\" \
            (\"space\", \"listener\", \"batch\", \"first_at\", \"last_at\", \"ids\", \"events\") \
-         VALUES ({space}, {lk}, {b}, {now}, {now}, {ids}, {evs}) \
+         VALUES ({space}, {lk}, {b} || gen_random_uuid(), {now}, {now}, {ids}, {evs}) \
          ON CONFLICT (\"space\", \"listener\") DO UPDATE SET \
            \"last_at\" = {now}, \
            \"ids\" = CASE WHEN position({id_probe} in \"$triggerbatches\".\"ids\") > 0 \

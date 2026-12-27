@@ -2146,6 +2146,8 @@
 {"seq": 2148, "item": "a-routine-run-claimed-by-a", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2149, "item": "a-routine-run-claimed-by-a", "ask": 2, "at": "2026-12-27T08:42:42Z", "status": "open", "text": "yes, make the number a setting, and document it.", "source": "page", "read": true}
 {"seq": 2150, "item": "a-routine-run-claimed-by-a", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "yes, make the number a setting, and document it.", "source": "record", "read": true}
-{"seq": 2151, "item": "solid-audit-9-findings-3-of", "ask": 1, "at": "2026-12-27T09:41:40Z", "status": "open", "text": "Yes", "source": "page", "read": false}
-{"seq": 2152, "item": "solid-audit-9-findings-3-of", "ask": 2, "at": "2026-12-27T09:42:09Z", "status": "open", "text": "Start all 3 of these asks as on PR", "source": "page", "read": false}
-{"seq": 2153, "item": "solid-audit-9-findings-3-of", "ask": 3, "at": "2026-12-27T09:42:26Z", "status": "open", "text": "Plan it now after PRs finish.", "source": "page", "read": false}
+{"seq": 2151, "item": "solid-audit-9-findings-3-of", "ask": 1, "at": "2026-12-27T09:41:40Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2152, "item": "solid-audit-9-findings-3-of", "ask": 2, "at": "2026-12-27T09:42:09Z", "status": "open", "text": "Start all 3 of these asks as on PR", "source": "page", "read": true}
+{"seq": 2153, "item": "solid-audit-9-findings-3-of", "ask": 3, "at": "2026-12-27T09:42:26Z", "status": "open", "text": "Plan it now after PRs finish.", "source": "page", "read": true}
+{"seq": 2154, "item": "solid-audit-9-findings-3-of", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2155, "item": "solid-audit-9-findings-3-of", "ask": 3, "at": "2026-12-27", "status": "decided", "text": "Plan it now after PRs finish.", "source": "record", "read": true}

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused, deleteTenant } from '../support.js';
+import { stack, state, rows, refused, deleteTenant, served } from '../support.js';
 
 // Owner authority comes from an actual WebAuthn ceremony, not a minted test token.
 // These requests use supported application operations against production hosts.
@@ -18,6 +18,7 @@ test('an owner creates a tenant, pauses it, preserves data and resumes both repl
   expect(tenant).not.toBe('system');
   const scoped = { ...headers, 'X-Ordo-Space': tenant };
   const doors = [stack().door, stack().doorB];
+  await served(request, scoped);
   const title = `Preserved ${randomUUID()}`;
   const campaign = (await rows(await request.post(`${doors[0]}/op/createCampaign`, {
     headers: scoped, data: { title, brief: 'Kept across pause', tags: [], budget: '12.34', due: null,
@@ -170,6 +171,7 @@ test('live quota changes warn, refuse, recover and preserve tenant isolation on 
   });
   const read = (door: string) => request.get(`${door}/op/campaignList`, { headers: scoped });
   try {
+    await served(request, scoped);
     const campaign = (await rows(await request.post(`${doors[0]}/op/createCampaign`, { headers: scoped, data: {
       title: 'Retained through quota refusal', brief: 'Acknowledged before the limit', tags: [], budget: '2.00', due: null,
       created: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),

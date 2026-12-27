@@ -16,6 +16,17 @@ export async function rows(response: APIResponse): Promise<Record<string, any>[]
   return (await response.json()).rows;
 }
 /**
+ * Wait until both replicas serve a tenant just made. The replica that made it
+ * serves it at once; the other learns of it in its own time and answers 403
+ * `access_denied` until then. `headers` are the owner's, naming the tenant.
+ */
+export async function served(request: APIRequestContext, headers: Record<string, string>) {
+  for (const door of [stack().door, stack().doorB]) {
+    await expect.poll(async () => (await request.get(`${door}/op/campaignList`, { headers })).status(),
+      { timeout: 30_000, message: `${door} serves tenant ${headers['X-Ordo-Space']}` }).toBe(200);
+  }
+}
+/**
  * Delete a tenant, at `door`. The site has a change routine, and a tenant is
  * not deleted while that routine's listener is behind the tenant's log
  * (`space_pinned`). After a write the listener catches up when the drain next

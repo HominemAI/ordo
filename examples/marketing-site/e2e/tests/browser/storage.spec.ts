@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused, deleteTenant } from '../support.js';
+import { stack, state, rows, refused, deleteTenant, served } from '../support.js';
 const exec = promisify(execFile);
 
 test('file custody changes preserve old files and an S3 outage refuses until the store recovers', async ({ ownerPage, request }) => {
@@ -22,6 +22,7 @@ test('file custody changes preserve old files and an S3 outage refuses until the
   const headers = { ...admin, 'X-Ordo-Space': tenant };
   let stopped = false;
   try {
+    await served(request, headers);
     const campaign = (await rows(await request.post(`${stack().door}/op/createCampaign`, { headers,
       data: { title: 'Storage migration', brief: 'Keep every acknowledged file', tags: [], budget: '1.00', due: null,
         created: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') },

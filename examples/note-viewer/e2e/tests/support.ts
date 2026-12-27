@@ -62,7 +62,7 @@ export function sqlAs(role: string, statement: string): string {
 export async function person(browser: Browser) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
-  const { count: passkeys } = await passkeyDevice(context);
+  const { count: passkeys } = await passkeyDevice(page);
   return { context, page, passkeys };
 }
 

@@ -45,13 +45,22 @@ function invite(label: string): string {
 async function person(browser: Browser) {
   const context = await browser.newContext();
   const page = await context.newPage();
-  const device = await passkeyDevice(context);
+  const device = await passkeyDevice(page);
   const problems: string[] = [];
   page.on('console', (m) => {
     if (/Content Security Policy|Refused to|TrustedHTML|Trusted Type/i.test(m.text())) problems.push(m.text());
   });
   page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
   return { context, page, problems, count: device.count, setAside: device.setAside };
+}
+
+/**
+ * Keep what reaches a loopback server, except the icon a browser asks for by
+ * itself: Firefox does so on a page served as text. `ordo login` answers only
+ * `/callback` and passes over the rest, so the tests count the same way.
+ */
+function note(got: string[], url = ''): void {
+  if (url !== '/favicon.ico') got.push(url);
 }
 
 /** Nothing scrolls sideways, at the current size and at phone width. */
@@ -231,7 +240,7 @@ test('the CLI is approved with a passkey, the code reaches the loopback port, an
 }) => {
   const got: string[] = [];
   const server = createServer((req, res) => {
-    got.push(req.url ?? '');
+    note(got, req.url);
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('ordo login: you can close this tab');
   });
@@ -365,9 +374,13 @@ test('a change that needs a fresh touch asks for one, then succeeds', async ({ b
 });
 
 test('the page follows a dark system theme', async ({ browser }) => {
-  const context = await browser.newContext({ colorScheme: 'dark' });
+  const context = await browser.newContext();
   const page = await context.newPage();
   await page.goto('/sign-in');
+  // Set after the page loads. Playwright's Firefox gives a context's
+  // colorScheme to the tab's first browsing context only, and the service's
+  // Cross-Origin-Opener-Policy replaces that one on the first load.
+  await page.emulateMedia({ colorScheme: 'dark' });
   const dark = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   await page.emulateMedia({ colorScheme: 'light' });
   const light = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
@@ -378,7 +391,7 @@ test('the page follows a dark system theme', async ({ browser }) => {
 test('open sign-up makes an account for one app and goes back to it', async ({ browser }) => {
   const got: string[] = [];
   const server = createServer((req, res) => {
-    got.push(req.url ?? '');
+    note(got, req.url);
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('the notes app');
   });

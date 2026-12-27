@@ -68,7 +68,7 @@ export interface PasskeyDevice {
 }
 
 export async function passkeyDevice(page: Page): Promise<PasskeyDevice> {
-  const device = await virtualDevice(page.context());
+  const device = await virtualDevice(page);
   return {
     lose: device.clear,
     count: device.count,

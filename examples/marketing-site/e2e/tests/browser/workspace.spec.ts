@@ -1,15 +1,15 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { test, expect, type Page, type CDPSession } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
+import { passkeyDevice } from '../../../../e2e-shared/passkeys.js';
 import { stack, state, owner, rows } from '../support.js';
-const devices = new WeakMap<Page, { cdp: CDPSession; authenticatorId: string }>();
+const devices = new WeakMap<Page, Awaited<ReturnType<typeof passkeyDevice>>>();
 // Keep counters from real assertions, including step-up. Reusing the original
 // credential snapshot would look like a cloned authenticator to the server.
 test.afterEach(async ({ page }) => {
   const device = devices.get(page);
   if (!device) return;
-  const { credentials } = await device.cdp.send('WebAuthn.getCredentials', { authenticatorId: device.authenticatorId });
-  writeFileSync(`${state}/browser-owner-credentials.json`, JSON.stringify(credentials), { mode: 0o600 });
+  writeFileSync(`${state}/browser-owner-credentials.json`, JSON.stringify(await device.list()), { mode: 0o600 });
 });
 function unzip(data: Buffer): Map<string, Buffer> {
   const entries = new Map<string, Buffer>();
@@ -27,22 +27,9 @@ function unzip(data: Buffer): Map<string, Buffer> {
   return entries;
 }
 async function signIn(page: Page) {
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
-    options: {
-      protocol: 'ctap2',
-      transport: 'internal',
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
-  for (const credential of JSON.parse(readFileSync(`${state}/browser-owner-credentials.json`, 'utf8'))) {
-    await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
-  }
-  devices.set(page, { cdp, authenticatorId });
+  const device = await passkeyDevice(page);
+  await device.add(JSON.parse(readFileSync(`${state}/browser-owner-credentials.json`, 'utf8')));
+  devices.set(page, device);
   await page.goto('/studio');
   await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
   await expect(page.getByRole('heading', { name: 'Enquiry inbox' })).toBeVisible();

@@ -1,8 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
 // The throwaway identity service (stack.sh) is Playwright's web server.
-// Chromium and Firefox, with the passkey device of
-// examples/e2e-shared/passkeys.ts. The flows share one deployment's people,
+// Chromium and Firefox. The passkey device is examples/e2e-shared/passkeys.ts:
+// Chromium's test authenticator, and a stand-in in Firefox. The flows share one deployment's people,
 // so they run in order in one worker.
 //
 // Run: `cargo build -p ordo-identity-service`, `npm install` here (the

@@ -424,6 +424,8 @@ Attestation and mail keep their suites and gain tests 2, 3 and 11 on their own t
 
 ## 12. Pull requests, in order
 
+> **Owner, 2026-12-26:** runs go in parallel beside requests and nothing is reserved for requests. Pull request 6 (the background gate and `ORDO_PG_BACKGROUND_RESERVE`) is dropped, and pull request 2 does not wait for it. Ordo promises no order between runs. See `docs/corpus-rulings.md`.
+
 Sizes are in agent sessions (AGENTS.md "Sizing work"). A CI round is about 12 minutes.
 
 | # | What | Size | Paces it |

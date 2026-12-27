@@ -154,6 +154,9 @@ struct Opener {
 }
 
 impl KeyProvider for Opener {
+    fn name(&self) -> &'static str {
+        "Opener"
+    }
     fn release(
         &self,
         space: &SpaceId,

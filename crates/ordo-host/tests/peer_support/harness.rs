@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
 use ordo_api::{router, ApiState, BoundParams, MemoryBus, MemoryReplayCache, OpExecutor, PageKey};
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, FIXTURE, SEED, RunOnPsql};
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::apply_op::DeploymentOps;

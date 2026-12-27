@@ -6,6 +6,7 @@
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`). Each
 //! test uses its own database.
 
+use ordo_conformance::RunOnPsql;
 use std::sync::{Arc, Mutex};
 
 use ordo_exec::{Pool, PoolConfig};

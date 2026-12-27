@@ -624,23 +624,14 @@ async fn a_pass_the_store_refused_entirely_records_deleted_zero() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The cadence is one setting with a shipped default: unset is an hour,
-/// a value is read, and zero falls back rather than disabling the sweep.
+/// The cadence is one setting with a shipped default: unset is an hour and
+/// a value is read. Zero refuses the boot (`settings_declared`).
 #[test]
 fn the_cadence_setting_is_read_with_its_default() {
     std::env::remove_var("ORDO_BLOB_GC_SECS");
-    assert_eq!(
-        BlobGc::period_from_env(),
-        Duration::from_secs(BlobGc::DEFAULT_SECS)
-    );
     assert_eq!(BlobGc::DEFAULT_SECS, 3600);
+    assert_eq!(BlobGc::period_from_env(), Duration::from_secs(3600));
     std::env::set_var("ORDO_BLOB_GC_SECS", "90");
     assert_eq!(BlobGc::period_from_env(), Duration::from_secs(90));
-    std::env::set_var("ORDO_BLOB_GC_SECS", "0");
-    assert_eq!(
-        BlobGc::period_from_env(),
-        Duration::from_secs(BlobGc::DEFAULT_SECS),
-        "zero is the default, never a sweep that spins or one that never runs"
-    );
     std::env::remove_var("ORDO_BLOB_GC_SECS");
 }

@@ -29,7 +29,7 @@
 //!    on a decomposed argument matches the composed row. Normalizing on
 //!    write alone would store one form and compare another, which fixes
 //!    nothing.
-//! 3. **Stored values at the write path** (`ordo-conformance`'s write
+//! 3. **Stored values at the write path** (`ordo-write`'s write
 //!    protocol), which is the boundary the spec's word "on write" names. It
 //!    is deliberately not redundant with (2): the conformance harness does
 //!    not go through `ordo-api` at all, so a guarantee that lived only at

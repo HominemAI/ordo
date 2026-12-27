@@ -1,0 +1,24 @@
+[package]
+name = "ordo-write"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[package.metadata.ordo]
+layer = "language"
+
+[dependencies]
+ordo-syntax = { path = "../ordo-syntax" }
+ordo-schema = { path = "../ordo-schema" }
+ordo-sema = { path = "../ordo-sema" }
+ordo-plan = { path = "../ordo-plan" }
+ordo-commandlog = { path = "../ordo-commandlog" }
+ordo-crypto = { path = "../ordo-crypto" }
+# `StoreFault`: a database failure under a write keeps its class and cause
+# (`write::WriteFail`, AGENTS.md rule 9).
+ordo-fault = { path = "../ordo-fault" }
+serde_json = "1"
+unicode-normalization = "0.1.25"
+
+[lints]
+workspace = true

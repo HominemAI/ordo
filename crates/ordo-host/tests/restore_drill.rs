@@ -56,7 +56,7 @@ use ordo_commandlog::{
     Actor, ChainHash, Command, CommandGroup, CommandId, CommandKind, CorrelationId, Ed25519Signer,
     Image, RestoreSource, SpaceId as LogSpace, Timestamp, Value,
 };
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::export::{export_space, ExportRequest, MemoryBundle, SealedMode};
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};

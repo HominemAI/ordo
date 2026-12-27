@@ -15,6 +15,7 @@
 //! - a routine's notice reaches a passkey person after they add an address
 //!   (against Postgres, `the_notice_reaches_a_passkey_person_at_the_added_address`).
 
+use ordo_conformance::RunOnPsql;
 use std::sync::Arc;
 
 use axum::body::Body;

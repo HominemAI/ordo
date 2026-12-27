@@ -54,7 +54,7 @@
 mod gc_support;
 
 use gc_support::{class_of, db, ANA, ANON, BRAM, DOV};
-use ordo_conformance::{Fixture, Pg, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog, FIXTURE, SEED};
 use serde_json::Value;
 
 /// One more level under the fixture's guarded cluster, plus the two ops

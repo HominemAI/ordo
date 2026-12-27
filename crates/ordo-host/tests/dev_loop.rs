@@ -23,7 +23,7 @@ use axum::http::Request;
 use tower::util::ServiceExt;
 
 use ordo_cli::dev::{compile_once, next_save, start_watch};
-use ordo_conformance::{fixture_space, Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{fixture_space, Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_host::deploy::{verify_embedded, Swapped};
 use ordo_host::runtime::{assemble_embedded, door, CustodyChoice, RuntimeConfig};
 

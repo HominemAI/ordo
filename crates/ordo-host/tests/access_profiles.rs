@@ -24,7 +24,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::access_template::AccessTemplate;
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::member_ops::{self, MemberOps};

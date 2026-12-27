@@ -36,7 +36,7 @@
 mod gc_support;
 
 use gc_support::{class_of, db};
-use ordo_conformance::{Fixture, Pg, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog, FIXTURE, SEED};
 use serde_json::{json, Value};
 
 /// The estate cluster of `syntax-examples.md` §6, transcribed with names

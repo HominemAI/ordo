@@ -6,25 +6,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::PoolError;
+use ordo_env::{Number, Unit};
 
 /// How long a walker waits for a free dial slot before its step for that
 /// tenant fails.
 pub const TENANT_DIAL_WAIT_MS_ENV: &str = "ORDO_PG_TENANT_DIAL_WAIT_MS";
 /// The default for [`TENANT_DIAL_WAIT_MS_ENV`]: 60 seconds.
-pub const TENANT_DIAL_WAIT_DEFAULT: Duration = Duration::from_millis(60_000);
+pub const TENANT_DIAL_WAIT_DEFAULT: Duration =
+    TENANT_DIAL_WAIT.duration(TENANT_DIAL_WAIT.default());
 /// The most [`TENANT_DIAL_WAIT_MS_ENV`] accepts: one hour.
 pub const TENANT_DIAL_WAIT_MAX_MS: u64 = 3_600_000;
 
-/// The setting, clamped to its range. `ordo_host::runtime` refuses an
-/// out-of-range value at boot naming the range and default; a library
-/// caller gets the nearest allowed one.
+/// [`TENANT_DIAL_WAIT_MS_ENV`], declared.
+pub const TENANT_DIAL_WAIT: Number = Number::new(TENANT_DIAL_WAIT_MS_ENV, Unit::Millis, 60_000)
+    .at_least(1)
+    .at_most(TENANT_DIAL_WAIT_MAX_MS);
+
+/// [`TENANT_DIAL_WAIT_MS_ENV`], checked at boot.
 pub fn tenant_dial_wait() -> Duration {
-    std::env::var(TENANT_DIAL_WAIT_MS_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(TENANT_DIAL_WAIT_DEFAULT, |n| {
-            Duration::from_millis(n.clamp(1, TENANT_DIAL_WAIT_MAX_MS))
-        })
+    TENANT_DIAL_WAIT.checked_duration()
 }
 
 /// Take a permit of the dial gate, or give up after `wait`.
@@ -45,14 +45,16 @@ pub const TENANT_DIAL_CONCURRENCY_DEFAULT: usize = 8;
 /// The most [`TENANT_DIAL_CONCURRENCY_ENV`] accepts.
 pub const TENANT_DIAL_CONCURRENCY_MAX: usize = 64;
 
-/// The setting, clamped to its range. `ordo_host::runtime` refuses an
-/// out-of-range value at boot naming the range; a library caller gets the
-/// nearest allowed one.
+/// [`TENANT_DIAL_CONCURRENCY_ENV`], declared.
+pub const TENANT_DIAL_CONCURRENCY: Number = Number::new(
+    TENANT_DIAL_CONCURRENCY_ENV,
+    Unit::Count,
+    TENANT_DIAL_CONCURRENCY_DEFAULT as u64,
+)
+.at_least(1)
+.at_most(TENANT_DIAL_CONCURRENCY_MAX as u64);
+
+/// [`TENANT_DIAL_CONCURRENCY_ENV`], checked at boot.
 pub fn tenant_dial_concurrency() -> usize {
-    std::env::var(TENANT_DIAL_CONCURRENCY_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(TENANT_DIAL_CONCURRENCY_DEFAULT, |n| {
-            n.clamp(1, TENANT_DIAL_CONCURRENCY_MAX)
-        })
+    TENANT_DIAL_CONCURRENCY.checked() as usize
 }

@@ -107,7 +107,7 @@ let summary = live.exec.write_leased(live.fixture.clone(), …)
 ```
 
 and `write_leased` hands that fixture to the Stage-5 protocol, whose
-`impl` block is `impl Fixture` (`crates/ordo-conformance/src/write.rs:333`).
+`impl` block is `impl Fixture` (`crates/ordo-write/src/write.rs:333`).
 Every seal, every blind-index digest and every sealed-handle mint in it is
 `self.keys` — that is, `Fixture::keys` (`write.rs:1228`, `:1251`, `:1255`,
 `:1264`, `:2600`, `:2828`, `:2832`, `:3099`, `:3116`, `:3120`, `:3134`).
@@ -2035,7 +2035,7 @@ are written to count rather than to check presence.
 - **The production write path runs `impl Fixture` from `ordo-conformance`.**
   `Executor::write_attempt` calls `fixture.run_write_on(&db, …)`
   (`crates/ordo-exec/src/lib.rs:928`), and the Stage-5 protocol's `impl`
-  block is `impl Fixture` (`crates/ordo-conformance/src/write.rs:333`).
+  block is `impl Fixture` (`crates/ordo-write/src/write.rs:333`).
   `plan-ci-images.md` §1.6 recorded the dependency edge and classified it as
   *"weight rather than a hazard"* on the grounds that *"nothing on the serving
   path calls `Pg`."* That reading was about `Pg`, and it is true about `Pg`.

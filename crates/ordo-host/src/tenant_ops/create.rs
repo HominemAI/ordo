@@ -200,9 +200,9 @@ impl TenantCluster {
         let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
         TenantCluster {
             host: var("ORDO_PG_TENANT_HOST").unwrap_or_else(|| control.host.clone()),
-            port: var("ORDO_PG_TENANT_PORT")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(control.port),
+            port: crate::settings_declared::PG_TENANT_PORT
+                .checked_given()
+                .map_or(control.port, |p| p as u16),
             user: var("ORDO_PG_TENANT_USER").unwrap_or_else(|| control.user.clone()),
             credential: var("ORDO_PG_TENANT_CREDENTIAL")
                 .unwrap_or_else(|| ordo_exec::route::OWN_CREDENTIAL.to_string()),

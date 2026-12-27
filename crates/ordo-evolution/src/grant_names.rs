@@ -130,7 +130,7 @@ pub async fn load_map(
         return Ok(m);
     }
     let schema = |source: String| {
-        ordo_conformance::Fixture::from_source(&source, "")
+        ordo_write::Fixture::from_source(&source, "")
             .ok()
             .map(|f| f.schema)
     };
@@ -409,7 +409,7 @@ mod tests {
     use ordo_identity::EntityPin;
 
     fn schema(src: &str) -> ordo_schema::Schema {
-        ordo_conformance::Fixture::from_source(src, "")
+        ordo_write::Fixture::from_source(src, "")
             .expect("compiles")
             .schema
     }

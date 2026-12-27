@@ -61,7 +61,6 @@ use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
 };
-use ordo_conformance::Fixture;
 use ordo_exec::Pool;
 use ordo_identity::delegation::{DelegationRecord, DelegationRegistry, NewDelegation};
 use ordo_identity::grants::{GrantRegistry, NewGrant};
@@ -70,6 +69,7 @@ use ordo_identity::principal::{
 };
 use ordo_identity::{AccessEngine, TokenSpec};
 use ordo_secevent::{EventKind, Observation, Recorder, Relationship, Subject};
+use ordo_write::Fixture;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 

@@ -4,6 +4,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+use ordo_conformance::RunOnPsql;
 use std::sync::Arc;
 use std::time::Duration;
 

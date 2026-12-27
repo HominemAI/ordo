@@ -13,7 +13,8 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Pg, RunOnPsql};
+use ordo_write::Fixture;
 
 use crate::decompile;
 
@@ -46,7 +47,7 @@ pub struct App {
     pub market: Fixture,
     pub wide: Fixture,
     pub writes: Fixture,
-    pub log: std::sync::Mutex<ordo_conformance::WriteLog>,
+    pub log: std::sync::Mutex<ordo_write::WriteLog>,
     /// Which databases this instance reads and writes. Fields rather than
     /// constants so a test binary can take three of its own and not race
     /// the playground a developer has running beside it.
@@ -62,7 +63,7 @@ impl App {
             market: Fixture::load()?,
             wide: Fixture::load_wide()?,
             writes: Fixture::load()?,
-            log: std::sync::Mutex::new(ordo_conformance::WriteLog::new()),
+            log: std::sync::Mutex::new(ordo_write::WriteLog::new()),
             market_db: MARKET_DB.into(),
             wide_db: WIDE_DB.into(),
             write_db: WRITE_DB.into(),

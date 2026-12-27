@@ -17,7 +17,7 @@
 //! Real Postgres, this suite's own databases (`ordo_each_*`).
 
 use ordo_commandlog::Actor;
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use std::collections::BTreeMap;
 
 const SHAPES: &str = r#"domain lease @ 1.0.0
@@ -134,7 +134,7 @@ fn run(
     pg: &Pg,
     log: &mut WriteLog,
     name: &str,
-    rows: &ordo_conformance::routine::RoutineRows,
+    rows: &ordo_write::routine::RoutineRows,
     each_max: usize,
 ) -> serde_json::Value {
     let out = f

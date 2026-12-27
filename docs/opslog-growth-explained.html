@@ -286,7 +286,7 @@ whole deployment has ever served.</p>
 <b>one</b> lease per query, opens every sealed cell the query returned
 under it, and releases. A read returning 500 rows across three sealed
 columns is still one <code>KeyReleased</code> entry.</p>
-<p>Writes are not. <code>crates/ordo-conformance/src/write.rs</code>
+<p>Writes are not. <code>crates/ordo-write/src/write.rs</code>
 calls <code>release</code> once per sealed field to seal the new value
 (<code>:1472-1475</code> on create, <code>:3360-3363</code> on update),
 and separately, once per sealed field, to mint the image reference the

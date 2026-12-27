@@ -25,7 +25,7 @@
 //! The executing tests need the conformance cluster
 //! (`scripts/conformance-pg.sh start`). Each owns its own database.
 
-use ordo_conformance::{fixture_space, Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{fixture_space, Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_crypto::{Anchor, Purpose};
 use ordo_plan::cost::{classify_with, CostClass};
 use serde_json::Value;

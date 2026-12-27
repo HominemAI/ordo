@@ -62,7 +62,7 @@
 //! 12. `a_part_too_large_for_the_type_is_the_ruled_arithmetic_error` — a
 //!     panic found while widening this, on input no document forbids.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_plan::{allocate, allocate_at_places, allocate_with, AllocateMode};
 
 /// The weight vectors and totals every property below is checked over.

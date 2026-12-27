@@ -397,6 +397,12 @@ impl From<SealError> for KeyError {
 
 /// Key custody. Implementations hold key material and never return it.
 pub trait KeyProvider: Send + Sync {
+    /// The provider's name, for the deployment's status answer. A wrapping
+    /// provider answers the name of the one it wraps, since that one holds
+    /// the keys. Required for [`Self::destroy_space`]'s reason: a default
+    /// would name the wrapper.
+    fn name(&self) -> &'static str;
+
     /// Take a scoped release. Providers that enforce correlation refuse a
     /// lease with no live job or request behind it.
     fn release(
@@ -975,6 +981,10 @@ pub(crate) fn random32() -> [u8; 32] {
 }
 
 impl KeyProvider for LocalKeyProvider {
+    fn name(&self) -> &'static str {
+        "LocalKeyProvider"
+    }
+
     /// A random SMK, and epoch 1's random DEK under it.
     /// [`LocalKeyProvider::create_space_with`] is the same act with a
     /// chosen key, and carries the idempotence.
@@ -1179,6 +1189,10 @@ impl TestProvider {
 }
 
 impl KeyProvider for TestProvider {
+    fn name(&self) -> &'static str {
+        "TestProvider"
+    }
+
     fn create_space(&self, space: &SpaceId) -> Result<(), KeyError> {
         self.0.create_space_with(space, Self::test_smk(space))
     }

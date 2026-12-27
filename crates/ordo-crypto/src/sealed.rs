@@ -10,7 +10,7 @@
 //! Two crates create this table and neither can see the other. The
 //! conformance harness builds its database through `psql` and has no
 //! driver; `ordo-exec` owns the pool and creates the platform tables at
-//! boot, and it *depends on* `ordo-conformance` rather than the reverse.
+//! boot.
 //! A table whose shape is spelled twice is a table that will be spelled
 //! two different ways, and the difference would show up as a payload that
 //! resolves on one path and not the other. `ordo-crypto` is the lowest

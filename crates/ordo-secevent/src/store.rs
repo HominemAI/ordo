@@ -516,6 +516,12 @@ pub struct Retention {
 /// `keep_secs` already has, so landing this field changes nothing until a
 /// deployment opts into a longer number.
 pub const DEPLOYMENT_RETENTION_DAYS_ENV: &str = "ORDO_DEPLOYMENT_SECLOG_RETENTION_DAYS";
+/// [`DEPLOYMENT_RETENTION_DAYS_ENV`], declared.
+pub const DEPLOYMENT_RETENTION_DAYS: ordo_env::Number = ordo_env::Number::new(
+    DEPLOYMENT_RETENTION_DAYS_ENV,
+    ordo_env::Unit::Days,
+    Retention::DEFAULT_KEEP_SECS / 86_400,
+);
 
 impl Retention {
     /// Ninety days. A denial is evidence about behaviour, and the incident
@@ -533,16 +539,12 @@ impl Retention {
         }
     }
 
-    /// [`DEPLOYMENT_RETENTION_DAYS_ENV`], read once. `None` when unset or
-    /// unparsable, never a silent "keep forever" or "prune immediately",
-    /// so the caller leaves [`Retention::deployment_keep_secs`] at whatever
-    /// it already was, which is the default until something overrides it.
+    /// [`DEPLOYMENT_RETENTION_DAYS_ENV`], checked at boot. `None` when
+    /// unset, so the caller leaves [`Retention::deployment_keep_secs`] at
+    /// whatever it already was, which is the default until something
+    /// overrides it.
     pub fn deployment_days_from_env() -> Option<u64> {
-        std::env::var(DEPLOYMENT_RETENTION_DAYS_ENV)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        DEPLOYMENT_RETENTION_DAYS.checked_given()
     }
 
     /// The number that applies to `scope`: [`Retention::keep_secs`] for a

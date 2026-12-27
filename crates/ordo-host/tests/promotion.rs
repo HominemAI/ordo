@@ -35,7 +35,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use ed25519_dalek::SigningKey;
 use ordo_api::{router, ApiState, BoundParams, ErrorCode, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::apply_op::{self, CodeFile, CodeFiles};

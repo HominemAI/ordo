@@ -9,11 +9,11 @@
 //! bound query, the planned SQL, the cost class, the row bound, the guard
 //! set with its provenance, the registration flags — and every one of
 //! those is produced at or below this crate. `ordo-host` is the *wiring*
-//! crate: it sits above `ordo-api`, `ordo-exec` and `ordo-conformance`, so
+//! crate: it sits above `ordo-api`, `ordo-exec` and `ordo-write`, so
 //! depending on it would pull `tokio-postgres`, `tokio` and an HTTP stack
 //! into a CLI whose entire job is to read text and print JSON, and would
 //! put the definition of the deploy contract above the compiler that
-//! produces it. A `Fixture` (a Postgres-seeded harness type) would become
+//! produces it. A `Fixture` (`ordo-write`, the write path's type) would become
 //! a prerequisite for describing a program that has never met a database.
 //!
 //! So the artifact producer is here, over `(&Schema, &Registry)` — the two

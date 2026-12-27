@@ -6,7 +6,7 @@
 //! an expression and wrong for a literal parameter value — the binder's
 //! `lit_ty` answers only for the literal productions, so `topN($n: -1)`
 //! refused as *"bound to something that is not a value"*.
-//! `ordo_conformance::write`'s `fold_negation` (now `ordo_sema::fold_neg_lit`,
+//! `ordo_write::write`'s `fold_negation` (now `ordo_sema::fold_neg_lit`,
 //! see its doc) closed this for the **write** path first; this file is the
 //! **read** path's proof, exercised the way a caller actually reaches it —
 //! an op call parsed from source text, exactly the shape
@@ -20,7 +20,7 @@
 //! `bind: invalid_binding_expr` / `unsupported` — confirmed empirically
 //! while writing this fix, not asserted from reading the code.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 
 /// Two ops of this suite's own: one `int` parameter, one `money` parameter,
 /// both used in an ordinary per-row filter so a wrong bind would show up as

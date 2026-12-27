@@ -7,6 +7,7 @@
 //! stored keys, a rotation, the `/auth/*` refusal, the person's `sub` in the
 //! security record, and the `$identitykeys` table on Postgres.
 
+use ordo_conformance::RunOnPsql;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

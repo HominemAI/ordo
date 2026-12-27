@@ -584,7 +584,7 @@ pub async fn trade_kept(
 ) -> Result<Vec<String>, SchemaFail> {
     let v = crate::versions::Versions::on(registry);
     let compile = |source: &str| {
-        ordo_conformance::Fixture::from_source(source, "")
+        ordo_write::Fixture::from_source(source, "")
             .ok()
             .map(|f| f.schema)
     };

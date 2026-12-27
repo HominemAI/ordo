@@ -701,6 +701,12 @@ async fn a_call_for_a_person_is_refused_in_an_erased_space() {
             .any(|r| r.2 == Some(RecordedDecision::NoProfileForSpace)),
         "{record:?}"
     );
+
+    // The deletion itself goes through there for the owner alone, at this
+    // deployment's own door, and never for another deployment.
+    let path = format!("/op/std.space.delete?confirm={DEFAULT_SPACE}");
+    let got = call_as(&granter.state, Some(&t), "DELETE", &path, None).await;
+    assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

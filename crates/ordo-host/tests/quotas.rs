@@ -18,7 +18,7 @@ use ordo_api::{
     QuotaDecision, QuotaGate, RefineTier, Syncability,
 };
 use ordo_commandlog::SpaceId as ChainSpace;
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::usage::{self, ReplicaRow, ReplicaState};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::metrics::{MeteredExecutor, Metrics};

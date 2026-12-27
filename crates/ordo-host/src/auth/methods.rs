@@ -37,11 +37,11 @@ use super::{guest::GuestMode, SharedAuth};
 
 /// `ORDO_AUTH_METHODS_MAX_AGE`: how long a page or a shared cache may keep
 /// the answer, in seconds.
-pub const MAX_AGE_ENV: &str = "ORDO_AUTH_METHODS_MAX_AGE";
+pub const MAX_AGE_ENV: &str = crate::settings_declared::METHODS_MAX_AGE.name;
 /// The default lives beside the state that starts with it.
 pub use super::state::DEFAULT_METHODS_MAX_AGE as DEFAULT_MAX_AGE;
 /// The longest a deployment may set: an hour.
-pub const MAX_MAX_AGE: u64 = 3600;
+pub const MAX_MAX_AGE: u64 = crate::settings_declared::METHODS_MAX_AGE.cap;
 
 /// How a well-known provider is named on a button. Any other name is shown
 /// as written.

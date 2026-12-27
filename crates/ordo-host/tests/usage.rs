@@ -21,7 +21,7 @@ use ordo_commandlog::{
     Actor, Command, CommandGroup, CommandId, CommandKind, CorrelationId, SpaceId as ChainSpace,
     Timestamp, Value as ChainValue,
 };
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::usage::{self, ReplicaRow, ReplicaState};

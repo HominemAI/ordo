@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::assemble::Runtime;
-use super::config::{parsed, BootRefusal};
+use super::config::BootRefusal;
 use super::deploy_listener::spawn_deploy_listener;
 use super::now_secs;
 use super::supervisor::start_supervisor;
@@ -180,16 +180,7 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
     // When a sealed value last opened, per key epoch: loaded now so the
     // time from before this restart shows on `/health/deep`, and written at
     // most once per interval (never per read) and again at shutdown.
-    let decrypt_secs: u64 = parsed(
-        crate::decrypt_seen::FLUSH_SETTING,
-        crate::decrypt_seen::DEFAULT_FLUSH_SECS,
-    )?;
-    if decrypt_secs == 0 {
-        return Err(BootRefusal::Invalid {
-            var: crate::decrypt_seen::FLUSH_SETTING,
-            detail: "a zero-second interval writes on every tick".into(),
-        });
-    }
+    let decrypt_secs = crate::settings_declared::DECRYPT_SEEN.read()?;
     let decrypts = rt.metrics.decrypts().clone();
     if let Err(e) = crate::decrypt_seen::DecryptLedger::ensure_table(&rt.pool).await {
         eprintln!("decrypt times: table not created ({e})");
@@ -211,6 +202,7 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
         }
     }
 
+    let worker_grace = crate::settings_declared::WORKER_SHUTDOWN_GRACE.read_duration()?;
     let grace = rt.shutdown_grace;
     // The grace bounds the **drain**, never the serving.
     //
@@ -260,7 +252,8 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
         Err(_) => {
             eprintln!(
                 "shutdown: in-flight requests did not finish within {}s — \
-                 terminationGracePeriodSeconds must exceed ORDO_SHUTDOWN_GRACE_SECS",
+                 terminationGracePeriodSeconds must exceed ORDO_SHUTDOWN_GRACE_SECS \
+                 plus ORDO_WORKER_SHUTDOWN_GRACE_SECS",
                 grace.as_secs()
             );
             true
@@ -281,7 +274,7 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
     // the process's socket closed, and the shipped binary printed nothing
     // about any of it and exited 0. `tests/runtime.rs` now asserts the
     // count and its position relative to the drain.
-    let acts = supervisor.shutdown(Duration::from_secs(10)).await;
+    let acts = supervisor.shutdown(worker_grace).await;
     println!("shutdown: {acts} worker final act(s) ran");
 
     // 4 — after the door has stopped and after the workers have. Flushing

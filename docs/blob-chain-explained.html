@@ -131,7 +131,7 @@ an old <code>rev</code> knows it is stale.</li>
 the <b>row table</b> and appends a <b>command group</b> carrying full
 before/after images to the <b>chain</b>. The append is what makes revert,
 triggers, and <code>rev</code> possible. All three read the chain, not the
-row. Verified: <code>crates/ordo-conformance/src/write.rs:2852</code>
+row. Verified: <code>crates/ordo-write/src/write.rs:2852</code>
 (<code>row_image</code>, builds the full-row image), <code>write.rs:713</code>
 (the group is assembled from before/after images and appended),
 <code>crates/ordo-exec/src/commandlog.rs:183</code> (<code>TxConn::append_group</code>,
@@ -215,7 +215,7 @@ deletion (and its later revert) still does.</p>
 (<code>crates/ordo-exec/src/commandlog.rs:183</code>) already takes the same
 transaction <code>attach</code> holds. The hard part is building the
 <b>image</b> to append. <code>row_image</code>
-(<code>crates/ordo-conformance/src/write.rs:2852</code>) is the one function
+(<code>crates/ordo-write/src/write.rs:2852</code>) is the one function
 that builds a full-row before/after image today: for a sealed field it also
 mints a <code>SealedHandle</code> and stores the payload, so the image builder
 and the payload-minting logic are the same code. It is <code>pub(crate)</code>

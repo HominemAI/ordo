@@ -76,9 +76,9 @@
 //! deployment serves anything.
 
 use ordo_api::{OpKind, OpSpec, ParamTy};
-use ordo_conformance::Fixture;
 use ordo_exec::shape::ShapeMismatch;
 use ordo_exec::{Pool, PoolConfig};
+use ordo_write::Fixture;
 
 /// Why an op could not be posed to the database as registered. Never a
 /// pass — a reason a reader can weigh.

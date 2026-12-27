@@ -29,7 +29,8 @@
 //! another host only with `ORDO_IDENTITY_PLAIN_HTTP=on`, because a set
 //! fetched in the clear can be swapped on the way. It is the deployment
 //! owner's own sibling service, so it is reached directly and not through
-//! the egress kernel, which is for hosts a customer names.
+//! the egress kernel, which is for hosts a customer names. The bytes go
+//! through the one client to such an address ([`DoorClient::pass`]).
 //!
 //! # One error
 //!
@@ -43,10 +44,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
 pub use ordo_door_client::DoorUrl;
+use ordo_door_client::{DoorClient, DoorError};
 use ordo_exec::{sql_lit, Pool};
 use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenError, Expect};
 use ordo_identity::jose::{self, Alg, JoseError, Jwks};
@@ -240,7 +239,10 @@ pub enum IdentityKeysError {
         cause: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The HTTP exchange broke.
-    Protocol { url: String, cause: hyper::Error },
+    Protocol {
+        url: String,
+        cause: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The service answered with a status other than 200.
     Answered { url: String, status: u16 },
     /// The answer is not a key set the door can use: not JSON, too large,
@@ -310,7 +312,7 @@ impl std::error::Error for IdentityKeysError {
         match self {
             IdentityKeysError::Unreachable { cause, .. } => Some(cause),
             IdentityKeysError::Tls { cause, .. } => Some(cause.as_ref()),
-            IdentityKeysError::Protocol { cause, .. } => Some(cause),
+            IdentityKeysError::Protocol { cause, .. } => Some(cause.as_ref()),
             IdentityKeysError::Store(f) => Some(f),
             _ => None,
         }
@@ -455,7 +457,7 @@ struct Held {
 pub struct IdentityKeys {
     settings: IdentitySettings,
     store: IdentityKeyStore,
-    tls: Option<Arc<rustls::ClientConfig>>,
+    client: DoorClient,
     held: RwLock<Held>,
     /// One fetch at a time.
     fetching: tokio::sync::Mutex<()>,
@@ -477,19 +479,11 @@ impl IdentityKeys {
         store: IdentityKeyStore,
         now: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> IdentityKeys {
-        let tls = settings.url.https.then(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            )
-        });
+        let client = DoorClient::new(settings.url.clone());
         IdentityKeys {
             settings,
             store,
-            tls,
+            client,
             held: RwLock::new(Held::default()),
             fetching: tokio::sync::Mutex::new(()),
             fetches: AtomicU64::new(0),
@@ -657,95 +651,56 @@ impl IdentityKeys {
     }
 
     async fn fetch(&self) -> Result<Vec<u8>, IdentityKeysError> {
-        let u = &self.settings.url;
-        let shown = format!("{}{JWKS_PATH}", u.display());
-        let req = hyper::Request::builder()
-            .method("GET")
-            .uri(format!("{}{JWKS_PATH}", u.prefix))
-            .header(hyper::header::HOST, u.authority())
-            .header(hyper::header::ACCEPT, "application/json")
-            .body(Full::new(Bytes::new()))
-            .map_err(|_| IdentityKeysError::Unusable {
-                url: shown.clone(),
-                why: "the request could not be built",
-            })?;
-        let exchange = self.exchange(&shown, req);
-        let limit = fetch_timeout();
-        let (status, body) = match tokio::time::timeout(limit, exchange).await {
-            Ok(r) => r?,
-            Err(_) => {
-                return Err(IdentityKeysError::TimedOut {
-                    url: shown,
-                    secs: limit.as_secs(),
-                })
-            }
-        };
-        if status != 200 {
-            return Err(IdentityKeysError::Answered { url: shown, status });
-        }
-        body.ok_or(IdentityKeysError::Unusable {
-            url: shown,
-            why: "the answer is larger than ORDO_IDENTITY_KEY_SET_MAX_BYTES",
-        })
-    }
-
-    async fn exchange(
-        &self,
-        shown: &str,
-        req: hyper::Request<Full<Bytes>>,
-    ) -> Result<(u16, Option<Vec<u8>>), IdentityKeysError> {
-        let u = &self.settings.url;
-        let tcp = tokio::net::TcpStream::connect((u.host.as_str(), u.port))
-            .await
-            .map_err(|cause| IdentityKeysError::Unreachable {
-                url: shown.to_string(),
-                cause,
-            })?;
-        let protocol = |cause| IdentityKeysError::Protocol {
-            url: shown.to_string(),
-            cause,
-        };
-        match &self.tls {
-            None => drive(TokioIo::new(tcp), req).await.map_err(protocol),
-            Some(cfg) => {
-                let tls_err =
-                    |e: Box<dyn std::error::Error + Send + Sync>| IdentityKeysError::Tls {
-                        url: shown.to_string(),
-                        cause: e,
-                    };
-                let name = rustls::pki_types::ServerName::try_from(u.host.clone())
-                    .map_err(|e| tls_err(Box::new(e)))?;
-                let tls = tokio_rustls::TlsConnector::from(cfg.clone())
-                    .connect(name, tcp)
-                    .await
-                    .map_err(|e| tls_err(Box::new(e)))?;
-                drive(TokioIo::new(tls), req).await.map_err(protocol)
-            }
-        }
+        read_set(&self.client, max_set_bytes(), fetch_timeout()).await
     }
 }
 
-/// One HTTP/1.1 exchange. The body is `None` past [`max_set_bytes`].
-async fn drive<T>(
-    io: T,
-    req: hyper::Request<Full<Bytes>>,
-) -> Result<(u16, Option<Vec<u8>>), hyper::Error>
-where
-    T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    let driver = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let res = sender.send_request(req).await?;
-    let status = res.status().as_u16();
-    let body = Limited::new(res.into_body(), max_set_bytes())
-        .collect()
+/// `GET` the set, at most `max` bytes of it, in at most `limit`. A status
+/// other than 200 is [`IdentityKeysError::Answered`].
+async fn read_set(
+    client: &DoorClient,
+    max: usize,
+    limit: Duration,
+) -> Result<Vec<u8>, IdentityKeysError> {
+    let accept = [("accept".to_string(), b"application/json".to_vec())];
+    let answer = client
+        .clone()
+        .with_max_answer(max)
+        .pass("GET", JWKS_PATH, &accept, Vec::new(), limit)
         .await
-        .ok()
-        .map(|b| b.to_bytes().to_vec());
-    driver.abort();
-    Ok((status, body))
+        .map_err(|e| not_fetched(client.url().url(JWKS_PATH), e))?;
+    if answer.status != 200 {
+        return Err(IdentityKeysError::Answered {
+            url: client.url().url(JWKS_PATH),
+            status: answer.status,
+        });
+    }
+    Ok(answer.body)
+}
+
+/// The client's error as this one, which speaks of the identity service and
+/// names its settings.
+fn not_fetched(url: String, e: DoorError) -> IdentityKeysError {
+    match e {
+        DoorError::Unreachable { cause, .. } => IdentityKeysError::Unreachable { url, cause },
+        DoorError::TimedOut { secs, .. } => IdentityKeysError::TimedOut { url, secs },
+        DoorError::Tls { cause, .. } => IdentityKeysError::Tls { url, cause },
+        DoorError::TooLarge { .. } => IdentityKeysError::Unusable {
+            url,
+            why: "the answer is larger than ORDO_IDENTITY_KEY_SET_MAX_BYTES",
+        },
+        DoorError::Request { .. } => IdentityKeysError::Unusable {
+            url,
+            why: "the request could not be built",
+        },
+        DoorError::Protocol { cause, .. } => IdentityKeysError::Protocol { url, cause },
+        // `pass` answers every status whole, so none of the cases that read
+        // one comes from it.
+        e => IdentityKeysError::Protocol {
+            url,
+            cause: Box::new(e),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -758,6 +713,53 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| map.get(k).cloned()
+    }
+
+    /// One connection answered with `raw`, then closed.
+    async fn answering(raw: String) -> DoorClient {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(raw.as_bytes()).await;
+        });
+        DoorClient::new(DoorUrl::parse(&url).unwrap())
+    }
+
+    /// An answer cut off part way can be read whole next time. It was
+    /// answered as "larger than ORDO_IDENTITY_KEY_SET_MAX_BYTES", which no
+    /// retry helps and which names a setting that is not at fault.
+    #[tokio::test]
+    async fn an_answer_cut_off_part_way_is_worth_a_retry() {
+        let client = answering("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{".into()).await;
+        let e = read_set(&client, 1024, FETCH_TIMEOUT).await.unwrap_err();
+        assert!(matches!(e, IdentityKeysError::Protocol { .. }), "{e}");
+        assert!(e.retryable());
+    }
+
+    #[tokio::test]
+    async fn a_set_past_the_limit_names_its_setting_and_a_status_is_kept() {
+        let long = "x".repeat(2000);
+        let client = answering(format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2000\r\n\r\n{long}"
+        ))
+        .await;
+        let e = read_set(&client, 1024, FETCH_TIMEOUT).await.unwrap_err();
+        assert!(
+            e.to_string().contains("ORDO_IDENTITY_KEY_SET_MAX_BYTES"),
+            "{e}"
+        );
+        assert!(!e.retryable());
+
+        let client = answering("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".into()).await;
+        let e = read_set(&client, 1024, FETCH_TIMEOUT).await.unwrap_err();
+        assert!(
+            matches!(e, IdentityKeysError::Answered { status: 404, .. }),
+            "{e}"
+        );
     }
 
     #[test]

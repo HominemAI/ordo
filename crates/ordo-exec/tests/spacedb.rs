@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::custody::SpaceId;
 use ordo_exec::spacedb::{self, AttachRefusal, DbAttachOutcome, DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};

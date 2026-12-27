@@ -23,7 +23,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 
 /// `mem_o` is the space owner in the guards fixture; `mem_2` is an ordinary
 /// editor holding no access row.

@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::{Pool, PoolConfig};
 
 const SPACE: &str = "acme";
@@ -3077,6 +3077,11 @@ fn a_bad_number_or_a_zero_refuses_the_boot_with_the_default_to_use() {
         ("ORDO_PG_PORT", "five"),
         ("ORDO_PG_POOL_SIZE", "0"),
         ("ORDO_PG_ACQUIRE_TIMEOUT_MS", "soon"),
+        // Read by a worker or a library, and once silently the default.
+        ("ORDO_BLOB_GC_SECS", "abc"),
+        ("ORDO_ROUTINE_EACH_MAX_ROWS", "0"),
+        ("ORDO_DENY_ALERT_THRESHOLD", "many"),
+        ("ORDO_WRITE_RETRIES", "21"),
     ] {
         let mut c = host("ordo_rt_never_dialled", free_port());
         c.env("ORDO_PG_HOST", "203.0.113.1")

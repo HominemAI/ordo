@@ -835,7 +835,7 @@ not the record that could resurrect it.
 `TxConn::append_group` (`crates/ordo-exec/src/commandlog.rs:183`) takes the
 caller's transaction, which is the transaction `attach` already holds. The
 hard part is the **image**. `row_image`
-(`crates/ordo-conformance/src/write.rs:2852`) builds a *full-row* image over
+(`crates/ordo-write/src/write.rs:2852`) builds a *full-row* image over
 every field, and for a sealed field it mints a `SealedHandle` and stores the
 payload through `seal_image_ref` (`:2818`). It is `pub(crate)` in
 `ordo-conformance`.

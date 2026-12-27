@@ -81,6 +81,7 @@ connection slot from a healthy one.
 | `ORDO_PG_PORT` | default `5432` | |
 | `ORDO_PG_PASSWORD`, `ORDO_PG_PASSWORD_FILE` | optional | **the pool does not read `PGPASSWORD`**: `tokio-postgres` reads no environment at all. Prefer the `_FILE` form. Unset is legitimate (peer auth, a socket, an IAM sidecar). |
 | `ORDO_PG_POOL_SIZE` | computed | `available_parallelism().clamp(2, 8)` |
+| `ORDO_PG_QUEUE_POOL_SIZE` | default `2`, `1` to `32` | connections each replica keeps apart to claim, renew and settle routine runs. They are on top of `ORDO_PG_POOL_SIZE`, so count them against the server's `max_connections`. Dialled when needed and closed when idle |
 | `ORDO_PG_ACQUIRE_TIMEOUT_MS` | default `2000` | `Saturated` is retryable by design, and a caller sees it as `503 server_busy` (§2a) |
 | `ORDO_PG_SPACE_RESERVE` | computed | connections held out of **one space's** reach, default `max(1, size / 4)`. Refuses at boot if it is not smaller than the pool (§2a) |
 | `ORDO_PG_STATEMENT_TIMEOUT_MS` | default `30000` | the bound on a single statement, pinned on every pooled connection at dial. `0` is no bound (§2b) |
@@ -271,6 +272,7 @@ loopback endpoint needs no flag: the allowlist alone governs it, because the
 credential is not on the wire.
 | `ORDO_HOST_ADDR` | default `127.0.0.1:8080` | loopback by default: a `cargo run` must not put a door on the network. The image sets `0.0.0.0:8080` explicitly. |
 | `ORDO_SHUTDOWN_GRACE_SECS` | default `30` | see below |
+| `ORDO_WORKER_SHUTDOWN_GRACE_SECS` | default `10`, `1` to `3600` | how long routine runs in hand get after the requests have finished; see below |
 | `ORDO_SPACE` | **refuse** | a deployment whose tenant is named `conformance` is not a deployment. Set it to `system` for a first deployment that has no tenant yet; set it to a tenant only once that tenant has custody, or the boot refuses (§4c). |
 | `ORDO_DEPLOYMENT_OWNERS` | default unset | **Read only by a door without the identity service.** With `ORDO_IDENTITY_URL` set it is ignored, never parsed and never a refusal, and the boot log names it: deployment people live in the identity service (`ordo-identity-service invite`), and an owner row it wrote before stays as an owner of the home space, with no platform rights. Without the identity service: comma-separated **principal ids made owners of the deployment's own space** (`ORDO_SPACE`) at boot. This is how a deployment gets an owner without anybody arriving first: first-comer enrolment is off by default, and setup belongs on the server. **It adds and never removes**: an owner already there is left alone, so a restart writes nothing, and removing a deployment owner is `std.space.remove`, after which you edit the variable to match (a removed owner the variable still names is added again on the next boot). **Naming someone who has not signed in yet:** a principal id is minted when a person registers, so it cannot be known ahead. The person registers on your app's page like anyone, you read their id from the page or the principal directory, set this variable to it and restart. The row is written whether or not the principal exists yet, and it waits for the person. A principal that already holds a lower role or a suspended row keeps it and the boot log says so; a role or a suspension is somebody's act, and changing it is `std.space.setRole` or `std.space.reinstate`. On `ORDO_SPACE=system` before the first `ordo apply`, the `members` table does not exist and the rows are written by the first deploy the running node sees, or by the next boot. Each row written is recorded on the deployment's stream as `Enrolment { act: "deployment-owner" }`, and the startup log names it. An id the door cannot address (letters, digits, `_` and `-` only) refuses the boot. |
 | `ORDO_KEY_PROVIDER` | **refuse** | `sealed-master` \| `local` \| `test`. Explicit, never inferred from which other variables are set. A deployment uses `sealed-master`. `local` and `test` are development only. |
@@ -383,13 +385,15 @@ and unmentioned is a feature a deployment owner believes is on. No secret, no
 derived secret, and no length of a secret appears in it.
 
 **Shutdown** is `SIGTERM` or `SIGINT`: stop accepting, drain in-flight HTTP
-bounded by `ORDO_SHUTDOWN_GRACE_SECS`, cancel the workers and give their
-unfinished routine runs back to the other replicas, flush the
+bounded by `ORDO_SHUTDOWN_GRACE_SECS`, stop claiming routine runs and let the
+ones in hand go on for up to `ORDO_WORKER_SHUTDOWN_GRACE_SECS`, give the
+unfinished ones back to the other replicas, flush the
 security drain (the count is logged: a bounded, known loss of audit record
 belongs in the log rather than in nobody's memory), release leadership,
 close the pool. **`terminationGracePeriodSeconds` must exceed
-`ORDO_SHUTDOWN_GRACE_SECS`**: a platform grace equal to the app's is a
-SIGKILL wearing a rollout's clothes.
+`ORDO_SHUTDOWN_GRACE_SECS` plus `ORDO_WORKER_SHUTDOWN_GRACE_SECS`** by a few
+seconds, 45 at the defaults: a platform grace equal to the app's is a SIGKILL
+wearing a rollout's clothes.
 
 **Upgrading from 0.5.1 or earlier: a routine's place in the log.** Those
 versions counted a triggered routine's cursor in stored rows. It is the

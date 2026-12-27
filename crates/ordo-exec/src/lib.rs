@@ -33,6 +33,7 @@ pub mod sealed;
 pub mod secevent;
 pub mod spacedb;
 pub mod triggers;
+pub mod turn;
 pub mod undo;
 pub mod webhook;
 pub mod witness;
@@ -47,6 +48,8 @@ pub use overlay::PoolOverlay;
 pub use secevent::SecurityLogTx;
 
 use std::sync::Arc;
+
+use turn::Alone;
 
 // ── the read executor ────────────────────────────────────────────────────
 
@@ -134,16 +137,27 @@ impl ExecFail {
     /// The write protocol's failure, as the executor's: a database failure
     /// is the pool's own error again, taken back by type from the fault's
     /// cause ([`pool_cause`]); a refusal keeps its `class: message`.
-    pub fn of_write(e: &ordo_conformance::write::WriteFail) -> ExecFail {
+    pub fn of_write(e: &ordo_write::write::WriteFail) -> ExecFail {
         match e {
-            ordo_conformance::write::WriteFail::Store(f) => ExecFail::Pool(pool_of(f)),
-            ordo_conformance::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
+            ordo_write::write::WriteFail::Store(f) => ExecFail::Pool(pool_of(f)),
+            ordo_write::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
         }
     }
 
     /// Was the pool full? Read from [`PoolError::is_busy`], never the text.
     pub fn is_busy(&self) -> bool {
         self.pool_error().is_some_and(PoolError::is_busy)
+    }
+}
+
+/// An append that failed, with what a caller can do about it kept.
+fn append_failed(e: ordo_commandlog::AppendError) -> ExecFail {
+    use ordo_commandlog::AppendError;
+    match e {
+        AppendError::Retryable(m) => ExecFail::Pool(PoolError::Serialization(m.into())),
+        AppendError::TimedOut(m) => ExecFail::Pool(PoolError::StatementTimeout(m.into())),
+        AppendError::DuplicateCorrelation(_) => ExecFail::AlreadyLogged(e),
+        other => ExecFail::Compile(format!("log_append_failed: {other}")),
     }
 }
 
@@ -552,31 +566,161 @@ pub struct BlockingTx {
     /// every peer read a guard makes as the calling space
     /// ([`peer_reads::Fetch::from_space`]). Never from the request.
     calling_space: String,
-    /// Set when the write this runs for was dropped ([`StopOnDrop`]): the
-    /// next statement is refused, so the thread ends and its transaction
-    /// rolls back.
-    dropped: Arc<std::sync::atomic::AtomicBool>,
+    /// Closed when the write this runs for was dropped or is over its time
+    /// ([`Stop`]): the next statement is refused, and a call to a peer is
+    /// left, so the thread ends and its transaction rolls back.
+    stopped: tokio::sync::watch::Receiver<()>,
 }
 
 /// Held by the async side of a write while its body runs on a blocking
 /// thread. Dropping the write (a caller that left, a routine run whose claim
 /// was lost) cannot stop that thread. It could never commit, since the commit
 /// is the async side's, but it would keep its row locks and its connection to
-/// the end of the body. This stops it at its next statement. The statement
-/// it is in still ends by itself, or at the statement timeout.
-struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+/// the end of the body. This stops it at its next statement, and in a call to
+/// a peer at once. The statement it is in still ends by itself, or at the
+/// statement timeout, unless it is cancelled ([`Running::give_way`]).
+type Stop = tokio::sync::watch::Sender<()>;
 
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+/// A write's calls to peers, left when the write is stopped. Around each call
+/// and not around the whole read: that has statements of the write's own
+/// transaction in it, and one that is dropped goes on in the database.
+struct UntilStopped<'a> {
+    fetch: &'a dyn peer_reads::PeerFetch,
+    stopped: &'a tokio::sync::watch::Receiver<()>,
+}
+
+#[async_trait::async_trait]
+impl peer_reads::PeerFetch for UntilStopped<'_> {
+    async fn fetch(
+        &self,
+        pool: &Pool,
+        caller: Option<&str>,
+        chain: &[String],
+        fetch: &peer_reads::Fetch,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, peer_reads::PeerReadFail> {
+        let mut stopped = self.stopped.clone();
+        tokio::select! {
+            biased;
+            // Nothing is ever sent: this ends when the sender is gone.
+            _ = stopped.changed() => Err(peer_reads::PeerReadFail::refused(STOPPED)),
+            got = self.fetch.fetch(pool, caller, chain, fetch) => got,
+        }
+    }
+
+    fn batch_keys(&self) -> usize {
+        self.fetch.batch_keys()
     }
 }
 
-impl ordo_conformance::write::WriteDb for BlockingTx {
-    fn rows(
-        &self,
-        sql: &str,
-    ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
+const STOPPED: &str = "the write was stopped before it ended";
+
+/// How long a cancelled body gets to end before it is cancelled again.
+const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A write's body on its blocking thread, and what ends it.
+struct Body<T: Send + 'static> {
+    /// `None` once it has ended.
+    running: Option<Running<T>>,
+    /// Whether it holds up its tenant's other writes. If so it is made to
+    /// give way when the write is dropped, by a lost lease or a shutdown.
+    alone: bool,
+}
+
+struct Running<T> {
+    stop: Option<Stop>,
+    cancel: Canceller,
+    task: tokio::task::JoinHandle<T>,
+}
+
+impl<T> Running<T> {
+    /// End the body, and with it its transaction. The cancel is sent until
+    /// the body has ended: one can arrive between 2 statements, or not at
+    /// all. The connection goes with the body and is not used again, because
+    /// a late cancel would end someone else's statement.
+    async fn give_way(&mut self) {
+        self.stop = None;
+        loop {
+            if let Err(e) = self.cancel.cancel().await {
+                eprintln!(
+                    "a write that was stopped still holds up its tenant's others: it could \
+                     not be cancelled, trying again: {e}"
+                );
+            }
+            if tokio::time::timeout(CANCEL_AGAIN, &mut self.task)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+}
+
+impl<T: Send + 'static> Body<T> {
+    /// What the body answered, or `None` when it was over `most` and has
+    /// given way.
+    async fn within(
+        &mut self,
+        most: std::time::Duration,
+    ) -> Option<Result<T, tokio::task::JoinError>> {
+        let running = self.running.as_mut()?;
+        let ended = match tokio::time::timeout(most, &mut running.task).await {
+            Ok(ended) => Some(ended),
+            Err(_) => {
+                running.give_way().await;
+                None
+            }
+        };
+        self.running = None;
+        ended
+    }
+
+    /// What the body answered, however long it takes.
+    async fn ended(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let ended = (&mut self.running.as_mut()?.task).await;
+        self.running = None;
+        Some(ended)
+    }
+}
+
+/// How many dropped writes are being made to give way ([`gave_way`]).
+static GIVING_WAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl<T: Send + 'static> Drop for Body<T> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(mut running) = self.running.take() else {
+            return;
+        };
+        // Also when nothing can be sent any more.
+        running.stop = None;
+        if !self.alone {
+            return;
+        }
+        if let Ok(on) = tokio::runtime::Handle::try_current() {
+            GIVING_WAY.fetch_add(1, SeqCst);
+            on.spawn(async move {
+                running.give_way().await;
+                GIVING_WAY.fetch_sub(1, SeqCst);
+            });
+        }
+    }
+}
+
+/// Wait until every dropped write that held up its tenant has given way, for
+/// at most `wait`. For a process about to end: its cancels end with it, and
+/// the database would go on with the statements.
+pub async fn gave_way(wait: std::time::Duration) {
+    let all = async {
+        while GIVING_WAY.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let _ = tokio::time::timeout(wait, all).await;
+}
+
+impl ordo_write::write::WriteDb for BlockingTx {
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, ordo_write::write::WriteFail> {
         let rewritten = self.row_capture.lock().expect("seal capture").rewrite(sql);
         if let Some((entity, with_returning)) = rewritten {
             // The statement answered no rows before its `RETURNING`; the
@@ -604,7 +748,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         &self,
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
-    ) -> Result<(), ordo_conformance::write::WriteFail> {
+    ) -> Result<(), ordo_write::write::WriteFail> {
         self.serve_peers_at(q, space, &[]).map(|_| ())
     }
 
@@ -617,7 +761,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
         at: &[peer_reads::RowSpace],
-    ) -> Result<Vec<peer_reads::RefusedTenant>, ordo_conformance::write::WriteFail> {
+    ) -> Result<Vec<peer_reads::RefusedTenant>, ordo_write::write::WriteFail> {
         if !peer_reads::reads_a_door(q) {
             return Ok(Vec::new());
         }
@@ -632,10 +776,14 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         let space = space.clone();
         let tx = &self.tx;
         let conflict = &self.conflict;
+        let fetch = UntilStopped {
+            fetch: &*peers.fetch,
+            stopped: &self.stopped,
+        };
         let served = self.handle.block_on(peer_reads::serve(
             q,
             peer_reads::Peers {
-                fetch: &*peers.fetch,
+                fetch: &fetch,
                 chain: &peers.chain,
                 spaces: &peers.spaces,
                 routine: peers.routine,
@@ -669,12 +817,9 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
 impl BlockingTx {
     /// One statement in the write's transaction. A failure is the pool's
     /// typed error, kept whole as the fault's cause ([`store_fault`]).
-    fn run(
-        &self,
-        sql: &str,
-    ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
-        if self.dropped.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("the write was dropped before it ended".to_string().into());
+    fn run(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, ordo_write::write::WriteFail> {
+        if self.stopped.has_changed().is_err() {
+            return Err(STOPPED.to_string().into());
         }
         self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
             if e.is_retryable() {
@@ -696,8 +841,8 @@ impl Executor {
     /// transaction that commits on success and aborts on any refusal.
     pub async fn write_as(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
     ) -> Result<serde_json::Value, ExecFail> {
@@ -719,8 +864,8 @@ impl Executor {
     /// [`Pool::retrying`] for why the whole group is the retry boundary.
     pub async fn write_leased(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         lease: Option<(String, String)>,
@@ -740,8 +885,8 @@ impl Executor {
     /// in cannot be two different values.
     pub async fn write_chained(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         lease: Option<(String, String)>,
@@ -756,8 +901,8 @@ impl Executor {
     /// user:<caller>`). `agent: None` is exactly `write_chained`.
     pub async fn write_chained_as(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
@@ -776,8 +921,8 @@ impl Executor {
     #[allow(clippy::too_many_arguments)]
     pub async fn write_chained_served(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
@@ -806,7 +951,7 @@ impl Executor {
     /// different is `work`: instead of one op call it runs N, against one
     /// `WriteLog` with a **batch open**, so every call extends the pending
     /// group rather than replacing it and the chain gets one entry for the
-    /// batch (`ordo_conformance::WriteLog::open_batch`,
+    /// batch (`ordo_write::WriteLog::open_batch`,
     /// `docs/plan-import.md` §3).
     ///
     /// `work` is `Fn + Clone` rather than `FnOnce` because the retry
@@ -820,7 +965,7 @@ impl Executor {
     /// tenant wrote.
     pub async fn import_batch<W>(
         &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         lease: Option<(String, String)>,
         correlation: String,
         work: W,
@@ -828,8 +973,8 @@ impl Executor {
     where
         W: Fn(
                 &BlockingTx,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
             + Clone
             + Send
             + 'static,
@@ -837,36 +982,51 @@ impl Executor {
         log.lock()
             .expect("write log")
             .open_batch(correlation.clone());
-        let attempts = self.pool.write_attempts();
-        let mut last = None;
-        for attempt in 1..=attempts {
-            let w = work.clone();
-            let out = self
-                .attempt(
+        let out = self
+            .racing(Alone::for_request, |alone| {
+                let w = work.clone();
+                self.attempt(
                     log.clone(),
                     lease.clone(),
                     Some(self.chain_space()),
-                    runs_alone(attempt, attempts),
+                    alone,
                     None,
                     move |db, wlog| w(db, wlog),
                 )
-                .await;
-            match out {
+            })
+            .await;
+        log.lock().expect("write log").close_batch();
+        out
+    }
+
+    /// The one retry loop: `attempt`, again from scratch each time it loses
+    /// a race with another write, up to `ORDO_WRITE_RETRIES` more times. It
+    /// is told which other writes to hold up until it commits, by `alone`
+    /// from the number of the try and how many there are.
+    async fn racing<F, Fut, T>(
+        &self,
+        alone: fn(u32, u32) -> Alone,
+        mut attempt: F,
+    ) -> Result<T, ExecFail>
+    where
+        F: FnMut(Alone) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ExecFail>>,
+    {
+        let attempts = self.pool.write_attempts();
+        let mut last = None;
+        for n in 1..=attempts {
+            match attempt(alone(n, attempts)).await {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
                     last = Some(e);
-                    self.pool.lost_race(&self.space.0, attempt, attempts).await;
+                    self.pool.lost_race(&self.space.0, n, attempts).await;
                 }
-                other => {
-                    log.lock().expect("write log").close_batch();
-                    return other;
-                }
+                other => return other,
             }
         }
-        log.lock().expect("write log").close_batch();
         Err(ExecFail::Pool(PoolError::exhausted(attempts, last)))
     }
 
-    /// The retry loop around [`Executor::write_attempt`].
+    /// The retries around [`Executor::write_attempt`].
     ///
     /// `implementation.md` pins the boundary: "the retry boundary is the
     /// **whole command group**, re-executed from scratch". Not a statement,
@@ -883,8 +1043,8 @@ impl Executor {
     #[allow(clippy::too_many_arguments)]
     async fn write_retrying(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
@@ -892,31 +1052,20 @@ impl Executor {
         append_to: Option<ordo_commandlog::SpaceId>,
         peers: Option<peer_reads::PeerWrite>,
     ) -> Result<Option<serde_json::Value>, ExecFail> {
-        let attempts = self.pool.write_attempts();
-        let mut last = None;
-        for attempt in 1..=attempts {
-            let out = self
-                .write_attempt(
-                    fixture.clone(),
-                    log.clone(),
-                    call.clone(),
-                    caller.clone(),
-                    agent.clone(),
-                    lease.clone(),
-                    append_to.clone(),
-                    runs_alone(attempt, attempts),
-                    peers.clone(),
-                )
-                .await;
-            match out {
-                Err(ExecFail::Pool(e)) if e.is_retryable() => {
-                    last = Some(e);
-                    self.pool.lost_race(&self.space.0, attempt, attempts).await;
-                }
-                other => return other,
-            }
-        }
-        Err(ExecFail::Pool(PoolError::exhausted(attempts, last)))
+        self.racing(Alone::for_request, |alone| {
+            self.write_attempt(
+                fixture.clone(),
+                log.clone(),
+                call.clone(),
+                caller.clone(),
+                agent.clone(),
+                lease.clone(),
+                append_to.clone(),
+                alone,
+                peers.clone(),
+            )
+        })
+        .await
     }
 
     /// One attempt: one transaction, from `BEGIN` to `COMMIT` or nothing.
@@ -930,14 +1079,14 @@ impl Executor {
     #[allow(clippy::too_many_arguments)]
     async fn write_attempt(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
         lease: Option<(String, String)>,
         append_to: Option<ordo_commandlog::SpaceId>,
-        alone: bool,
+        alone: Alone,
         peers: Option<peer_reads::PeerWrite>,
     ) -> Result<Option<serde_json::Value>, ExecFail> {
         self.attempt(log, lease, append_to, alone, peers, move |db, log| {
@@ -1002,18 +1151,18 @@ impl Executor {
     /// one transaction", and the second would be the one that drifts.
     async fn attempt<W>(
         &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         lease: Option<(String, String)>,
         append_to: Option<ordo_commandlog::SpaceId>,
-        alone: bool,
+        alone: Alone,
         peers: Option<peer_reads::PeerWrite>,
         work: W,
     ) -> Result<Option<serde_json::Value>, ExecFail>
     where
         W: FnOnce(
                 &BlockingTx,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
             + Send
             + 'static,
     {
@@ -1028,26 +1177,24 @@ impl Executor {
         // which is the row `implementation.md`'s isolation table pins at
         // SERIALIZABLE, and the mixed read-then-write shape it names as
         // exactly the anomaly READ COMMITTED admits.
-        let tx = self
-            .pool
-            .begin_for(OpClass::MultiStatementGroup)
-            .await
-            .map_err(ExecFail::Pool)?;
+        //
         // **The renames first** (increment 11a), as this transaction's first
         // statement: its share lock is taken before its snapshot, so a
         // rename that commits while this write waits is read here, and one
         // that has not started waits for this write to commit. A write
         // can therefore never land between a rename's new column and its
         // dual writes, whatever this node has read.
-        // **A turn alone** for a write that already lost to other writes:
-        // the in-flight writes end first and new ones wait, so this try
-        // cannot be cancelled by them (`overlay::take_turn`).
-        let turn = if alone {
-            overlay::take_turn(&tx).await
-        } else {
-            Ok(())
-        };
-        let renames = match turn {
+        //
+        // Then the tenant's gate, before any row: a write that already lost
+        // to others holds them up there (`turn::open`).
+        let turn::Opened {
+            tx,
+            read,
+            alone: gate,
+        } = turn::open(&self.pool, alone, append_to.as_ref())
+            .await
+            .map_err(ExecFail::Pool)?;
+        let renames = match read {
             Ok(()) => overlay::renames_in(&tx).await,
             Err(e) => Err(e),
         };
@@ -1194,9 +1341,9 @@ impl Executor {
             .with_mirrors(&mirrors)
             .with_splits(&splits)
             .with_picks(&picks);
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = StopOnDrop(dropped.clone());
-        let (result, tx, mut scratch, mut capture) = tokio::task::spawn_blocking(move || {
+        let (stop, stopped): (Stop, _) = tokio::sync::watch::channel(());
+        let cancel = tx.canceller();
+        let task = tokio::task::spawn_blocking(move || {
             let db = BlockingTx {
                 tx,
                 handle,
@@ -1205,15 +1352,40 @@ impl Executor {
                 row_capture: std::sync::Mutex::new(capture),
                 peers: peers.map(|p| (p, peer_pool)),
                 calling_space,
-                dropped,
+                stopped,
             };
             let out = work(&db, &mut scratch);
             let capture = db.row_capture.into_inner().expect("seal capture");
             (out, db.tx, scratch, capture)
-        })
-        .await
-        .map_err(|e| ExecFail::Compile(format!("write task: {e}")))?;
-        drop(stop);
+        });
+        let mut body = Body {
+            running: Some(Running {
+                stop: Some(stop),
+                cancel,
+                task,
+            }),
+            alone: gate.is_some(),
+        };
+        // What holds up the tenant's writes for a body of any length is a
+        // run (`Alone::for_run`). Its limit is on that and not on the run: a
+        // try beside the others may take longer.
+        let most = self.pool.limits().write_alone_max;
+        let ended = match (&gate, alone) {
+            (Some(_), Alone::InTenant) => body.within(most).await,
+            _ => body.ended().await,
+        };
+        let Some(ended) = ended else {
+            return Err(ExecFail::Pool(PoolError::Serialization(
+                format!(
+                    "it held up its tenant's other writes for {} s, the most \
+                     {WRITE_ALONE_MAX_ENV} allows, and gave way",
+                    most.as_secs()
+                )
+                .into(),
+            )));
+        };
+        let (result, tx, mut scratch, mut capture) =
+            ended.map_err(|e| ExecFail::Compile(format!("write task: {e}")))?;
         // A refusal that was really a serialization failure is re-typed
         // here, before it reaches the caller as a compile-shaped message.
         // Recovering the class at this seam rather than at the door is the
@@ -1226,7 +1398,7 @@ impl Executor {
                 // step turned it into a refusal of its own, and it is
                 // typed again from the flag.
                 return Err(match e {
-                    ordo_conformance::write::WriteFail::Store(f)
+                    ordo_write::write::WriteFail::Store(f)
                         if pool_cause(f).is_some_and(PoolError::is_retryable) =>
                     {
                         ExecFail::of_write(e)
@@ -1538,15 +1710,7 @@ impl Executor {
                         // tenant's good write because a different tenant
                         // wrote at the same instant. Found by
                         // `ordo-exec/tests/spaces.rs::two_spaces_append_at_once`.
-                        return Err(match e {
-                            ordo_commandlog::AppendError::Retryable(m) => {
-                                ExecFail::Pool(PoolError::Serialization(m.into()))
-                            }
-                            e @ ordo_commandlog::AppendError::DuplicateCorrelation(_) => {
-                                ExecFail::AlreadyLogged(e)
-                            }
-                            other => ExecFail::Compile(format!("log_append_failed: {other}")),
-                        });
+                        return Err(append_failed(e));
                     }
                     // The grants a split's mirror copied, changed or
                     // revoked, each on the log as a grant is, the actor
@@ -1554,11 +1718,12 @@ impl Executor {
                     for g in &mirrored_grants {
                         if let Err(e) = tx.append_group(g).await {
                             let _ = tx.rollback().await;
-                            return Err(match e {
-                                ordo_commandlog::AppendError::Retryable(m) => {
-                                    ExecFail::Pool(PoolError::Serialization(m.into()))
+                            return Err(match append_failed(e) {
+                                // Its correlation is not the write's.
+                                ExecFail::AlreadyLogged(e) => {
+                                    ExecFail::Compile(format!("log_append_failed: {e}"))
                                 }
-                                other => ExecFail::Compile(format!("log_append_failed: {other}")),
+                                other => other,
                             });
                         }
                     }
@@ -1608,14 +1773,14 @@ impl Executor {
     /// committed and nothing is appended.
     pub async fn attach_write<V>(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         value: V,
         caller: String,
         agent: Option<String>,
     ) -> Result<serde_json::Value, ExecFail>
     where
-        V: ordo_conformance::write::PlatformValue + Send + 'static,
+        V: ordo_write::write::PlatformValue + Send + 'static,
     {
         // Appended to this executor's own chain, always. Its one caller is
         // the blob door, and an upload is revertible only because the revert
@@ -1624,7 +1789,7 @@ impl Executor {
             log,
             None,
             Some(self.chain_space()),
-            false,
+            Alone::No,
             None,
             move |db, log| {
                 log.act_for(agent);
@@ -1656,36 +1821,14 @@ impl Executor {
     /// [`Executor::attach_write`] does.
     pub async fn platform_write<W>(
         &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         work: W,
     ) -> Result<serde_json::Value, ExecFail>
     where
         W: FnOnce(
-                &dyn ordo_conformance::write::WriteDb,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
-            + Send
-            + 'static,
-    {
-        self.platform_write_served(log, None, work).await
-    }
-
-    /// [`Executor::platform_write`], serving the peer reads `work` makes
-    /// through their doors with `peers`, as [`Executor::write_chained_served`]
-    /// serves an op's. A routine's run passes [`peer_reads::PeerWrite::routine`].
-    /// `None` serves none: a read of a peer through its door is refused by
-    /// name.
-    pub async fn platform_write_served<W>(
-        &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
-        peers: Option<peer_reads::PeerWrite>,
-        work: W,
-    ) -> Result<serde_json::Value, ExecFail>
-    where
-        W: FnOnce(
-                &dyn ordo_conformance::write::WriteDb,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+                &dyn ordo_write::write::WriteDb,
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
             + Send
             + 'static,
     {
@@ -1693,12 +1836,58 @@ impl Executor {
             log,
             None,
             Some(self.chain_space()),
-            false,
-            peers,
+            Alone::No,
+            None,
             move |db, log| work(db, log),
         )
         .await
         .map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
+    }
+
+    /// [`Executor::platform_write`] for a routine's run: the peer reads
+    /// `work` makes are served through their doors with `peers`, as
+    /// [`Executor::write_chained_served`] serves an op's, and a try that
+    /// lost a race with another write is made again, as an op's is. A lost
+    /// race is ordinary for a run and not its failure. Unlike an op's, no try
+    /// takes the database for itself: a run's body may be slow, and every
+    /// tenant's writes would wait for it. The last try holds up the writes of
+    /// its own tenant ([`Alone::for_run`]), or a slow run beside steady writes
+    /// would never commit.
+    ///
+    /// `turn` is the tenant's turn to write ([`turn::write_turn`]), taken
+    /// before this. It is kept until the commit, over every try. `None` for
+    /// work that did not come from a queue.
+    pub async fn platform_write_served<W>(
+        &self,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
+        peers: Option<peer_reads::PeerWrite>,
+        turn: Option<turn::WriteTurn>,
+        work: W,
+    ) -> Result<serde_json::Value, ExecFail>
+    where
+        W: Fn(
+                &dyn ordo_write::write::WriteDb,
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let out = self
+            .racing(Alone::for_run, |alone| {
+                let w = work.clone();
+                self.attempt(
+                    log.clone(),
+                    None,
+                    Some(self.chain_space()),
+                    alone,
+                    peers.clone(),
+                    move |db, log| w(db, log),
+                )
+            })
+            .await;
+        drop(turn);
+        out.map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
     }
 }
 
@@ -1733,8 +1922,8 @@ impl LoggedExecutor {
 
     pub async fn write_as(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
     ) -> Result<serde_json::Value, ExecFail> {
@@ -1745,8 +1934,8 @@ impl LoggedExecutor {
 
     pub async fn write_leased(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         lease: Option<(String, String)>,

@@ -7,8 +7,8 @@
 use ordo_api::{
     FieldSpec, NotSyncable, OpCost, OpKind, OpSpec, ParamSpec, ParamTy, RefineTier, Syncability,
 };
-use ordo_conformance::Fixture;
 use ordo_syntax::{OpBody, ScalarTy, WriteStmt};
+use ordo_write::Fixture;
 use sha2::{Digest, Sha256};
 
 /// Derive the full spec set from the fixture's registered ops. Every field

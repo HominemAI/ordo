@@ -2162,7 +2162,9 @@
 {"seq": 2165, "item": "e2e-tests-for-run-defects", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 2166, "item": "solid-audit-9-findings-3-of", "ask": 6, "at": "2026-12-27", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 2167, "item": "solid-audit-9-findings-3-of", "ask": 7, "at": "2026-12-27", "status": "decided", "text": "okay take rec.", "source": "record", "read": true}
-{"seq": 2168, "item": "solid-audit-9-findings-3-of", "ask": 8, "at": "2026-12-27T16:06:14Z", "status": "open", "text": "Yes", "source": "page", "read": false}
-{"seq": 2169, "item": "solid-audit-9-findings-3-of", "ask": 0, "at": "2026-12-27T16:06:19Z", "status": "decided", "text": "", "source": "page", "read": false}
-{"seq": 2170, "item": "cli-subcommand-help", "ask": 1, "at": "2026-12-27T16:06:31Z", "status": "open", "text": "Yes", "source": "page", "read": false}
-{"seq": 2171, "item": "cli-subcommand-help", "ask": 0, "at": "2026-12-27T16:06:36Z", "status": "decided", "text": "", "source": "page", "read": false}
+{"seq": 2168, "item": "solid-audit-9-findings-3-of", "ask": 8, "at": "2026-12-27T16:06:14Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2169, "item": "solid-audit-9-findings-3-of", "ask": 0, "at": "2026-12-27T16:06:19Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2170, "item": "cli-subcommand-help", "ask": 1, "at": "2026-12-27T16:06:31Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2171, "item": "cli-subcommand-help", "ask": 0, "at": "2026-12-27T16:06:36Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2172, "item": "solid-audit-9-findings-3-of", "ask": 8, "at": "2026-12-27", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2173, "item": "cli-subcommand-help", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "Yes", "source": "record", "read": true}

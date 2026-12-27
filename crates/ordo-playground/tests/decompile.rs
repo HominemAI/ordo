@@ -12,7 +12,7 @@
 //! There is deliberately no "and this is what it happens to print today"
 //! case: pinning arbitrary output is how a suite starts defending bugs.
 
-use ordo_conformance::Fixture;
+use ordo_conformance::{Fixture, RunOnPsql};
 use ordo_playground::decompile::decompile;
 
 fn wide() -> Fixture {

@@ -1540,8 +1540,14 @@ pub static REGISTRY: &[Setting] = &[
     s(
         "ORDO_PG_SPACE_RESERVE",
         "Databases and pools",
-        r#"0"#,
-        r#""#,
+        r#"a quarter of `ORDO_PG_POOL_SIZE`, at least 1"#,
+        r#"0 to 1 less than the pool"#,
+    ),
+    s(
+        "ORDO_PG_QUEUE_POOL_SIZE",
+        "Databases and pools",
+        r#"2"#,
+        r#"1 to 32"#,
     ),
     s(
         "ORDO_WRITE_RETRIES",
@@ -1554,6 +1560,24 @@ pub static REGISTRY: &[Setting] = &[
         "Databases and pools",
         r#"250 ms"#,
         r#"1 to 10000"#,
+    ),
+    s(
+        "ORDO_WRITE_ALONE_WAIT_MS",
+        "Databases and pools",
+        r#"250 ms"#,
+        r#"10 to 10000"#,
+    ),
+    s(
+        "ORDO_WRITE_ALONE_MAX_SECS",
+        "Databases and pools",
+        r#"20 s"#,
+        r#"1 to 3600"#,
+    ),
+    s(
+        "ORDO_ERASE_WAIT_SECS",
+        "Databases and pools",
+        r#"30 s"#,
+        r#"1 to 3600"#,
     ),
     s(
         "ORDO_APPLY_LOCK_TIMEOUT_MS",
@@ -2065,6 +2089,60 @@ pub static REGISTRY: &[Setting] = &[
         r#"1800 s, or `ORDO_FN_WALL_CEILING_SECS` + 61 if more"#,
         r#"60 to 90000"#,
     ),
+    s(
+        "ORDO_TRIGGERS_CLAIM_ROWS",
+        "Workers and periods",
+        r#"256"#,
+        r#"1 to 4096"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_MAX_ATTEMPTS",
+        "Workers and periods",
+        r#"5"#,
+        r#"1 to 20"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_MAX_ROUNDS",
+        "Workers and periods",
+        r#"20"#,
+        r#"1 to 1000"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
+        "Workers and periods",
+        r#"64 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_BUSY_WAIT_SECS",
+        "Workers and periods",
+        r#"1 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_TURN_WAIT_SECS",
+        "Workers and periods",
+        r#"10 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_RUN_MAX_SECS",
+        "Workers and periods",
+        r#"`ORDO_FN_WALL_CEILING_SECS` + 60"#,
+        r#"30 to 90000"#,
+    ),
+    s(
+        "ORDO_WORKER_QUARANTINE_AFTER",
+        "Workers and periods",
+        r#"10"#,
+        r#"2 to 1000"#,
+    ),
+    s(
+        "ORDO_WORKER_SHUTDOWN_GRACE_SECS",
+        "Workers and periods",
+        r#"10 s"#,
+        r#"1 to 3600"#,
+    ),
     s("ORDO_NODE_BEAT_SECS", "Workers and periods", r#"5"#, r#""#),
     s(
         "ORDO_FN_RUN_RETENTION_DAYS",
@@ -2299,9 +2377,16 @@ fn one(
             .get(file_var.as_str())
             .is_some_and(|v| !v.trim().is_empty());
     let plain = env.get(name).copied();
-    let (source, var, value) = match (file, plain) {
+    // A declared number answers the value in effect, not the raw variable:
+    // an empty one is the default. The boot refused any other bad value.
+    let number = crate::settings_declared::find(name);
+    let in_effect = |raw: &str| match number.map(|n| n.given(Some(raw))) {
+        Some(Ok(n)) => n.map(|n| n.to_string()),
+        _ => Some(raw.to_string()),
+    };
+    let (source, var, value) = match (file, plain.and_then(in_effect)) {
         (true, _) => ("file", Some(file_var), None),
-        (false, Some(v)) => ("environment", Some(name.to_string()), Some(v.to_string())),
+        (false, Some(v)) => ("environment", Some(name.to_string()), Some(v)),
         (false, None) => ("default", None, None),
     };
     let set = source != "default";
@@ -2311,7 +2396,10 @@ fn one(
         "name": name,
         "group": entry.map(|e| e.group).unwrap_or(UNLISTED),
         "default": entry.map(|e| e.default),
-        "range": entry.map(|e| e.range).filter(|r| !r.is_empty()),
+        "range": entry
+            .map(|e| e.range.to_string())
+            .filter(|r| !r.is_empty())
+            .or_else(|| number.and_then(|n| n.range())),
         "family": entry.map(|e| e.name).filter(|n| n.contains("<NAME>")),
         "listed": entry.is_some(),
         "secret": secret,
@@ -2750,6 +2838,79 @@ mod tests {
             missing.is_empty(),
             "read by the code and not in the registry or docs/settings.md: {missing:#?}"
         );
+    }
+
+    /// `default` from a registry row, in `unit`: `3600 s`, `90 days`,
+    /// `250 ms` or `262144 (256 KiB)`. `None` when it is words, or when a
+    /// comma says it depends on another setting.
+    fn number_of(default: &str, unit: ordo_env::Unit) -> Option<u64> {
+        let mut words = default.split_whitespace();
+        let n: u64 = words.next()?.parse().ok()?;
+        match (words.next(), unit) {
+            (Some(w), _) if w.ends_with(',') => None,
+            (Some("days"), ordo_env::Unit::Secs) => Some(n * 86_400),
+            _ => Some(n),
+        }
+    }
+
+    /// Each default lives in one declaration. The registry's text, which
+    /// `docs/settings.md` is held to, may only repeat it.
+    #[test]
+    fn the_registry_repeats_each_declared_default_and_range() {
+        let mut wrong = Vec::new();
+        for n in crate::settings_declared::NUMBERS {
+            let Some(row) = REGISTRY.iter().find(|s| s.name == n.name) else {
+                wrong.push(format!("{} is declared and not in REGISTRY", n.name));
+                continue;
+            };
+            let said = number_of(row.default, n.unit);
+            let declared = match n.unset {
+                ordo_env::Unset::Is(d) => Some(d),
+                ordo_env::Unset::Means(_) => None,
+            };
+            if said != declared {
+                wrong.push(format!(
+                    "{}: REGISTRY says the default is `{}`, the declaration {}",
+                    n.name, row.default, n.unset
+                ));
+            }
+            // `0 to 1 less than the pool` depends on another setting.
+            let in_numbers = !row.range.contains("less than");
+            if in_numbers && !row.range.is_empty() && Some(row.range.replace(',', "")) != n.range()
+            {
+                wrong.push(format!(
+                    "{}: REGISTRY says `{}`, the declaration {:?}",
+                    n.name,
+                    row.range,
+                    n.range()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The report answers what the server runs on, not the raw variable.
+    #[test]
+    fn a_number_is_reported_as_the_value_in_effect() {
+        let env = vars(&[
+            ("ORDO_BLOB_GC_SECS", " 90 "),
+            ("ORDO_RESEAL_CHUNK", ""),
+            ("ORDO_SHARE_MAX_SECS", "0600"),
+        ]);
+        let rows = effective(&env, &BTreeMap::new());
+        let gc = row(&rows, "ORDO_BLOB_GC_SECS");
+        assert_eq!(
+            (&gc["value"], &gc["source"]),
+            (&json!("90"), &json!("environment"))
+        );
+        assert_eq!(gc["range"], json!("1 or more"));
+        assert_eq!(row(&rows, "ORDO_SHARE_MAX_SECS")["value"], json!("600"));
+        let chunk = row(&rows, "ORDO_RESEAL_CHUNK");
+        assert_eq!(
+            (&chunk["value"], &chunk["source"]),
+            (&Value::Null, &json!("default"))
+        );
+        assert_eq!(chunk["default"], json!("256"));
     }
 
     fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {

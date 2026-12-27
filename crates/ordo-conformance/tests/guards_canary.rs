@@ -37,7 +37,7 @@
 mod gc_support;
 
 use gc_support::{ANA, ANON, BRAM, CLEO, DOV, GIL};
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use ordo_schema::ddl_for;
 use serde_json::{json, Value};
 

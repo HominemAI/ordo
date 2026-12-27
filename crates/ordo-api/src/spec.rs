@@ -942,6 +942,16 @@ pub struct PeerRefused {
 /// Implementations answer `Deny` for a space that does not exist or that the
 /// principal has no membership in — never a distinct "no such space", which
 /// would enumerate the deployment's spaces.
+///
+/// # Every method is required
+///
+/// A default here could only answer "let it through", so a wrapper that
+/// forgot to forward one gate would compile, look right, and hold that gate
+/// open for the whole deployment. It happened: until I2 the served door left
+/// `peer_chain` at a default. A required method makes the omission a compile
+/// error, the reason `ordo_crypto::KeyProvider::destroy_space` gives for the
+/// same form. A test's stand-in takes its answers from the one permissive
+/// base, `PermissiveAccess` (feature `test-support`).
 #[async_trait::async_trait]
 pub trait AccessChecker: Send + Sync {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision;
@@ -968,9 +978,8 @@ pub trait AccessChecker: Send + Sync {
     ///   registered one would give a dead-delegation caller two different
     ///   codes — and the difference between them would be a map of the
     ///   deployment's op surface.
-    /// - **Nothing else pays for it.** The default is [`TokenGate::Pass`], so
-    ///   an implementation with no delegations to check does no work and
-    ///   needs no code.
+    /// - **Nothing else pays for it.** An implementation with no delegations
+    ///   to check answers [`TokenGate::Pass`] and does no work.
     ///
     /// It answers about the token and nothing else, with one exception:
     /// `op` is the op the call names, and another deployment's token on
@@ -982,9 +991,7 @@ pub trait AccessChecker: Send + Sync {
     /// shared stream's open and removal (each read added names its own).
     /// Anything else that depends on which op, which space, or which
     /// principal belongs in `check`.
-    async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
-        TokenGate::Pass
-    }
+    async fn token_gate(&self, token: &str, op: &str) -> TokenGate;
 
     /// Whether `token` is one this deployment issued: it verifies, whatever
     /// it may or may not be allowed to do.
@@ -994,27 +1001,17 @@ pub trait AccessChecker: Send + Sync {
     /// cannot run there. Without this a bearer string nobody signed would
     /// hold a stream for the idle window, as many times as it liked. It
     /// decides nothing about access: every read added to the stream still
-    /// meets `check`. The default says yes, for an embedding whose tokens
-    /// are its own business.
-    fn token_known(&self, _token: &str) -> bool {
-        true
-    }
+    /// meets `check`.
+    fn token_known(&self, token: &str) -> bool;
 
     /// The space a tokenless call to a **public** op runs in: the
-    /// deployment's own space (`design-public-path.md` §1). `None`, the
-    /// default, opens no anonymous door at all, so an embedding that does not
-    /// say otherwise answers every tokenless call `access_denied` as before.
-    fn anonymous_space(&self) -> Option<String> {
-        None
-    }
+    /// deployment's own space (`design-public-path.md` §1). `None` opens no
+    /// anonymous door at all: every tokenless call is `access_denied`.
+    fn anonymous_space(&self) -> Option<String>;
 
     /// What kind of caller `token` is, for the one door that treats them
-    /// differently: a person's own download. The default is
-    /// [`CallerKind::Person`], so an embedding that has no delegations or
-    /// share grants changes nothing.
-    fn caller_kind(&self, _token: &str) -> CallerKind {
-        CallerKind::Person
-    }
+    /// differently: a person's own download.
+    fn caller_kind(&self, token: &str) -> CallerKind;
 
     /// Asked only after [`Self::check`] denied: is `space` a tenant still
     /// being set up for the person `token` proves? The answer is the
@@ -1022,11 +1019,8 @@ pub trait AccessChecker: Send + Sync {
     /// [`crate::ErrorCode::TenantNotReady`] instead of `access_denied`.
     ///
     /// It answers only for that person. A caller with no claim to the
-    /// tenant keeps the door's uniform denial. The default is `None`, so an
-    /// embedding with no tenants being set up changes nothing.
-    fn not_ready(&self, _token: &str, _space: &str) -> Option<u64> {
-        None
-    }
+    /// tenant keeps the door's uniform denial.
+    fn not_ready(&self, token: &str, space: &str) -> Option<u64>;
 
     /// Asked only after [`Self::check`] denied: is the door's member list
     /// for `space` behind its database? True when the last rebuild could
@@ -1038,10 +1032,8 @@ pub trait AccessChecker: Send + Sync {
     /// tenant-access-lags-after-join and pool-exhaustion-reads-as-denied).
     ///
     /// It answers only for a verified, live token. A caller with no valid
-    /// token keeps the uniform denial. The default is `false`.
-    fn behind(&self, _token: &str, _space: &str) -> bool {
-        false
-    }
+    /// token keeps the uniform denial.
+    fn behind(&self, token: &str, space: &str) -> bool;
 
     /// Asked only after [`Self::check`] denied: would this caller be
     /// allowed `op` in `space` with a fresher passkey touch, and with
@@ -1051,10 +1043,8 @@ pub trait AccessChecker: Send + Sync {
     /// own token answers yes, a deployment token or a live app session:
     /// its holder is already known to the door, so the answer says nothing
     /// a stranger could use. A capability or delegated token never does,
-    /// since presence is not delegable. The default is `false`.
-    fn presence_required(&self, _token: &str, _space: &str, _op: &str) -> bool {
-        false
-    }
+    /// since presence is not delegable.
+    fn presence_required(&self, token: &str, space: &str, op: &str) -> bool;
 
     /// Asked only after [`Self::check`] denied: was this a grant pinned
     /// under one program version, called in a tenant now on another, where
@@ -1062,11 +1052,8 @@ pub trait AccessChecker: Send + Sync {
     /// refusal's message, naming both versions and the entity, and the door
     /// then answers [`crate::ErrorCode::VersionsDisagree`] in place of its
     /// uniform denial. Only for a verified token whose grant is otherwise
-    /// good in this space: its holder already knows the grant. The default
-    /// is `None`.
-    fn versions_disagree(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
-        None
-    }
+    /// good in this space: its holder already knows the grant.
+    fn versions_disagree(&self, token: &str, space: &str, op: &str) -> Option<String>;
 
     /// Asked only after [`Self::check`] denied, before
     /// [`Self::versions_disagree`]: is this a grant a move with dual writes
@@ -1074,11 +1061,8 @@ pub trait AccessChecker: Send + Sync {
     /// consents again, as a revoked share is, so the door answers
     /// [`crate::ErrorCode::AccessDenied`], the class a client drops that
     /// share's device copy on, with this message naming both versions and
-    /// the fix. Only for a verified token whose grant this is. The default
-    /// is `None`.
-    fn grant_killed(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
-        None
-    }
+    /// the fix. Only for a verified token whose grant this is.
+    fn grant_killed(&self, token: &str, space: &str, op: &str) -> Option<String>;
 
     /// Asked only after [`Self::check`] denied, first: was this another
     /// deployment's call, with a token the identity service signed, that
@@ -1088,30 +1072,22 @@ pub trait AccessChecker: Send + Sync {
     /// setting that would allow it. The class is
     /// [`crate::ErrorCode::TenantNotLetIn`] when the tenant named has not
     /// let the calling space in, else [`crate::ErrorCode::AccessDenied`].
-    /// A token whose signature fails keeps the uniform denial. The default
-    /// is `None`.
-    fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<PeerRefused> {
-        None
-    }
+    /// A token whose signature fails keeps the uniform denial.
+    fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<PeerRefused>;
 
     /// Asked only after [`Self::check`] allowed the call: the deployments
     /// another deployment's call has passed through, oldest first, the
     /// caller last (the `chain` claim of a token the identity service
     /// signed, step G3). Every peer call the op makes passes it on, so a
     /// chain that comes back is refused by name at once (step G5b). Empty
-    /// for any other caller, which is the default.
-    fn peer_chain(&self, _token: &str) -> Vec<String> {
-        Vec::new()
-    }
+    /// for any other caller.
+    fn peer_chain(&self, token: &str) -> Vec<String>;
 
     /// Asked only after [`Self::check`] allowed the call: the calling space
     /// another deployment's call was made from (the `from` claim of a token
     /// the identity service signed, `plan-federation-service-spaces.md`
-    /// I1). `None` for any other caller, and for a token with none, which
-    /// is the default.
-    fn peer_from(&self, _token: &str) -> Option<String> {
-        None
-    }
+    /// I1). `None` for any other caller, and for a token with none.
+    fn peer_from(&self, token: &str) -> Option<String>;
 
     /// Asked only after [`Self::check`] allowed `principal` to call `op`:
     /// does the app developer require a verified email address for this
@@ -1119,15 +1095,10 @@ pub trait AccessChecker: Send + Sync {
     /// message, which names the setting, and the door then refuses with
     /// [`crate::ErrorCode::EmailRequired`].
     ///
-    /// The default is `None`, so an embedding that requires nothing
-    /// changes nothing.
-    ///
     /// When the table that holds addresses cannot be read, the answer is an
     /// [`EmailGate`] with `retryable` set: the call is refused, and the same
     /// call lands once the table is back (owner, 2026-10-22).
-    async fn email_required(&self, _token: &str, _principal: &str, _op: &str) -> Option<EmailGate> {
-        None
-    }
+    async fn email_required(&self, token: &str, principal: &str, op: &str) -> Option<EmailGate>;
 
     /// Record a refusal the door made **without** asking [`Self::check`]:
     /// no token, an op nobody registered, a download that is off or closed
@@ -1138,15 +1109,143 @@ pub trait AccessChecker: Send + Sync {
     /// principal with a relationship to `space`, and to the deployment's
     /// otherwise; the stream's collapse window bounds its volume, as it
     /// does for `check`'s. The door calls it only through
-    /// `router::door_refusal`, the one recording path. The default records
-    /// nothing, for an embedding with no security stream.
-    fn record_refusal(
-        &self,
-        _token: Option<&str>,
-        _space: Option<&str>,
-        _op: &str,
-        _why: DoorRefusal,
-    ) {
+    /// `router::door_refusal`, the one recording path. An
+    /// implementation with no security stream records nothing.
+    fn record_refusal(&self, token: Option<&str>, space: Option<&str>, op: &str, why: DoorRefusal);
+}
+
+#[cfg(feature = "test-support")]
+pub mod access_fakes {
+    //! The one permissive base for a test's stand-in [`AccessChecker`].
+    //!
+    //! Every gate on [`AccessChecker`] is required, so that a wrapper which
+    //! forgets one does not compile. A test that is about one gate should not
+    //! restate the others, so it implements [`PermissiveAccess`]: `check`, and
+    //! the gates it is about. Behind `test-support`: a deployment's build never
+    //! holds these answers.
+
+    use super::{
+        AccessChecker, AccessDecision, CallerKind, DoorRefusal, EmailGate, PeerRefused, TokenGate,
+    };
+
+    /// An [`AccessChecker`] whose every gate but `check` lets the call through
+    /// unless the test says otherwise.
+    #[async_trait::async_trait]
+    pub trait PermissiveAccess: Send + Sync {
+        fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision;
+
+        async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
+            TokenGate::Pass
+        }
+        fn token_known(&self, _token: &str) -> bool {
+            true
+        }
+        fn anonymous_space(&self) -> Option<String> {
+            None
+        }
+        fn caller_kind(&self, _token: &str) -> CallerKind {
+            CallerKind::Person
+        }
+        fn not_ready(&self, _token: &str, _space: &str) -> Option<u64> {
+            None
+        }
+        fn behind(&self, _token: &str, _space: &str) -> bool {
+            false
+        }
+        fn presence_required(&self, _token: &str, _space: &str, _op: &str) -> bool {
+            false
+        }
+        fn versions_disagree(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
+            None
+        }
+        fn grant_killed(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
+            None
+        }
+        fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<PeerRefused> {
+            None
+        }
+        fn peer_chain(&self, _token: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn peer_from(&self, _token: &str) -> Option<String> {
+            None
+        }
+        async fn email_required(
+            &self,
+            _token: &str,
+            _principal: &str,
+            _op: &str,
+        ) -> Option<EmailGate> {
+            None
+        }
+        fn record_refusal(
+            &self,
+            _token: Option<&str>,
+            _space: Option<&str>,
+            _op: &str,
+            _why: DoorRefusal,
+        ) {
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<T: PermissiveAccess> AccessChecker for T {
+        fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
+            PermissiveAccess::check(self, token, space, op)
+        }
+        async fn token_gate(&self, token: &str, op: &str) -> TokenGate {
+            PermissiveAccess::token_gate(self, token, op).await
+        }
+        fn token_known(&self, token: &str) -> bool {
+            PermissiveAccess::token_known(self, token)
+        }
+        fn anonymous_space(&self) -> Option<String> {
+            PermissiveAccess::anonymous_space(self)
+        }
+        fn caller_kind(&self, token: &str) -> CallerKind {
+            PermissiveAccess::caller_kind(self, token)
+        }
+        fn not_ready(&self, token: &str, space: &str) -> Option<u64> {
+            PermissiveAccess::not_ready(self, token, space)
+        }
+        fn behind(&self, token: &str, space: &str) -> bool {
+            PermissiveAccess::behind(self, token, space)
+        }
+        fn presence_required(&self, token: &str, space: &str, op: &str) -> bool {
+            PermissiveAccess::presence_required(self, token, space, op)
+        }
+        fn versions_disagree(&self, token: &str, space: &str, op: &str) -> Option<String> {
+            PermissiveAccess::versions_disagree(self, token, space, op)
+        }
+        fn grant_killed(&self, token: &str, space: &str, op: &str) -> Option<String> {
+            PermissiveAccess::grant_killed(self, token, space, op)
+        }
+        fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<PeerRefused> {
+            PermissiveAccess::peer_refused(self, token, space, op)
+        }
+        fn peer_chain(&self, token: &str) -> Vec<String> {
+            PermissiveAccess::peer_chain(self, token)
+        }
+        fn peer_from(&self, token: &str) -> Option<String> {
+            PermissiveAccess::peer_from(self, token)
+        }
+        async fn email_required(
+            &self,
+            token: &str,
+            principal: &str,
+            op: &str,
+        ) -> Option<EmailGate> {
+            PermissiveAccess::email_required(self, token, principal, op).await
+        }
+        fn record_refusal(
+            &self,
+            token: Option<&str>,
+            space: Option<&str>,
+            op: &str,
+            why: DoorRefusal,
+        ) {
+            PermissiveAccess::record_refusal(self, token, space, op, why)
+        }
     }
 }
 

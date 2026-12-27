@@ -27,7 +27,7 @@
 //! at all — a restore, an import, a fixture, a migration. Isolation must
 //! not rest on ids being lucky.
 
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use serde_json::json;
 
 const ANA: Option<&str> = Some("mem_1");

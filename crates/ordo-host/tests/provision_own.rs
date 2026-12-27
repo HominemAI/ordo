@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::KeyProvider as _;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig};
@@ -880,6 +880,9 @@ mod own {
     struct RefusesNewSpaces(Arc<dyn ordo_crypto::KeyProvider>);
 
     impl ordo_crypto::KeyProvider for RefusesNewSpaces {
+        fn name(&self) -> &'static str {
+            "RefusesNewSpaces"
+        }
         fn create_space(&self, _s: &ordo_crypto::SpaceId) -> Result<(), ordo_crypto::KeyError> {
             Err(ordo_crypto::KeyError::NotLeased)
         }

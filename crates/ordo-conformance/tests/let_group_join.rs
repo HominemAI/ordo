@@ -19,7 +19,7 @@
 //! The executing tests need the conformance cluster
 //! (`scripts/conformance-pg.sh start`). Each owns its own database.
 
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use serde_json::Value;
 
 fn fixture() -> Fixture {

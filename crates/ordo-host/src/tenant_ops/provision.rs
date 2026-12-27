@@ -50,7 +50,7 @@
 //! # The one bootstrap, stated rather than hidden
 //!
 //! `members` is a platform entity, and the platform's membership surface
-//! (`ordo_conformance::membership`) refuses a command whose actor is not
+//! (`ordo_write::membership`) refuses a command whose actor is not
 //! already a member of the space, per DL §3's *"membership commands are
 //! administered from inside the space"*. The founding owner cannot satisfy
 //! that: there is nobody inside the space yet. So this row is written

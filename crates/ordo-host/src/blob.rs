@@ -90,12 +90,12 @@ use ordo_api::{
     ApiError, BlobBody, BlobMeta, BlobPort, BlobRead, BlobRequest, BlobVerb, ErrorCode,
 };
 use ordo_blob::{BlobPipeline, PipelineError, Stored, Upload, UploadIntent};
-use ordo_conformance::write::PlatformValue;
 use ordo_crypto::custody::{BlobHandle, SpaceId};
 use ordo_exec::blob as durable;
 use ordo_exec::FaultClass;
 use ordo_schema::{FieldTy, Schema};
 use ordo_syntax::ScalarTy;
+use ordo_write::write::PlatformValue;
 
 /// The blob port over a live deployment.
 pub struct PlatformBlobs {

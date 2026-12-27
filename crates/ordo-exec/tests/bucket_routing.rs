@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ordo_blob::{BlobStore, StoreResolver};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::custody::{BlobHandle, SpaceId};
 use ordo_exec::bucket::{self, AttachedStores, Attachment, BucketCustody};
 use ordo_exec::creds::{BucketCredentials, Dir};

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::{FixtureExecutor, MemberAccess, DEFAULT_SPACE};
 use serde_json::Value;
 use tower::util::ServiceExt;
@@ -412,8 +412,8 @@ fn every_raised_class_prefix_is_a_wire_class() {
     // The two request-path tiers below the transport.
     const SOURCES: &[(&str, &str)] = &[
         (
-            "ordo-conformance/src/write.rs",
-            include_str!("../../ordo-conformance/src/write.rs"),
+            "ordo-write/src/write.rs",
+            include_str!("../../ordo-write/src/write.rs"),
         ),
         (
             "ordo-exec/src/lib.rs",
@@ -1367,7 +1367,7 @@ async fn widening_what_an_op_discloses_kills_the_grants_pinned_to_it() {
     );
     assert_ne!(narrower_src, ordo_conformance::FIXTURE, "the edit applied");
     let program = ordo_syntax::parse_program(&narrower_src).expect("parses");
-    let keys = ordo_schema::KeyTable::from_env().expect("keys");
+    let keys = ordo_schema::KeyTable::in_force().expect("keys");
     let mut narrower = f.in_space(ordo_host::DEFAULT_SPACE);
     narrower.schema = ordo_schema::build_with_keys(&program, &keys).expect("schema");
     narrower.registry = ordo_sema::Registry::from_program(&program);

@@ -173,6 +173,10 @@ server contains the conformance fixtures" is a sentence worth not having to
 say. **[open]** — recorded here as a finding, not scheduled; the fix is a
 layering change in `ordo-exec`, not a CI change.
 
+2026-12-27: `ordo-exec` no longer depends on it. `Fixture` and the write
+protocol are `ordo-write`. `ordo-host` still does, for the `Pg` handle its
+executor carries.
+
 ### 1.7 The playground binds loopback
 
 `crates/ordo-playground/src/main.rs` hardcodes `let addr =

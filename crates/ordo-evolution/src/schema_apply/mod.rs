@@ -130,8 +130,8 @@ pub use assessed::{Assessed, Probe};
 pub use choices::{Choices, CorrespondRule, Fill, FillMapping};
 pub use conversions::places_unstated;
 pub use execution::{
-    execute, execute_with, ExecFailure, Executed, LockPolicy, LOCK_BACKOFF_MS, LOCK_RETRIES,
-    LOCK_TIMEOUT_MS,
+    execute, execute_with, ExecFailure, Executed, LockPolicy, LOCK_BACKOFF, LOCK_BACKOFF_MS,
+    LOCK_RETRIES, LOCK_TIMEOUT, LOCK_TIMEOUT_MS, LOCK_TRIES,
 };
 pub use fail::SchemaFail;
 pub use forward::{

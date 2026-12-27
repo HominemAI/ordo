@@ -40,12 +40,15 @@ pub enum AppendError {
     /// same instant. The retry loop exists for exactly this and has to be
     /// able to see it.
     Retryable(String),
+    /// The store did not answer within the time a statement has: most often
+    /// the wait for the append lock. Nothing landed, and nothing is broken.
+    TimedOut(String),
 }
 
 impl std::fmt::Display for AppendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppendError::Retryable(m) => write!(f, "{m}"),
+            AppendError::Retryable(m) | AppendError::TimedOut(m) => write!(f, "{m}"),
             AppendError::Shape(e) => write!(f, "{e}"),
             AppendError::DuplicateCorrelation(c) => {
                 write!(f, "a group with correlation `{}` is already logged", c.0)

@@ -349,7 +349,7 @@ pub async fn record_orphans(
 }
 
 pub(super) fn recompile(a: &crate::versions::Artifact) -> Option<Schema> {
-    ordo_conformance::Fixture::from_source(&a.source, "")
+    ordo_write::Fixture::from_source(&a.source, "")
         .ok()
         .map(|f| f.schema)
 }

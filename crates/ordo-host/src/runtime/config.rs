@@ -5,8 +5,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::settings_declared as declared;
 use ordo_api::PageKey;
 use ordo_crypto::SpaceId;
+use ordo_env::Number;
 use ordo_exec::PoolConfig;
 
 use super::blob::blob_from_env;
@@ -352,52 +354,14 @@ pub(super) fn temporary_passwords_from(raw: Option<&str>) -> Result<bool, BootRe
     })
 }
 
-/// `ORDO_AUTH_HANDOFF_SECS`: 1 to 300, unset for the default.
-fn handoff_secs_from(raw: Option<&str>) -> Result<u64, BootRefusal> {
-    let default = crate::auth::handoff::DEFAULT_SECS;
-    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
-        return Ok(default);
-    };
-    match raw.trim().parse::<u64>() {
-        Ok(n) if (1..=crate::auth::handoff::MAX_SECS).contains(&n) => Ok(n),
-        _ => Err(BootRefusal::Invalid {
-            var: "ORDO_AUTH_HANDOFF_SECS",
-            detail: format!(
-                "`{raw}` is not 1 to {} seconds; unset it for the default, {default}",
-                crate::auth::handoff::MAX_SECS
-            ),
-        }),
-    }
-}
-
-/// One bounded number setting: unset is `default`; anything outside
-/// `min..=max` refuses the boot, naming the setting, the bounds and the
-/// default.
-fn bounded_setting(
-    env: &dyn Fn(&str) -> Option<String>,
-    var: &'static str,
-    default: u64,
-    min: u64,
-    max: u64,
-) -> Result<u64, BootRefusal> {
-    let Some(raw) = env(var).filter(|r| !r.trim().is_empty()) else {
-        return Ok(default);
-    };
-    match raw.trim().parse::<u64>() {
-        Ok(n) if (min..=max).contains(&n) => Ok(n),
-        _ => Err(BootRefusal::Invalid {
-            var,
-            detail: format!(
-                "`{}` is not a number from {min} to {max}; unset it for the default, {default}",
-                raw.trim()
-            ),
-        }),
-    }
+/// A declared number over `env`.
+fn number(env: &dyn Fn(&str) -> Option<String>, n: Number) -> Result<u64, BootRefusal> {
+    Ok(n.from_raw(env(n.name).as_deref())?)
 }
 
 /// How many connections the door's store pool may hold
 /// ([`store_pool_config`]).
-pub const STORE_POOL_SIZE_ENV: &str = "ORDO_PG_STORE_POOL_SIZE";
+pub const STORE_POOL_SIZE_ENV: &str = declared::PG_STORE_POOL_SIZE.name;
 
 /// The default for [`STORE_POOL_SIZE_ENV`]: 4.
 ///
@@ -409,15 +373,15 @@ pub const STORE_POOL_SIZE_ENV: &str = "ORDO_PG_STORE_POOL_SIZE";
 /// three other stores carry on while one commit stalls. Connections dial on
 /// demand and close after `ORDO_PG_IDLE_SECS`, so an idle deployment still
 /// holds one, and a busy one at most 3 more than it did.
-pub const STORE_POOL_SIZE_DEFAULT: u64 = 4;
+pub const STORE_POOL_SIZE_DEFAULT: u64 = declared::PG_STORE_POOL_SIZE.default();
 
 /// The most [`STORE_POOL_SIZE_ENV`] accepts: more than one per store buys
 /// nothing, since each store runs one statement at a time.
-pub const STORE_POOL_SIZE_MAX: u64 = 32;
+pub const STORE_POOL_SIZE_MAX: u64 = declared::PG_STORE_POOL_SIZE.cap;
 
 /// How long a store waits for a free connection in that pool, in
 /// milliseconds ([`store_pool_config`]).
-pub const STORE_ACQUIRE_TIMEOUT_ENV: &str = "ORDO_PG_STORE_ACQUIRE_TIMEOUT_MS";
+pub const STORE_ACQUIRE_TIMEOUT_ENV: &str = declared::PG_STORE_ACQUIRE_TIMEOUT.name;
 
 /// The default for [`STORE_ACQUIRE_TIMEOUT_ENV`]: 10 seconds.
 ///
@@ -429,10 +393,10 @@ pub const STORE_ACQUIRE_TIMEOUT_ENV: &str = "ORDO_PG_STORE_ACQUIRE_TIMEOUT_MS";
 /// and the time a person waits on a sign-in page. The request pool keeps
 /// its own 2 s (`ORDO_PG_ACQUIRE_TIMEOUT_MS`): there a long wait is a
 /// queue of requests, which should be refused early.
-pub const STORE_ACQUIRE_TIMEOUT_DEFAULT_MS: u64 = 10_000;
+pub const STORE_ACQUIRE_TIMEOUT_DEFAULT_MS: u64 = declared::PG_STORE_ACQUIRE_TIMEOUT.default();
 
 /// The longest [`STORE_ACQUIRE_TIMEOUT_ENV`] accepts: a minute.
-pub const STORE_ACQUIRE_TIMEOUT_MAX_MS: u64 = 60_000;
+pub const STORE_ACQUIRE_TIMEOUT_MAX_MS: u64 = declared::PG_STORE_ACQUIRE_TIMEOUT.cap;
 
 /// The door's store pool: `pg` resized by [`STORE_POOL_SIZE_ENV`] and
 /// [`STORE_ACQUIRE_TIMEOUT_ENV`]. A value that is not a number in range
@@ -442,20 +406,8 @@ pub fn store_pool_config(
     env: &dyn Fn(&str) -> Option<String>,
     pg: &PoolConfig,
 ) -> Result<PoolConfig, BootRefusal> {
-    let size = bounded_setting(
-        env,
-        STORE_POOL_SIZE_ENV,
-        STORE_POOL_SIZE_DEFAULT,
-        1,
-        STORE_POOL_SIZE_MAX,
-    )?;
-    let wait = bounded_setting(
-        env,
-        STORE_ACQUIRE_TIMEOUT_ENV,
-        STORE_ACQUIRE_TIMEOUT_DEFAULT_MS,
-        1,
-        STORE_ACQUIRE_TIMEOUT_MAX_MS,
-    )?;
+    let size = number(env, declared::PG_STORE_POOL_SIZE)?;
+    let wait = number(env, declared::PG_STORE_ACQUIRE_TIMEOUT)?;
     Ok(PoolConfig {
         size: size as usize,
         acquire_timeout: Duration::from_millis(wait),
@@ -469,22 +421,8 @@ pub fn store_pool_config(
 fn sync_pacing_from(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ordo_api::SyncPacing, BootRefusal> {
-    let (rows_min, rows_max) = ordo_api::SYNC_PAGE_ROWS_BOUNDS;
-    let (wait_min, wait_max) = ordo_api::SYNC_PAGE_WAIT_MS_BOUNDS;
-    let page_rows = bounded_setting(
-        env,
-        "ORDO_SYNC_PAGE_ROWS",
-        ordo_api::DEFAULT_SYNC_PAGE_ROWS as u64,
-        rows_min as u64,
-        rows_max as u64,
-    )?;
-    let page_wait_ms = bounded_setting(
-        env,
-        "ORDO_SYNC_PAGE_WAIT_MS",
-        ordo_api::DEFAULT_SYNC_PAGE_WAIT_MS,
-        wait_min,
-        wait_max,
-    )?;
+    let page_rows = number(env, declared::SYNC_PAGE_ROWS)?;
+    let page_wait_ms = number(env, declared::SYNC_PAGE_WAIT)?;
     Ok(ordo_api::SyncPacing {
         page_rows: page_rows as usize,
         page_wait: Duration::from_millis(page_wait_ms),
@@ -498,85 +436,19 @@ fn sync_pacing_from(
 /// request is served. (Turnstile's timeout and the recovery settings are read
 /// where those are built.)
 fn install_limits(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BootRefusal> {
-    let handoff = bounded_setting(
-        env,
-        "ORDO_AUTH_PROVIDER_HANDOFF_SECS",
-        ordo_identity::HANDOFF_TTL_SECS,
-        10,
-        600,
-    )?;
-    let request = bounded_setting(
-        env,
-        "ORDO_AUTH_PROVIDER_REQUEST_SECS",
-        crate::federation::FETCH_TIMEOUT.as_secs(),
-        1,
-        60,
-    )?;
-    let subject = bounded_setting(
-        env,
-        "ORDO_MAIL_SUBJECT_MAX_BYTES",
-        ordo_egress::smtp::SUBJECT_CAP as u64,
-        20,
-        998,
-    )?;
-    let text = bounded_setting(
-        env,
-        "ORDO_MAIL_TEXT_MAX_BYTES",
-        ordo_egress::smtp::TEXT_CAP as u64,
-        1024,
-        1024 * 1024,
-    )?;
+    let handoff = number(env, declared::PROVIDER_HANDOFF)?;
+    let request = number(env, declared::PROVIDER_REQUEST)?;
+    let subject = number(env, declared::MAIL_SUBJECT_MAX)?;
+    let text = number(env, declared::MAIL_TEXT_MAX)?;
     // The door's identity key fetch (ORDO_IDENTITY_*) and the step door
     // (ORDO_PROMOTION_*): owner, 2026-12-24, a fixed number is a setting.
-    let key_refresh = bounded_setting(
-        env,
-        "ORDO_IDENTITY_REFRESH_SECS",
-        crate::identity_keys::REFRESH_SECS,
-        60,
-        86_400,
-    )?;
-    let key_gap = bounded_setting(
-        env,
-        "ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS",
-        crate::identity_keys::UNKNOWN_KID_GAP_SECS,
-        10,
-        3600,
-    )?;
-    let key_fetch = bounded_setting(
-        env,
-        "ORDO_IDENTITY_FETCH_TIMEOUT_SECS",
-        crate::identity_keys::FETCH_TIMEOUT.as_secs(),
-        1,
-        60,
-    )?;
-    let key_bytes = bounded_setting(
-        env,
-        "ORDO_IDENTITY_KEY_SET_MAX_BYTES",
-        crate::identity_keys::MAX_SET_BYTES as u64,
-        1024,
-        4 * 1024 * 1024,
-    )?;
-    let step_bytes = bounded_setting(
-        env,
-        "ORDO_PROMOTION_MAX_ANSWER_BYTES",
-        crate::step_door::MAX_ANSWER_BYTES as u64,
-        64 * 1024,
-        256 * 1024 * 1024,
-    )?;
-    let step_read = bounded_setting(
-        env,
-        "ORDO_PROMOTION_READ_TIMEOUT_SECS",
-        crate::step_door::READ_SECS,
-        1,
-        3600,
-    )?;
-    let step_clone = bounded_setting(
-        env,
-        "ORDO_PROMOTION_CLONE_TIMEOUT_SECS",
-        crate::step_door::CLONE_SECS,
-        30,
-        3600,
-    )?;
+    let key_refresh = number(env, declared::IDENTITY_REFRESH)?;
+    let key_gap = number(env, declared::IDENTITY_UNKNOWN_KEY_GAP)?;
+    let key_fetch = number(env, declared::IDENTITY_FETCH_TIMEOUT)?;
+    let key_bytes = number(env, declared::IDENTITY_KEY_SET_MAX)?;
+    let step_bytes = number(env, declared::PROMOTION_MAX_ANSWER)?;
+    let step_read = number(env, declared::PROMOTION_READ_TIMEOUT)?;
+    let step_clone = number(env, declared::PROMOTION_CLONE_TIMEOUT)?;
     ordo_identity::set_handoff_ttl_secs(handoff);
     crate::identity_keys::set_limits(key_refresh, key_gap, key_fetch, key_bytes);
     crate::step_door::set_limits(step_bytes, step_read, step_clone);
@@ -648,7 +520,7 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
     let env = |k: &str| std::env::var(k).ok();
     let wildcards = wildcards_from_env()?;
     let returns = return_urls_from_env(wildcards)?;
-    let handoff_secs = handoff_secs_from(env("ORDO_AUTH_HANDOFF_SECS").as_deref())?;
+    let handoff_secs = declared::HANDOFF.read()?;
     let linking = crate::auth::claim::from_vars(&env)
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
     let guest = crate::auth::guest::GuestConfig::from_vars(&env)
@@ -681,27 +553,9 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
     let tenant_providers = tenant_providers_from_env(&returns)?;
     let oidc_defaults = crate::oidc::defaults_from_vars(&env)
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-    let tenant_lock_wait_ms = bounded_setting(
-        &env,
-        crate::tenant_providers::LOCK_WAIT_ENV,
-        crate::tenant_providers::DEFAULT_LOCK_WAIT_MS,
-        crate::tenant_providers::MIN_LOCK_WAIT_MS,
-        crate::tenant_providers::MAX_LOCK_WAIT_MS,
-    )?;
-    let methods_max_age = bounded_setting(
-        &env,
-        crate::auth::methods::MAX_AGE_ENV,
-        crate::auth::methods::DEFAULT_MAX_AGE,
-        0,
-        crate::auth::methods::MAX_MAX_AGE,
-    )?;
-    let password_pending_max = bounded_setting(
-        &env,
-        ordo_identity::provider::PASSWORD_PENDING_MAX_ENV,
-        ordo_identity::provider::PASSWORD_PENDING_MAX as u64,
-        10,
-        1_000_000,
-    )?;
+    let tenant_lock_wait_ms = declared::TENANT_LOCK_WAIT.read()?;
+    let methods_max_age = declared::METHODS_MAX_AGE.read()?;
+    let password_pending_max = declared::PASSWORD_PENDING_MAX.read()?;
     Ok(AuthConfig {
         password_pending_max,
         tenant_providers,
@@ -940,24 +794,8 @@ struct Sessions {
 /// The session lengths, staying signed in, and the session layers.
 fn sessions_from_env() -> Result<Sessions, BootRefusal> {
     let env = |k: &str| std::env::var(k).ok();
-    let session_secs: u64 = parsed(
-        "ORDO_SESSION_SECS",
-        ordo_identity::session::DEFAULT_SESSION_SECS,
-    )?;
-    let session_max_secs: u64 = parsed(
-        "ORDO_SESSION_MAX_SECS",
-        ordo_identity::session::DEFAULT_SESSION_MAX_SECS,
-    )?;
-    if session_secs == 0 {
-        return Err(BootRefusal::Invalid {
-            var: "ORDO_SESSION_SECS",
-            detail: format!(
-                "a token that expires at the instant it is minted authenticates nobody; \
-                 unset it for the default, {}",
-                ordo_identity::session::DEFAULT_SESSION_SECS
-            ),
-        });
-    }
+    let session_secs = declared::SESSION.read()?;
+    let session_max_secs = declared::SESSION_MAX.read()?;
     if session_max_secs < session_secs {
         return Err(BootRefusal::Invalid {
             var: "ORDO_SESSION_MAX_SECS",
@@ -1170,69 +1008,6 @@ pub(super) fn required(var: &'static str, why: &str) -> Result<String, BootRefus
     }
 }
 
-/// One refinement size limit as the boot reads it (`refinement-default` ask
-/// 6). Unset is the default. A value that is not a number, or is 0, refuses
-/// the boot, and the refusal names the variable and its default, as the
-/// owner asked: a limit of 0 would refuse every refinement, and refinement
-/// has no off switch (ruled 2026-10-05).
-fn refine_limit(
-    var: &'static str,
-    raw: Option<&str>,
-    default: usize,
-) -> Result<usize, BootRefusal> {
-    let Some(raw) = raw else {
-        return Ok(default);
-    };
-    let limit: usize = raw.trim().parse().map_err(|_| BootRefusal::Invalid {
-        var,
-        detail: format!("`{raw}` is not a number; unset it for the default, {default}"),
-    })?;
-    if limit == 0 {
-        return Err(BootRefusal::Invalid {
-            var,
-            detail: format!(
-                "a limit of 0 refuses every refinement, and refinement has no off switch; \
-                 unset it for the default, {default}"
-            ),
-        });
-    }
-    Ok(limit)
-}
-
-/// One of the `json` document limits (28b): a positive number, or unset
-/// for the default.
-fn json_limit(var: &'static str, raw: Option<&str>, default: usize) -> Result<usize, BootRefusal> {
-    let Some(raw) = raw else {
-        return Ok(default);
-    };
-    let limit: usize = raw.trim().parse().map_err(|_| BootRefusal::Invalid {
-        var,
-        detail: format!("`{raw}` is not a number; unset it for the default, {default}"),
-    })?;
-    if limit == 0 {
-        return Err(BootRefusal::Invalid {
-            var,
-            detail: format!(
-                "a limit of 0 refuses every json document; unset it for the default, {default}"
-            ),
-        });
-    }
-    Ok(limit)
-}
-
-pub(super) fn parsed<T: std::str::FromStr + std::fmt::Display>(
-    var: &'static str,
-    default: T,
-) -> Result<T, BootRefusal> {
-    match std::env::var(var) {
-        Err(_) => Ok(default),
-        Ok(v) => v.trim().parse().map_err(|_| BootRefusal::Invalid {
-            var,
-            detail: format!("`{v}` is not a number; unset it for the default, {default}"),
-        }),
-    }
-}
-
 impl RuntimeConfig {
     /// `ORDO_CORS_ORIGINS`: a list of exact origins, or `None` when it is
     /// unset. A malformed entry and `*` refuse the boot, so a mistyped origin
@@ -1267,6 +1042,10 @@ impl RuntimeConfig {
     /// Read and validate the environment. **No I/O**, so every refusal
     /// here happens before the first dial.
     pub fn from_env() -> Result<RuntimeConfig, BootRefusal> {
+        // Every declared number and the language layer's settings, whoever
+        // reads them later: a value that cannot be used refuses here.
+        declared::check(&|k: &str| std::env::var(k).ok())?;
+        declared::install_language_settings();
         let pg = database_from_env()?;
         let (addr, shutdown_grace) = socket_from_env()?;
 
@@ -1322,13 +1101,7 @@ impl RuntimeConfig {
             recovery,
             second_factor,
         } = policies_from_env()?;
-        let usage_rollup_secs: u64 = parsed("ORDO_USAGE_ROLLUP_SECS", 3600u64)?;
-        if usage_rollup_secs == 0 {
-            return Err(BootRefusal::Invalid {
-                var: "ORDO_USAGE_ROLLUP_SECS",
-                detail: "a zero-second rollup never sleeps between ticks".into(),
-            });
-        }
+        let usage_rollup_secs = declared::USAGE_ROLLUP.read()?;
 
         // ── the authentication surface ──
         //
@@ -1407,9 +1180,10 @@ fn database_from_env() -> Result<PoolConfig, BootRefusal> {
         acquire_ms,
     } = pg_connection_from_env()?;
     check_pool_limits()?;
-    check_apply_and_live()?;
-    check_request_limits()?;
-    let reserve: usize = parsed("ORDO_PG_SPACE_RESERVE", 0)?;
+    check_apply()?;
+    let reserve = ordo_exec::settings::SPACE_RESERVE
+        .read_given()?
+        .unwrap_or(0) as usize;
     if reserve >= size {
         return Err(BootRefusal::Invalid {
             var: "ORDO_PG_SPACE_RESERVE",
@@ -1454,7 +1228,7 @@ fn pg_connection_from_env() -> Result<PgConnection, BootRefusal> {
         "ORDO_PG_DB",
         "`ordo_conformance` is a test database's name, not a default",
     )?;
-    let port: u16 = parsed("ORDO_PG_PORT", 5432)?;
+    let port = ordo_exec::settings::PORT.read()? as u16;
     // Every on/off setting read with `ordo_env::switch_on` is checked
     // here first, so a value that is neither on nor off refuses the boot
     // by name rather than being read as off (PR 59 finding).
@@ -1478,17 +1252,8 @@ fn pg_connection_from_env() -> Result<PgConnection, BootRefusal> {
         var: "ORDO_PG_PASSWORD_FILE",
         detail: e.to_string(),
     })?;
-    let size: usize = parsed("ORDO_PG_POOL_SIZE", PoolConfig::from_env().size)?;
-    if size == 0 {
-        return Err(BootRefusal::Invalid {
-            var: "ORDO_PG_POOL_SIZE",
-            detail: format!(
-                "a pool of zero connections serves nothing; unset it for the default, {}",
-                PoolConfig::from_env().size
-            ),
-        });
-    }
-    let acquire_ms: u64 = parsed("ORDO_PG_ACQUIRE_TIMEOUT_MS", 2000)?;
+    let size = PoolConfig::from_env().size;
+    let acquire_ms = declared::PG_ACQUIRE_TIMEOUT.read()?;
     Ok(PgConnection {
         host,
         user,
@@ -1500,20 +1265,8 @@ fn pg_connection_from_env() -> Result<PgConnection, BootRefusal> {
     })
 }
 
-/// The pool's limits, read where the pool is built and refused here.
+/// The pool's settings that are not one declared number.
 fn check_pool_limits() -> Result<(), BootRefusal> {
-    // How the bound is **divided** (20a) is read by
-    // `ordo_exec::PoolLimits::from_env` at `Pool::connect`, where the
-    // fields live. What happens here is the refusal: a library treats
-    // an unparseable value as absent, which is right for a library and
-    // wrong for a server, where `ORDO_PG_STATEMENT_TIMEOUT_MS=30s`
-    // would quietly mean the thirty second default by luck and a
-    // misread reserve would quietly mean none.
-    let _: u64 = parsed("ORDO_PG_STATEMENT_TIMEOUT_MS", 30_000)?;
-    // How long an idle connection is kept (25g), read by
-    // `PoolLimits::from_env` and by the invalidation bus for how long a
-    // database keeps its listener. Refused here for the reason above.
-    let _: u64 = parsed("ORDO_PG_IDLE_SECS", 30)?;
     // Whether a busy store pool also logs Postgres's view of it, read
     // at `assemble_program`. Refused here so a misspelt `of` is not
     // quietly `on`.
@@ -1526,76 +1279,14 @@ fn check_pool_limits() -> Result<(), BootRefusal> {
         var: ordo_exec::incident::SNAPSHOT_ENV,
         detail,
     })?;
-    // How a write that lost a serialization race is tried again, read
-    // by `PoolLimits::from_env`, which clamps. Refused here naming the
-    // range, so a value out of it is never silently changed.
-    let env = |k: &str| std::env::var(k).ok();
-    bounded_setting(
-        &env,
-        ordo_exec::WRITE_RETRIES_ENV,
-        u64::from(ordo_exec::PoolLimits::DEFAULT_WRITE_RETRIES),
-        0,
-        u64::from(ordo_exec::PoolLimits::MAX_WRITE_RETRIES),
-    )?;
-    bounded_setting(
-        &env,
-        ordo_exec::WRITE_RETRY_MAX_ENV,
-        ordo_exec::PoolLimits::DEFAULT_WRITE_RETRY_MAX.as_millis() as u64,
-        1,
-        ordo_exec::PoolLimits::MAX_WRITE_RETRY_MAX_MS,
-    )?;
     // The door's store pool, read at `assemble_program`. Refused here
     // naming the range.
-    store_pool_config(&env, &PoolConfig::from_env())?;
-    // The longest `matches` pattern a statement runs, read by
-    // `ordo_exec::regex_max_len`, which clamps. Refused here naming
-    // the range.
-    bounded_setting(
-        &env,
-        ordo_exec::REGEX_MAX_LEN_ENV,
-        ordo_plan::REGEX_MAX_LEN_DEFAULT as u64,
-        1,
-        ordo_exec::REGEX_MAX_LEN_MAX as u64,
-    )?;
-    // How many tenant databases the boot pass, the sweeps and a deploy
-    // dial at once; read by `ordo_exec::route::AttachedPools::new`,
-    // which clamps. Refused here naming the range.
-    bounded_setting(
-        &env,
-        ordo_exec::route::TENANT_DIAL_CONCURRENCY_ENV,
-        ordo_exec::route::TENANT_DIAL_CONCURRENCY_DEFAULT as u64,
-        1,
-        ordo_exec::route::TENANT_DIAL_CONCURRENCY_MAX as u64,
-    )?;
-    // How long a walker waits for a free dial slot before its step for
-    // that tenant fails; read by `AttachedPools::new`, which clamps.
-    // Refused here naming the range and the default.
-    bounded_setting(
-        &env,
-        ordo_exec::route::TENANT_DIAL_WAIT_MS_ENV,
-        ordo_exec::route::TENANT_DIAL_WAIT_DEFAULT.as_millis() as u64,
-        1,
-        ordo_exec::route::TENANT_DIAL_WAIT_MAX_MS,
-    )?;
+    store_pool_config(&|k: &str| std::env::var(k).ok(), &PoolConfig::from_env())?;
     Ok(())
 }
 
-/// The schema apply's lock settings, safe changes, orphans, and the live
-/// stream's limits.
-fn check_apply_and_live() -> Result<(), BootRefusal> {
-    // How long a schema statement waits for its lock, and how the apply
-    // tries again (27d, `plan-evolution-plans.md` §3.7): read by
-    // `schema_apply::LockPolicy::from_env` where the apply runs.
-    // Refused here for the reason above.
-    let _: u64 = parsed(
-        "ORDO_APPLY_LOCK_TIMEOUT_MS",
-        crate::schema_apply::LOCK_TIMEOUT_MS,
-    )?;
-    let _: u32 = parsed("ORDO_APPLY_LOCK_RETRIES", crate::schema_apply::LOCK_RETRIES)?;
-    let _: u64 = parsed(
-        "ORDO_APPLY_LOCK_BACKOFF_MS",
-        crate::schema_apply::LOCK_BACKOFF_MS,
-    )?;
+/// Safe changes and orphans, which are not numbers alone.
+fn check_apply() -> Result<(), BootRefusal> {
     // Whether `ordo apply` makes safe additive changes itself. Refused
     // here when the value is not a switch, and naming the setting.
     if let Ok(v) = std::env::var(crate::schema_apply::SAFE_CHANGES_SETTING) {
@@ -1619,84 +1310,6 @@ fn check_apply_and_live() -> Result<(), BootRefusal> {
             });
         }
     }
-    // The shared live stream's idle window and read cap (27s), read by
-    // `ordo_api::LiveSettings::from_env` where the door is built.
-    // Refused here for the reason above, and a cap of zero refuses too:
-    // a stream that admits no read serves nothing.
-    let _: u64 = parsed(
-        "ORDO_LIVE_IDLE_CLOSE_SECS",
-        ordo_api::live::DEFAULT_IDLE_CLOSE_SECS,
-    )?;
-    let live_reads: usize = parsed(
-        "ORDO_LIVE_MAX_READS",
-        ordo_api::live::DEFAULT_MAX_READS_PER_STREAM,
-    )?;
-    if live_reads == 0 {
-        return Err(BootRefusal::Invalid {
-            var: "ORDO_LIVE_MAX_READS",
-            detail: "a live stream that carries no reads serves nothing".into(),
-        });
-    }
-    // How often a quiet feed asks the door again, read by
-    // `ordo_api::LiveSettings::from_env`. Outside its bounds refuses:
-    // 0 would spin, and past an hour a logout leaves a feed open too
-    // long.
-    let recheck: u64 = parsed(
-        "ORDO_LIVE_RECHECK_SECS",
-        ordo_api::live::DEFAULT_RECHECK_SECS,
-    )?;
-    let (lo, hi) = ordo_api::live::RECHECK_SECS_BOUNDS;
-    if !(lo..=hi).contains(&recheck) {
-        return Err(BootRefusal::Invalid {
-            var: "ORDO_LIVE_RECHECK_SECS",
-            detail: format!(
-                "`{recheck}` is outside {lo} to {hi}; unset it for the default, {}",
-                ordo_api::live::DEFAULT_RECHECK_SECS
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// A refinement's limits, a person's own download, and a `json` document's
-/// limits.
-fn check_request_limits() -> Result<(), BootRefusal> {
-    // A refinement's size limits (`refinement-default` ask 6), read by
-    // `ordo_api::RefineLimits::from_env` where the door is built.
-    // Refused here for the reason above. Zero refuses too: a limit of
-    // no conditions, or an `in` of no values, turns the feature off,
-    // and refinement has no off switch (ruled 2026-10-05).
-    for (var, default) in [
-        (
-            "ORDO_REFINE_MAX_CONDITIONS",
-            ordo_api::refine::DEFAULT_MAX_CONDITIONS,
-        ),
-        (
-            "ORDO_REFINE_MAX_IN_VALUES",
-            ordo_api::refine::DEFAULT_MAX_IN_VALUES,
-        ),
-        ("ORDO_REFINE_MAX_LIMIT", ordo_api::refine::DEFAULT_MAX_LIMIT),
-    ] {
-        refine_limit(var, std::env::var(var).ok().as_deref(), default)?;
-    }
-    // A person's own download (owner ruling 2026-10-22), read by
-    // `ordo_api::download::DownloadLimits::from_env` where the door is
-    // built. Refused here for the reason above.
-    ordo_api::download::DownloadLimits::parse(
-        std::env::var("ORDO_OWN_DOWNLOAD_PER_HOUR").ok().as_deref(),
-        std::env::var("ORDO_OWN_DOWNLOAD_MAX_BYTES").ok().as_deref(),
-    )
-    .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-    // A `json` document's size and depth limits (28b), read by
-    // `ordo_api::json::limits` where the door is built. Refused here
-    // for the reason above; zero refuses too, since a limit of nothing
-    // would refuse every document.
-    for (var, default) in [
-        ("ORDO_JSON_MAX_BYTES", ordo_api::json::DEFAULT_MAX_BYTES),
-        ("ORDO_JSON_MAX_DEPTH", ordo_api::json::DEFAULT_MAX_DEPTH),
-    ] {
-        json_limit(var, std::env::var(var).ok().as_deref(), default)?;
-    }
     Ok(())
 }
 
@@ -1711,7 +1324,7 @@ fn socket_from_env() -> Result<(SocketAddr, Duration), BootRefusal> {
         var: "ORDO_HOST_ADDR",
         detail: format!("`{addr_text}` is not an address:port"),
     })?;
-    let shutdown_grace = Duration::from_secs(parsed("ORDO_SHUTDOWN_GRACE_SECS", 30u64)?);
+    let shutdown_grace = declared::SHUTDOWN_GRACE.read_duration()?;
     Ok((addr, shutdown_grace))
 }
 
@@ -1874,20 +1487,14 @@ fn usage_flush_from_env() -> Result<(String, u64), BootRefusal> {
     //
     // Both periods are tuning knobs with a stated default, never a
     // refused boot when unset — the same posture `ORDO_PG_POOL_SIZE`
-    // takes above. `parsed` already refuses a value that is set and
+    // takes above. The reader refuses a value that is set and
     // does not parse, which is the owner's ruling: configurable, and a
     // malformed value refuses rather than silently falling back.
     let replica = match std::env::var("ORDO_REPLICA_ID") {
         Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => random_replica_id(),
     };
-    let usage_flush_secs: u64 = parsed("ORDO_USAGE_FLUSH_SECS", 60u64)?;
-    if usage_flush_secs == 0 {
-        return Err(BootRefusal::Invalid {
-            var: "ORDO_USAGE_FLUSH_SECS",
-            detail: "a zero-second flush never sleeps between ticks".into(),
-        });
-    }
+    let usage_flush_secs = declared::USAGE_FLUSH.read()?;
     Ok((replica, usage_flush_secs))
 }
 
@@ -2054,29 +1661,6 @@ fn accounts_from_env() -> Result<Accounts, BootRefusal> {
 }
 
 #[cfg(test)]
-mod refine_limits {
-    use super::*;
-
-    /// The boot refuses a refinement limit of 0 or a non-number, naming
-    /// the variable and its default (`refinement-default` ask 6, R8).
-    #[test]
-    fn a_zero_or_non_number_limit_refuses_the_boot_naming_the_default() {
-        let var = "ORDO_REFINE_MAX_IN_VALUES";
-        assert_eq!(refine_limit(var, None, 200).unwrap(), 200);
-        assert_eq!(refine_limit(var, Some(" 500 "), 200).unwrap(), 500);
-        for raw in ["0", "many", "-1", "", "1.5"] {
-            let e = refine_limit(var, Some(raw), 200)
-                .expect_err(raw)
-                .to_string();
-            assert!(e.starts_with(var), "{e}");
-            assert!(e.contains("the default, 200"), "{e}");
-        }
-        let e = refine_limit(var, Some("0"), 200).unwrap_err().to_string();
-        assert!(e.contains("no off switch"), "{e}");
-    }
-}
-
-#[cfg(test)]
 mod sync_pacing_settings {
     use super::*;
 
@@ -2131,44 +1715,16 @@ mod fixed_values_as_settings {
 
     #[test]
     fn a_bad_value_refuses_the_boot_naming_the_setting_and_the_default() {
-        let none = |_: &str| None;
-        assert_eq!(
-            bounded_setting(&none, "ORDO_AUTH_PROVIDER_HANDOFF_SECS", 60, 10, 600).unwrap(),
-            60
-        );
+        let read = |raw: Option<&str>| {
+            let raw = raw.map(str::to_string);
+            number(&move |_| raw.clone(), declared::PROVIDER_HANDOFF)
+        };
+        assert_eq!(read(None).unwrap(), 60);
+        assert_eq!(read(Some(" 90 ")).unwrap(), 90);
         for raw in ["0", "9", "601", "x", "-1", "1.5"] {
-            let env = move |_: &str| Some(raw.to_string());
-            let e = bounded_setting(&env, "ORDO_AUTH_PROVIDER_HANDOFF_SECS", 60, 10, 600)
-                .expect_err(raw)
-                .to_string();
+            let e = read(Some(raw)).expect_err(raw).to_string();
             assert!(e.contains("ORDO_AUTH_PROVIDER_HANDOFF_SECS"), "{e}");
             assert!(e.contains("the default, 60"), "{e}");
-        }
-        let env = |_: &str| Some(" 90 ".to_string());
-        assert_eq!(
-            bounded_setting(&env, "ORDO_AUTH_PROVIDER_HANDOFF_SECS", 60, 10, 600).unwrap(),
-            90
-        );
-    }
-}
-
-#[cfg(test)]
-mod json_limits {
-    use super::*;
-
-    /// The boot refuses a json size or depth limit of 0 or a non-number,
-    /// naming the variable and its default (28b).
-    #[test]
-    fn a_zero_or_non_number_json_limit_refuses_the_boot_naming_the_default() {
-        let var = "ORDO_JSON_MAX_BYTES";
-        assert_eq!(json_limit(var, None, 262144).unwrap(), 262144);
-        assert_eq!(json_limit(var, Some("1048576"), 262144).unwrap(), 1048576);
-        for raw in ["0", "big", "-1", ""] {
-            let e = json_limit(var, Some(raw), 262144)
-                .expect_err(raw)
-                .to_string();
-            assert!(e.starts_with(var), "{e}");
-            assert!(e.contains("the default, 262144"), "{e}");
         }
     }
 }

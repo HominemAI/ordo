@@ -46,22 +46,18 @@ pub const PINS_RECONCILE_SETTING: &str = "pins.reconcile_interval";
 pub const PINS_RECONCILE_ENV: &str = "ORDO_PINS_RECONCILE_SECS";
 /// Its default, in seconds.
 pub const PINS_RECONCILE_DEFAULT: u64 = 30;
+/// [`PINS_RECONCILE_ENV`], declared.
+pub const PINS_RECONCILE: ordo_env::Number = ordo_env::Number::new(
+    PINS_RECONCILE_ENV,
+    ordo_env::Unit::Secs,
+    PINS_RECONCILE_DEFAULT,
+)
+.at_least(1);
 
 /// [`PINS_RECONCILE_ENV`], or the default when unset. A value that is not
 /// a whole number of seconds from 1 is refused at boot, naming it.
 pub fn pins_reconcile_from_env() -> Result<std::time::Duration, String> {
-    match std::env::var(PINS_RECONCILE_ENV) {
-        Err(_) => Ok(std::time::Duration::from_secs(PINS_RECONCILE_DEFAULT)),
-        Ok(v) if v.trim().is_empty() => Ok(std::time::Duration::from_secs(PINS_RECONCILE_DEFAULT)),
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(n) if n >= 1 => Ok(std::time::Duration::from_secs(n)),
-            _ => Err(format!(
-                "{PINS_RECONCILE_SETTING} ({PINS_RECONCILE_ENV}) is `{v}`: it is a whole number \
-                 of seconds, 1 or more. Set {PINS_RECONCILE_ENV}={PINS_RECONCILE_DEFAULT}, the \
-                 default, or unset it"
-            )),
-        },
-    }
+    PINS_RECONCILE.read_duration().map_err(|e| e.detail)
 }
 
 /// The open deployment-wide rollout, `(id, target)`, read inside `tx` after

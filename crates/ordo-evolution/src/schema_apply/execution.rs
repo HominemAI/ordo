@@ -1,5 +1,6 @@
 use super::rename::is_rename_record;
 use super::statement::{Phase, Step};
+use ordo_env::{Number, Unit};
 use ordo_exec::migrate;
 use ordo_exec::{Pool, PoolError};
 use std::time::Duration;
@@ -27,6 +28,17 @@ pub const LOCK_RETRIES: u32 = 5;
 /// `ORDO_APPLY_LOCK_BACKOFF_MS` when unset: the pause before the first
 /// retry. It doubles each retry after that.
 pub const LOCK_BACKOFF_MS: u64 = 500;
+
+/// `ORDO_APPLY_LOCK_TIMEOUT_MS`, declared.
+pub const LOCK_TIMEOUT: Number =
+    Number::new("ORDO_APPLY_LOCK_TIMEOUT_MS", Unit::Millis, LOCK_TIMEOUT_MS);
+/// `ORDO_APPLY_LOCK_RETRIES`, declared.
+pub const LOCK_TRIES: Number =
+    Number::new("ORDO_APPLY_LOCK_RETRIES", Unit::Count, LOCK_RETRIES as u64)
+        .at_most(u32::MAX as u64);
+/// `ORDO_APPLY_LOCK_BACKOFF_MS`, declared.
+pub const LOCK_BACKOFF: Number =
+    Number::new("ORDO_APPLY_LOCK_BACKOFF_MS", Unit::Millis, LOCK_BACKOFF_MS);
 
 /// How long a DDL statement waits for its lock, and how the apply tries
 /// again when it does not get it (`plan-evolution-plans.md` §3.7).
@@ -62,36 +74,12 @@ impl Default for LockPolicy {
 
 impl LockPolicy {
     /// The environment's values, the defaults for what it leaves unset.
-    ///
-    /// A value that is not a number reads as unset here, which is the
-    /// library's half of the bargain `ordo_exec::PoolLimits::from_env`
-    /// strikes: the server's `RuntimeConfig::from_env` refuses the boot on
-    /// the same variable, so a deployment never runs on a default it did
-    /// not choose, and a tool or test that sets nothing still works.
+    /// Checked at boot.
     pub fn from_env() -> LockPolicy {
-        let var = |k: &str| std::env::var(k).ok();
-        LockPolicy::parse(
-            var("ORDO_APPLY_LOCK_TIMEOUT_MS").as_deref(),
-            var("ORDO_APPLY_LOCK_RETRIES").as_deref(),
-            var("ORDO_APPLY_LOCK_BACKOFF_MS").as_deref(),
-        )
-    }
-
-    /// [`LockPolicy::from_env`] over given values, so the reading is
-    /// testable without touching the process environment.
-    pub fn parse(
-        timeout_ms: Option<&str>,
-        retries: Option<&str>,
-        backoff_ms: Option<&str>,
-    ) -> LockPolicy {
-        let num = |v: Option<&str>| v.and_then(|s| s.trim().parse::<u64>().ok());
-        let d = LockPolicy::default();
         LockPolicy {
-            lock_timeout: num(timeout_ms).map_or(d.lock_timeout, Duration::from_millis),
-            retries: num(retries)
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(d.retries),
-            backoff: num(backoff_ms).map_or(d.backoff, Duration::from_millis),
+            lock_timeout: LOCK_TIMEOUT.checked_duration(),
+            retries: LOCK_TRIES.checked() as u32,
+            backoff: LOCK_BACKOFF.checked_duration(),
         }
     }
 

@@ -11,7 +11,7 @@
 //!   or a rollout answers `server_busy` with `Retry-After`, never a 500.
 //!
 //! The type is [`ordo_fault::Fail`], the write protocol's too
-//! (`ordo_conformance::write::WriteFail`). A `PoolError` becomes one
+//! (`ordo_write::write::WriteFail`). A `PoolError` becomes one
 //! through its own `From` (in `ordo-pool`).
 
 use ordo_exec::PoolError;

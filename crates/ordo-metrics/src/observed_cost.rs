@@ -42,6 +42,7 @@ use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
 };
+use ordo_env::{Number, Unit};
 use serde_json::{json, Value};
 
 /// `std.deployment.observedCost($space?, $bySpace?)`.
@@ -57,6 +58,14 @@ pub const MAX_SPACE_ENTRIES_ENV: &str = "ORDO_OBSERVED_COST_MAX_SPACE_ENTRIES";
 pub const DEFAULT_MAX_OPS: usize = 4096;
 /// The per-tenant cap when the setting is unset.
 pub const DEFAULT_MAX_SPACE_ENTRIES: usize = 10_000;
+/// [`MAX_OPS_ENV`], declared.
+pub const MAX_OPS: Number = Number::new(MAX_OPS_ENV, Unit::Count, DEFAULT_MAX_OPS as u64);
+/// [`MAX_SPACE_ENTRIES_ENV`], declared.
+pub const MAX_SPACE_ENTRIES: Number = Number::new(
+    MAX_SPACE_ENTRIES_ENV,
+    Unit::Count,
+    DEFAULT_MAX_SPACE_ENTRIES as u64,
+);
 
 /// The caps. Read once, when the registry is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,20 +84,11 @@ impl Default for ObservedCostConfig {
 }
 
 impl ObservedCostConfig {
-    /// The caps from the environment. A value that is not a whole number
-    /// keeps the default and is reported on stderr naming the setting,
-    /// because metrics must never stop a boot.
+    /// The caps from the environment, checked at boot.
     pub fn from_env() -> ObservedCostConfig {
-        let read = |var: &str, default: usize| match std::env::var(var) {
-            Ok(v) => v.trim().parse::<usize>().unwrap_or_else(|_| {
-                eprintln!("  {var}={v:?} is not a whole number; using {default}");
-                default
-            }),
-            Err(_) => default,
-        };
         ObservedCostConfig {
-            max_ops: read(MAX_OPS_ENV, DEFAULT_MAX_OPS),
-            max_space_entries: read(MAX_SPACE_ENTRIES_ENV, DEFAULT_MAX_SPACE_ENTRIES),
+            max_ops: MAX_OPS.checked() as usize,
+            max_space_entries: MAX_SPACE_ENTRIES.checked() as usize,
         }
     }
 }

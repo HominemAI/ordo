@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ordo_commandlog::{SpaceId, Timestamp, Value};
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use ordo_crypto::{
     Anchor, BlindValue, Epoch, KeyError, KeyLease, KeyProvider, NonceBase, Purpose, SealedHandle,
     SpaceId as CryptoSpace,
@@ -289,6 +289,9 @@ impl Interposed {
 }
 
 impl KeyProvider for Interposed {
+    fn name(&self) -> &'static str {
+        "Interposed"
+    }
     fn release(&self, s: &CryptoSpace, p: Purpose, c: &str) -> Result<KeyLease, KeyError> {
         self.inner.release(s, p, c)
     }

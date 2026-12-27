@@ -24,7 +24,10 @@ futures = "0.3"
 ordo-api = { path = "../ordo-api" }
 ordo-blob = { path = "../ordo-blob" }
 ordo-commandlog = { path = "../ordo-commandlog" }
+# `Pg`, the `psql` handle `FixtureExecutor`, `MemberAccess` and the engine
+# builder the suites call still carry. The write protocol is `ordo-write`.
 ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 # The egress kernel. `ordo-host` may depend on it; the reverse is what
 # `ordo-egress/tests/holds_nothing.rs` forbids, and the asymmetry *is* §7b's
 # fifth pin — this crate holds the `KeyProvider` and the pool, and the crate
@@ -67,6 +70,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "0.26"
 
 [dev-dependencies]
+# `test-support`: the permissive base a test's access checker starts from.
+ordo-api = { path = "../ordo-api", features = ["test-support"] }
 # `tests/promotion.rs` matches the step door's failure on the shared door
 # client's typed error.
 ordo-door-client = { path = "../ordo-door-client" }

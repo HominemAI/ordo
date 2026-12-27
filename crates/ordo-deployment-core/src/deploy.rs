@@ -70,11 +70,11 @@
 use std::sync::{Arc, RwLock};
 
 use ordo_api::{OpRegistry, OpSpec, RegistryHandle, SpecError};
-use ordo_conformance::Fixture;
 use ordo_evolution::versions::{self as artifacts, Versions};
 use ordo_exec::registry::RegistryRefusal;
 use ordo_exec::shape::Drift;
 use ordo_exec::{Pool, PoolConfig};
+use ordo_write::Fixture;
 use serde_json::Value;
 
 use crate::shape::{ShapeRefusal, ShapeReport};
@@ -669,7 +669,7 @@ pub const TEST_UNCOMPILABLE: &str = "ORDO_TEST_UNCOMPILABLE";
 /// Compile a stored version's source under this release. The one compile
 /// of a stored version: the load at boot, a version loaded beside the
 /// active one, and the release check all come through here.
-pub fn compile_stored(stored: &artifacts::Artifact) -> Result<ordo_conformance::Fixture, String> {
+pub fn compile_stored(stored: &artifacts::Artifact) -> Result<ordo_write::Fixture, String> {
     if cfg!(debug_assertions) {
         if let Ok(named) = std::env::var(TEST_UNCOMPILABLE) {
             if named.split(',').any(|v| v.trim() == stored.version) {
@@ -681,7 +681,7 @@ pub fn compile_stored(stored: &artifacts::Artifact) -> Result<ordo_conformance::
             }
         }
     }
-    ordo_conformance::Fixture::from_source(&stored.source, "")
+    ordo_write::Fixture::from_source(&stored.source, "")
 }
 
 /// Compile a stored artifact, gate it, and hand back something swappable.

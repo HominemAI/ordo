@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 mod support;
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps};
 use ordo_host::tenant_ops;

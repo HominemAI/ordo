@@ -285,7 +285,7 @@ impl FixtureExecutor {
 ///
 /// A **database** failure never comes here. It reaches the door as the
 /// pool's typed error, whether a read or a write met it
-/// (`ordo_conformance::write::WriteFail::Store` carries it through the
+/// (`ordo_write::write::WriteFail::Store` carries it through the
 /// protocol), and [`exec_failure`] answers it by its variant through
 /// `ordo_exec::pool_refusal` (AGENTS.md rule 9; owner 2026-12-05,
 /// `rule-9-the-database-error-loses`).
@@ -301,7 +301,7 @@ impl FixtureExecutor {
 ///
 /// # The hazard this seam still carries
 ///
-/// It is a **string** seam. `ordo-conformance`'s write protocol returns
+/// It is a **string** seam. `ordo-write`'s write protocol returns
 /// `Result<_, String>` and encodes its class in a prefix by convention;
 /// nothing in the type system requires a new refusal to carry one, or to
 /// spell it the way the inventory spells it. A typo (`tree_cyle:`) or a
@@ -310,7 +310,7 @@ impl FixtureExecutor {
 /// The protocol's error type is `WriteFail` now, so a store error can no
 /// longer be mistaken for a refusal; a refusal's class is still its prefix.
 /// Typing each refusal's class too needs the wire inventory below
-/// `ordo-api`, where the protocol (`ordo-conformance`, the language layer)
+/// `ordo-api`, where the protocol (`ordo-write`, the language layer)
 /// can name it. Two things stand in for it meanwhile:
 ///
 /// 1. this function no longer enumerates classes by hand — it asks the
@@ -688,7 +688,8 @@ mod tests {
         let refused = ExecFail::Compile(format!("invalid_param: {own}"));
         assert_eq!(answered(exec_failure(refused)), own);
         let odd = "could not extend file base/16384: no space left on device";
-        let lock = PoolError::LockTimeout(odd.into());
+        let driver = std::io::Error::other("the driver's");
+        let lock = PoolError::LockTimeout(ordo_exec::DbDetail::caused_by(odd, driver));
         for e in [PoolError::db(odd), lock] {
             let got = answered(exec_failure(ExecFail::Pool(e)));
             assert_eq!(got, ordo_api::error::DATABASE_WORDS_HIDDEN);

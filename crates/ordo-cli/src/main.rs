@@ -632,6 +632,8 @@ fn gen_command(rest: &[String]) -> Option<String> {
 }
 
 fn main() {
+    // The settings the language layer is given, before anything compiles.
+    ordo_host::settings_declared::install_language_settings();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         usage()

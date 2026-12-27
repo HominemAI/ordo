@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use ordo_api::{BoundParams, ErrorCode};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::admission::{
     Admission, Arrival, Ceiling, Outcome, PolicyChange, PolicyStore, Way, SET_ADMISSION,
 };

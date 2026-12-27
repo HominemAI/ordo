@@ -19,7 +19,7 @@ use axum::http::{Request, StatusCode};
 use ordo_api::{
     router, AccessChecker, AccessDecision, ApiState, MemoryBus, MemoryReplayCache, PageKey,
 };
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::pause::PausePolicy;
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps};

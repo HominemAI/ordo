@@ -26,6 +26,7 @@ use ordo_playground::server::{router, App};
 
 #[tokio::main]
 async fn main() {
+    ordo_host::settings_declared::install_language_settings();
     let app = App::load().expect("fixtures compile");
     for (db, r) in app.seed() {
         match r {

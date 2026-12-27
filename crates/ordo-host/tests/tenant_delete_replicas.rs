@@ -198,3 +198,114 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
         "the attachment was released and {own_db} was not dropped"
     );
 }
+
+/// A deletion on A destroys the tenant's keys and then cannot delete its rows:
+/// a write is in the way until `ORDO_ERASE_WAIT_SECS`. B is told as soon as
+/// the keys are gone, while A still waits, and refuses the tenant. It went on
+/// serving it from the keys it held in memory. The owner then sends the
+/// deletion again, to B, and it finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_that_stops_halfway_is_refused_on_every_replica_and_can_be_finished() {
+    let bundles = std::env::temp_dir().join("ordo-delete-half-bundles");
+    std::fs::create_dir_all(&bundles).expect("bundle dir");
+    let settings = [
+        ("ORDO_ACCESS_REFRESH_SECS", "3600"),
+        (
+            "ORDO_EXIT_BUNDLE_DIR",
+            bundles.to_str().expect("utf-8 path"),
+        ),
+        ("ORDO_ERASE_WAIT_SECS", "6"),
+    ];
+    let on = |id: &'static str| -> Vec<(&str, &str)> {
+        settings
+            .into_iter()
+            .chain([("ORDO_REPLICA_ID", id)])
+            .collect()
+    };
+    let a = Deployment::boot_with("ordo_delete_half", &on("rep-a")).await;
+    let olga = actors::found(&a, 2, "Olga");
+    let space = olga.space.clone();
+    let b = a.replica(&on("rep-b")).await;
+    let s = actors::sign_in(&b, &olga.device, json!({"space": space}));
+    assert_eq!(s.status, 200, "sign-in on B: {}", s.text());
+    let on_b = s.json()["token"].as_str().expect("token").to_string();
+    let served = read(&b, &space, &on_b);
+    assert_eq!(served.status, 200, "B serves it: {}", served.text());
+    let unknown = shape(&read(&b, "nosuchspace", &on_b));
+    let present = actors::step_up(&a, &olga.device, &olga.token);
+    let present_b = actors::step_up(&b, &olga.device, &on_b);
+
+    let connect = |db: String| async move {
+        ordo_exec::Pool::connect(authz_support::cfg(&db))
+            .await
+            .expect("a pool")
+    };
+    let control = connect(a.db.clone()).await;
+    let id = ordo_crypto::SpaceId(space.clone());
+    let own = ordo_exec::spacedb::lookup(&control, &id)
+        .await
+        .expect("attachment read")
+        .expect("a database of its own");
+    let own = connect(own.db).await;
+
+    // The deletion is stopped where it destroys the keys, which is after it
+    // waited for the tenant's writes. Then a write gets in its way.
+    let keys = control.begin().await.unwrap();
+    keys.rows(&format!(
+        "SELECT 1 FROM \"$keycustody\" WHERE \"space\" = {} FOR UPDATE",
+        ordo_exec::sql_lit(&space)
+    ))
+    .await
+    .unwrap();
+    let delete = |d: &Deployment, token: &str| {
+        let confirm = json!({"confirm": space});
+        actors::op(d, &space, token, "DELETE", "std.space.delete", &confirm)
+    };
+    let write = own.begin().await.unwrap();
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| {
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| delete(&a, &present));
+            let started = Instant::now();
+            let waiting = "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                       AND query LIKE 'DELETE FROM \"$keycustody\"%' \
+                       AND datname = current_database()";
+            while handle.block_on(control.rows(waiting)).unwrap().is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(5), "{}", a.log());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            handle.block_on(async {
+                write
+                    .rows(&format!(
+                        "SELECT pg_advisory_xact_lock_shared({}, {})",
+                        ordo_exec::turn::GATE_LOCK_NS,
+                        ordo_exec::commandlog::space_lock_key(&ordo_commandlog::SpaceId(
+                            space.clone()
+                        ))
+                    ))
+                    .await
+                    .unwrap();
+                keys.rollback().await.unwrap();
+            });
+
+            let started = Instant::now();
+            while shape(&read(&b, &space, &on_b)) != unknown {
+                assert!(
+                    started.elapsed() < HEARD_WITHIN,
+                    "B still serves the tenant; its log:\n{}",
+                    b.log()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!first.is_finished(), "B heard only once A had given up");
+            let first = first.join().expect("the first deletion");
+            assert_eq!(first.status, 503, "{}", first.text());
+            assert!(first.text().contains("Send the same"), "{}", first.text());
+        })
+    });
+    assert_eq!(shape(&read(&b, &space, &on_b)), unknown, "and it stays so");
+
+    write.rollback().await.unwrap();
+    let again = delete(&b, &present_b);
+    assert_eq!(again.status, 200, "{}\n{}", again.text(), b.log());
+}

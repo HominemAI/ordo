@@ -16,7 +16,7 @@
 //! value of the wrong type. The filtering tests need the conformance
 //! cluster; the refusals touch no database.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::Value;
 
 const PROGRAM: &str = "\

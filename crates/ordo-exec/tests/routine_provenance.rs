@@ -24,7 +24,7 @@
 //! their `routine …` bodies need a declaration form that is `[lean]` and not
 //! owed.
 
-use ordo_conformance::{canonical, Fixture, Pg};
+use ordo_conformance::{canonical, Fixture, Pg, RunOnPsql};
 use ordo_exec::triggers::{self, TriggerContext, Woken};
 use ordo_plan::plan;
 use ordo_sema::{Clock, Provenance};

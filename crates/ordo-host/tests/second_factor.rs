@@ -6,6 +6,7 @@
 //! bytes a real authenticator emits, and the routes verify them as they would
 //! verify a person's.
 
+use ordo_conformance::RunOnPsql;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 

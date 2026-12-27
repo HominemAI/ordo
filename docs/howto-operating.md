@@ -1444,6 +1444,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 | `COMMITTED` | The run's writes are in the log, at that index | 0 |
 | `COMMITTED` and `REVERTED` | They are in the log, and a later entry took them back | 0 |
 | `QUEUED` | It is waiting or running, and has not committed | 1 |
+| `QUEUED` and `ROUNDS LOST` | The same, and it could not finish beside other writes of its space that many times. After `ORDO_TRIGGERS_MAX_ROUNDS` it is dead-lettered | 1 |
 | `DEAD-LETTERED` | It gave up, with the time and the reason | 1 |
 | `NOT FOUND` | No entry carries this run, and it is not waiting | 1 |
 | `CANNOT TELL` | A database did not answer, the log was pruned, or the key may name 2 runs | 5 |

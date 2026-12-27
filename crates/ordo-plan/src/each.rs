@@ -14,7 +14,7 @@
 //!   write rules (insert-completeness, bulk identity, typed slots, places)
 //!   run over it exactly as over a write op.
 //!
-//! The runtime (`ordo_conformance::routine`) runs the emission once per row
+//! The runtime (`ordo_write::routine`) runs the emission once per row
 //! with that row's values written in, inside one command group.
 
 use ordo_schema::routine::{not_in_row, rewrite_emission, row_scope};
@@ -28,22 +28,10 @@ use ordo_syntax::decl::{OpBody, OpDecl, OpFlags, ParamDecl, RoutineDecl, ScalarT
 /// name collides with nothing a routine declares.
 pub const ROW_PARAM: &str = "row.";
 
-/// The fallback for the number of rows one run of an `each` routine
-/// handles: the deployment setting `ORDO_ROUTINE_EACH_MAX_ROWS`.
+/// The rows one run of an `each` routine handles when the deployment sets
+/// nothing. The host declares the setting, `ORDO_ROUTINE_EACH_MAX_ROWS`,
+/// with this default and passes the number in.
 pub const DEFAULT_EACH_MAX_ROWS: usize = 500;
-
-/// The setting's name.
-pub const EACH_MAX_ROWS_ENV: &str = "ORDO_ROUTINE_EACH_MAX_ROWS";
-
-/// [`EACH_MAX_ROWS_ENV`], or [`DEFAULT_EACH_MAX_ROWS`] when it is unset,
-/// zero or not a number.
-pub fn each_max_rows_from_env() -> usize {
-    std::env::var(EACH_MAX_ROWS_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_EACH_MAX_ROWS)
-}
 
 fn from_schema(e: ordo_schema::SchemaError) -> SemaError {
     SemaError {

@@ -12,7 +12,7 @@
 //!   `server_busy` with `Retry-After`, never a 500.
 //!
 //! One definition, used by the write protocol
-//! (`ordo_conformance::write::WriteFail`) and the schema step
+//! (`ordo_write::write::WriteFail`) and the schema step
 //! (`ordo_evolution::schema_apply::SchemaFail`), which each name it.
 
 use crate::{FaultClass, Faulty, StoreFault, Words};

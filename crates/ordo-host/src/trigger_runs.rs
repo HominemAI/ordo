@@ -1179,7 +1179,7 @@ mod tests {
             set.retries,
             Retries {
                 max_attempts: 20,
-                backoff_max_secs: 86_400
+                backoff_max_secs: 86_400,
                 max_rounds: 20,
             }
         );

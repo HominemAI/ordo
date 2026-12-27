@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. Merged today: PR 234, 233, 232, 237, 238 ([[command-log-compatibility]]) and 240 ([[runs-proof-that-a-run-was]]), which also fixes [[trigger-batches-same-second-lost]] and [[one-change-two-runs]]. CI and e2e are running on bleeding at 82086ba1. Green and waiting on your go: PR 239 ([[firefox-in-every-browser-test]]) and PR 236 ([[cdk-catch-up]]). Finishing: PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]). End-to-end tests for the run defects are being planned with you in chat.",
+ "text": "2026-12-26. Merged today: PR 234, 233, 232, 237, 238, 240, 239 and 236. E2e is running on bleeding at 7ee9c22f. PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]), is green after 2 reviews; a third, short review of its last change is running. Building: [[e2e-tests-for-run-defects]]. New defect needing a design: [[slow-run-fills-predicate-locks]]. No asks are open.",
  "tiles": [
   [
    "4,060",
@@ -55,20 +55,16 @@
  ],
  "look": [
   {
-   "id": "firefox-in-every-browser-test",
-   "why": "PR 239 waits on your go"
-  },
-  {
-   "id": "cdk-catch-up",
-   "why": "PR 236 waits on your go"
-  },
-  {
    "id": "a-routine-run-claimed-by-a",
-   "why": "PR 241: finishing"
+   "why": "PR 241: third review running"
   },
   {
-   "id": "runs-proof-that-a-run-was",
-   "why": "merged; e2e tests planned"
+   "id": "e2e-tests-for-run-defects",
+   "why": "building"
+  },
+  {
+   "id": "slow-run-fills-predicate-locks",
+   "why": "needs a design"
   },
   {
    "id": "host-tests-two-timing-flakes",

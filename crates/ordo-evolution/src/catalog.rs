@@ -2,8 +2,8 @@
 //! descriptor and as prose, and the entities an op reaches.
 
 use ordo_api::{AccessChecker, AccessDecision};
-use ordo_conformance::Fixture;
 use ordo_syntax::{OpBody, WriteStmt};
+use ordo_write::Fixture;
 
 use crate::op_catalog::manifests;
 

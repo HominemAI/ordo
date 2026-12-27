@@ -80,7 +80,7 @@ pub struct Report {
 /// Every principal any tenant has admitted, over every database served.
 ///
 /// **A seat that was left still counts as an admission.** A left seat holds
-/// `left:<principal>:<seat>` (`ordo_conformance::Fixture::release_seat`),
+/// `left:<principal>:<seat>` (`ordo_write::Fixture::release_seat`),
 /// so the person is read out of it. A person who was admitted and later
 /// left every tenant is not a registration no tenant admitted: their
 /// account is kept until they delete it, and what happens then is the app

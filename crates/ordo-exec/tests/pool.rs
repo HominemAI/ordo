@@ -2,6 +2,7 @@
 //! about aborts. Needs the conformance cluster
 //! (`scripts/conformance-pg.sh start`).
 
+use ordo_conformance::RunOnPsql;
 use std::time::Duration;
 
 use ordo_exec::{Pool, PoolConfig, PoolError};

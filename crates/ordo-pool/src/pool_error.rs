@@ -153,7 +153,7 @@ impl From<DbDetail> for String {
 /// later reaches its wildcard arm instead of failing to compile it.
 ///
 /// `Clone` because a write keeps it whole across the protocol's error
-/// channel (`ordo_conformance::write::WriteFail::Store`, inside an
+/// channel (`ordo_write::write::WriteFail::Store`, inside an
 /// `ordo_fault::StoreFault`) and the executor takes it back out by type;
 /// a clone shares the driver error ([`Cause`] is an `Arc`).
 #[derive(Clone, Debug)]

@@ -102,7 +102,7 @@ lives in one function in `crates/ordo-plan/src/lib.rs`, with its own test in
 - `crates/ordo-host`: the call carries a document as an escaped string
   literal (`json_source_literal`); the text and json conversion in
   `schema_apply.rs`; boot refuses a limit of 0 or a non-number.
-- `crates/ordo-conformance/src/write.rs`: `fit_json` checks and casts to
+- `crates/ordo-write/src/write.rs`: `fit_json` checks and casts to
   `jsonb` before any SQL runs.
 - `crates/ordo-exec`: reads, export and import carry the document as JSON.
 - `crates/ordo-gen`, `clients/`: `JsonValue`, `t.json()`, the form kind.

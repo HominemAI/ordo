@@ -165,7 +165,7 @@ pub struct Seats {
 /// Mark every `left` seat of `principal`, in every tenant, `deleted`.
 ///
 /// A left seat holds `left:<principal>:<seat>` (see
-/// `ordo_conformance::Fixture::release_seat`), so the person's seats are
+/// `ordo_write::Fixture::release_seat`), so the person's seats are
 /// found over every database the deployment serves from, the way the
 /// registration sweep reads who is admitted. Each mark is one converge
 /// through the write protocol into its tenant's chain

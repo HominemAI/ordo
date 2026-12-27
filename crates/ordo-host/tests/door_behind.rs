@@ -25,7 +25,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::member_ops::MemberOps;

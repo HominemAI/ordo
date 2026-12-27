@@ -10,7 +10,7 @@
 
 use ordo_commandlog::store::Store;
 use ordo_commandlog::{CommandKind, SpaceId};
-use ordo_conformance::{Fixture, Pg, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog, FIXTURE, SEED};
 use serde_json::json;
 
 const ANA: Option<&str> = Some("mem_1");

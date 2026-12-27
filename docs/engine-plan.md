@@ -365,6 +365,7 @@ ordo/
     ordo-artifact       # P4/P5· registration metadata: mode labels, cost class,
                         #        scope manifest, effective guard set
     ordo-cli            # P7   · `ordo` binary: check / plan / (later) apply / dev
+    ordo-write          # now  · the compiled program (`Fixture`) and the write protocol
     ordo-conformance    # P6   · corpus harness: golden SQL + seeded-Postgres execution
     # ── Track F: the foundation ──────────────────────────────────────────
     ordo-crypto         # F0   · KeyProvider trait, SMK/DEK epochs, AEAD seal/open,

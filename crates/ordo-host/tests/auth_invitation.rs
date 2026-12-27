@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::admission::{Admission, Ceiling, PolicyStore};
 use ordo_host::auth::{AuthState, Enrolment};
 use ordo_host::email_code::{

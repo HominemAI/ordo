@@ -15,7 +15,7 @@
 //! way a hand-written expected row can, and it needs no seed data pinned into
 //! this file.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::Value;
 
 fn seeded() -> (Fixture, Pg) {

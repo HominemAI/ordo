@@ -22,7 +22,7 @@ use axum::body::Body;
 use axum::http::Request;
 use ordo_api::access_fakes::PermissiveAccess;
 use ordo_api::AccessDecision;
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::deploy::Deployment;
 use ordo_host::metrics::Metrics;

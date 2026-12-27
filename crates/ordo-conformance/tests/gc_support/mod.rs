@@ -21,7 +21,7 @@
 
 #![allow(dead_code)]
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 
 // ── §1.1: the caller dimension ───────────────────────────────────────────
 // `as: <principal>` binds `$caller`. `ora` is the space owner (mem_o): she

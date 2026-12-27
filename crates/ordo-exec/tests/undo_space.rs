@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ordo_commandlog::{CorrelationId, SpaceId, Timestamp};
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use ordo_exec::{undo, Executor, LoggedExecutor, Pool, PoolConfig};
 use ordo_schema::Schema;
 

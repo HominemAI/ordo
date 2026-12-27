@@ -22,7 +22,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::{json, Value};
 
 /// `dossiers` and `assignments` are readable by their **owner only**.

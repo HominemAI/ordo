@@ -31,7 +31,7 @@ use oidc_support::{param, FakeIdp, CLIENT_SECRET, PUBLIC, RETURN};
 use ordo_api::{
     router, AccessChecker, AccessDecision, ApiState, MemoryBus, MemoryReplayCache, PageKey,
 };
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_egress::{DenyList, TlsRoots};
 use ordo_host::admission::{Admission, Ceiling, PolicyChange, PolicyStore};
 use ordo_host::auth::{AuthState, Enrolment};

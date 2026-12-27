@@ -40,7 +40,7 @@ pub struct ProgramDownload {
 }
 
 /// The marked ops of a fixture, by name, with the entity each reads.
-pub fn marked_ops(f: &ordo_conformance::Fixture) -> Vec<DownloadOp> {
+pub fn marked_ops(f: &ordo_write::Fixture) -> Vec<DownloadOp> {
     let mut names: Vec<&String> = f.registry.names().collect();
     names.sort();
     names

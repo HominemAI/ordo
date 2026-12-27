@@ -28,7 +28,7 @@
 mod gc_support;
 
 use gc_support::{class_of, db, ANA};
-use ordo_conformance::{Fixture, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, RunOnPsql, WriteLog, FIXTURE, SEED};
 
 /// DL §3's own example, plus a nullable column so the null semantics are
 /// reachable, plus a text-shape rule so more than one comparison family is

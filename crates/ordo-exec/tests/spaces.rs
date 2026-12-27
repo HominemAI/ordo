@@ -65,7 +65,7 @@ use std::time::Duration;
 
 use ordo_blob::{BlobPipeline, BlobPolicy, BlobStore, FsStore, SingleStore, Upload};
 use ordo_commandlog::{CorrelationId, Timestamp};
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use ordo_crypto::custody::SpaceId as CryptoSpace;
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::secevent::PgSecurityStore;

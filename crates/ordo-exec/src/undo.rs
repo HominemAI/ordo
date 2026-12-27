@@ -3126,7 +3126,7 @@ fn first_col(rows: Vec<crate::TextRow>) -> Vec<String> {
 /// for an entity with an `acl` included. Returns the doomed rows in an
 /// order that puts each owned row before its owner, so the root is last.
 ///
-/// The same walk as the write protocol's (`ordo_conformance::write`,
+/// The same walk as the write protocol's (`ordo_write::write`,
 /// `owned_cascade`), kept in step by `tests/owned_delete_revert.rs`. A
 /// tree's own parent ref is not followed: a plain `del` of a tree node
 /// with children refuses, `tree owned` or not, and so does its revert.
@@ -3431,7 +3431,7 @@ async fn require_row(
 /// derives no further I/O of its own) and stages the envelope; `row_image`
 /// flushes every staged payload with its own `.await` once the image is
 /// built, inside the same transaction the row was read under. This is the
-/// same staging shape `ordo-conformance`'s sink uses for the opposite
+/// same staging shape `ordo-write`'s sink uses for the opposite
 /// reason (there it is staged because the group has no correlation yet;
 /// here the correlation is already known, but the sink itself still cannot
 /// `.await`), and it is why "one payload write per sealed field, in this
@@ -3498,7 +3498,7 @@ impl ordo_schema::image::SealSink for UndoSealSink<'_> {
 /// keyed by field name: the one extra read `docs/plan-blob-chain.md`
 /// §4.1 asks for per image, run here because `ordo_schema::image` has no
 /// I/O and `row_image` is the caller it names. The mirror of
-/// `Fixture::blob_digests` in `ordo-conformance`, over an async `Db`
+/// `Fixture::blob_digests` in `ordo-write`, over an async `Db`
 /// instead of a synchronous `WriteDb`; the rule the two obey is one rule,
 /// stated once at `ordo_schema::image::is_external_blob`.
 ///

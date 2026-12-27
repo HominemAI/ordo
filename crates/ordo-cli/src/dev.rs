@@ -185,14 +185,14 @@ fn dev_version(root: &Path, text: &str, schema: &ordo_schema::Schema) -> String 
 
 /// What one compile produced: the journal so far, the rendered diagnostic
 /// when it failed, and — when it did not — the [`Schema`] D2's delta needs,
-/// the [`ordo_conformance::Fixture`] D3's gate needs, the content-derived
+/// the [`ordo_write::Fixture`] D3's gate needs, the content-derived
 /// version D3's swap needs, and the interface descriptor D4's `--out`
 /// needs. A compile-only D1 caller ignores all four.
 pub struct CompileOutcome {
     pub timing: DevTiming,
     pub diagnostic: Option<String>,
     pub schema: Option<ordo_schema::Schema>,
-    pub fixture: Option<ordo_conformance::Fixture>,
+    pub fixture: Option<ordo_write::Fixture>,
     pub version: Option<String>,
     /// `interface.json`'s bytes — `ordo_cli::interface_json`, byte-stable
     /// and already digest-gated internally (`ordo_plan::interface::interface_document`
@@ -210,9 +210,9 @@ pub struct CompileOutcome {
 ///
 /// `compile` does the pipeline at least twice on success: once through
 /// [`load_sources_diag`] for the structured, spanned diagnostic D1 renders,
-/// and once through [`ordo_conformance::Fixture::from_source`] for the
+/// and once through [`ordo_write::Fixture::from_source`] for the
 /// compiled unit D3's gate needs (its `seed` field is private to
-/// `ordo-conformance`, so a `Fixture` cannot be assembled from the parts
+/// `ordo-write`, so a `Fixture` cannot be assembled from the parts
 /// `load_sources_diag` already has), and — with `descriptor: true` — a
 /// third through [`crate::interface_json`]. Compile is "~30ms of pure CPU"
 /// (`plan-dev-loop.md` §1) even once; three passes is still nowhere near
@@ -263,7 +263,7 @@ pub fn compile_once(root: &Path, file: &str, descriptor: bool) -> CompileOutcome
         // compiled-in seed is a fixture-harness convenience this path
         // never calls.
         (
-            ordo_conformance::Fixture::from_source(src.text(), "").ok(),
+            ordo_write::Fixture::from_source(src.text(), "").ok(),
             Some(dev_version(root, src.text(), schema)),
             if descriptor {
                 crate::interface_json(&src).ok()
@@ -1234,7 +1234,7 @@ op listWidgets unbounded =
         .await
         .expect("seed a row");
 
-        let fixture = ordo_conformance::Fixture::from_source(SRC, "").expect("fixture compiles");
+        let fixture = ordo_write::Fixture::from_source(SRC, "").expect("fixture compiles");
         let mut cfg = dev_runtime_config(&root, pg_cfg).expect("dev_runtime_config");
         // `ORDO_DEV_ADDR`'s default (4000) is not this test's to claim —
         // an allocated loopback port, the same way `dev_db`'s own cluster
@@ -1392,7 +1392,7 @@ op listWidgets unbounded =
         dev_db::reset(&pool, &root, &schema, None, &ddl)
             .await
             .expect("reset");
-        let fixture = ordo_conformance::Fixture::from_source(SRC, "").expect("fixture compiles");
+        let fixture = ordo_write::Fixture::from_source(SRC, "").expect("fixture compiles");
         cfg.addr = free_addr();
         let addr = cfg.addr;
         let host_rt = ordo_host::runtime::assemble_embedded(cfg, fixture)

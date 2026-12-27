@@ -20,7 +20,7 @@ use ordo_api::{
     access_fakes::PermissiveAccess, AccessDecision, ApiError, ApiState, MemoryBus,
     MemoryReplayCache, PageKey,
 };
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_fn::{FetchError, FnFetch, FnFetchRequest, FnFetchResponse, HeaderValue};
 use ordo_host::fn_runs;
 use ordo_host::functions::{self, FnTable, HostFunctions};

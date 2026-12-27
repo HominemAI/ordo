@@ -18,7 +18,7 @@
 use ordo_commandlog::chain::verify_chain;
 use ordo_commandlog::store::Store;
 use ordo_commandlog::{CommandKind, SpaceId, Value as LogValue};
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use serde_json::json;
 
 const ANA: Option<&str> = Some("mem_1");

@@ -10,7 +10,7 @@ in this plan's first slice · **[deferred]** named, scheduled, not built.
 
 Status: **v1 built**, in the shape below.
 `crates/ordo-exec/src/import.rs`, `crates/ordo-exec/tests/import.rs`, and
-the batch on `ordo_conformance::WriteLog`. Every claim about the code was
+the batch on `ordo_write::WriteLog`. Every claim about the code was
 checked against the code, and §9 records the two defects the build found.
 
 **The blob leg is built (2026-09-26)**, which is §10. A space holding an
@@ -40,7 +40,7 @@ can get their data out and cannot get it in.
 ## 1 · The constraint that shapes everything
 
 **A write is not an `INSERT`.** `Fixture::run_write_body`
-(`crates/ordo-conformance/src/write.rs`) proves preconditions, takes row
+(`crates/ordo-write/src/write.rs`) proves preconditions, takes row
 locks, evaluates guards against the would-be row, seals sealed fields
 under the space's epoch key, derives `HMAC(k_field, plaintext)` into each
 blind-index column, mints the row id and `rev`, images the result, and
@@ -348,7 +348,7 @@ batch aborts.
 1. `crates/ordo-exec/src/import.rs`: `BundleSource` (the read-side mirror
    of `BundleSink`), manifest parsing, the checks in §6, `$importmap`,
    the tree pass, the ref rewrite, the batch driver, `ImportReport`.
-2. A **batch mode** on `WriteLog` (`crates/ordo-conformance/src/write.rs`,
+2. A **batch mode** on `WriteLog` (`crates/ordo-write/src/write.rs`,
    about forty lines): while a batch is open, `run_write_body` takes the
    group correlation from the batch instead of minting one, and **extends**
    the pending group instead of replacing it. The shared correlation is

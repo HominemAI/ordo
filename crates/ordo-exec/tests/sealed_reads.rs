@@ -18,7 +18,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ordo_conformance::{fixture_space, Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{fixture_space, Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_crypto::{Anchor, KeyProvider, Purpose};
 use ordo_exec::{ExecFail, Executor, Pool, PoolConfig};
 

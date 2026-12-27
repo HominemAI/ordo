@@ -7,6 +7,7 @@
 //! Databases are prefixed `ordo_tickets_`. Needs the conformance cluster
 //! (`scripts/conformance-pg.sh start`).
 
+use ordo_conformance::RunOnPsql;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 

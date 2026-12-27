@@ -14,7 +14,7 @@
 //!   write rules (insert-completeness, bulk identity, typed slots, places)
 //!   run over it exactly as over a write op.
 //!
-//! The runtime (`ordo_conformance::routine`) runs the emission once per row
+//! The runtime (`ordo_write::routine`) runs the emission once per row
 //! with that row's values written in, inside one command group.
 
 use ordo_schema::routine::{not_in_row, rewrite_emission, row_scope};

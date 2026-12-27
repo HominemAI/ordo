@@ -186,7 +186,7 @@ mod tests {
                      del drafts(id == $d)\n\
                    op purge($d: id) =\n  del drafts(id == $d)\n\
                    op rename($o: id) =\n  set orders(id == $o) { status: \"renamed\" }\n";
-        let f = ordo_conformance::Fixture::from_source(src, "").expect("compiles");
+        let f = ordo_write::Fixture::from_source(src, "").expect("compiles");
         let specs = crate::build_specs(&f);
         let mut engine = ordo_identity::AccessEngine::new();
         close(&mut engine, &specs, &[], &DelegablePolicy::closed());

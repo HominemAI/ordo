@@ -54,7 +54,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ordo_api::{BoundParams, ErrorCode};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::SpaceId;
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::export::{export_space, DirectoryBundle, ExportRequest, SealedMode};
@@ -683,8 +683,8 @@ impl Harness {
     /// a line of roles alone, and an override for each person.
     async fn seed_profile(&self) {
         for ddl in [
-            ordo_conformance::access_profile::OPACCESS_DDL,
-            ordo_conformance::access_profile::MEMBERACCESS_DDL,
+            ordo_write::access_profile::OPACCESS_DDL,
+            ordo_write::access_profile::MEMBERACCESS_DDL,
         ] {
             self.pool.rows(ddl).await.expect("profile tables");
         }

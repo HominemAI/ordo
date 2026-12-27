@@ -7,7 +7,7 @@
 use ordo_exec::CommandLogTx;
 use std::sync::Arc;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::PoolConfig;
 use ordo_host::shape::{verify_registry, ShapeRefusal};
 

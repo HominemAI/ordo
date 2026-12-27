@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ordo_api::{BoundParams, ErrorCode};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::admission::{
     parse_providers, Admission, Arrival, Ceiling, Outcome, PolicyChange, PolicyStore, Via, Way,
     SET_ADMISSION,

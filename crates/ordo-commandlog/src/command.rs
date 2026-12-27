@@ -231,7 +231,7 @@ pub struct CommandGroup {
     /// `false` for every other group, including a platform command
     /// ([`crate`]'s membership surface) and including an owner's ordinary
     /// write. There is exactly one producer of `true`; see
-    /// `ordo_conformance::write`'s door step.
+    /// `ordo_write::write`'s door step.
     pub owner_administration: bool,
     /// **The second trailer bit** (`plan-opslog.md` D7, `plan-blob-chain.md`
     /// §4.3/§4.4). Set when a revert this group performed restored at least

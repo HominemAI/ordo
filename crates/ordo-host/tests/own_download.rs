@@ -26,7 +26,7 @@ use ordo_api::blob::{BlobLimits, BlobPort, BlobState};
 use ordo_api::download::{DownloadLimits, DownloadState};
 use ordo_api::{router_with_blobs, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_blob::{BlobPipeline, BlobPolicy, BlobStore, FsStore};
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_host::blob::PlatformBlobs;
 use ordo_host::deploy::Deployment;
 use ordo_identity::principal::{PrincipalId, Timestamp as IStamp};

@@ -260,7 +260,7 @@ pub use ordo_evolution::catalog::{catalog, catalog_for, catalog_prose, interface
 pub use ordo_fault::Faulty;
 
 // Modules name the program type as `crate::Fixture`.
-use ordo_conformance::Fixture;
+use ordo_write::Fixture;
 
 /// The space a deployment falls back to as **its own** when nothing
 /// configured one.
@@ -279,7 +279,7 @@ use ordo_conformance::Fixture;
 /// what an unconfigured deployment is serving. A deployment states its own
 /// with `ORDO_DEPLOYMENT_SPACE` ([`deployment_space`]) or by passing one to
 /// [`serve::PlatformState::new`] directly.
-pub const DEFAULT_SPACE: &str = ordo_conformance::FIXTURE_SPACE;
+pub const DEFAULT_SPACE: &str = ordo_write::FIXTURE_SPACE;
 
 /// The deployment's own space, from the environment.
 ///

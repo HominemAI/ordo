@@ -16,7 +16,7 @@
 mod gc_support;
 
 use gc_support::{db, ANA};
-use ordo_conformance::{Fixture, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, RunOnPsql, WriteLog, FIXTURE, SEED};
 
 const CLUSTER: &str = r#"
 entity items (key: itm) {

@@ -6,7 +6,7 @@
 //! the rows Postgres returned are byte-identical, as canonical JSON, to what
 //! the corpus says the language must return.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::json;
 
 /// The cases this slice can lower and run end to end.

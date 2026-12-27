@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::route::{target_label, DEFAULT_LABEL};
 use ordo_exec::{fleet, Pool, PoolConfig};
 

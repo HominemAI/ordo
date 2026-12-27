@@ -416,7 +416,7 @@ impl Registry {
     ///
     /// The one caller is the routine runner, which keeps a registry of its own
     /// for the length of a run and swaps in a routine's per-row op as each row
-    /// is bound (`ordo-conformance`, `each_row`). That registry is never a
+    /// is bound (`ordo-write`, `each_row`). That registry is never a
     /// deployed one and no request reaches it. Everything else goes through
     /// `extend_from`, which refuses to replace.
     pub fn replace_from(&mut self, p: &Program) {
@@ -1366,7 +1366,7 @@ pub fn write_value_expr(
     };
     let mut env = ParamEnv::new();
     for (name, v) in params {
-        // `ordo_conformance::write` folds a negative literal before it ever
+        // `ordo_write::write` folds a negative literal before it ever
         // reaches here (it must — its own `is_held_value` pattern-matches
         // literal shapes directly, and a `Neg` wrapper would misclassify a
         // negative literal as a computed value). Folding again here is a
@@ -7370,7 +7370,7 @@ fn fn_footing(name: &str, mut args: Vec<BExpr>, span: Span) -> Result<Vec<BExpr>
 /// (the read path — an op call's arguments, `param_env_with`) and
 /// [`write_value_expr`]'s environment loop (the write path). Before this it
 /// was folded a second time, independently, in
-/// `ordo_conformance::write` — which had no way to know the read path had
+/// `ordo_write::write` — which had no way to know the read path had
 /// the identical gap, because the read path did not fold at all. Both call
 /// through here now, so a negative parameter means the same thing wherever
 /// it is bound, by one rule read once rather than by two copies that could

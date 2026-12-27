@@ -16,6 +16,7 @@ ordo-decompile = { path = "../ordo-decompile" }
 ordo-commandlog = { path = "../ordo-commandlog" }
 ordo-host = { path = "../ordo-host" }
 ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

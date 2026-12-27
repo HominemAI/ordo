@@ -104,8 +104,11 @@ ALTER TABLE \"$fnruns\" \
 /// The largest code file `ordo apply` stores (§9).
 pub const MAX_CODE_BYTES: usize = 20 * 1024 * 1024;
 
+/// Make the function tables, or bring older ones up to date. Under the
+/// platform tables' guard ([`Pool::ensure_ddl`]): applies run at once, each
+/// in its own process, and on tables already made this takes no table lock.
 pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
-    pool.rows(FUNCTIONS_DDL).await.map(|_| ())
+    pool.ensure_ddl(FUNCTIONS_DDL).await
 }
 
 /// Stores one code file by its hash. Idempotent: the same bytes under the

@@ -1476,6 +1476,18 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_GRANT_KEY_DEFAULT_DAYS",
+        "Databases and pools",
+        r#"90 days"#,
+        r#"0 to 3650"#,
+    ),
+    s(
+        "ORDO_GRANT_KEYS_MAX_PER_GRANT",
+        "Databases and pools",
+        r#"20"#,
+        r#"1 to 1000"#,
+    ),
+    s(
         "ORDO_EXTERNAL_<NAME>_SCHEMA",
         "Databases and pools",
         r#"as written"#,

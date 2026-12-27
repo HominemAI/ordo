@@ -340,6 +340,9 @@ pub(super) fn platform_specs(
             // G14: console keys. Always registered: with no sign-in they
             // answer with the setting that switches it on.
             name if crate::console_keys::OPS.contains(&name) => true,
+            // API keys under a grant, in the control database every
+            // assembly has.
+            name if crate::grant_keys::OPS.contains(&name) => true,
             // Backend functions: the app secrets, in the control database
             // every assembly has.
             name if crate::secrets::OPS.contains(&name) => true,

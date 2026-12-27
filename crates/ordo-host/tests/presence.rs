@@ -158,6 +158,8 @@ const READS: &[&str] = &[
     "std.delegation.review",
     "std.deployment.observedCost",
     "std.deployment.consoleKeys",
+    // The API keys, never a secret or a hash; deployment owner only.
+    "std.deployment.keys",
     // The app secrets' names and hosts, never a value.
     "std.deployment.secrets",
     // Function runs and one run's log: the deployment owner's to read.
@@ -543,6 +545,8 @@ fn each_level_asks_where_the_table_says() {
         ("std.space.reap", false, true, true),
         ("std.deployment.addConsoleKey", true, true, true),
         ("std.deployment.revokeConsoleKey", true, true, true),
+        ("std.deployment.issueKey", false, true, true),
+        ("std.deployment.revokeKey", false, true, true),
         ("std.space.export", false, true, true),
         ("std.space.import", false, true, true),
         ("std.space.admit", false, false, true),

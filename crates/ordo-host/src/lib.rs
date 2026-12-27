@@ -62,6 +62,7 @@ mod executor;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
+pub mod grant_key_ops;
 pub mod grants;
 pub mod link_password;
 pub mod mail;
@@ -183,6 +184,13 @@ pub mod admission {
 pub mod console_keys {
     pub use crate::console_key_ops::*;
     pub use ordo_signin::console_keys::*;
+}
+
+/// API keys under a grant: the record in federation, the ops in the host
+/// (`grant_key_ops`). One path for both, so no caller changes.
+pub mod grant_keys {
+    pub use crate::grant_key_ops::*;
+    pub use ordo_peer::grant_keys::*;
 }
 
 /// Self-serve provisioning: the setting and its store in sign-in, the op,

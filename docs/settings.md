@@ -66,7 +66,8 @@ them before an upgrade; `ordo-host check-config` names the first bad one.
   `ORDO_OBSERVED_COST_MAX_OPS`, `ORDO_OBSERVED_COST_MAX_SPACE_ENTRIES`.
 - Databases: `ORDO_PG_TENANT_PORT`, `ORDO_BRANCH_IDLE_LIST_AFTER`. A port of
   `0` is refused too, for `ORDO_PG_PORT` as well.
-- Peers: `ORDO_PEER_READ_MAX_ROWS`, `ORDO_PEER_BATCH_KEYS`.
+- Peers: `ORDO_PEER_READ_MAX_ROWS`, `ORDO_PEER_BATCH_KEYS`,
+  `ORDO_GRANT_KEY_DEFAULT_DAYS`, `ORDO_GRANT_KEYS_MAX_PER_GRANT`.
 - `ORDO_KEY_ABBREVIATIONS`: a file that cannot be read refuses the boot. It
   was found when a program compiled.
 
@@ -481,6 +482,8 @@ tighter, inside them.
 | `ORDO_PEER_DOOR_LEEWAY_SECS` | How far ahead of this deployment's clock a peer token's `iat` may be, as a granter. A token past it is refused, naming this setting. 0 to 600 | 30 s | built | sets | | | | host/peer_door.rs `PeerSettings` |
 | `ORDO_PEER_MAX_CHAIN` | The most deployments a call may have passed through, the grantee included, for this deployment's door to take it as a granter. A longer chain is refused, naming this setting. 1 to 64 | 8 | built | sets | | | | host/peer_door.rs `PeerSettings`; identity/peer_token.rs `verify` |
 | `ORDO_GRANTEE_<NAME>_CLIENT` | Ties a `grant <name> { … }` block to the grantee deployment it is for: that deployment's handle at the identity service, the grant name upper-cased (`grant note_viewer` reads `ORDO_GRANTEE_NOTE_VIEWER_CLIENT`; `plan-federation-grants.md` §3). Ids differ per environment, so the tie is a setting, never the file (owner, 2026-11-14). Unset, the plan warns and the door refuses every call that grant would cover, naming the variable. Its earlier name, `ORDO_CONSUMER_<NAME>_CLIENT`, is still read when this one is unset; both set to different ids refuses the plan and the apply, naming both (renamed 2026-12-12) | none | built | sets | | | | peer/grantee_grants.rs `tied_client`; host/peer_door.rs `grants_of`; peer/peer_uses.rs `losses` |
+| `ORDO_GRANT_KEY_DEFAULT_DAYS` | How long an API key lives when its issuer gives no `$expires`, in days. `0` is no end (owner, 2026-12-27; `design-public-path.md` §7). A key already issued keeps the end it was given | 90 days | built | sets | | | | peer/grant_keys.rs `DEFAULT_DAYS` |
+| `ORDO_GRANT_KEYS_MAX_PER_GRANT` | The most live API keys under one `grant <name> as itself` block. An expired or revoked key does not count | 20 | built | sets | | | | peer/grant_keys.rs `MAX_PER_GRANT` |
 | `ORDO_EXTERNAL_<NAME>_SCHEMA` | Swaps the schema a plain `external` reads, per environment. `<NAME>` is the schema as the file writes it, upper-cased. `ORDO_EXTERNAL_CRM_SCHEMA=crm_dev` reads `crm_dev.customers` where the file says `from crm.customers` (owner, 2026-11-17). Unset, the schema is as written. A bad name refuses the boot naming the variable. A schema written in quotes with anything but lowercase letters, digits and underscores has no variable and is not swapped. A name that is also a `peer` is that peer's door, never a schema | as written | built | sets | | | | exec/peer.rs `resolve`, `external_schema_env` |
 | `ORDO_PG_PASSWORD` and `ORDO_PG_PASSWORD_FILE` | Password, file form preferred. Both set, or an unreadable file, refuses the boot | none | built | sets | | | | exec/lib.rs:131-135 |
 | `ORDO_PG_POOL_SIZE` | Connections in the pool | cores, clamped to 2..8 | built | sets | | | | host/runtime.rs:574; exec/lib.rs:136-152 |

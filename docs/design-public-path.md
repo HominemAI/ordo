@@ -1,7 +1,7 @@
 # The public path at runtime: anonymous reads, the cache, API keys
 
 Status: **ruled 2026-10-03; phase 1 (steps 1, 3, 4) built 2026-10-10**
-(`public-path-design`, all 12 asks). Steps 1, 3, 4, 7 and 9 are built; 2, 5, 6, 8 and 10 are not, and 11 is optional (audit 2026-11-06). **2026-12-27:** §7 (API keys) and step 8 of §11 were rewritten against today's code; step 8 is queued to build as increments K1 to K4. The
+(`public-path-design`, all 12 asks). Steps 1, 3, 4, 7 and 9 are built; 2, 5, 6, 8 and 10 are not, and 11 is optional (audit 2026-11-06). **2026-12-27:** §7 (API keys) and step 8 of §11 were rewritten against today's code; step 8 is queued to build as increments K1 to K4. K1 is built. The
 departures are listed under §11. The human check: Turnstile, reCAPTCHA and hCaptcha, verified by the
 server, off until a key is set. It follows `plan-public-data.md` and designs what
 happens when a request arrives. The spelling of
@@ -595,8 +595,10 @@ there should be a huge overlap with what we already have. If we're
 following solid, this should be a very clean addition."* The 2026-10-03
 design (a `$apikey` table, personal and service kinds, a capability grant
 per key, a door branch before `verify`) is withdrawn. What it said and why
-it went is under "What changed from the 2026-10-03 design". Nothing in this
-section is built. What needs the owner is under "Open decisions".
+it went is under "What changed from the 2026-10-03 design". Increment K1 is
+built: the key record and the ops to issue, list and revoke. The door does
+not admit a key yet (K2). The owner's answers of that day are under
+"Decisions".
 
 **Lead:** a key is a credential the granter issues under one
 `grant <name> as itself` block. A caller with a key stands where a grantee
@@ -623,7 +625,7 @@ the database (owner, 2026-10-01: *"Direct DB access is discouraged."*).
 | The grantee's own view of its grant | `std.peer.grant` (`crates/ordo-host/src/peer_ops.rs`) | reuses: a script may ask what it may call |
 | The CDK form | `grant(name, lines, { asItself: true })` in `clients/ordo-cdk/src/core/build.ts` | reuses, unchanged |
 | A secret of 256 random bits, only its SHA-256 stored, answered once | `crates/ordo-host/src/share_links.rs` | reuses the minting and hashing |
-| Add, list and revoke ops that always ask a reauth | the console key ops, `crates/ordo-signin/src/console_keys.rs` (`NEVER_EXEMPT`) | follows the same gate |
+| Ops that ask a reauth by default, which a setting takes off | `crates/ordo-signin/src/security_level.rs` (`Situation`), `ORDO_STEP_UP_EXEMPT_OPS` | its own situation, `api-keys`: asked at `standard` and `high`. Not in `NEVER_EXEMPT` (owner, 2026-12-27) |
 | Quotas and usage per space | `crates/ordo-host/src/quotas.rs` (`PgQuotas`), `crates/ordo-pool/src/usage.rs` | a key's calls count in the space they run in, as a peer's do |
 
 What is new: the key record and its 4 ops, a second way for the token gate
@@ -692,15 +694,31 @@ A row at the granter, in `$grantkeys`, in the control database:
 | Column | Holds |
 |---|---|
 | `key_id` | primary key, visible, 16 characters |
-| `hash` | SHA-256 of the secret |
+| `credential` | which kind of proof the row holds: `secret-sha256` or `ed25519`. K1 issues the first only; the second is room for a signed key |
+| `material` | the SHA-256 of the secret, or the Ed25519 public key. Unique |
 | `name` | the caller's id, a handle beginning `key-`. Recorded as `grantee:<name>` |
 | `grant` | the name of the `grant` block it is under |
 | `label` | what its issuer called it |
+| `tenant` | the one tenant it reaches, or none for no such limit |
+| `read_only` | whether it reaches only the grant's reads |
+| `ops` | the ops of the grant it reaches, or none for all of them |
+| `metadata` | a JSON object the app keeps. Ordo never reads it |
 | `created_by`, `created_at` | who issued it and when |
-| `expires_at` | its end, or none (open decision 6) |
+| `expires_at` | its end, or none |
 | `revoked_at`, `revoked_by` | its revocation |
-| `rotated_from`, `retire_at` | rotation, below |
-| `last_used_day` | one date, never a time, so the table is no usage log |
+| `rotated_from`, `retire_at` | rotation, below. Not built: they come with K5 |
+| `last_used_day` | one date, never a time, so the table is no usage log. Not built: it comes with a later increment |
+
+**Narrowed when made, never widened** (owner, 2026-12-27). The grant
+defines a type of key. A key under it may be given less: `tenant`,
+`read_only`, `ops` and an end. An op outside the grant is refused at issue,
+by name. The narrowing is stored with the key, and nothing changes it later.
+K2 applies it at the door, against the grant as it stands at the call.
+
+**A name stays with its grant.** A live key's name is refused to a second
+key. Once that key has ended, the name is free again under the same grant
+only. A tenant that let `key-billing` in chose that grant's ops, so the name
+must not move to another grant.
 
 - **Bound to** one grant by name, one caller name, and an optional end. It
   is bound to no person. Which tenants it reaches is each tenant's own
@@ -710,17 +728,19 @@ A row at the granter, in `$grantkeys`, in the control database:
   visible, so a leaked key is named in a revocation and a record without
   its secret.
 - **Never in the definition.** The file names the grant. A key, its name
-  and its holder are runtime data (owner, 2026-11-30).
+  and who has it are runtime data (owner, 2026-11-30).
 
 ### Made, listed, rotated, revoked
 
 4 platform ops in the deployment's own space, for a deployment owner. Each
-write asks a reauth (open decision 8).
+write asks a reauth by default. `ORDO_STEP_UP_EXEMPT_OPS` takes it off, and
+so does `ORDO_SECURITY_LEVEL=low` (owner, 2026-12-27). All but `rotateKey`
+are built.
 
 | Op | Does |
 |---|---|
-| `std.deployment.issueKey($grant, $name, $label, $expires?)` | checks the grant is in the serving version and marked `as itself`. Answers the key **once** |
-| `std.deployment.keys` | every key: id, name, grant, label, who, when, end, state, last used day. Never a secret or a hash |
+| `std.deployment.issueKey($grant, $name, $label?, $tenant?, $readOnly?, $ops?, $expires?, $metadata?)` | checks the grant is in the serving version and marked `as itself`, and the narrowing is within it. `$ops` is comma-separated. `$expires` is a duration like `30d`, or `0` for no end. Answers the key **once**, so it refuses an `Idempotency-Key` header: the header would keep a copy of the answer |
+| `std.deployment.keys` | every key: id, name, grant, label, kind of proof, narrowing, metadata, who, when, end, state. Never a secret or a hash |
 | `std.deployment.rotateKey($key)` | a new id and secret with the same name and grant. The old key ends after the overlap setting. Answers the new key once |
 | `std.deployment.revokeKey($key)` | ends it now. Idempotent |
 
@@ -835,7 +855,7 @@ how far:
   issued by a tenant is admitted in that one space and nowhere else, and
   issuing it is the letting in. `std.space.issueKey`, `keys`, `rotateKey`
   and `revokeKey` call the store the deployment's ops call. The op list
-  stays the deployment's grant. Increment K7, open decision 5.
+  stays the deployment's grant. Increment K7, decision 5.
 
 A share link stays as it is. It reads rows through a seat and acl rows
 under the access engine, which is a person-shaped path a key does not
@@ -879,7 +899,7 @@ On the security event stream, through the recorder the peer door uses:
 A key is a server-side credential. It belongs in a backend, a script or a
 CI secret, never in a page. The door's CORS lists are for people's
 sessions and say nothing about keys. How the door treats a call that
-carries both a key and an `Origin` header is open decision 7.
+carries both a key and an `Origin` header is decision 7.
 
 ### Rotation and expiry
 
@@ -912,12 +932,15 @@ key, is named, and says what to change. They leave through
 
 The 3 new numbers are in §9, each with its default, floor and cap. Each is
 an `ordo_env::Number`, declared beside the code that reads it in
-`crates/ordo-peer/src/peer_settings.rs` and listed in `NUMBERS`
+`crates/ordo-peer/src/grant_keys.rs` and listed in `NUMBERS`
 (`crates/ordo-host/src/settings_declared.rs`), so a value out of range
 refuses the boot by name.
 
 ### Tests
 
+- **Built with K1**: `crates/ordo-host/tests/grant_keys.rs` runs the 3 ops
+  through the door, and the unit tests are in
+  `crates/ordo-peer/src/grant_keys.rs`.
 - **Unit**, `ordo-peer`: the key form parses and refuses; the hash compare;
   issue, list, rotate with overlap, revoke, expiry; the in-memory copy
   after a reload; the name rule.
@@ -947,13 +970,13 @@ Removed, because today's code or the 2026-12-27 direction contradicts it:
   `AccessEngine::grant_for` and listed by `callersOf`. A key is a caller
   under a deployment grant.
 - Personal and service kinds, a members row for a key, a principal kind
-  `key`, and the intersection with an issuer's reach (open decision 4).
+  `key`, and the intersection with an issuer's reach (decision 4).
 - A branch in `IdentityAccess::check` before `verify` that builds
   `TokenClaims`. The peer branch is used.
 - `$apikey`, `ordo-host/src/apikeys.rs`, a `pg_notify('ordo.apikeys')`
   channel and `apikey.refresh_secs`.
 - `std.space.issueApiKey`, `revokeApiKey`, `rotateApiKey`,
-  `setApiKeyQuota` (open decision 5).
+  `setApiKeyQuota` (decision 5).
 - File and line references into `share_links.rs`, `access.rs`, `lib.rs`
   and `quotas.rs` that the December host split moved.
 
@@ -961,10 +984,18 @@ Kept: the key is the bearer on every call, resolved in memory; 256 random
 bits, SHA-256 stored, shown once; a visible id; quotas default unlimited;
 rotation with an overlap.
 
-### Open decisions
+### Decisions
 
-Each needs the owner. The plan above is written on the recommended answer
-and changes where an answer differs.
+The owner answered on 2026-12-27:
+
+- **1, 2, 3, 6: as recommended.** For 3, `grant <name> as itself` defines a
+  type of key, and each key may be narrowed when it is made.
+- **8: no.** A reauth is asked by default, and a setting takes it off.
+- **5 is not decided**, nor are the kinds of key (4), short tokens and which
+  kind is the default. Nothing is built for them, and the row leaves room.
+- **7** is asked when K2 is built.
+
+The questions as they were put:
 
 1. Should a key be narrow by default, doing only what its grant names,
    with a grant that names everything (`*`) as the opt-in, or should every
@@ -1097,7 +1128,7 @@ Nothing is a fixed rule.
 | `public.human.secret` | deployment | unset | a provider's secret |
 | `public.stream.max_per_node`, `public.stream.linger` | deployment | 10,000, 30 s | open live streams; how long an empty channel waits |
 | `public.sites` | developer | none | the registered site labels and their on/off state |
-| `ORDO_GRANT_KEY_DEFAULT_DAYS` (2026-12-27) | deployment | open decision 6 of §7; floor 0 (never ends), no cap | a key's life when its issuer gives no end |
+| `ORDO_GRANT_KEY_DEFAULT_DAYS` (2026-12-27) | deployment | 90; floor 0 (never ends), cap 3,650 | a key's life when its issuer gives no end |
 | `ORDO_GRANT_KEY_ROTATION_OVERLAP_SECS` (2026-12-27) | deployment | 86,400; floor 0, cap 2,592,000 (30 days) | how long the old key is admitted after a rotation |
 | `ORDO_GRANT_KEYS_MAX_PER_GRANT` (2026-12-27) | deployment | 20; floor 1, cap 1,000 | live keys under one grant |
 | `ORDO_PEER_DOOR_MAX_TOKENS` (exists) | deployment | 4,096 | remembered admissions at the peer door, keys included |
@@ -1162,13 +1193,13 @@ list, and any change to an existing type or check said plainly.
 
 | # | Size | Increment | Crates and layer | Reuses, unchanged | Adds | Changes to what exists |
 |---|---|---|---|---|---|---|
-| K1 | M, 1 to 2 CI rounds | **The key record and its ops.** | `ordo-peer` (service), `ordo-host` (host) | secret minting and SHA-256 as `share_links.rs` does; the platform op table, owner-only gate and reauth gate (`crates/ordo-host/src/platform_ops/`); `ordo_secevent::Recorder`; `grantee_grants::serving` to check the grant; `ordo_env::Number` and `NUMBERS` | `crates/ordo-peer/src/grant_keys.rs`: `$grantkeys`, one store with one typed fault, issue, list, revoke; `std.deployment.issueKey`, `keys`, `revokeKey`; 3 stream acts; 2 settings | none |
+| K1 | M, 1 to 2 CI rounds | **The key record and its ops.** | `ordo-peer` (service), `ordo-host` (host) | secret minting and SHA-256 as `share_links.rs` does; the platform op table, owner-only gate and reauth gate (`crates/ordo-host/src/platform_ops/`); `ordo_secevent::Recorder`; `grantee_grants::serving` to check the grant; `ordo_env::Number` and `NUMBERS` | `crates/ordo-peer/src/grant_keys.rs`: `$grantkeys`, one store with one typed fault, issue, list, revoke; `std.deployment.issueKey`, `keys`, `revokeKey`; 3 stream acts; 2 settings | none. **Built** (2026-12-27), with the narrowing, the `credential` column and the default life setting. `$grantkeys` records 2 acts; the third comes with K5. `share_links.rs` now takes its minting and hash from `crates/ordo-identity/src/hashed_secret.rs`, which keys use too |
 | K2 | M, 1 to 2 CI rounds | **The door admits a key.** First end to end: `curl` with a key reads and writes in the deployment's own space. | `ordo-host` (host), `ordo-identity` (service) for the key's form | `PeerDoor::decide`, `remember`, `remembered`; `IdentityAccess::check_peer`, `peer_decision`; `AccessChecker::peer_refused`; `peer_door::agent`; the `LetIn` reload call for the in-memory keys; the `peer_support` test kit | the key proof; the in-memory live keys; `crates/ordo-host/tests/peer_keys.rs` | **seam 1**: `PeerDoor::admit` takes its caller from 1 of 2 proofs, and no longer needs `PeerSettings` for a key. **seam 2**: `grants_of` asks the proof for the tie. The 2 `is_peer_shape` calls in `access.rs` use a predicate that knows a key. `tied_client` refuses a value beginning `key-` |
 | K3 | S | **A tenant lets a key in.** First end to end for a tenant's data. | `ordo-host` (host) tests only | `std.space.setGrantee`, `std.space.grantees`, `$spacegrantees`, `LetIn::admits`, the Grantees screen, `LET_IN_PASSES_REAUTH` | door tests; the reserved `from` value `key` | none, if `key` passes `parse_space` and a `key-` name passes `valid_handle` (both read as passing; the tests confirm). Seam 3's wart stays |
 | K4 | M, 1 to 2 CI rounds | **CLI and the e2e script.** The use case runs in CI. | `ordo-cli` (tool); `examples/note-viewer/e2e` | the CLI's one door client (`crates/ordo-cli/src/deployment/door.rs`), `dispatch.rs`; the federation e2e stack and workflow; `examples/notes-v3`'s `grant note_viewer as itself` | `crates/ordo-cli/src/deployment/grant_keys.rs`; one Node script with `fetch`; a how-to page | `PEER_PATHS` in `scripts/ci-affected.mjs` gains the new paths |
-| K5 | M | **Rotation, expiry, and the plan's warning.** | `ordo-peer` (service), `ordo-host` (host), `ordo-cli` (tool) | the overlap idea of `deployments::set_grantee_key`; the plan's "stops granting" lines (`grantee_grants::plan`) | `std.deployment.rotateKey`; `retire_at`; the default life setting; a plan line naming live keys under a grant a change removes | `grantee_grants::plan` reads `$grantkeys` to name keys |
+| K5 | M | **Rotation, expiry, and the plan's warning.** | `ordo-peer` (service), `ordo-host` (host), `ordo-cli` (tool) | the overlap idea of `deployments::set_grantee_key`; the plan's "stops granting" lines (`grantee_grants::plan`) | `std.deployment.rotateKey`; `retire_at`; a plan line naming live keys under a grant a change removes | `grantee_grants::plan` reads `$grantkeys` to name keys |
 | K6 | M | **Per-key quota and usage.** | `ordo-api` (service), `ordo-host` (host), `ordo-metrics` (service), `ordo-cli` (tool) | `PgQuotas::check`, its refresh and its refusal; `ordo quota` | a `subject` column on `$quotas`; the counter by grant | **changes `PgQuotas`**: its key becomes `(space, subject, quantity)`. **Changes `QuotaGate::check`** (`crates/ordo-api/src/spec.rs`): it takes `(space, op)` today and must be given the caller |
-| K7 | M | **A tenant's owner issues keys** (open decision 5). | `ordo-peer` (service), `ordo-host` (host), console | the K1 store, the K2 proof, `decide` | a `space` column; `std.space.issueKey`, `keys`, `rotateKey`, `revokeKey` as thin calls into the store | `decide`'s tenant branch admits a key in the space its row names |
+| K7 | M | **A tenant's owner issues keys** (decision 5, not answered). | `ordo-peer` (service), `ordo-host` (host), console | the K1 store, the K2 proof, `decide` | a `space` column; `std.space.issueKey`, `keys`, `rotateKey`, `revokeKey` as thin calls into the store | `decide`'s tenant branch admits a key in the space its row names |
 | K8 | M | *Optional.* **A caller with no calling space** (seam 3's clean fix). | `ordo-peer` (service), `ordo-host` (host), console | the list's op, record and reload | none | `$spacegrantees`' key, `LetIn::admits`, `setGrantee`'s check and the Grantees screen let `from` be absent |
 | K9 | M | **The console's Keys screen.** | `clients/ordo-console-web`, `ordo-console` (host) | the console server's one client to the door; the Grantees and Shares screens' list and confirm patterns; the reauth relay | `Keys.tsx`, `keys.ts`, the server's routes | none. The agent invokes `modern-web-guidance:modern-web-guidance` first |
 

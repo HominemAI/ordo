@@ -38,6 +38,45 @@ spelling, for on. Settings with more than two values (such as
 `ORDO_PROVISION_SELF_SERVE`'s `on-signup`) are not switches and keep their
 own words.
 
+## Number settings: one rule (2026-12-27)
+
+A number setting is declared once, as an `ordo_env::Number` with its name,
+unit, default and range, and read through that declaration. The list is
+`crates/ordo-host/src/settings_declared.rs`. The numbers not on it yet (the
+mail, email code, console and identity service settings among them) have a
+check of their own.
+
+- Unset or empty is the default. Spaces are trimmed.
+- Any other value refuses the boot before the first dial. The refusal names
+  the setting, the value given, the range and the default.
+- No value is clamped into range or replaced by the default.
+- `std.deployment.settings` answers the value in effect, and the range.
+
+**These settings refuse the boot since 2026-12-27.** Each one took the
+default, or the nearest allowed number, for a value it could not use. Check
+them before an upgrade; `ordo-host check-config` names the first bad one.
+
+- Workers: `ORDO_RESEAL_CHUNK`, `ORDO_RESEAL_PAUSE_MS`, `ORDO_BLOB_GC_SECS`,
+  `ORDO_BOOTSTRAP_TIMEOUT_SECS`, `ORDO_ACCESS_REFRESH_SECS`,
+  `ORDO_SESSION_REFRESH_SECS`, `ORDO_TRIGGERS_IDLE_MAX_SECS`,
+  `ORDO_TENANT_CATCHUP_SECS`, `ORDO_ERASED_FINISH_SECS`,
+  `ORDO_ERASED_DROP_AFTER_SECS`, `ORDO_ROUTINE_EACH_MAX_ROWS`.
+- Alerts and streams: `ORDO_DENY_ALERT_THRESHOLD`,
+  `ORDO_DENY_ALERT_WINDOW_SECS`, `ORDO_DEPLOYMENT_SECLOG_RETENTION_DAYS`,
+  `ORDO_OBSERVED_COST_MAX_OPS`, `ORDO_OBSERVED_COST_MAX_SPACE_ENTRIES`.
+- Databases: `ORDO_PG_TENANT_PORT`, `ORDO_BRANCH_IDLE_LIST_AFTER`. A port of
+  `0` is refused too, for `ORDO_PG_PORT` as well.
+- Peers: `ORDO_PEER_READ_MAX_ROWS`, `ORDO_PEER_BATCH_KEYS`.
+- `ORDO_KEY_ABBREVIATIONS`: a file that cannot be read refuses the boot. It
+  was found when a program compiled.
+
+`ORDO_PG_POOL_SIZE=1` is now 1 in every pool; some pools raised it to 2. A
+number setting that is present and empty is now the default where it once
+refused the boot (`ORDO_PG_PORT=`, for one).
+
+A tool that never boots a server, such as `ordo keys`, says on stderr that
+the value cannot be used and runs on the default.
+
 ## How to read this
 
 The four layers, in order: **Deployment** (the deployment owner, on the server
@@ -468,7 +507,7 @@ tighter, inside them.
 | `versions.new_tenant`, stored in Ordo | The stored version a new tenant is pinned to, such as a beta build (D14, plan-versions §1.3). Unset, a new tenant starts on the active version. Set with `ordo versions set new-tenant <version>`, `std.deployment.setVersionSetting` or the console's Deploys screen; `--clear` unsets it. A version not stored, revoked, or outside `versions.served` is refused when it is set, naming the setting and the value. Every node reads the one stored value. Until 2026-11-05 it was `ORDO_VERSIONS_NEW_TENANT`: a value still set is stored once at the next boot, and the variable is then ignored with a warning on each boot | the active version | built | sets | | | | host/versions.rs `VersionSetting`, `set_setting`, `adopt_env`; host/pin_stream.rs |
 | `ORDO_PINS_RECONCILE_SECS` | `pins.reconcile_interval` (plan-versions §7): how often a node reads every tenant's pin again, whatever the pin stream said, so a missed notice costs at most this long. A whole number of seconds from 1; anything else refuses the boot naming the setting and the default. Each tick also moves the tenants on a revoked version whose maintenance window holds (ruled 2026-11-05) | 30 s | built | sets | | | | host/versions.rs `pins_reconcile_from_env`; host/runtime.rs; host/pin_stream.rs; host/revoked_moves.rs `sweep` |
 | `ORDO_ROLLOUT_TICK_SECS` | How often each node runs the rollout worker (plan-versions §3.7, increment 10). One node leads each turn under a lock; a batch moves only when `rollout.batch_interval` has passed, so this bounds only how late. A whole number of seconds from 1; anything else refuses the boot naming the setting and the default | 5 s | built | sets | | | | host/rollouts.rs `tick_from_env`; host/runtime.rs |
-| `ORDO_BRANCH_IDLE_LIST_AFTER` | `branch.idle_list_after` (plan-versions §3.3, increment 5): a dev branch not applied to for this long is marked idle in `ordo branches list`. Nothing is removed for it; a branch goes only by `ordo branches delete`. Stored in Ordo as `branch.idle_list_after` with `ordo branches set idle-list-after <value> --reason "..."` (`std.deployment.setBranchSetting`), kept with who, when and why in `$version_settings`; the stored value wins, and `default` clears it so this variable (then 30d) reads again. `<n>d`, `<n>h`, `<n>m` or `<n>s`, from 1. A value that does not read is listed with the default, and the list names the setting | 30d | built | sets | | | | host/branches.rs `idle_setting`, `set_idle`, `idle_from_env` |
+| `ORDO_BRANCH_IDLE_LIST_AFTER` | `branch.idle_list_after` (plan-versions §3.3, increment 5): a dev branch not applied to for this long is marked idle in `ordo branches list`. Nothing is removed for it; a branch goes only by `ordo branches delete`. Stored in Ordo as `branch.idle_list_after` with `ordo branches set idle-list-after <value> --reason "..."` (`std.deployment.setBranchSetting`), kept with who, when and why in `$version_settings`; the stored value wins, and `default` clears it so this variable (then 30d) reads again. `<n>d`, `<n>h`, `<n>m` or `<n>s`, from 1. Any other value refuses the boot. A stored value that does not read is listed with the default, and the list names the setting | 30d | built | sets | | | | host/branches.rs `idle_setting`, `set_idle`, `idle_from_env` |
 | `ORDO_EXTERNAL_WATCH_SECS` | How often the host re-reads the tables of the program's `external` entities (external entities, slice C). While a table is gone, a mapped column is gone or retyped, or Ordo's role cannot read it, every op that reads that entity answers `external_changed` naming the table, the column and the fix. The first pass that finds the table as the program says lifts it. A whole number of seconds from 1; anything else refuses the boot naming the setting and the default. It watches the deployment's own database. A tenant's own database is checked when a program is applied to it | 300 s | built | sets | | | | host/external_check.rs `watch_interval_from_env`, `spawn_watch`; host/runtime.rs |
 | `ORDO_ORPHANS_PERSONAL_DROP_AFTER` | The name of `ORDO_ORPHANS_DROP_AFTER` until 2026-11-25. Still read, with the same values, only while `ORDO_ORPHANS_DROP_AFTER` is unset. Rename it when you next edit the deployment's settings | 30 days | built | sets | | | | exec/orphans.rs `drop_after_var` |
 | `ORDO_ORPHANS_DROP_AFTER` | `orphans.drop_after` (until 2026-11-25 `ORDO_ORPHANS_PERSONAL_DROP_AFTER`, still read when this is unset): the drop date of an orphan, a column or table a version stopped declaring, in days after it was orphaned (`30` or `30d`). Every orphan gets one; Ordo has no idea of personal data, so what counts as personal is the app developer's call. The date is shown by `ordo evolve --orphans` and is due once passed; nothing drops by itself. Anything else refuses the boot | 30 days | built (increment 14, 2026-11-23) | sets | | | | exec/orphans.rs `drop_after_value`; host/runtime.rs |
@@ -524,7 +563,7 @@ tighter, inside them.
 | `ORDO_BLOB_S3_RETRIES` | How many times a read, a HEAD or a delete is sent again after S3 answers a 5xx, 408, 425 or 429, or a connection fails. An upload is never resent. 0 to 10; 0 turns it off; outside that refuses the boot | 2 | built | sets | | | | blob/s3.rs (`S3Retry::from_vars`) |
 | `ORDO_BLOB_S3_RETRY_BASE_MS` | The wait before the first retry, in milliseconds. It doubles after each, up to 2 s. 1 to 10000; outside that refuses the boot | 200 | built | sets | | | | blob/s3.rs (`S3Retry::from_vars`) |
 | `ORDO_BLOB_ROUTING` | `single` store or `attached` buckets per tenant | `single` | built | sets | | | | host/runtime.rs:762 |
-| `ORDO_BLOB_GC_SECS` | How often the storage sweep runs. One cadence for the whole deployment, every database and every store (ruled 2026-09-21, `st-gc-cadence`). Zero or unreadable is the default | 3600 s | built | sets | | | | host/workers.rs `BlobGc::period_from_env` |
+| `ORDO_BLOB_GC_SECS` | How often the storage sweep runs. One cadence for the whole deployment, every database and every store (ruled 2026-09-21, `st-gc-cadence`). 1 or more | 3600 s | built | sets | | | | host/workers.rs `BlobGc::period_from_env` |
 | Attach a bucket (`std.space.attachBucket`) | A tenant owner points its files at a bucket of its own | not attached | built | ceiling only | | sets | | host/bucket_ops.rs:98; host/platform_ops.rs:1125 |
 | `ORDO_DEV_UNSAFE_BLOB_STORE` | Allows `fs:` in a deployment | off | built | sets | | | | host/runtime.rs:1242 |
 | `ORDO_DEV_UNSAFE_BUCKET_ENDPOINT` | Allows a non-HTTPS or loopback bucket endpoint | off | built | sets | | | | host/bucket_ops.rs:233,294 |
@@ -605,10 +644,10 @@ tighter, inside them.
 | `ORDO_JSON_MAX_BYTES` | The largest `json` document a parameter may carry, in bytes of its compact form. Past it the door answers `bound_violation`, naming this setting | 262144 (256 KiB) | built | sets | could be exposed | | | api/json.rs `JsonLimits`; host/runtime.rs refuses 0 and a non-number |
 | `ORDO_JSON_MAX_DEPTH` | How deeply arrays and objects may nest in one `json` document. Refused the same way | 64 | built | sets | could be exposed | | | api/json.rs `JsonLimits`; host/runtime.rs refuses 0 and a non-number |
 | `ORDO_FN_BODY_BYTES` | The largest body `POST /fn/<name>` reads, in bytes. A declared `Content-Length` over it is refused before a byte is read; a body without one is refused once it passes. The door answers `bound_violation`, naming this setting. A file goes through the blob door and a `blob` parameter instead. 1024 to 67108864; anything else refuses the boot and names this setting | 1048576 (1 MiB) | built | sets | | | | api/router.rs `fn_body`; host/functions.rs `FnSettings` |
-| `ORDO_TENANT_CATCHUP_SECS` | How often a replica catches up with changes forwarded between tenants. Zero or unreadable is the default | 15 s | built | sets | | | | host/tenant_forward.rs `period_from_env` |
-| `ORDO_ERASED_FINISH_SECS` | How often the leader drops the own database of a deleted tenant whose drop did not finish when it was deleted, and tries a failed drop again. 1 to 86400; outside that is the default | 60 s | built | sets | | | | host/tenant_erased.rs `DeletedFinisher` |
-| `ORDO_ERASED_DROP_AFTER_SECS` | How long after a tenant is deleted its own database is dropped, so every replica has stopped serving it first. 0 to 86400; outside that is the default | 60 s | built | sets | | | | host/tenant_erased.rs `Finisher` |
-| `ORDO_ROUTINE_EACH_MAX_ROWS` | The most rows one run of an `each ->` routine handles. Zero or unreadable is the default | 500 | built | sets | | | | plan/each.rs `each_max_rows_from_env` |
+| `ORDO_TENANT_CATCHUP_SECS` | How often a replica catches up with changes forwarded between tenants. 1 or more | 15 s | built | sets | | | | host/tenant_forward.rs `period_from_env` |
+| `ORDO_ERASED_FINISH_SECS` | How often the leader drops the own database of a deleted tenant whose drop did not finish when it was deleted, and tries a failed drop again. 1 to 86400 | 60 s | built | sets | | | | host/tenant_erased.rs `DeletedFinisher` |
+| `ORDO_ERASED_DROP_AFTER_SECS` | How long after a tenant is deleted its own database is dropped, so every replica has stopped serving it first. 0 to 86400 | 60 s | built | sets | | | | host/tenant_erased.rs `Finisher` |
+| `ORDO_ROUTINE_EACH_MAX_ROWS` | The most rows one run of an `each ->` routine handles. 1 or more | 500 | built | sets | | | | plan/each.rs `each_max_rows_from_env` |
 | Request body limit | Largest request body | 2 MiB | hardcoded | could be exposed | could be exposed | | | api/router.rs:137 |
 | Page size for reads | Rows per page | 50 | hardcoded | could be exposed | could be exposed | | | host/runtime.rs:3748 and :3938 |
 | Idempotency window | How long a stored response answers a retry | 24 h | hardcoded | could be exposed | | | | api/idempotency.rs:136; host/replay.rs:157 |
@@ -625,7 +664,7 @@ tighter, inside them.
 | `ORDO_ACCESS_REFRESH_SECS` | Longest a replica keeps serving a removed member | 30 s | built | sets | | | | host/workers.rs:1106-1119 |
 | `ORDO_DOOR_STALE_GRACE_SECS` | How long the door keeps serving a space's last good member list when rebuilding it fails for a passing reason (deadlock, serialization conflict, timeout, full pool). Retried meanwhile. Past it, or on a lasting error, the space is denied. A removed member keeps access at most this long. `0` denies at once. A bad value refuses the boot | 60 s | built | sets | | | | host/directory.rs `stale_grace_from`; host/runtime.rs |
 | `ORDO_SESSION_REFRESH_SECS` | Longest a replica keeps honouring an ended session | 15 s | built | sets | | | | host/workers.rs:1229-1239 |
-| `ORDO_TRIGGERS_IDLE_MAX_SECS` | Longest gap between two `triggers.drain` visits to a tenant whose chain has not moved. Zero or unreadable is the default | 10 s | built | sets | | | | host/routines.rs `idle_max_from_env` |
+| `ORDO_TRIGGERS_IDLE_MAX_SECS` | Longest gap between two `triggers.drain` visits to a tenant whose chain has not moved. 1 or more | 10 s | built | sets | | | | host/routines.rs `idle_max_from_env` |
 | `ORDO_TRIGGERS_LEASE_SECS` | How long a routine run a replica has claimed stays hidden from the others without a renewal, in whole seconds. The replica renews every third of it. After a replica stops, its runs start again on another within this long. 15 to 3600; anything else refuses the boot and names this setting. Floor 15: a renewal must land in time on a slow database. Cap 3600: the wait after a replica stops | 60 s | built | sets | | | | host/trigger_runs.rs `ClaimSettings` |
 | `ORDO_TRIGGERS_ADOPT_GRACE_SECS` | How long a run claimed by a version older than leases is left before it is due again, in whole seconds. Counts from when a new replica finds it, within 30 s. Unset, it follows `ORDO_FN_WALL_CEILING_SECS`: 1800, or that ceiling plus 61 if more. A value you set must be over that ceiling plus 60, or the boot is refused, naming both settings and the lowest value that works. 60 to 90000. Matters only while an older replica runs, and once for the runs it left | 1800 s, or `ORDO_FN_WALL_CEILING_SECS` + 61 if more | built | sets | | | | host/trigger_runs.rs `ClaimSettings` |
 | `ORDO_TRIGGERS_CLAIM_ROWS` | The most claimed runs that wait to begin on one replica, and so the most it claims at once. **Not a limit on how many run at once: nothing counts those.** A replica that already has this many waiting leaves the rest for the others. Up to this many runs can be ahead of a request for a connection. 1 to 4096; anything else refuses the boot and names this setting. Floor 1: with 0 no run starts. Cap 4096: more only wait in memory | 256 | built | sets | | | | host/trigger_runs.rs `ClaimSettings` |

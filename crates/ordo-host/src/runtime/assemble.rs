@@ -17,8 +17,8 @@ use crate::serve::PlatformState;
 use super::access::SwappableAccess;
 use super::blob::{blob_needed, SharedSigner};
 use super::config::{
-    parsed, store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting,
-    BootRefusal, RuntimeConfig,
+    store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting, BootRefusal,
+    RuntimeConfig,
 };
 use super::credentials::{
     bucket_credentials_for_routing, buckets_wired, platform_specs, report_deployment_owners,
@@ -3099,16 +3099,7 @@ fn track_node(
         catchup.steps_with(apply.clone());
     }
     // What this node serves, in `$nodes`, so `ordo apply` can wait for it.
-    let beat_secs: u64 = parsed(
-        crate::node_status::BEAT_SETTING,
-        crate::node_status::DEFAULT_BEAT_SECS,
-    )?;
-    if beat_secs == 0 {
-        return Err(BootRefusal::Invalid {
-            var: crate::node_status::BEAT_SETTING,
-            detail: "a zero-second beat never sleeps between writes".into(),
-        });
-    }
+    let beat_secs = crate::settings_declared::NODE_BEAT.read()?;
     let node_status = crate::node_status::NodeStatus::new(
         pool.clone(),
         replica.clone(),

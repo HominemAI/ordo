@@ -74,6 +74,7 @@ use std::time::Duration;
 
 use axum::response::sse::Event;
 use futures::stream::{self, Stream};
+use ordo_env::{Number, Unit};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
@@ -97,6 +98,25 @@ pub const MAX_KEY_LEN: usize = 64;
 pub const DEFAULT_RECHECK_SECS: u64 = 30;
 /// `ORDO_LIVE_RECHECK_SECS`: the bounds, 1 to 3,600.
 pub const RECHECK_SECS_BOUNDS: (u64, u64) = (1, 3600);
+
+/// `ORDO_LIVE_MAX_READS`, declared.
+pub const MAX_READS: Number = Number::new(
+    "ORDO_LIVE_MAX_READS",
+    Unit::Count,
+    DEFAULT_MAX_READS_PER_STREAM as u64,
+)
+.at_least(1)
+.hint("A live stream that carries no reads serves nothing");
+/// `ORDO_LIVE_IDLE_CLOSE_SECS`, declared.
+pub const IDLE_CLOSE: Number = Number::new(
+    "ORDO_LIVE_IDLE_CLOSE_SECS",
+    Unit::Secs,
+    DEFAULT_IDLE_CLOSE_SECS,
+);
+/// `ORDO_LIVE_RECHECK_SECS`, declared.
+pub const RECHECK: Number = Number::new("ORDO_LIVE_RECHECK_SECS", Unit::Secs, DEFAULT_RECHECK_SECS)
+    .at_least(RECHECK_SECS_BOUNDS.0)
+    .at_most(RECHECK_SECS_BOUNDS.1);
 
 /// The shared stream's two limits. Settings with shipped defaults, never
 /// one fixed value: a deployment with wide screens raises the cap, one
@@ -125,39 +145,12 @@ impl Default for LiveSettings {
 
 impl LiveSettings {
     /// The environment's values, the defaults for what it leaves unset.
-    ///
-    /// A value that is not a number, or a cap of zero, reads as unset
-    /// here: the library's half of the bargain the host's
-    /// `RuntimeConfig::from_env` strikes, which refuses the boot on the
-    /// same variables so a deployment never runs on a default it did not
-    /// choose, while a tool or test that sets nothing still works.
+    /// Checked at boot.
     pub fn from_env() -> LiveSettings {
-        let var = |k: &str| std::env::var(k).ok();
-        LiveSettings::parse(
-            var("ORDO_LIVE_MAX_READS").as_deref(),
-            var("ORDO_LIVE_IDLE_CLOSE_SECS").as_deref(),
-            var("ORDO_LIVE_RECHECK_SECS").as_deref(),
-        )
-    }
-
-    /// [`LiveSettings::from_env`] over given values, so the reading is
-    /// testable without touching the process environment.
-    pub fn parse(
-        max_reads: Option<&str>,
-        idle_close_secs: Option<&str>,
-        recheck_secs: Option<&str>,
-    ) -> LiveSettings {
-        let num = |v: Option<&str>| v.and_then(|s| s.trim().parse::<u64>().ok());
-        let d = LiveSettings::default();
         LiveSettings {
-            max_reads_per_stream: num(max_reads)
-                .filter(|n| *n > 0)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(d.max_reads_per_stream),
-            idle_close: num(idle_close_secs).map_or(d.idle_close, Duration::from_secs),
-            recheck: num(recheck_secs)
-                .filter(|n| (RECHECK_SECS_BOUNDS.0..=RECHECK_SECS_BOUNDS.1).contains(n))
-                .map_or(d.recheck, Duration::from_secs),
+            max_reads_per_stream: MAX_READS.checked() as usize,
+            idle_close: IDLE_CLOSE.checked_duration(),
+            recheck: RECHECK.checked_duration(),
         }
     }
 
@@ -593,28 +586,32 @@ mod tests {
     }
 
     #[test]
-    fn settings_read_the_environment_and_fall_back_to_the_defaults() {
+    fn the_settings_declare_the_shipped_defaults_and_their_ranges() {
         let d = LiveSettings::default();
-        assert_eq!(d.max_reads_per_stream, DEFAULT_MAX_READS_PER_STREAM);
-        assert_eq!(d.idle_close, Duration::from_secs(DEFAULT_IDLE_CLOSE_SECS));
-        assert_eq!(d.recheck, Duration::from_secs(DEFAULT_RECHECK_SECS));
-        assert_eq!(LiveSettings::parse(None, None, None), d);
-
-        let set = LiveSettings::parse(Some(" 12 "), Some("5"), Some("2"));
-        assert_eq!(set.max_reads_per_stream, 12);
-        assert_eq!(set.idle_close, Duration::from_secs(5));
-        assert_eq!(set.recheck, Duration::from_secs(2));
+        assert_eq!(d.max_reads_per_stream as u64, MAX_READS.default());
+        assert_eq!(d.idle_close, IDLE_CLOSE.duration(IDLE_CLOSE.default()));
+        assert_eq!(d.recheck, RECHECK.duration(RECHECK.default()));
+        assert_eq!(MAX_READS.from_raw(Some(" 12 ")), Ok(12));
 
         // Not a number, a cap that admits no read, or a re-check out of its
-        // bounds: the default, which the host refuses at boot on the same
-        // values.
-        assert_eq!(LiveSettings::parse(Some("many"), Some("1m"), Some("x")), d);
-        assert_eq!(LiveSettings::parse(Some("0"), None, Some("0")), d);
-        assert_eq!(LiveSettings::parse(None, None, Some("3601")), d);
+        // bounds is refused, never read as the default.
+        for (setting, raw) in [
+            (MAX_READS, "many"),
+            (MAX_READS, "0"),
+            (IDLE_CLOSE, "1m"),
+            (RECHECK, "0"),
+            (RECHECK, "3601"),
+        ] {
+            assert_eq!(setting.from_raw(Some(raw)).unwrap_err().name, setting.name);
+        }
 
         // The idle check never spins on a short window.
         assert_eq!(
-            LiveSettings::parse(None, Some("0"), None).idle_tick(),
+            LiveSettings {
+                idle_close: Duration::ZERO,
+                ..d.clone()
+            }
+            .idle_tick(),
             Duration::from_millis(100)
         );
         assert_eq!(d.idle_tick(), Duration::from_secs(15));

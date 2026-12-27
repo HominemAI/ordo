@@ -125,6 +125,10 @@ jobs:
       # up; the cycles of a unit being split only shrink. Compiles nothing.
       - name: Layers
         run: node --test scripts/layers.test.mjs && node scripts/layers.mjs
+      # AGENTS.md rule 9: a setting is read by ordo-env. The files that
+      # still read the environment themselves are a list that only shrinks.
+      - name: Settings reader
+        run: node --test scripts/settings-reader.test.mjs && node scripts/settings-reader.mjs
       # The largest dependency cycle among ordo-host's source files only
       # shrinks (docs/plan-host-split.md, item 14). Reads text, compiles
       # nothing, a few seconds.

@@ -1023,15 +1023,9 @@ pub struct TenantCatchUp {
 }
 
 impl TenantCatchUp {
-    pub const DEFAULT_SECS: u64 = 15;
-
+    /// `ORDO_TENANT_CATCHUP_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_TENANT_CATCHUP_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        crate::settings_declared::TENANT_CATCHUP.checked_duration()
     }
 }
 

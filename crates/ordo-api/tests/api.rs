@@ -3877,17 +3877,24 @@ async fn a_refinement_past_the_size_limits_names_the_limit_and_the_setting() {
 /// The limits are the deployment's: a door built with others enforces those.
 #[tokio::test]
 async fn the_size_limits_are_settings() {
-    assert_eq!(
-        ordo_api::RefineLimits::parse(None, None),
-        ordo_api::RefineLimits::default()
-    );
-    let limits = ordo_api::RefineLimits::parse(Some("2"), Some(" 3 "));
-    assert_eq!((limits.max_conditions, limits.max_in_values), (2, 3));
-    // Zero and a non-number read as unset; the host refuses its boot on them.
-    assert_eq!(
-        ordo_api::RefineLimits::parse(Some("0"), Some("many")),
-        ordo_api::RefineLimits::default()
-    );
+    let shipped = ordo_api::RefineLimits::default();
+    let limits = ordo_api::RefineLimits {
+        max_conditions: 2,
+        max_in_values: 3,
+        ..shipped
+    };
+    // Zero and a non-number are refused at boot, naming the setting.
+    for setting in [
+        ordo_api::refine::MAX_CONDITIONS,
+        ordo_api::refine::MAX_IN_VALUES,
+        ordo_api::refine::MAX_LIMIT,
+    ] {
+        for raw in ["0", "many"] {
+            let e = setting.from_raw(Some(raw)).unwrap_err();
+            assert!(e.to_string().starts_with(setting.name), "{e}");
+            assert!(e.detail.contains("no off switch"), "{e}");
+        }
+    }
 
     let registry = Arc::new(RegistryHandle::new(registry_with("vs-v1")));
     let state = ApiState {

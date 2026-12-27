@@ -72,6 +72,16 @@ pub const DEFAULT_MAX_ROWS: usize = 1000;
 pub const BATCH_KEYS_ENV: &str = "ORDO_PEER_BATCH_KEYS";
 /// [`BATCH_KEYS_ENV`]'s default: the granter's defaults.
 pub const DEFAULT_BATCH_KEYS: usize = 200;
+/// [`MAX_ROWS_ENV`], declared.
+pub const MAX_ROWS: ordo_env::Number =
+    ordo_env::Number::new(MAX_ROWS_ENV, ordo_env::Unit::Count, DEFAULT_MAX_ROWS as u64).at_least(1);
+/// [`BATCH_KEYS_ENV`], declared.
+pub const BATCH_KEYS: ordo_env::Number = ordo_env::Number::new(
+    BATCH_KEYS_ENV,
+    ordo_env::Unit::Count,
+    DEFAULT_BATCH_KEYS as u64,
+)
+.at_least(1);
 /// The most pages in a row a whole read takes that add no row and still
 /// carry `next`. The granter's own pages carry `next` only when full, so a
 /// correct granter never reaches 1; 3 leaves room for a platform op that
@@ -107,11 +117,10 @@ impl DoorReads {
         self
     }
 
-    fn number(&self, var: &str, default: usize) -> usize {
-        (self.var)(var)
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(default)
+    /// A declared number over this client's settings, checked at boot.
+    fn number(&self, n: ordo_env::Number) -> usize {
+        n.from_raw((self.var)(n.name).as_deref())
+            .unwrap_or(n.default()) as usize
     }
 
     /// The person's id at the identity service, from their sign-in link
@@ -362,7 +371,7 @@ impl PeerFetch for DoorReads {
             .await
             .map_err(fail)?;
         let op = f.op.clone();
-        let max = self.number(MAX_ROWS_ENV, DEFAULT_MAX_ROWS);
+        let max = self.number(MAX_ROWS);
         // A grantable platform op takes no refinement: it is read whole, and
         // the read here applies its conditions to the answer.
         let mut params = if crate::grantee_grants::takes_refinement(&op) {
@@ -435,6 +444,6 @@ impl PeerFetch for DoorReads {
     }
 
     fn batch_keys(&self) -> usize {
-        self.number(BATCH_KEYS_ENV, DEFAULT_BATCH_KEYS)
+        self.number(BATCH_KEYS)
     }
 }

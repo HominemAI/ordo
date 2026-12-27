@@ -106,12 +106,7 @@ pub const SUPERVISOR_LEADERSHIP_CHANGES: &str = "ordo_supervisor_leadership_chan
 /// stops shrinking, arriving without anyone adding a second alarm.
 /// At-least-once is preserved throughout: nothing is dropped, delivery is
 /// paused.
-pub const QUARANTINE_AFTER: u64 = 10;
-
-/// 2 to 1000. Floor 2: one failure is not a pattern. Cap 1000: a worker that
-/// cannot succeed must stop somewhere it is seen.
-pub const QUARANTINE_AFTER_ENV: &str = "ORDO_WORKER_QUARANTINE_AFTER";
-pub const QUARANTINE_AFTER_RANGE: (u64, u64) = (2, 1000);
+pub const QUARANTINE_AFTER: u64 = crate::settings_declared::WORKER_QUARANTINE_AFTER.default();
 
 /// A loop the supervisor reports on and does not run.
 ///

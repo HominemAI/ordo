@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::FutureExt;
+use ordo_env::Number;
 use ordo_exec::lease::{self, Claim, Gone, Lease, Leases, Settle, Settled};
 use ordo_exec::triggers::{self, Retries, Run};
 use ordo_exec::{Pool, PoolConfig, PoolError};
@@ -23,6 +24,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::metrics::Metrics;
+use crate::settings_declared as declared;
 use crate::worker::{
     BoxFut, Cadence, Progress, RunHandler, Start, Worker, WorkerCtx, WorkerError,
     TRIGGER_CLAIMS_FAILING, TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_ROUNDS_LOST,
@@ -67,23 +69,17 @@ pub const ADOPT: &str = "triggers.adopt";
 
 // ── settings ─────────────────────────────────────────────────────────────
 
-pub const LEASE_ENV: &str = "ORDO_TRIGGERS_LEASE_SECS";
-pub const ADOPT_GRACE_ENV: &str = "ORDO_TRIGGERS_ADOPT_GRACE_SECS";
+pub const LEASE_ENV: &str = declared::TRIGGERS_LEASE.name;
+pub const ADOPT_GRACE_ENV: &str = declared::TRIGGERS_ADOPT_GRACE.name;
 
-pub const CLAIM_ROWS_ENV: &str = "ORDO_TRIGGERS_CLAIM_ROWS";
-pub const MAX_ATTEMPTS_ENV: &str = "ORDO_TRIGGERS_MAX_ATTEMPTS";
+pub const CLAIM_ROWS_ENV: &str = declared::TRIGGERS_CLAIM_ROWS.name;
+pub const MAX_ATTEMPTS_ENV: &str = declared::TRIGGERS_MAX_ATTEMPTS.name;
 pub use ordo_exec::triggers::MAX_ROUNDS_ENV;
-pub const BACKOFF_MAX_ENV: &str = "ORDO_TRIGGERS_BACKOFF_MAX_SECS";
-pub const BUSY_WAIT_ENV: &str = "ORDO_TRIGGERS_BUSY_WAIT_SECS";
-pub const TURN_WAIT_ENV: &str = "ORDO_TRIGGERS_TURN_WAIT_SECS";
-pub const RUN_MAX_ENV: &str = "ORDO_TRIGGERS_RUN_MAX_SECS";
-pub const QUEUE_POOL_SIZE_ENV: &str = "ORDO_PG_QUEUE_POOL_SIZE";
-/// How long the workers get at shutdown, in seconds: 1 to 3600, 10 when
-/// unset. Runs that end within it are finished; the rest are given back.
-pub const SHUTDOWN_GRACE_ENV: &str = "ORDO_WORKER_SHUTDOWN_GRACE_SECS";
-pub const SHUTDOWN_GRACE_DEFAULT_SECS: u64 = 10;
-pub const SHUTDOWN_GRACE_MAX_SECS: u64 = 3600;
-
+pub const BACKOFF_MAX_ENV: &str = declared::TRIGGERS_BACKOFF_MAX.name;
+pub const BUSY_WAIT_ENV: &str = declared::TRIGGERS_BUSY_WAIT.name;
+pub const TURN_WAIT_ENV: &str = declared::TRIGGERS_TURN_WAIT.name;
+pub const RUN_MAX_ENV: &str = declared::TRIGGERS_RUN_MAX.name;
+pub const QUEUE_POOL_SIZE_ENV: &str = declared::PG_QUEUE_POOL_SIZE.name;
 /// How runs are claimed, tried and given up on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimSettings {
@@ -118,14 +114,14 @@ pub struct ClaimSettings {
 impl Default for ClaimSettings {
     fn default() -> Self {
         ClaimSettings {
-            lease_secs: 60,
+            lease_secs: declared::TRIGGERS_LEASE.default(),
             adopt_grace_secs: 1800,
-            claim_rows: 256,
+            claim_rows: declared::TRIGGERS_CLAIM_ROWS.default(),
             retries: Retries::default(),
-            busy_wait_secs: 1,
-            turn_wait_secs: 10,
+            busy_wait_secs: declared::TRIGGERS_BUSY_WAIT.default(),
+            turn_wait_secs: declared::TRIGGERS_TURN_WAIT.default(),
             run_max_secs: 960,
-            queue_pool_size: 2,
+            queue_pool_size: declared::PG_QUEUE_POOL_SIZE.default(),
         }
     }
 }
@@ -140,33 +136,14 @@ impl ClaimSettings {
         fn_wall_ceiling_secs: u64,
     ) -> Result<ClaimSettings, (&'static str, String)> {
         let d = ClaimSettings::default();
-        let whole = |var: &'static str, default: u64, min: u64, max: u64| match get(var)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-        {
-            None => Ok(default),
-            Some(v) => match v.parse::<u64>() {
-                Ok(n) if (min..=max).contains(&n) => Ok(n),
-                _ => Err((
-                    var,
-                    format!(
-                        "`{v}` is not a whole number{} from {min} to {max}; \
-                         the default is {default}",
-                        if var.ends_with("_SECS") {
-                            " of seconds"
-                        } else {
-                            ""
-                        }
-                    ),
-                )),
-            },
-        };
-        let lease_secs = whole(LEASE_ENV, d.lease_secs, 15, 3600)?;
+        let given = |n: Number| n.given(get(n.name).as_deref());
+        let read = |n: Number| n.from_raw(get(n.name).as_deref());
+        let lease_secs = read(declared::TRIGGERS_LEASE)?;
         let longest = fn_wall_ceiling_secs + 60;
         // Unset, it follows the ceiling, so a deployment that raised the
         // ceiling before this setting existed still boots.
         let follows = d.adopt_grace_secs.max(longest + 1);
-        let adopt_grace_secs = whole(ADOPT_GRACE_ENV, follows, 60, 90_000)?;
+        let adopt_grace_secs = given(declared::TRIGGERS_ADOPT_GRACE)?.unwrap_or(follows);
         let ceiling_env = crate::functions::WALL_CEILING_ENV;
         if adopt_grace_secs <= longest {
             return Err((
@@ -180,7 +157,7 @@ impl ClaimSettings {
                 ),
             ));
         }
-        let run_max_secs = whole(RUN_MAX_ENV, longest.max(30), 30, 90_000)?;
+        let run_max_secs = given(declared::TRIGGERS_RUN_MAX)?.unwrap_or(longest.max(30));
         if run_max_secs <= fn_wall_ceiling_secs {
             return Err((
                 RUN_MAX_ENV,
@@ -195,16 +172,16 @@ impl ClaimSettings {
         Ok(ClaimSettings {
             lease_secs,
             adopt_grace_secs,
-            claim_rows: whole(CLAIM_ROWS_ENV, d.claim_rows, 1, 4096)?,
+            claim_rows: read(declared::TRIGGERS_CLAIM_ROWS)?,
             retries: Retries {
-                max_attempts: whole(MAX_ATTEMPTS_ENV, d.retries.max_attempts as u64, 1, 20)? as i32,
-                backoff_max_secs: whole(BACKOFF_MAX_ENV, d.retries.backoff_max_secs, 1, 86_400)?,
-                max_rounds: whole(MAX_ROUNDS_ENV, d.retries.max_rounds as u64, 1, 1000)? as i32,
+                max_attempts: read(declared::TRIGGERS_MAX_ATTEMPTS)? as i32,
+                backoff_max_secs: read(declared::TRIGGERS_BACKOFF_MAX)?,
+                max_rounds: read(declared::TRIGGERS_MAX_ROUNDS)? as i32,
             },
-            busy_wait_secs: whole(BUSY_WAIT_ENV, d.busy_wait_secs, 1, 300)?,
-            turn_wait_secs: whole(TURN_WAIT_ENV, d.turn_wait_secs, 1, 300)?,
+            busy_wait_secs: read(declared::TRIGGERS_BUSY_WAIT)?,
+            turn_wait_secs: read(declared::TRIGGERS_TURN_WAIT)?,
             run_max_secs,
-            queue_pool_size: whole(QUEUE_POOL_SIZE_ENV, d.queue_pool_size, 1, 32)?,
+            queue_pool_size: read(declared::PG_QUEUE_POOL_SIZE)?,
         })
     }
 
@@ -1124,21 +1101,21 @@ mod tests {
             let (var, why) = read(&[(LEASE_ENV, bad)], 900).unwrap_err();
             assert_eq!(var, LEASE_ENV);
             assert!(
-                why.contains(bad) && why.contains("the default is 60"),
+                why.contains(bad) && why.contains("the default, 60"),
                 "{why}"
             );
         }
         for bad in ["59", "90001"] {
             let (var, why) = read(&[(ADOPT_GRACE_ENV, bad)], 1).unwrap_err();
             assert_eq!(var, ADOPT_GRACE_ENV);
-            assert!(why.contains("the default is 1800"), "{why}");
+            assert!(why.contains("the default, 1800"), "{why}");
         }
         let rounds = |n| read(&[(MAX_ROUNDS_ENV, n)], 900).map(|s| s.retries.max_rounds);
         assert_eq!((rounds("1"), rounds("1000")), (Ok(1), Ok(1000)));
         for bad in ["0", "1001"] {
             let (var, why) = rounds(bad).unwrap_err();
             assert_eq!(var, MAX_ROUNDS_ENV);
-            assert!(why.contains("the default is 20"), "{why}");
+            assert!(why.contains("the default, 20"), "{why}");
         }
     }
 
@@ -1150,14 +1127,19 @@ mod tests {
             (BACKOFF_MAX_ENV, "64", "0", "86401"),
             (BUSY_WAIT_ENV, "1", "0", "301"),
             (TURN_WAIT_ENV, "10", "0", "301"),
-            (RUN_MAX_ENV, "960", "29", "90001"),
+            (
+                RUN_MAX_ENV,
+                "ORDO_FN_WALL_CEILING_SECS plus 60",
+                "29",
+                "90001",
+            ),
             (QUEUE_POOL_SIZE_ENV, "2", "0", "33"),
         ] {
             for bad in [below, above, "some"] {
                 let (named, why) = read(&[(var, bad)], 900).unwrap_err();
                 assert_eq!(named, var);
                 assert!(
-                    why.contains(bad) && why.contains(&format!("the default is {default}")),
+                    why.contains(bad) && why.contains(&format!("the default, {default}")),
                     "{why}"
                 );
             }

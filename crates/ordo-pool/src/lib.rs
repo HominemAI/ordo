@@ -53,6 +53,7 @@ pub mod nodes;
 pub mod platform_ddl;
 mod pool_error;
 mod replay;
+pub mod settings;
 pub mod shape;
 pub mod sync_pg;
 pub mod usage;
@@ -219,7 +220,7 @@ impl PoolConfig {
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
         PoolConfig {
             host: env("ORDO_PG_HOST", "/tmp/ordo-pg"),
-            port: env("ORDO_PG_PORT", "55432").parse().unwrap_or(55432),
+            port: settings::PORT.checked_given().map_or(55432, |p| p as u16),
             user: env("ORDO_PG_USER", "ordo"),
             db: env("ORDO_PG_DB", "ordo_conformance"),
             // `ORDO_PG_PASSWORD_FILE` or `ORDO_PG_PASSWORD`. The file is
@@ -243,19 +244,15 @@ impl PoolConfig {
             // shrink while suites building pools directly kept dialling
             // eight apiece.
             //
-            // Clamped to the same floor of 2 the default uses: the boot
-            // refuses a per-space reserve that is not smaller than the
-            // pool, so one connection is a size no deployment accepts.
-            size: std::env::var("ORDO_PG_POOL_SIZE")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or_else(|| {
+            size: settings::POOL_SIZE.checked_given().map_or_else(
+                || {
                     std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(4)
                         .clamp(2, 8)
-                })
-                .max(2),
+                },
+                |n| n as usize,
+            ),
             acquire_timeout: Duration::from_secs(2),
             schema: schema_from_env(),
         }
@@ -520,25 +517,10 @@ pub const REGEX_MAX_LEN_ENV: &str = "ORDO_REGEX_MAX_LEN";
 /// The most [`REGEX_MAX_LEN_ENV`] may be set to.
 pub const REGEX_MAX_LEN_MAX: usize = 10_000;
 
-/// [`REGEX_MAX_LEN_ENV`], read once: [`ordo_plan::REGEX_MAX_LEN_DEFAULT`]
-/// when unset, clamped to 1 to [`REGEX_MAX_LEN_MAX`]. `ordo_host::runtime`
-/// refuses a value out of range at boot, naming it.
+/// [`REGEX_MAX_LEN_ENV`], read once and checked at boot.
 pub fn regex_max_len() -> usize {
     static LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LEN.get_or_init(|| {
-        std::env::var(REGEX_MAX_LEN_ENV)
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(ordo_plan::REGEX_MAX_LEN_DEFAULT, |n| {
-                n.clamp(1, REGEX_MAX_LEN_MAX)
-            })
-    })
-}
-
-/// `var` as a whole number, clamped to `range`. `None` when it is not one.
-fn whole(var: &str, range: std::ops::RangeInclusive<u64>) -> Option<u64> {
-    let set: u64 = std::env::var(var).ok()?.trim().parse().ok()?;
-    Some(set.clamp(*range.start(), *range.end()))
+    *LEN.get_or_init(|| settings::REGEX_MAX_LEN.checked() as usize)
 }
 
 impl Default for PoolLimits {
@@ -605,52 +587,21 @@ impl PoolLimits {
     /// `ORDO_PG_STATEMENT_TIMEOUT_MS`, where `0` means no statement bound,
     /// and `ORDO_PG_IDLE_SECS`, where `0` means idle connections are kept.
     ///
-    /// An unparseable value is the same as an absent one rather than a boot
-    /// refusal, because this is the library's reader and a server's boot
-    /// refusals belong to `ordo_host::runtime`, which validates the whole
-    /// environment in one place and before the first dial.
+    /// Checked at boot by `ordo_host::runtime`, before the first dial.
     pub fn from_env() -> PoolLimits {
-        let statement_timeout = match std::env::var("ORDO_PG_STATEMENT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            Some(0) => None,
-            Some(ms) => Some(Duration::from_millis(ms)),
-            None => PoolLimits::default().statement_timeout,
+        let none_at_zero = |n: ordo_env::Number| match n.checked() {
+            0 => None,
+            set => Some(n.duration(set)),
         };
         PoolLimits {
-            space_reserve: std::env::var("ORDO_PG_SPACE_RESERVE")
-                .ok()
-                .and_then(|v| v.parse().ok()),
-            statement_timeout,
-            idle_timeout: match std::env::var("ORDO_PG_IDLE_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            {
-                Some(0) => None,
-                Some(secs) => Some(Duration::from_secs(secs)),
-                None => PoolLimits::default().idle_timeout,
-            },
-            // Out of range is clamped here; `ordo_host::runtime` refuses
-            // it at boot naming the range.
-            write_retries: std::env::var(WRITE_RETRIES_ENV)
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .map_or(PoolLimits::DEFAULT_WRITE_RETRIES, |n| {
-                    n.min(PoolLimits::MAX_WRITE_RETRIES)
-                }),
-            write_retry_max: std::env::var(WRITE_RETRY_MAX_ENV)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map_or(PoolLimits::DEFAULT_WRITE_RETRY_MAX, |ms| {
-                    Duration::from_millis(ms.clamp(1, PoolLimits::MAX_WRITE_RETRY_MAX_MS))
-                }),
-            write_alone_wait: whole(WRITE_ALONE_WAIT_ENV, PoolLimits::WRITE_ALONE_WAIT_MS)
-                .map_or(PoolLimits::DEFAULT_WRITE_ALONE_WAIT, Duration::from_millis),
-            write_alone_max: whole(WRITE_ALONE_MAX_ENV, PoolLimits::WRITE_ALONE_MAX_SECS)
-                .map_or(PoolLimits::DEFAULT_WRITE_ALONE_MAX, Duration::from_secs),
-            erase_wait: whole(ERASE_WAIT_ENV, PoolLimits::ERASE_WAIT_SECS)
-                .map_or(PoolLimits::DEFAULT_ERASE_WAIT, Duration::from_secs),
+            space_reserve: settings::SPACE_RESERVE.checked_given().map(|n| n as usize),
+            statement_timeout: none_at_zero(settings::STATEMENT_TIMEOUT),
+            idle_timeout: none_at_zero(settings::IDLE),
+            write_retries: settings::WRITE_RETRIES.checked() as u32,
+            write_retry_max: settings::WRITE_RETRY_MAX.checked_duration(),
+            write_alone_wait: settings::WRITE_ALONE_WAIT.checked_duration(),
+            write_alone_max: settings::WRITE_ALONE_MAX.checked_duration(),
+            erase_wait: settings::ERASE_WAIT.checked_duration(),
             clock: PoolClock::SYSTEM,
         }
     }

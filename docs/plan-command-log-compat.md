@@ -7,6 +7,18 @@ Audit and plan, 2026-12-26. Read-only. Checked on `bleeding` (c17fe8be) and
 compatible. Recommended: keep the bytes, make the reader tolerant, and add
 one marker for the forms a reader must understand. About 4 agent sessions.
 
+**Status.** Ruled 2026-12-26: option B, a distinct exit code, and the
+security stream in the same work. Rows 1 and 2 of "The work" are built, in one
+pull request. Rows 3 and 4 are open. Section 1 describes the code before row 1.
+
+**What building it corrected here:**
+
+- `Actor::parse` cannot become tolerant: a test pins that it refuses `admin:root`. `Actor::read` is the tolerant one.
+- Pruning by age does need a decoder. It reads each group's newest `at`.
+- The plain `actor` and `correlation` columns are not hashed, so an opaque group's own are read from its bytes.
+- Option C's marker would read as `Unreadable` today, not as a newer form.
+- The export gap was real. `group_json` left out trailers `0x02`, `0x03` and `0x04`. Fixed in row 2.
+
 ## 1. Facts
 
 ### The format
@@ -68,7 +80,7 @@ one marker for the forms a reader must understand. About 4 agent sessions.
 - The security stream shares the problem. Its subject can hold an actor and it calls the same `Actor::parse` (`ordo-secevent/src/chain.rs:496`).
 - The chain proof carries links (`prev`, `hash`) and signed markers. By its module doc it never decodes a group. A new actor form does not touch it.
 - The export writes each group as JSON with the actor as a string (`export.rs:1523-1549`). An outside reader re-encodes to check the hash.
-- **Gap found.** `group_json` emits `ownerAdministration` and nothing for trailers `0x02`, `0x03`, `0x04`. A grep of `export.rs` on `bleeding` finds no `restored_unverified`, `restore` or `backfill` field. A group with one of those would re-encode short and read as tampering outside. Confirm, then file under "Reported fixes".
+- **Gap found.** `group_json` emits `ownerAdministration` and nothing for trailers `0x02`, `0x03`, `0x04`. A grep of `export.rs` on `bleeding` finds no `restored_unverified`, `restore` or `backfill` field. A group with one of those would re-encode short and read as tampering outside. Confirmed and fixed in row 2.
 
 ### Federation
 
@@ -133,7 +145,7 @@ Today verify does the first through the second. That is the whole reason an old 
 | Verify links and hashes | No | Bytes are enough |
 | Sign a checkpoint, build a chain proof | No | They cover heads |
 | Append on top | No | Needs only the head hash |
-| Prune to a checkpoint | No | It drops verified bytes |
+| Prune to a checkpoint | Partly | Dropping verified bytes needs none. Finding the cut by age reads each group's newest `at` (`prune.rs:637`, `:692`), so it stops at a group it cannot decode |
 | Show the entry to a person | Partly | An unknown actor string can be shown as written. An unknown trailer cannot be explained, only counted |
 | Undo the group | Yes | Inverting a group it half understands could write wrong rows |
 | Find a restore marker or a backfill record | Yes | The verifier anchors on them (`command.rs:439-442`) |
@@ -214,6 +226,51 @@ Option B. Reasons:
 | 3 | The chain level: stored row, `$nodes` columns, readiness refusal that names the fix, the write gate | M | `ordo-pool`, `ordo-metrics` (`node_status`), `ordo-host` |
 | 4 | Grammar doc: carry and critical rule, reserved trailer range, reserved envelope marker. Update `plan-opslog.md` §0.10, `plan-versions.md` §1.12, `howto-audit.md`. A CI test that the last release's fixtures still decode | S | docs, `ordo-commandlog` tests |
 
+**Row 1, as built.**
+
+- `ordo-commandlog/src/stored.rs`: `read_group` (known or opaque), `verify_stored_from` (hashes the stored bytes, returns what it could not understand), `NewerForm` (the one typed error). The security stream calls the same walk with its own reader (`read_entry`, `verify_stored_stream_from`).
+- `Actor::read` keeps an unknown actor form. `Actor::parse` stays strict: an existing test pins that it refuses `admin:root`.
+- An opaque group's correlation and actor come from the hashed bytes, not from the plain columns, which nothing hashes.
+- **Exactly these count as newer.** A known tag never changes its shape, so nothing else can be a lawful later form.
+  - An actor `tag:name` whose tag this Ordo does not have. The tag is lowercase letters, digits, `-` or `_`.
+  - In the command log, an unknown tag for a value, a command kind, a restore source, a backfill kind or a trailer, with everything before it read well.
+  - In the security stream, the same for a scope, a subject, a subject kind, an event kind, a recorded decision or a trailer, after its domain.
+- Everything else is `Unreadable`, exit 3, however good its hash: a short body, an impossible length, bad UTF-8, a decimal's other spelling, an empty actor, a known actor tag of another shape, an option byte that is not 0 or 1, a zero or repeated trailer, a body moved from the other table.
+- So a new form always takes a new tag. Row 4 writes that into the grammar.
+- So option C's impossible-length marker needs its own rule in `read_group` before a release relies on it. Row 4 reserves the marker.
+
+**Row 2, as built.** What each caller does with a newer form:
+
+| Caller | Unknown actor | Group it cannot decode |
+|---|---|---|
+| `ordo verify` (every mode) | Exit 4, counted | Exit 4, counted |
+| Undo | Refused, `RevertError::NewerForm` | Refused, the same |
+| Find a restore marker | Not a marker | Kept as unread. A checkpoint that needs it is `VerifyFailure::UnreadMarker`, exit 3 |
+| Prune | By its age | Stops there. `FloorHolder::NewerForm` says so |
+| Blob sweep | By its age | Uses the time of the entry before it. With none stored, refused |
+| Triggered routines | Stop there, cursor kept, shown in `/health/deep` | The same |
+| Migration's undo count | Counted by its fields | Counted as unread and printed |
+| Export | Actor as written | `body` in hex |
+| Checkpoint, attestation, chain proof | Go on. `verify` still counts what a checkpoint covers | The same |
+| Security events (HTTP and console) | Subject as written | A row of kind `unread` |
+| `verify --identity` | Read | Counted, and a note says a link may show as unexplained |
+| Federation | Reads no log | Reads no log |
+
+- `PoolError::NewerForm` carries the one typed error out of the store.
+- One reader takes a stored row apart (`commandlog.rs`, `stored_row`). It replaced the copies in 3 files.
+- The cost of stopping a routine: after an image rollback, routines in a space that holds a newer entry wait until the upgrade. Skipping would lose events.
+- **Defect found and fixed.** A listener's cursor is a chain index, and the drain read by row count. After a prune removed N entries, the drain skipped up to N live ones. Chain proofs and the export's `idx` had the same slip. All 3 read by index now (`PgStore::try_rows`). A new cursor starts at the index after the last entry (`PgStore::try_end`), and a deletion compares cursors with that too. `deploying.md`, "Upgrading", says what older cursors do.
+- With a key, `ordo verify` reads the entries before the checkpoint to count unread ones. A figure stored beside the checkpoint would not do: the Ordo that signed may be the newer one, which read them all. The cost is a read of the stored prefix on each such run.
+
+### Risks
+
+- **Forged bytes can pass as "newer".** Someone who can write the database can put a well-formed start and then a tag this Ordo does not have at an entry past the last signed checkpoint, and recompute the hashes from there. `ordo verify` then answers 4 where it answered 3 before.
+  - Signed checkpoints, the witness and receivers' attestations bound it. Anything at or below one of those heads cannot be rewritten without exit 3.
+  - Exit 4 is not 0, and its text says the entries are unread and not vouched for.
+  - Row 3 narrows it. With a stored chain level, an entry above that level is not a lawful newer form.
+  - The same person could already append a well-formed false entry past the last checkpoint, and that reads as 0. So the hole is not new, only noisier.
+- **A checkpoint signs bytes, not meaning.** `ordo checkpoint` signs over entries it could not read. After that the signature says they were there, not that anyone understood them.
+
 - Total: 3 M and 1 S. About 4 agent sessions and 5 to 7 CI rounds.
 - What sets the pace: the owner's pick between A, B and C, the review of pull request 1 (it changes what "verified" means), and CI at about 12 minutes a round.
 - No CDK work. Nothing in the `.ordo` language changes (rule 13).
@@ -231,6 +288,5 @@ These are for the coordinator to put on the board as asks. None was asked here.
 - Peer read call graph (grep only).
 - Whether 0.5.1 refuses to load a program with a triggered function.
 - The attestation payload's handling of an unknown version.
-- The export gap for trailers `0x02` to `0x04` is from a grep with no match, not from a test.
 - All statements about outside standards are from memory.
 - That the instance at 0.5.1 is a test instance comes from the ruling's note, not from the repo.

@@ -611,7 +611,12 @@ impl Supervisor {
     pub fn health(&self) -> serde_json::Value {
         let mut o = serde_json::Map::new();
         for r in &self.registered {
-            o.insert(r.status.name.to_string(), r.status.json());
+            let mut v = r.status.json();
+            let waits = crate::worker::newer_entry_waits(&self.ctx.metrics, r.status.name);
+            if waits > 0 {
+                v["waits_on_newer_entry"] = serde_json::json!(waits);
+            }
+            o.insert(r.status.name.to_string(), v);
         }
         for x in &self.external {
             let mut v = (x.health)();

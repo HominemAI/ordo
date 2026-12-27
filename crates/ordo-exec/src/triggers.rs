@@ -51,7 +51,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ordo_commandlog::{Actor, ChainedGroup, CommandGroup, CommandKind, SpaceId};
+use ordo_commandlog::{read_group, Actor, CommandGroup, CommandKind, SpaceId};
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
 
 use ordo_conformance::write::WriteDb;
@@ -798,6 +798,11 @@ pub async fn drain_listener(
 /// A listener with no cursor reads nothing. Its cursor was retired, by a
 /// person or by a newer version that took over its routine (audit
 /// 2026-10-08 finding 7), and reading from 0 would replay the whole chain.
+///
+/// An entry a newer Ordo wrote stops the drain at that entry. What came
+/// before it is delivered, the cursor moves up to it, and the drain answers
+/// [`PoolError::NewerForm`]. Nothing is skipped, so an Ordo that reads the
+/// entry goes on from it.
 pub async fn drain_listener_to(
     log_pool: &Pool,
     store: &crate::commandlog::PgStore,
@@ -810,25 +815,49 @@ pub async fn drain_listener_to(
     let Some(from) = registered_cursor(log_pool, space, listener).await? else {
         return Ok(0);
     };
-    let entries: Vec<ChainedGroup> = store
-        .try_entries(space, from as usize, limit)
-        .await
-        .map_err(|e| PoolError::db(e.to_string()))?;
-    if entries.is_empty() {
-        return Ok(0);
+    let mut from = from;
+    let mut rows = store.try_rows(space, from, limit).await?;
+    // Until 2026-12-26 a cursor counted the rows still stored. When one lies
+    // before the first stored entry it can only be such a count, because an
+    // index cursor holds the prune's floor. It is that many rows past the
+    // first. (0 means the first entry either way.)
+    if from > 0 && rows.first().is_some_and(|(first, _)| *first > from) {
+        let base = prune::verifiable_from(log_pool, space).await?;
+        if from < base {
+            from += base;
+            rows = store.try_rows(space, from, limit).await?;
+        }
     }
-    let read = entries.len();
+    let mut groups = Vec::with_capacity(rows.len());
+    let mut next = from;
+    let mut stopped = None;
+    for (idx, row) in &rows {
+        let stored = read_group(&row.body)
+            .map_err(|e| PoolError::db(format!("chain entry {idx} will not decode: {e}")))?;
+        match stored.understood() {
+            Ok(group) => groups.push(group.clone()),
+            Err(newer) => {
+                stopped = Some(PoolError::NewerForm(newer));
+                break;
+            }
+        }
+        next = idx + 1;
+    }
+    if groups.is_empty() {
+        return stopped.map_or(Ok(0), Err);
+    }
+    let read = groups.len();
     let tx = runs_pool.begin().await?;
-    for entry in &entries {
-        for event in events_of(&entry.group) {
+    for group in &groups {
+        for event in events_of(group) {
             if listener.matches(&event) {
                 accumulate(&tx, listener, &event, now).await?;
             }
         }
     }
     tx.commit().await?;
-    prune::advance_consumer(log_pool, space, &listener.key(), from + read as u64, now).await?;
-    Ok(read)
+    prune::advance_consumer(log_pool, space, &listener.key(), next, now).await?;
+    stopped.map_or(Ok(read), Err)
 }
 
 // ── the clock ────────────────────────────────────────────────────────────

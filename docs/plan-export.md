@@ -175,6 +175,21 @@ ownerAdministration commandlog.jsonl` is the list of every command in which
 the space owner exercised the rule-6 capability, which is the question an
 auditor arrives with.
 
+The other three trailers follow the same rule (since 2026-12-26; before that
+they were missing from the line):
+
+- `"restoredUnverified": true` on a revert whose restored object was not
+  compared.
+- `"restore"` on a restore marker: `space`, `restoredFrom` and
+  `preRestoreHead` as `{idx, hash}`, `source` as `{pitr}` or `{bundle}`, and
+  `recordedBy`.
+- `"backfill"` on a backfill record: `space`, `kind`, `step`, `entity`,
+  `field`, `mapping`, `rows`, `content`.
+
+A group a newer Ordo wrote, which this one cannot decode, carries `"body"`,
+its stored bytes in hex, and no `commands`. Its hash is checked from those
+bytes.
+
 ---
 
 ## 3 · Sealed fields — the ruling [settled, then built]

@@ -391,6 +391,20 @@ close the pool. **`terminationGracePeriodSeconds` must exceed
 `ORDO_SHUTDOWN_GRACE_SECS`**: a platform grace equal to the app's is a
 SIGKILL wearing a rollout's clothes.
 
+**Upgrading from 0.5.1 or earlier: a routine's place in the log.** Those
+versions counted a triggered routine's cursor in stored rows. It is the
+entry's index now. The two differ only in a space whose log was pruned
+(`ordo prune`, or the prune worker, which is off by default). There:
+
+- A cursor that has not moved since the space's first prune is right as it stands. The routine also gets the changes the older version would have skipped.
+- A cursor that lies before the first stored entry is converted. Nothing is delivered twice.
+- Any other cursor reads up to as many older entries again, once, as the prunes before it removed. A run can then repeat work it did before the upgrade.
+- Changes the older version skipped after a prune are delivered only if they fall in what is read again.
+
+To avoid the repeat, do not prune before the upgrade. Old and new replicas
+side by side move the same cursor in different units, so in a pruned space
+stop the old replicas first.
+
 **Upgrading from a version without run leases.** Old and new replicas can
 serve side by side during the rollout.
 

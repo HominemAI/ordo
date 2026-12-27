@@ -64,9 +64,9 @@
 //! could straddle. Neither should ever fire. Both are cheap.
 
 use ordo_commandlog::{
-    chain::{decode_group, encode_group, hash_group},
-    AppendError, ChainHash, ChainedGroup, Checkpoint, CommandGroup, CorrelationId, SpaceId, Store,
-    TamperAt, TamperKind,
+    chain::{encode_group, hash_group},
+    read_group, verify_stored_from, AppendError, ChainHash, ChainedGroup, Checkpoint, CommandGroup,
+    CorrelationId, SpaceId, Store, StoredGroup, StoredRow, TamperAt, TamperKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -119,6 +119,42 @@ pub fn bytea_of(cell: Option<&String>) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
         .collect()
+}
+
+/// One row's `prev`, `hash` and `body`, which sit side by side in it from
+/// cell `at`. The one reader of a stored link, for the command log and the
+/// security stream. It decodes nothing.
+pub(crate) fn stored_row(row: &crate::TextRow, at: usize) -> Option<StoredRow> {
+    Some(StoredRow {
+        prev: chain_hash_of(row.get(at)?.as_ref())?,
+        hash: chain_hash_of(row.get(at + 1)?.as_ref())?,
+        body: bytea_of(row.get(at + 2)?.as_ref())?,
+    })
+}
+
+fn broken_row() -> PoolError {
+    PoolError::Db("a chain row has no readable prev, hash or body".into())
+}
+
+fn decoded_rows(rows: &[crate::TextRow]) -> Result<Vec<ChainedGroup>, PoolError> {
+    rows.iter()
+        .map(|row| decoded(stored_row(row, 0).ok_or_else(broken_row)?))
+        .collect()
+}
+
+/// A stored row as a decoded entry. A group this Ordo cannot decode is
+/// refused with its own error, and never skipped; an unknown actor form is
+/// kept in the group, so a caller that acts on it asks
+/// `CommandGroup::newer_form`.
+fn decoded(row: StoredRow) -> Result<ChainedGroup, PoolError> {
+    match read_group(&row.body).map_err(|e| PoolError::db(e.to_string()))? {
+        StoredGroup::Known(group) => Ok(ChainedGroup {
+            group: *group,
+            prev: row.prev,
+            hash: row.hash,
+        }),
+        StoredGroup::Opaque(o) => Err(PoolError::NewerForm(o.newer_form())),
+    }
 }
 
 pub(crate) fn chain_hash_of(cell: Option<&String>) -> Option<ChainHash> {
@@ -354,6 +390,27 @@ impl PgStore {
         Ok(entry)
     }
 
+    /// The index the next entry will take: one past the last stored one, `0`
+    /// for an empty chain. **The** position of "the head", for a cursor or a
+    /// comparison with one. [`Self::try_len`] is not it: a prune lowers the
+    /// number of rows and leaves every index as it was.
+    pub async fn try_end(&self, space: &SpaceId) -> Result<u64, PoolError> {
+        let rows = self
+            .pool
+            .rows(&format!(
+                "SELECT coalesce(max(\"idx\") + 1, 0) FROM \"$commandlog\" WHERE \"space\" = {}",
+                sql_lit(&space.0)
+            ))
+            .await?;
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref())
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| PoolError::Db("the chain's end did not read".into()))
+    }
+
+    /// How many entries are stored, which is not a position in the chain:
+    /// see [`Self::try_end`].
     pub async fn try_len(&self, space: &SpaceId) -> Result<usize, PoolError> {
         let rows = self
             .pool
@@ -395,21 +452,7 @@ impl PgStore {
                  WHERE {where_} ORDER BY \"idx\""
             ))
             .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let prev = chain_hash_of(row.first().and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("chain row has no prev".into()))?;
-            let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("chain row has no hash".into()))?;
-            let body = bytea_of(row.get(2).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("chain row has no body".into()))?;
-            // A body that does not decode is corruption, and it is reported
-            // as such rather than skipped: a store that quietly drops rows
-            // it cannot read would make `verify` pass over the gap.
-            let group = decode_group(&body).map_err(|e| PoolError::db(e.to_string()))?;
-            out.push(ChainedGroup { group, prev, hash });
-        }
-        Ok(out)
+        decoded_rows(&rows)
     }
 
     pub async fn try_get(
@@ -457,18 +500,40 @@ impl PgStore {
                 sql_lit(&space.0)
             ))
             .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let prev = chain_hash_of(row.first().and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("chain row has no prev".into()))?;
-            let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("chain row has no hash".into()))?;
-            let body = bytea_of(row.get(2).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("chain row has no body".into()))?;
-            let group = decode_group(&body).map_err(|e| PoolError::db(e.to_string()))?;
-            out.push(ChainedGroup { group, prev, hash });
-        }
-        Ok(out)
+        decoded_rows(&rows)
+    }
+
+    /// At most `limit` stored rows from chain index `from` on, in order,
+    /// each with its index and nothing decoded. What a caller reads when an
+    /// entry from a newer Ordo must not stop it, or must stop it at that
+    /// entry only.
+    ///
+    /// By index, unlike [`Self::try_entries`], whose `from` counts the rows
+    /// still stored and so names another entry once a prefix is pruned.
+    pub async fn try_rows(
+        &self,
+        space: &SpaceId,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, StoredRow)>, PoolError> {
+        let rows = self
+            .pool
+            .rows(&format!(
+                "SELECT \"idx\", \"prev\", \"hash\", \"body\" FROM \"$commandlog\" \
+                 WHERE \"space\" = {} AND \"idx\" >= {from} ORDER BY \"idx\" LIMIT {limit}",
+                sql_lit(&space.0)
+            ))
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let idx = row
+                    .first()
+                    .and_then(|c| c.as_deref())
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| PoolError::Db("chain row has no index".into()))?;
+                Ok((idx, stored_row(row, 1).ok_or_else(broken_row)?))
+            })
+            .collect()
     }
 
     /// Is this correlation logged in some **other** space? A boolean and
@@ -596,6 +661,9 @@ impl Store for PgStore {
     /// verification of a chain nobody could read is the worst possible
     /// answer, so this override uses the fallible path and reports
     /// [`TamperKind::Unreadable`] at the index it got stuck on.
+    ///
+    /// Integrity only, over the stored bytes: this signature has no room for
+    /// entries a newer Ordo wrote. [`crate::undo::verify`] counts them.
     fn verify_from(
         &self,
         space: &SpaceId,
@@ -604,22 +672,25 @@ impl Store for PgStore {
     ) -> Result<(), TamperAt> {
         let batch_size = ordo_commandlog::VERIFY_BATCH;
         let mut expected = anchor;
-        let mut from = 0usize;
+        let mut checked = 0usize;
+        let mut next = 0u64;
         loop {
             let batch = self
-                .block(self.try_entries(space, from, batch_size))
+                .block(self.try_rows(space, next, batch_size))
                 .map_err(|_| TamperAt {
                     space: space.clone(),
-                    index: base_index + from,
+                    index: base_index + checked,
                     kind: TamperKind::Unreadable,
                 })?;
-            if batch.is_empty() {
+            let Some((last, _)) = batch.last() else {
                 return Ok(());
-            }
-            ordo_commandlog::verify_chain_from(space, &batch, expected, base_index + from)?;
-            expected = batch.last().expect("non-empty").hash;
-            from += batch.len();
-            if batch.len() < batch_size {
+            };
+            next = last + 1;
+            let rows: Vec<StoredRow> = batch.into_iter().map(|(_, row)| row).collect();
+            let intact = verify_stored_from(space, &rows, expected, base_index + checked)?;
+            expected = intact.head;
+            checked += intact.checked;
+            if intact.checked < batch_size {
                 return Ok(());
             }
         }

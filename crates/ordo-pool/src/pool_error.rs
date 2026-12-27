@@ -263,6 +263,10 @@ pub enum PoolError {
         /// The epoch the tenant's database records.
         fence: i64,
     },
+    /// **A log entry a newer Ordo wrote**, met by an act that needs its
+    /// meaning. Nothing was changed. Not retryable: this version of Ordo
+    /// never reads it, and the message says to run a later one.
+    NewerForm(ordo_commandlog::NewerForm),
     /// Dial or protocol failure, or a row this platform cannot read. The
     /// driver error, when there was one, is the detail's cause.
     Db(DbDetail),
@@ -371,6 +375,7 @@ impl PoolError {
                 Some(s) if s.starts_with("22") || s.starts_with("23") => FaultClass::Refused,
                 _ => FaultClass::Broken,
             },
+            PoolError::NewerForm(_) => FaultClass::Broken,
         }
     }
 
@@ -460,9 +465,10 @@ impl PoolError {
             | PoolError::InvalidInput(d)
             | PoolError::Db(d) => Some(d),
             PoolError::RetryExhausted { last, .. } => last.detail(),
-            PoolError::Saturated | PoolError::DialWaitExceeded(_) | PoolError::PinMoved { .. } => {
-                None
-            }
+            PoolError::Saturated
+            | PoolError::DialWaitExceeded(_)
+            | PoolError::PinMoved { .. }
+            | PoolError::NewerForm(_) => None,
         }
     }
 }
@@ -477,6 +483,7 @@ impl std::error::Error for PoolError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             PoolError::RetryExhausted { last, .. } => Some(last.as_ref()),
+            PoolError::NewerForm(e) => std::error::Error::source(e),
             other => other
                 .detail()?
                 .cause()
@@ -502,6 +509,7 @@ impl PoolError {
             PoolError::InvalidInput(_) => "invalid_param",
             PoolError::DialWaitExceeded(_) => "dial_wait_exceeded",
             PoolError::PinMoved { .. } => "pin_moved",
+            PoolError::NewerForm(_) => "newer_form",
             PoolError::Db(_) => "db",
         }
     }
@@ -539,6 +547,7 @@ impl PoolError {
                  wrote under {held}, so nothing was written. The node reads the pin again \
                  and the request can be sent again"
             ),
+            PoolError::NewerForm(e) => e.to_string(),
         }
     }
 }

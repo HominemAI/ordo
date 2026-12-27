@@ -207,6 +207,11 @@ const cases = [
     want: { examples: ' note-viewer ', notes_e2e: 'false', federation_e2e: 'true', crates: '' },
   },
   {
+    name: 'the Firefox passkey harness: the identity e2e, which runs it',
+    files: ['examples/e2e-webdriver/harness.ts'],
+    want: { identity_e2e: 'true', notes_e2e: 'false', examples: '', crates: '' },
+  },
+  {
     name: 'the identity service: its e2e, the federation e2e and the notes e2e',
     files: ['crates/ordo-identity-service/src/oidc.rs'],
     want: { identity_e2e: 'true', federation_e2e: 'true', notes_e2e: 'true' },

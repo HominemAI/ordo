@@ -768,10 +768,12 @@ async fn a_run_that_stops_its_replica_every_time_is_dead_lettered() {
     );
 }
 
-/// The runs behind one that stops its replica every time are not claimed
-/// with it, so none of them loses an attempt to it.
+/// Runs that ended beside one that stops its replica every time are not run
+/// again when it does. The ones that had begun and not ended lose the
+/// attempt, so the first replica stops once the others are settled. The ones
+/// still waiting are in the test with 300 of them.
 #[tokio::test(flavor = "multi_thread")]
-async fn runs_behind_one_that_stops_its_replica_keep_their_attempts() {
+async fn runs_that_ended_beside_one_that_stops_its_replica_are_not_run_again() {
     const DB: &str = "ordo_claims_behind_poison";
     let pool = database(DB).await;
     enqueue(&pool, "a_poison").await;
@@ -784,6 +786,8 @@ async fn runs_behind_one_that_stops_its_replica_keep_their_attempts() {
             if poison {
                 std::future::pending::<()>().await;
             }
+            // Longer than the poison takes to begin.
+            tokio::time::sleep(Duration::from_millis(100)).await;
             Ok(())
         })
     });
@@ -793,6 +797,10 @@ async fn runs_behind_one_that_stops_its_replica_keep_their_attempts() {
         let poison = ("a_poison".to_string(), attempt);
         until(SOON, "the poison begins", || async {
             r.began().contains(&poison)
+        })
+        .await;
+        until(SOON, "the others settle", || async {
+            queued(&pool).await == 1
         })
         .await;
         others.extend(r.began().into_iter().filter(|b| *b != poison));

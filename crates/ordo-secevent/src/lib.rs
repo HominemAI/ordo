@@ -142,12 +142,14 @@ pub mod recorder;
 pub mod store;
 
 #[cfg(test)]
+mod future_tests;
+#[cfg(test)]
 mod tests;
 
 pub use alert::{correlations_for, CounterSeries, DenyVolumeMonitor, DenyVolumeRule, Firing};
 pub use chain::{
-    decode_entry, encode_entry, hash_entry, verify_stream, verify_stream_from, ChainedEntry,
-    DecodeError,
+    decode_entry, encode_entry, hash_entry, read_entry, verify_stored_stream_from, verify_stream,
+    verify_stream_from, ChainedEntry, DecodeError, OpaqueEntry, StoredEntry,
 };
 pub use collapse::{
     max_open_secs_from, window_secs_from, CollapseKey, Collapser, DEFAULT_CAP,

@@ -7,6 +7,10 @@ Audit and plan, 2026-12-26. Read-only. Checked on `bleeding` (c17fe8be) and
 compatible. Recommended: keep the bytes, make the reader tolerant, and add
 one marker for the forms a reader must understand. About 4 agent sessions.
 
+**Status.** Ruled 2026-12-26: option B, a distinct exit code, and the
+security stream in the same work. Row 1 of "The work" is built. Rows 2 to 4
+are open. Section 1 describes the code before row 1.
+
 ## 1. Facts
 
 ### The format
@@ -133,7 +137,7 @@ Today verify does the first through the second. That is the whole reason an old 
 | Verify links and hashes | No | Bytes are enough |
 | Sign a checkpoint, build a chain proof | No | They cover heads |
 | Append on top | No | Needs only the head hash |
-| Prune to a checkpoint | No | It drops verified bytes |
+| Prune to a checkpoint | Partly | Dropping verified bytes needs none. Finding the cut by age reads each group's newest `at` (`prune.rs:637`, `:692`), so it stops at a group it cannot decode |
 | Show the entry to a person | Partly | An unknown actor string can be shown as written. An unknown trailer cannot be explained, only counted |
 | Undo the group | Yes | Inverting a group it half understands could write wrong rows |
 | Find a restore marker or a backfill record | Yes | The verifier anchors on them (`command.rs:439-442`) |
@@ -213,6 +217,16 @@ Option B. Reasons:
 | 2 | Each `decode_group` caller states its behaviour. `ordo verify` third outcome. Export carries opaque bodies and the 3 missing trailers | M | `ordo-exec`, `ordo-cli` |
 | 3 | The chain level: stored row, `$nodes` columns, readiness refusal that names the fix, the write gate | M | `ordo-pool`, `ordo-metrics` (`node_status`), `ordo-host` |
 | 4 | Grammar doc: carry and critical rule, reserved trailer range, reserved envelope marker. Update `plan-opslog.md` §0.10, `plan-versions.md` §1.12, `howto-audit.md`. A CI test that the last release's fixtures still decode | S | docs, `ordo-commandlog` tests |
+
+**Row 1, as built.**
+
+- `ordo-commandlog/src/stored.rs`: `read_group` (known or opaque), `verify_stored_from` (hashes the stored bytes, returns what it could not understand), `NewerForm` (the one typed error). The security stream calls the same walk with its own reader (`read_entry`, `verify_stored_stream_from`).
+- `Actor::read` keeps an unknown actor form. `Actor::parse` stays strict: an existing test pins that it refuses `admin:root`.
+- An opaque group's correlation and actor come from the hashed bytes, not from the plain columns, which nothing hashes.
+- Bytes that do not start with a correlation and an actor (or, in the security stream, with its domain) are no newer form. They stay `Unreadable`. Otherwise a body moved from one table to the other would pass.
+- So option C's impossible-length marker needs its own rule in `read_group` before a release relies on it. Row 4 reserves the marker.
+- No caller in `ordo-exec` reads through these yet. That is row 2.
+- **Until row 2 lands**, `ordo verify` exits 0 and says nothing about an entry whose only unknown form is its actor, and exits 3 for an opaque one. Rows 1 and 2 ship in the same release.
 
 - Total: 3 M and 1 S. About 4 agent sessions and 5 to 7 CI rounds.
 - What sets the pace: the owner's pick between A, B and C, the review of pull request 1 (it changes what "verified" means), and CI at about 12 minutes a round.

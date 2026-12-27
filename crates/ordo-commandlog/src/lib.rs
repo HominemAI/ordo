@@ -16,23 +16,30 @@ pub mod chain;
 pub mod command;
 pub mod sign;
 pub mod store;
+pub mod stored;
 pub mod value;
 
+#[cfg(test)]
+mod future_tests;
 #[cfg(test)]
 mod tests;
 
 pub use chain::{
-    backfill_row_hash, decode_group, encode_group, hash_group, verify_chain_from, ChainHash,
-    ChainedGroup, DecodeError, TamperAt, TamperKind,
+    backfill_row_hash, decode_group, encode_group, hash_bytes, hash_group, verify_chain_from,
+    ChainHash, ChainedGroup, DecodeError, TamperAt, TamperKind,
 };
 pub use command::{
     Actor, BackfillAudit, BackfillRecord, Command, CommandGroup, CommandId, CommandKind,
-    CorrelationId, GroupShapeError, RestoreMarker, RestoreSource, SpaceId, Timestamp,
+    CorrelationId, GroupShapeError, RestoreMarker, RestoreSource, SpaceId, Timestamp, UnknownActor,
     BACKFILL_COMPONENT, RESTORE_COMPONENT,
 };
 pub use sign::{CheckpointVerifier, Ed25519Signer, SignerError};
 pub use store::{
     checkpoint, invert_group, revert_correlation, revert_group, AppendError, Checkpoint,
     CheckpointError, InMemoryStore, RevertError, Signer, Store, VERIFY_BATCH,
+};
+pub use stored::{
+    read_group, verify_rows, verify_stored_from, Intact, NewerForm, OpaqueGroup, StoredGroup,
+    StoredRow, UnknownForm,
 };
 pub use value::{Image, Value};

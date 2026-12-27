@@ -40,20 +40,21 @@
 //!
 //! Deterministic by construction: no maps, no floats, decisions emitted in
 //! `BTreeSet` order, all integers big-endian, all strings length-prefixed.
-//! The layout is frozen and unversioned, exactly like the command chain's —
-//! anything that does not decode is corruption, never an older format.
+//! The layout is frozen and unversioned, exactly like the command chain's:
+//! what does not decode is corruption or a newer Ordo's form, never an older
+//! format. The hash tells the two apart; see "A form from a newer Ordo".
 //!
 //! # The one lawful way it changes
 //!
 //! "Frozen" means **no tag is ever re-used and no existing tag's payload
 //! ever changes shape**. A *new* kind tag may be appended to the end of the
 //! set, because every byte a previous binary wrote still decodes to exactly
-//! what it decoded to before. The cost is one-directional and worth stating:
-//! a *newer* entry read by an *older* binary is `BadTag`, which that binary
-//! correctly reports as corruption rather than skipping. So a tag addition
-//! is a forward step the whole fleet has to take before the first entry
-//! carrying it is written, and it is the same rule a new
-//! [`RecordedDecision`] follows. Tag 13
+//! what it decoded to before. A *newer* entry read by an *older* binary is
+//! `BadTag` from [`decode_entry`], and a caller of that function sees it as
+//! an entry it could not read. Until every caller reads through
+//! [`read_entry`], a tag addition is a forward step the whole fleet has to
+//! take before the first entry carrying it is written, and it is the same
+//! rule a new [`RecordedDecision`] follows. Tag 13
 //! ([`EventKind::EventsDropped`](crate::event::EventKind::EventsDropped))
 //! is the first one added this way.
 //!
@@ -117,6 +118,14 @@
 //! field, refuses to decode rather than silently losing the space, which is
 //! correct for an audit spine, per "The one lawful way it changes" above.
 //!
+//! # A form from a newer Ordo
+//!
+//! As in the command log (`ordo_commandlog::stored`): an actor form this
+//! Ordo does not know decodes as [`Actor::Unknown`], [`read_entry`] keeps
+//! any other body it cannot decode as its stored bytes, and
+//! [`verify_stored_stream_from`] hashes stored bytes. A body without
+//! [`DOMAIN`] is never such a form, so the separation above holds.
+//!
 //! `StreamEntry::about`'s own invariant, `Some` only when `scope` is
 //! [`Scope::Deployment`], is not something the encoding can enforce
 //! against a caller determined to break it; every producer that can name a
@@ -127,8 +136,10 @@
 
 use std::collections::BTreeSet;
 
-use ordo_commandlog::{Actor, ChainHash, CorrelationId, SpaceId, TamperAt, TamperKind, Timestamp};
-use sha2::{Digest, Sha256};
+use ordo_commandlog::{
+    hash_bytes, verify_rows, Actor, ChainHash, CorrelationId, Intact, NewerForm, SpaceId,
+    StoredRow, TamperAt, TamperKind, Timestamp, UnknownForm,
+};
 
 use crate::event::{
     subject_kind_from_tag, subject_kind_tag, subject_tag, EventKind, RecordedDecision, Scope,
@@ -149,10 +160,7 @@ pub struct ChainedEntry {
 
 /// `SHA-256(prev ‖ canonical-encoding(entry))`.
 pub fn hash_entry(prev: ChainHash, entry: &StreamEntry) -> ChainHash {
-    let mut hasher = Sha256::new();
-    hasher.update(prev.0);
-    hasher.update(encode_entry(entry));
-    ChainHash(hasher.finalize().into())
+    hash_bytes(prev, &encode_entry(entry))
 }
 
 /// Verify a slice against an explicit anchor — link first, then content.
@@ -395,8 +403,8 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 // ───────────────────────────── decoding ─────────────────────────────────
 
 /// Why a stored entry would not decode. Every variant means the bytes are
-/// not something [`encode_entry`] produced — corruption or tampering, never
-/// a lawful older format.
+/// not something this [`encode_entry`] produces: corruption, tampering, or a
+/// form a newer Ordo wrote, never a lawful older format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeError {
@@ -426,6 +434,130 @@ impl std::fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+impl DecodeError {
+    /// The command log's name for this cause, which is what [`NewerForm`]
+    /// carries. `None` for [`DecodeError::WrongDomain`]: such a body is not
+    /// a security-stream entry of any version.
+    fn newer_cause(&self) -> Option<ordo_commandlog::DecodeError> {
+        use ordo_commandlog::DecodeError as Cause;
+        Some(match self {
+            DecodeError::WrongDomain => return None,
+            DecodeError::Truncated => Cause::Truncated,
+            DecodeError::TrailingBytes => Cause::TrailingBytes,
+            DecodeError::BadLength => Cause::BadLength,
+            DecodeError::BadUtf8 => Cause::BadUtf8,
+            DecodeError::BadTag(t) => Cause::BadTag(*t),
+            DecodeError::BadActor(s) => Cause::BadActor(s.clone()),
+        })
+    }
+}
+
+/// An entry that did not decode, kept as the bytes that were stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueEntry {
+    bytes: Vec<u8>,
+    cause: ordo_commandlog::DecodeError,
+}
+
+impl OpaqueEntry {
+    /// Exactly the stored bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn newer_form(&self) -> NewerForm {
+        newer(UnknownForm::Encoding(self.cause.clone()))
+    }
+}
+
+fn newer(form: UnknownForm) -> NewerForm {
+    NewerForm {
+        entry: "a security stream entry".to_string(),
+        form,
+    }
+}
+
+/// A stored entry: understood, or kept whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredEntry {
+    Known(Box<StreamEntry>),
+    Opaque(OpaqueEntry),
+}
+
+impl StoredEntry {
+    /// The stored bytes again.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            StoredEntry::Known(e) => encode_entry(e),
+            StoredEntry::Opaque(o) => o.bytes.clone(),
+        }
+    }
+
+    /// What this Ordo does not know in the entry, if anything.
+    pub fn newer_form(&self) -> Option<NewerForm> {
+        match self {
+            StoredEntry::Known(e) => e.newer_form(),
+            StoredEntry::Opaque(o) => Some(o.newer_form()),
+        }
+    }
+
+    /// The entry, for an act that needs all of its meaning.
+    pub fn understood(&self) -> Result<&StreamEntry, NewerForm> {
+        match self {
+            StoredEntry::Known(e) => e.newer_form().map_or(Ok(&**e), Err),
+            StoredEntry::Opaque(o) => Err(o.newer_form()),
+        }
+    }
+}
+
+impl StreamEntry {
+    /// What this Ordo does not know in an entry that decoded: today, only
+    /// its subject's actor can be such a form.
+    pub fn newer_form(&self) -> Option<NewerForm> {
+        match &self.subject {
+            Subject::Attributed {
+                actor: Actor::Unknown(a),
+                ..
+            } => Some(newer(UnknownForm::Actor(a.clone()))),
+            _ => None,
+        }
+    }
+}
+
+/// Read a stored entry, keeping one this Ordo cannot decode. A body without
+/// [`DOMAIN`] stays an error. Reading does not check integrity; that is
+/// [`verify_stored_stream_from`].
+pub fn read_entry(bytes: &[u8]) -> Result<StoredEntry, DecodeError> {
+    match decode_entry(bytes) {
+        Ok(e) => Ok(StoredEntry::Known(Box::new(e))),
+        Err(e) => match e.newer_cause() {
+            // A body shorter than the domain is no entry either.
+            Some(cause) if bytes.starts_with(DOMAIN) => Ok(StoredEntry::Opaque(OpaqueEntry {
+                bytes: bytes.to_vec(),
+                cause,
+            })),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Verify a slice over its stored bytes: `ordo_commandlog::verify_rows`
+/// with this stream's reader.
+pub fn verify_stored_stream_from(
+    scope: &Scope,
+    rows: &[StoredRow],
+    anchor: ChainHash,
+    base_index: usize,
+) -> Result<Intact, TamperAt> {
+    verify_rows(&scope.key(), rows, anchor, base_index, |body| {
+        let stored = read_entry(body).map_err(|_| TamperKind::Unreadable)?;
+        if stored.encode() != body {
+            return Err(TamperKind::NotCanonical);
+        }
+        Ok(stored.newer_form())
+    })
+}
 
 /// The exact inverse of [`encode_entry`].
 pub fn decode_entry(bytes: &[u8]) -> Result<StreamEntry, DecodeError> {
@@ -493,7 +625,7 @@ fn decode_subject(r: &mut Reader<'_>) -> Result<Subject, DecodeError> {
         1 | SUBJECT_WITH_TOKEN | SUBJECT_WITH_FROM => {
             let rendered = r.str()?;
             let actor =
-                Actor::parse(&rendered).map_err(|_| DecodeError::BadActor(rendered.clone()))?;
+                Actor::read(&rendered).map_err(|_| DecodeError::BadActor(rendered.clone()))?;
             let tag = r.byte()?;
             let kind = subject_kind_from_tag(tag).ok_or(DecodeError::BadTag(tag))?;
             let token = if subject_tag != 1 {

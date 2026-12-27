@@ -1040,6 +1040,7 @@ fn describe_tamper(t: &TamperAt) -> String {
     let what = match t.kind {
         TamperKind::HashMismatch => "its recorded hash is not the hash of its contents",
         TamperKind::BrokenLink => "it does not follow the entry before it",
+        TamperKind::NotCanonical => "its stored bytes are not canonical",
         TamperKind::Unreadable => "it could not be read",
     };
     format!("entry {} of {}: {what}", t.index, t.space.0)

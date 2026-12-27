@@ -122,12 +122,19 @@
 //!
 //! Unknown trailer tags are refused rather than skipped, for the same
 //! reason: the ascending-order rule refuses any byte that is not one of the
-//! tags this decoder knows, wherever it appears. A future flag would take a
-//! new tag byte, `0x04`, keeping the order, and an older reader meeting it
-//! fails loudly instead of decoding a group whose recorded meaning it did
-//! not see. For an audit spine that is the right failure: a flag silently
-//! dropped is a record that quietly says something other than what was
-//! written.
+//! tags this decoder knows, wherever it appears. A future flag takes the
+//! next tag byte, keeping the order, and [`decode_group`] in an older
+//! reader refuses it instead of returning a group whose recorded meaning it
+//! did not see. A flag silently dropped is a record that quietly says
+//! something other than what was written.
+//!
+//! # A form from a newer Ordo
+//!
+//! Refusing to decode is not the same as finding tampering. An actor form
+//! this Ordo does not know decodes as [`Actor::Unknown`], verbatim.
+//! [`crate::stored::read_group`] keeps any other group it cannot decode as
+//! its stored bytes, and [`crate::stored::verify_stored_from`] checks the
+//! chain over stored bytes, so neither one breaks it.
 //!
 //! # The encoding is also a decoding
 //!
@@ -136,9 +143,11 @@
 //! `Vec` — it holds bytes and must hand back a [`CommandGroup`], so
 //! [`decode_group`] is the exact inverse and `encode_group ∘ decode_group`
 //! is the identity on every group the gate admits. That matters beyond
-//! convenience: `verify` recomputes the hash from *decoded stored content*,
-//! so a byte flipped in the database is caught by the chain rather than
-//! quietly reappearing as a different group.
+//! convenience: [`verify_chain_from`] recomputes the hash from *decoded
+//! stored content*, so a byte flipped in the database is caught by the
+//! chain rather than quietly reappearing as a different group. That works
+//! only for a group that decodes; over stored rows, use
+//! [`crate::stored::verify_stored_from`].
 
 use sha2::{Digest, Sha256};
 
@@ -181,6 +190,9 @@ pub enum TamperKind {
     /// Recomputed hash of (prev ‖ encoding) differs from the stored hash —
     /// the group's content was altered after append.
     HashMismatch,
+    /// The hash holds, the bytes decode, and encoding what they say gives
+    /// other bytes: a second spelling of a group, which no Ordo writes.
+    NotCanonical,
     /// The chain could not be read at all — the store failed, or an entry's
     /// stored bytes are not a decodable group.
     ///
@@ -205,6 +217,7 @@ impl std::fmt::Display for TamperAt {
         let what = match self.kind {
             TamperKind::BrokenLink => "chain link broken",
             TamperKind::HashMismatch => "content hash mismatch",
+            TamperKind::NotCanonical => "stored bytes are not canonical",
             TamperKind::Unreadable => "chain could not be read",
         };
         write!(
@@ -219,9 +232,15 @@ impl std::error::Error for TamperAt {}
 
 /// Hash a group onto the chain: `SHA-256(prev ‖ canonical-encoding(group))`.
 pub fn hash_group(prev: ChainHash, group: &CommandGroup) -> ChainHash {
+    hash_bytes(prev, &encode_group(group))
+}
+
+/// Hash a stored body onto the chain: `SHA-256(prev ‖ body)`. The command
+/// log's rule and the security stream's.
+pub fn hash_bytes(prev: ChainHash, body: &[u8]) -> ChainHash {
     let mut hasher = Sha256::new();
     hasher.update(prev.0);
-    hasher.update(encode_group(group));
+    hasher.update(body);
     ChainHash(hasher.finalize().into())
 }
 
@@ -458,9 +477,10 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 // ───────────────────────── canonical decoding ───────────────────────────
 
 /// Why a stored group would not decode. Every variant means the stored
-/// bytes are not something [`encode_group`] ever produced — so it is
-/// corruption or tampering, never a lawful older format: the layout is
-/// frozen and unversioned by design.
+/// bytes are not something this [`encode_group`] produces: corruption,
+/// tampering, or a form a newer Ordo wrote. Never a lawful older format:
+/// the layout is frozen and unversioned by design. The hash tells the
+/// cases apart, not this error; see [`crate::stored`].
 ///
 /// The optional trailers do not weaken that. A group written before either
 /// flag existed decodes *successfully*, as a group flagged neither way,
@@ -482,7 +502,8 @@ pub enum DecodeError {
     BadUtf8,
     /// A tag byte names no variant (value tag, kind byte, option byte).
     BadTag(u8),
-    /// The actor string is not one of the five canonical attributions.
+    /// The actor string is not a canonical attribution. A stored one with an
+    /// unknown tag decodes as [`Actor::Unknown`] instead.
     BadActor(String),
     /// A decimal value whose stored spelling is not its canonical one
     /// (`0.0800` where the chain only ever writes `0.08`). Two spellings of
@@ -508,11 +529,18 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// The two strings every group starts with: the correlation id, and the
+/// attribution as written.
+pub(crate) fn read_header(bytes: &[u8]) -> Result<(CorrelationId, String), DecodeError> {
+    let mut r = Reader { b: bytes, at: 0 };
+    r.header()
+}
+
 /// The exact inverse of [`encode_group`].
 pub fn decode_group(bytes: &[u8]) -> Result<CommandGroup, DecodeError> {
     let mut r = Reader { b: bytes, at: 0 };
-    let correlation = CorrelationId(r.str()?);
-    let actor = Actor::parse(&r.str()?)?;
+    let (correlation, actor) = r.header()?;
+    let actor = Actor::read(&actor)?;
     let count = r.usize_len()?;
     let mut commands = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
@@ -705,6 +733,10 @@ impl Reader<'_> {
         let mut h = [0u8; 32];
         h.copy_from_slice(self.take(32)?);
         Ok(h)
+    }
+
+    fn header(&mut self) -> Result<(CorrelationId, String), DecodeError> {
+        Ok((CorrelationId(self.str()?), self.str()?))
     }
 
     /// A chain position: `u64-BE idx ‖ hash32`.

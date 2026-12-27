@@ -522,16 +522,21 @@ pub(crate) async fn connect(flags: &Flags) -> Result<Pool, Outcome> {
 /// A second pool rather than a clone when the names differ, because they
 /// are two databases.
 pub(crate) async fn witness_for(flags: &Flags, space_pool: &Pool) -> Result<Witness, Outcome> {
+    control_pool(flags, space_pool).await.map(Witness::new)
+}
+
+/// The control database: `--control-db` when it names another one than
+/// `--db`, else the space's own pool.
+pub(crate) async fn control_pool(flags: &Flags, space_pool: &Pool) -> Result<Pool, Outcome> {
     match flags.named.get("--control-db") {
         Some(db) if Some(db) != flags.named.get("--db") => {
             let mut cfg = pool_config(flags);
             cfg.db = db.clone();
             Pool::connect(cfg)
                 .await
-                .map(Witness::new)
                 .map_err(|e| Outcome::failed(format!("control database: {e}")))
         }
-        _ => Ok(Witness::new(space_pool.clone())),
+        _ => Ok(space_pool.clone()),
     }
 }
 

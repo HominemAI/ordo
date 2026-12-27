@@ -1269,7 +1269,7 @@ async fn already_logged(
     let store =
         ordo_exec::commandlog::PgStore::new(exec.pool.clone(), tokio::runtime::Handle::current());
     let found = store
-        .try_find(&LogSpace(exec.space.0.clone()), correlation)
+        .try_place_of(&LogSpace(exec.space.0.clone()), correlation)
         .await;
     matches!(found, Ok(Some(_)))
 }

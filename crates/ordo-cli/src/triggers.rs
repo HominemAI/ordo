@@ -1,10 +1,16 @@
-//! `ordo triggers` — see the listener cursors a space holds, and retire one.
+//! `ordo triggers` — see the listener cursors a space holds, retire one, and
+//! look a run up by its key.
 //!
 //! ```text
 //! ordo triggers ls          --space <spc> [--host <h> --token <t>] [--db <d>]
 //! ordo triggers deregister  --space <spc> --listener <name> [--as <who>] [--force]
 //!                           [--host <h> --token <t>] [--db <d>]
+//! ordo triggers show        --space <spc> --run <key> [--db <d>] [--control-db <d>]
 //! ```
+//!
+//! `show` answers whether a run committed, from the space's command log. It
+//! reads and records nothing, with the database credentials the other
+//! commands that read the log take.
 //!
 //! # Why a person runs this
 //!
@@ -52,7 +58,7 @@ use std::collections::BTreeSet;
 use ordo_commandlog::SpaceId;
 use ordo_exec::prune::{self, ConsumerKind};
 
-use crate::operator::{connect, Flags, Outcome};
+use crate::operator::{connect, control_pool, Flags, Outcome};
 
 /// The action name the security stream carries. Alerting keys off it, so it
 /// is asserted by a test.
@@ -65,7 +71,8 @@ pub const OP: &str = "ordo.triggers.deregister";
 
 const USAGE: &str = "ordo triggers ls --space <spc> [--host <h> --token <t>]\n\
                      ordo triggers deregister --space <spc> --listener <name> [--as <who>] \
-                     [--force] [--host <h> --token <t>]\n";
+                     [--force] [--host <h> --token <t>]\n\
+                     ordo triggers show --space <spc> --run <key> [--control-db <name>]\n";
 
 /// What the running deployment says about one listener cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +164,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `ordo triggers <ls | deregister>`. The subcommand is `flags.positional[0]`.
+/// `ordo triggers <ls | deregister | show>`. The subcommand is `flags.positional[0]`.
 pub async fn run(flags: Flags) -> Outcome {
     let Some(sub) = flags.positional.first().cloned() else {
         return Outcome::usage(USAGE.into());
@@ -167,9 +174,61 @@ pub async fn run(flags: Flags) -> Outcome {
     match sub.as_str() {
         "ls" => ls(flags).await,
         "deregister" => deregister(flags).await,
+        "show" => show(flags).await,
         other => Outcome::usage(format!(
             "unknown `ordo triggers` subcommand `{other}`\n{USAGE}"
         )),
+    }
+}
+
+/// `ordo triggers show`: did this run commit? Exit 0 when it did, 1 when it
+/// did not, so a script can ask.
+async fn show(flags: Flags) -> Outcome {
+    use ordo_exec::triggers::{run_correlation, run_standing, RunStanding};
+    if let Err(e) = flags.only(&["--space", "--run", "--db", "--control-db"]) {
+        return Outcome::usage(e);
+    }
+    let (space, run) = match (flags.require("--space"), flags.require("--run")) {
+        (Ok(s), Ok(r)) => (SpaceId(s.to_string()), r.to_string()),
+        (Err(e), _) | (_, Err(e)) => return Outcome::usage(e),
+    };
+    let pool = match connect(&flags).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let control = match control_pool(&flags, &pool).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let head = format!(
+        "space   {space}\nrun     {run}\ngroup   {}\n",
+        run_correlation(&space, &run).0
+    );
+    match run_standing(&pool, &control, &space, &run).await {
+        Ok(RunStanding::Committed(e)) => Outcome::ok(format!(
+            "{head}COMMITTED  at index {}, {}, by {}\n",
+            e.index,
+            e.at.map_or("no time".into(), |t| crate::signin::utc(t.0)),
+            e.actor
+        )),
+        Ok(RunStanding::Queued { attempts }) => Outcome::failed(format!(
+            "{head}QUEUED  it has not committed. Attempts begun: {attempts}\n"
+        )),
+        Ok(RunStanding::DeadLettered(d)) => Outcome::failed(format!(
+            "{head}DEAD-LETTERED  it did not commit. It gave up after attempt {}, {}: {}\n",
+            d.attempts,
+            crate::signin::utc(d.at),
+            d.reason
+        )),
+        Ok(RunStanding::NotFound) => Outcome::failed(format!(
+            "{head}NOT FOUND  no entry of the command log carries this run, and it is not queued \
+             or dead-lettered.\n\
+             A run that changed nothing or was skipped has no entry. Runs before this version \
+             carry no key, so their entries are not found by it. A pruned entry is gone.\n\
+             Check the key and the space. If runs are queued in another database, name it with \
+             --control-db.\n"
+        )),
+        Err(e) => Outcome::failed(format!("{head}database: {e}\n")),
     }
 }
 

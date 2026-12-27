@@ -473,6 +473,11 @@ fn usage() -> ! {
          which listeners it no longer serves; without it, or if the listener\n      \
          is still served, deregister refuses unless --force. The act and the\n      \
          position it released are recorded in the space's security stream.\n  \
+         ordo triggers show --space <spc> --run <key> [--control-db <name>]\n      \
+         did this routine run commit? Read from the space's command log, with\n      \
+         the entry's index, time and actor. Exit 0 when it committed, 1 when it\n      \
+         is queued, dead-lettered or not found. --control-db names the database\n      \
+         runs are queued in, when the space has one of its own.\n  \
          ordo restore   --direct --record --space <spc> --as <who>\n                  \
          (--source pitr --at <secs> | --source bundle --digest <hex>)\n                  \
          [--pre-restore-head <idx>:<hex> | --unattested] [--again]\n                  \

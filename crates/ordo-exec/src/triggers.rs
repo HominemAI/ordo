@@ -655,14 +655,79 @@ pub struct DeadLetter {
     pub reason: String,
 }
 
+/// What became of one run, by its key ([`run_standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunStanding {
+    /// Its write is in the tenant's command log.
+    Committed(crate::commandlog::EntryPlace),
+    /// It is waiting, or a replica has it. `attempts` have begun.
+    Queued { attempts: i32 },
+    /// It gave up, and wrote nothing.
+    DeadLettered(DeadLetter),
+    /// Neither the log nor the queue holds it. It changed nothing, was
+    /// skipped, never existed, or its entry was pruned or written by a
+    /// version whose entries carry no run key.
+    NotFound,
+}
+
+/// **Did this run commit?** Read from the tenant's command log by the run's
+/// correlation ([`run_correlation`]), 1 indexed read, and only when it is not
+/// there from the queue and the dead letters.
+///
+/// The log is asked first because it is the proof: a run whose write
+/// committed can still be queued, its settle lost. `log_pool` is the
+/// tenant's database and `runs_pool` the one its runs are queued in.
+pub async fn run_standing(
+    log_pool: &Pool,
+    runs_pool: &Pool,
+    space: &SpaceId,
+    run_key: &str,
+) -> Result<RunStanding, PoolError> {
+    let store =
+        crate::commandlog::PgStore::new(log_pool.clone(), tokio::runtime::Handle::current());
+    let correlation = run_correlation(space, run_key);
+    if let Some(entry) = store.try_place_of(space, &correlation).await? {
+        return Ok(RunStanding::Committed(entry));
+    }
+    let key = format!(
+        "\"space\" = {} AND \"run_key\" = {}",
+        sql_lit(&space.0),
+        sql_lit(run_key)
+    );
+    let queued = runs_pool
+        .rows(&format!(
+            "SELECT \"attempts\" FROM \"$triggerruns\" WHERE {key}"
+        ))
+        .await?;
+    if let Some(row) = queued.first() {
+        let attempts = row.first().and_then(|c| c.as_deref());
+        return Ok(RunStanding::Queued {
+            attempts: attempts.and_then(|a| a.parse().ok()).unwrap_or(0),
+        });
+    }
+    let dead = dead_letters_where(runs_pool, space, &key).await?;
+    Ok(dead
+        .into_iter()
+        .next()
+        .map_or(RunStanding::NotFound, RunStanding::DeadLettered))
+}
+
 /// The operator surface. §7 calls a dead letter "an operator alert", and an
 /// alert nobody can enumerate is a log line.
 pub async fn dead_letters(pool: &Pool, space: &SpaceId) -> Result<Vec<DeadLetter>, PoolError> {
+    dead_letters_where(pool, space, &format!("\"space\" = {}", sql_lit(&space.0))).await
+}
+
+/// The dead letters of `space` that `condition` picks.
+async fn dead_letters_where(
+    pool: &Pool,
+    space: &SpaceId,
+    condition: &str,
+) -> Result<Vec<DeadLetter>, PoolError> {
     let rows = pool
         .rows(&format!(
             "SELECT \"run_key\", \"listener\", \"attempts\", \"at\", \"reason\" \
-             FROM \"$deadletters\" WHERE \"space\" = {} ORDER BY \"at\", \"run_key\"",
-            sql_lit(&space.0)
+             FROM \"$deadletters\" WHERE {condition} ORDER BY \"at\", \"run_key\""
         ))
         .await?;
     Ok(rows

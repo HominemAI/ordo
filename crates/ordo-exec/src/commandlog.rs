@@ -306,6 +306,15 @@ async fn append_under_lock(
     })
 }
 
+/// One entry of a chain, without its rows ([`PgStore::try_place_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryPlace {
+    pub index: u64,
+    /// The time of its first command. `None` for a marker, which has none.
+    pub at: Option<ordo_commandlog::Timestamp>,
+    pub actor: ordo_commandlog::Actor,
+}
+
 /// The durable [`Store`].
 ///
 /// # Blocking, and where it is legal
@@ -441,6 +450,40 @@ impl PgStore {
             .await?
             .into_iter()
             .next())
+    }
+
+    /// Where a correlation's entry is in a space's chain, when it was
+    /// written and by whom: 1 read of the correlation index.
+    pub async fn try_place_of(
+        &self,
+        space: &SpaceId,
+        correlation: &CorrelationId,
+    ) -> Result<Option<EntryPlace>, PoolError> {
+        let rows = self
+            .pool
+            .rows(&format!(
+                "SELECT \"idx\", \"body\" FROM \"$commandlog\" \
+                 WHERE \"space\" = {} AND \"correlation\" = {}",
+                sql_lit(&space.0),
+                sql_lit(&correlation.0)
+            ))
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let index = row
+            .first()
+            .and_then(|c| c.as_deref())
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| PoolError::Db("chain row has no index".into()))?;
+        let body = bytea_of(row.get(1).and_then(|c| c.as_ref()))
+            .ok_or_else(|| PoolError::Db("chain row has no body".into()))?;
+        let group = decode_group(&body).map_err(|e| PoolError::db(e.to_string()))?;
+        Ok(Some(EntryPlace {
+            index,
+            at: group.commands.first().map(|c| c.at),
+            actor: group.actor,
+        }))
     }
 
     pub async fn try_entries(

@@ -1416,3 +1416,31 @@ The command refuses in three cases. Nothing is changed in any of them.
 **The record.** The delete and the record commit in one transaction. The record is a `CustodyAction` in the space's security stream. Its op is `ordo.triggers.deregister` and its action reads `listener_deregistered position=<n> forced=<true|false> listener=<name>`. It carries the time, the space, the listener, the position the cursor held, and `--as`. `--as` is attribution and not authentication. Unset, it is recorded as `operator:unattributed`. `ordo verify` walks the record like any other entry.
 
 After it runs, `ordo prune --space myspace --dry-run` shows the floor moving to the next holder.
+
+## Looking a Routine Run Up
+
+`ordo triggers show` answers whether a routine run committed. It reads the space's command log by the run's key.
+
+```
+ordo triggers show --space myspace --run 'clock-1766700000:sweep@4f1c2a'
+```
+
+```
+space   myspace
+run     clock-1766700000:sweep@4f1c2a
+group   run-3e6567521b6e501b05ca0c2e82ab6039
+COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
+```
+
+| Answer | Means | Exit code |
+|---|---|---|
+| `COMMITTED` | The run's writes are in the log, at that index | 0 |
+| `QUEUED` | It is waiting or running, and has not committed | 1 |
+| `DEAD-LETTERED` | It gave up, with the time and the reason | 1 |
+| `NOT FOUND` | No entry carries this run, and it is not waiting | 1 |
+
+- The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.
+- `group` is the correlation of the run's entry. `ordo revert --group` takes it.
+- A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log, and one whose entry was pruned.
+- A space with a database of its own: `--db` names it, and `--control-db` names the one its runs are queued in.
+- The command reads only. It takes database credentials, as `ordo revert` does.

@@ -299,3 +299,159 @@ fn the_recorded_action_name_is_stable() {
     assert_eq!(ordo_cli::triggers::ACTION, "listener_deregistered");
     assert_eq!(ordo_cli::triggers::OP, "ordo.triggers.deregister");
 }
+
+// ── show: did a run commit ───────────────────────────────────────────────
+
+/// A database whose log holds a committed run, and a routine's entry from
+/// the version before, whose correlation is minted.
+fn seed_runs(db: &str) -> Pool {
+    use ordo_commandlog::{
+        Actor, Command, CommandGroup, CommandId, CommandKind, CorrelationId, Image, Timestamp,
+    };
+    use ordo_exec::commandlog::PgStore;
+    let pool = seed(db);
+    let entry = |correlation: CorrelationId| CommandGroup {
+        correlation,
+        actor: Actor::Routine("tally@v1".into()),
+        commands: vec![Command {
+            id: CommandId("cmd_1".into()),
+            space: space(),
+            entity: "orders".into(),
+            row_id: "ord_1".into(),
+            kind: CommandKind::Create,
+            before: None,
+            after: Some(Image::new()),
+            at: Timestamp(1_800_000_000),
+        }],
+        owner_administration: false,
+        backfill: None,
+        restored_unverified: false,
+        restore: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for t in ["$commandlog", "$triggerruns", "$deadletters"] {
+            pool.rows(&format!("DELETE FROM \"{t}\"")).await.unwrap();
+        }
+        let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+        for c in [
+            CorrelationId("cg_old".into()),
+            ordo_exec::triggers::run_correlation(&space(), "done:tally@v1"),
+        ] {
+            store.try_append(&entry(c)).await.unwrap();
+        }
+    });
+    pool
+}
+
+fn sql(pool: &Pool, statement: &str) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(pool.rows(statement))
+        .unwrap();
+}
+
+fn show(db: &str, key: &str) -> ordo_cli::operator::Outcome {
+    run("show", args(db, &["--run", key]))
+}
+
+#[test]
+fn show_answers_a_committed_run_with_its_entry() {
+    let db = "ordo_triggers_show_done";
+    let pool = seed_runs(db);
+    let committed = "COMMITTED  at index 1, 2027-01-15 08:00:00Z, by routine:tally@v1";
+    let out = show(db, "done:tally@v1");
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(out.report.contains(committed), "{}", out.report);
+    // Its settle was lost, so it is still queued. The log is the proof.
+    sql(
+        &pool,
+        &format!(
+            "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+             VALUES ('{SPACE}', 'done:tally@v1', 'l', 'b')"
+        ),
+    );
+    let out = show(db, "done:tally@v1");
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(out.report.contains(committed), "{}", out.report);
+}
+
+#[test]
+fn show_answers_a_queued_and_a_dead_lettered_run() {
+    let db = "ordo_triggers_show_waiting";
+    let pool = seed_runs(db);
+    sql(
+        &pool,
+        &format!(
+            "INSERT INTO \"$triggerruns\" \
+               (\"space\", \"run_key\", \"listener\", \"payload\", \"attempts\") \
+             VALUES ('{SPACE}', 'waits', 'l', 'b', 2)"
+        ),
+    );
+    sql(
+        &pool,
+        &format!(
+            "INSERT INTO \"$deadletters\" (\"space\", \"run_key\", \"listener\", \"payload\", \
+               \"attempts\", \"at\", \"reason\") \
+             VALUES ('{SPACE}', 'gave up', 'l', 'b', 5, 1800000000, 'division by zero'), \
+               ('{SPACE}', 'another', 'l', 'b', 5, 1, 'not this one')"
+        ),
+    );
+    let out = show(db, "waits");
+    assert_eq!(out.code, 1, "{}", out.report);
+    assert!(out.report.contains("QUEUED"), "{}", out.report);
+    assert!(out.report.contains("Attempts begun: 2"), "{}", out.report);
+    let out = show(db, "gave up");
+    assert_eq!(out.code, 1, "{}", out.report);
+    assert!(
+        out.report.contains("DEAD-LETTERED") && out.report.contains("division by zero"),
+        "{}",
+        out.report
+    );
+}
+
+/// The log holds the old run's entry, under a correlation that is not made
+/// from its key.
+#[test]
+fn show_does_not_find_a_run_from_before_the_upgrade_and_says_why() {
+    let db = "ordo_triggers_show_old";
+    let _pool = seed_runs(db);
+    let out = show(db, "old:tally@v1");
+    assert_eq!(out.code, 1, "{}", out.report);
+    assert!(out.report.contains("NOT FOUND"), "{}", out.report);
+    assert!(
+        out.report.contains("Runs before this version carry no key"),
+        "{}",
+        out.report
+    );
+    let out = run("show", args(db, &[]));
+    assert_eq!(out.code, 2, "a run key is asked for: {}", out.report);
+}
+
+/// A space with a database of its own: its log is there, and its runs are
+/// queued in the control database.
+#[test]
+fn show_reads_the_queue_from_the_control_database() {
+    let (db, control) = ("ordo_triggers_show_own", "ordo_triggers_show_control");
+    let _own = seed_runs(db);
+    let pool = seed_runs(control);
+    sql(
+        &pool,
+        &format!(
+            "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+             VALUES ('{SPACE}', 'waits', 'l', 'b')"
+        ),
+    );
+    let out = show(db, "waits");
+    assert!(out.report.contains("--control-db"), "{}", out.report);
+    let out = run(
+        "show",
+        args(db, &["--run", "waits", "--control-db", control]),
+    );
+    assert!(out.report.contains("QUEUED"), "{}", out.report);
+}

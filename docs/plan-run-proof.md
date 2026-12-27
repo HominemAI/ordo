@@ -141,6 +141,15 @@ Two.
 
 ### Option A. The run key in the chain (smallest)
 
+**Status: built, 2026-12-26** (owner: "Lets proceed with A"). It differs from the text below in 6 ways:
+
+- The correlation is `run-` and 32 hex digits, a digest of the tenant and the run key. `run:<run_key>` would be replaced in the security stream, which takes no `:` or `@` and at most 64 bytes.
+- The run key was not unique. 2 batches of 1 listener opened in the same second shared it. The batch id now ends in a uuid.
+- 2 executions at the same moment meet as a serialization conflict, not as `DuplicateCorrelation`. So an execution that fails for any reason asks the chain whether the run committed.
+- `ordo triggers show` looks a run up by its key.
+- An `each` run is 1 group. The access grants a split copies are groups of their own in the same transaction.
+- `$fnruns` has the 2 columns. Function triggers fill them when they land. The op calls of a function are not covered.
+
 **What changes.**
 
 - The routine's run opens its write with the correlation `run:<run_key>` in place of a minted `cg_<n>`. The hook exists: `WriteLog::open_batch` (`write.rs:534`).

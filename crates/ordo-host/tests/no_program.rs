@@ -217,13 +217,24 @@ async fn with_passkeys() {
     cfg.auth = RuntimeConfig::auth_from_env().expect("passkey sign-in");
     let rt = runtime::assemble(cfg).await.expect("assembles");
     let key = SigningKey::from_bytes(&[3; 32]);
-    rt.access.current().wire_identity_keys(issuer(&key).await);
+    rt.access.wire_identity_keys(issuer(&key).await);
     let token = admin_token(&key);
     let app = runtime::door(&rt);
     // The served process beside it: its listener is what swaps an applied
     // program into this same deployment.
     let deployment = rt.platform.deployment.clone();
     tokio::spawn(runtime::serve(rt));
+    // An apply is heard only once the channel is open, which over HTTP is
+    // before the first request is answered.
+    let listening = format!(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = '{DB}' AND query = 'LISTEN \"ordo_pins\"'"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while admin.query(&listening).expect("activity")[0][0].as_deref() == Some("0") {
+        assert!(std::time::Instant::now() < deadline, "no deploy channel");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let call = |method: &'static str, path: &'static str, body: Option<Value>| {
         let (app, token) = (app.clone(), token.clone());

@@ -302,6 +302,7 @@
     "crates/ordo-host/src/auth/tenant_lister.rs",
     "crates/ordo-host/src/blob.rs",
     "crates/ordo-host/src/bucket_ops.rs",
+    "crates/ordo-host/src/busy_database.rs",
     "crates/ordo-host/src/delegable.rs",
     "crates/ordo-host/src/delegation.rs",
     "crates/ordo-host/src/deployment_access.rs",

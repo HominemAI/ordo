@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. Merged today: PR 234, 233, 232, 237; bleeding is green and all 5 e2e suites passed. PR 238 ([[command-log-compatibility]]) is green after review and waits on your go. Being fixed after review: PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]), and PR 240, run proof ([[runs-proof-that-a-run-was]]). PR 239 tests Firefox's own passkey ([[firefox-in-every-browser-test]]). Defects found today: [[trigger-batches-same-second-lost]], [[one-change-two-runs]], [[drain-after-prune-skips-entries]]. No asks are open.",
+ "text": "2026-12-26. Merged today: PR 234, 233, 232, 237; bleeding is green and all 5 e2e suites passed. Green and waiting on your go: PR 238 ([[command-log-compatibility]]), PR 239 ([[firefox-in-every-browser-test]]), PR 236 ([[cdk-catch-up]]). Finishing after review: PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]), and PR 240, run proof ([[runs-proof-that-a-run-was]]). A full disk stopped both builds for a while; 110 GB was freed. No asks are open.",
  "tiles": [
   [
    "4,060",
@@ -59,20 +59,24 @@
    "why": "PR 238 waits on your go"
   },
   {
+   "id": "firefox-in-every-browser-test",
+   "why": "PR 239 waits on your go"
+  },
+  {
+   "id": "cdk-catch-up",
+   "why": "PR 236 waits on your go"
+  },
+  {
    "id": "a-routine-run-claimed-by-a",
-   "why": "PR 241: fixes building"
+   "why": "PR 241: finishing"
   },
   {
    "id": "runs-proof-that-a-run-was",
-   "why": "PR 240: fixes building"
-  },
-  {
-   "id": "firefox-in-every-browser-test",
-   "why": "PR 239: checks finishing"
+   "why": "PR 240: finishing"
   },
   {
    "id": "one-change-two-runs",
-   "why": "defect, fix building"
+   "why": "fixed on PR 240"
   },
   {
    "id": "host-tests-two-timing-flakes",
@@ -81,10 +85,6 @@
   {
    "id": "backend-functions-started-by-a-schedule",
    "why": "PR 235: CDK part owed"
-  },
-  {
-   "id": "workers-a-busy-database-counts-toward",
-   "why": "which log, and whether the cap goes"
   }
  ]
 }

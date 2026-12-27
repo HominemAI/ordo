@@ -2172,3 +2172,4 @@
 {"seq": 2175, "item": "notes-tags-chip-flake", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "Close 2 as no repro", "source": "record", "read": true}
 {"seq": 2176, "item": "console-says-busy-when-no-program", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "I remember talking about it, I assumed it was done. Work on it in parallel.", "source": "record", "read": true}
 {"seq": 2177, "item": "function-code-store-deadlock", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "Start working on function-code-store-deadlock", "source": "record", "read": true}
+{"seq": 2178, "item": "image-name-the-release-does-not-build", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "so we made a board item from a failed deploy? I'm sure it made sense at the time. Close it cancelled", "source": "record", "read": true}

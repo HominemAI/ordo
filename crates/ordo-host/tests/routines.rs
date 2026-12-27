@@ -573,7 +573,7 @@ async fn a_routine_run_left_by_a_stopped_replica_is_run_by_this_one() {
 async fn a_routine_body_that_loses_its_claim_commits_nothing_and_frees_its_locks() {
     use ordo_exec::lease::{BootId, Leases};
     use ordo_host::supervisor::{Plan, Supervisor};
-    use ordo_host::trigger_runs::{TriggersRenew, TriggersRunner};
+    use ordo_host::trigger_runs::{ClaimSettings, TriggersRenew, TriggersRunner};
     const DB: &str = "ordo_rt_routine_lost_claim";
     let pool = deploy(
         DB,
@@ -623,8 +623,13 @@ async fn a_routine_body_that_loses_its_claim_commits_nothing_and_frees_its_locks
         rt.pg.clone(),
         Plan {
             workers: vec![
-                Arc::new(TriggersRunner::new(rt.routines.clone(), leases.clone())),
-                Arc::new(TriggersRenew::new(leases)),
+                Arc::new(TriggersRunner::new(
+                    rt.routines.clone(),
+                    leases.clone(),
+                    pool.clone(),
+                    ClaimSettings::default(),
+                )),
+                Arc::new(TriggersRenew::new(leases, pool.clone())),
             ],
             ..Plan::default()
         },

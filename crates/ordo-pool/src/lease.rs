@@ -16,6 +16,17 @@
 //! both, so a replica that lost a claim changes nothing. That is a value,
 //! [`Settled::Lost`], and never an error.
 //!
+//! # What counts as an attempt
+//!
+//! A claim does not. It raises `attempts` for the fence and `spared` with it,
+//! so `attempts - spared`, the count that ends in a dead letter, stays where
+//! it was. [`Mark::begin`] takes the spared one back, in the database, before
+//! the work executes. A claim that ends any other way than by work that began
+//! (its process stopped, its task was dropped, it was refused as busy) has
+//! spent nothing, and nobody has to give anything back. `spared` is always
+//! written as a value worked out from the claim, never as one more or one
+//! less, so a statement sent twice changes nothing the second time.
+//!
 //! # Whose clock
 //!
 //! Every instant in a row is the database's ([`crate::clock::DB_NOW`]),
@@ -35,7 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::clock::DB_NOW;
@@ -45,8 +56,8 @@ use crate::{sql_lit, Pool, PoolError, TextRow};
 /// named this, so nobody renews or settles the row under it.
 pub const ADOPTED: &str = "adopted";
 
-/// Keys one renewal statement names. More are renewed in several.
-const RENEW_KEYS: usize = 1000;
+/// Keys one statement names. More go in several.
+const KEYS: usize = 1000;
 
 /// One column of a queue table's key, with the Postgres type its text form
 /// is cast to.
@@ -67,6 +78,9 @@ pub struct Queue {
     /// When the row is next due, in whole seconds. While claimed, the end of
     /// the lease.
     pub due: &'static str,
+    /// The key column that names the tenant, for a claim that leaves some
+    /// tenants' rows alone.
+    pub tenant: &'static str,
     /// What rows due at the same second are ordered by.
     pub then_by: &'static [&'static str],
     /// The columns a claim answers beside the key.
@@ -100,16 +114,22 @@ impl BootId {
 pub struct Claim {
     /// The key columns' values, in [`Queue::key`]'s order, as text.
     pub key: Vec<String>,
-    /// Claims of this row so far, this one included.
+    /// Claims of this row so far, this one included. The fence.
     pub attempts: i32,
-    /// How many of those do not count toward giving up on the row.
+    /// How many of those do not count toward giving up on the row. This one
+    /// is among them until its work begins.
     pub spared: i32,
 }
 
 impl Claim {
-    /// The attempts that count toward giving up on the row.
+    /// The attempts made before this claim that count toward giving up.
     pub fn counted(&self) -> i32 {
         self.attempts.saturating_sub(self.spared)
+    }
+
+    /// Which attempt the work under this claim is, from 1.
+    pub fn attempt(&self) -> i32 {
+        self.counted() + 1
     }
 }
 
@@ -118,8 +138,11 @@ impl Claim {
 pub enum Settle {
     /// The work is done: the row goes.
     Finish,
-    /// Due again this many seconds from now.
+    /// Due again this many seconds from now. The attempt counts, whether or
+    /// not the work marked its beginning.
     Retry { wait_secs: u64 },
+    /// Due again this many seconds from now, and the attempt does not count.
+    Spare { wait_secs: u64 },
     /// The row goes, and `insert` runs over it in the same statement. It
     /// reads the row from `"gone"`: `INSERT INTO ... SELECT ... FROM "gone"`.
     Take { insert: String },
@@ -182,17 +205,25 @@ impl Queue {
         }
     }
 
-    /// `(VALUES ...) AS k(...)` over the claims, and the join to it.
+    /// `(VALUES ...) AS k(...)` over the claims, and the join to it. `k` has
+    /// each claim's own `spared` too.
     fn listed(&self, claims: &[Claim]) -> (String, String) {
         let rows: Vec<String> = claims
             .iter()
-            .map(|c| format!("({}, {})", self.key_values(c).join(", "), c.attempts))
+            .map(|c| {
+                format!(
+                    "({}, {}, {})",
+                    self.key_values(c).join(", "),
+                    c.attempts,
+                    c.spared
+                )
+            })
             .collect();
         let names: Vec<String> = self.key.iter().map(|k| col(k.name)).collect();
         let on: Vec<String> = names.iter().map(|n| format!("r.{n} = k.{n}")).collect();
         (
             format!(
-                "(VALUES {}) AS k({}, \"attempts\")",
+                "(VALUES {}) AS k({}, \"attempts\", \"spared\")",
                 rows.join(", "),
                 names.join(", ")
             ),
@@ -212,12 +243,13 @@ impl Queue {
         row.get(..self.key.len())?.iter().cloned().collect()
     }
 
-    /// The statement that claims up to `n` due rows.
+    /// The statement that claims up to `n` due rows, leaving the rows of the
+    /// tenants in `skip`.
     ///
     /// The rows are chosen in a `MATERIALIZED` CTE, which runs once, so at
     /// most `n` are claimed whatever the plan (reported fix
     /// `outbox-claimed-not-sent`). The clock is read once too, in `"t"`.
-    pub fn claim_sql(&self, by: &BootId, lease_secs: u64, n: i64) -> String {
+    pub fn claim_sql(&self, by: &BootId, lease_secs: u64, n: i64, skip: &[String]) -> String {
         let due = col(self.due);
         let order: Vec<String> = std::iter::once(self.due)
             .chain(self.then_by.iter().copied())
@@ -233,6 +265,12 @@ impl Queue {
             .iter()
             .map(|p| format!(", r.\"{p}\""))
             .collect();
+        let skip = if skip.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = skip.iter().map(|s| sql_lit(s)).collect();
+            format!(" AND \"{}\" NOT IN ({})", self.tenant, names.join(", "))
+        };
         let (only, mark) = if self.old_claims {
             (
                 " AND (NOT \"claimed\" OR \"claim_attempt\" = \"attempts\")",
@@ -245,10 +283,10 @@ impl Queue {
             "WITH \"t\" AS MATERIALIZED (SELECT {DB_NOW} AS \"now\"), \
              \"next\" AS MATERIALIZED ( \
                SELECT {keys} FROM \"{table}\" \
-               WHERE {due} <= (SELECT \"now\" FROM \"t\"){only} \
+               WHERE {due} <= (SELECT \"now\" FROM \"t\"){only}{skip} \
                ORDER BY {order} LIMIT {n} FOR UPDATE SKIP LOCKED) \
              UPDATE \"{table}\" AS r SET \"attempts\" = r.\"attempts\" + 1, \
-               \"claimed_by\" = {by}{mark}, \
+               \"spared\" = r.\"spared\" + 1, \"claimed_by\" = {by}{mark}, \
                {due} = (SELECT \"now\" FROM \"t\") + {lease_secs} + 1 \
              FROM \"next\" WHERE {on} \
              RETURNING {answer}, r.\"attempts\", r.\"spared\"{payload}",
@@ -262,16 +300,17 @@ impl Queue {
     }
 }
 
-/// Claim up to `n` due rows for `lease_secs`. Answers each claim with its
-/// payload columns.
+/// Claim up to `n` due rows for `lease_secs`, none of a tenant in `skip`.
+/// Answers each claim with its payload columns. No attempt is counted.
 pub async fn claim(
     pool: &Pool,
     q: &Queue,
     by: &BootId,
     lease_secs: u64,
     n: i64,
+    skip: &[String],
 ) -> Result<Vec<(Claim, TextRow)>, PoolError> {
-    let rows = pool.rows(&q.claim_sql(by, lease_secs, n)).await?;
+    let rows = pool.rows(&q.claim_sql(by, lease_secs, n, skip)).await?;
     let k = q.key.len();
     let count = |r: &TextRow, i: usize| r.get(i)?.as_deref()?.parse::<i32>().ok();
     Ok(rows
@@ -287,6 +326,32 @@ pub async fn claim(
         .collect())
 }
 
+/// The work under these claims is about to execute: count the attempt of each
+/// one that is still `by`'s, and answer their keys. The work of a claim not
+/// answered must not run. Sent twice, it counts once.
+pub async fn begin(
+    pool: &Pool,
+    q: &Queue,
+    by: &BootId,
+    claims: &[Claim],
+) -> Result<HashSet<Vec<String>>, PoolError> {
+    let mut begun = HashSet::new();
+    for piece in claims.chunks(KEYS) {
+        let (values, on) = q.listed(piece);
+        let rows = pool
+            .rows(&format!(
+                "UPDATE \"{}\" AS r SET \"spared\" = k.\"spared\" - 1 \
+                 FROM {values} WHERE {on} AND r.\"claimed_by\" = {} RETURNING {}",
+                q.table,
+                sql_lit(by.as_str()),
+                q.key_list("r."),
+            ))
+            .await?;
+        begun.extend(rows.iter().filter_map(|r| q.key_of(r)));
+    }
+    Ok(begun)
+}
+
 /// Extend the leases of exactly these claims, answering the keys that are
 /// still `by`'s. A claim not listed runs out.
 pub async fn renew(
@@ -297,7 +362,7 @@ pub async fn renew(
     claims: &[Claim],
 ) -> Result<HashSet<Vec<String>>, PoolError> {
     let mut kept = HashSet::new();
-    for piece in claims.chunks(RENEW_KEYS) {
+    for piece in claims.chunks(KEYS) {
         let (values, on) = q.listed(piece);
         let rows = pool
             .rows(&format!(
@@ -331,7 +396,7 @@ pub async fn finish(
     Ok(Settled::of(&rows))
 }
 
-/// Give the row back, due `wait_secs` from now. The attempt stays counted.
+/// Give the row back, due `wait_secs` from now. The attempt counts.
 pub async fn retry(
     pool: &Pool,
     q: &Queue,
@@ -339,9 +404,32 @@ pub async fn retry(
     claim: &Claim,
     wait_secs: u64,
 ) -> Result<Settled, PoolError> {
+    put_back(pool, q, by, claim, claim.spared - 1, wait_secs).await
+}
+
+/// Give the row back, due `wait_secs` from now. The attempt does not count.
+pub async fn spare(
+    pool: &Pool,
+    q: &Queue,
+    by: &BootId,
+    claim: &Claim,
+    wait_secs: u64,
+) -> Result<Settled, PoolError> {
+    put_back(pool, q, by, claim, claim.spared, wait_secs).await
+}
+
+async fn put_back(
+    pool: &Pool,
+    q: &Queue,
+    by: &BootId,
+    claim: &Claim,
+    spared: i32,
+    wait_secs: u64,
+) -> Result<Settled, PoolError> {
     let rows = pool
         .rows(&format!(
-            "UPDATE \"{}\" SET {}, \"{}\" = {DB_NOW} + {wait_secs} WHERE {} RETURNING 1",
+            "UPDATE \"{}\" SET {}, \"spared\" = {spared}, \"{}\" = {DB_NOW} + {wait_secs} \
+             WHERE {} RETURNING 1",
             q.table,
             q.unclaimed(),
             q.due,
@@ -372,7 +460,7 @@ pub async fn take(
 }
 
 /// Give these claims back unfinished, due at once, and spare them the
-/// attempt. For a replica that is shutting down. Answers how many were
+/// attempt, begun or not. For a replica that is shutting down. Answers how many were
 /// still `by`'s.
 pub async fn release(
     pool: &Pool,
@@ -381,11 +469,11 @@ pub async fn release(
     claims: &[Claim],
 ) -> Result<usize, PoolError> {
     let mut released = 0;
-    for piece in claims.chunks(RENEW_KEYS) {
+    for piece in claims.chunks(KEYS) {
         let (values, on) = q.listed(piece);
         released += pool
             .rows(&format!(
-                "UPDATE \"{}\" AS r SET {}, \"spared\" = r.\"spared\" + 1, \"{}\" = {DB_NOW} \
+                "UPDATE \"{}\" AS r SET {}, \"spared\" = k.\"spared\", \"{}\" = {DB_NOW} \
                  FROM {values} WHERE {on} AND r.\"claimed_by\" = {} RETURNING 1",
                 q.table,
                 q.unclaimed(),
@@ -452,6 +540,10 @@ struct Term {
 struct Entry {
     claim: Claim,
     term: watch::Sender<Term>,
+    /// When the claim was sent.
+    since: Instant,
+    /// The work was marked as begun.
+    begun: AtomicBool,
     /// The work ended and the claim is being settled. It is not renewed
     /// again, so a settle that never lands ends with the lease.
     settling: AtomicBool,
@@ -468,7 +560,15 @@ pub struct Leases {
     lease: Duration,
     entries: Mutex<HashMap<Vec<String>, Arc<Entry>>>,
     closed: AtomicBool,
+    /// Beginnings waiting to be written ([`Mark::begin`]).
+    beginning: Mutex<Vec<Beginning>>,
+    /// Held by a statement that names many rows. 2 of them over the same
+    /// rows, in different orders, would deadlock.
+    many: Arc<tokio::sync::Mutex<()>>,
 }
+
+/// One claim whose work is about to execute, and who waits to hear.
+type Beginning = (Claim, oneshot::Sender<Result<Settled, PoolError>>);
 
 impl Leases {
     /// `lease` is held to whole seconds, at least 1.
@@ -479,6 +579,8 @@ impl Leases {
             lease: Duration::from_secs(lease.as_secs().max(1)),
             entries: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            beginning: Mutex::new(Vec::new()),
+            many: Arc::default(),
         })
     }
 
@@ -510,20 +612,38 @@ impl Leases {
             .collect()
     }
 
-    /// Claim up to `n` due rows. Each comes with the [`Lease`] that keeps it.
+    /// The claims whose work has neither begun nor ended, and that are
+    /// younger than `young`: the ones another replica with room could have
+    /// had. An older one is held up by something of its own, and must not
+    /// stop this process from claiming for everyone else.
+    pub fn waiting(&self, young: Duration) -> usize {
+        self.entries()
+            .values()
+            .filter(|e| {
+                !e.begun.load(Ordering::SeqCst)
+                    && !e.settling.load(Ordering::SeqCst)
+                    && e.since.elapsed() < young
+            })
+            .count()
+    }
+
+    /// Claim up to `n` due rows, none of a tenant in `skip`. Each comes with
+    /// the [`Lease`] that keeps it.
     /// Nothing once [`Leases::release_all`] ran.
     pub async fn claim(
         self: &Arc<Self>,
         pool: &Pool,
         n: i64,
+        skip: &[String],
     ) -> Result<Vec<(Lease, TextRow)>, PoolError> {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(Vec::new());
         }
         // Before the statement is sent, so this deadline is never later
         // than the row's.
-        let deadline = Instant::now() + self.lease;
-        let rows = claim(pool, &self.queue, &self.by, self.lease.as_secs(), n).await?;
+        let since = Instant::now();
+        let deadline = since + self.lease;
+        let rows = claim(pool, &self.queue, &self.by, self.lease.as_secs(), n, skip).await?;
         let mut entries = self.entries();
         Ok(rows
             .into_iter()
@@ -533,6 +653,8 @@ impl Leases {
                         deadline,
                         gone: None,
                     }),
+                    since,
+                    begun: AtomicBool::new(false),
                     settling: AtomicBool::new(false),
                     claim,
                 });
@@ -544,6 +666,11 @@ impl Leases {
                 (lease, payload)
             })
             .collect())
+    }
+
+    /// [`Leases::release_all`] ran.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Renew every claim whose work has not ended, and tell the ones this
@@ -559,11 +686,10 @@ impl Leases {
         }
         let claims: Vec<Claim> = sent.iter().map(|e| e.claim.clone()).collect();
         let deadline = Instant::now() + self.lease;
-        let kept = bounded(
-            self.lease / 6,
-            "the renewal",
-            renew(pool, &self.queue, &self.by, self.lease.as_secs(), &claims),
-        )
+        let kept = bounded(self.lease / 6, "the renewal", async {
+            let _many = self.many.lock().await;
+            renew(pool, &self.queue, &self.by, self.lease.as_secs(), &claims).await
+        })
         .await?;
         let mut renewed = 0;
         for e in &sent {
@@ -606,12 +732,91 @@ impl Leases {
     }
 
     async fn release(&self, pool: &Pool, claims: &[Claim]) -> Result<usize, PoolError> {
-        bounded(
-            self.renew_every(),
-            "the release",
-            release(pool, &self.queue, &self.by, claims),
-        )
+        bounded(self.renew_every(), "the release", async {
+            let _many = self.many.lock().await;
+            release(pool, &self.queue, &self.by, claims).await
+        })
         .await
+    }
+
+    /// Give back claims whose work never started, due at once elsewhere.
+    pub async fn give_back(&self, pool: &Pool, unused: Vec<Lease>) -> Result<usize, PoolError> {
+        let claims: Vec<Claim> = unused.iter().map(|l| l.claim().clone()).collect();
+        self.release(pool, &claims).await
+    }
+
+    /// Write every beginning that waits, in 1 statement. Whoever waited
+    /// while the statement before was in flight goes together, so the cost
+    /// is 1 statement a round trip however many begin.
+    async fn write_beginnings(self: Arc<Self>, pool: Pool) {
+        let _many = self.many.clone().lock_owned().await;
+        let mut sent: Vec<Beginning> = {
+            let mut all = self.beginning.lock().unwrap_or_else(|p| p.into_inner());
+            let n = all.len().min(KEYS);
+            all.drain(..n).collect()
+        };
+        // Nobody waits for one whose work was dropped meanwhile.
+        sent.retain(|(_, tell)| !tell.is_closed());
+        if sent.is_empty() {
+            return;
+        }
+        let claims: Vec<Claim> = sent.iter().map(|(c, _)| c.clone()).collect();
+        // Shorter than a renewal's bound: one of these that hangs must leave
+        // the renewal waiting behind it time to land.
+        let begun = bounded(
+            self.lease / 12,
+            "marking runs as begun",
+            begin(&pool, &self.queue, &self.by, &claims),
+        )
+        .await;
+        for (claim, tell) in sent {
+            let _ = tell.send(match &begun {
+                Ok(keys) if keys.contains(&claim.key) => Ok(Settled::Done),
+                Ok(_) => Ok(Settled::Lost),
+                Err(e) => Err(e.clone()),
+            });
+        }
+    }
+}
+
+/// Marks that the work under one claim begins. Outlives the [`Lease`]
+/// without keeping it: work that was dropped and is still ending cannot keep
+/// its claim renewed.
+#[derive(Clone)]
+pub struct Mark {
+    leases: Arc<Leases>,
+    entry: Arc<Entry>,
+}
+
+impl Mark {
+    /// Count the attempt, and answer once the database has it. The work may
+    /// execute only after `Settled::Done`. A claim that was lost says so
+    /// here and to [`Lease::lost`]. Once it is done, later calls do nothing.
+    pub async fn begin(&self, pool: &Pool) -> Result<Settled, PoolError> {
+        if self.begun() {
+            return Ok(Settled::Done);
+        }
+        let (tell, told) = oneshot::channel();
+        self.leases
+            .beginning
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((self.entry.claim.clone(), tell));
+        // A task of its own, so that work dropped here does not cut the
+        // statement others wait on.
+        tokio::spawn(self.leases.clone().write_beginnings(pool.clone()));
+        let marked = told
+            .await
+            .unwrap_or_else(|_| Err(PoolError::db("marking the run as begun was cut")))?;
+        match marked {
+            Settled::Done => self.entry.begun.store(true, Ordering::SeqCst),
+            Settled::Lost => self.entry.lose(Gone::Claimed),
+        }
+        Ok(marked)
+    }
+
+    pub fn begun(&self) -> bool {
+        self.entry.begun.load(Ordering::SeqCst)
     }
 }
 
@@ -657,6 +862,14 @@ impl Lease {
         &self.entry.claim
     }
 
+    /// What marks the work under this claim as begun.
+    pub fn mark(&self) -> Mark {
+        Mark {
+            leases: self.leases.clone(),
+            entry: self.entry.clone(),
+        }
+    }
+
     /// Why the claim is no longer this process's, or `None` while it is.
     pub fn gone(&self) -> Option<Gone> {
         self.entry.gone()
@@ -687,6 +900,7 @@ impl Lease {
             match how {
                 Settle::Finish => finish(pool, q, by, claim).await,
                 Settle::Retry { wait_secs } => retry(pool, q, by, claim, *wait_secs).await,
+                Settle::Spare { wait_secs } => spare(pool, q, by, claim, *wait_secs).await,
                 Settle::Take { insert } => take(pool, q, by, claim, insert).await,
             }
         })
@@ -707,15 +921,6 @@ impl Lease {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(1));
         }
-    }
-
-    /// Give back a claim whose work never started, as
-    /// [`Leases::release_all`] does.
-    pub async fn release(self, pool: &Pool) -> Result<(), PoolError> {
-        self.leases
-            .release(pool, std::slice::from_ref(self.claim()))
-            .await
-            .map(|_| ())
     }
 }
 

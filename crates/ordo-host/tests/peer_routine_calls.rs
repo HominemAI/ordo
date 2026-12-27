@@ -237,7 +237,9 @@ impl Reader {
             ids: ids.iter().map(|s| s.to_string()).collect(),
             events: Vec::new(),
         };
-        self.runner.run(&run, &self.pool, &active, &*self.now).await
+        self.runner
+            .run(&run, &self.pool, &active, &*self.now, None)
+            .await
     }
 
     /// An account in `space` whose entry is the granter's journal `entry`,
@@ -730,7 +732,7 @@ async fn a_full_pool_under_a_run_is_busy() {
     };
     let e = reader
         .runner
-        .run(&run, &full, &active, &*reader.now)
+        .run(&run, &full, &active, &*reader.now, None)
         .await
         .expect_err("no connection to record the skip on");
     assert_eq!(e.store_class(), Some(ordo_fault::FaultClass::Busy), "{e}");

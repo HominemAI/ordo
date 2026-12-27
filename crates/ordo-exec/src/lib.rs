@@ -815,36 +815,46 @@ impl Executor {
         log.lock()
             .expect("write log")
             .open_batch(correlation.clone());
-        let attempts = self.pool.write_attempts();
-        let mut last = None;
-        for attempt in 1..=attempts {
-            let w = work.clone();
-            let out = self
-                .attempt(
+        let out = self
+            .racing(|alone| {
+                let w = work.clone();
+                self.attempt(
                     log.clone(),
                     lease.clone(),
                     Some(self.chain_space()),
-                    runs_alone(attempt, attempts),
+                    alone,
                     None,
                     move |db, wlog| w(db, wlog),
                 )
-                .await;
-            match out {
+            })
+            .await;
+        log.lock().expect("write log").close_batch();
+        out
+    }
+
+    /// The one retry loop: `attempt`, again from scratch each time it loses
+    /// a race with another write, up to `ORDO_WRITE_RETRIES` more times. It
+    /// is told whether to take its turn alone ([`runs_alone`]).
+    async fn racing<F, Fut, T>(&self, mut attempt: F) -> Result<T, ExecFail>
+    where
+        F: FnMut(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ExecFail>>,
+    {
+        let attempts = self.pool.write_attempts();
+        let mut last = None;
+        for n in 1..=attempts {
+            match attempt(runs_alone(n, attempts)).await {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
                     last = Some(e);
-                    self.pool.lost_race(&self.space.0, attempt, attempts).await;
+                    self.pool.lost_race(&self.space.0, n, attempts).await;
                 }
-                other => {
-                    log.lock().expect("write log").close_batch();
-                    return other;
-                }
+                other => return other,
             }
         }
-        log.lock().expect("write log").close_batch();
         Err(ExecFail::Pool(PoolError::exhausted(attempts, last)))
     }
 
-    /// The retry loop around [`Executor::write_attempt`].
+    /// The retries around [`Executor::write_attempt`].
     ///
     /// `implementation.md` pins the boundary: "the retry boundary is the
     /// **whole command group**, re-executed from scratch". Not a statement,
@@ -870,31 +880,20 @@ impl Executor {
         append_to: Option<ordo_commandlog::SpaceId>,
         peers: Option<peer_reads::PeerWrite>,
     ) -> Result<Option<serde_json::Value>, ExecFail> {
-        let attempts = self.pool.write_attempts();
-        let mut last = None;
-        for attempt in 1..=attempts {
-            let out = self
-                .write_attempt(
-                    fixture.clone(),
-                    log.clone(),
-                    call.clone(),
-                    caller.clone(),
-                    agent.clone(),
-                    lease.clone(),
-                    append_to.clone(),
-                    runs_alone(attempt, attempts),
-                    peers.clone(),
-                )
-                .await;
-            match out {
-                Err(ExecFail::Pool(e)) if e.is_retryable() => {
-                    last = Some(e);
-                    self.pool.lost_race(&self.space.0, attempt, attempts).await;
-                }
-                other => return other,
-            }
-        }
-        Err(ExecFail::Pool(PoolError::exhausted(attempts, last)))
+        self.racing(|alone| {
+            self.write_attempt(
+                fixture.clone(),
+                log.clone(),
+                call.clone(),
+                caller.clone(),
+                agent.clone(),
+                lease.clone(),
+                append_to.clone(),
+                alone,
+                peers.clone(),
+            )
+        })
+        .await
     }
 
     /// One attempt: one transaction, from `BEGIN` to `COMMIT` or nothing.
@@ -1642,14 +1641,24 @@ impl Executor {
             + Send
             + 'static,
     {
-        self.platform_write_served(log, None, work).await
+        self.attempt(
+            log,
+            None,
+            Some(self.chain_space()),
+            false,
+            None,
+            move |db, log| work(db, log),
+        )
+        .await
+        .map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
     }
 
-    /// [`Executor::platform_write`], serving the peer reads `work` makes
-    /// through their doors with `peers`, as [`Executor::write_chained_served`]
-    /// serves an op's. A routine's run passes [`peer_reads::PeerWrite::routine`].
-    /// `None` serves none: a read of a peer through its door is refused by
-    /// name.
+    /// [`Executor::platform_write`] for a routine's run: the peer reads
+    /// `work` makes are served through their doors with `peers`, as
+    /// [`Executor::write_chained_served`] serves an op's, and a try that
+    /// lost a race with another write is made again, as an op's is. Runs go
+    /// in parallel, with each other and with requests, so a lost race is
+    /// ordinary and not the run's failure.
     pub async fn platform_write_served<W>(
         &self,
         log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
@@ -1657,21 +1666,25 @@ impl Executor {
         work: W,
     ) -> Result<serde_json::Value, ExecFail>
     where
-        W: FnOnce(
+        W: Fn(
                 &dyn ordo_conformance::write::WriteDb,
                 &mut ordo_conformance::WriteLog,
             ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+            + Clone
             + Send
             + 'static,
     {
-        self.attempt(
-            log,
-            None,
-            Some(self.chain_space()),
-            false,
-            peers,
-            move |db, log| work(db, log),
-        )
+        self.racing(|alone| {
+            let w = work.clone();
+            self.attempt(
+                log.clone(),
+                None,
+                Some(self.chain_space()),
+                alone,
+                peers.clone(),
+                move |db, log| w(db, log),
+            )
+        })
         .await
         .map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
     }

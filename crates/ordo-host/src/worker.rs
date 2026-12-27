@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_crypto::{KeyProvider, SpaceId};
+use ordo_exec::lease::{Mark, Settled};
 use ordo_exec::triggers::{self, Run};
 use ordo_exec::Pool;
 
@@ -26,6 +27,9 @@ pub const TRIGGER_DEADLETTERS: &str = "ordo_trigger_deadletters_total";
 /// `ordo_trigger_lost_claims_total{listener}`: runs this replica had
 /// claimed and no longer has.
 pub const TRIGGER_LOST_CLAIMS: &str = "ordo_trigger_lost_claims_total";
+/// `ordo_trigger_spared_total{listener}`: runs put back because the
+/// deployment was busy, with no attempt counted.
+pub const TRIGGER_SPARED: &str = "ordo_trigger_spared_total";
 
 // ── the contract ─────────────────────────────────────────────────────────
 
@@ -109,7 +113,9 @@ impl Default for Timing {
 impl Timing {
     pub(crate) fn backoff(&self, attempts: u64) -> Duration {
         self.backoff_unit
-            .saturating_mul(triggers::backoff_secs(attempts as i32) as u32)
+            .saturating_mul(
+                triggers::backoff_secs(attempts as i32, triggers::BACKOFF_MAX_SECS) as u32,
+            )
     }
 }
 
@@ -118,6 +124,10 @@ impl Timing {
 /// It holds the `Arc<Deployment>` rather than a snapshot, so a worker reads
 /// the **live** program — the same reason `PlatformState` holds the
 /// deployment rather than the registry.
+///
+/// `Clone` for work that outlives the pass that started it: every field is a
+/// handle.
+#[derive(Clone)]
 pub struct WorkerCtx {
     pub pool: Pool,
     pub keys: Arc<dyn KeyProvider>,
@@ -171,6 +181,7 @@ pub trait Worker: Send + Sync + 'static {
 pub struct Cancel {
     flag: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
+    stop_by: Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
 
 impl Cancel {
@@ -180,6 +191,16 @@ impl Cancel {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
+    }
+    /// [`Cancel::cancel`], saying when the shutdown's grace ends.
+    pub fn cancel_by(&self, stop_by: tokio::time::Instant) {
+        let _ = self.stop_by.set(stop_by);
+        self.cancel();
+    }
+    /// When the shutdown's grace ends: what a final act that waits for work
+    /// in flight waits until. `None` when nothing gave one.
+    pub fn stop_by(&self) -> Option<tokio::time::Instant> {
+        self.stop_by.get().copied()
     }
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
@@ -205,11 +226,78 @@ impl Cancel {
 /// bound R-G20 requires. The handler is the one thing missing.
 ///
 /// A run that failed answers why as a [`ordo_fault::Fail`]: refused in
-/// words, or its store's fault with the class kept (AGENTS.md rule 9).
+/// words, or its store's fault with the class kept (AGENTS.md rule 9). A
+/// busy fault is not the run's failure: the run is put back and no attempt
+/// is counted.
 pub trait RunHandler: Send + Sync + 'static {
     fn handle<'a>(
         &'a self,
         run: &'a Run,
         ctx: &'a WorkerCtx,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>>;
+
+    /// What the runner calls: [`RunHandler::handle`], with the attempt
+    /// counted first. That is right for any handler, and is why there is a
+    /// default. A handler whose runs wait for something before they execute
+    /// (a connection) has its own, and calls [`Start::begin`] once it has it,
+    /// before the body does anything. A run that was still waiting when its
+    /// replica stopped has then lost no attempt.
+    fn carry_out<'a>(
+        &'a self,
+        run: &'a Run,
+        ctx: &'a WorkerCtx,
+        start: &'a Start,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
+        Box::pin(async move {
+            start.begin().await?;
+            self.handle(run, ctx).await
+        })
+    }
+}
+
+/// The moment a run begins. An attempt is counted there and nowhere before
+/// (`ordo_pool::lease`).
+#[derive(Clone)]
+pub struct Start {
+    mark: Mark,
+    queue: Pool,
+    refused: Arc<AtomicBool>,
+}
+
+impl Start {
+    /// For the run under `mark`, writing through `queue`.
+    pub fn new(mark: Mark, queue: Pool) -> Start {
+        Start {
+            mark,
+            queue,
+            refused: Arc::default(),
+        }
+    }
+
+    /// Count the attempt. An error means the body must not execute. Calls
+    /// after the first that succeeded do nothing.
+    pub async fn begin(&self) -> Result<(), ordo_fault::Fail> {
+        let refusal = match self.mark.begin(&self.queue).await {
+            Ok(Settled::Done) => return Ok(()),
+            Ok(Settled::Lost) => "the run is no longer this replica's".into(),
+            Err(e) => ordo_exec::store_fault_in("marking the run as begun", e).into(),
+        };
+        self.refused.store(true, Ordering::SeqCst);
+        Err(refusal)
+    }
+
+    /// [`Start::begin`], from the blocking thread a write's body runs on.
+    pub fn begin_blocking(&self) -> Result<(), ordo_fault::Fail> {
+        tokio::runtime::Handle::current().block_on(self.begin())
+    }
+
+    /// The attempt was counted.
+    pub fn begun(&self) -> bool {
+        self.mark.begun()
+    }
+
+    /// The attempt could not be counted, so the body did not execute.
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst)
+    }
 }

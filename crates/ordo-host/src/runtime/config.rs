@@ -373,7 +373,7 @@ fn handoff_secs_from(raw: Option<&str>) -> Result<u64, BootRefusal> {
 /// One bounded number setting: unset is `default`; anything outside
 /// `min..=max` refuses the boot, naming the setting, the bounds and the
 /// default.
-fn bounded_setting(
+pub(super) fn bounded_setting(
     env: &dyn Fn(&str) -> Option<String>,
     var: &'static str,
     default: u64,

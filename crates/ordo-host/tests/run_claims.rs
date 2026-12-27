@@ -1,5 +1,5 @@
 //! A run whose replica stops is run by another
-//! (`docs/plan-run-claims.md` section 11, tests 11 to 15; board task
+//! (`docs/plan-run-claims.md` section 11, tests 11 to 16 and 18 to 22; board task
 //! `a-routine-run-claimed-by-a`).
 //!
 //! Each replica here is a tokio runtime of its own with its own pool and
@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 use ordo_commandlog::SpaceId;
 use ordo_exec::lease::{BootId, Leases};
 use ordo_exec::triggers::{self, Listener, Run};
-use ordo_exec::{sql_lit, Pool, PoolConfig};
+use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError};
 use ordo_host::metrics::Metrics;
 use ordo_host::routines::{LiveRoutines, TriggerWiring};
 use ordo_host::supervisor::{
-    BoxFut, Cadence, Plan, Progress, RunHandler, Supervisor, Worker, WorkerCtx, WorkerError,
+    BoxFut, Cadence, Plan, Progress, RunHandler, Start, Supervisor, Worker, WorkerCtx, WorkerError,
 };
-use ordo_host::trigger_runs::{TriggersAdopt, TriggersRenew, TriggersRunner};
+use ordo_host::trigger_runs::{ClaimSettings, TriggersAdopt, TriggersRenew, TriggersRunner};
 use ordo_host::workers::TriggersBatch;
 
 const SPACE: &str = "acme";
@@ -103,11 +103,24 @@ fn hangs() -> Act {
     Arc::new(|_, _| Box::pin(std::future::pending()))
 }
 
+/// What the handler waits for before a body begins, as a routine waits for a
+/// connection: this many at once, each for at most 2 s, then busy.
+type Gate = Arc<tokio::sync::Semaphore>;
+
+/// The pool's refusal, as a handler answers it.
+fn busy(e: PoolError) -> ordo_fault::Fail {
+    ordo_exec::store_fault(e).into()
+}
+
 struct Handler {
     act: Act,
+    gate: Option<Gate>,
     began: Mutex<Vec<Run>>,
     /// Bodies cut before they ended.
     cut: Arc<AtomicUsize>,
+    running: AtomicUsize,
+    /// The most bodies running at once.
+    peak: AtomicUsize,
 }
 
 struct CountCut(Option<Arc<AtomicUsize>>);
@@ -127,10 +140,34 @@ impl RunHandler for Handler {
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
             self.began.lock().unwrap().push(run.clone());
+            let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(running, Ordering::SeqCst);
             let mut cut = CountCut(Some(self.cut.clone()));
             let out = (self.act)(run, &ctx.pool).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
             cut.0 = None;
             out
+        })
+    }
+
+    fn carry_out<'a>(
+        &'a self,
+        run: &'a Run,
+        ctx: &'a WorkerCtx,
+        start: &'a Start,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
+        Box::pin(async move {
+            let _room = match &self.gate {
+                None => None,
+                Some(gate) => Some(
+                    tokio::time::timeout(Duration::from_secs(2), gate.acquire())
+                        .await
+                        .map_err(|_| busy(PoolError::Saturated))?
+                        .unwrap(),
+                ),
+            };
+            start.begin().await?;
+            self.handle(run, ctx).await
         })
     }
 }
@@ -138,6 +175,8 @@ impl RunHandler for Handler {
 /// How a replica runs.
 struct With {
     act: Act,
+    gate: Option<Gate>,
+    settings: ClaimSettings,
     lease: Duration,
     /// Whether its claims are renewed. A frozen process renews nothing.
     renews: bool,
@@ -152,6 +191,8 @@ impl With {
     fn new(act: Act, lease_secs: u64) -> With {
         With {
             act,
+            gate: None,
+            settings: ClaimSettings::default(),
             lease: Duration::from_secs(lease_secs),
             renews: true,
             adopts: None,
@@ -166,6 +207,9 @@ struct Replica {
     sup: Arc<Supervisor>,
     handler: Arc<Handler>,
     metrics: Arc<Metrics>,
+    leases: Arc<Leases>,
+    /// The pool runs and requests share here.
+    pool: Pool,
 }
 
 impl Replica {
@@ -177,12 +221,17 @@ impl Replica {
             .expect("a runtime");
         let handler = Arc::new(Handler {
             act: with.act,
+            gate: with.gate,
             began: Mutex::default(),
             cut: Arc::default(),
+            running: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
         });
         let metrics = Arc::new(Metrics::new());
         let (db, h, m) = (db.to_string(), handler.clone(), metrics.clone());
-        let sup = rt
+        let leases = Leases::new(triggers::RUNS, BootId::mint(), with.lease);
+        let claims = leases.clone();
+        let (sup, pool) = rt
             .spawn(async move {
                 let pool = Pool::connect(pg_cfg(&db)).await.expect("pool");
                 let space = ordo_crypto::SpaceId(SPACE.into());
@@ -201,19 +250,27 @@ impl Replica {
                     wiring,
                     ordo_host::spaces::Spaces::new(deployment.clone()),
                 ));
-                let leases = Leases::new(triggers::RUNS, BootId::mint(), with.lease);
+                let queue = Pool::connect_without_ddl(with.settings.queue_pool(&pg_cfg(&db)))
+                    .await
+                    .expect("the queue's pool");
                 let mut workers: Vec<Arc<dyn Worker>> = vec![
                     Arc::new(TriggersBatch { live: live.clone() }),
-                    Arc::new(TriggersRunner::new(live, leases.clone())),
+                    Arc::new(TriggersRunner::new(
+                        live,
+                        claims.clone(),
+                        queue.clone(),
+                        with.settings,
+                    )),
                 ];
                 if with.renews {
-                    workers.push(Arc::new(TriggersRenew::new(leases)));
+                    workers.push(Arc::new(TriggersRenew::new(claims, queue.clone())));
                 }
                 workers.extend(with.others);
                 if let Some(grace_secs) = with.adopts {
                     workers.push(Arc::new(TriggersAdopt {
                         grace_secs,
                         every: Duration::from_millis(200),
+                        queue,
                     }));
                 }
                 // A replica that renews nothing is slow to claim again too, as
@@ -224,9 +281,11 @@ impl Replica {
                     ticks: ticks.into_iter().filter(|_| !with.renews).collect(),
                     ..Plan::default()
                 };
-                Supervisor::start(pool, keys, deployment, m, space, pg_cfg(&db), plan)
+                let shared = pool.clone();
+                let sup = Supervisor::start(pool, keys, deployment, m, space, pg_cfg(&db), plan)
                     .await
-                    .expect("the supervisor starts")
+                    .expect("the supervisor starts");
+                (sup, shared)
             })
             .await
             .expect("the replica starts");
@@ -235,6 +294,8 @@ impl Replica {
             sup: Arc::new(sup),
             handler,
             metrics,
+            leases,
+            pool,
         }
     }
 
@@ -257,13 +318,17 @@ impl Replica {
         self.handler.cut.load(Ordering::SeqCst)
     }
 
-    fn lost_claims(&self) -> u64 {
+    fn counter(&self, name: &str) -> u64 {
         self.metrics
             .render_prometheus()
             .lines()
-            .filter(|l| l.starts_with("ordo_trigger_lost_claims_total"))
+            .filter(|l| l.starts_with(name))
             .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
             .sum()
+    }
+
+    fn lost_claims(&self) -> u64 {
+        self.counter("ordo_trigger_lost_claims_total")
     }
 
     fn kill(mut self) {
@@ -712,8 +777,7 @@ async fn runs_behind_one_that_stops_its_replica_keep_their_attempts() {
 }
 
 /// A shutdown cuts what did not end in its grace and gives everything it had
-/// claimed back at once, with no attempt counted. What waited behind it was
-/// never claimed. The lease is a minute, so
+/// claimed back at once, with no attempt counted. The lease is a minute, so
 /// only the release explains the next replica having the runs in seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_gives_unfinished_runs_back_at_once() {
@@ -722,18 +786,363 @@ async fn a_shutdown_gives_unfinished_runs_back_at_once() {
     enqueue(&pool, "a").await;
     enqueue(&pool, "b").await;
     let a = Replica::start(DB, With::new(hangs(), 60)).await;
-    a.has_begun(1).await;
+    a.has_begun(2).await;
     a.stop(Duration::from_millis(300)).await;
-    assert_eq!(a.cut(), 1);
+    assert_eq!(a.cut(), 2);
     assert_eq!(a.lost_claims(), 0, "a release is not a lost claim");
     let left = "SELECT string_agg(\"run_key\" || \"attempts\" || \"spared\", ' ' \
                 ORDER BY \"run_key\") FROM \"$triggerruns\" \
                 WHERE NOT \"claimed\" AND \"claimed_by\" IS NULL";
-    assert_eq!(cell(&pool, left).await, "a11 b00");
+    assert_eq!(cell(&pool, left).await, "a11 b11");
     let b = Replica::start(DB, With::new(finishes(), 60)).await;
     until(Duration::from_secs(5), "both finish", || async {
         queued(&pool).await == 0
     })
     .await;
-    assert_eq!(b.began().len(), 2);
+    let mut began = b.began();
+    began.sort();
+    let first = |k: &str| (k.to_string(), 1);
+    assert_eq!(began, [first("a"), first("b")], "no attempt was counted");
+}
+
+// ── in parallel ──────────────────────────────────────────────────────────
+
+/// `n` runs named `<prefix>0000` and on, in `space`, due now.
+async fn enqueue_many(pool: &Pool, space: &str, prefix: &str, n: usize) {
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         SELECT '{space}', '{prefix}' || lpad(i::text, 4, '0'), 'l', 'b' \
+         FROM generate_series(0, {n} - 1) AS i"
+    ))
+    .await
+    .expect("enqueued");
+}
+
+async fn drains(pool: &Pool, limit: Duration) {
+    until(limit, "the queue empties", || async {
+        queued(pool).await == 0
+    })
+    .await;
+}
+
+/// Test 16. Runs do not wait for each other, and nothing counts the ones
+/// that are running: 1000 of half a second each end in a few seconds on 1
+/// replica, with more of them running at once than 1 claim takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_go_in_parallel_with_no_limit_on_how_many() {
+    const DB: &str = "ordo_claims_parallel";
+    let pool = database(DB).await;
+    enqueue_many(&pool, SPACE, "r", 1000).await;
+    let act: Act = Arc::new(|_, _| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(())
+        })
+    });
+    let started = Instant::now();
+    let a = Replica::start(DB, With::new(act, 30)).await;
+    drains(&pool, Duration::from_secs(30)).await;
+    let peak = a.handler.peak.load(Ordering::SeqCst);
+    println!(
+        "1000 runs of 500 ms in {:?}, {peak} at once",
+        started.elapsed()
+    );
+    assert!(peak > 256, "{peak} at once");
+    assert_eq!(a.began().len(), 1000);
+}
+
+/// An attempt is spent by a run that began, and by no other. One run stops
+/// its replica on every attempt while 300 wait beside it for a connection.
+/// Every one of those was claimed each time, and none has lost an attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_stops_its_replica_costs_the_ones_waiting_beside_it_nothing() {
+    const DB: &str = "ordo_claims_poison_many";
+    let pool = database(DB).await;
+    enqueue_many(&pool, SPACE, "b", 300).await;
+    // Sorts first, so every claim has it.
+    enqueue(&pool, "a_poison").await;
+    // Every other body is held until the poison has begun, so all of them
+    // are waiting at the moment the replica stops.
+    let hangs_only: Act = Arc::new(|run, _| {
+        let poison = run.run_key == "a_poison";
+        Box::pin(async move {
+            if poison {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    });
+    let counted = "SELECT count(*) FROM \"$triggerruns\" \
+                   WHERE \"run_key\" <> 'a_poison' AND \"attempts\" <> \"spared\"";
+    let mut others = Vec::new();
+    for attempt in 1..=triggers::MAX_ATTEMPTS {
+        let r = Replica::start(
+            DB,
+            With {
+                gate: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+                ..With::new(hangs_only.clone(), 1)
+            },
+        )
+        .await;
+        let poison = ("a_poison".to_string(), attempt);
+        until(Duration::from_secs(30), "the poison begins", || async {
+            r.began().contains(&poison)
+        })
+        .await;
+        assert!(r.leases.waiting(Duration::from_secs(60)) > 0, "none waits");
+        others.extend(r.began().into_iter().filter(|b| *b != poison));
+        r.kill();
+        assert_eq!(cell(&pool, counted).await, "0", "after attempt {attempt}");
+    }
+    let last = Replica::start(DB, With::new(hangs_only, 1)).await;
+    drains(&pool, Duration::from_secs(30)).await;
+    others.extend(last.began());
+    others.sort();
+    let once: Vec<_> = (0..300).map(|n| (format!("b{n:04}"), 1)).collect();
+    assert_eq!(others, once, "each ran once, at its first attempt");
+    let dead = dead(&pool).await;
+    assert_eq!(dead.len(), 1, "only the poison dead-letters");
+    assert_eq!(dead[0].attempts, triggers::MAX_ATTEMPTS);
+}
+
+/// At most 1 claim's worth of runs waits here to begin, however many are
+/// due, so a replica that has room finds the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_with_no_room_leaves_the_rest_to_one_that_has() {
+    const DB: &str = "ordo_claims_hoard";
+    let pool = database(DB).await;
+    enqueue_many(&pool, SPACE, "r", 200).await;
+    let full = Replica::start(
+        DB,
+        With {
+            gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+            settings: ClaimSettings {
+                claim_rows: 20,
+                ..ClaimSettings::default()
+            },
+            ..With::new(finishes(), 30)
+        },
+    )
+    .await;
+    let claimed = "SELECT count(*) FROM \"$triggerruns\" WHERE \"claimed\"";
+    for _ in 0..20 {
+        let n: usize = cell(&pool, claimed).await.parse().unwrap();
+        assert!(n <= 20, "{n} claimed");
+        assert!(full.leases.waiting(Duration::from_secs(60)) <= 20);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let free = Replica::start(DB, With::new(finishes(), 30)).await;
+    drains(&pool, Duration::from_secs(30)).await;
+    assert_eq!(free.began().len(), 200);
+    assert_eq!(full.began(), []);
+}
+
+/// Test 18. The replica has room for 10 runs and refuses the rest as busy.
+/// All finish, and the only attempt any of them has is the one that ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_refused_as_busy_waits_and_no_attempt_is_counted() {
+    const DB: &str = "ordo_claims_busy";
+    let pool = database(DB).await;
+    enqueue_many(&pool, SPACE, "r", 100).await;
+    let room = Arc::new(tokio::sync::Semaphore::new(10));
+    let act: Act = Arc::new(move |_, _| {
+        let room = room.clone();
+        Box::pin(async move {
+            let _one = room.try_acquire().map_err(|_| busy(PoolError::Saturated))?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(())
+        })
+    });
+    let a = Replica::start(DB, With::new(act, 30)).await;
+    drains(&pool, Duration::from_secs(60)).await;
+    assert!(dead(&pool).await.is_empty());
+    let spared = a.counter("ordo_trigger_spared_total");
+    assert_eq!(a.began().len() as u64, 100 + spared);
+    assert!(
+        spared > 5,
+        "many were refused, some more than 5 times: {spared}"
+    );
+    let first = a.began().iter().all(|(_, attempt)| *attempt == 1);
+    assert!(first, "a busy one counted: {:?}", a.began());
+}
+
+/// Test 19. One tenant is busy every time, at its own share of the
+/// connections. The other tenant's runs behind it finish meanwhile, and the
+/// busy one's are never given up on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_tenant_holds_up_no_other_and_is_never_dead_lettered() {
+    const DB: &str = "ordo_claims_busy_tenant";
+    let pool = database(DB).await;
+    // The busy tenant's are first in the queue, and more than 1 claim takes.
+    enqueue_many(&pool, "tenant_x", "a", 100).await;
+    enqueue_many(&pool, "tenant_y", "b", 100).await;
+    let act: Act = Arc::new(|run, _| {
+        let x = run.space.0 == "tenant_x";
+        Box::pin(async move {
+            if x {
+                return Err(busy(PoolError::SpaceSaturated));
+            }
+            Ok(())
+        })
+    });
+    let a = Replica::start(
+        DB,
+        With {
+            settings: ClaimSettings {
+                claim_rows: 20,
+                ..ClaimSettings::default()
+            },
+            ..With::new(act, 30)
+        },
+    )
+    .await;
+    let started = Instant::now();
+    until(Duration::from_secs(10), "tenant_y's finish", || async {
+        cell(
+            &pool,
+            "SELECT count(*) FROM \"$triggerruns\" WHERE \"space\" = 'tenant_y'",
+        )
+        .await
+            == "0"
+    })
+    .await;
+    println!("the free tenant's 100 runs took {:?}", started.elapsed());
+    // Left alone between its refusals, not bounced on every pass.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let refused = a.counter("ordo_trigger_spared_total");
+    assert!((20..=400).contains(&refused), "{refused} refusals");
+    let kept = "SELECT count(*) || ' ' || max(\"attempts\" - \"spared\") \
+                FROM \"$triggerruns\" WHERE NOT \"claimed\" OR \"attempts\" >= \"spared\"";
+    assert_eq!(
+        cell(&pool, kept).await.split(' ').next(),
+        Some("100"),
+        "all of the busy tenant's runs are still queued"
+    );
+    assert!(a
+        .handler
+        .began
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.attempts == 1));
+    assert!(dead(&pool).await.is_empty());
+}
+
+/// Test 20, the other half: a run that ends within the shutdown's grace is
+/// finished, though the grace is longer than the lease and the worker that
+/// renews has stopped. Nothing new is claimed meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ends_within_the_shutdown_s_grace_is_finished() {
+    const DB: &str = "ordo_claims_grace";
+    let pool = database(DB).await;
+    enqueue(&pool, "r").await;
+    let act: Act = Arc::new(|_, _| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(())
+        })
+    });
+    let a = Replica::start(DB, With::new(act, 2)).await;
+    a.has_begun(1).await;
+    let late = pool.clone();
+    let enqueues = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        enqueue(&late, "late").await;
+    });
+    let stopping = Instant::now();
+    a.stop(Duration::from_secs(20)).await;
+    enqueues.await.unwrap();
+    let took = stopping.elapsed();
+    assert!(took > Duration::from_secs(4), "it was waited for: {took:?}");
+    assert!(took < Duration::from_secs(12), "and no longer: {took:?}");
+    assert_eq!((a.cut(), a.lost_claims()), (0, 0));
+    let left = "SELECT string_agg(\"run_key\" || \"attempts\", ' ') FROM \"$triggerruns\"";
+    assert_eq!(cell(&pool, left).await, "late0");
+}
+
+/// Test 21, and a body that panics. Each fails its own attempt and is tried
+/// again; the runs beside them and the worker go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_hangs_or_panics_is_dropped_and_tried_again() {
+    const DB: &str = "ordo_claims_run_max";
+    let pool = database(DB).await;
+    for k in ["fine", "hangs", "panics"] {
+        enqueue(&pool, k).await;
+    }
+    let act: Act = Arc::new(|run, _| {
+        let (key, first) = (run.run_key.clone(), run.attempts == 1);
+        Box::pin(async move {
+            match key.as_str() {
+                "hangs" if first => std::future::pending().await,
+                "panics" if first => panic!("for the test"),
+                _ => Ok(()),
+            }
+        })
+    });
+    let a = Replica::start(
+        DB,
+        With {
+            settings: ClaimSettings {
+                run_max_secs: 2,
+                ..ClaimSettings::default()
+            },
+            ..With::new(act, 30)
+        },
+    )
+    .await;
+    drains(&pool, Duration::from_secs(20)).await;
+    let mut began = a.began();
+    began.sort();
+    let run = |k: &str, n: i32| (k.to_string(), n);
+    assert_eq!(
+        began,
+        [
+            run("fine", 1),
+            run("hangs", 1),
+            run("hangs", 2),
+            run("panics", 1),
+            run("panics", 2)
+        ]
+    );
+    assert_eq!(a.cut(), 2);
+    let health = a.sup.health();
+    assert_eq!(health["triggers.runner"]["failures"], 0, "{health}");
+}
+
+/// Test 22. Every connection runs and requests share is held for longer than
+/// a lease. The claims are still renewed and the runs that end are settled,
+/// on the queue's own connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pool_stops_neither_renewals_nor_settles() {
+    const DB: &str = "ordo_claims_full_pool";
+    let pool = database(DB).await;
+    enqueue(&pool, "long").await;
+    let act: Act = Arc::new(|run, _| {
+        let long = run.run_key == "long";
+        Box::pin(async move {
+            if long {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+            }
+            Ok(())
+        })
+    });
+    let a = Replica::start(DB, With::new(act, 3)).await;
+    a.has_begun(1).await;
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        all.push(a.pool.begin().await.expect("a connection"));
+    }
+    assert!(matches!(
+        a.pool.rows("SELECT 1").await,
+        Err(PoolError::Saturated)
+    ));
+    enqueue_many(&pool, SPACE, "short", 50).await;
+    until(Duration::from_secs(3), "the short ones settle", || async {
+        queued(&pool).await == 1
+    })
+    .await;
+    drains(&pool, Duration::from_secs(10)).await;
+    assert_eq!((a.cut(), a.lost_claims()), (0, 0));
+    assert_eq!(a.began().len(), 51);
+    drop(all);
 }

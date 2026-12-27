@@ -53,6 +53,7 @@ mod tests {
     fn a_pool_error_answers_by_its_variant() {
         let cases: Vec<(PoolError, ErrorCode)> = vec![
             (PoolError::Saturated, ErrorCode::ServerBusy),
+            (PoolError::SpaceSaturated, ErrorCode::ServerBusy),
             (
                 PoolError::PinMoved {
                     space: "s".into(),

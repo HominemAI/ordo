@@ -160,10 +160,14 @@ impl From<DbDetail> for String {
 #[non_exhaustive]
 pub enum PoolError {
     /// The acquire timeout elapsed — the deployment is at its declared
-    /// concurrency bound, or the **space's share** of it. Retryable by
-    /// design. It reaches a caller as `server_busy`, a 503
-    /// ([`SATURATED_MESSAGE`]).
+    /// concurrency bound. Retryable by design. It reaches a caller as
+    /// `server_busy`, a 503 ([`SATURATED_MESSAGE`]).
     Saturated,
+    /// The acquire timeout elapsed at the **space's share** of the pool: this
+    /// space is queueing behind itself, and others are served. A caller is
+    /// told what [`PoolError::Saturated`] tells it. A queue with work of many
+    /// spaces leaves this one's for a moment and goes on with the rest.
+    SpaceSaturated,
     /// **The arithmetic, not the server.** `/ 0` is a typed runtime error
     /// uniform with `mod(a, 0)` (DL §2, Division), and `int`/`money`
     /// overflow is a typed runtime error rather than wraparound (DL §2,
@@ -351,7 +355,7 @@ impl PoolError {
     /// this, so the two always agree.
     pub fn class(&self) -> FaultClass {
         match self {
-            PoolError::Saturated => FaultClass::Busy,
+            PoolError::Saturated | PoolError::SpaceSaturated => FaultClass::Busy,
             PoolError::Serialization(_)
             | PoolError::LockTimeout(_)
             | PoolError::RetryExhausted { .. }
@@ -460,9 +464,10 @@ impl PoolError {
             | PoolError::InvalidInput(d)
             | PoolError::Db(d) => Some(d),
             PoolError::RetryExhausted { last, .. } => last.detail(),
-            PoolError::Saturated | PoolError::DialWaitExceeded(_) | PoolError::PinMoved { .. } => {
-                None
-            }
+            PoolError::Saturated
+            | PoolError::SpaceSaturated
+            | PoolError::DialWaitExceeded(_)
+            | PoolError::PinMoved { .. } => None,
         }
     }
 }
@@ -491,7 +496,7 @@ impl PoolError {
     /// (`ordo_exec::pool_refusal`), never by this word.
     pub fn word(&self) -> &'static str {
         match self {
-            PoolError::Saturated => "server_busy",
+            PoolError::Saturated | PoolError::SpaceSaturated => "server_busy",
             PoolError::Arithmetic(_) => "arithmetic_error",
             PoolError::CheckViolation(_) => "check_violation",
             PoolError::Serialization(_) | PoolError::RetryExhausted { .. } => {
@@ -510,7 +515,7 @@ impl PoolError {
     /// a caller is answered with when the variant is theirs to act on.
     pub fn sentence(&self) -> String {
         match self {
-            PoolError::Saturated => SATURATED_MESSAGE
+            PoolError::Saturated | PoolError::SpaceSaturated => SATURATED_MESSAGE
                 .strip_prefix("server_busy: ")
                 .unwrap_or(SATURATED_MESSAGE)
                 .to_string(),
@@ -546,7 +551,7 @@ impl PoolError {
 impl fmt::Display for PoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PoolError::Saturated => f.write_str(SATURATED_MESSAGE),
+            PoolError::Saturated | PoolError::SpaceSaturated => f.write_str(SATURATED_MESSAGE),
             other => write!(f, "{}: {}", other.word(), other.sentence()),
         }
     }
@@ -622,6 +627,12 @@ mod tests {
     fn busy_is_the_full_pool_alone() {
         assert!(PoolError::Saturated.is_busy());
         assert!(PoolError::Saturated.class().is_busy());
+        // A space at its share reads the same to a caller.
+        assert!(PoolError::SpaceSaturated.is_busy());
+        assert_eq!(
+            PoolError::SpaceSaturated.to_string(),
+            PoolError::Saturated.to_string()
+        );
         // Words that look busy are not busy: the type decides.
         assert!(!PoolError::db(SATURATED_MESSAGE).is_busy());
         assert!(!PoolError::db(SATURATED_MESSAGE).class().is_busy());

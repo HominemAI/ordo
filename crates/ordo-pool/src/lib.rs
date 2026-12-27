@@ -1618,6 +1618,12 @@ impl Pool {
         self.space.as_deref()
     }
 
+    /// Whether `other` hands out the same connections, whatever space either
+    /// is charged to.
+    pub fn same_connections(&self, other: &Pool) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Whether `other` is this handle: the same connections, the same
     /// space, and the same observer.
     ///
@@ -1709,7 +1715,7 @@ impl Pool {
                                 share.acquire_owned(),
                             )
                             .await
-                            .map_err(|_| self.saturated())?
+                            .map_err(|_| self.saturated(PoolError::SpaceSaturated))?
                             .expect("space share semaphore never closes"),
                         )
                     }
@@ -1722,7 +1728,7 @@ impl Pool {
             self.shared.permits.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| self.saturated())?
+        .map_err(|_| self.saturated(PoolError::Saturated))?
         .expect("pool semaphore never closes");
         Ok(Permit {
             _global: global,
@@ -1738,14 +1744,14 @@ impl Pool {
 
     /// Report the refusal under the space that was refused, then be the
     /// refusal.
-    fn saturated(&self) -> PoolError {
+    fn saturated(&self, refusal: PoolError) -> PoolError {
         if let (Some(o), Some(space)) = (self.observer(), self.space.as_deref()) {
             o.pool_saturated(space);
         }
         if let Some(h) = self.shared.holders.get() {
             h.refused(self.label.as_ref());
         }
-        PoolError::Saturated
+        refusal
     }
 
     async fn acquire(&self) -> Result<(Client, Permit), PoolError> {
@@ -1989,7 +1995,7 @@ fn backoff_pause(attempt: u32, max: Duration, draw: u64) -> Duration {
 
 /// A random number from the operating system. When that fails, the clock's
 /// noise, which still differs between processes.
-fn random_u64() -> u64 {
+pub fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     match getrandom::getrandom(&mut b) {
         Ok(()) => u64::from_le_bytes(b),

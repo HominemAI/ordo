@@ -67,8 +67,8 @@ use crate::metrics::Metrics;
 
 // The worker contract lives in the leaf `crate::worker`; its old paths stay.
 pub use crate::worker::{
-    BoxFut, Cadence, Cancel, Progress, RunHandler, Timing, Worker, WorkerCtx, WorkerError,
-    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS,
+    BoxFut, Cadence, Cancel, Progress, RunHandler, Start, Timing, Worker, WorkerCtx, WorkerError,
+    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED,
 };
 // ── metrics ──────────────────────────────────────────────────────────────
 
@@ -705,8 +705,8 @@ impl Supervisor {
     /// needed sole ownership did nothing at all in the shipped binary.
     /// Returns how many final acts ran, which is the number `serve` prints.
     pub async fn shutdown(&self, grace: Duration) -> usize {
-        self.ctx.cancel.cancel();
         let deadline = tokio::time::Instant::now() + grace;
+        self.ctx.cancel.cancel_by(deadline);
         // Locked only to take the vector. Awaiting a join handle while
         // holding a `std::sync::Mutex` would hold it across an await.
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));

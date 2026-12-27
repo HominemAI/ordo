@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::assemble::Runtime;
-use super::config::{parsed, BootRefusal};
+use super::config::{bounded_setting, parsed, BootRefusal};
 use super::deploy_listener::spawn_deploy_listener;
 use super::now_secs;
 use super::supervisor::start_supervisor;
@@ -211,6 +211,13 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
         }
     }
 
+    let worker_grace = Duration::from_secs(bounded_setting(
+        &|k| std::env::var(k).ok(),
+        crate::trigger_runs::SHUTDOWN_GRACE_ENV,
+        crate::trigger_runs::SHUTDOWN_GRACE_DEFAULT_SECS,
+        1,
+        crate::trigger_runs::SHUTDOWN_GRACE_MAX_SECS,
+    )?);
     let grace = rt.shutdown_grace;
     // The grace bounds the **drain**, never the serving.
     //
@@ -281,7 +288,7 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
     // the process's socket closed, and the shipped binary printed nothing
     // about any of it and exited 0. `tests/runtime.rs` now asserts the
     // count and its position relative to the drain.
-    let acts = supervisor.shutdown(Duration::from_secs(10)).await;
+    let acts = supervisor.shutdown(worker_grace).await;
     println!("shutdown: {acts} worker final act(s) ran");
 
     // 4 — after the door has stopped and after the workers have. Flushing

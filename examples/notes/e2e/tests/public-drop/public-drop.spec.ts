@@ -29,7 +29,7 @@ import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
-import { applyProgram, ensureServing, servingVersion, stack } from '../support.js';
+import { applyProgram, ensureServing, servingVersion, stack, OFF_THE_GRANT } from '../support.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -73,7 +73,7 @@ function servedWith(served: string, version: string, notices: string): string {
   swap('domain notes @ 0.3.0', `domain notes @ ${version}`);
   if (served !== '0.3.0') {
     swap('  body:  text = ""\n', '  body:  text sealed\n');
-    swap('reader note_viewer reads notes, notesAccess', 'reader note_viewer reads notesAccess');
+    for (const [from, to] of OFF_THE_GRANT) swap(from, to);
     src += '\nop mainNotes unbounded =\n  notes[id, title]\n  sort -title\n';
   }
   src += notices;

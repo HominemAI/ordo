@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, as_, asc, f, fn, lit, op, src, synth } from '../../src/index.js';
+import { agg, as_, asc, f, fx, lit, op, src, synth } from '../../src/index.js';
 
 const vendorsBillingLag = op('vendorsBillingLag', {}, (b) =>
   b
@@ -20,7 +20,7 @@ const vendorsBillingLag = op('vendorsBillingLag', {}, (b) =>
     .source(src('vendors').pick('id'), src('invoices').pick(as_('inv', f.id)))
     .group([f.vendors.id], { billed: agg.count() }))
     .source(src('vendors').pick('name'), src('orderCount').pick('done'), src('invoiceCount').pick('billed'))
-    .where(fn.coalesce(f.billed, lit(0)).mul(lit(2)).lt(fn.coalesce(f.done, lit(0))))
+    .where(fx.coalesce(f.billed, lit(0)).mul(lit(2)).lt(fx.coalesce(f.done, lit(0))))
     .sort(asc(f.name)));
 
 export const ordo: string = synth(

@@ -2,25 +2,20 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 import { state, owner, rows } from '../support.js';
+import { passkeyDevice, type Passkey } from '../../../../e2e-shared/passkeys.js';
 
 // Real console -> real host -> actual tenant database. No e2e_door fixture.
 test('the real console sets up, links, rotates its key and manages a disposable tenant', async ({ page, context, request }) => {
   const consoleState = JSON.parse(readFileSync(`${state}/console.json`, 'utf8'));
-  const cdp = await context.newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
-    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
-    isUserVerified: true, automaticPresenceSimulation: true,
-  } });
+  const device = await passkeyDevice(page);
   const credentials = JSON.parse(readFileSync(`${state}/browser-owner-credentials.json`, 'utf8'));
-  const deploymentIds = new Set(credentials.map((c: { credentialId: string }) => c.credentialId));
-  for (const credential of credentials) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
+  const deploymentIds = new Set(credentials.map((c: Passkey) => c.id));
+  await device.add(credentials);
   async function deploymentOnly(act: () => Promise<void>) {
-    const all = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
-    const others = all.filter(c => !deploymentIds.has(c.credentialId));
-    for (const c of others) await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: c.credentialId });
+    const others = (await device.list()).filter(c => !deploymentIds.has(c.id));
+    await device.remove(others);
     try { await act(); } finally {
-      for (const credential of others) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
+      await device.add(others);
     }
   }
   async function open(name: string) {
@@ -137,10 +132,7 @@ test('the real console sets up, links, rotates its key and manages a disposable 
     // Lose the console credential, recover through the actual page, and prove
     // the old recovery set cannot open another session.
     await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-    const all = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
-    for (const credential of all.filter(c => !deploymentIds.has(c.credentialId))) {
-      await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: credential.credentialId });
-    }
+    await device.remove((await device.list()).filter(c => !deploymentIds.has(c.id)));
     await page.getByRole('button', { name: /Use a recovery code/ }).click();
     await page.getByLabel('Recovery code').fill(recoveryCodes[0]!);
     await page.getByRole('button', { name: 'Use this code' }).click();
@@ -165,20 +157,19 @@ test('the real console sets up, links, rotates its key and manages a disposable 
     // The console and the deployment share the rp id `localhost`, and the
     // virtual authenticator offers a passkey without the picker a person
     // sees. Leave it only the console's new passkey for this sign-in.
-    const held = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials
-      .filter(c => deploymentIds.has(c.credentialId));
-    for (const c of held) await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: c.credentialId });
+    const held = (await device.list()).filter(c => deploymentIds.has(c.id));
+    await device.remove(held);
     try {
       await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
       await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
     } finally {
       // Later tests sign in to the deployment with these.
-      for (const credential of held) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
+      await device.add(held);
     }
   } finally {
-    const all = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
-    writeFileSync(`${state}/console-owner-credentials.json`, JSON.stringify(all.filter(c => !deploymentIds.has(c.credentialId))), { mode: 0o600 });
-    writeFileSync(`${state}/browser-owner-credentials.json`, JSON.stringify(all.filter(c => deploymentIds.has(c.credentialId))), { mode: 0o600 });
+    const all = await device.list();
+    writeFileSync(`${state}/console-owner-credentials.json`, JSON.stringify(all.filter(c => !deploymentIds.has(c.id))), { mode: 0o600 });
+    writeFileSync(`${state}/browser-owner-credentials.json`, JSON.stringify(all.filter(c => deploymentIds.has(c.id))), { mode: 0o600 });
   }
 });
 
@@ -186,23 +177,18 @@ test('the real console sets up, links, rotates its key and manages a disposable 
 // must not skip maintenance coverage after console setup has succeeded.
 test('real console maintenance windows persist, reject invalid ranges, edit and remove skips', async ({ page, context }) => {
   const consoleState = JSON.parse(readFileSync(`${state}/console.json`, 'utf8'));
-  const cdp = await context.newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
-    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
-    isUserVerified: true, automaticPresenceSimulation: true,
-  } });
+  const device = await passkeyDevice(page);
   const deployment = JSON.parse(readFileSync(`${state}/browser-owner-credentials.json`, 'utf8'));
   const consoleCredentials = JSON.parse(readFileSync(`${state}/console-owner-credentials.json`, 'utf8'));
   expect(consoleCredentials.length, 'The real console setup must have enrolled a credential').toBeGreaterThan(0);
-  for (const credential of consoleCredentials) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
+  await device.add(consoleCredentials);
   await page.goto(consoleState.url);
   await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
   await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
-  writeFileSync(`${state}/console-owner-credentials.json`, JSON.stringify((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials), { mode: 0o600 });
+  writeFileSync(`${state}/console-owner-credentials.json`, JSON.stringify(await device.list()), { mode: 0o600 });
   // Only deployment credentials during door touches; both services use localhost.
-  for (const credential of consoleCredentials) await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: credential.credentialId });
-  for (const credential of deployment) await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
+  await device.remove((await device.list()).filter(c => consoleCredentials.some((k: Passkey) => k.id === c.id)));
+  await device.add(deployment);
   async function open(name: string) {
     await page.getByRole('navigation', { name: 'Console', exact: true }).getByRole('link', { name: 'Deployment', exact: true }).click();
     await page.getByRole('navigation', { name: 'Deployment pages' }).getByRole('link', { name, exact: true }).click();
@@ -274,26 +260,18 @@ test('real console maintenance windows persist, reject invalid ranges, edit and 
     await page.reload();
     await expect(windows.getByText(label)).toHaveCount(0);
   } finally {
-    const updated = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
+    const updated = await device.list();
     writeFileSync(`${state}/browser-owner-credentials.json`, JSON.stringify(updated), { mode: 0o600 });
   }
 });
 
 test('real console invitation is single-use and owner removal revokes session, passkey and recovery', async ({ page, context, browser }) => {
   const consoleState = JSON.parse(readFileSync(`${state}/console.json`, 'utf8'));
-  const cdp = await context.newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const options = { protocol: 'ctap2' as const, transport: 'internal' as const, hasResidentKey: true,
-    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true };
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options });
-  for (const credential of JSON.parse(readFileSync(`${state}/console-owner-credentials.json`, 'utf8'))) {
-    await cdp.send('WebAuthn.addCredential', { authenticatorId, credential });
-  }
+  const device = await passkeyDevice(page);
+  await device.add(JSON.parse(readFileSync(`${state}/console-owner-credentials.json`, 'utf8')));
   const second = await browser.newContext();
   const invited = await second.newPage();
-  const device = await second.newCDPSession(invited);
-  await device.send('WebAuthn.enable');
-  await device.send('WebAuthn.addVirtualAuthenticator', { options });
+  await passkeyDevice(invited);
   try {
     await page.goto(consoleState.url);
     await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
@@ -344,7 +322,7 @@ test('real console invitation is single-use and owner removal revokes session, p
     await expect(page.getByRole('heading', { name: 'Owners', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(0);
   } finally {
-    writeFileSync(`${state}/console-owner-credentials.json`, JSON.stringify((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials), { mode: 0o600 });
+    writeFileSync(`${state}/console-owner-credentials.json`, JSON.stringify(await device.list()), { mode: 0o600 });
     await second.close();
   }
 });

@@ -12653,3 +12653,31 @@ to be the most common. That is ask 14 on the same task.
   Ask 3, keep Chromium on its real test passkey and use Playwright's
   stand-in in Firefox only: *"yes"*. Ask 4, try Firefox's built-in software
   passkey to test Firefox's own passkey code: *"yes"*.
+
+### 2026-12-26: the command log's compatibility design, and observability's place
+
+- **Command log, design B** (board `command-log-compatibility`, ask 1). The owner: "but for this I think B is fine". The reader keeps and verifies a form it does not know, with a gate for forms that must be understood. Reasoning in `docs/plan-command-log-compat.md` section 3. The same answer said what matters to him: that someone can lift or scrape "those logs" into their own platform ("OTEL, loki, splunk, etc"). That is about access to logs, not about the format choice, and is carried to the observability work.
+- **`ordo verify` gets its own exit code** for a log that is intact and holds entries from a newer Ordo (ask 2: "Yes.").
+- **The security stream is made compatible the same way, in the same work** (ask 3: "yes").
+- **Observability is future work** (board `opentelemetry-logging-and-observability`, ask 1). The owner: "Lets move this into future work. As QOL. After current streams and in parallel as one feature set i.e. one full pull request. In addition add scrapeable prometheus telemetry as well for future roadmap." So the plan's 9 pull requests become 1, and `/metrics` in Prometheus text stays beside OTLP.
+- **Tenant id on traces and logs by default** (ask 2): "yes, any relevant details, scraping can decide what to leave out." Wider than the recommendation, which kept a person's id off by default.
+- **JSON log lines on stderr by default** (ask 3: "yes").
+- **Not ruled:** ask 4, the collector's address. The owner wrote: "Don't we have egress rules for this specifically.... We should not limit what the dev wants to connect to....." `ORDO_EGRESS_PRIVATE_HOSTS` is that rule. Whether the endpoint setting alone is enough, or the host must also be listed there, is confirmed when the work is built.
+
+### 2026-12-26: runs go in parallel beside requests; the collector uses the outbound rules
+
+- **No connections are reserved for requests, and Ordo promises no order between runs** (board `a-routine-run-claimed-by-a`, ask 1). The owner first: "DB belongs to the door so a call from a routine is no different from a call from a web page." Then, when I read that back as "runs and requests wait in 1 line": "These things should not be serial... they should be in parallel.... its a web service... If there is OOO that is up to the dev to do them in order not ours." So the plan's pull request 6 (a background gate and `ORDO_PG_BACKGROUND_RESERVE`) is dropped, and the parallel runner (pull request 2) is not held behind it. What remains true and is stated, not ruled: a replica's pool is `ORDO_PG_POOL_SIZE` connections (2 to 8 by default), so work beyond that waits for a connection, runs and requests alike.
+- **The telemetry collector is reached through the existing outbound rules** (board `opentelemetry-logging-and-observability`, ask 4; board `egress`). The owner: "Don't we have egress rules for this specifically.... We should not limit what the dev wants to connect to.....", then "I thought egress was already built confirm in code". Confirmed: `crates/ordo-egress`, `ORDO_EGRESS_PRIVATE_HOSTS` in `src/deny.rs`. No rule is added for the collector.
+
+### 2026-12-26: function calls wait; quality of service goes on the roadmap
+
+- **A function call over the limit waits; the per-tenant limit is dropped; the replica limit is a setting** (board `a-routine-run-claimed-by-a`, ask 2). The owner: "Yes wwaiting is the only thing that makes sense - but also see what options there are in terms of standardized design that allows consensus / provability that the work was done." The 10 and 100 were constants from 2026-10-31 that nobody measured. The replica default is set from a measurement of what 1 call uses. The second half of the answer is a research request, not a ruling: standard designs for proving a run was done.
+- **Quality of service is a roadmap item, not designed** (board `quality-of-service-requests-and-runs`). The owner, on what the dropped connection reserve was for: "it makes more sence to have QOS in this case ... I think? Maybe add that to the roadmap." Tentative, so it is filed as future work and nothing is built.
+
+### 2026-12-26: proof of a run is option A; Firefox's own passkey is tried through geckodriver
+
+- **Build option A of `docs/plan-run-proof.md`** (board `runs-proof-that-a-run-was`, ask 1). The owner: "Lets proceed with A - no guarantee/no guarantee split - add no guarantee split to roadmap for QOL". So a routine's writes carry the run's key as the command log correlation, there is no split into guaranteed and not guaranteed triggers now, and that split is filed as future work (board `best-effort-triggers`).
+- **A run that changed nothing leaves no record by default, with a setting for a counted summary** (ask 3: "agreed."). It belongs to option B.
+- **Not ruled:** ask 2. The owner: "The deployment itself, i.e. a deployment op against a job id might make sense to confirm against?" Read as a lookup by run id, and put back to him as an ask.
+- **Firefox's own passkey code is tried through geckodriver 0.37 with Selenium** (board `firefox-in-every-browser-test`, ask 5): "Sounds like the research didn't turn back much so we can go ahead and try this."
+- **A lookup by run id is part of option A** (board `runs-proof-that-a-run-was`, ask 2: "yes", 2026-12-26). A command takes a run's id and answers whether that run committed, read from the command log, as a CLI command and a console row. It came from the owner's own idea: "a deployment op against a job id might make sense to confirm against?"

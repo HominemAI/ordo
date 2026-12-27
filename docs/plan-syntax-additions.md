@@ -473,8 +473,10 @@ boolean` becomes `rhs: 'caller' | 'tenant' | { root, path } | null`. The
 - **With settings (§7)**: a developer who wants a tenant to opt in to a
   feed from the deployment's space exposes a setting, and the guard tests
   it through `subscriptions`-style data the setting op writes.
-- **With API keys (§4)**: a key calls as itself, as a grantee deployment
-  does. In a tenant that let it in, `$tenant` is that tenant (2026-12-27).
+- **With API keys (§4)**: a deployment owner's key calls as itself, as a
+  grantee deployment does. In a tenant that let it in, `$tenant` is that
+  tenant. A key made inside a tenant acts as its maker or as a service
+  account, and `$tenant` is the tenant it was made in (2026-12-27).
 
 ---
 
@@ -486,10 +488,14 @@ door. Ruled 2026-10-03 (`public-data` asks 13, 21). The runtime design is
 *"API Key should be an extension of a deployment grant, and should function
 as the deployment - similar to a peer."*
 
-**The `grant` block is the key's declaration.** It is built
-(`definition-language.md`, "`grant`"; `crates/ordo-peer/src/grantee_grants.rs`).
-The file says what a key may ever reach. A key is issued at runtime under
-it.
+**The `grant` block defines a type of key** (owner, 2026-12-27: *"You
+define the type of key and then it exists to distribute, and generate with
+limited scopes as needed. The ordo defines the max size of that scope."*).
+It is built (`definition-language.md`, "`grant`";
+`crates/ordo-peer/src/grantee_grants.rs`). The file says the largest scope
+any key of that type can have. A key is runtime data: it picks 1 type and
+narrows it, and it never widens. The same block defines a deployment
+owner's key and a key made inside a tenant.
 
 ```
 grant billing as itself {
@@ -503,20 +509,35 @@ grant billing as itself {
   deployment. A pattern, `*` included, never opens a platform op.
 - A deployment owner who wants a key to reach every op of the program
   writes `*` in the block. That is the opt-in to the wide reach.
-- **The file never names a key**, its holder, a tenant or a person. Those
-  are runtime data (owner, 2026-11-30).
+- **The file never names a key**, who has it, a tenant, a person, a role
+  or a service account. Those are runtime data (owner, 2026-11-30).
+- **A key's own narrowing uses the same pattern syntax** as the block's op
+  lines (owner, 2026-12-27: *"Make sure the same wildcard/regex syntax we
+  had for the peer grant definitions."*). It is given when the key is made,
+  not written in the file.
+- **Who may make a key inside a tenant is not syntax.** Making a key is an
+  ordinary op. The app developer exposes it, by tenant. The tenant's own
+  profile and per-member overrides say which roles and people have it
+  (`glossary.md`, "profile / role / override"). No line on the grant block
+  names roles.
 - A quota is not written in the block. The block holds op lines only. A
   key's quota is a row set at runtime, default unlimited (ruled, ask 21).
 
 Runtime, in `design-public-path.md` §7:
 
 ```
-std.deployment.issueKey($grant: text, $name: text, $label: text, $expires: datetime?)
-std.deployment.keys
-std.deployment.rotateKey($key: id)
-std.deployment.revokeKey($key: id)
-std.space.setGrantee($grantee: text, $from: text, $on: bool)    # exists: a tenant lets a key in
+std.deployment.issueKey($grant, $name, $label?, $tenant?, $readOnly?, $ops?, $expires?, $metadata?)   # built (K1)
+std.deployment.keys                                             # built (K1)
+std.deployment.rotateKey($key: id)                              # K5
+std.deployment.revokeKey($key: id)                              # built (K1)
+std.space.setGrantee($grantee: text, $from: text, $on: bool)    # exists: a tenant lets a deployment owner's key in
+std.space.issueKey($grant, $label, $for?, $readOnly?, $ops?, $expires?, $metadata?)   # K7: a key made inside a tenant
+std.space.keys, std.space.rotateKey($key), std.space.revokeKey($key)                 # K7, K10
+std.space.addServiceAccount($name, $role), serviceAccounts, removeServiceAccount     # K11
 ```
+
+Issuing, rotating and revoking ask a reauth by default, and a documented
+setting turns it off (owner, 2026-12-27).
 
 ### CDK
 
@@ -545,40 +566,39 @@ hashes. None of it is built. It is proposed for withdrawal because:
 
 - the `grant` block, built since, already lists the ops an outside caller
   may reach, with patterns and a plan that shows every change;
-- a key is now a caller under a deployment grant, with no members row, no
-  capability pins and no kind of its own;
+- a key is now a caller under a deployment grant, with no members row of
+  its own and no capability pins. A key made inside a tenant acts as a
+  member who has a row: its maker, or a service account;
 - a second block would say the same thing twice (AGENTS.md rule 11).
 
 The ruling that stands: keys are issued at runtime against a declaration in
 the program (`syntax-additions` ask 8, *"correct"*). The declaration is the
-`grant` block. Whether the word `apikey` is withdrawn is the owner's.
+`grant` block. The owner ruled on 2026-12-27 that a grant block defines a
+type of key (*"ok that works."*), so no `apikey` block is built.
 
-### Open decisions
+### Decisions (ruled 2026-12-27)
 
-The full list, with the runtime ones, is in `design-public-path.md` §7.
-The 2 that touch the language:
+The full list, with the runtime ones and what is still open, is in
+`design-public-path.md` §7. The 2 that touch the language are ruled:
 
-1. Should the `grant <name> as itself` block be the only declaration a key
-   needs, withdrawing the `apikey` block ruled on 2026-10-04
-   (`syntax-additions` ask 8)?
-   **Recommend: yes, withdraw `apikey`.** The grant block already names
-   the ops a key may ever reach, so a second block would say the same
-   thing twice.
-2. Should a tenant's owner be able to issue keys for the tenant's own
-   space (ruled yes on 2026-10-04, `syntax-additions` ask 9), as the same
-   key type under the deployment's grant, built after the deployment
-   owner's keys?
-   **Recommend: yes, as increment K7.** Letting a deployment's key in is
-   built and covers the first use case, and the tenant's own key is then 1
-   column and 4 thin ops on the same store.
+1. The `grant <name> as itself` block is the only declaration a key needs.
+   It defines a type of key, and each key is narrowed when made.
+2. Keys are made inside a tenant too, with the same grant block. Both
+   kinds stay: a personal key acts as its maker, a service key acts as a
+   service account. Increments K7, K10 and K11.
+
+Nothing open touches the language. The 5 open questions are about the
+runtime (`design-public-path.md` §7, "Open").
 
 ### Interactions
 
 - **With settings (§7)**: a key's quota is a runtime row, not a settings
   line in the file. The key numbers (default life, rotation overlap, keys
   per grant) are deployment settings.
-- **With `$tenant` (§3)**: a key calls as itself and has no members row. In
-  a tenant that let it in, `$tenant` is that tenant.
+- **With `$tenant` (§3)**: a deployment owner's key calls as itself and
+  has no members row. In a tenant that let it in, `$tenant` is that tenant.
+  A key made inside a tenant acts as a member of it, and `$caller` is that
+  member.
 - **With `public` (§1)**: a grant may list a public op; the call is then
   counted in the space it runs in.
 - **With external entities (§8)**: a grant may list an op over an external

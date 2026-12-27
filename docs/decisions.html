@@ -320,7 +320,7 @@
 
 <h2 class="sec">Tasks</h2>
 <p class="seclede">
-  Click a task to open it and see its asks. One task is open at a time, and clicking away
+  Click a task, or its Details button, to see its asks. The coloured labels are its state; a dot on the button means you have answered it. One task is open at a time, and clicking away
   or clicking it again closes it.
   Your typing is kept either way.
 </p>
@@ -710,7 +710,7 @@ function render(){
     if(block.children.length){
       tbody.appendChild(prow);
       openBtn.className="tg"+(answered(it)?" has":"");
-      openBtn.type="button";openBtn.textContent="Open";openBtn.setAttribute("aria-expanded","false");
+      openBtn.type="button";openBtn.textContent="Details";openBtn.title="Show this task";openBtn.setAttribute("aria-expanded","false");
       openBtn.dataset.item=it.id||"";
       openBtn.addEventListener("click",ev=>{
         ev.stopPropagation();

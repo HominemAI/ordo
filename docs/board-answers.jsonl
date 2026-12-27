@@ -2151,3 +2151,4 @@
 {"seq": 2153, "item": "solid-audit-9-findings-3-of", "ask": 3, "at": "2026-12-27T09:42:26Z", "status": "open", "text": "Plan it now after PRs finish.", "source": "page", "read": true}
 {"seq": 2154, "item": "solid-audit-9-findings-3-of", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2155, "item": "solid-audit-9-findings-3-of", "ask": 3, "at": "2026-12-27", "status": "decided", "text": "Plan it now after PRs finish.", "source": "record", "read": true}
+{"seq": 2156, "item": "solid-audit-9-findings-3-of", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "Start all 3 of these asks as on PR. (In chat, 2026-12-27:) I meant do all 3 asks. No waiting", "source": "record", "read": true}

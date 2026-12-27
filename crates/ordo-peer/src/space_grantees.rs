@@ -432,7 +432,7 @@ pub async fn forget(pool: &Pool, space: &str) -> Result<(), PoolError> {
 }
 
 fn fault(e: PoolError) -> ExecError {
-    ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
+    ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string())
 }
 
 #[cfg(test)]

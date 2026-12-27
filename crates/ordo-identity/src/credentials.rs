@@ -53,17 +53,22 @@ impl From<crate::CeremonyStoreError> for CredentialStoreError {
     /// A ceremony store that failed under a credential check: its class and
     /// its words are kept, and it is the cause.
     fn from(e: crate::CeremonyStoreError) -> CredentialStoreError {
-        CredentialStoreError(crate::StoreFault::caused_by(e.class(), e.to_string(), e))
+        let words = e.0.words();
+        CredentialStoreError(
+            crate::StoreFault::caused_by(e.class(), e.to_string(), e).saying(words),
+        )
     }
 }
 
 impl From<crate::passkey::PasskeyStoreError> for CredentialStoreError {
     fn from(e: crate::passkey::PasskeyStoreError) -> CredentialStoreError {
-        let class = match &e {
-            crate::passkey::PasskeyStoreError::Unavailable(f) => f.class(),
-            crate::passkey::PasskeyStoreError::AlreadyExists => crate::FaultClass::Broken,
+        let (class, words) = match &e {
+            crate::passkey::PasskeyStoreError::Unavailable(f) => (f.class(), f.words()),
+            crate::passkey::PasskeyStoreError::AlreadyExists => {
+                (crate::FaultClass::Broken, ordo_fault::Words::Own)
+            }
         };
-        CredentialStoreError(crate::StoreFault::caused_by(class, e.to_string(), e))
+        CredentialStoreError(crate::StoreFault::caused_by(class, e.to_string(), e).saying(words))
     }
 }
 

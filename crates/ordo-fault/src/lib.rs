@@ -9,9 +9,11 @@
 
 mod fail;
 mod store_fault;
+mod words;
 
 pub use fail::Fail;
 pub use store_fault::StoreFault;
+pub use words::Words;
 
 /// What a caller can do about a failure.
 ///
@@ -77,11 +79,21 @@ pub trait Faulty: std::fmt::Display {
     fn fault_class(&self) -> FaultClass {
         FaultClass::Broken
     }
+
+    /// Whose words this failure reads as, for the edge to keep the
+    /// database's from a caller. Said by the type that met the database.
+    fn words(&self) -> Words {
+        Words::Unmarked
+    }
 }
 
 impl Faulty for StoreFault {
     fn fault_class(&self) -> FaultClass {
         self.class()
+    }
+
+    fn words(&self) -> Words {
+        StoreFault::words(self)
     }
 }
 

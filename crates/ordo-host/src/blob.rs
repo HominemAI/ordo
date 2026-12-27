@@ -301,7 +301,7 @@ fn paused(spaces: &crate::spaces::Spaces, space: &str) -> Result<(), ApiError> {
         None => Ok(()),
         Some(record) => {
             let e = crate::pause::refusal(&record, &spaces.pause_answers());
-            let mut err = ApiError::new(e.code, e.message);
+            let mut err = ApiError::new(e.code, e.message).with_words(e.words);
             err.status = ordo_api::error::paused_status(e.code, e.status);
             Err(err)
         }
@@ -408,7 +408,7 @@ fn from_pipeline(e: PipelineError) -> ApiError {
 /// invents.
 fn from_protocol(e: ordo_exec::ExecFail) -> ApiError {
     let refusal = crate::exec_failure(e);
-    ApiError::new(refusal.code, refusal.message)
+    ApiError::new(refusal.code, refusal.message).with_words(refusal.words)
 }
 
 fn from_refusal(e: durable::BlobRefusal) -> ApiError {

@@ -521,8 +521,8 @@ fn invalid(msg: impl Into<String>) -> ordo_api::ExecError {
 }
 
 fn unreadable(e: PoolError) -> ordo_api::ExecError {
-    ordo_api::ExecError::of_fault(
-        e.class(),
+    ordo_api::ExecError::of_store(
+        &e,
         ordo_api::ErrorCode::SpaceUnavailable,
         format!("the quotas could not be read or written ({e}); nothing was changed"),
     )
@@ -694,7 +694,8 @@ impl QuotaOps {
                 return Err(ordo_api::ExecError::new(
                     ordo_api::ErrorCode::SpaceUnavailable,
                     format!("the quota was not stored ({e}); nothing was changed"),
-                ))
+                )
+                .with_words(ordo_fault::Words::Database))
             }
             Err(refusal) => return Err(invalid(refusal.to_string())),
         }

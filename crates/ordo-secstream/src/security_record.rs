@@ -331,8 +331,8 @@ impl SecurityRecordOps {
             .try_entries_where(&Scope::Deployment, &filter, page, limit)
             .await
             .map_err(|e| {
-                ExecError::of_fault(
-                    e.class(),
+                ExecError::of_store(
+                    &e,
                     ErrorCode::SpaceUnavailable,
                     format!(
                         "the deployment's security record could not be read ({e}). Nothing was \

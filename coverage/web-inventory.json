@@ -230,6 +230,7 @@
     "crates/ordo-fault/src/fail.rs",
     "crates/ordo-fault/src/lib.rs",
     "crates/ordo-fault/src/store_fault.rs",
+    "crates/ordo-fault/src/words.rs",
     "crates/ordo-fn-js/src/lib.rs",
     "crates/ordo-fn-js/src/web.rs",
     "crates/ordo-fn/src/blob.rs",

@@ -11,6 +11,11 @@ impl ordo_fault::Faulty for crate::ExecFail {
         self.pool_error()
             .map_or(ordo_fault::FaultClass::Broken, crate::PoolError::class)
     }
+
+    fn words(&self) -> ordo_fault::Words {
+        self.pool_error()
+            .map_or(ordo_fault::Words::Unmarked, crate::PoolError::words)
+    }
 }
 
 /// The executor's refusal for a database failure, read from the variant
@@ -23,6 +28,8 @@ impl ordo_fault::Faulty for crate::ExecFail {
 /// - the request's own data or bound: `arithmetic_error`,
 ///   `check_violation`, `invalid_param`, `statement_timeout`, fix it;
 /// - anything else: `internal`, with the error's words for the log.
+///
+/// Whose words the message carries goes with it ([`PoolError::words`]).
 ///
 /// These are the answers the door gave when it read the class back from
 /// the words (`ordo_host::classify`); the words are no longer read.
@@ -38,14 +45,32 @@ pub fn pool_refusal(e: &PoolError) -> ExecError {
         }
         PoolError::StatementTimeout(_) => ErrorCode::StatementTimeout,
         PoolError::InvalidInput(_) => ErrorCode::InvalidParam,
-        _ => return ExecError::internal(e.to_string()),
+        _ => return ExecError::internal(e.to_string()).with_words(e.words()),
     };
-    ExecError::new(code, e.sentence().trim())
+    ExecError::new(code, e.sentence().trim()).with_words(e.words())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's own text is marked where the pool's error becomes an
+    /// answer, whatever it says; a variant the caller acts on is not.
+    #[test]
+    fn the_databases_words_are_marked_by_the_variant() {
+        use ordo_fault::Words;
+        for e in [
+            PoolError::db("could not extend file base/16384"),
+            PoolError::LockTimeout("canceling statement due to lock timeout".into()),
+        ] {
+            assert_eq!(pool_refusal(&e).words, Words::Database, "{e}");
+            assert_eq!(crate::store_fault_in("reading", e).words(), Words::Database);
+        }
+        // An app's `check` over the text `ERROR: ` names it in the constraint.
+        let check = "violates check constraint \"logs$chk0$line<>'ERROR: '\"";
+        let got = pool_refusal(&PoolError::CheckViolation(check.into()));
+        assert_eq!((got.words, got.message.as_str()), (Words::Own, check));
+    }
 
     /// Each variant answers as the door answered when it parsed the words,
     /// so no client sees a change.

@@ -15,7 +15,7 @@
 //! (`ordo_conformance::write::WriteFail`) and the schema step
 //! (`ordo_evolution::schema_apply::SchemaFail`), which each name it.
 
-use crate::{FaultClass, Faulty, StoreFault};
+use crate::{FaultClass, Faulty, StoreFault, Words};
 
 /// Why a step did not happen: refused, in words, or the store failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +93,10 @@ impl Faulty for Fail {
     /// as broken, the default; the edge answers it by its own words or code.
     fn fault_class(&self) -> FaultClass {
         self.store_class().unwrap_or_default()
+    }
+
+    fn words(&self) -> Words {
+        self.store().map_or(Words::Unmarked, StoreFault::words)
     }
 }
 

@@ -194,6 +194,7 @@ pub fn fault(what: &str, e: &PoolError) -> ordo_api::ExecError {
         ordo_api::ErrorCode::SpaceUnavailable,
         format!("{what}: {e}"),
     )
+    .with_words(e.words())
 }
 
 /// `std.deployment.backups`.

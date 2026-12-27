@@ -2419,8 +2419,8 @@ impl SettingsOps {
             ));
         }
         let stored = read_stored(&self.control).await.map_err(|e| {
-            ExecError::of_fault(
-                e.class(),
+            ExecError::of_store(
+                &e,
                 ErrorCode::SpaceUnavailable,
                 format!(
                     "the stored settings could not be read ({e}). Nothing was read, which is not \

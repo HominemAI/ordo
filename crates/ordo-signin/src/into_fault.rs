@@ -40,7 +40,7 @@ impl IntoFault for &str {
 /// carry an identifier ([`pool_fault`] keeps a busy one's).
 impl IntoFault for ordo_exec::PoolError {
     fn fault(self) -> ordo_identity::StoreFault {
-        ordo_identity::StoreFault::of_class(self.class(), self.to_string())
+        ordo_identity::StoreFault::of_class(self.class(), self.to_string()).saying(self.words())
     }
 }
 
@@ -151,7 +151,7 @@ pub fn exec_fault(e: ordo_api::ExecError) -> ordo_identity::StoreFault {
     } else {
         ordo_identity::FaultClass::Broken
     };
-    ordo_identity::StoreFault::of_class(class, e.message)
+    ordo_identity::StoreFault::of_class(class, e.message).saying(e.words)
 }
 
 impl IntoFault for ordo_identity::AuthError {
@@ -164,7 +164,7 @@ impl IntoFault for ordo_identity::AuthError {
 impl IntoFault for ordo_api::ExecError {
     fn fault(self) -> ordo_identity::StoreFault {
         let text = self.to_string();
-        let class = exec_fault(self).class();
-        ordo_identity::StoreFault::of_class(class, text)
+        let f = exec_fault(self);
+        ordo_identity::StoreFault::of_class(f.class(), text).saying(f.words())
     }
 }

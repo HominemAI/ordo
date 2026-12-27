@@ -1,5 +1,5 @@
 // Temporary: what Firefox's own software passkey can do (removed before merge).
-import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -18,6 +18,7 @@ function withAuthenticator() {
   cpSync(from, to, { recursive: true, verbatimSymlinks: true });
   const gre = existsSync(join(to, '../Resources/defaults')) ? join(to, '../Resources') : to;
   writeFileSync(join(gre, 'defaults/pref/autoconfig.js'), [
+    '// the first line is a comment',
     'pref("general.config.filename", "mozilla.cfg");',
     'pref("general.config.obscure_value", 0);',
     'pref("general.config.sandbox_enabled", false);',
@@ -59,12 +60,14 @@ function withAuthenticator() {
   }
 })();
 `);
+  console.log('gre', gre, readdirSync(gre).join(' '), '| pref:', readdirSync(join(gre, 'defaults/pref')).join(' '));
   return join(to, 'firefox');
 }
 
 async function probe(label, executablePath) {
   console.log(`== ${label}`);
-  const browser = await firefox.launch({ firefoxUserPrefs: prefs, executablePath });
+  const mcd = join(mkdtempSync(join(tmpdir(), 'mcd-')), 'mcd');
+  const browser = await firefox.launch({ firefoxUserPrefs: prefs, executablePath, env: { ...process.env, MOZ_LOG: 'MCD:5', MOZ_LOG_FILE: mcd } });
   console.log('version', browser.version());
   const open = async () => {
     const page = await (await browser.newContext()).newPage();
@@ -105,6 +108,7 @@ async function probe(label, executablePath) {
     console.log('get with 2 passkeys', JSON.stringify(await ceremony(b, { kind: 'get' })));
   }
   await browser.close();
+  for (const f of readdirSync(dirname(mcd))) console.log('MCD log:', readFileSync(join(dirname(mcd), f), 'utf8').slice(0, 1500));
   console.log('cfg log:', existsSync(log) ? readFileSync(log, 'utf8') : 'none');
 }
 

@@ -12609,3 +12609,47 @@ to be the most common. That is ask 14 on the same task.
   - Claude's earlier statement that Playwright has no test passkey for
     Firefox was out of date. Nothing has been run yet; the spike reports
     whether the API drives Firefox's real WebAuthn.
+
+- **2026-12-26, `a-routine-run-claimed-by-a`, ask 1 (board).** Told that a
+  routine run claimed by a replica that then stops is never retried, and
+  asked whether to fix it before function triggers merge, the owner
+  answered: *"Yes. First spawn 2 fable agents to provide a solution on how
+  to design the consensus system and a third to compare them, and choose
+  between them, combine them, or provide a better means of consensus. Then
+  implement that."*
+  - Ruled: fix it; 2 independent designs, a third agent compares, chooses,
+    combines or betters them; then build.
+
+- **2026-12-26, `backend-functions-started-by-a-schedule`, asks 2 to 5
+  (board).**
+  - Ask 2, whether routine and function runs should go side by side, up to
+    a set number: *"they should all eb able to run in parallel this is able
+    to provide service to thousands of users these things can execute in
+    milliseconds at times, there should be no cap, only limits goes at the
+    datbase level which concurrency limitations are handled elsewhere,"*.
+    Ruled: runs go in parallel with no cap of the runner's own. Against the
+    recommendation, which was a set number. Claude's reading: what bounds a
+    flood is the limits that already exist (the database's, and others the
+    design must name); the run claim design carries this.
+  - Ask 3, whether to accept that an older Ordo cannot read a tenant's log
+    once it holds `function:<name>@<version>`: *"currently there is no
+    "older ordo version" if that is what we mean. If there is a standard
+    log protocol, we should design it to be forward/backwards compatible.
+    Also look at how we log and provide observability and if we are able to
+    hit OTEL standards/protocols, if not use fable to plan work to make it
+    so."* Not a yes to the question as asked. Ruled: the log's format is to
+    be designed forward and backward compatible; logging and observability
+    are to be audited against OpenTelemetry and, where they fall short, a
+    Fable agent plans the work. Claude's note: 0.5.1 runs on the test
+    instance, and a rollout may run 2 versions against one database; the
+    design checks both.
+  - Ask 4, whether `unguarded` written on the function lifts the
+    changed-rows limit: *"okayok"*. Ruled: yes.
+  - Ask 5, whether `ordo check` should warn when a change-triggered
+    function's ops write the entity it listens to: *"Agreed."* Ruled: a
+    warning, for functions and routines.
+
+- **2026-12-26, `firefox-in-every-browser-test`, asks 3 and 4 (board).**
+  Ask 3, keep Chromium on its real test passkey and use Playwright's
+  stand-in in Firefox only: *"yes"*. Ask 4, try Firefox's built-in software
+  passkey to test Firefox's own passkey code: *"yes"*.

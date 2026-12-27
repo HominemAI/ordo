@@ -54,7 +54,7 @@ use ordo_api::spec::{
 };
 use ordo_api::ErrorCode;
 use ordo_exec::{sql_lit, Pool, PoolError};
-use ordo_fault::StoreFault;
+use ordo_fault::{StoreFault, Words};
 use ordo_fn::{
     BlobError, FnBlob, FnBlobs, FnCall, FnError, FnFetch, FnHost, FnOpAnswer, FnOps, HostConfig,
     Limits, NoBlobs, NoOps, OpError, Scrub, BLOB_BYTES_ENV,
@@ -1751,7 +1751,21 @@ pub fn exec_error(e: FnError) -> ExecError {
             .find(|c| c.as_str() == code && c.executor_raisable())
             .unwrap_or(ErrorCode::FunctionError),
     };
-    ExecError::new(code, e.to_string())
+    // What the function threw or answered, and the limits it met, are the
+    // app's to read. The rest may quote a store or an op below, whose type
+    // is gone by here.
+    let words = match &e {
+        FnError::Threw { .. }
+        | FnError::BadOutput { .. }
+        | FnError::BadInput { .. }
+        | FnError::Timeout { .. }
+        | FnError::OutOfMemory { .. }
+        | FnError::Busy { .. } => Words::Own,
+        FnError::Fetch { .. } | FnError::Blob(_) | FnError::Op(_) | FnError::Engine { .. } => {
+            Words::Unmarked
+        }
+    };
+    ExecError::new(code, e.to_string()).with_words(words)
 }
 
 /// One `$fnruns` row. Never the input, the answer or a body.

@@ -58,7 +58,6 @@
 //! something.
 
 use ordo_commandlog::{ChainHash, SpaceId, StoredRow, TamperAt, TamperKind, Timestamp, Unread};
-use ordo_fault::StoreFault;
 use ordo_secevent::chain::{
     encode_entry, hash_entry, read_entry, verify_stored_stream_from, ChainedEntry, StoredEntry,
 };
@@ -101,7 +100,7 @@ fn bytea_lit(bytes: &[u8]) -> String {
 }
 
 fn store_err(e: PoolError) -> StreamError {
-    StreamError::Store(StoreFault::caused_by(e.class(), e.to_string(), e))
+    StreamError::Store(e.into_fault())
 }
 
 /// The security stream's statements on a transaction: appending an entry

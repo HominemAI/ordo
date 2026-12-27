@@ -16,7 +16,7 @@
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use ordo_fault::FaultClass;
+use ordo_fault::{FaultClass, Words};
 use serde_json::{Map, Value};
 
 use crate::spec::{ExecError, OpSpec};
@@ -1294,6 +1294,8 @@ pub struct ApiError {
     /// ends with a [`VERSION_CHANGED_EVENT`] frame rather than `error`.
     /// Set only by [`ApiError::version_changed`].
     pub version_moved: bool,
+    /// Whose words `message` carries ([`caller_safe`]).
+    pub words: Words,
 }
 
 impl ApiError {
@@ -1307,6 +1309,7 @@ impl ApiError {
             status: None,
             retry_after: None,
             version_moved: false,
+            words: Words::Unmarked,
         }
     }
 
@@ -1320,6 +1323,7 @@ impl ApiError {
             status: None,
             retry_after: None,
             version_moved: false,
+            words: Words::Unmarked,
         }
     }
 
@@ -1371,6 +1375,7 @@ impl ApiError {
             status: None,
             retry_after: None,
             version_moved: false,
+            words: Words::Unmarked,
         }
     }
 
@@ -1392,7 +1397,14 @@ impl ApiError {
         let mut e = ApiError::for_op(code, op, err.message);
         e.status = paused_status(code, err.status);
         e.retry_after = err.retry_after;
+        e.words = err.words;
         e
+    }
+
+    /// The same refusal, saying whose words its message carries.
+    pub fn with_words(mut self, words: Words) -> Self {
+        self.words = words;
+        self
     }
 
     /// A typed fault from a tier below, by its [`FaultClass`]: a busy or
@@ -1465,7 +1477,7 @@ impl ApiError {
         inner.insert("code".into(), Value::String(self.code.as_str().into()));
         inner.insert(
             "message".into(),
-            Value::String(caller_safe(&self.message).into_owned()),
+            Value::String(caller_safe(&self.message, self.words).into_owned()),
         );
         if let Some(op) = &self.op {
             inner.insert("op".into(), Value::String(op.clone()));
@@ -1485,29 +1497,38 @@ pub const DATABASE_WORDS_HIDDEN: &str = "the database could not answer this requ
      words stay in the deployment's log; send the request again, and if it fails the same \
      way, tell the deployment owner";
 
-/// Does `message` carry the database's own words: the pool's `db:` prefix,
-/// or a server severity (`ERROR:`, `FATAL:`)?
-pub fn carries_database_words(message: &str) -> bool {
+/// Does `message` read like the database's own words: the pool's `db:`
+/// prefix, or a server severity (`ERROR:`, `FATAL:`)? Only a guess, and
+/// only for a message nobody marked ([`caller_safe`]).
+fn reads_like_the_database(message: &str) -> bool {
     message.starts_with("db:")
         || message.contains(" db: ")
         || message.contains("ERROR: ")
         || message.contains("FATAL: ")
 }
 
-/// The one place at the edge where a message becomes a body: a message
-/// that carries the database's own words is logged and replaced
+/// The one place at the edge where a message becomes a body: the
+/// database's own words are logged and replaced
 /// ([`DATABASE_WORDS_HIDDEN`]). Every envelope ([`ApiError`],
-/// [`EdgeError`]) goes through it, so no `db:` text reaches a caller
-/// whichever layer let it through.
-pub fn caller_safe(message: &str) -> std::borrow::Cow<'_, str> {
-    if carries_database_words(message) {
-        eprintln!(
-            "ordo: an error answer carried the database's words; the caller got less: {message}"
-        );
-        std::borrow::Cow::Borrowed(DATABASE_WORDS_HIDDEN)
-    } else {
-        std::borrow::Cow::Borrowed(message)
+/// [`EdgeError`]) goes through it.
+///
+/// `words` decides, said by the tier that met the failure. The text is
+/// read only for an unmarked message, whose type was lost on the way, and
+/// that logs a line of its own (`unmarked`): the path it names is one to
+/// mark where the failure is caught.
+pub fn caller_safe(message: &str, words: Words) -> std::borrow::Cow<'_, str> {
+    match words {
+        Words::Own => return std::borrow::Cow::Borrowed(message),
+        Words::Database => {
+            eprintln!("ordo: a database error reached an answer; the caller got less: {message}")
+        }
+        Words::Unmarked if reads_like_the_database(message) => eprintln!(
+            "ordo: an unmarked error answer reads like the database's words; the caller got \
+             less: {message}"
+        ),
+        Words::Unmarked => return std::borrow::Cow::Borrowed(message),
     }
+    std::borrow::Cow::Borrowed(DATABASE_WORDS_HIDDEN)
 }
 
 /// The status the app developer set for a paused tenant, when it is one the
@@ -1565,12 +1586,26 @@ impl ExecError {
             ExecError::new(otherwise, message)
         }
     }
+
+    /// [`ExecError::of_fault`] for the failure itself, when `message`
+    /// repeats its words: whose they are goes with them to the edge.
+    pub fn of_store(
+        e: &impl ordo_fault::Faulty,
+        otherwise: ErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
+        let class = e.fault_class();
+        if class.is_busy() {
+            return ExecError::server_busy();
+        }
+        ExecError::of_fault(class, otherwise, message).with_words(e.words())
+    }
 }
 
 /// A store that did not answer an op: `server_busy` when it was busy,
 /// `space_unavailable` with its sentence otherwise.
 pub fn op_store_unavailable(e: impl ordo_fault::Faulty) -> ExecError {
-    ExecError::of_fault(e.fault_class(), ErrorCode::SpaceUnavailable, e.to_string())
+    ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string())
 }
 
 /// The words of the HTTP surfaces outside the op door: sign-in, accounts,
@@ -1821,7 +1856,7 @@ impl EdgeError {
         inner.insert("code".into(), Value::String(self.code.as_str().into()));
         inner.insert(
             "message".into(),
-            Value::String(caller_safe(&self.message).into_owned()),
+            Value::String(caller_safe(&self.message, Words::Unmarked).into_owned()),
         );
         for (k, v) in &self.fields {
             inner.insert(k.clone(), v.clone());
@@ -1891,6 +1926,46 @@ mod tests {
         }
         let fine = ApiError::new(ErrorCode::InvalidParam, "the pattern is not valid").envelope();
         assert_eq!(fine["error"]["message"], "the pattern is not valid");
+    }
+
+    /// The mark decides, and the text is read only without one: the
+    /// database's words are hidden however they are worded, and the app's
+    /// own are shown whatever they say.
+    #[test]
+    fn whose_words_a_message_carries_decides_whether_it_is_shown() {
+        let answer = |message: &str, words| {
+            let exec = ExecError::new(ErrorCode::SpaceUnavailable, message).with_words(words);
+            let e = ApiError::from_exec(&spec(), exec);
+            e.envelope()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let odd = "the registry could not be read (db: relation \"$tenant\" does not exist)";
+        assert!(!reads_like_the_database(odd), "the text check misses it");
+        assert_eq!(answer(odd, Words::Database), DATABASE_WORDS_HIDDEN);
+        let own = "the import stopped: ERROR: row 3 has no city";
+        assert_eq!(answer(own, Words::Own), own);
+        assert_eq!(answer(own, Words::Unmarked), DATABASE_WORDS_HIDDEN);
+    }
+
+    /// A store's fault keeps whose words it carries on the way to an op's
+    /// answer, and a full database is still `server_busy` in Ordo's words.
+    #[test]
+    fn a_store_fault_carries_whose_words_it_has() {
+        let fault = |class| {
+            ordo_fault::StoreFault::of_class(class, "relation gone")
+                .saying(Words::Database)
+                .within("the members")
+        };
+        let e = op_store_unavailable(fault(FaultClass::Broken));
+        assert_eq!(e.words, Words::Database);
+        assert_eq!(
+            ExecError::from(fault(FaultClass::Broken)).words,
+            Words::Database
+        );
+        let e = op_store_unavailable(fault(FaultClass::Busy));
+        assert_eq!(e, ExecError::server_busy());
     }
 
     /// `as_str` is exhaustive by construction — the compiler will not let a

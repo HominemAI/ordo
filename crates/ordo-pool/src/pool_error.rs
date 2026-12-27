@@ -17,6 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use ordo_fault::FaultClass;
+use ordo_fault::Words;
 
 use crate::{dial_gate, WRITE_RETRIES_ENV};
 
@@ -454,8 +455,32 @@ impl PoolError {
     /// (an identifier), build the fault by hand and keep the cause only
     /// when it names none.
     pub fn into_fault(self) -> ordo_fault::StoreFault {
-        let text = self.to_string();
-        ordo_fault::StoreFault::caused_by(self.class(), text, self)
+        let (text, words) = (self.to_string(), self.words());
+        ordo_fault::StoreFault::caused_by(self.class(), text, self).saying(words)
+    }
+
+    /// Whose words this error reads as. The variants a caller acts on say
+    /// what to fix or to send again; a lock wait the server ended and
+    /// everything unclassed is its own text, which names tables and
+    /// constraints.
+    pub fn words(&self) -> Words {
+        match self {
+            PoolError::Saturated
+            | PoolError::SpaceSaturated
+            | PoolError::Arithmetic(_)
+            | PoolError::CheckViolation(_)
+            | PoolError::Serialization(_)
+            | PoolError::StatementTimeout(_)
+            | PoolError::InvalidInput(_)
+            | PoolError::RetryExhausted { .. }
+            | PoolError::DialWaitExceeded(_)
+            | PoolError::PinMoved { .. }
+            | PoolError::NewerForm(_) => Words::Own,
+            // A wait Ordo bounded itself (a write's turn, an erase) has no
+            // driver error under it, and says what it waited for.
+            PoolError::LockTimeout(d) if d.cause().is_none() => Words::Own,
+            PoolError::LockTimeout(_) | PoolError::Db(_) => Words::Database,
+        }
     }
 
     /// The detail the variant carries, if it carries one.
@@ -481,6 +506,10 @@ impl PoolError {
 impl ordo_fault::Faulty for PoolError {
     fn fault_class(&self) -> FaultClass {
         self.class()
+    }
+
+    fn words(&self) -> Words {
+        PoolError::words(self)
     }
 }
 

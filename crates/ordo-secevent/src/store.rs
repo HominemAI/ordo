@@ -100,7 +100,7 @@ use ordo_commandlog::{
     ChainHash, CheckpointVerifier, Ed25519Signer, Signer, SignerError, TamperAt, TamperKind,
     Timestamp,
 };
-use ordo_fault::{FaultClass, StoreFault};
+use ordo_fault::{FaultClass, Faulty, StoreFault, Words};
 
 use crate::chain::{hash_entry, verify_stream_from, ChainedEntry};
 use crate::event::{Scope, StreamEntry};
@@ -235,6 +235,19 @@ impl StreamError {
     /// Was the store busy rather than broken?
     pub fn is_busy(&self) -> bool {
         self.class().is_busy()
+    }
+}
+
+impl Faulty for StreamError {
+    fn fault_class(&self) -> FaultClass {
+        self.class()
+    }
+
+    fn words(&self) -> Words {
+        match self {
+            StreamError::Store(f) => f.words(),
+            _ => Words::Own,
+        }
     }
 }
 

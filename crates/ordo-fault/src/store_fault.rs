@@ -12,7 +12,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::FaultClass;
+use crate::{FaultClass, Words};
 
 /// A store failure: a sentence for the owner's log, its [`FaultClass`], and
 /// the client error underneath when it is safe to keep (a statement can
@@ -22,6 +22,7 @@ pub struct StoreFault {
     reason: String,
     class: FaultClass,
     source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    words: Words,
 }
 
 impl StoreFault {
@@ -31,6 +32,7 @@ impl StoreFault {
             reason: reason.into(),
             class: FaultClass::Broken,
             source: None,
+            words: Words::Unmarked,
         }
     }
 
@@ -44,6 +46,7 @@ impl StoreFault {
             reason: reason.into(),
             class,
             source: Some(Arc::new(source)),
+            words: Words::Unmarked,
         }
     }
 
@@ -53,6 +56,7 @@ impl StoreFault {
             reason: reason.into(),
             class,
             source: None,
+            words: Words::Unmarked,
         }
     }
 
@@ -66,6 +70,16 @@ impl StoreFault {
 
     pub fn reason(&self) -> &str {
         &self.reason
+    }
+
+    /// The same fault, saying whose words its reason carries. Whoever puts
+    /// a client's error text in the reason says so here.
+    pub fn saying(self, words: Words) -> StoreFault {
+        StoreFault { words, ..self }
+    }
+
+    pub fn words(&self) -> Words {
+        self.words
     }
 
     /// The same fault with `context` leading its words (`` `members`: … ``).

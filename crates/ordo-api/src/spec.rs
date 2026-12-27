@@ -708,6 +708,9 @@ pub struct ExecError {
     /// that named its own wait (a granter's busy answer). `None` leaves the
     /// class's own wait.
     pub retry_after: Option<u64>,
+    /// Whose words `message` carries, said where the failure was caught.
+    /// The edge reads it ([`crate::error::caller_safe`]).
+    pub words: ordo_fault::Words,
 }
 
 impl ExecError {
@@ -717,7 +720,14 @@ impl ExecError {
             message: message.into(),
             status: None,
             retry_after: None,
+            words: ordo_fault::Words::Unmarked,
         }
+    }
+
+    /// The same refusal, saying whose words its message carries.
+    pub fn with_words(mut self, words: ordo_fault::Words) -> Self {
+        self.words = words;
+        self
     }
 
     /// The wait the service that refused asked for, in seconds.
@@ -761,6 +771,7 @@ impl From<ordo_identity::StoreFault> for ExecError {
             ExecError::server_busy()
         } else {
             ExecError::new(crate::error::ErrorCode::SpaceUnavailable, f.reason())
+                .with_words(f.words())
         }
     }
 }

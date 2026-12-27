@@ -360,11 +360,12 @@ fn refused(msg: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, msg)
 }
 
-fn unavailable(e: impl std::fmt::Display) -> ExecError {
+fn unavailable(e: ordo_exec::PoolError) -> ExecError {
     ExecError::new(
         ErrorCode::SpaceUnavailable,
         format!("the tenant registry could not be read or written ({e})"),
     )
+    .with_words(e.words())
 }
 
 fn text<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
@@ -604,6 +605,18 @@ pub fn list_state(row: &mut serde_json::Value, tenant: Option<&tenants::Tenant>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sentence quotes the database in brackets, where no text check
+    /// looked for it.
+    #[test]
+    fn an_unread_registry_keeps_the_databases_words_from_the_caller() {
+        let e = unavailable(ordo_exec::PoolError::db("relation \"$tenant\" is gone"));
+        let e = ordo_api::ApiError::new(e.code, e.message).with_words(e.words);
+        assert_eq!(
+            e.envelope()["error"]["message"],
+            ordo_api::error::DATABASE_WORDS_HIDDEN
+        );
+    }
 
     #[test]
     fn by_default_no_tenant_role_may_pause_or_resume() {

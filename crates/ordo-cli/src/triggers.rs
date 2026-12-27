@@ -182,7 +182,7 @@ pub async fn run(flags: Flags) -> Outcome {
 }
 
 /// `ordo triggers show`: did this run commit? Exit 0 when it did, 1 when it
-/// did not, 4 when that cannot be told, so a script can ask.
+/// did not, 5 when that cannot be told, so a script can ask.
 async fn show(flags: Flags) -> Outcome {
     use ordo_exec::triggers::{run_correlation, run_standing, RunStanding};
     if let Err(e) = flags.only(&["--space", "--run", "--db", "--control-db"]) {

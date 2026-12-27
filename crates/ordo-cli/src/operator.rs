@@ -38,7 +38,7 @@
 //! | 1 | the operation failed or was refused — unknown group, `access_guard`, `cas_miss`, no database |
 //! | 2 | usage: a missing or unknown flag |
 //! | 3 | **verification failed** — the chain is broken, or could not be read |
-//! | 4 | the question could not be answered (`ordo triggers show`): no database, or the record cannot say |
+//! | 5 | the question could not be answered (`ordo triggers show`): no database, or the record cannot say |
 //!
 //! 3 is separate from 1 on purpose. "The chain at index 41 does not
 //! recompute" and "I could not reach the database" must page different
@@ -81,7 +81,7 @@ impl Outcome {
     /// The command was asked a question and cannot answer it. Not 1, which
     /// a script would read as the answer "no".
     pub(crate) fn cannot_tell(report: String) -> Outcome {
-        Outcome { report, code: 4 }
+        Outcome { report, code: 5 }
     }
     fn tampered(report: String) -> Outcome {
         Outcome { report, code: 3 }

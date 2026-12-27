@@ -519,7 +519,7 @@ fn show_finds_the_space_s_own_database_and_refuses_another() {
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(out.report.contains("COMMITTED"), "{}", out.report);
     let out = ask(&["--db", control]);
-    assert_eq!(out.code, 4, "{}", out.report);
+    assert_eq!(out.code, 5, "{}", out.report);
     assert!(
         out.report.contains(own) && out.report.contains("--db"),
         "{}",
@@ -535,7 +535,7 @@ fn show_finds_the_space_s_own_database_and_refuses_another() {
 #[test]
 fn show_with_the_database_down_cannot_tell() {
     let out = show("ordo_triggers_show_no_such_database", "clock-1:tally@v1");
-    assert_eq!(out.code, 4, "{}", out.report);
+    assert_eq!(out.code, 5, "{}", out.report);
     assert!(out.report.contains("CANNOT TELL"), "{}", out.report);
     // It answers the connection and not the read.
     let db = "ordo_triggers_show_unreadable";
@@ -549,7 +549,7 @@ fn show_with_the_database_down_cannot_tell() {
         &pool,
         "ALTER TABLE \"$deadletters\" RENAME COLUMN \"gone\" TO \"reason\"",
     );
-    assert_eq!(out.code, 4, "{}", out.report);
+    assert_eq!(out.code, 5, "{}", out.report);
 }
 
 /// Entries that were pruned, and keys 2 runs may share, leave no answer.
@@ -558,11 +558,11 @@ fn show_cannot_tell_where_the_record_cannot_say() {
     let db = "ordo_triggers_show_pruned";
     let pool = seed_runs(db);
     let out = show(db, "b-tally:market.orders.created-100:tally@v1");
-    assert_eq!(out.code, 4, "{}", out.report);
+    assert_eq!(out.code, 5, "{}", out.report);
     assert!(out.report.contains("2 runs"), "{}", out.report);
     sql(&pool, "DELETE FROM \"$commandlog\" WHERE \"idx\" = 0");
     let out = show(db, "clock-9:tally@v1");
-    assert_eq!(out.code, 4, "{}", out.report);
+    assert_eq!(out.code, 5, "{}", out.report);
     assert!(out.report.contains("pruned"), "{}", out.report);
     assert_eq!(show(db, "clock-1:tally@v1").code, 0);
 }

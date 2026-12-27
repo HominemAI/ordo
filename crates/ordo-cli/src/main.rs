@@ -477,7 +477,7 @@ fn usage() -> ! {
          did this routine run commit? Read from the space's command log, with\n      \
          the entry's index, time and actor, and its revert if it had one.\n      \
          Exit 0 when it committed, 1 when it is queued, dead-lettered or not\n      \
-         found, 4 when that cannot be told. The space's database is found\n      \
+         found, 5 when that cannot be told. The space's database is found\n      \
          through the deployment's own (--control-db); --db names it by hand.\n  \
          ordo restore   --direct --record --space <spc> --as <who>\n                  \
          (--source pitr --at <secs> | --source bundle --digest <hex>)\n                  \
@@ -571,7 +571,7 @@ fn usage() -> ! {
          database: the property that makes crypto-erasure real is the\n\
          property that makes losing key material unrecoverable.\n\
          \n\
-         exit codes: 0 ok · 1 failed or refused · 2 usage · 3 verification failed · 4 cannot tell\n"
+         exit codes: 0 ok · 1 failed or refused · 2 usage · 3 verification failed · 5 cannot tell\n"
     );
     exit(2);
 }

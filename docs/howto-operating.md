@@ -1439,9 +1439,9 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 | `QUEUED` | It is waiting or running, and has not committed | 1 |
 | `DEAD-LETTERED` | It gave up, with the time and the reason | 1 |
 | `NOT FOUND` | No entry carries this run, and it is not waiting | 1 |
-| `CANNOT TELL` | A database did not answer, the log was pruned, or the key may name 2 runs | 4 |
+| `CANNOT TELL` | A database did not answer, the log was pruned, or the key may name 2 runs | 5 |
 
-- **A script that runs work again must do so on 1 only, never on 4.**
+- **A script that runs work again must do so on 1 only, never on 5.**
 - Read `NOT FOUND` before you act on it: a run that changed nothing reads the same.
 
 - The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.

@@ -53,6 +53,7 @@ impl ProgramGate {
             "no program has been applied to this deployment yet, so there is nothing to \
              read. The deployment owner applies one with `ordo apply <dir> --host <h>` \
              (docs/first-deployment.md)",
-        ))
+        )
+        .with_words(ordo_fault::Words::Own))
     }
 }

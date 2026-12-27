@@ -32,7 +32,7 @@ import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, bump, ensureServing, nextVersion, servingVersion, signedIn, stack } from '../support.js';
+import { addNote, applyProgram, bump, ensureServing, nextVersion, servingVersion, signedIn, stack, OFF_THE_GRANT } from '../support.js';
 import { holds, openV2 } from '../evolve/moves.js';
 
 test.describe.configure({ mode: 'serial' });
@@ -47,7 +47,7 @@ function splitStarsAcl(version: string, ladder: string, sealed: boolean): string
   const v3 = readFileSync(join(stack().programV3, 'notes.ordo'), 'utf8');
   const swaps: [string, string][] = [
     ['domain notes @ 0.3.0', `domain notes @ ${version}`],
-    ['reader note_viewer reads notes, notesAccess', 'reader note_viewer reads notesAccess'],
+    ...OFF_THE_GRANT,
     ['  starred: bool = false\n', ''],
     [
       'entity attachments {',

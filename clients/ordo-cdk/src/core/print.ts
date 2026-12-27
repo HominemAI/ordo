@@ -43,6 +43,7 @@ import type {
   ExternalNode,
   ExprNode,
   FieldNode,
+  FunctionNode,
   GuardAtomNode,
   GuardClauseNode,
   GuardExprNode,
@@ -55,6 +56,7 @@ import type {
   ReleaseCondNode,
   ReleaseNode,
   ScalarType,
+  SecretNode,
   SourceNode,
   StepNode,
   WriteStmtNode,
@@ -189,7 +191,8 @@ export function printCond(c: CondNode): string {
  * A declared type as source spells it: `duration(ms)` with its unit,
  * `money(2)` with its places, the bare word otherwise.
  */
-function printType(ty: ScalarType): string {
+function printType(ty: ScalarType, textMax?: number): string {
+  if (textMax !== undefined) return `${ty.name}(${textMax})`;
   if (ty.unit) return `${ty.name}(${ty.unit})`;
   if (ty.places !== undefined) return `${ty.name}(${ty.places})`;
   return ty.name;
@@ -202,7 +205,7 @@ function printField(f: FieldNode): string {
     if (f.kind.owned) s += ' owned';
     if (f.kind.tree) s += ' tree';
   } else {
-    s = `${f.name}: ${printType(f.kind.ty)}${f.optional ? '?' : ''}`;
+    s = `${f.name}: ${printType(f.kind.ty, f.textMax)}${f.optional ? '?' : ''}`;
   }
   if (f.unique) s += ' unique';
   if (f.sealed) s += ' sealed';
@@ -455,7 +458,7 @@ function printParams(params: readonly ParamNode[]): string {
   if (params.length === 0) return '';
   const list = params
     .map((p) => {
-      let s = `$${p.name}: ${printType(p.ty)}`;
+      let s = `$${p.name}: ${printType(p.ty, p.textMax)}`;
       if (p.max) s += ` <= ${printExpr(p.max)}`;
       if (p.default) s += ` = ${printExpr(p.default)}`;
       return s;
@@ -614,6 +617,45 @@ function printAuth(a: AuthNode): string {
   return ['auth {', ...lines.map((l) => `  ${l}`), '}'].join('\n');
 }
 
+/**
+ * A host, or a `*.` wildcard over one, bare when every label is a word the
+ * lexer reads (`BARE_HOST`), in quotes otherwise: `"api-v2.example.com"`.
+ * Both read back to the same lowercased host.
+ */
+function printHost(h: string): string {
+  if (h === '*') return h;
+  const name = h.startsWith('*.') ? h.slice(2) : h;
+  return BARE_HOST.test(name) ? h : strLit(h);
+}
+
+/** `secret llmKey for api.anthropic.com, *.example.com`, or `secret hookKey`. */
+function printSecret(s: SecretNode): string {
+  if (s.hosts.length === 0) return `secret ${s.name}`;
+  return `secret ${s.name} for ${s.hosts.map(printHost).join(', ')}`;
+}
+
+/**
+ * `function name in d { … }`, one clause per line in the order of the
+ * parser's clause list. The AST keeps each clause apart, so the order is
+ * this printer's.
+ */
+function printFunction(f: FunctionNode): string {
+  const lines: string[] = [`call${printParams(f.params) || '()'} -> json`, `code ${strLit(f.code)}`];
+  if (f.egress.length > 0) lines.push(`egress ${f.egress.map(printHost).join(', ')}`);
+  if (f.secrets.length > 0) lines.push(`secrets ${f.secrets.join(', ')}`);
+  if (f.uses.length > 0) lines.push(`uses ${f.uses.join(', ')}`);
+  const l = f.limits;
+  const limits = [
+    l.wall === null ? null : `wall ${l.wall}`,
+    l.cpu === null ? null : `cpu ${l.cpu}`,
+    l.memory === null ? null : `memory ${l.memory}`,
+  ].filter((x) => x !== null);
+  if (limits.length > 0) lines.push(`limit ${limits.join(', ')}`);
+  if (f.nopause) lines.push('nopause');
+  const head = `function ${f.name}${f.domain === null ? '' : ` in ${f.domain}`} {`;
+  return [head, ...lines.map((x) => `  ${x}`), '}'].join('\n');
+}
+
 /** One declaration, printed. */
 export function printDeclaration(d: Declaration): string {
   switch (d.kind) {
@@ -641,5 +683,9 @@ export function printDeclaration(d: Declaration): string {
       return printRelease(d);
     case 'auth':
       return printAuth(d);
+    case 'secret':
+      return printSecret(d);
+    case 'function':
+      return printFunction(d);
   }
 }

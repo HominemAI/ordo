@@ -345,6 +345,16 @@
     "crates/ordo-host/src/tightened.rs": [
       "runtime"
     ],
+    "crates/ordo-host/src/trigger_runs.rs": [
+      "notes_app",
+      "peer_routine_calls",
+      "routines",
+      "run_claims",
+      "runtime",
+      "supervisor",
+      "usage",
+      "versions_background"
+    ],
     "crates/ordo-host/src/worker.rs": "all",
     "crates/ordo-host/src/workers.rs": "all",
     "crates/ordo-host/src/signin_ops/console_key_ops.rs": "all",

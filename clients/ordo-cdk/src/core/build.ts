@@ -76,9 +76,27 @@ export class TypeSpec {
   prevNames: string[] | null = null;
   defaultValue: ExprNode | null = null;
   maxValue: ExprNode | null = null;
+  /** `text(64)`: the length bound in characters, from `t.text(64)`. */
+  readonly textMax: number | null;
 
-  constructor(kind: FieldKindNode) {
+  /**
+   * `textMax` is the bound `t.text(n)` passes. The parser takes a positive
+   * integer literal that fits a u32 (`scalar_ty`), and only on `text`.
+   */
+  constructor(kind: FieldKindNode, textMax?: number) {
     this.kind = kind;
+    if (textMax !== undefined) {
+      if (kind.k !== 'scalar' || kind.ty.name !== 'text') {
+        throw new Error('only `text(<n>)` declares a length bound');
+      }
+      if (!Number.isInteger(textMax) || textMax <= 0 || textMax > 4294967295) {
+        throw new Error(
+          '`text(<n>)` bounds the length in characters, so `<n>` is a positive integer ' +
+            `literal, found \`${String(textMax)}\``,
+        );
+      }
+    }
+    this.textMax = textMax ?? null;
   }
 
   /** `?` — the field admits null, or the parameter is not required. */
@@ -314,6 +332,7 @@ function fieldNode(name: string, s: TypeSpec): FieldNode {
     name,
     kind: s.kind,
     optional: s.optionalFlag,
+    ...(s.textMax !== null ? { textMax: s.textMax } : {}),
     default: s.defaultValue,
     unique: s.uniqueFlag,
     sealed: s.sealedFlag,
@@ -327,7 +346,15 @@ function fieldNode(name: string, s: TypeSpec): FieldNode {
   };
 }
 
-export function paramNode(name: string, s: TypeSpec): ParamNode {
+/**
+ * One parameter, for an op or a routine. A backend function's `call` takes
+ * a `blob` too, so it passes `{ blob: true }`; nothing else does.
+ */
+export function paramNode(
+  name: string,
+  s: TypeSpec,
+  allow: { readonly blob?: boolean } = {},
+): ParamNode {
   if (s.kind.k !== 'scalar') {
     throw new Error(`\`$${name}\`: a parameter takes a scalar type, never a ref`);
   }
@@ -349,13 +376,19 @@ export function paramNode(name: string, s: TypeSpec): ParamNode {
   // builder that emitted one would emit a program that does not deploy.
   // Refusing here means the author is told at the line they wrote rather
   // than by a registration gate reading generated source.
-  if (ty.name === 'blob') {
+  if (ty.name === 'blob' && allow.blob !== true) {
     throw new Error(
       `\`$${name}\`: bytes are not a JSON wire value, so \`blob\` is not a parameter ` +
         'type — upload through the blob door, which mints the handle',
     );
   }
-  return { name, ty, max: s.maxValue, default: s.defaultValue };
+  return {
+    name,
+    ty,
+    max: s.maxValue,
+    ...(s.textMax !== null ? { textMax: s.textMax } : {}),
+    default: s.defaultValue,
+  };
 }
 
 // ── sources ──────────────────────────────────────────────────────────────

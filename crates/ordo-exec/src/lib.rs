@@ -530,6 +530,24 @@ pub struct BlockingTx {
     /// every peer read a guard makes as the calling space
     /// ([`peer_reads::Fetch::from_space`]). Never from the request.
     calling_space: String,
+    /// Set when the write this runs for was dropped ([`StopOnDrop`]): the
+    /// next statement is refused, so the thread ends and its transaction
+    /// rolls back.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Held by the async side of a write while its body runs on a blocking
+/// thread. Dropping the write (a caller that left, a routine run whose claim
+/// was lost) cannot stop that thread. It could never commit, since the commit
+/// is the async side's, but it would keep its row locks and its connection to
+/// the end of the body. This stops it at its next statement. The statement
+/// it is in still ends by itself, or at the statement timeout.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl ordo_conformance::write::WriteDb for BlockingTx {
@@ -633,6 +651,9 @@ impl BlockingTx {
         &self,
         sql: &str,
     ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
+        if self.dropped.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("the write was dropped before it ended".to_string().into());
+        }
         self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
             if e.is_retryable() {
                 self.conflict
@@ -1151,6 +1172,8 @@ impl Executor {
             .with_mirrors(&mirrors)
             .with_splits(&splits)
             .with_picks(&picks);
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = StopOnDrop(dropped.clone());
         let (result, tx, mut scratch, mut capture) = tokio::task::spawn_blocking(move || {
             let db = BlockingTx {
                 tx,
@@ -1160,6 +1183,7 @@ impl Executor {
                 row_capture: std::sync::Mutex::new(capture),
                 peers: peers.map(|p| (p, peer_pool)),
                 calling_space,
+                dropped,
             };
             let out = work(&db, &mut scratch);
             let capture = db.row_capture.into_inner().expect("seal capture");
@@ -1167,6 +1191,7 @@ impl Executor {
         })
         .await
         .map_err(|e| ExecFail::Compile(format!("write task: {e}")))?;
+        drop(stop);
         // A refusal that was really a serialization failure is re-typed
         // here, before it reaches the caller as a compile-shaped message.
         // Recovering the class at this seam rather than at the door is the

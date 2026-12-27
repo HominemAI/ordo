@@ -32,8 +32,12 @@
   "at": "2026-10-31T20:19:56+00:00"
  },
  "a-routine-run-claimed-by-a:1": {
+  "mark": "questions",
+  "at": "2026-12-27T04:09:15+00:00"
+ },
+ "a-routine-run-claimed-by-a:2": {
   "mark": "done",
-  "at": "2026-12-27T01:16:07+00:00"
+  "at": "2026-12-27T03:51:34+00:00"
  },
  "a-runtime-test-connects-before-the:1": {
   "mark": "done",
@@ -526,6 +530,18 @@
  "closing-a-whole-share-window-no:1": {
   "mark": "done",
   "at": "2026-10-22T02:39:41+00:00"
+ },
+ "command-log-compatibility:1": {
+  "mark": "questions",
+  "at": "2026-12-27T03:55:11+00:00"
+ },
+ "command-log-compatibility:2": {
+  "mark": "done",
+  "at": "2026-12-27T03:55:03+00:00"
+ },
+ "command-log-compatibility:3": {
+  "mark": "done",
+  "at": "2026-12-27T03:55:09+00:00"
  },
  "computed-rhs:1": {
   "mark": "done",
@@ -1351,6 +1367,10 @@
   "mark": "done",
   "at": "2026-12-27T01:20:52+00:00"
  },
+ "firefox-in-every-browser-test:5": {
+  "mark": "done",
+  "at": "2026-12-27T04:28:27+00:00"
+ },
  "forward-gaps:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
@@ -1786,6 +1806,22 @@
  "op-role-limit:5": {
   "mark": "done",
   "at": "2026-10-10T23:26:13+00:00"
+ },
+ "opentelemetry-logging-and-observability:1": {
+  "mark": "questions",
+  "at": "2026-12-27T03:56:58+00:00"
+ },
+ "opentelemetry-logging-and-observability:2": {
+  "mark": "done",
+  "at": "2026-12-27T03:58:26+00:00"
+ },
+ "opentelemetry-logging-and-observability:3": {
+  "mark": "done",
+  "at": "2026-12-27T03:58:23+00:00"
+ },
+ "opentelemetry-logging-and-observability:4": {
+  "mark": "questions",
+  "at": "2026-12-27T03:59:10+00:00"
  },
  "opslog-growth:1": {
   "mark": "done",
@@ -2382,6 +2418,18 @@
  "rule-9-the-database-error-loses:4": {
   "mark": "done",
   "at": "2026-12-25T05:06:42+00:00"
+ },
+ "runs-proof-that-a-run-was:1": {
+  "mark": "done",
+  "at": "2026-12-27T04:29:03+00:00"
+ },
+ "runs-proof-that-a-run-was:2": {
+  "mark": "done",
+  "at": "2026-12-27T04:35:58+00:00"
+ },
+ "runs-proof-that-a-run-was:3": {
+  "mark": "done",
+  "at": "2026-12-27T04:30:03+00:00"
  },
  "runtime:1": {
   "mark": "done",

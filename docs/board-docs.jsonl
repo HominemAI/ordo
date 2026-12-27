@@ -71,6 +71,7 @@
 {"file": "plan-replica-feed.md", "kind": "plan", "what": "The replica's feed: the design pass for C4."}
 {"file": "plan-row-bound-seals.md", "kind": "plan", "what": "Binding a sealed value to the row it belongs to (security review 6, S6-003)."}
 {"file": "plan-run-claims.md", "kind": "plan", "what": "Design, 2026-12-26: how replicas claim, renew and recover routine and function runs (a lease on the row), and how runs go in parallel with no cap of the runner's own. Chosen from 2 independent designs. 8 pull requests."}
+{"file": "plan-run-proof.md", "kind": "plan", "what": "Research and options, 2026-12-26: standard designs for proving a routine or function run was done, and 3 options for Ordo, smallest first (the run key in the command log)."}
 {"file": "plan-runtime.md", "kind": "plan", "what": "The server binary, key custody and the worker supervisor."}
 {"file": "plan-schema-evolution.md", "kind": "plan", "what": "Changing a deployed schema."}
 {"file": "plan-sdk-device.md", "kind": "plan", "what": "Plan for the SDK's ready-made device, dropping unused syncs and one stream per tab (notes v2)"}

@@ -57,6 +57,11 @@ const SECRET: &[u8] = b"console-people-test-secret";
 // ════════════════════════════ the deployment ═════════════════════════════
 
 struct Door {
+    /// What the deployment's history names as the program in force:
+    /// `Some(None)` for none applied. Unset, the history says nothing.
+    active: Mutex<Option<Option<&'static str>>>,
+    /// The app answers a busy store's refusal while this is set.
+    busy: Mutex<bool>,
     keys: ConsoleKeyOps,
     tenants: Tenants,
     people: People,
@@ -128,10 +133,25 @@ async fn op(
         .unwrap_or_default()
         .to_string();
     let space = header("x-ordo-space");
+    // Any caller of the deployment may read its history.
+    if name == "std.deployment.versions" {
+        if let Some(active) = *d.active.lock().unwrap() {
+            return Json(serde_json::json!({"rows": [{"active": active}]})).into_response();
+        }
+    }
     let principal = match d.access().check(&bearer, &space, &name) {
         AccessDecision::Allow { principal, .. } => principal,
         _ => return door_error(StatusCode::FORBIDDEN, "access_denied", "not permitted"),
     };
+    // With nothing applied the app is refused; a busy store refuses all.
+    let unapplied = *d.active.lock().unwrap() == Some(None) && !name.starts_with("std.deployment.");
+    if unapplied || *d.busy.lock().unwrap() {
+        return door_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "space_unavailable",
+            "service unavailable",
+        );
+    }
     let params: serde_json::Map<String, Value> = if body.is_empty() {
         query.into_iter().map(|(k, v)| (k, json!(v))).collect()
     } else {
@@ -251,6 +271,8 @@ async fn serve_door() -> (Arc<Door>, String) {
         revocations,
         owner: Mutex::new(None),
         clock,
+        active: Mutex::new(None),
+        busy: Mutex::new(false),
     });
     let app = Router::new()
         .route("/auth/complete", post(complete))
@@ -944,4 +966,36 @@ async fn the_rest_of_the_people_screen_goes_through_the_door() {
         !text.contains(&rticket) && !text.contains(&ticket),
         "{text}"
     );
+}
+
+/// The page on a deployment nothing has been applied to names that and the
+/// step that applies a program; a busy deployment is still called busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_with_no_program_is_named_and_a_busy_one_is_busy() {
+    let h = boot("noprogram").await;
+    h.touch_deployment().await;
+    let path = format!("people?tenant={MINE}");
+
+    *h.door.active.lock().unwrap() = Some(None);
+    let none = h.get(&path).await;
+    assert_eq!(none.status, StatusCode::CONFLICT, "{}", none.body);
+    assert_eq!(none.body["error"], "no_program", "{}", none.body);
+    let said = none.body["message"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("No program has been applied"),
+        "{}",
+        none.body
+    );
+    assert!(said.contains("ordo apply"), "{}", none.body);
+
+    *h.door.active.lock().unwrap() = Some(Some("v1"));
+    *h.door.busy.lock().unwrap() = true;
+    let busy = h.get(&path).await;
+    assert_eq!(
+        busy.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        busy.body
+    );
+    assert_eq!(busy.body["error"], "deployment_busy", "{}", busy.body);
 }

@@ -1,0 +1,583 @@
+usage:
+  ordo check <dir|file.ordo> [--expect-fail <op>]...
+      human report: entities, guards, ops. Exits 1 when an op does not
+      compile, unless named by --expect-fail (which fails once it compiles)
+  ordo plan  <dir|file.ordo> [op]     artifact JSON (byte-stable), all ops or one
+  ordo interface <dir|file.ordo> [--out <dir>]
+      the Interface Descriptor (interface.json): the one data contract
+      the generated SDK, the LSP and generated UI share. A projection of
+      the same artifact `ordo plan` prints — entities with their types,
+      enum values and refs; ops with params, result shape, mode label,
+      cost, disclosures, terminal verbs and typed-id action discovery.
+      Byte-stable, versioned and digested. `--out <dir>` writes
+      <dir>/interface.json instead of printing.
+  ordo gen ts <dir|file.ordo> [--out <root>]
+      regenerate the generated half of both TypeScript packages:
+      clients/ordo-sdk (the typed client, a pure function of the
+      interface descriptor) and clients/ordo-cdk (the typed builder —
+      its language layer from the parser's own closed vocabularies, its
+      schema layer from the same descriptor). Neither package's
+      generated half is ever hand-edited; language evolution is this
+      command. `--out` defaults to the current directory, which is the
+      repository root in the ordinary case.
+  ordo gen ts <dir|file.ordo> --app <srcdir>
+      an app's typed client: <srcdir>/generated/*.ts importing the SDK's
+      core from @hominemai/ordo-sdk/core/, <srcdir>/interface.json for
+      the React hooks, and <srcdir>/generated/OPS.md, the `ordo ops`
+      index. Run it after every program change.
+  ordo ops   <dir|file.ordo> [op|word] [--entity <e>] [--file <f>]
+      what an app may call, from the same descriptor as `ordo interface`.
+      No query: one line per op (params, returns, who may call), grouped
+      by entity, with the platform ops (std.space.*) last. An op's name:
+      that op in full, with a call to paste for the generated client and
+      for @hominemai/ordo-react. Any other word: the ops whose name,
+      params, returned fields or entity contain it. --entity and --file
+      narrow the list to one group or one source file. Exits 1 when an op
+      does not compile, as `check` does, or when nothing matches.
+  ordo fix   <dir|file.ordo> [--write]
+      rewrite the source from an old language edition to the current
+      one. Without --write, a dry run that prints the diff. With it, the
+      rewritten program is compiled, then written. No door, no database.
+  ordo skill install [<project dir>] [--force]
+      write the Ordo agent skill, the one this binary carries, into
+      <dir>/.claude/skills/ordo/ and a marked block into <dir>/AGENTS.md
+      pointing other agents at it. The directory defaults to the current
+      one. Running it again replaces what it wrote and nothing else; a
+      file of the same name changed since is refused unless --force.
+  ordo dev   <dir|file.ordo> [--fresh] [--out <dir>] [--gen <cmd>]
+      the sub-second hot loop (`plan-dev-loop.md`): watches the `.ordo`
+      set, recompiles on save, brings up its own Postgres (or connects
+      to ORDO_PG_* when set), classifies every save's schema delta,
+      applies an additive one through the same class-A path `ordo
+      apply` runs and resets and reseeds (from `seed.sql`)
+      on anything else (§4.3), then gates and swaps
+      through the SAME assembly a server gets, serving on ORDO_DEV_ADDR
+      (default 127.0.0.1:4000) with no restart between saves.
+      `--fresh` destroys an owned cluster's data directory before
+      starting. `--out <dir>` writes interface.json there whenever its
+      digest moves; `--gen <cmd>` runs after a digest change, with the
+      descriptor's path in ORDO_INTERFACE_PATH — the seam, not a
+      generator, and a failing one prints its output without stopping
+      the loop.
+  ordo console recover [--owner <id>]
+      the console's lockout failsafe, run inside the image: prints a
+      one-time setup code that enrols a new console passkey, and writes
+      the time and unix user to the console's audit log. When the code
+      is used, every console session ends.
+  ordo plan  <dir|file.ordo> --host <h> [--token <t> --space <s>]
+      what applying the program would do to the running deployment,
+      worked out by the deployment and not done (`std.deployment.plan`):
+      the verdict, then every change with its class and what refuses it.
+      Read-only. Exits 1 when the apply would refuse. Through the door
+      only; `--against <db>` is gone.
+  ordo evolve [<dir>] --from <version> --to <version> [--places ...] [--fill ...]
+      [--audit-images ...] [--digest <d>] [--run]
+      render the step between two stored versions on the deployment,
+      refuse it with its errors, store it, and print its receipt and
+      digest (`std.deployment.evolve`). With <dir> the receipt is
+      written to <dir>/receipts/<from>-to-<to>.json. --digest refuses a
+      deployment that renders another digest. The pre-checks run on
+      every database and list each issue with its fix. --run runs the
+      stored plan on the deployment's own database, and refuses while an
+      issue is open. A step that removes a sign-in method some people
+      rely on stops until --approve-sign-in-removal <count>.
+      --fill <entity>.<field>=<expr> states how existing rows get a value
+      for a field the step makes required (or `=fn <name> [secrets ..]
+      [hosts ..]`); the backfill runs in chunks and resumes from its
+      cursor. --audit-images writes every row's images instead of one
+      summary per tenant.
+  ordo evolve --tenant <id> [--to <version>]
+      replay the stored path on the tenant's database, one step at a
+      time, then pin it (`std.deployment.replay`).
+  ordo evolve --list [--from <version>] [--to <version>]
+      the stored plans (`std.deployment.plans`).
+  ordo evolve --failures [--tenant <id>]
+      the rows a backfill function failed on (`std.deployment.backfillFailures`).
+  ordo rollout start|status|resume|skip|retry|abort|finish|hold|settings|set ...
+      rollouts through the door (`std.deployment.rollout.*`): start one of a
+      stored version, follow it, and control it. `ordo rollout` alone
+      prints each subcommand.
+  ordo evolve --orphans
+      what versions left behind in every database (`std.deployment.orphans`).
+  ordo evolve --prune <entity.field> [--confirm <entity.field>] [--confirm-deployment <name>]
+      remove an orphan from every database, asked twice (`std.deployment.prune`).
+  ordo release-check --direct [--db <db>] [--json] [--override --reason <why>]
+      run from the new image before its tag changes: every version a
+      tenant is pinned to or may move to must compile and load under
+      this release. Names each failing version and its tenants; exits 1
+      when one fails. Reads only, and records one `$release_checks` row.
+      `--override` records the upgrade going ahead anyway: those tenants
+      close at the boot, and every other tenant serves.
+  ordo migrate   removed: every schema evolution goes through the door
+      (ruled 2026-11-05). It refuses, naming `ordo apply --no-activate`
+      and `ordo evolve --run`, which replace it.
+  --places <entity>.<field>=rescale|keep[,...] (on `evolve` and `plan`)
+      states what a change of places on a stored money or decimal
+      field does to its amounts: rescale keeps each value (money is
+      multiplied or divided by 10^n); keep leaves the stored numbers
+      as written. Refused until stated.
+
+A path may be a single `.ordo` file or a directory; a directory is
+read recursively in sorted relative-path order, and diagnostics name
+the file they came from.
+
+signing in: deployment people, at the identity service
+  ordo login [<identity url>] [--touch] [--deployment <h>] [--no-browser]
+      sign this computer in through your browser. The session is kept in
+      ~/.config/ordo/sessions.json (ORDO_CONFIG_DIR moves it), readable by
+      you only. `--touch` confirms with your passkey again, for the acts the
+      security level asks a touch for (ORDO_SECURITY_LEVEL; a touch lasts
+      5 minutes). Deploys, versions and settings ask none below high. The url defaults to ORDO_IDENTITY_URL.
+  ordo logout [<identity url>]    end the session and delete it here.
+  ordo whoami [<identity url>]    who the next command acts as.
+  ordo people list | invite [--label <t>] | end <p_id>
+  ordo people machine-key add --name <n> [--grants deployment,import] [--mints import]
+         | list | end <m_id>
+      the deployment's admins and machine keys. A machine key's secret is
+      shown once.
+      Commands that call a deployment send, in order: --token, ORDO_TOKEN,
+      a machine key (ORDO_MACHINE_KEY or ORDO_MACHINE_KEY_FILE, with
+      ORDO_IDENTITY_URL; for CI, no browser), or the session from login.
+
+deployment owner commands — these go through the deployment's door
+(`--host <h>`, or ORDO_HOST, with `--token` or `ordo login`), as the
+deployment owner (owner, 2026-11-05). The commands that must work
+when no server can be up open the database from this machine
+instead (ORDO_PG_HOST/PORT/USER/DB, or --db <name>), and only when
+`--direct` is typed: `keys` (except seal-master), `verify` (except
+--proof), `restore`, `identity recover`, `release-check`, and
+`apply` and `rollback` when no host can boot. Without `--direct`
+and without `--host` they refuse, naming both. Each `--direct` use
+is recorded before it runs and written to the deployment's
+security log (a `deploy` event, act `direct-cli`) at the next boot.
+A call to the door has no time limit unless one is set:
+`--door-timeout-secs <n>`, or ORDO_DOOR_TIMEOUT_SECS, bounds each
+call on any command that takes `--host`. An answer is read up to 4 MiB;
+`--door-max-answer-bytes <n>`, or ORDO_DOOR_MAX_ANSWER_BYTES, sets it
+(64 KiB to 1 GiB).
+`deploys`, `usage`, `triggers`, `prune`, `revert` and `checkpoint`
+still open the database (`--db <name>`, no `--direct`);
+         they move to the door next.
+  ordo apply     <dir|file.ordo> --host <h> | --direct [--as <actor>] [--no-activate]
+                [--bump] [--remove-landed-prev] [--label "<text>"]
+      compile the program, store its artifact under its `@` version,
+      point the deployment at it, and nudge every replica. On an empty
+      database it creates the schema first; on one the load gate would
+      refuse it stores and does not activate, naming `ordo evolve
+      --run`. An op that does not compile refuses the whole apply.
+      `--no-activate` stores without re-pointing, for a staged deploy.
+      A real change under an `@` version already applied is refused,
+      naming the next number; comments and spacing never count.
+      `--bump` writes that number into the source and applies again.
+      A clean apply names each `prev` mark whose rename has landed in
+      every environment; `--remove-landed-prev` cuts them from the source.
+      `--label` stores a label with the version: one line, at most 80
+      characters. The git commit of the source is recorded too, with
+      `-dirty` when the applied files changed since it; outside a git
+      repository nothing is recorded.
+      `--branch <name> [--seed <file>]` stores the version in dev,
+      unactivated, and serves it to the branch's own tenant; `ordo
+      branches list|delete <name> --reason "..."` (see `ordo branches`).
+      It then waits until every running node serves the new version and
+      has brought the tenants' databases to it, and names any tenant
+      held closed. `--wait-secs <n>` (or ORDO_APPLY_WAIT_SECS, default
+      300) bounds the wait; past it the apply exits 1 and says what each
+      node is still doing. `--no-wait` returns once the version is active.
+      `--host <h> --token <t> --space <s>` sends the program to a running
+      deployment's own door (`std.deployment.apply`). `--direct` opens its
+      database instead, for the first apply before any host serves it or
+      when the host will not boot; with neither flag the command refuses.
+      A bare host gets https; spell `http://` for a local `ordo
+      dev` (`--host http://127.0.0.1:4000`). An empty `--host`
+      selects that address. ORDO_HOST, ORDO_TOKEN and ORDO_SPACE are the environment forms.
+      Without `--token`, the token comes from a machine key or from
+      `ordo login` (see signing in, below). A capability token can never
+      apply, because applying is step-up gated.
+      `--as` is refused with `--host`: over the door the actor
+      recorded is the principal the token proved, not one you assert.
+  ordo branches list | set idle-list-after <n>d|default --reason "..." | delete <name> --reason "..." --host <h>
+      dev branches, each a tenant on its own version, made by `ordo apply
+      --branch <name>`. `list` shows them and marks the idle ones;
+      `delete` drops the tenant's database and destroys its keys.
+  ordo space create --name <n> --owner <o> --host <h> --token <t> --space <s>
+      mint a tenant through the deployment's own door (`std.space.create`,
+      17aa). Prints the minted space id and whether it is reachable now or
+      at the next restart. No `--db` mode exists: creating a tenant is the
+      deployment's act, gated the same way `apply` is (owner, step-up, the
+      bound space must be the deployment's own), never a row a deployment owner
+      writes by hand. `--host`, `--token` and `--space` are `apply`'s own
+      flags and resolve the same way; see `apply` above for the defaults,
+      the environment forms and where the token comes from.
+  ordo console-key revoke --id <ck-...> --host <h> --token <t> --space <s>
+      revoke a console's key at the deployment
+      (`std.deployment.revokeConsoleKey`). Every session the key signed in
+      ends at once; the console must be linked again. The token is the
+      deployment owner's own sign-in with a passkey touch: this op is
+      never exempt from step-up. `--host`, `--token` and `--space` resolve
+      as for `apply`.
+  ordo peers key|register-key|rotate-key [--overlap-secs <n>] --host <h> [--token <t> --space <s>]
+      this deployment's key towards the deployments it shares data with.
+      `ordo peers key --direct [--db <db>]` reads this machine's settings
+      instead.
+  ordo secret set <name> --host <h> --token <t> --space <s>
+      set an app secret for backend functions (`std.deployment.setSecret`).
+      The value is read from standard input, never from the command line:
+      `ordo secret set openaiKey < key.txt`. It is sealed under the
+      deployment's keys and never read back. Each set is a new version.
+  ordo secret ls --host <h> --token <t> --space <s>
+      list the app secrets: name, bound hosts, version, who set it and
+      when. Never a value.
+  ordo secret rm <name> --host <h> --token <t> --space <s>
+      remove an app secret's value. `--host`, `--token` and `--space`
+      resolve as for `apply`.
+  ordo fn runs [<name>] [--limit <n>] --host <h> --token <t> --space <s>
+      list backend function runs, newest first (`std.deployment.functionRuns`):
+      run number, function, version, tenant, when, who, outcome and
+      duration. 50 by default, at most 500. Runs are kept
+      ORDO_FN_RUN_RETENTION_DAYS days, 14 by default.
+  ordo fn log <seq> --host <h> --token <t> --space <s>
+      show one run and the lines it logged (`std.deployment.functionRun`).
+      A secret's value shows as [secret]. The deployment owner's only;
+      `--host`, `--token` and `--space` resolve as for `apply`.
+  ordo import --bundle <b> [--name <n>] --host <h> --token <t> --space <s>
+      load a bundle the deployment owner has staged for this space through the
+      deployment's own door (`std.space.import`, 11-10a). The bundle is
+      named, not pathed: it is read from ORDO_IMPORT_BUNDLE_DIR under the
+      BOUND space's own directory, so a bundle staged for one tenant is
+      not nameable by another. `--name` defaults to the bundle's name and
+      is the resume key: re-running under the same name resumes whatever
+      landed and will not import twice. A bundle whose row ids changed
+      under a used name refuses; one whose ids are the same and whose
+      VALUES changed does not, so use a new name for a changed bundle.
+      No `--db` mode exists, because every sealed field
+      is re-sealed under the destination space's key and this tool holds
+      no custody.
+  ordo introspect --external <schema>.<table> [--name <entity>] [--key <column>] [--out <file>] [--db <db>]
+      read one live table and print the `external` block that translates it
+      (a table another system owns). The key is the single-column primary key,
+      or the unique, not null column `--key` names; else it refuses
+      `external_no_key`. A column with no Ordo type is a comment. Never writes
+      to the database.
+  ordo identity recover --direct --principal <id> --as <who> [--evidence <class>] [--ref <r>]
+      open a recovery for a person who has lost every way in, from the host,
+      and print the recovery ticket once. The deployment owner's way back in,
+      and the only one when their own last passkey is gone. The person spends
+      the ticket by registering a new passkey; nothing else accepts it. Their
+      new passkey cannot satisfy step-up for a day (adjustable), every session
+      they had ends, and the passkeys they had can contest it for three days.
+      Evidence is one of vouched-by-members, verified-out-of-band,
+      contract-holder, host-break-glass (the default).
+  ordo rollback  --version <hash or #n> --host <h> | --direct [--as <actor>]
+      re-point the registry at a version it already holds. The same
+      mechanism as apply's activation, backwards; one more row in the
+      activation log, never a rewrite of it. `--direct` is for a host that
+      will not boot; `--as` goes with it.
+  ordo deploys   [--limit <n>] [--db <name>]  (database, no --direct yet)
+      what is stored, what is serving, and every re-point in order.
+  ordo versions  list [--tenant <id>] --host <h>
+      each stored version, newest first: its order number, name, declared
+      version, how many tenants it serves, its commit and label, and which
+      one is active (where new tenants start). `--tenant` shows one
+      tenant's version and its pin changes, also through `--host ...`.
+  ordo versions  pin <tenant> <version> --host <h>
+      move one tenant to a stored version now. Refused for a revoked
+      version. The next activation moves it with every other tenant.
+  ordo versions  show <version> --host <h>
+      one version: order number, declared version, source fingerprint,
+      label, commit, its builds and the Ordo release of each, tenants
+      pinned, activations. A version is its name or its order number, `#4`.
+  ordo versions  label <version> "<text>" | --clear --host <h>
+      set or remove a stored version's label (one line, at most 80
+      characters).
+  ordo versions  diff <a> <b> [--schema | --source] --host <h>
+      what changed from <a> to <b>: the schema change, as `ordo plan`
+      names it, then a unified diff of the source. Every `versions`
+      command goes through the door (`--host <h> --token <t> --space
+      <s>`), deployment owner only. A version not stored is refused,
+      naming those that are.
+  ordo versions  move <tenant> --host <h>
+      move one tenant off the revoked version it is on, now, to its
+      target (`ordo versions target`).
+  ordo versions  target <tenant> <version> | --clear --host <h>
+      set where the window sweep moves a tenant that sits on a revoked
+      version, or clear it.
+  ordo versions  revoke <version> --reason "<text>" [--move-to <version>]
+      mark a version revoked: it is never activated, rolled back to,
+      pinned or given to new tenants. The active version needs
+      `--move-to`, a stored version that is not revoked; the activation
+      and the revoke are one change.
+  ordo versions  unrevoke <version> --reason "<text>"
+      lift the mark. Both acts stay on record with who, why and when.
+  ordo versions  remove <version> --reason "<text>" [--move-to <version>]
+      remove a stored version, moving its tenants first. Refused when it
+      is active, a build serves it, or a restore may still need it.
+  ordo versions  settings | set <served|minimum|new-tenant|min-residency|idle-evict-after|restore-window|max-loaded|memory-budget|max-concurrent-loads|at-capacity|wake-wait|windows.<name>|limits.<name>|evolve.<name>|soak.length> <value> | --clear --reason "<text>"
+      read or change which versions are served, the oldest a tenant may
+      stay on, the version new tenants start on, how many versions a node
+      keeps loaded, the window caps, the input caps and the soak. Stored in Ordo,
+      through the door only (`--host ...`); a refused value is named.
+  ordo environments list [<name>] | register <name> [--position <n>] --reason "<text>"
+      the chain of environments this deployment declares (dev, staging,
+      production), and which one it is. A deployment that registered
+      none is production. A name not registered is refused, naming the
+      `register` command. Through the door only (`--host ...`).
+  ordo environments set-own <name> | remove <name> | rename <name> <new> --reason "<text>"
+      say which environment this deployment is, or remove or rename one.
+      The deployment's own cannot be removed, and neither can one a stored
+      promotion names be removed or renamed.
+  ordo environments door <name> <address> <its space> [--handle <h>] --reason "<text>"
+      where that environment's deployment answers, so the next step can
+      read a version from it. `--clear` forgets it.
+  ordo environments set skip-staging on|off --reason "<text>"
+      promotion.skip_staging: promote past staging from the step before it.
+  ordo environments set release-mismatch refuse|warn | attestation-max-age <n>d --reason "<text>"
+      what production accepts of a signed rehearsal (default refuse, 7d).
+  ordo clones key | set-key <env> <key> | list | sink [<tenant>] | set mask|readers|sinks|max-size <value>
+      staging clones of named production tenants. `key` prints this
+      deployment's clone key; `set-key` records it on production, which
+      seals each clone to it. clone.mask names the fields that leave
+      production unmasked (deny by default, `off` to opt out);
+      clone.readers names who besides staging's admins opens a clone.
+      clone.sinks: `on` (default) sends every staging tenant's mail and
+      function calls to the sink, `clones` only the clones'; `sink` reads it.
+      clone.max_size: the most a clone may weigh as it travels, `<n>MiB`
+      from 1 to 1024 (default 64MiB), read on staging.
+  ordo clones clone <tenant> [--from <env>] [--name <n>] [--from-token <t>] --reason "<text>"
+      on staging: production masks the tenant, seals it to staging's key,
+      and staging imports it under its own keys, pinned to its version.
+      Members come without their sign-in; a staging admin opens it.
+  ordo rehearsals rehearse --from <v> --to <v> --clone <clone>[,<clone>] --reason "<text>"
+      on staging: run the stored plan on clones and sign it when green.
+      Staging makes its own signing key; nothing to set up.
+  ordo rehearsals accept --from <v> --to <v> [--from-token <t>] [--trust-key <k>] | list
+      on production: read staging's signed rehearsal as you, check it,
+      and render the plan to the same digest. Production runs only an
+      accepted digest while staging is in its chain.
+  ordo rehearsals break-glass --from <v> --to <v> --reason "<text>"
+      on production, when staging does not answer: the deployment owner
+      lets the step's stored plan run for 1 hour without a rehearsal.
+      Refused while staging answers. The stream marks it; `list` shows it.
+  ordo tenant-builds list | set <name> <version> --reason "<text>" | join <name> <tenant>
+      | leave <tenant> | remove <name> --reason "<text>"
+      a named build serves one version to the tenants named while the rest
+      follow the active version. Activations and rollouts leave them there.
+  ordo promote <version> --reason "<text>" [--from-token <t>] [--no-activate] --host <h>
+      the promotion gate: the target reads the version from the step before
+      itself, as you (a token for it from your `ordo login` sign-in, or
+      --from-token), refuses what that step has not activated or what
+      differs from what it recorded (naming the file), and runs its own
+      secret, external and reader checks before storing. `ordo apply` with
+      no --env goes to the first step of the chain (dev); `--env <name>`
+      checks the name is registered and is this deployment. Every step
+      after the first pins only what came through the gate.
+  ordo versions  revoked
+      each revoked version, its reason, and the tenants pinned to it.
+      ordo windows   set [--id <id>] (--all | --only <t>... | --except <t>...)
+                 (--starts <utc> --ends <utc> | --cron "<m h dom mon dow>" --length <len>)
+                 --message "<text>"
+      set a maintenance window, or replace the one under `--id`: a range,
+      or a cron in UTC repeated for `--length` (`2h`, `90m`). It covers
+      every tenant, only those named, or all but those named; a tenant
+      created later is in `--all` and `--except`. The message is any
+      text, at most 2000 characters, never rendered. A window changes
+      nothing by itself.
+  ordo windows   delete <id> | unskip <skip-id>
+  ordo windows   skip <window> --starts <utc> --ends <utc> [--id <id>] [--reason "<text>"]
+      suppress a cron window's times that start in that range.
+  ordo windows   list [<tenant>]
+      every time from 12 months back to 12 months ahead, skipped ones
+      marked; with a tenant, the windows that cover it. Times are UTC,
+      `2026-11-20T02:00Z`. Each goes through the door (`--host ...`),
+      deployment owner only.
+  ordo verify     --direct --identity [--security-key-id <id> --security-public-key <hex>]
+      verify the deployment's security stream, then reconcile every link in
+      `$authenticator` against it: a link no event explains (a sign-up, a
+      ticket, a link ceremony, a recovery, a password given) was written by
+      hand, and is reported by id and principal, exit 3.
+  ordo verify     --direct --space <spc> [--key-id <id> --public-key <hex>]
+                  [--from-genesis] [--control-db <name>]
+                  [--attestation <file>]…
+      recompute the space's chain and name the FIRST bad index and what
+      kind of tamper it was. Anchors at the newest checkpoint whose
+      signature verifies under the supplied key; otherwise genesis. The
+      anchor used is always printed, because "the whole chain verifies"
+      and "the suffix since a marker verifies" are different claims.
+      --control-db reads the control database's $chainwitness, which a
+      restore of the space cannot roll back; without it the output says
+      the witness was not read. --attestation takes a receiver's
+      ordo.attestation/1 document, repeatably. A head a receiver holds
+      that this chain has moved away from, with no restore marker
+      attesting a pre-restore head at or above it, is a restore nobody
+      recorded, and it exits 3.
+      It also verifies the space's SECURITY stream and reports it as its
+      own paragraph, never merged: a single verdict would hide which of
+      the two artifacts moved, and which one moved is the diagnosis. That
+      stream is signed under its OWN key, so it takes its own flags —
+      --security-key-id/--security-public-key, or
+      ORDO_SECURITY_CHECKPOINT_KEY_ID/ORDO_SECURITY_CHECKPOINT_PUBKEY.
+      Without them the entries are still recomputed against each other,
+      but nothing proves none was removed from the END of the stream, and
+      the output says so rather than printing a bare green line.
+      Entries a newer Ordo wrote are checked and not read. The report
+      then says INTACT, how many there are and where the first one is,
+      and exits 4. Upgrade this Ordo and verify again.
+  ordo verify     --direct --deployment [--control-db <name>]
+                  [--security-key-id <id> --security-public-key <hex>]
+      the deployment's own security stream, which belongs to no space and
+      has no command chain beside it: unverified callers, non-members,
+      tokens naming a space they have nothing to do with, and the
+      platform's own custody events. It is the only place a CROSS-SPACE
+      sweep is visible, because a principal probing a hundred spaces
+      appears in none of their per-space streams by design.
+  ordo verify     --direct <dir|file.ordo> --space <spc> --objects
+                  [--master-key-file <f> --passphrase-file <p>]
+      the third, independent mode (`plan-blob-chain.md` §4.5): walk every
+      image the chain has ever stored and compare its recorded digest
+      against the object that is there, rather than recomputing hashes.
+      Needs the program (only the schema says which columns are blob
+      columns) and a key release to open a recorded digest — the master
+      key from --master-key-file/--passphrase-file or ORDO_MASTER_KEY, and
+      the object store from ORDO_BLOB_STORE, the same two sources `ordo
+      keys` and the server itself read. Reports each handle's outcome and
+      exits 3 on the first one the chain and the object disagree about.
+  ordo checkpoint --space <spc> [--control-db <name>]
+      verify the suffix and sign a marker at the current head, under
+      ORDO_CHECKPOINT_KEY / ORDO_CHECKPOINT_KEY_ID. Prints the verifying
+      key to publish; receivers need nothing else. Every signed head is
+      also recorded in the control database's $chainwitness, which a
+      restore of the space cannot roll back; --control-db names that
+      database and defaults to --db. A witness that cannot be written
+      signs nothing.
+  ordo checkpoint --security (--space <spc> | --deployment)
+      the same act for the SECURITY stream, under its own key
+      (ORDO_SECURITY_CHECKPOINT_KEY / _KEY_ID). --security selects the
+      artifact rather than adding one: reading both in one command is
+      free, signing both under two keys is not, and a deployment owner holding
+      one of the two keys must be able to sign only its artifact.
+      This is the marker `ordo verify` needs for its fourth check —
+      nothing was removed from the END of the stream — which is the one
+      property a chain walk cannot establish, because deleting the last
+      N entries leaves a perfectly self-consistent chain. A deployment
+      with the key set signs one every hour on its own
+      (`secevent.checkpoint`); this is the same pass by hand.
+      It verifies the stream before signing and REFUSES (exit 3) rather
+      than anchor history that does not recompute, countersign a stream
+      entries have already been removed from the end of, or extend a
+      retained tail nothing signed vouches for.
+  ordo prune      --space <spc> [--key-id <id> --public-key <hex>] [--dry-run]
+      cut the chain back to its floor: the greatest CHECKPOINT at or
+      below both the undo horizon and the slowest registered consumer.
+      `--dry-run` needs no key and shows where the floor is and who is
+      holding it; a real prune verifies the cut point and the prefix it
+      is about to destroy, so it requires the key. This is the one
+      command that destroys audit evidence.
+  ordo triggers ls --space <spc> [--host <h> --token <t>]
+  ordo triggers deregister --space <spc> --listener <name> [--as <who>]
+                          [--force] [--host <h> --token <t>]
+      list a space's consumer cursors, or retire a dead listener's so it
+      stops pinning the log floor. With --host the running deployment says
+      which listeners it no longer serves; without it, or if the listener
+      is still served, deregister refuses unless --force. The act and the
+      position it released are recorded in the space's security stream.
+  ordo triggers show --space <spc> --run <key> [--control-db <name>]
+      did this routine run commit? Read from the space's command log, with
+      the entry's index, time and actor, and its revert if it had one.
+      Exit 0 when it committed, 1 when it is queued, dead-lettered or not
+      found, 5 when that cannot be told. The space's database is found
+      through the deployment's own (--control-db); --db names it by hand.
+  ordo restore   --direct --record --space <spc> --as <who>
+                  (--source pitr --at <secs> | --source bundle --digest <hex>)
+                  [--pre-restore-head <idx>:<hex> | --unattested] [--again]
+                  [--restored-from <idx>]
+                  [--control-db <name> | --tenant]
+      record a restore that has already happened: a `system:restore`
+      marker in the chain saying where history resumed, joined by one
+      correlation to a `custody-action` in the security-event stream and
+      to a row in the control database. Without it the platform refuses
+      to serve the space. Restores are recorded by the deployment owner who ran
+      them; this tool attributes, it does not authenticate. `--tenant`
+      resolves --space's database through $spacedb instead of trusting
+      --db to name it, and prints which database it resolved; refused
+      together with --db, which is the manual, break-glass form.
+  ordo touches    [--limit <n>] --host <h>
+      which passkey touches tenants may choose for their own space, and
+      which way, beside what ORDO_SECURITY_LEVEL asks; then the changes.
+  ordo touches    expose <situation> <none|raise|lower|both> --reason "<text>" --host <h>
+      let tenants turn one touch on (raise), off (lower), or both; none
+      takes it back. Nothing is exposed by default. Acts on the
+      deployment can never be exposed, and the refusal names them.
+  ordo fleet      --host <h> [--token <t> --space <s>]
+      every target, its custody, and which tenants are on it, each tenant
+      printed with its name beside its id and the version it is on
+      (`std.deployment.tenants`). Quarantine, the connection budget and
+      installed credential labels are a replica's own state and are not
+      here — see /health/ready.
+  ordo revert     <dir|file.ordo> --space <spc> --group <id> --as <principal>
+                  [--dry-run]
+      apply the inverse of a command group as NEW history, in one
+      transaction, with every touched row checked against `--as`'s WRITE
+      guard before and after. History is never rewritten.
+      `--as` is asserted, not authenticated: this is a deployment owner tool
+      holding database credentials. It checks authorization, not
+      identity. See the `deployment` module docs.
+
+limits and metering:
+  ordo quota set  --space <spc> --quantity <requests|rows_returned>
+                  --limit <n> --grace <n> --period-secs <n> --host <h> --home <s>
+      (through the door; `--home` or ORDO_SPACE is the deployment's own
+      space, because `--space` names the tenant)
+      set a per-space quota. Changes without a restart. Over the limit
+      alone warns; over limit plus grace refuses with quota_exceeded.
+  ordo quota show --space <spc> --host <h> --home <s>
+      the quotas set on a space, and what it has used this period.
+  ordo usage --space <spc> --from <secs> --to <secs> [--db <name>]
+      a space's usage over [from, to) as JSONL, one record per period.
+
+key ceremony — custody that only a running server can create is
+custody nobody performed:
+  ordo keys seal-master --out <path> --passphrase-file <p> [--key-id <id>]
+                   [--from-env]
+      mint a deployment master key and write it sealed under a
+      passphrase-derived key (argon2id, the OWASP profile). Prints the
+      key id and a fingerprint; never the key. Refuses to overwrite.
+      The passphrase comes from a FILE: a flag is in the shell history
+      and in `ps`, and a prompt cannot be scripted. `--from-env` seals
+      the key ORDO_MASTER_KEY already holds instead of a new one: the
+      way a deployment on ORDO_KEY_PROVIDER=local moves to sealed-master
+      and keeps its running key, with nothing re-wrapped.
+  ordo keys init --direct --space <spc> --as <who>
+                 [--master-key-file <f> --passphrase-file <p>]
+      create `$keycustody` if absent and mint the space's SMK and epoch
+      1's DEK. Idempotent. Records a `custody-action` in the space's
+      security-event stream. Without the file flags the master comes
+      from ORDO_MASTER_KEY. **A deployment will not mint custody for a
+      space it was merely told about** — this command is why.
+  ordo keys status  --direct --space <spc> --as <who> [--db <name>]
+                   [--master-key-file <f> --passphrase-file <p>]
+      the current epoch, each live epoch with its counts and standing,
+      and every re-seal pass with its cursor and attempts.
+  ordo keys rotate  --direct --space <spc> --as <who> --reason <text>
+                   [--db <name>] [--master-key-file <f> --passphrase-file <p>]
+      mint the next DEK and queue a re-seal pass for the epoch it replaces.
+  ordo keys reseal  --direct --space <spc> --as <who> [--db <name>]
+                   [--master-key-file <f> --passphrase-file <p>]
+      queue a pass for every retired epoch that still holds anything.
+  ordo keys destroy --direct --space <spc> --epoch <n> --as <who> [--confirm]
+                   [--db <name>] [--master-key-file <f> --passphrase-file <p>]
+      destroy a retired DEK once nothing is sealed under it. Refuses by
+      name while any count is non-zero.
+  ordo keys rewrap-master --direct --from <f> --from-passphrase-file <p>
+                          --to <f> --to-passphrase-file <p> --as <who> [--dry-run]
+      re-wrap every space's SMK from one master to another, in one
+      transaction. NOT an SMK rotation: no envelope and no blind index
+      moves, so it is one row per space rather than a full re-index.
+
+There is no escrow and no recovery. Back up the sealed file and the
+passphrase separately, to somewhere that is not this deployment's
+database: the property that makes crypto-erasure real is the
+property that makes losing key material unrecoverable.
+
+exit codes: 0 ok · 1 failed or refused · 2 usage · 3 verification failed
+            4 intact, with entries from a newer Ordo that were not read
+            5 cannot tell (`ordo triggers show`)
+

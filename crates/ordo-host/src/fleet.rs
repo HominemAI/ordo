@@ -296,6 +296,19 @@ impl TenantListOps {
                 ),
             )
         };
+        // Nothing applied yet: there is no registry, and no tenant.
+        if !self
+            .control
+            .table_exists(ordo_exec::fleet::FLEET_TABLE)
+            .await
+            .map_err(unreadable)?
+        {
+            return Ok(ExecResult {
+                position: None,
+                rows: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let fleet = read(&self.control).await.map_err(unreadable)?;
         let usage = latest_usage(&self.control).await.map_err(unreadable)?;
         // Each tenant's version (`plan-versions.md` §1.3), from the one

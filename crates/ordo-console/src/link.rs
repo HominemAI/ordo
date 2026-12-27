@@ -40,6 +40,7 @@
 //! a rotation enrols a new key with it and revokes the old one; an unlink
 //! revokes the key and forgets it here.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -51,6 +52,7 @@ use crate::codes::Clock;
 use crate::door::{DoorClient, DoorError};
 use crate::error::ConsoleError;
 use crate::sealing::ConsoleKey;
+use crate::server::VERSIONS;
 use crate::store::{CredentialRow, Store};
 
 /// What a console signs before the challenge (the door's
@@ -139,6 +141,9 @@ pub struct DoorLink {
     key: ConsoleKey,
     clock: Clock,
     held: Arc<Mutex<Sessions>>,
+    /// The deployment has been seen with a program in force. It is not
+    /// asked again: a program is replaced, never removed.
+    applied: Arc<AtomicBool>,
     /// `ORDO_CONSOLE_KEY_ROTATE_DAYS`.
     rotate_days: u64,
 }
@@ -212,6 +217,7 @@ impl DoorLink {
             key,
             clock,
             held: Arc::new(Mutex::new(Sessions::default())),
+            applied: Arc::default(),
             rotate_days: crate::config::DEFAULT_KEY_ROTATE_DAYS,
         }
     }
@@ -741,6 +747,29 @@ impl DoorAs<'_> {
         &self.caller
     }
 
+    /// Is there an app to read? A deployment with no program refuses its
+    /// app with a plain `503`, so the signed-in deployment owner is told the
+    /// reason here, from the deployment's own history. A read of that
+    /// history that fails says nothing: the call behind it reports.
+    async fn app_is_served(&self) -> Result<(), ConsoleError> {
+        if self.link.applied.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let history = self.op(VERSIONS, true, &json!({ "limit": 1 })).await;
+        match history
+            .ok()
+            .as_ref()
+            .and_then(|rows| rows.first()?.get("active"))
+        {
+            Some(Value::Null) => Err(ConsoleError::NoProgram),
+            Some(_) => {
+                self.link.applied.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The bearer for a call that needs no touch.
     async fn bearer(&self) -> Result<String, ConsoleError> {
         match &self.caller {
@@ -876,6 +905,7 @@ impl DoorAs<'_> {
         name: &str,
         params: &Value,
     ) -> Result<Vec<Value>, ConsoleError> {
+        self.app_is_served().await?;
         let token = self.present().await?;
         self.answer(self.link.client.op(name, space, &token, true, params).await)
     }
@@ -899,6 +929,7 @@ impl DoorAs<'_> {
     /// One space's usage records from `GET /usage` (`plan-console.md` 4.9):
     /// one record a period between `from` and `to`, and one for each gap.
     pub async fn usage(&self, space: &str, from: u64, to: u64) -> Result<Vec<Value>, ConsoleError> {
+        self.app_is_served().await?;
         let token = self.bearer().await?;
         let home = self.link.linked_space().await?;
         let path = format!(

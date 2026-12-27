@@ -2,16 +2,17 @@
 //! tightened build a refusal without naming the configuration reader.
 
 use crate::deploy::LoadRefusal;
+use crate::settings_needed::Needed;
 
 /// Why the binary refused to start.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BootRefusal {
-    /// A required variable is unset. Carries the name and the one-line
-    /// reason, because a refusal that names only the variable makes the
-    /// operator go and read the source for the *why*.
+    /// A required variable is unset. Carries the setting, which has a value
+    /// to set, and the one-line reason: a refusal that names only the
+    /// variable makes the deployment owner read the source for the rest.
     Missing {
-        var: &'static str,
+        setting: Needed,
         why: String,
     },
     Invalid {
@@ -40,7 +41,12 @@ pub enum BootRefusal {
 impl std::fmt::Display for BootRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BootRefusal::Missing { var, why } => write!(f, "{var} is not set — {why}"),
+            BootRefusal::Missing { setting, why } => write!(
+                f,
+                "{} is not set: {why}. Example: {}",
+                setting.name(),
+                setting.example()
+            ),
             BootRefusal::Invalid { var, detail } => write!(f, "{var}: {detail}"),
             BootRefusal::Database(m) => write!(f, "database: {m}"),
             BootRefusal::Custody(e) => write!(f, "custody: {e}"),
@@ -66,6 +72,36 @@ impl From<ordo_env::BadSetting> for BootRefusal {
         BootRefusal::Invalid {
             var: e.name,
             detail: e.detail,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_needed::ALL;
+
+    #[test]
+    fn every_missing_setting_is_refused_with_its_name_and_a_value() {
+        for &setting in ALL {
+            let text = BootRefusal::Missing {
+                setting,
+                why: "why".into(),
+            }
+            .to_string();
+            assert!(text.starts_with(&format!("{} is not set: why. ", setting.name())));
+            assert!(text.ends_with(&format!("Example: {}", setting.example())));
+            // The example assigns the setting, or the file form of it.
+            assert!(
+                setting
+                    .example()
+                    .starts_with(&format!("{}=", setting.name()))
+                    || setting
+                        .example()
+                        .starts_with(&format!("{}_FILE=", setting.name())),
+                "{text}"
+            );
+            assert!(!text.contains('\u{2014}'), "{text}");
         }
     }
 }

@@ -200,7 +200,8 @@
       "tenant_forward",
       "tenant_pause",
       "two_instances",
-      "usage"
+      "usage",
+      "no_program"
     ],
     "crates/ordo-host/src/fn_runs.rs": [
       "functions",
@@ -316,6 +317,7 @@
     "crates/ordo-host/src/serve.rs": "all",
     "crates/ordo-host/src/settings.rs": "all",
     "crates/ordo-host/src/settings_declared.rs": "all",
+    "crates/ordo-host/src/settings_needed.rs": "all",
     "crates/ordo-host/src/share_accept.rs": "all",
     "crates/ordo-host/src/share_links.rs": "all",
     "crates/ordo-host/src/share_ops.rs": "all",

@@ -4,11 +4,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use ordo_api::{ApiError, ErrorCode};
+
 use super::assemble::Runtime;
 use super::config::BootRefusal;
 use super::deploy_listener::spawn_deploy_listener;
 use super::now_secs;
 use super::supervisor::start_supervisor;
+use crate::deploy::Deployment;
+use crate::platform_ops::names::acts_on_the_deployment;
 
 // ── serving ──────────────────────────────────────────────────────────────
 
@@ -324,12 +331,17 @@ pub fn door(rt: &Runtime) -> axum::Router {
         rt.blobs.clone(),
         rt.download.clone(),
     ))
-    .merge(crate::serve::platform_router(rt.platform.clone()))
     // `POST /fn/<name>`: backend functions, through the same door.
     .merge(ordo_api::function_routes(
         rt.api.clone(),
         rt.functions.clone(),
-    ));
+    ))
+    // Everything above serves the app; the platform routes below do not.
+    .route_layer(axum::middleware::from_fn_with_state(
+        rt.platform.deployment.clone(),
+        refuse_without_a_program,
+    ))
+    .merge(crate::serve::platform_router(rt.platform.clone()));
     // Proxy mode's pacer, inside the CORS layer so a preflight is never
     // slowed. `None` changes nothing.
     let app = crate::proxy::apply(app, rt.pacer.clone());
@@ -344,6 +356,30 @@ pub fn door(rt: &Runtime) -> axum::Router {
             public_ops: Some(rt.api.registry.clone() as Arc<dyn ordo_api::cors::PublicOps>),
         },
     )
+}
+
+/// **A deployment with no program does not serve the app** (owner,
+/// 2026-12-27): a plain `503`, which says nothing about why. The boot report
+/// gives the deployment owner the reason, once. The ops that act on the
+/// deployment itself still answer, since one of them applies a program.
+async fn refuse_without_a_program(
+    State(deployment): State<Arc<Deployment>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let on_deployment = request
+        .uri()
+        .path()
+        .strip_prefix("/op/")
+        .is_some_and(acts_on_the_deployment);
+    // Pins outlive an active version this release cannot load: their
+    // tenants are still served (`plan-versions.md` §2.8).
+    let nothing_to_serve =
+        deployment.current().version.is_empty() && deployment.pins().by_space.is_empty();
+    if nothing_to_serve && !on_deployment {
+        return ApiError::new(ErrorCode::SpaceUnavailable, "service unavailable").into_response();
+    }
+    next.run(request).await
 }
 
 /// SIGTERM and SIGINT. Orchestrators send the first; a terminal sends the

@@ -187,6 +187,12 @@ Deployment people live in the identity service. Invite more with
 
 ## 7. Deploy a first program
 
+Until a program is applied the door does not serve the app: app ops,
+`std.space.*` ops, live streams, files and functions answer a plain `503`
+"service unavailable". The deployment's own ops still answer, and the
+console's People, Shares and Usage pages say that no program has been
+applied.
+
 The example is notes v2, in `examples/notes-v2/`.
 
 Notes v2 opens 2 of its ops to the second example app with `grant

@@ -54,6 +54,11 @@ const SECRET: &[u8] = b"console-tenants-test-secret";
 // ════════════════════════════ the deployment ═════════════════════════════
 
 struct Door {
+    /// What the deployment's history names as the program in force:
+    /// `Some(None)` for none applied. Unset, the history says nothing.
+    active: Mutex<Option<Option<&'static str>>>,
+    /// The app answers a busy store's refusal while this is set.
+    busy: Mutex<bool>,
     keys: ConsoleKeyOps,
     tenants: Tenants,
     revocations: Arc<MemorySessionRevocations>,
@@ -137,6 +142,24 @@ async fn op(
         AccessDecision::Allow { principal, .. } => principal,
         _ => return door_error(StatusCode::FORBIDDEN, "access_denied", "not permitted"),
     };
+    if name == "std.deployment.versions" {
+        if let Some(active) = *d.active.lock().unwrap() {
+            return Json(serde_json::json!({"rows": [{"active": active}]})).into_response();
+        }
+    }
+    // With nothing applied the app is refused; a busy store refuses all.
+    let unapplied = *d.active.lock().unwrap() == Some(None) && !name.starts_with("std.deployment.");
+    if unapplied || *d.busy.lock().unwrap() {
+        return door_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "space_unavailable",
+            "service unavailable",
+        );
+    }
+    // With nothing applied there is no tenant to list.
+    if name == "std.deployment.tenants" && *d.active.lock().unwrap() == Some(None) {
+        return Json(serde_json::json!({"rows": []})).into_response();
+    }
     let params: serde_json::Map<String, Value> = if body.is_empty() {
         query.into_iter().map(|(k, v)| (k, json!(v))).collect()
     } else {
@@ -249,6 +272,8 @@ async fn serve_door() -> (Arc<Door>, String) {
         revocations,
         owner: Mutex::new(None),
         clock,
+        active: Mutex::new(None),
+        busy: Mutex::new(false),
     });
     let app = Router::new()
         .route("/auth/complete", post(complete))
@@ -812,4 +837,15 @@ async fn succession_lists_opens_resolves_and_completes_with_both_touches() {
             "{action}: {audit:?}"
         );
     }
+}
+
+/// With nothing applied the list of tenants still answers, empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_with_no_program_shows_an_empty_list_of_tenants() {
+    let h = boot("noprogram").await;
+    h.touch_deployment().await;
+    *h.door.active.lock().unwrap() = Some(None);
+    let a = h.get("tenants").await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body["tenants"], serde_json::json!([]), "{}", a.body);
 }

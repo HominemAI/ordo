@@ -400,6 +400,7 @@ mod admins;
 /// The Tenant builds screen's routes (versions increment 16).
 mod builds;
 mod deploys;
+pub(crate) use deploys::VERSIONS;
 /// The People screen's routes (step 8).
 mod people;
 /// The Rollouts and Moves screens' routes (versions increments 7, 10, 11a).

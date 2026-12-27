@@ -1143,7 +1143,7 @@ fn check_blob_need(cfg: &RuntimeConfig, deployment: &Arc<Deployment>) -> Result<
     if let Some(field) = blob_needed(&deployment.current().fixture.schema) {
         if cfg.blob.is_none() {
             return Err(BootRefusal::Missing {
-                var: "ORDO_BLOB_STORE",
+                setting: crate::settings_needed::BLOB_STORE,
                 why: format!(
                     "this program declares `{field}` as a stored blob, so the door has a \
                      file route with nowhere to put the bytes (s3 | fs:<path>)"
@@ -3417,8 +3417,8 @@ impl Runtime {
                 r.summary()
             ),
             None => println!(
-                "  program     (none) — no version is active; run `ordo apply` and \
-                 this node will swap it in"
+                "  program     (none): no program is applied, so the door refuses to serve \
+                 the app (503). Run `ordo apply` and this node will swap it in"
             ),
         }
         println!("  door        identity tokens; delegations: registry present");

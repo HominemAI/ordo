@@ -86,6 +86,7 @@ pub mod security_key;
 pub mod serve;
 pub mod settings;
 pub mod settings_declared;
+pub mod settings_needed;
 pub mod share_accept;
 pub mod share_links;
 pub mod share_ops;

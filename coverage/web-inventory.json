@@ -2,7 +2,6 @@
   "version": 2,
   "status": "discovery-only",
   "files": [
-    "crates/ordo-api/src/access_fakes.rs",
     "crates/ordo-api/src/attest.rs",
     "crates/ordo-api/src/bind.rs",
     "crates/ordo-api/src/blob.rs",

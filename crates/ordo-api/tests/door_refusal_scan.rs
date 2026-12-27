@@ -175,6 +175,6 @@ fn no_access_gate_has_a_default() {
     assert!(
         bodies.is_empty(),
         "an access gate with a default is off in every wrapper that forgets it; \
-         make it required, and give the tests' answer in access_fakes.rs: {bodies:?}"
+         make it required, and give the tests' answer in access_fakes, below the trait: {bodies:?}"
     );
 }

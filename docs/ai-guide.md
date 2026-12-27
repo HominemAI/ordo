@@ -359,7 +359,10 @@ secret llmKey for api.anthropic.com
 - `trigger every 5m`, `trigger every day 07:00Z` or `trigger when
   <domain>.<entity>.<kind>` in place of `call` wakes it as a routine is
   woken. It runs as `function:<name>@<version>`, takes the trigger as its
-  input, may run twice, and may not list `uses`. The page cannot call it.
+  input and may run twice. The page cannot call it.
+- A woken function's `uses` ops run by a routine's rules: guards pass, and
+  on a change run they reach the changed rows and one ref away. `unguarded`
+  on the function lifts that bound.
 - The page calls the others by name (`client.callFunction`, `useFunction`).
   The body is at most `ORDO_FN_BODY_BYTES` (1 MiB).
   `ordo fn runs` and `ordo fn log` show what happened.

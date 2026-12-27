@@ -10,6 +10,12 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The database's clock in whole seconds since the epoch, as SQL. Rounded
+/// down: a plain cast rounds to the nearest second and can answer a moment
+/// that has not come. What replicas compare with one another is stamped with
+/// this and never with [`now_secs`], so no replica's own clock matters.
+pub const DB_NOW: &str = "floor(extract(epoch from clock_timestamp()))::bigint";
+
 /// Parse a duration like `30d` into seconds. Units: ms s m h d w mo y.
 pub fn duration_secs(s: &str) -> Option<u64> {
     let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();

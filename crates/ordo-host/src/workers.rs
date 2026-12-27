@@ -17,10 +17,6 @@ use crate::metrics::Metrics;
 use crate::quotas::PgQuotas;
 use crate::worker::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
-/// How many runs one `triggers.runner` pass claims. A bound rather than
-/// "everything due": a claim is a transaction, and one that claimed a
-/// backlog would hold rows for the length of the whole batch.
-const RUN_BATCH: i64 = 16;
 /// How much log one drain pass reads. `Progress::more` carries the rest, so
 /// this is a chunk size and not a ceiling.
 const DRAIN_LIMIT: usize = 256;
@@ -157,97 +153,6 @@ impl Worker for TriggersBatch {
                 triggers::fire_due_holding(&tx, &wiring.listeners, ctx.now(), &held).await?;
             tx.commit().await?;
             Ok(Progress::did(fired.len() as u64))
-        })
-    }
-}
-
-// ── triggers.runner ──────────────────────────────────────────────────────
-
-/// Claim → handle → dispose.
-///
-/// Enabled **only when a `RunHandler` is registered**. A runner that
-/// started, claimed runs and dead-lettered every one of them would look
-/// like a working trigger system destroying work.
-///
-/// Disposition is all already built: success is `finish_run`; failure is
-/// `fail_run`, which retries with `backoff_secs` until `MAX_ATTEMPTS` and
-/// then dead-letters. Dead letters are an operator alert, which loses
-/// nothing — and R3 gives that alert a surface.
-pub struct TriggersRunner {
-    /// The handler in force now. None while the active version declares no
-    /// routine, and then the runner claims nothing.
-    pub live: Arc<crate::routines::LiveRoutines>,
-}
-
-impl Worker for TriggersRunner {
-    fn name(&self) -> &'static str {
-        "triggers.runner"
-    }
-    fn cadence(&self) -> Cadence {
-        Cadence::Tick(Duration::from_millis(250))
-    }
-    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
-        Box::pin(async move {
-            let Some(handler) = self.live.current().handler.clone() else {
-                return Ok(Progress::idle());
-            };
-            let now = ctx.now();
-            let tx = ctx.pool.begin().await?;
-            let runs = triggers::claim_runs(&tx, now, RUN_BATCH).await?;
-            tx.commit().await?;
-            if runs.is_empty() {
-                return Ok(Progress::idle());
-            }
-            let claimed = runs.len();
-            let mut done = 0;
-            for run in &runs {
-                // The handler runs OUTSIDE the claim's transaction. A body
-                // that took a minute would otherwise hold the claim's rows
-                // for a minute, and the claim already marked the run as
-                // taken — `claimed = true` is what stops a second replica
-                // picking it up.
-                let outcome = handler.handle(run, ctx).await;
-                let tx = ctx.pool.begin().await?;
-                match outcome {
-                    Ok(()) => {
-                        triggers::finish_run(&tx, run).await?;
-                        done += 1;
-                    }
-                    Err(why) => {
-                        // A failing body is the run's failure, not this
-                        // worker's: it is retried on the backoff and
-                        // dead-lettered after MAX_ATTEMPTS. The reason is
-                        // logged so the deployment owner sees it before the
-                        // dead letter does, with its store's class when the
-                        // store is what failed.
-                        let class = why
-                            .store_class()
-                            .map(|c| format!(", store {c}"))
-                            .unwrap_or_default();
-                        eprintln!(
-                            "worker triggers.runner: run {} in {} failed (attempt {}{class}): {why}",
-                            run.run_key, run.space.0, run.attempts
-                        );
-                        let why = why.to_string();
-                        let what = triggers::fail_run(&tx, run, &why, ctx.now()).await?;
-                        if matches!(what, triggers::Failed::DeadLettered) {
-                            ctx.metrics.incr(
-                                crate::worker::TRIGGER_DEADLETTERS,
-                                &[("listener", &run.listener)],
-                            );
-                        }
-                    }
-                }
-                tx.commit().await?;
-                // 17n M1a: an attempt executed a body either way, so the
-                // count happens after disposition regardless of which arm
-                // ran, not only on success.
-                ctx.metrics.usage_worker_run(&run.space.0);
-            }
-            Ok(Progress {
-                units: done,
-                more: claimed as i64 == RUN_BATCH,
-            })
         })
     }
 }

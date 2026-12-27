@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. 4 pull requests are green and wait on your go: PR 234 ([[notes-e2e-groups-broken-unseen]]), PR 233 ([[cdk-catch-up]]), PR 232 ([[firefox-in-every-browser-test]]: all 4 suites pass in both browsers; 1 ask), PR 237 ([[a-routine-run-claimed-by-a]]: the stranded claimed run, reviewed, 7 fixes; 2 asks). Asks also wait on [[command-log-compatibility]] (3) and [[opentelemetry-logging-and-observability]] (4). Draft PR 235 is green; its CDK part waits on PR 233.",
+ "text": "2026-12-26. 4 pull requests are green and wait on your go: PR 234 ([[notes-e2e-groups-broken-unseen]]), PR 233 ([[cdk-catch-up]]), PR 232 ([[firefox-in-every-browser-test]]), PR 237 ([[a-routine-run-claimed-by-a]]). Ruled today: [[command-log-compatibility]] is design B, building; [[opentelemetry-logging-and-observability]] is future work, 1 pull request. 3 asks came back to you with your questions answered: 2 on run claims, 1 on Firefox. Draft PR 235 is green; its CDK part waits on PR 233.",
  "tiles": [
   [
    "4,060",
@@ -72,11 +72,7 @@
   },
   {
    "id": "command-log-compatibility",
-   "why": "3 asks"
-  },
-  {
-   "id": "opentelemetry-logging-and-observability",
-   "why": "4 asks"
+   "why": "ruled, building"
   },
   {
    "id": "backend-functions-started-by-a-schedule",

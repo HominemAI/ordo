@@ -1,5 +1,7 @@
 # Logging and observability against OpenTelemetry
 
+**Status, 2026-12-26 (owner):** future work, quality of life, after the current streams. Built as 1 feature set in 1 pull request, not the 9 below. Prometheus scraping of `/metrics` stays, beside OTLP. Tenant id and any relevant detail are attached by default. JSON log lines on stderr by default.
+
 Audit and plan, 2026-12-26. Read-only. Checked on `bleeding` (c17fe8be). Nothing was built or run.
 
 **Lead line.** Ordo meets OpenTelemetry on none of the 3 signals today. Metrics come closest. The plan is 9 pull requests, about 10 to 11 agent sessions.

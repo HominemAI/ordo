@@ -12653,3 +12653,13 @@ to be the most common. That is ask 14 on the same task.
   Ask 3, keep Chromium on its real test passkey and use Playwright's
   stand-in in Firefox only: *"yes"*. Ask 4, try Firefox's built-in software
   passkey to test Firefox's own passkey code: *"yes"*.
+
+### 2026-12-26: the command log's compatibility design, and observability's place
+
+- **Command log, design B** (board `command-log-compatibility`, ask 1). The owner: "but for this I think B is fine". The reader keeps and verifies a form it does not know, with a gate for forms that must be understood. Reasoning in `docs/plan-command-log-compat.md` section 3. The same answer said what matters to him: that someone can lift or scrape "those logs" into their own platform ("OTEL, loki, splunk, etc"). That is about access to logs, not about the format choice, and is carried to the observability work.
+- **`ordo verify` gets its own exit code** for a log that is intact and holds entries from a newer Ordo (ask 2: "Yes.").
+- **The security stream is made compatible the same way, in the same work** (ask 3: "yes").
+- **Observability is future work** (board `opentelemetry-logging-and-observability`, ask 1). The owner: "Lets move this into future work. As QOL. After current streams and in parallel as one feature set i.e. one full pull request. In addition add scrapeable prometheus telemetry as well for future roadmap." So the plan's 9 pull requests become 1, and `/metrics` in Prometheus text stays beside OTLP.
+- **Tenant id on traces and logs by default** (ask 2): "yes, any relevant details, scraping can decide what to leave out." Wider than the recommendation, which kept a person's id off by default.
+- **JSON log lines on stderr by default** (ask 3: "yes").
+- **Not ruled:** ask 4, the collector's address. The owner wrote: "Don't we have egress rules for this specifically.... We should not limit what the dev wants to connect to....." `ORDO_EGRESS_PRIVATE_HOSTS` is that rule. Whether the endpoint setting alone is enough, or the host must also be listed there, is confirmed when the work is built.

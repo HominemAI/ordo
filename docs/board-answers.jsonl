@@ -2117,3 +2117,9 @@
 {"seq": 2119, "item": "opentelemetry-logging-and-observability", "ask": 4, "at": "2026-12-27T03:59:08Z", "status": "open", "text": "Don't we have egress rules for this specifically.... We should not limit what the dev wants to connect to.....", "source": "page", "read": true}
 {"seq": 2120, "item": "opentelemetry-logging-and-observability", "ask": 0, "at": "2026-12-27T03:59:17Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2121, "item": "firefox-in-every-browser-test", "ask": 5, "at": "2026-12-27T03:59:50Z", "status": "open", "text": "Is there a differnet library for firefox that isnt playright?", "source": "page", "read": true}
+{"seq": 2122, "item": "command-log-compatibility", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "but for this I think B is fine", "source": "record", "read": true}
+{"seq": 2123, "item": "command-log-compatibility", "ask": 2, "at": "2026-12-26", "status": "decided", "text": "Yes.", "source": "record", "read": true}
+{"seq": 2124, "item": "command-log-compatibility", "ask": 3, "at": "2026-12-26", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2125, "item": "opentelemetry-logging-and-observability", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "Lets move this into future work. As  QOL. After current streams and in parallel as one feature set i.e. one full pull request. In addition add scrapeable prometheus telemetry as well for future roadmap.", "source": "record", "read": true}
+{"seq": 2126, "item": "opentelemetry-logging-and-observability", "ask": 2, "at": "2026-12-26", "status": "decided", "text": "yes, any relevant details, scraping can decide what to leave out.", "source": "record", "read": true}
+{"seq": 2127, "item": "opentelemetry-logging-and-observability", "ask": 3, "at": "2026-12-26", "status": "decided", "text": "yes", "source": "record", "read": true}

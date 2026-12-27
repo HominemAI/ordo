@@ -10,7 +10,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect, test, type APIRequestContext, type TestInfo } from '@playwright/test';
@@ -360,5 +361,74 @@ test('a run held by a replica that is killed is finished by the other, once', as
       // A killed host writes no coverage profile, so it is not listed for one.
       await writeFile(`${isolated}/host-pids`, [first, b, ...(restarted?.pid ? [restarted.pid] : [])].join('\n') + '\n');
     }
+  });
+});
+
+// Before the fix, a listener of a pruned log skipped entries or read old ones
+// again. The horizon is set to its floor, 60 s, so this test waits that long
+// for its own edits to age past it, then prunes them away.
+test('after a prune, a change runs once and nothing is run again', async ({ request }, info) => {
+  test.setTimeout(300_000);
+  const env = { ORDO_LOG_UNDO_HORIZON_SECS: '60', ORDO_CHECKPOINT_KEY: '3'.repeat(64), ORDO_CHECKPOINT_KEY_ID: 'e2e' };
+  await withSite(request, info, env, async site => {
+    const hostEnv = JSON.parse(await readFile(`${isolated}/host-env.json`, 'utf8')) as Record<string, string>;
+    const ordo = async (...args: string[]) => (await exec(site.s.ordo, args, { env: { ...process.env, ...hostEnv }, timeout: 240_000 })).stdout;
+    const ids = await edits(site, 20);
+    await expect.poll(() => unstamped(site), { timeout: 60_000 }).toBe(0);
+    await drained(site);
+
+    const signed = await ordo('checkpoint', '--space', site.space, '--db', site.space, '--control-db', site.s.pg.db);
+    const upto = Number(/checkpoint upto (\d+)/.exec(signed)![1]);
+    const publicKey = /publish this to receivers: ([0-9a-f]{64})/.exec(signed)![1]!;
+    // A prune never removes the last entry, so the log goes on past the checkpoint.
+    ids.push(...await edits(site, 2));
+    await expect.poll(() => unstamped(site), { timeout: 60_000 }).toBe(0);
+    await drained(site);
+    const prune = ['prune', '--space', site.space, '--db', site.space, '--key-id', 'e2e', '--public-key', publicKey];
+    await expect.poll(async () => Number(/horizon at position (\d+)/.exec(await ordo(...prune, '--dry-run'))![1]), {
+      timeout: 90_000, intervals: [2000], message: 'the checkpointed entries pass the 60 s horizon',
+    }).toBeGreaterThanOrEqual(upto);
+    const pruned = await ordo(...prune);
+    expect(pruned).toContain('undoHorizon 60s');
+    expect(Number(/PRUNED\s+(\d+) entr/.exec(pruned)?.[1]), pruned).toBeGreaterThan(0);
+    const [[lowest]] = await sql('SELECT coalesce(min("idx"), -1) FROM "$commandlog"', site.space, site.s) as [[string]];
+    expect(Number(lowest), 'the oldest entries are gone').not.toBe(0);
+
+    // A new version with a second change routine on the same rows.
+    const folder = info.outputPath('program');
+    await mkdir(folder, { recursive: true });
+    const source = await readFile(site.s.program, 'utf8');
+    const changed = source.replace(/(\n {2}stamps: int = 0\n)/, '$1  echoes: int = 0\n');
+    expect(changed).not.toBe(source);
+    await writeFile(join(folder, 'site.ordo'), `${changed}
+routine echoPageEdits in marketing {
+  trigger when marketing.pageEdits.created
+  run:
+    set pageEdits(echoes >= 0) { echoes: echoes + 1 }
+}
+`);
+    await cp(join(dirname(site.s.program), 'fn'), join(folder, 'fn'), { recursive: true });
+    // By default tenants move to a new version a few at a time; move all at once.
+    await rows(await site.request.post(`${site.s.door}/op/std.deployment.setVersionSetting`, {
+      headers: { ...site.admin, 'Idempotency-Key': randomUUID() },
+      data: { setting: 'rollout.strategy', value: 'all', reason: 'e2e: every tenant takes the new version now' },
+    }));
+    await ordo('apply', folder, '--bump', '--direct', '--as', 'marketing-e2e', '--wait-secs', '200');
+    const echo = 'echoPageEdits:marketing.pageEdits.created';
+    await expect.poll(async () => (await sql(
+      `SELECT "position" FROM "$logconsumers" WHERE "consumer" = '${echo}'`, site.space, site.s)).length,
+    { timeout: 60_000, message: 'the new listener is registered' }).toBe(1);
+
+    const [after] = await edits(site, 1);
+    const trail = async () => Object.fromEntries((await sql('SELECT "id", "stamps", "echoes" FROM "pageEdits"', site.space, site.s))
+      .map(([id, stamped, echoed]) => [id!, [Number(stamped), Number(echoed)]]));
+    // The new routine runs for the new change only; the old one not again.
+    const expected = Object.fromEntries([...ids.map(id => [id, [1, 0]]), [after!, [1, 1]]]);
+    await expect.poll(trail, { timeout: 60_000 }).toEqual(expected);
+    await drained(site);
+    await ticks(site, 5);
+    await drained(site);
+    expect(await trail()).toEqual(expected);
+    await healthy(site);
   });
 });

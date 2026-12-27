@@ -599,7 +599,8 @@ separate so Playwright cannot mistake early startup for a ready test stack.
 Its fixture is `stampPageEdits` in `site.ordo`, which adds 1 to a page edit
 each time it runs for it: 1 is right, 2 is a change run twice, 0 a change
 lost. Each test boots its own stack with its own trigger timings, and makes a
-tenant, because routines do not run in `system`.
+tenant, because routines do not run in `system`. The after-a-prune case sets
+`ORDO_LOG_UNDO_HORIZON_SECS` to 60 and waits that long.
 
 - Alone, with no browser: `npx playwright test -c playwright.runs.config.ts`.
   `E2E_NO_BROWSER=1` is how the stack skips the passkey owner.

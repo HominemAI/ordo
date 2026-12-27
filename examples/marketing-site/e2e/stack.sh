@@ -13,12 +13,7 @@ door_b_port=${E2E_DOOR_B_PORT:-4851}
 door_b="http://localhost:$door_b_port"
 door="http://localhost:$door_port"
 page="http://localhost:$page_port"
-# Never one of the 3 ports above: the caller takes a 200 from the page port to
-# mean the whole stack is up, and a bootstrap page on that port answers it early.
-bootstrap_port=$page_port
-while [[ $bootstrap_port == "$page_port" || $bootstrap_port == "$door_port" || $bootstrap_port == "$door_b_port" ]]; do
-  bootstrap_port=$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{process.stdout.write(String(s.address().port));s.close()})')
-done
+bootstrap_port=$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{process.stdout.write(String(s.address().port));s.close()})')
 bootstrap_page="http://localhost:$bootstrap_port"
 for bin in "$ordo" "$host"; do
   [ -x "$bin" ] || { echo "Missing binary $bin" >&2; exit 1; }

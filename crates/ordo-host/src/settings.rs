@@ -1913,6 +1913,12 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_LOG_UNDO_HORIZON_SECS",
+        "The security stream and audit",
+        r#"7776000 (90 days)"#,
+        r#"60 to 315360000"#,
+    ),
+    s(
         "ORDO_EGRESS_DENY_CIDRS",
         "The security stream and audit",
         r#"none"#,

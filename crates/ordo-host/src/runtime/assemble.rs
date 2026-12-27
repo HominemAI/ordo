@@ -543,7 +543,15 @@ async fn assemble_program(
         stores,
         triggers,
         routines,
-        checkpoint_policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+        checkpoint_policy: ordo_exec::cadence::LogPolicy::for_pruning(
+            std::env::var(ordo_exec::cadence::UNDO_HORIZON_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(|detail| BootRefusal::Invalid {
+            var: ordo_exec::cadence::UNDO_HORIZON_ENV,
+            detail,
+        })?,
         checkpoint_signer: signer_for_workers,
         replica,
         usage_flush,

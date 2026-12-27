@@ -122,6 +122,36 @@ impl LogPolicy {
     };
 }
 
+/// The setting for [`LogPolicy::undo_horizon`], in seconds, as pruning
+/// reads it: `ordo prune` and the `commandlog.prune` worker.
+pub const UNDO_HORIZON_ENV: &str = "ORDO_LOG_UNDO_HORIZON_SECS";
+const UNDO_HORIZON_FLOOR_SECS: u64 = 60;
+const UNDO_HORIZON_CAP_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+
+impl LogPolicy {
+    /// The policy pruning follows: [`LogPolicy::DEFAULT`] with the undo
+    /// horizon [`UNDO_HORIZON_ENV`] gives. Unset or empty is the default; a
+    /// value out of range is refused, naming the setting.
+    pub fn for_pruning(raw: Option<&str>) -> Result<LogPolicy, String> {
+        let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(LogPolicy::DEFAULT);
+        };
+        match raw.parse::<u64>() {
+            Ok(n) if (UNDO_HORIZON_FLOOR_SECS..=UNDO_HORIZON_CAP_SECS).contains(&n) => {
+                Ok(LogPolicy {
+                    undo_horizon: Duration::from_secs(n),
+                    ..LogPolicy::DEFAULT
+                })
+            }
+            _ => Err(format!(
+                "`{raw}` is not a whole number of seconds from {UNDO_HORIZON_FLOOR_SECS} to \
+                 {UNDO_HORIZON_CAP_SECS}; the default is {}",
+                LogPolicy::DEFAULT.undo_horizon.as_secs()
+            )),
+        }
+    }
+}
+
 impl Default for LogPolicy {
     fn default() -> LogPolicy {
         LogPolicy::DEFAULT
@@ -498,4 +528,22 @@ async fn read(pool: &Pool, space: &SpaceId, tail: &str) -> Result<Vec<Attestatio
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LogPolicy;
+
+    #[test]
+    fn the_undo_horizon_setting_has_a_default_a_floor_and_a_cap() {
+        let secs = |raw| LogPolicy::for_pruning(raw).map(|p| p.undo_horizon.as_secs());
+        assert_eq!(secs(None), Ok(7_776_000));
+        assert_eq!(secs(Some("")), Ok(7_776_000));
+        assert_eq!(secs(Some("60")), Ok(60));
+        assert_eq!(secs(Some("315360000")), Ok(315_360_000));
+        for out in ["59", "315360001", "0", "90d"] {
+            let refusal = secs(Some(out)).unwrap_err();
+            assert!(refusal.contains("60 to 315360000"), "{refusal}");
+        }
+    }
 }

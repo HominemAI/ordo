@@ -30,10 +30,14 @@ export async function withDeployment(request: APIRequestContext, info: TestInfo,
   closeSync(fd);
   const done = new Promise<void>((resolve, reject) => { child.once('exit', () => resolve()); child.once('error', reject); });
   try {
+    // Ready is what this stack says of itself, in its own new log: the line it
+    // prints last, after `stack.json` is written and the page is up. A 200 from
+    // the page port is not enough. It has come early, and `stack.json` then
+    // still held the previous deployment of this directory, which is stopped.
     await expect.poll(async () => {
       if (child.exitCode !== null) throw new Error(`Isolated stack exited ${child.exitCode}`);
-      return request.get(`http://localhost:${page}/`, { timeout: 2000 }).then(r => r.status()).catch(() => 0);
-    }, { timeout: 120_000, intervals: [200], message: 'Isolated deployment becomes ready' }).toBe(200);
+      return readFile(`${isolated}/stack.log`, 'utf8');
+    }, { timeout: 120_000, intervals: [200], message: 'Isolated deployment becomes ready' }).toContain(`stack: marketing site at http://localhost:${page};`);
     await use(JSON.parse(await readFile(`${isolated}/stack.json`, 'utf8')));
   } finally {
     if (child.pid && child.exitCode === null) process.kill(-child.pid, 'SIGTERM');

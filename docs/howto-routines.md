@@ -181,7 +181,8 @@ Once, and only once:
 - A schedule fires once for the deployment, however many servers run.
 - The notices are queued after the commit. A run that rolled back tells nobody.
 - Write a body that marks its rows, as `fired` above, so the next run no longer matches them.
-- A crash between the commit and the queue loses that run's mail. It is never sent twice.
+- A crash between the commit and the queue loses that run's mail. So does a commit whose answer is lost, when the log cannot be read straight after it. The run's writes stand either way. It is not queued twice: a second execution of the run is refused, and queues nothing.
+- A queued notice is delivered at least once. A crash after the relay took it can send it again (`howto-sign-in.md` §9).
 
 `invalid_routine` refuses:
 
@@ -214,9 +215,24 @@ See `howto-pause.md` for what a pause is.
 
 ## Failures and retries
 
-- Runs are at-least-once. Write bodies that give the same result when run twice.
+**What happens once:**
+
+- **A run's writes.** A run can execute more than once, and its writes land once. The command log refuses the second one. That covers the rows of the tenant the run is in, in both kinds of body.
+- **A change's run.** A change is put in 1 run of each routine it wakes. 2 servers that read the log at the same moment, or a server that stops halfway, do not make a second run of it.
+
+**What can still happen twice.** Write a body that gives the same result when run twice where one of these matters:
+
+- **The body itself.** A run whose write did not land executes again. So does a run that found nothing to change: it left no entry, and a repeat reads the rows again.
+- **Mail.** A notice is queued once and delivered at least once.
+- **Anything outside the tenant's rows.** A call to another service is not undone when the write is refused.
+- **Around a rollout.** While servers of a version from before 2026-12-26 run beside new ones, 1 change can make 2 runs, and a run an old server executes can write twice.
+- **When a routine's trigger changes**, a server that stops while it hands the log over can wake the routine again for the last changes it read.
+- **After a tenant is restored.** The changes after the restored point are read again.
+
+**Retries:**
+
 - A failing run retries after 2s, 4s, 8s and 16s.
-- After 5 attempts it is dead-lettered.
+- After 5 attempts it is dead-lettered. The command log is asked first. A run that had committed is finished instead. When the log does not answer, the run waits for its lease to end and is asked again.
 - The server keeps serving.
 - The reason is in the log.
 
@@ -241,21 +257,38 @@ See `howto-pause.md` for what a pause is.
 - A server that is shut down in order lets its runs go on for `ORDO_WORKER_SHUTDOWN_GRACE_SECS`, 10 s by default, and gives back the ones that did not end. That attempt does not count.
 - A server that cannot renew drops the run. The run commits nothing, and another server has it, or will.
 - A dropped run stops at its next statement. The statement it is in goes on until it ends, 30 s at most by default, and keeps the run's row locks until then. The other server's run can wait on them.
-- Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over.
+- Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over. One of them commits. The other writes nothing and the run is finished.
 - A run that stops its server every time is dead-lettered after `ORDO_TRIGGERS_MAX_ATTEMPTS`, 5 by default, with the reason "the replica running attempt 5 stopped; no attempt is left". Runs that had begun beside it on that server lose that attempt too.
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.
+
+### The proof that a run was done
+
+- A run that wrote has 1 entry in the tenant's command log. The entry's correlation is made from the run's key.
+- It holds the rows before and after, and names the routine and its version. `ordo verify` proves it was not changed (`howto-audit.md`).
+- The correlation is `run-` and 32 hex digits: the start of the SHA-256 of the tenant's id, a newline and the run key.
+- While a split is being moved, the access grants it copies are entries of their own beside the run's, with their own correlations. They commit with it or not at all. The run's proof is the 1 entry with the run's correlation.
+- To look a run up by its key: `ordo triggers show --space <space> --run <key>` (`howto-operating.md`, "Looking a Routine Run Up").
+- When a second execution is refused, the log says `a second execution of run <key> in <tenant> (attempt <n>) was refused`, with the correlation.
+- `ordo_trigger_repeats_refused_total` counts them, by listener. It is not a failed attempt, and the run is not dead-lettered.
+- The refusal lasts as long as the entry does. A pruned entry refuses nothing.
+- A revert does not take the entry away. A run that was reverted and is executed again writes nothing, and the revert stands.
+- A new version does not change a queued run's key, so a run is refused across a deploy too.
+- A run that committed is not recorded as skipped when its tenant is paused before it comes due again.
+- Entries an older version wrote for a routine have a `cg_` correlation and name no run.
+- So has the entry of a run an older version queued with a key that 2 runs can share. Such a run is not refused, and can write twice.
 
 ### When a routine waits at an entry from a newer Ordo
 
 - After an image rollback, the log can hold an entry this Ordo cannot read. A triggered routine waits there and skips nothing.
 - `/health/deep` shows it as `waits_on_newer_entry` under `triggers.drain`, and so does the gauge `ordo_newer_entry_waits`. The log names the routine.
 - Run the newer Ordo again and the routine goes on.
+- A run whose own entry is in a newer form has committed. Its correlation says so. It is not run again, dead-lettered or recorded as skipped.
 
 ### Upgrading from a version without leases
 
 - A run an older version claimed and never finished is found by the new one. It runs again after `ORDO_TRIGGERS_ADOPT_GRACE_SECS`, 30 minutes by default.
 - A `coalesce` routine that such a run had stopped starts again then.
-- Old and new servers can run side by side. A run an old server claimed and has not finished when the grace ends can run twice. It is never lost. See `deploying.md`, "Shutdown".
+- Old and new servers can run side by side. A run an old server claimed and has not finished when the grace ends can run twice, and write twice: an older version gives its entry no run correlation. It is never lost. See `deploying.md`, "Shutdown".
 - The upgrade adds 2 indexes to `$triggerruns`. Writes to that table wait while they are built, which is short unless many runs are queued.
 - After a rollback, runs the new version had claimed at that moment stay claimed until a new version runs again.
 

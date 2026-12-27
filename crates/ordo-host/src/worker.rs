@@ -30,6 +30,9 @@ pub const TRIGGER_LOST_CLAIMS: &str = "ordo_trigger_lost_claims_total";
 /// `ordo_trigger_spared_total{listener}`: runs put back because the
 /// deployment was busy, with no attempt counted.
 pub const TRIGGER_SPARED: &str = "ordo_trigger_spared_total";
+/// `ordo_trigger_repeats_refused_total{listener}`: executions of a run whose
+/// write was already in the command log. They wrote nothing.
+pub const TRIGGER_REPEATS_REFUSED: &str = "ordo_trigger_repeats_refused_total";
 
 // ── the contract ─────────────────────────────────────────────────────────
 
@@ -269,6 +272,14 @@ pub trait RunHandler: Send + Sync + 'static {
         run: &'a Run,
         ctx: &'a WorkerCtx,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>>;
+
+    /// Whether an earlier attempt of `run` committed its writes. Asked
+    /// before a run is dead-lettered: a run that did its work is finished,
+    /// whatever became of the replica that did it. An error means it is not
+    /// known. A handler that keeps no such record answers no.
+    fn committed<'a>(&'a self, _run: &'a Run) -> BoxFut<'a, Result<bool, ordo_fault::Fail>> {
+        Box::pin(async { Ok(false) })
+    }
 
     /// What the runner calls: [`RunHandler::handle`], with the attempt
     /// counted first. That is right for any handler, and is why there is a

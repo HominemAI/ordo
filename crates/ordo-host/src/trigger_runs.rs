@@ -434,6 +434,34 @@ fn settled(metrics: &Metrics, run: &Run, how: &Settle, landed: Settled) -> bool 
     }
 }
 
+/// `how` again, unless it dead-letters a run whose writes are committed: that
+/// run finishes. `None` when it cannot be told now. The run is then left
+/// unsettled, and comes due again when its lease ends.
+async fn before_a_dead_letter(handler: &dyn RunHandler, run: &Run, how: Settle) -> Option<Settle> {
+    if !matches!(how, Settle::Take { .. }) {
+        return Some(how);
+    }
+    match handler.committed(run).await {
+        Ok(false) => Some(how),
+        Ok(true) => {
+            eprintln!(
+                "worker {RUNNER}: run {} in {} is finished and not dead-lettered: an earlier \
+                 attempt had committed",
+                run.run_key, run.space.0
+            );
+            Some(Settle::Finish)
+        }
+        Err(why) => {
+            eprintln!(
+                "worker {RUNNER}: run {} in {} is not dead-lettered yet: whether it committed \
+                 could not be read. It is looked at again when its lease ends: {why}",
+                run.run_key, run.space.0
+            );
+            None
+        }
+    }
+}
+
 /// Why a body was stopped before it ended.
 enum Cut {
     Gone(Gone),
@@ -580,7 +608,7 @@ impl Runs {
         let how = match triggers::past_last_attempt(lease.claim(), &self.settings.retries) {
             Some(why) => {
                 eprintln!(
-                    "worker {RUNNER}: run {} in {} dead-letters without running: {why}",
+                    "worker {RUNNER}: run {} in {} does not run again: {why}",
                     run.run_key, run.space.0
                 );
                 triggers::dead_letter(lease.claim().counted(), &why)
@@ -597,13 +625,15 @@ impl Runs {
                         return;
                     }
                 };
-                match self.execute(&ctx, handler, &run, &lease).await {
+                match self.execute(&ctx, handler.clone(), &run, &lease).await {
                     Some(how) => how,
                     None => return,
                 }
             }
         };
-        self.settle(&ctx, &run, &lease, &how).await;
+        if let Some(how) = before_a_dead_letter(handler.as_ref(), &run, how).await {
+            self.settle(&ctx, &run, &lease, &how).await;
+        }
     }
 
     /// Settle the run, trying until it lands or its lease ends.

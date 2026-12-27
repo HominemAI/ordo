@@ -1,10 +1,16 @@
-//! `ordo triggers` — see the listener cursors a space holds, and retire one.
+//! `ordo triggers` — see the listener cursors a space holds, retire one, and
+//! look a run up by its key.
 //!
 //! ```text
 //! ordo triggers ls          --space <spc> [--host <h> --token <t>] [--db <d>]
 //! ordo triggers deregister  --space <spc> --listener <name> [--as <who>] [--force]
 //!                           [--host <h> --token <t>] [--db <d>]
+//! ordo triggers show        --space <spc> --run <key> [--db <d>] [--control-db <d>]
 //! ```
+//!
+//! `show` answers whether a run committed, from the space's command log. It
+//! reads and records nothing, with the database credentials the other
+//! commands that read the log take.
 //!
 //! # Why a person runs this
 //!
@@ -52,7 +58,7 @@ use std::collections::BTreeSet;
 use ordo_commandlog::SpaceId;
 use ordo_exec::prune::{self, ConsumerKind};
 
-use crate::operator::{connect, Flags, Outcome};
+use crate::operator::{self, connect, control_pool, Flags, Outcome};
 
 /// The action name the security stream carries. Alerting keys off it, so it
 /// is asserted by a test.
@@ -65,7 +71,8 @@ pub const OP: &str = "ordo.triggers.deregister";
 
 const USAGE: &str = "ordo triggers ls --space <spc> [--host <h> --token <t>]\n\
                      ordo triggers deregister --space <spc> --listener <name> [--as <who>] \
-                     [--force] [--host <h> --token <t>]\n";
+                     [--force] [--host <h> --token <t>]\n\
+                     ordo triggers show --space <spc> --run <key> [--control-db <name>]\n";
 
 /// What the running deployment says about one listener cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +164,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `ordo triggers <ls | deregister>`. The subcommand is `flags.positional[0]`.
+/// `ordo triggers <ls | deregister | show>`. The subcommand is `flags.positional[0]`.
 pub async fn run(flags: Flags) -> Outcome {
     let Some(sub) = flags.positional.first().cloned() else {
         return Outcome::usage(USAGE.into());
@@ -167,9 +174,120 @@ pub async fn run(flags: Flags) -> Outcome {
     match sub.as_str() {
         "ls" => ls(flags).await,
         "deregister" => deregister(flags).await,
+        "show" => show(flags).await,
         other => Outcome::usage(format!(
             "unknown `ordo triggers` subcommand `{other}`\n{USAGE}"
         )),
+    }
+}
+
+/// `ordo triggers show`: did this run commit? Exit 0 when it did, 1 when it
+/// did not, 5 when that cannot be told, so a script can ask.
+async fn show(flags: Flags) -> Outcome {
+    use ordo_exec::triggers::{run_correlation, run_standing, RunStanding};
+    if let Err(e) = flags.only(&["--space", "--run", "--db", "--control-db"]) {
+        return Outcome::usage(e);
+    }
+    let (space, run) = match (flags.require("--space"), flags.require("--run")) {
+        (Ok(s), Ok(r)) => (SpaceId(s.to_string()), r.to_string()),
+        (Err(e), _) | (_, Err(e)) => return Outcome::usage(e),
+    };
+    let (pool, control) = match log_and_queue(&flags, &space).await {
+        Ok(p) => p,
+        // Nothing was read, so nothing is known of the run.
+        Err(o) => {
+            return Outcome::cannot_tell(format!("CANNOT TELL  {}\n", o.report.trim_end()));
+        }
+    };
+    let head = format!(
+        "space   {space}\nrun     {run}\ngroup   {}\n",
+        run_correlation(&space, &run).map_or("none".into(), |c| c.0)
+    );
+    let written = |e: &ordo_exec::commandlog::EntryPlace| match &e.actor {
+        Some(actor) => format!(
+            "at index {}, {}, by {actor}",
+            e.index,
+            e.at.map_or("no time".into(), |t| crate::signin::utc(t.0))
+        ),
+        None => format!(
+            "at index {}. A newer Ordo wrote the entry, so its time and actor are not read here",
+            e.index
+        ),
+    };
+    match run_standing(&pool, &control, &space, &run).await {
+        Ok(RunStanding::Committed { entry, reverted }) => {
+            let mut out = format!("{head}COMMITTED  {}\n", written(&entry));
+            if let Some(r) = reverted {
+                out.push_str(&format!(
+                    "REVERTED   {}. The run committed, and its writes were taken back\n",
+                    written(&r)
+                ));
+            }
+            Outcome::ok(out)
+        }
+        Ok(RunStanding::Queued { attempts }) => Outcome::failed(format!(
+            "{head}QUEUED  it has not committed. Attempts begun: {attempts}\n"
+        )),
+        Ok(RunStanding::DeadLettered(d)) => Outcome::failed(format!(
+            "{head}DEAD-LETTERED  it did not commit. It gave up after attempt {}, {}: {}\n",
+            d.attempts,
+            crate::signin::utc(d.at),
+            d.reason
+        )),
+        Ok(RunStanding::NotFound { log_from: 0 }) => Outcome::failed(format!(
+            "{head}NOT FOUND  no entry of the command log carries this run, and it is not queued \
+             or dead-lettered.\n\
+             A run that changed nothing or was skipped has no entry. Runs before this version \
+             carry no key, so their entries are not found by it.\n\
+             Check the key and the space. If runs are queued in another database, name it with \
+             --control-db.\n"
+        )),
+        Ok(RunStanding::NotFound { log_from }) => Outcome::cannot_tell(format!(
+            "{head}CANNOT TELL  no entry carries this run, and the entries before index \
+             {log_from} were pruned. Its entry may have been one of them.\n"
+        )),
+        Ok(RunStanding::KeyMayBeShared) => Outcome::cannot_tell(format!(
+            "{head}CANNOT TELL  a version before this one could give this key to 2 runs, so no \
+             entry carries it. A key that can be looked up starts with `clock-`, or its batch \
+             ends in a uuid.\n"
+        )),
+        Err(e) => Outcome::cannot_tell(format!("{head}CANNOT TELL  database: {e}\n")),
+    }
+}
+
+/// The database with the space's command log, and the one its runs are
+/// queued in. Without `--db` the deployment's record of where the space is
+/// answers. A `--db` that this record contradicts is refused: the log read
+/// there would be another one, and its silence would read as "no".
+async fn log_and_queue(
+    flags: &Flags,
+    space: &SpaceId,
+) -> Result<(ordo_exec::Pool, ordo_exec::Pool), Outcome> {
+    let Some(db) = flags.named_value("--db") else {
+        let control = operator::directory_pool(flags).await?;
+        let own = operator::tenant_pool(flags, &control, space)
+            .await
+            .map_err(|o| {
+                Outcome::failed(format!(
+                    "{}. If the space has a database of its own, name it with --db, and the one \
+                     its runs are queued in with --control-db",
+                    o.report.trim_end()
+                ))
+            })?;
+        return Ok((
+            own.map_or_else(|| control.clone(), |(pool, _)| pool),
+            control,
+        ));
+    };
+    let pool = connect(flags).await?;
+    let control = control_pool(flags, &pool).await?;
+    match operator::attachment(&control, space).await? {
+        Some(a) if a.db != db => Err(Outcome::failed(format!(
+            "the space's command log is in database `{}`, not in `{db}`. Name it with --db, and \
+             the one its runs are queued in with --control-db, or leave --db out",
+            a.db
+        ))),
+        _ => Ok((pool, control)),
     }
 }
 

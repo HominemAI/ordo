@@ -51,8 +51,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ordo_commandlog::{read_group, Actor, CommandGroup, CommandKind, SpaceId};
+use ordo_commandlog::{read_group, Actor, CommandGroup, CommandKind, CorrelationId, SpaceId};
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
+use sha2::{Digest, Sha256};
 
 use ordo_conformance::write::WriteDb;
 
@@ -266,10 +267,13 @@ pub struct Batch {
 /// publishes work and effect in the same instant. There is no outbox and no
 /// delivery bookkeeping because there is no window for one to cover.
 ///
-/// The batch id is derived from `(space, listener, first_at)` of the batch
-/// it opened — deterministic, so a retried transaction that re-opens the
-/// same batch produces the same run key and §7's "redelivery is a no-op"
-/// holds through a retry as well as through a redelivery.
+/// **The batch id is unique**: `b-<listener>-<opened at>-<uuid>`, drawn as
+/// the batch opens and kept while it is open. The time alone is not enough.
+/// 2 batches opened in the same second had one id and so one run key, and
+/// [`fire_due`] dropped the second while the first run was queued. It is not
+/// derived from the first event either: a replayed window can open with the
+/// same event and carry newer ones. A transaction that is retried rolled its
+/// batch back, so nothing needs the id to come out the same.
 pub async fn accumulate(
     tx: &TxConn,
     listener: &Listener,
@@ -277,11 +281,11 @@ pub async fn accumulate(
     now: u64,
 ) -> Result<(), PoolError> {
     let key = listener.key();
-    let batch = format!("b-{}-{}", key, now);
+    let batch = format!("b-{key}-{now}-");
     tx.rows(&format!(
         "INSERT INTO \"$triggerbatches\" \
            (\"space\", \"listener\", \"batch\", \"first_at\", \"last_at\", \"ids\", \"events\") \
-         VALUES ({space}, {lk}, {b}, {now}, {now}, {ids}, {evs}) \
+         VALUES ({space}, {lk}, {b} || gen_random_uuid(), {now}, {now}, {ids}, {evs}) \
          ON CONFLICT (\"space\", \"listener\") DO UPDATE SET \
            \"last_at\" = {now}, \
            \"ids\" = CASE WHEN position({id_probe} in \"$triggerbatches\".\"ids\") > 0 \
@@ -485,7 +489,63 @@ pub struct Run {
     pub events: Vec<String>,
 }
 
+/// **The correlation of the one command group a run may commit**: `run-`
+/// and 32 hex digits, the start of the SHA-256 of the tenant's id, a newline
+/// and the run key.
+///
+/// The chain holds a correlation once in a tenant, so a run executed twice
+/// commits once. Every attempt has the same key and so the same correlation.
+/// The tenant is in it because a clock run has one key in every tenant, and
+/// a correlation names one group of the deployment.
+///
+/// A digest and not the key, because a key holds `:` and `@` and passes 64
+/// bytes, and `ordo_secevent::correlation::adopt` replaces such an id: the
+/// key release of a revert (`rev-run-...`) would no longer name the revert.
+///
+/// `None` for a key that may name more than 1 run ([`names_one_run`]). Such
+/// a run is logged under a minted correlation, as every run once was: the
+/// chain must not refuse the second run's own changes.
+pub fn run_correlation(space: &SpaceId, run_key: &str) -> Option<CorrelationId> {
+    if !names_one_run(run_key) {
+        return None;
+    }
+    let digest = Sha256::digest(format!("{}\n{run_key}", space.0));
+    Some(CorrelationId(format!(
+        "run-{}",
+        &ordo_crypto::hex(&digest)[..32]
+    )))
+}
+
+/// Whether `run_key` can never be another run's too.
+///
+/// A clock run's cannot: a schedule fires at most once a second. A batch's
+/// cannot when its id ends in the uuid [`accumulate`] draws. A replica of
+/// the version before opens batches whose id ends in the second, and 2 of
+/// those can share one key while a rollout goes on.
+fn names_one_run(run_key: &str) -> bool {
+    if run_key.starts_with("clock-") {
+        return true;
+    }
+    let Some((batch, _routine)) = run_key.rsplit_once(':') else {
+        return false;
+    };
+    let id = batch.as_bytes();
+    let Some(at) = id.len().checked_sub(37) else {
+        return false;
+    };
+    id[at] == b'-'
+        && id[at + 1..].iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 impl Run {
+    /// [`run_correlation`] of this run.
+    pub fn correlation(&self) -> Option<CorrelationId> {
+        run_correlation(&self.space, &self.run_key)
+    }
+
     /// The `$trigger` this run hands its body.
     pub fn context(&self, at: u64) -> TriggerContext {
         TriggerContext {
@@ -660,14 +720,129 @@ pub struct DeadLetter {
     pub reason: String,
 }
 
+/// What became of one run, by its key ([`run_standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunStanding {
+    /// Its write is in the tenant's command log. `reverted` is the entry
+    /// that took it back, when one did and no later one put it back.
+    Committed {
+        entry: crate::commandlog::EntryPlace,
+        reverted: Option<crate::commandlog::EntryPlace>,
+    },
+    /// It is waiting, or a replica has it. `attempts` have begun.
+    Queued { attempts: i32 },
+    /// It gave up, and wrote nothing.
+    DeadLettered(DeadLetter),
+    /// Neither the log nor the queue holds it. It changed nothing, was
+    /// skipped, never existed, or was written by a version whose entries
+    /// carry no run key. Entries before index `log_from` were pruned, and
+    /// its own may have been one of them when that is not 0.
+    NotFound { log_from: u64 },
+    /// Its key may be another run's too ([`run_correlation`] is `None`), so
+    /// the log cannot be asked about this one.
+    KeyMayBeShared,
+}
+
+/// **Did this run commit?** Read from the tenant's command log by the run's
+/// correlation ([`run_correlation`]), 1 indexed read, and only when it is not
+/// there from the queue and the dead letters.
+///
+/// The log is asked first because it is the proof: a run whose write
+/// committed can still be queued, its settle lost. It is asked again after
+/// the queue, because a run can commit and leave the queue between the 2
+/// reads. `log_pool` is the tenant's database and `runs_pool` the one its
+/// runs are queued in.
+pub async fn run_standing(
+    log_pool: &Pool,
+    runs_pool: &Pool,
+    space: &SpaceId,
+    run_key: &str,
+) -> Result<RunStanding, PoolError> {
+    let store =
+        crate::commandlog::PgStore::new(log_pool.clone(), tokio::runtime::Handle::current());
+    let Some(correlation) = run_correlation(space, run_key) else {
+        return Ok(RunStanding::KeyMayBeShared);
+    };
+    if let Some(done) = committed_as(&store, space, &correlation).await? {
+        return Ok(done);
+    }
+    let waiting = queued_or_dead(runs_pool, space, run_key).await?;
+    if let Some(done) = committed_as(&store, space, &correlation).await? {
+        return Ok(done);
+    }
+    Ok(match waiting {
+        Some(standing) => standing,
+        None => RunStanding::NotFound {
+            log_from: prune::verifiable_from(log_pool, space).await?,
+        },
+    })
+}
+
+/// [`RunStanding::Committed`] when the log holds `correlation`. A revert's
+/// correlation is made from the one it reverts, and a revert of that is a
+/// redo, so the last of them says whether the run's write stands.
+async fn committed_as(
+    store: &crate::commandlog::PgStore,
+    space: &SpaceId,
+    correlation: &CorrelationId,
+) -> Result<Option<RunStanding>, PoolError> {
+    let Some(entry) = store.try_place_of(space, correlation).await? else {
+        return Ok(None);
+    };
+    let mut reverted = None;
+    let mut next = ordo_commandlog::revert_correlation(correlation);
+    while let Some(place) = store.try_place_of(space, &next).await? {
+        reverted = match reverted {
+            None => Some(place),
+            Some(_) => None,
+        };
+        next = ordo_commandlog::revert_correlation(&next);
+    }
+    Ok(Some(RunStanding::Committed { entry, reverted }))
+}
+
+/// The run in the queue, else in the dead letters.
+async fn queued_or_dead(
+    runs_pool: &Pool,
+    space: &SpaceId,
+    run_key: &str,
+) -> Result<Option<RunStanding>, PoolError> {
+    let key = format!(
+        "\"space\" = {} AND \"run_key\" = {}",
+        sql_lit(&space.0),
+        sql_lit(run_key)
+    );
+    let queued = runs_pool
+        .rows(&format!(
+            "SELECT \"attempts\" FROM \"$triggerruns\" WHERE {key}"
+        ))
+        .await?;
+    if let Some(row) = queued.first() {
+        let attempts = row.first().and_then(|c| c.as_deref());
+        return Ok(Some(RunStanding::Queued {
+            attempts: attempts.and_then(|a| a.parse().ok()).unwrap_or(0),
+        }));
+    }
+    let dead = dead_letters_where(runs_pool, space, &key).await?;
+    Ok(dead.into_iter().next().map(RunStanding::DeadLettered))
+}
+
 /// The operator surface. §7 calls a dead letter "an operator alert", and an
 /// alert nobody can enumerate is a log line.
 pub async fn dead_letters(pool: &Pool, space: &SpaceId) -> Result<Vec<DeadLetter>, PoolError> {
+    dead_letters_where(pool, space, &format!("\"space\" = {}", sql_lit(&space.0))).await
+}
+
+/// The dead letters of `space` that `condition` picks.
+async fn dead_letters_where(
+    pool: &Pool,
+    space: &SpaceId,
+    condition: &str,
+) -> Result<Vec<DeadLetter>, PoolError> {
     let rows = pool
         .rows(&format!(
             "SELECT \"run_key\", \"listener\", \"attempts\", \"at\", \"reason\" \
-             FROM \"$deadletters\" WHERE \"space\" = {} ORDER BY \"at\", \"run_key\"",
-            sql_lit(&space.0)
+             FROM \"$deadletters\" WHERE {condition} ORDER BY \"at\", \"run_key\""
         ))
         .await?;
     Ok(rows
@@ -798,10 +973,9 @@ pub async fn retire_listener(
 /// into the batch, then advance the cursor.
 ///
 /// **The order matters and is the guarantee.** The cursor advances only
-/// after the batch upsert has committed, so a crash mid-drain replays the
-/// window and re-accumulates — at-least-once, exactly as promised, and
-/// harmless because row ids are a set. Advancing first would have been
-/// at-most-once wearing the same code.
+/// after the batch upsert has committed, so a crash mid-drain reads the
+/// window again. Advancing first would lose it. What was already batched is
+/// not batched again ([`open_window`]).
 ///
 /// Ordering is **per space only**, which is §7's promise and also the only
 /// one the chain can keep: `$commandlog` is a per-space total order and
@@ -823,8 +997,10 @@ pub async fn drain_listener(
 /// The cursor and the chain are read on `log_pool`, the tenant's database,
 /// because the cursor is what pins that database's pruning floor. The batch
 /// is written on `runs_pool`, where the runs are claimed. The order is the
-/// same guarantee: the batch commits first, the cursor advances after, so a
-/// crash between them replays the window.
+/// same guarantee: the batch commits first, the cursor advances after. The
+/// 2 are in 2 databases, so the batch's side keeps its own position
+/// ([`open_window`]): a crash between them, or a second replica that read
+/// the same cursor, adds nothing twice.
 ///
 /// A listener with no cursor reads nothing. Its cursor was retired, by a
 /// person or by a newer version that took over its routine (audit
@@ -878,8 +1054,18 @@ pub async fn drain_listener_to(
         return stopped.map_or(Ok(0), Err);
     }
     let read = groups.len();
-    let tx = runs_pool.begin().await?;
-    for group in &groups {
+    let window: Vec<&CorrelationId> = groups.iter().map(|g| &g.correlation).collect();
+    let (tx, seen) = open_window(
+        store,
+        runs_pool,
+        space,
+        &listener.key(),
+        from,
+        next,
+        &window,
+    )
+    .await?;
+    for group in groups.iter().skip(seen) {
         for event in events_of(group) {
             if listener.matches(&event) {
                 accumulate(&tx, listener, &event, now).await?;
@@ -889,6 +1075,130 @@ pub async fn drain_listener_to(
     tx.commit().await?;
     prune::advance_consumer(log_pool, space, &listener.key(), next, now).await?;
     stopped.map_or(Ok(read), Err)
+}
+
+/// How far a listener's batches have read a tenant's log.
+struct Drained {
+    /// The chain index after its last window's last entry: what the cursor
+    /// is moved to, and never a count of rows.
+    position: u64,
+    /// The correlation of that window's last entry, which names the entry
+    /// whatever has become of the positions before it.
+    last: CorrelationId,
+}
+
+/// Begin the transaction that batches one window of the log, and answer how
+/// many of the window's entries, from its start, are batched already.
+///
+/// The listener's drained position is moved to `next` in that transaction,
+/// from the value this drain read and from no other. So of 2 drains that
+/// read one cursor, the second finds the position moved and starts after it.
+/// A drain that died before it moved the cursor left the position moved too,
+/// and the next one skips what it batched. In both cases the batch may have
+/// fired by now, so the batch row itself cannot say.
+///
+/// The cursor and not this position says where to read. A tenant that was
+/// restored or made again has an older cursor and a chain without the entry
+/// named here, and then nothing in the window is batched.
+async fn open_window(
+    store: &crate::commandlog::PgStore,
+    runs_pool: &Pool,
+    space: &SpaceId,
+    listener: &str,
+    from: u64,
+    next: u64,
+    window: &[&CorrelationId],
+) -> Result<(TxConn, usize), PoolError> {
+    let Some(end) = window.last() else {
+        return Ok((runs_pool.begin().await?, 0));
+    };
+    let row = format!(
+        "\"space\" = {} AND \"listener\" = {}",
+        sql_lit(&space.0),
+        sql_lit(listener)
+    );
+    loop {
+        let held = runs_pool
+            .rows(&format!(
+                "SELECT \"position\", \"last\" FROM \"$triggerdrains\" WHERE {row}"
+            ))
+            .await?;
+        let held = held.first().map(|r| drained_of(r)).transpose()?;
+        let seen = match &held {
+            None => 0,
+            Some(d) => already_batched(store, space, d, from, window).await?,
+        };
+        let tx = runs_pool.begin().await?;
+        if seen == window.len() {
+            return Ok((tx, seen));
+        }
+        let moved = match &held {
+            None => format!(
+                "INSERT INTO \"$triggerdrains\" (\"space\", \"listener\", \"position\", \"last\") \
+                 VALUES ({}, {}, {next}, {}) \
+                 ON CONFLICT (\"space\", \"listener\") DO NOTHING RETURNING 1",
+                sql_lit(&space.0),
+                sql_lit(listener),
+                sql_lit(&end.0)
+            ),
+            Some(d) => format!(
+                "UPDATE \"$triggerdrains\" SET \"position\" = {next}, \"last\" = {} \
+                 WHERE {row} AND \"position\" = {} AND \"last\" = {} RETURNING 1",
+                sql_lit(&end.0),
+                d.position,
+                sql_lit(&d.last.0)
+            ),
+        };
+        if !tx.rows(&moved).await?.is_empty() {
+            return Ok((tx, seen));
+        }
+        // Another drain moved it since it was read, and committed. Look
+        // again: each turn here is a window some drain finished.
+        tx.rollback().await?;
+    }
+}
+
+fn drained_of(r: &[Option<String>]) -> Result<Drained, PoolError> {
+    let position = r.first().cloned().flatten().and_then(|p| p.parse().ok());
+    let last = r.get(1).cloned().flatten();
+    match (position, last) {
+        (Some(position), Some(last)) => Ok(Drained {
+            position,
+            last: CorrelationId(last),
+        }),
+        _ => Err(PoolError::Db("a drained position is unreadable".into())),
+    }
+}
+
+/// How many of `window`'s entries, from its start, are at or before the last
+/// one batched.
+async fn already_batched(
+    store: &crate::commandlog::PgStore,
+    space: &SpaceId,
+    drained: &Drained,
+    from: u64,
+    window: &[&CorrelationId],
+) -> Result<usize, PoolError> {
+    if let Some(i) = window.iter().position(|c| **c == drained.last) {
+        return Ok(i + 1);
+    }
+    // The ordinary case: this window starts where the last one ended.
+    if drained.position == from {
+        return Ok(0);
+    }
+    // The last one batched is after this window, before it, or in a chain
+    // this tenant no longer has.
+    let Some(last) = store.try_place_of(space, &drained.last).await? else {
+        return Ok(0);
+    };
+    let end = match window.last() {
+        Some(c) => store.try_place_of(space, c).await?,
+        None => None,
+    };
+    Ok(match end {
+        Some(end) if last.index > end.index => window.len(),
+        _ => 0,
+    })
 }
 
 // ── the clock ────────────────────────────────────────────────────────────
@@ -1253,6 +1563,40 @@ mod tests {
         );
         assert!(k.contains(&EventKind::Fed));
         assert!(k.contains(&EventKind::Ingested));
+    }
+
+    /// The security stream takes a run's correlation, and its revert's, as
+    /// given. 1 key in 2 tenants is 2 correlations.
+    #[test]
+    fn a_run_s_correlation_is_one_the_security_stream_keeps() {
+        let uuid = "0b8f8a3e-6a0e-4c5e-9d0b-0123456789ab";
+        let listener = "tally:market.orders.created".repeat(9);
+        let key = format!("b-{listener}-100-{uuid}:tally@1");
+        let (a, b) = (SpaceId("a".into()), SpaceId("b".into()));
+        let of = |s: &SpaceId, k: &str| run_correlation(s, k).expect("a unique key");
+        let c = of(&a, &key);
+        assert_eq!(c, of(&a, &key));
+        assert_ne!(c, of(&b, &key));
+        assert_ne!(c, of(&a, "clock-100:tally@1"));
+        let revert = ordo_commandlog::revert_correlation(&c);
+        for id in [c, revert] {
+            assert_eq!(ordo_secevent::correlation::adopt(&id.0), id);
+        }
+    }
+
+    /// The keys a version before made can name 2 runs, so they name none.
+    #[test]
+    fn a_key_that_can_be_shared_has_no_correlation() {
+        let a = SpaceId("a".into());
+        for key in [
+            "b-tally:market.orders.created-1766700000:tally@1",
+            "b-tally:x-1766700000-0b8f8a3e:tally@1",
+            "0b8f8a3e-6a0e-4c5e-9d0b-0123456789ab:tally@1",
+            "early",
+            "",
+        ] {
+            assert_eq!(run_correlation(&a, key), None, "{key}");
+        }
     }
 
     #[test]

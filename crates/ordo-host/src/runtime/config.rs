@@ -373,7 +373,7 @@ fn handoff_secs_from(raw: Option<&str>) -> Result<u64, BootRefusal> {
 /// One bounded number setting: unset is `default`; anything outside
 /// `min..=max` refuses the boot, naming the setting, the bounds and the
 /// default.
-fn bounded_setting(
+pub(super) fn bounded_setting(
     env: &dyn Fn(&str) -> Option<String>,
     var: &'static str,
     default: u64,
@@ -1543,6 +1543,33 @@ fn check_pool_limits() -> Result<(), BootRefusal> {
         ordo_exec::PoolLimits::DEFAULT_WRITE_RETRY_MAX.as_millis() as u64,
         1,
         ordo_exec::PoolLimits::MAX_WRITE_RETRY_MAX_MS,
+    )?;
+    // How long a write waits to hold up others, and may do so. The same.
+    let (wait, most, erase) = (
+        ordo_exec::PoolLimits::WRITE_ALONE_WAIT_MS,
+        ordo_exec::PoolLimits::WRITE_ALONE_MAX_SECS,
+        ordo_exec::PoolLimits::ERASE_WAIT_SECS,
+    );
+    bounded_setting(
+        &env,
+        ordo_exec::WRITE_ALONE_WAIT_ENV,
+        ordo_exec::PoolLimits::DEFAULT_WRITE_ALONE_WAIT.as_millis() as u64,
+        *wait.start(),
+        *wait.end(),
+    )?;
+    bounded_setting(
+        &env,
+        ordo_exec::WRITE_ALONE_MAX_ENV,
+        ordo_exec::PoolLimits::DEFAULT_WRITE_ALONE_MAX.as_secs(),
+        *most.start(),
+        *most.end(),
+    )?;
+    bounded_setting(
+        &env,
+        ordo_exec::ERASE_WAIT_ENV,
+        ordo_exec::PoolLimits::DEFAULT_ERASE_WAIT.as_secs(),
+        *erase.start(),
+        *erase.end(),
     )?;
     // The door's store pool, read at `assemble_program`. Refused here
     // naming the range.

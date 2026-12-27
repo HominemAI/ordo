@@ -137,6 +137,17 @@ impl Reader {
 
     /// [`Reader::start`] with the peer `notes` at `address`.
     async fn start_at(name: &str, ids: &Ids, address: &str) -> Reader {
+        Reader::start_with(name, ids, address, ordo_exec::PoolLimits::from_env(), None).await
+    }
+
+    /// [`Reader::start_at`], with the client `fetch` in place of the real one.
+    async fn start_with(
+        name: &str,
+        ids: &Ids,
+        address: &str,
+        limits: ordo_exec::PoolLimits,
+        fetch: Option<Arc<dyn PeerFetch>>,
+    ) -> Reader {
         let source = format!("{FIXTURE}\n{READER}");
         let mut f = Fixture::from_source(&source, SEED).expect("the grantee compiles");
         let vars: HashMap<String, String> = HashMap::from([
@@ -155,13 +166,12 @@ impl Reader {
         let f = Arc::new(f);
         let pg = Pg::scoped(&format!("ordo_peerg_routine_{name}"));
         f.reset(&pg).expect("seeded");
-        let pool = Pool::connect(PoolConfig {
+        let cfg = PoolConfig {
             db: pg.db.clone(),
             size: 4,
             ..PoolConfig::from_env()
-        })
-        .await
-        .expect("a pool");
+        };
+        let pool = Pool::connect_with(cfg, limits).await.expect("a pool");
         ordo_host::routines::ensure_tables(&pool)
             .await
             .expect("the skip table");
@@ -201,9 +211,9 @@ impl Reader {
                 space: ordo_conformance::fixture_space(),
             },
         );
-        deployment.set_peer_reads(Arc::new(
-            ordo_host::peer_reads::DoorReads::new(client, settings).with_directory(pool.clone()),
-        ));
+        let door =
+            ordo_host::peer_reads::DoorReads::new(client, settings).with_directory(pool.clone());
+        deployment.set_peer_reads(fetch.unwrap_or_else(|| Arc::new(door)));
         Reader {
             runner: RoutineRunner {
                 spaces: ordo_host::spaces::Spaces::new(deployment),
@@ -242,7 +252,7 @@ impl Reader {
         };
         let ran = self
             .runner
-            .run(&run, &self.pool, &active, &*self.now)
+            .run(&run, &self.pool, &active, &*self.now, None)
             .await?;
         assert_eq!(ran, ordo_host::routines::Ran::Ended);
         Ok(())
@@ -738,7 +748,7 @@ async fn a_full_pool_under_a_run_is_busy() {
     };
     let e = reader
         .runner
-        .run(&run, &full, &active, &*reader.now)
+        .run(&run, &full, &active, &*reader.now, None)
         .await
         .expect_err("no connection to record the skip on");
     assert_eq!(e.store_class(), Some(ordo_fault::FaultClass::Busy), "{e}");
@@ -789,4 +799,51 @@ async fn a_refusal_of_the_whole_call_still_fails_the_run() {
     assert!(why.contains("access_denied"), "{why}");
     assert!(!why.contains("tenant_not_let_in"), "{why}");
     assert_eq!(reader.accounts(X), ["acc_a=-", "acc_b=-"]);
+}
+
+/// A granter that answers each call after 3 s.
+struct Slow(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl PeerFetch for Slow {
+    async fn fetch(
+        &self,
+        _: &Pool,
+        _: Option<&str>,
+        _: &[String],
+        _: &Fetch,
+    ) -> Result<Vec<serde_json::Map<String, Value>>, ordo_exec::peer_reads::PeerReadFail> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        Ok(Vec::new())
+    }
+    fn batch_keys(&self) -> usize {
+        100
+    }
+}
+
+/// A routine on its last try holds up its tenant while it asks a slow peer in
+/// 4 tenants, 3 s each. At its limit of 1 s the call it is in is left and no
+/// other is made. It held the tenant until the last had answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_at_its_limit_leaves_the_peer_it_is_asking() {
+    let ids = Ids::start("r_limit").await;
+    let limits = ordo_exec::PoolLimits {
+        write_retries: 0,
+        write_alone_max: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slow = Some(Arc::new(Slow(calls.clone())) as Arc<dyn PeerFetch>);
+    let reader = Reader::start_with("limit", &ids, "http://127.0.0.1:9", limits, slow).await;
+    for n in 0..4 {
+        reader.account(X, &format!("a{n}"), Some(&format!("spc_{n}")), "e");
+    }
+    let began = std::time::Instant::now();
+    let why = reader.run("nameAccounts", X, &[]).await;
+    let took = began.elapsed();
+    let why = why.expect_err("it gave way").to_string();
+    assert!(why.contains("ORDO_WRITE_ALONE_MAX_SECS"), "{why}");
+    assert!(took < std::time::Duration::from_millis(2500), "{took:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

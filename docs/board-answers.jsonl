@@ -2178,3 +2178,5 @@
 {"seq": 2181, "item": "measurements", "ask": 2, "at": "2026-12-27T16:32:35Z", "status": "open", "text": "Sure, there's nothing running there yet though. Let me know what you may need from it, but you have the ability to deploy to smg infra", "source": "page", "read": true}
 {"seq": 2182, "item": "measurements", "ask": 0, "at": "2026-12-27T16:32:38Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2183, "item": "measurements", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "Sure, there's nothing running there yet though. Let me know what you may need from it, but you have the ability to deploy to smg infra", "source": "record", "read": true}
+{"seq": 2184, "item": "live-instance", "ask": 1, "at": "2026-12-27T16:33:06Z", "status": "open", "text": "Yes, once today's open pull requests are merged and the e2e runs are counted.", "source": "page", "read": true}
+{"seq": 2185, "item": "live-instance", "ask": 0, "at": "2026-12-27T16:33:09Z", "status": "decided", "text": "", "source": "page", "read": true}

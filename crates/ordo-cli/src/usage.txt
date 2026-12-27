@@ -519,7 +519,7 @@ still open the database (`--db <name>`, no `--direct`);
       guard before and after. History is never rewritten.
       `--as` is asserted, not authenticated: this is a deployment owner tool
       holding database credentials. It checks authorization, not
-      identity. See the `operator` module docs.
+      identity. See the `deployment` module docs.
 
 limits and metering:
   ordo quota set  --space <spc> --quantity <requests|rows_returned>

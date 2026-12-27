@@ -789,8 +789,11 @@ No person is calling, so the ops run by a routine's rules:
 - **A schedule run has no bound.**
 - An op that reads `$caller` is refused by `ordo check`.
 - Its writes are changes like any other. An op that updates the entity a
-  `when ... updated` function listens to wakes that function again. Give the
-  op a condition that stops matching once it has run.
+  `when ... converged` or `when ... written` function listens to wakes that
+  function again. `ordo check` warns about it. Give the op a condition that
+  is false once it has run, such as `set notes(id == $id and seen == false)
+  { seen: true }`, or listen to a narrower change. See
+  [howto-routines.md](howto-routines.md), "A routine that wakes itself".
 - A read answers its first page, 50 rows.
 - Each op call is its own transaction. A run that fails keeps what it
   wrote, and the retry runs the code again. Write ops that are safe to

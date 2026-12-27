@@ -363,6 +363,9 @@ secret llmKey for api.anthropic.com
 - A woken function's `uses` ops run by a routine's rules: guards pass, and
   on a change run they reach the changed rows and one ref away. `unguarded`
   on the function lifts that bound.
+- A routine or function that writes the entity it listens to can wake
+  itself, and `ordo check` warns. Make the write's condition false once it
+  has run: `set notes(id == $id and seen == false) { seen: true }`.
 - The page calls the others by name (`client.callFunction`, `useFunction`).
   The body is at most `ORDO_FN_BODY_BYTES` (1 MiB).
   `ordo fn runs` and `ordo fn log` show what happened.

@@ -145,6 +145,23 @@ routine rebuildAll {
 
 - The refusal is `routine_out_of_bound`.
 
+## A routine that wakes itself
+
+A routine's writes are changes like any other. One that writes the entity it listens to, with a kind it listens to, wakes itself again. Nothing stops the loop: `debounce` and `coalesce` only slow it down.
+
+`ordo check` warns about it, for routines and for triggered functions. The program still checks and applies.
+
+```
+warning: shop.ordo:21:3: routine `touch` is woken by `shop.orders.written`, and its body converges `orders`: a run can wake it again. Give the write a condition that is false once it has run, or listen to a narrower change: `created` or `deleted`.
+```
+
+- A `set` on a row that exists raises `converged`, even when no value changes. So a `created` routine that only updates the row does not wake itself.
+- A `del` raises `deleted` on the row and on every row it owns.
+- The warning goes away when the write makes its own condition false: `set orders(reviewed == false) { reviewed: true }`. In an `each` body, the pipeline's filter is that condition.
+- The check compares literals, `null` and parameters. A condition on another field, on a ref's field, or with `<` and `>` is still warned about.
+- A bounded routine on `deleted` is not warned about. The rows it may touch are gone.
+- Two routines that wake each other are not looked for.
+
 ## Parameters
 
 - Only `$now: datetime` and `$today: date` exist.

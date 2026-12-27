@@ -468,6 +468,7 @@
     "crates/ordo-plan/src/interface.rs",
     "crates/ordo-plan/src/lib.rs",
     "crates/ordo-plan/src/public.rs",
+    "crates/ordo-plan/src/rewake.rs",
     "crates/ordo-plan/src/whole.rs",
     "crates/ordo-plan/src/writes.rs",
     "crates/ordo-playground/src/lib.rs",

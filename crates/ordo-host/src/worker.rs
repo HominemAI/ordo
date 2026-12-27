@@ -23,6 +23,9 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// `ordo_trigger_deadletters_total{listener}`.
 pub const TRIGGER_DEADLETTERS: &str = "ordo_trigger_deadletters_total";
+/// `ordo_trigger_lost_claims_total{listener}`: runs this replica had
+/// claimed and no longer has.
+pub const TRIGGER_LOST_CLAIMS: &str = "ordo_trigger_lost_claims_total";
 
 // ── the contract ─────────────────────────────────────────────────────────
 

@@ -383,12 +383,22 @@ and unmentioned is a feature a deployment owner believes is on. No secret, no
 derived secret, and no length of a secret appears in it.
 
 **Shutdown** is `SIGTERM` or `SIGINT`: stop accepting, drain in-flight HTTP
-bounded by `ORDO_SHUTDOWN_GRACE_SECS`, cancel the workers, flush the
+bounded by `ORDO_SHUTDOWN_GRACE_SECS`, cancel the workers and give their
+unfinished routine runs back to the other replicas, flush the
 security drain (the count is logged: a bounded, known loss of audit record
 belongs in the log rather than in nobody's memory), release leadership,
 close the pool. **`terminationGracePeriodSeconds` must exceed
 `ORDO_SHUTDOWN_GRACE_SECS`**: a platform grace equal to the app's is a
 SIGKILL wearing a rollout's clothes.
+
+**Upgrading from a version without run leases.** Old and new replicas can
+serve side by side during the rollout.
+
+- Do not leave an old replica running, or frozen, for longer than
+  `ORDO_TRIGGERS_ADOPT_GRACE_SECS` (30 minutes by default) beside new ones.
+  An old replica claims 16 routine runs at a time and runs them one after
+  another. Those it has not finished by then are run by a new replica too.
+- Such a run executes twice. None is lost.
 
 **No TLS, in either direction.** The binary serves plain HTTP and expects a
 proxy or an ingress to terminate; `ORDO_HOST_ADDR=0.0.0.0:8080` on a public

@@ -1583,7 +1583,7 @@ impl Worker for Stumbles {
     }
     fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            if self.0.fetch_add(1, Ordering::SeqCst) % 12 == 0 {
+            if self.0.fetch_add(1, Ordering::SeqCst).is_multiple_of(12) {
                 return Err(WorkerError("for the test".into()));
             }
             Ok(Progress::idle())

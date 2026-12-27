@@ -835,9 +835,12 @@ TOKEN=$(curl -s "$ENDPOINT" \
   --data-urlencode "client_assertion=$(node assertion.mjs nightly-report "$ENDPOINT")" \
   -d audience=notes | node -p 'JSON.parse(require("fs").readFileSync(0)).access_token')
 
-curl -s https://notes.example.com/op/std.notes.list -H "Authorization: Bearer $TOKEN"
+curl -s https://notes.example.com/op/std.notes.list \
+  -H "Authorization: Bearer $TOKEN" -H 'X-Ordo-Space: <space>'
 ```
 
+`<space>` is the granter deployment's own space, its `ORDO_SPACE`. Every
+call names one; without it the door answers `missing_space`.
 A read is a `GET`. A write is a `POST` with its parameters as a JSON body.
 The token works for `ORDO_IDENTITY_PEER_TOKEN_SECS`, 300 by default. Ask
 again with a new assertion; each works once. When the service has a base
@@ -858,7 +861,7 @@ the granter:
 POST /op/std.space.setGrantee  {"grantee": "nightly-report", "from": "main", "on": true}
 ```
 
-Then send the tenant's space with the call: `-H 'X-Ordo-Space: <tenant>'`.
+Then name the tenant's space in the call: `-H 'X-Ordo-Space: <tenant>'`.
 The owner turns it off with `"on": false`.
 
 **6. Rotate the key.** Make the new key beside the old one and sign a key

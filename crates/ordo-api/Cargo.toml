@@ -23,7 +23,13 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 unicode-normalization = "0.1.25"
 
+[features]
+# `ordo_api::access_fakes`: the permissive base a test's access checker
+# starts from. Turned on in `[dev-dependencies]` only.
+test-support = []
+
 [dev-dependencies]
+ordo-api = { path = ".", features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 

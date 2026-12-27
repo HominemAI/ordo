@@ -419,6 +419,9 @@ async fn a_rotation_reseals_under_the_supervisor() {
 struct RefusesReseal(Arc<dyn KeyProvider>);
 
 impl KeyProvider for RefusesReseal {
+    fn name(&self) -> &'static str {
+        "RefusesReseal"
+    }
     fn release(&self, s: &ordo_crypto::SpaceId, p: Purpose, c: &str) -> Result<KeyLease, KeyError> {
         if p == Purpose::Reseal {
             return Err(KeyError::NotLeased);

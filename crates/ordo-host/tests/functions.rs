@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{
-    AccessChecker, AccessDecision, ApiError, ApiState, MemoryBus, MemoryReplayCache, PageKey,
+    access_fakes::PermissiveAccess, AccessDecision, ApiError, ApiState, MemoryBus,
+    MemoryReplayCache, PageKey,
 };
 use ordo_conformance::{Fixture, Pg};
 use ordo_fn::{FetchError, FnFetch, FnFetchRequest, FnFetchResponse, HeaderValue};
@@ -34,7 +35,7 @@ const TITLE_NOTE: &[u8] = include_bytes!("../../../examples/notes-v2/fn/title-no
 /// nothing else. Any other token is refused.
 struct People;
 
-impl AccessChecker for People {
+impl PermissiveAccess for People {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
         match token.strip_prefix("person:") {
             // `eve` may call functions and may not read files.

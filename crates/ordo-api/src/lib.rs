@@ -25,6 +25,10 @@
 //! `OpExecutor`, `AccessChecker`, `InvalidationBus`, and `ReplayCache` are
 //! the narrow boundary the rest of the platform wires in later.
 
+/// The one permissive base for a test's access checker. Behind
+/// `test-support`; a deployment's build never holds it.
+#[cfg(feature = "test-support")]
+pub mod access_fakes;
 pub mod attest;
 pub mod bind;
 pub mod blob;

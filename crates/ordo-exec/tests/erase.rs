@@ -301,6 +301,9 @@ async fn a_custody_refusal_leaves_every_row_where_it_was() {
 
     struct Refusing;
     impl KeyProvider for Refusing {
+        fn name(&self) -> &'static str {
+            "Refusing"
+        }
         fn release(
             &self,
             _s: &SpaceId,

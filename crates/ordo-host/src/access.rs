@@ -1288,6 +1288,28 @@ impl AccessChecker for IdentityAccess {
         self.peer.get()?.from_of(token)
     }
 
+    /// Answered by the served door ([`crate::runtime::SwappableAccess`]),
+    /// which holds the tenants being set up. This engine knows of none.
+    fn not_ready(&self, _token: &str, _space: &str) -> Option<u64> {
+        None
+    }
+
+    /// Answered by the served door, which knows whether its last rebuild
+    /// read every space. One engine is as current as its construction.
+    fn behind(&self, _token: &str, _space: &str) -> bool {
+        false
+    }
+
+    /// Answered by the served door, which holds the address table.
+    async fn email_required(
+        &self,
+        _token: &str,
+        _principal: &str,
+        _op: &str,
+    ) -> Option<ordo_api::EmailGate> {
+        None
+    }
+
     fn versions_disagree(&self, token: &str, space: &str, op: &str) -> Option<String> {
         use ordo_identity::access::{Decision, DenyReason};
         let now = ordo_identity::principal::Timestamp((self.now)());

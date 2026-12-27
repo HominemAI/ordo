@@ -153,3 +153,28 @@ fn the_recording_path_is_in_use() {
     assert!(download.contains("DoorRefusal::DownloadOff"));
     assert!(download.contains("DoorRefusal::DownloadNotForCaller"));
 }
+
+/// Every gate on `AccessChecker` is required. A default could only answer
+/// "let it through", and a wrapper that forgot to forward it would hold that
+/// gate open with nothing to show for it.
+#[test]
+fn no_access_gate_has_a_default() {
+    let spec = std::fs::read_to_string(root().join("ordo-api/src/spec.rs")).unwrap();
+    let start = spec.find("pub trait AccessChecker").expect("the trait");
+    let body = &spec[start..start + spec[start..].find("\n}\n").expect("its end")];
+    let gates = body
+        .lines()
+        .filter(|l| l.starts_with("    fn ") || l.starts_with("    async fn "))
+        .count();
+    assert!(gates >= 15, "the scan found only {gates} methods");
+    let bodies: Vec<&str> = body
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim_start().starts_with("//") && l.contains('{'))
+        .collect();
+    assert!(
+        bodies.is_empty(),
+        "an access gate with a default is off in every wrapper that forgets it; \
+         make it required, and give the tests' answer in access_fakes.rs: {bodies:?}"
+    );
+}

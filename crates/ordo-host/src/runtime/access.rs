@@ -398,12 +398,10 @@ impl SwappableAccess {
     }
 }
 
-/// Every method forwards to the door that is serving. The token gate and
-/// `token_known` are forwarded explicitly: the trait gives both a default
-/// (pass, and known), and a wrapper that leaves them to the default is a
-/// door that never refuses a withdrawn delegation or a dead share grant,
-/// while looking exactly like one that does. `tests/delegation.rs` pins the
-/// gate through this type.
+/// Every method forwards to the door that is serving, but the 3 that read
+/// what this type holds: `behind`, `not_ready` and `email_required`. The
+/// trait requires all of them, so a gate this wrapper forgets does not
+/// compile. `tests/delegation.rs` pins the token gate through this type.
 #[async_trait::async_trait]
 impl AccessChecker for SwappableAccess {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
@@ -458,8 +456,6 @@ impl AccessChecker for SwappableAccess {
         self.current().peer_refused(token, space, op)
     }
 
-    // Until I2 the served door left `peer_chain` at the trait's default, so
-    // a peer call's chain never reached the executor on a real server.
     fn peer_chain(&self, token: &str) -> Vec<String> {
         self.current().peer_chain(token)
     }

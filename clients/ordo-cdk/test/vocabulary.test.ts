@@ -36,7 +36,7 @@ import {
   SCALARS,
   agg,
   f,
-  fn,
+  fx,
   lit,
   t,
   type Word,
@@ -60,7 +60,7 @@ const PROTOTYPES: Record<string, object> = {
   Cond: Cond.prototype,
 };
 
-const NAMESPACES: Record<string, object> = { agg, fn, t, g };
+const NAMESPACES: Record<string, object> = { agg, fx, t, g };
 
 /**
  * The candidate names a spelling claims.
@@ -159,8 +159,8 @@ describe('the borrowed closed sets are whole', () => {
     // have made this test assert the wrong number for every variadic
     // function — which it did, until `round` said so.
     for (const spec of FUNCTIONS) {
-      const impl = (fn as Record<string, unknown>)[spec.name];
-      expect(typeof impl, `fn.${spec.name} is missing`).toBe('function');
+      const impl = (fx as Record<string, unknown>)[spec.name];
+      expect(typeof impl, `fx.${spec.name} is missing`).toBe('function');
       const call = impl as (...a: unknown[]) => { node: { k: string; args: unknown[] } };
       for (let n = spec.min; n <= spec.max; n++) {
         // `allocate`'s last argument is a MODE WORD, not a value: the parser
@@ -170,8 +170,8 @@ describe('the borrowed closed sets are whole', () => {
           spec.name === 'allocate' && i === 2 ? ALLOCATE_MODES[0] : lit(1),
         );
         const built = call(...args);
-        expect(built.node.k, `fn.${spec.name}(${n} args)`).toBe('call');
-        expect(built.node.args.length, `fn.${spec.name}(${n} args)`).toBe(n);
+        expect(built.node.k, `fx.${spec.name}(${n} args)`).toBe('call');
+        expect(built.node.args.length, `fx.${spec.name}(${n} args)`).toBe(n);
       }
     }
   });

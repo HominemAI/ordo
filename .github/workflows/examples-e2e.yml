@@ -236,6 +236,20 @@ jobs:
             npx playwright test
           fi
 
+      # A second stack of its own: its owner is enrolled by Firefox.
+      - name: Run the browser use cases in Firefox
+        if: ${{ !cancelled() && env.REACHED == 'true' }}
+        working-directory: examples/marketing-site/e2e
+        env:
+          E2E_BROWSER: firefox
+          PUBLIC_ONLY: ${{ inputs.public_only }}
+        run: |
+          if [ "$PUBLIC_ONLY" = true ]; then
+            npx playwright test tests/browser/public-never-leaks.spec.ts
+          else
+            npx playwright test
+          fi
+
       - name: Stop the application S3 fixture
         if: ${{ always() && env.E2E_S3_CONTAINER != '' }}
         run: bash examples/marketing-site/e2e/s3-fixture.sh stop
@@ -273,6 +287,7 @@ jobs:
             examples/marketing-site/e2e/test-results/
             examples/marketing-site/e2e/report/
             examples/marketing-site/e2e/.stack/*.log
+            examples/marketing-site/e2e/.stack-firefox/*.log
 
   changes-teamspace:
     name: changes (teamspace e2e)

@@ -9,7 +9,7 @@ test('the real console sets up, links, rotates its key and manages a disposable 
   const consoleState = JSON.parse(readFileSync(`${state}/console.json`, 'utf8'));
   const device = await passkeyDevice(page);
   const credentials = JSON.parse(readFileSync(`${state}/browser-owner-credentials.json`, 'utf8'));
-  const deploymentIds = new Set(credentials.map((c: { credentialId: string }) => c.credentialId));
+  const deploymentIds = new Set(credentials.map((c: Passkey) => c.id));
   await device.add(credentials);
   async function deploymentOnly(act: () => Promise<void>) {
     const others = (await device.list()).filter(c => !deploymentIds.has(c.id));

@@ -15,6 +15,7 @@ use ordo_exec::usage;
 
 use crate::metrics::Metrics;
 use crate::quotas::PgQuotas;
+use crate::settings_declared;
 use crate::worker::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
 /// How much log one drain pass reads. `Progress::more` carries the rest, so
@@ -858,25 +859,13 @@ pub struct KeysReseal {
 }
 
 impl KeysReseal {
-    pub const DEFAULT_CHUNK: usize = 256;
-    pub const DEFAULT_PAUSE: Duration = Duration::from_millis(250);
-
-    /// Read the two knobs, falling back to the defaults. A value that does
-    /// not parse is the default.
+    /// `ORDO_RESEAL_CHUNK` and `ORDO_RESEAL_PAUSE_MS`, checked at boot.
     pub fn from_env(
         stream: Option<Arc<ordo_secevent::Recorder>>,
         stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
     ) -> KeysReseal {
-        let chunk = std::env::var("ORDO_RESEAL_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(Self::DEFAULT_CHUNK);
-        let pause = std::env::var("ORDO_RESEAL_PAUSE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(Self::DEFAULT_PAUSE);
+        let chunk = settings_declared::RESEAL_CHUNK.checked() as usize;
+        let pause = settings_declared::RESEAL_PAUSE.checked_duration();
         KeysReseal {
             chunk,
             pause,
@@ -1058,18 +1047,11 @@ impl BlobGc {
     /// so a sweep that comes round hourly collects within an hour of an
     /// object becoming collectable, and a pass over a quiet tenant is a few
     /// indexed reads.
-    pub const DEFAULT_SECS: u64 = 3600;
+    pub const DEFAULT_SECS: u64 = settings_declared::BLOB_GC.default();
 
-    /// `ORDO_BLOB_GC_SECS`. Zero or unparseable falls back to the default
-    /// rather than disabling the sweep, the posture `ORDO_RESEAL_CHUNK` and
-    /// `ORDO_ACCESS_REFRESH_SECS` take.
+    /// `ORDO_BLOB_GC_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_BLOB_GC_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        settings_declared::BLOB_GC.checked_duration()
     }
 
     /// One space's entry for this pass. Nothing when the pass deleted
@@ -1280,13 +1262,8 @@ pub struct ProvisioningReconciler {
 impl ProvisioningReconciler {
     /// The plan's default, and the environment override.
     pub fn from_env() -> ProvisioningReconciler {
-        let secs = std::env::var("ORDO_BOOTSTRAP_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(15 * 60);
         ProvisioningReconciler {
-            timeout: Duration::from_secs(secs),
+            timeout: settings_declared::BOOTSTRAP_TIMEOUT.checked_duration(),
         }
     }
 }
@@ -1379,15 +1356,11 @@ impl AccessRefresh {
     /// Thirty seconds: long enough that the read is noise beside a
     /// deployment's ordinary traffic, short enough that "remove them and
     /// wait" is an answer an operator can give during an incident.
-    pub const DEFAULT_SECS: u64 = 30;
+    pub const DEFAULT_SECS: u64 = settings_declared::ACCESS_REFRESH.default();
 
+    /// `ORDO_ACCESS_REFRESH_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_ACCESS_REFRESH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        settings_declared::ACCESS_REFRESH.checked_duration()
     }
 }
 
@@ -1691,17 +1664,11 @@ pub struct SessionsRefresh {
 impl SessionsRefresh {
     /// The default period. Short, because the alternative is a session that
     /// a person ended and another replica still serves.
-    pub const DEFAULT_SECS: u64 = 15;
+    pub const DEFAULT_SECS: u64 = settings_declared::SESSION_REFRESH.default();
 
-    /// `ORDO_SESSION_REFRESH_SECS`. Zero or unparseable falls back to the
-    /// default rather than disabling the refresh.
+    /// `ORDO_SESSION_REFRESH_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_SESSION_REFRESH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        settings_declared::SESSION_REFRESH.checked_duration()
     }
 }
 

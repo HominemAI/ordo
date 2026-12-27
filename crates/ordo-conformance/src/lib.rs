@@ -467,7 +467,7 @@ impl Fixture {
         ordo_plan::edition::Editions::this_release()
             .gate(src, &program)
             .map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
-        let keys = ordo_schema::KeyTable::from_env().map_err(|e| format!("keys: {e}"))?;
+        let keys = ordo_schema::KeyTable::in_force().map_err(|e| format!("keys: {e}"))?;
         let schema =
             ordo_schema::build_with_keys(&program, &keys).map_err(|e| format!("schema: {e}"))?;
         let ddl = ddl_for(&schema).map_err(|e| format!("ddl: {e}"))?;

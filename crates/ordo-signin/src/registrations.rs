@@ -38,21 +38,18 @@ use ordo_secevent::Recorder;
 /// lifetime: 90 days, the owner's ruling of 2026-09-29.
 pub const DEFAULT_TTL_SECS: u64 = 90 * 24 * 60 * 60;
 
+/// `ORDO_AUTH_REGISTRATION_TTL_SECS`, declared.
+pub const TTL: ordo_env::Number = ordo_env::Number::new(
+    "ORDO_AUTH_REGISTRATION_TTL_SECS",
+    ordo_env::Unit::Secs,
+    DEFAULT_TTL_SECS,
+)
+.at_least(1);
+
 /// `ORDO_AUTH_REGISTRATION_TTL_SECS`, or [`DEFAULT_TTL_SECS`] when the
 /// deployment did not set it.
 pub fn ttl_from_env() -> Result<u64, String> {
-    match std::env::var("ORDO_AUTH_REGISTRATION_TTL_SECS") {
-        Err(_) => Ok(DEFAULT_TTL_SECS),
-        Ok(v) if v.trim().is_empty() => Ok(DEFAULT_TTL_SECS),
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(n) if n > 0 => Ok(n),
-            _ => Err(format!(
-                "`{v}` is not a number of seconds above zero; unset it for the default of {} \
-                 days",
-                DEFAULT_TTL_SECS / 86_400
-            )),
-        },
-    }
+    TTL.read().map_err(|e| e.detail)
 }
 
 /// The census line for the lifetime in use.

@@ -185,7 +185,7 @@ const SECRET_BODY_LEN: usize = 64;
 
 /// The settings a deployment owner and an app developer give links.
 pub const LINKS_ENV: &str = "ORDO_SHARE_LINKS";
-pub const DEFAULT_SECS_ENV: &str = "ORDO_SHARE_LINK_DEFAULT_SECS";
+pub const DEFAULT_SECS_ENV: &str = crate::settings_declared::SHARE_LINK_DEFAULT.name;
 pub const TENANT_LIFETIME_ENV: &str = "ORDO_SHARE_LINK_TENANT_LIFETIME";
 
 /// A label is at most this many characters.
@@ -227,22 +227,9 @@ impl LinkSettings {
     /// boot rather than being read as the default.
     pub fn from_env() -> Result<LinkSettings, (&'static str, String)> {
         let base = LinkSettings::default();
-        let default_secs = match std::env::var(DEFAULT_SECS_ENV) {
-            Err(_) => base.default_secs,
-            Ok(v) if v.trim().is_empty() => base.default_secs,
-            Ok(v) => match v.trim().parse::<u64>() {
-                Ok(n) if n > 0 => n,
-                _ => {
-                    return Err((
-                        DEFAULT_SECS_ENV,
-                        format!("`{v}` is not a positive number of seconds"),
-                    ))
-                }
-            },
-        };
         Ok(LinkSettings {
             enabled: switch(LINKS_ENV, base.enabled)?,
-            default_secs,
+            default_secs: crate::settings_declared::SHARE_LINK_DEFAULT.read()?,
             tenant_choice: switch(TENANT_LIFETIME_ENV, base.tenant_choice)?,
             password: PwDeployment::from_env()?,
         })

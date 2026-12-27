@@ -1367,7 +1367,7 @@ async fn widening_what_an_op_discloses_kills_the_grants_pinned_to_it() {
     );
     assert_ne!(narrower_src, ordo_conformance::FIXTURE, "the edit applied");
     let program = ordo_syntax::parse_program(&narrower_src).expect("parses");
-    let keys = ordo_schema::KeyTable::from_env().expect("keys");
+    let keys = ordo_schema::KeyTable::in_force().expect("keys");
     let mut narrower = f.in_space(ordo_host::DEFAULT_SPACE);
     narrower.schema = ordo_schema::build_with_keys(&program, &keys).expect("schema");
     narrower.registry = ordo_sema::Registry::from_program(&program);

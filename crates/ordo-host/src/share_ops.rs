@@ -67,26 +67,19 @@ pub use op_names::{GRANT_PREFIX, OPS, REVOKE_SHARE, SHARE, SHARES};
 
 /// The setting a deployment owner may use to cap a share's lifetime.
 /// Unset means no ceiling: the platform imposes none of its own.
-pub const MAX_SECS_ENV: &str = "ORDO_SHARE_MAX_SECS";
+pub const MAX_SECS_ENV: &str = crate::settings_declared::SHARE_MAX.name;
 
 /// How many ops and rows one share may name. A share is a window over a
 /// few things; a hundred is far past what a person picks by hand.
 const MAX_OPS: usize = 64;
 const MAX_ROWS: usize = 100;
 
-/// Read [`MAX_SECS_ENV`]. A value that is not a positive number of seconds
-/// refuses the boot rather than being read as the default.
+/// Read [`MAX_SECS_ENV`]: `None` is no ceiling. A value that is not a
+/// positive number of seconds is refused.
 pub fn max_secs_from_env() -> Result<Option<u64>, String> {
-    match std::env::var(MAX_SECS_ENV) {
-        Err(_) => Ok(None),
-        Ok(v) if v.trim().is_empty() => Ok(None),
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(n) if n > 0 => Ok(Some(n)),
-            _ => Err(format!(
-                "`{v}` is not a positive number of seconds; unset it for no ceiling"
-            )),
-        },
-    }
+    crate::settings_declared::SHARE_MAX
+        .read_given()
+        .map_err(|e| e.detail)
 }
 
 /// Why a share was refused. Each has a stable code, which is what the

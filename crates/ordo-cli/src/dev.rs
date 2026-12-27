@@ -879,6 +879,9 @@ fn dev_runtime_config(
     root: &Path,
     pg: ordo_exec::PoolConfig,
 ) -> Result<ordo_host::runtime::RuntimeConfig, String> {
+    // The same refusal a server gives a setting that cannot be used.
+    ordo_host::settings_declared::check(&|k: &str| std::env::var(k).ok())
+        .map_err(|e| e.to_string())?;
     let addr_text = std::env::var("ORDO_DEV_ADDR").unwrap_or_else(|_| "127.0.0.1:4000".to_string());
     let addr: std::net::SocketAddr = addr_text
         .parse()

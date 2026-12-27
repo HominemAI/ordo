@@ -229,17 +229,13 @@ pub type Declared = HashMap<String, HashSet<String>>;
 
 /// The setting for [`Tenants`]' idle ceiling: the longest gap, in seconds,
 /// between two drain visits to a tenant whose chain has not moved.
-pub const IDLE_MAX_ENV: &str = "ORDO_TRIGGERS_IDLE_MAX_SECS";
+pub const IDLE_MAX_ENV: &str = crate::settings_declared::TRIGGERS_IDLE_MAX.name;
 /// Its default.
-pub const DEFAULT_IDLE_MAX_SECS: u64 = 10;
+pub const DEFAULT_IDLE_MAX_SECS: u64 = crate::settings_declared::TRIGGERS_IDLE_MAX.default();
 
-/// [`IDLE_MAX_ENV`], or the default when it is unset, zero or not a number.
+/// [`IDLE_MAX_ENV`], checked at boot.
 pub fn idle_max_from_env() -> u64 {
-    std::env::var(IDLE_MAX_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(DEFAULT_IDLE_MAX_SECS)
+    crate::settings_declared::TRIGGERS_IDLE_MAX.checked()
 }
 
 /// The op name on the record of a cursor the drain retired.
@@ -918,7 +914,7 @@ pub fn wiring_served(
         clock,
         handler: Some(Arc::new(RoutineRunner {
             spaces,
-            each_max: ordo_plan::each::each_max_rows_from_env(),
+            each_max: crate::settings_declared::ROUTINE_EACH_MAX_ROWS.checked() as usize,
             mail,
         })),
         tenants: Some(tenants),
@@ -1093,7 +1089,7 @@ pub fn describe_one(r: &RoutineDecl) -> String {
         notes.push(format!(
             "each row of {}, at most {} a run",
             sources.join(" "),
-            ordo_plan::each::each_max_rows_from_env()
+            crate::settings_declared::ROUTINE_EACH_MAX_ROWS.checked() as usize
         ));
     }
     if r.flags.unguarded {
@@ -1680,7 +1676,7 @@ impl RoutineRunner {
                 "routine {name}: handled {n} rows in tenant {} and more matched; the \
                  limit is {each_max} a run ({}). The next run reads again",
                 run.space.0,
-                ordo_plan::each::EACH_MAX_ROWS_ENV
+                crate::settings_declared::ROUTINE_EACH_MAX_ROWS.name
             );
         }
         let (n, refused) = std::mem::take(&mut *skipped.lock().expect("skipped is not poisoned"));

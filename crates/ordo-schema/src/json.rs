@@ -44,43 +44,18 @@ impl Default for JsonLimits {
     }
 }
 
-impl JsonLimits {
-    /// The environment's values, the defaults for what it leaves unset.
-    ///
-    /// A value that is not a number, or zero, reads as unset here. The
-    /// host's `RuntimeConfig::from_env` refuses the boot on the same
-    /// variables, so a deployment never runs on a default it did not
-    /// choose, while a tool or test that sets nothing still works.
-    pub fn from_env() -> JsonLimits {
-        let var = |k: &str| std::env::var(k).ok();
-        JsonLimits::parse(
-            var("ORDO_JSON_MAX_BYTES").as_deref(),
-            var("ORDO_JSON_MAX_DEPTH").as_deref(),
-        )
-    }
+static INSTALLED: OnceLock<JsonLimits> = OnceLock::new();
 
-    /// [`JsonLimits::from_env`] over given values, testable without
-    /// touching the process environment.
-    pub fn parse(max_bytes: Option<&str>, max_depth: Option<&str>) -> JsonLimits {
-        let num = |v: Option<&str>, d: usize| {
-            v.and_then(|s| s.trim().parse::<usize>().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(d)
-        };
-        JsonLimits {
-            max_bytes: num(max_bytes, DEFAULT_MAX_BYTES),
-            max_depth: num(max_depth, DEFAULT_MAX_DEPTH),
-        }
-    }
+/// Give this process its limits. The host that owns the two settings reads
+/// them and calls this at boot, before it serves a request. The first call
+/// wins: a process does not change its limits under a running request.
+pub fn install_limits(limits: JsonLimits) {
+    let _ = INSTALLED.set(limits);
 }
 
-/// The deployment's limits, read from the environment once per process.
-///
-/// Read once and kept, like every other door setting: the process does
-/// not change its limits under a running request.
+/// The limits in force: what the host installed, or the defaults.
 pub fn limits() -> JsonLimits {
-    static LIMITS: OnceLock<JsonLimits> = OnceLock::new();
-    *LIMITS.get_or_init(JsonLimits::from_env)
+    INSTALLED.get().copied().unwrap_or_default()
 }
 
 /// Why a `json` value was refused.
@@ -207,21 +182,5 @@ mod tests {
         let l = JsonLimits::default();
         assert_eq!(check(&json!({"a": "x\u{0}"}), &l), Err(JsonRefusal::Nul));
         assert_eq!(check(&json!({"a\u{0}": 1}), &l), Err(JsonRefusal::Nul));
-    }
-
-    #[test]
-    fn unset_zero_or_garbage_settings_read_as_the_defaults() {
-        assert_eq!(JsonLimits::parse(None, None), JsonLimits::default());
-        assert_eq!(
-            JsonLimits::parse(Some("0"), Some("deep")),
-            JsonLimits::default()
-        );
-        assert_eq!(
-            JsonLimits::parse(Some("1024"), Some("8")),
-            JsonLimits {
-                max_bytes: 1024,
-                max_depth: 8
-            }
-        );
     }
 }

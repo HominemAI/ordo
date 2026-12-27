@@ -60,3 +60,12 @@ impl std::fmt::Display for BootRefusal {
 }
 
 impl std::error::Error for BootRefusal {}
+
+impl From<ordo_env::BadSetting> for BootRefusal {
+    fn from(e: ordo_env::BadSetting) -> BootRefusal {
+        BootRefusal::Invalid {
+            var: e.name,
+            detail: e.detail,
+        }
+    }
+}

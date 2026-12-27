@@ -617,7 +617,7 @@ async fn give_way<T>(stop: Stop, cancel: &Canceller, mut body: tokio::task::Join
     loop {
         if let Err(e) = cancel.cancel().await {
             eprintln!(
-                "ordo: a write over its time still holds up its tenant's others: it could not \
+                "a write over its time still holds up its tenant's others: it could not \
                  be cancelled, trying again: {e}"
             );
         }

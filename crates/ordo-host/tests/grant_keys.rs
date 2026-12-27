@@ -221,7 +221,8 @@ async fn harness_with(db: &str, policy: PresencePolicy, settings: KeySettings) -
     }
 }
 
-/// A person's token; `touched` when they gave a touch just now.
+/// A signed-in person's token; `touched` when they gave a reauth just now.
+/// The door names a missing reauth (`presence_required`) to a session only.
 fn token(principal: &str, touched: bool) -> String {
     ordo_identity::mint(
         &TokenKey::from_secret(&SECRET),
@@ -232,7 +233,9 @@ fn token(principal: &str, touched: bool) -> String {
             user_presence_at: touched.then(|| IStamp(ordo_host::runtime::now_secs())),
             capability: None,
             delegation: None,
-            session: None,
+            session: Some(ordo_identity::SessionClaim::starting_at(IStamp(
+                ordo_host::runtime::now_secs(),
+            ))),
         },
     )
 }

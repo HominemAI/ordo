@@ -150,6 +150,17 @@ impl ExecFail {
     }
 }
 
+/// An append that failed, with what a caller can do about it kept.
+fn append_failed(e: ordo_commandlog::AppendError) -> ExecFail {
+    use ordo_commandlog::AppendError;
+    match e {
+        AppendError::Retryable(m) => ExecFail::Pool(PoolError::Serialization(m.into())),
+        AppendError::TimedOut(m) => ExecFail::Pool(PoolError::StatementTimeout(m.into())),
+        AppendError::DuplicateCorrelation(_) => ExecFail::AlreadyLogged(e),
+        other => ExecFail::Compile(format!("log_append_failed: {other}")),
+    }
+}
+
 impl std::error::Error for ExecFail {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -1026,31 +1037,19 @@ impl Executor {
         // which is the row `implementation.md`'s isolation table pins at
         // SERIALIZABLE, and the mixed read-then-write shape it names as
         // exactly the anomaly READ COMMITTED admits.
-        let tx = self
-            .pool
-            .begin_for(OpClass::MultiStatementGroup)
-            .await
-            .map_err(ExecFail::Pool)?;
+        //
         // **The renames first** (increment 11a), as this transaction's first
         // statement: its share lock is taken before its snapshot, so a
         // rename that commits while this write waits is read here, and one
         // that has not started waits for this write to commit. A write
         // can therefore never land between a rename's new column and its
         // dual writes, whatever this node has read.
-        // **A turn alone** for a write that already lost to other writes:
-        // the in-flight writes end first and new ones wait, so this try
-        // cannot be cancelled by them (`overlay::take_turn`). A run holds up
-        // its own tenant's only (`turn::hold_tenant`).
-        let (tx, turn) = match (alone, &append_to) {
-            (Alone::InDatabase, _) => {
-                let turn = overlay::take_turn(&tx).await;
-                (tx, turn)
-            }
-            (Alone::InTenant, Some(space)) => turn::hold_tenant(&self.pool, tx, space)
-                .await
-                .map_err(ExecFail::Pool)?,
-            _ => (tx, Ok(())),
-        };
+        //
+        // Then the tenant's gate, before any row: a write that already lost
+        // to others holds them up there (`turn::open`).
+        let (tx, turn) = turn::open(&self.pool, alone, append_to.as_ref())
+            .await
+            .map_err(ExecFail::Pool)?;
         let renames = match turn {
             Ok(()) => overlay::renames_in(&tx).await,
             Err(e) => Err(e),
@@ -1542,15 +1541,7 @@ impl Executor {
                         // tenant's good write because a different tenant
                         // wrote at the same instant. Found by
                         // `ordo-exec/tests/spaces.rs::two_spaces_append_at_once`.
-                        return Err(match e {
-                            ordo_commandlog::AppendError::Retryable(m) => {
-                                ExecFail::Pool(PoolError::Serialization(m.into()))
-                            }
-                            e @ ordo_commandlog::AppendError::DuplicateCorrelation(_) => {
-                                ExecFail::AlreadyLogged(e)
-                            }
-                            other => ExecFail::Compile(format!("log_append_failed: {other}")),
-                        });
+                        return Err(append_failed(e));
                     }
                     // The grants a split's mirror copied, changed or
                     // revoked, each on the log as a grant is, the actor
@@ -1558,11 +1549,12 @@ impl Executor {
                     for g in &mirrored_grants {
                         if let Err(e) = tx.append_group(g).await {
                             let _ = tx.rollback().await;
-                            return Err(match e {
-                                ordo_commandlog::AppendError::Retryable(m) => {
-                                    ExecFail::Pool(PoolError::Serialization(m.into()))
+                            return Err(match append_failed(e) {
+                                // Its correlation is not the write's.
+                                ExecFail::AlreadyLogged(e) => {
+                                    ExecFail::Compile(format!("log_append_failed: {e}"))
                                 }
-                                other => ExecFail::Compile(format!("log_append_failed: {other}")),
+                                other => other,
                             });
                         }
                     }

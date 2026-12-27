@@ -175,6 +175,9 @@ fn store_err(e: PoolError) -> AppendError {
     if e.is_retryable() {
         return AppendError::Retryable(e.to_string());
     }
+    if let PoolError::StatementTimeout(d) = &e {
+        return AppendError::TimedOut(d.to_string());
+    }
     AppendError::Store(e.to_string())
 }
 
@@ -333,7 +336,14 @@ async fn append_under_lock(
         bytea_lit(&body),
     ))
     .await
-    .map_err(store_err)?;
+    .map_err(|e| match e.is_unique_violation() {
+        // The head and the correlation were read just now, under the lock. An
+        // entry that is there all the same landed after this transaction's
+        // snapshot: a lost race. Postgres says so itself (40001) while it
+        // still knows what the other transaction read, and this otherwise.
+        true => AppendError::Retryable(e.to_string()),
+        false => store_err(e),
+    })?;
 
     Ok(ChainedGroup {
         group: group.clone(),

@@ -815,10 +815,12 @@ are 7000 tenants?"
   locks that read at the index page, which every other write to the table
   also touches. So two writers to the table each depend on the other, and
   SERIALIZABLE cancels one. A stream of writes cancelled the same edit 6
-  times on CI. Now from its third try, and on its last, a write takes
-  `"$renames"` in `EXCLUSIVE` mode before its snapshot
-  (`overlay::take_turn`): the writes in flight end, new ones wait, and it
-  cannot lose to them. Guarded by
+  times on CI. Now a write takes its tenant's gate alone from its third
+  try, and on its last it takes `"$renames"` in `EXCLUSIVE` mode before its
+  snapshot (`overlay::take_turn`): the writes in flight end, new ones wait,
+  and it cannot lose to them. Since 2026-12-26 each comes only if it is free
+  within 250 ms, because a slow run may be in flight (`turn::open`).
+  Guarded by
   `sealed_backfill::writes_during_the_seal_land_sealed_and_none_is_lost`
   and `backoff_tests::a_write_that_lost_twice_runs_alone`.
 - **The seal rides the write's own statement** (the cause removed,

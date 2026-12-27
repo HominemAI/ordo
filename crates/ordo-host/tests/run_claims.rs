@@ -20,7 +20,8 @@ use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError};
 use ordo_host::metrics::Metrics;
 use ordo_host::routines::{LiveRoutines, TriggerWiring};
 use ordo_host::supervisor::{
-    BoxFut, Cadence, Plan, Progress, RunHandler, Start, Supervisor, Worker, WorkerCtx, WorkerError,
+    BoxFut, Cadence, Plan, Progress, RunHandler, Start, Supervisor, Timing, Worker, WorkerCtx,
+    WorkerError,
 };
 use ordo_host::trigger_runs::{ClaimSettings, TriggersAdopt, TriggersRenew, TriggersRunner};
 use ordo_host::workers::TriggersBatch;
@@ -212,6 +213,7 @@ impl RunHandler for Handler {
 
 /// How a replica runs.
 struct With {
+    timing: Timing,
     act: Act,
     gate: Option<Gate>,
     away: Option<Away>,
@@ -231,6 +233,7 @@ struct With {
 impl With {
     fn new(act: Act, lease_secs: u64) -> With {
         With {
+            timing: Default::default(),
             act,
             gate: None,
             away: None,
@@ -324,6 +327,7 @@ impl Replica {
                 let plan = Plan {
                     workers,
                     ticks: ticks.into_iter().filter(|_| !with.renews).collect(),
+                    timing: with.timing,
                     ..Plan::default()
                 };
                 let shared = pool.clone();
@@ -1246,7 +1250,8 @@ async fn a_full_pool_stops_neither_renewals_nor_settles() {
 }
 
 /// A run whose write lost every try to other writes did nothing. It is put
-/// back, although its body began, and no attempt is counted.
+/// back, although its body began, and no attempt is counted. It waits longer
+/// each time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_loses_every_race_is_put_back_uncounted() {
     const DB: &str = "ordo_claims_raced";
@@ -1255,7 +1260,7 @@ async fn a_run_that_loses_every_race_is_put_back_uncounted() {
     let tries = Arc::new(AtomicUsize::new(0));
     let made = tries.clone();
     let act: Act = Arc::new(move |_, _| {
-        let lost = made.fetch_add(1, Ordering::SeqCst) < 6;
+        let lost = made.fetch_add(1, Ordering::SeqCst) < 3;
         Box::pin(async move {
             if lost {
                 return Err(busy(PoolError::RetryExhausted {
@@ -1266,9 +1271,23 @@ async fn a_run_that_loses_every_race_is_put_back_uncounted() {
             Ok(())
         })
     });
-    let a = Replica::start(DB, With::new(act, LEASE)).await;
+    let with = With {
+        settings: ClaimSettings {
+            retries: triggers::Retries {
+                max_attempts: 2,
+                ..Default::default()
+            },
+            ..ClaimSettings::default()
+        },
+        ..With::new(act, LEASE)
+    };
+    let started = Instant::now();
+    let a = Replica::start(DB, with).await;
     drains(&pool, SOON).await;
-    assert_eq!(a.began(), vec![("r".to_string(), 1); 7]);
+    assert_eq!(a.began(), vec![("r".to_string(), 1); 4]);
+    // 1, 2 and 4 s, and the queue's clock has whole seconds.
+    let took = started.elapsed();
+    assert!(took > Duration::from_secs(5), "no longer waits: {took:?}");
     assert!(dead(&pool).await.is_empty());
 }
 
@@ -1365,6 +1384,45 @@ async fn the_runner_goes_on_by_itself_after_the_database_was_away() {
     for w in ["triggers.runner", "triggers.renew", "test.reads"] {
         assert_eq!(health[w]["quarantined"], false, "{w}: {health}");
     }
+    assert!(
+        health["triggers.runner"]["claims_failing"].is_null(),
+        "{health}"
+    );
+}
+
+/// A database that answers and refuses every claim is no outage: waiting does
+/// not mend it. The metric and the health answer say so from the first one,
+/// and the runner is quarantined as any worker that only fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_the_database_refuses_each_time_shows_and_quarantines_the_runner() {
+    const DB: &str = "ordo_claims_refused";
+    let pool = database(DB).await;
+    let timing = Timing {
+        quarantine_after: 3,
+        ..Default::default()
+    };
+    let with = With {
+        timing,
+        ..With::new(finishes(), LEASE)
+    };
+    let a = Replica::start(DB, with).await;
+    enqueue(&pool, "before").await;
+    drains(&pool, SOON).await;
+    let rename = |from: &str, to: &str| {
+        format!("ALTER TABLE \"$triggerruns\" RENAME COLUMN \"{from}\" TO \"{to}\"")
+    };
+    pool.rows(&rename("claim_attempt", "gone")).await.unwrap();
+    let runner = || a.sup.health()["triggers.runner"].clone();
+    until(SOON, "the failure shows", || async {
+        runner()["claims_failing"].as_u64() > Some(0)
+    })
+    .await;
+    assert!(a.counter("ordo_trigger_claims_failing") > 0);
+    until(Duration::from_secs(60), "it is quarantined", || async {
+        runner()["quarantined"] == true
+    })
+    .await;
+    pool.rows(&rename("gone", "claim_attempt")).await.unwrap();
 }
 
 /// A run stops its replica each time while others are running beside it, so

@@ -1938,6 +1938,11 @@ impl Pool {
         self.shared.limits
     }
 
+    /// [`PoolLimits::statement_timeout`]: `None` for no bound.
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.shared.limits.statement_timeout
+    }
+
     /// Every try a serializable write gets: the first, plus
     /// [`PoolLimits::write_retries`].
     pub fn write_attempts(&self) -> u32 {
@@ -1957,7 +1962,7 @@ impl Pool {
 }
 
 /// Whether try `attempt` of `attempts` takes its turn alone
-/// (`overlay::take_turn`): from the third try, and always the last try
+/// (`ordo_exec`'s `turn::open` says beside whom): from the third try, and always the last try
 /// when there is more than one. Two lost tries is the point where losing
 /// again is no longer bad luck: the writes beside it keep winning
 /// (writes during a seal, Reported fix 2026-11-24). A first try never

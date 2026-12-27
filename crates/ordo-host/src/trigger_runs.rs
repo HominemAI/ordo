@@ -25,11 +25,11 @@ use tokio::time::Instant;
 use crate::metrics::Metrics;
 use crate::worker::{
     BoxFut, Cadence, Progress, RunHandler, Start, Worker, WorkerCtx, WorkerError,
-    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED,
+    TRIGGER_CLAIMS_FAILING, TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED,
 };
 
 // The periods below are not settings: nothing a deployment has or does
-// makes another value right.
+// makes another value right. Each says why it has the one it has.
 
 /// How often the runner looks for due runs when the last look found all of
 /// them. `ORDO_WORKER_TRIGGERS_RUNNER_TICK_MS` changes it.
@@ -39,23 +39,29 @@ const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// It reads memory only, so sooner than anything it waits for is soon enough.
 const ROOM_EVERY: Duration = Duration::from_millis(10);
 
-/// The longest wait after a claim that failed. Short: when the database is
-/// back, due runs are already late.
+/// The longest wait after a claim that failed. Not a setting: 1 cheap
+/// statement every 5 s is no load on any database, and when it is back, due
+/// runs are already late.
 const CLAIM_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// How long a run that was lost before is left when another such run is
-/// running here. It may be a long one.
+/// running here. Not a setting: it only spaces out the looks of the few runs
+/// that were lost twice, and what limits those is `ORDO_TRIGGERS_RUN_MAX_SECS`.
 const APART_WAIT_SECS: u64 = 8;
 
 /// How often a replica looks for runs an older version claimed. Small beside
 /// the grace it then gives them, 60 s at the least, and it reads an empty
-/// index.
+/// index. Not a setting: the grace is the one that says when they run.
 const ADOPT_EVERY: Duration = Duration::from_secs(30);
 
 /// How long shutdown waits for a run it has cut to stop, and then for
 /// settles still being tried. Beside the shutdown's own grace, which is the
 /// setting: a body that was cut stops at its next statement.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a run that lost every try is remembered by this replica. Longer
+/// than any wait between 2 of its rounds that is not the queue's.
+const LOSING_KEPT: Duration = Duration::from_secs(2 * 86_400);
 
 /// The three workers' names.
 pub const RUNNER: &str = "triggers.runner";
@@ -321,6 +327,8 @@ struct Runs {
     /// Claims that failed since the last that did not.
     failed_claims: AtomicU64,
     round: Mutex<Round>,
+    /// Runs that lost every try: how often in a row, and when last.
+    losing: Mutex<HashMap<(String, String), (i32, Instant)>>,
     /// Held by the 1 run that was lost before and is running now.
     apart: tokio::sync::Mutex<()>,
     /// Runs finished since the last pass reported them.
@@ -377,6 +385,7 @@ impl TriggersRunner {
                     next: Instant::now(),
                     in_line: Vec::new(),
                 }),
+                losing: Mutex::default(),
                 apart: tokio::sync::Mutex::default(),
                 finished: AtomicU64::new(0),
             }),
@@ -469,11 +478,12 @@ enum Cut {
     TooLong,
 }
 
-/// Whether the run's write lost every one of its tries to other writes.
+/// Whether the run's write lost every one of its tries to other writes, or
+/// stood outside while one of them was alone.
 fn raced(why: &ordo_fault::Fail) -> bool {
     matches!(
         why.store().and_then(ordo_exec::pool_cause),
-        Some(PoolError::RetryExhausted { .. })
+        Some(PoolError::RetryExhausted { .. } | PoolError::LockTimeout(_))
     )
 }
 
@@ -564,21 +574,41 @@ impl Runs {
         (self.settings.claim_rows as usize).div_ceil(8)
     }
 
-    /// A claim could not be made. The database is away or busy, which is no
-    /// fault of this worker's and passes: wait, twice as long each time up to
-    /// [`CLAIM_RETRY_MAX`], and try on. The supervisor never hears of it, so
-    /// it never quarantines the runner for it.
-    fn claim_failed(&self, e: &PoolError) {
+    /// A claim could not be made: try on, after a wait that is twice as long
+    /// each time up to [`CLAIM_RETRY_MAX`]. How many failed in a row shows in
+    /// the metrics and in the health answer.
+    ///
+    /// A database that is away or busy is no fault of this worker's and
+    /// passes, so the supervisor does not hear of it and never quarantines
+    /// the runner for it. One that answers, and refuses the claim, will refuse
+    /// the next one too: that is this worker's failure.
+    async fn claim_failed(&self, ctx: &WorkerCtx, e: &PoolError) -> Result<(), WorkerError> {
         let n = self.failed_claims.fetch_add(1, Ordering::Relaxed) + 1;
+        ctx.metrics
+            .gauge(TRIGGER_CLAIMS_FAILING, &[("worker", RUNNER)], n);
         let wait = LOOK_EVERY
             .saturating_mul(1 << n.min(16))
             .min(CLAIM_RETRY_MAX);
+        if !e.is_passing() && crate::supervisor::answers(&self.queue).await {
+            ctx.cancel.sleep(wait).await;
+            return Err(WorkerError(format!(
+                "the database refused to have runs claimed, {n} in a row: {e}"
+            )));
+        }
         *held(&self.paused) = Some(Instant::now() + wait);
         eprintln!(
             "worker {RUNNER}: no runs could be claimed ({n} in a row), trying again in \
              {} ms: {e}",
             wait.as_millis()
         );
+        Ok(())
+    }
+
+    fn claims_work(&self, ctx: &WorkerCtx) {
+        if self.failed_claims.swap(0, Ordering::Relaxed) > 0 {
+            ctx.metrics
+                .gauge(TRIGGER_CLAIMS_FAILING, &[("worker", RUNNER)], 0);
+        }
     }
 
     /// Wait to be the only run here that was lost before, for at most a busy
@@ -676,8 +706,17 @@ impl Runs {
             lease.mark(),
             self.queue.clone(),
             Duration::from_secs(self.settings.turn_wait_secs),
+            ctx.cancel.clone(),
         );
         let longest = Duration::from_secs(self.settings.run_max_secs);
+        // What a run waited for before it began is not its own time.
+        let too_long = async {
+            let to_begin = longest + Duration::from_secs(self.settings.turn_wait_secs);
+            tokio::select! {
+                _ = start.has_begun() => tokio::time::sleep(longest).await,
+                _ = tokio::time::sleep(to_begin) => {}
+            }
+        };
         // Being cut drops the handler, and a routine's open transaction
         // never commits.
         let outcome = tokio::select! {
@@ -685,13 +724,16 @@ impl Runs {
             out = std::panic::AssertUnwindSafe(handler.carry_out(run, ctx, &start))
                 .catch_unwind() => Ok(out),
             why = lease.lost() => Err(Cut::Gone(why)),
-            _ = tokio::time::sleep(longest) => Err(Cut::TooLong),
+            _ = too_long => Err(Cut::TooLong),
         };
         if start.begun() {
             // 17n M1a: an attempt executed a body whichever way it ended,
             // so it is counted on every arm.
             ctx.metrics.usage_worker_run(&run.space.0);
             held(&self.away).remove(&run.space.0);
+            if !matches!(&outcome, Ok(Ok(Err(why))) if raced(why)) {
+                held(&self.losing).remove(&(run.space.0.clone(), run.run_key.clone()));
+            }
         }
         let why = match outcome {
             Ok(Ok(Ok(()))) => return Some(Settle::Finish),
@@ -705,16 +747,14 @@ impl Runs {
                     return Some(self.put_back(ctx, run));
                 }
                 if raced(&why) {
-                    // Every try lost to another write of the tenant, and
-                    // nothing it did landed.
-                    return Some(self.put_back(ctx, run));
+                    return Some(self.lost_a_round(ctx, run, &why));
                 }
                 if !start.begun() && !start.refused() && why.store_class().is_some() {
                     return Some(self.not_reached(ctx, run, &why));
                 }
                 if start.refused() && !start.begun() {
                     // The body never executed.
-                    if lease.gone().is_none() {
+                    if lease.gone().is_none() && !ctx.cancel.is_cancelled() {
                         eprintln!(
                             "worker {RUNNER}: run {} in {} did not begin: {why}",
                             run.run_key, run.space.0
@@ -789,6 +829,27 @@ impl Runs {
         Settle::Spare { wait_secs }
     }
 
+    /// Every try lost to other writes, the last one too, and nothing the run
+    /// did landed. It is put back with no attempt counted. That is rare once,
+    /// so each time in a row it is said, and the wait is twice as long.
+    fn lost_a_round(&self, ctx: &WorkerCtx, run: &Run, why: &ordo_fault::Fail) -> Settle {
+        let mut losing = held(&self.losing);
+        // One that another replica finished is never seen here again.
+        losing.retain(|_, (_, at)| at.elapsed() < LOSING_KEPT);
+        let key = (run.space.0.clone(), run.run_key.clone());
+        let (n, at) = losing.entry(key).or_insert((0, Instant::now()));
+        (*n, *at) = (n.saturating_add(1), Instant::now());
+        let wait_secs = triggers::backoff_secs(*n - 1, self.settings.retries.backoff_max_secs);
+        eprintln!(
+            "worker {RUNNER}: run {} in {} lost every try to other writes of its tenant, {n} \
+             time(s) in a row, and is tried again in {wait_secs} s: {why}",
+            run.run_key, run.space.0
+        );
+        ctx.metrics
+            .incr(TRIGGER_SPARED, &[("listener", &run.listener)]);
+        Settle::Spare { wait_secs }
+    }
+
     fn failed(&self, claim: &Claim, why: &str) -> Settle {
         triggers::settle_failed(claim, why, &self.settings.retries)
     }
@@ -814,6 +875,10 @@ impl Runs {
     fn put_back(&self, ctx: &WorkerCtx, run: &Run) -> Settle {
         ctx.metrics
             .incr(TRIGGER_SPARED, &[("listener", &run.listener)]);
+        if ctx.cancel.is_cancelled() {
+            // Another replica may have it now.
+            return Settle::Spare { wait_secs: 0 };
+        }
         let wait_ms = self.settings.busy_wait_secs * 1000;
         let wait_ms = wait_ms / 2 + ordo_exec::random_u64() % (wait_ms + 1);
         Settle::Spare {
@@ -851,11 +916,11 @@ impl Worker for TriggersRunner {
             let claimed = match claimed {
                 Ok(claimed) => claimed,
                 Err(e) => {
-                    runs.claim_failed(&e);
+                    runs.claim_failed(ctx, &e).await?;
                     return look_again(false);
                 }
             };
-            runs.failed_claims.store(0, Ordering::Relaxed);
+            runs.claims_work(ctx);
             if ctx.cancel.is_cancelled() {
                 // None was started, and this process is stopping: another
                 // replica takes them now. If this fails, their leases end.

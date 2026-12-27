@@ -246,20 +246,23 @@ See `howto-pause.md` for what a pause is.
 - **Nothing is held back for requests.** They wait for the same connections as the runs.
 - **Writes in one tenant that overlap cannot both commit; one starts again.** So a tenant's runs take turns to write on each server. A run waits for its turn without a connection, for `ORDO_TRIGGERS_TURN_WAIT_SECS` at most, 10 s by default. Then it is put back, which is not a failed attempt.
 - A person's write never waits for that turn. It can overlap the 1 run that is writing, and then the run gives way and starts again.
-- **A run that gave way on every try but its last holds up the tenant's other writes on that one**, until it commits. Without this a slow run in a tenant whose pages are written all the time would never end. Rarely the database cancels that try too, and the run is put back for another round. The number of tries is `ORDO_WRITE_RETRIES` plus 1. Pages of that tenant can then wait about as long as 1 run takes, so keep the writes of a run short.
-- Measured 2026-12-26 with 300 runs of 200 ms each in one tenant and 20 writes a second beside them for 10 s: half of those writes took at most 8 to 84 ms, by pool size, 99 of 100 at most 0.21 to 0.43 s, and none was refused. Another tenant's writes in the same database took at most 8 to 41 ms and 0.19 to 0.42 s. Without the runs, half took 6 to 7 ms. The runs took 72 s together.
-- A run may take `ORDO_TRIGGERS_RUN_MAX_SECS` at most. Past it the run is stopped and counts as failed.
+- **A run that gave way on every try but its last holds up the tenant's other writes on that one**, until it commits. Without this a slow run in a tenant whose pages are written all the time would never end. Rarely that try is lost too. The run is then put back for another round, with no attempt counted: after 1 s, then twice as long each time. The log says so each time. The number of tries is `ORDO_WRITE_RETRIES` plus 1. Pages of that tenant can then wait about as long as 1 run takes, so keep the writes of a run short.
+- **A slow run does not hold up another tenant.** 1 write that keeps losing may stop the writes of a whole database, and it asks for that for 250 ms at most.
+- **Keep the writes of a run to seconds, also for the database's sake.** Postgres remembers what every write read for as long as an older write is open. When that table is full it refuses writes in every tenant (`out of shared memory`). With the default `max_pred_locks_per_transaction` of 64 and 100 connections, a run of 10 s beside about 175 writes a second was enough. Raise the setting if you need such runs.
+- Measured 2026-12-26 with 300 runs of 200 ms each in one tenant and 20 writes a second beside them for 10 s: half of those writes took at most 5 to 12 ms, by pool size, 99 of 100 at most 0.23 to 0.52 s, and none was refused. Another tenant's writes in the same database took at most 5 to 8 ms and 21 to 35 ms. Without the runs it is 5 ms and 18 to 20 ms. The runs took 72 to 73 s together.
+- A run may take `ORDO_TRIGGERS_RUN_MAX_SECS` at most. Past it the run is stopped and counts as failed. The time starts when the run begins, not while it waits for its turn.
 
 ### When a server stops in the middle of a run
 
 - A server claims a run for `ORDO_TRIGGERS_LEASE_SECS`, 60 s by default, and renews the claim while the run goes on.
 - A server that stops renews nothing. Another server runs the run again within about that long. The attempt counts if the run had begun. A run that was still waiting for a connection has lost none.
-- A server that is shut down in order lets its runs go on for `ORDO_WORKER_SHUTDOWN_GRACE_SECS`, 10 s by default, and gives back the ones that did not end. That attempt does not count.
+- A server that is shut down in order lets its runs go on for `ORDO_WORKER_SHUTDOWN_GRACE_SECS`, 10 s by default, and gives back the ones that did not end. That attempt does not count. A run still waiting for its turn does not begin any more, and is due at once on another server.
 - A server that cannot renew drops the run. The run commits nothing, and another server has it, or will.
 - A dropped run stops at its next statement. The statement it is in goes on until it ends, 30 s at most by default, and keeps the run's row locks until then. The other server's run can wait on them.
 - Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over. One of them commits. The other writes nothing and the run is finished.
 - A run that stops its server every time is dead-lettered after `ORDO_TRIGGERS_MAX_ATTEMPTS`, 5 by default, with the reason "the replica running attempt 5 stopped; no attempt is left". Runs that had begun beside it on that server lose that attempt too.
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.
+- `ordo_trigger_claims_failing` is how many times in a row a server could not claim runs, and 0 when it can. `/health/deep` shows it as `claims_failing` under `triggers.runner`. While the database is away the server keeps trying. When the database answers and refuses, the runner is quarantined after `ORDO_WORKER_QUARANTINE_AFTER` failures.
 
 ### The proof that a run was done
 

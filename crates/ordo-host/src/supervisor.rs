@@ -623,6 +623,14 @@ impl Supervisor {
             if waits > 0 {
                 v["waits_on_newer_entry"] = serde_json::json!(waits);
             }
+            let failing = crate::worker::gauge_of(
+                &self.ctx.metrics,
+                crate::worker::TRIGGER_CLAIMS_FAILING,
+                r.status.name,
+            );
+            if failing > 0 {
+                v["claims_failing"] = serde_json::json!(failing);
+            }
             o.insert(r.status.name.to_string(), v);
         }
         for x in &self.external {
@@ -1106,7 +1114,7 @@ async fn fail(
 }
 
 /// Whether the deployment's database answers now.
-async fn answers(pool: &Pool) -> bool {
+pub(crate) async fn answers(pool: &Pool) -> bool {
     tokio::time::timeout(Duration::from_secs(2), pool.rows("SELECT 1"))
         .await
         .is_ok_and(|r| r.is_ok())

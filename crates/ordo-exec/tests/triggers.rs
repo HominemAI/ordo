@@ -510,6 +510,50 @@ async fn changes_after_a_restore_are_batched() {
     );
 }
 
+/// A run commits and leaves the queue while it is being looked up, after the
+/// log was read and before the queue was. The answer is that it committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_commits_during_the_lookup_is_found() {
+    let pool = pool("ordo_trig_standing").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let key = "clock-100:tally@1";
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         VALUES ('{}', '{key}', 'l', 'b')",
+        space().0
+    ))
+    .await
+    .unwrap();
+    let narrow = Pool::connect(PoolConfig {
+        size: 1,
+        acquire_timeout: Duration::from_secs(30),
+        ..pool.config().clone()
+    })
+    .await
+    .unwrap();
+    let gate = narrow.begin().await.unwrap();
+    let asked = tokio::spawn({
+        let log = pool.clone();
+        async move { triggers::run_standing(&log, &narrow, &space(), key).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let correlation = triggers::run_correlation(&space(), key).unwrap();
+    let g = group(
+        "tasks",
+        &[("task_1", CommandKind::Converge)],
+        Actor::Routine("tally@1".into()),
+        &correlation.0,
+    );
+    store.try_append(&g).await.unwrap();
+    pool.rows("DELETE FROM \"$triggerruns\"").await.unwrap();
+    gate.commit().await.unwrap();
+    let standing = asked.await.unwrap().unwrap();
+    assert!(
+        matches!(standing, triggers::RunStanding::Committed { .. }),
+        "{standing:?}"
+    );
+}
+
 /// §7: "`coalesce` caps pending runs at one".
 ///
 /// And the half that matters more: a coalesced batch that cannot fire is

@@ -58,7 +58,7 @@ use std::collections::BTreeSet;
 use ordo_commandlog::SpaceId;
 use ordo_exec::prune::{self, ConsumerKind};
 
-use crate::operator::{connect, control_pool, Flags, Outcome};
+use crate::operator::{self, connect, control_pool, Flags, Outcome};
 
 /// The action name the security stream carries. Alerting keys off it, so it
 /// is asserted by a test.
@@ -182,7 +182,7 @@ pub async fn run(flags: Flags) -> Outcome {
 }
 
 /// `ordo triggers show`: did this run commit? Exit 0 when it did, 1 when it
-/// did not, so a script can ask.
+/// did not, 4 when that cannot be told, so a script can ask.
 async fn show(flags: Flags) -> Outcome {
     use ordo_exec::triggers::{run_correlation, run_standing, RunStanding};
     if let Err(e) = flags.only(&["--space", "--run", "--db", "--control-db"]) {
@@ -192,25 +192,39 @@ async fn show(flags: Flags) -> Outcome {
         (Ok(s), Ok(r)) => (SpaceId(s.to_string()), r.to_string()),
         (Err(e), _) | (_, Err(e)) => return Outcome::usage(e),
     };
-    let pool = match connect(&flags).await {
+    let (pool, control) = match log_and_queue(&flags, &space).await {
         Ok(p) => p,
-        Err(o) => return o,
-    };
-    let control = match control_pool(&flags, &pool).await {
-        Ok(p) => p,
-        Err(o) => return o,
+        // Nothing was read, so nothing is known of the run.
+        Err(o) => {
+            return Outcome::cannot_tell(format!("CANNOT TELL  {}\n", o.report.trim_end()));
+        }
     };
     let head = format!(
         "space   {space}\nrun     {run}\ngroup   {}\n",
         run_correlation(&space, &run).map_or("none".into(), |c| c.0)
     );
+    let when = |at: Option<ordo_commandlog::Timestamp>| {
+        at.map_or("no time".into(), |t| crate::signin::utc(t.0))
+    };
     match run_standing(&pool, &control, &space, &run).await {
-        Ok(RunStanding::Committed(e)) => Outcome::ok(format!(
-            "{head}COMMITTED  at index {}, {}, by {}\n",
-            e.index,
-            e.at.map_or("no time".into(), |t| crate::signin::utc(t.0)),
-            e.actor
-        )),
+        Ok(RunStanding::Committed { entry, reverted }) => {
+            let mut out = format!(
+                "{head}COMMITTED  at index {}, {}, by {}\n",
+                entry.index,
+                when(entry.at),
+                entry.actor
+            );
+            if let Some(r) = reverted {
+                out.push_str(&format!(
+                    "REVERTED   at index {}, {}, by {}. The run committed, and its writes were \
+                     taken back\n",
+                    r.index,
+                    when(r.at),
+                    r.actor
+                ));
+            }
+            Outcome::ok(out)
+        }
         Ok(RunStanding::Queued { attempts }) => Outcome::failed(format!(
             "{head}QUEUED  it has not committed. Attempts begun: {attempts}\n"
         )),
@@ -220,19 +234,60 @@ async fn show(flags: Flags) -> Outcome {
             crate::signin::utc(d.at),
             d.reason
         )),
-        Ok(RunStanding::NotFound) => Outcome::failed(format!(
+        Ok(RunStanding::NotFound { log_from: 0 }) => Outcome::failed(format!(
             "{head}NOT FOUND  no entry of the command log carries this run, and it is not queued \
              or dead-lettered.\n\
              A run that changed nothing or was skipped has no entry. Runs before this version \
-             carry no key, so their entries are not found by it. A pruned entry is gone.\n\
+             carry no key, so their entries are not found by it.\n\
              Check the key and the space. If runs are queued in another database, name it with \
              --control-db.\n"
         )),
-        Ok(RunStanding::KeyMayBeShared) => Outcome::failed(format!(
-            "{head}CANNOT TELL  this key may be another run's too, so its entry does not carry \
-             it.\n"
+        Ok(RunStanding::NotFound { log_from }) => Outcome::cannot_tell(format!(
+            "{head}CANNOT TELL  no entry carries this run, and the entries before index \
+             {log_from} were pruned. Its entry may have been one of them.\n"
         )),
-        Err(e) => Outcome::failed(format!("{head}database: {e}\n")),
+        Ok(RunStanding::KeyMayBeShared) => Outcome::cannot_tell(format!(
+            "{head}CANNOT TELL  a version before this one could give this key to 2 runs, so no \
+             entry carries it. A key that can be looked up starts with `clock-`, or its batch \
+             ends in a uuid.\n"
+        )),
+        Err(e) => Outcome::cannot_tell(format!("{head}CANNOT TELL  database: {e}\n")),
+    }
+}
+
+/// The database with the space's command log, and the one its runs are
+/// queued in. Without `--db` the deployment's record of where the space is
+/// answers. A `--db` that this record contradicts is refused: the log read
+/// there would be another one, and its silence would read as "no".
+async fn log_and_queue(
+    flags: &Flags,
+    space: &SpaceId,
+) -> Result<(ordo_exec::Pool, ordo_exec::Pool), Outcome> {
+    let Some(db) = flags.named_value("--db") else {
+        let control = operator::directory_pool(flags).await?;
+        let own = operator::tenant_pool(flags, &control, space)
+            .await
+            .map_err(|o| {
+                Outcome::failed(format!(
+                    "{}. If the space has a database of its own, name it with --db, and the one \
+                     its runs are queued in with --control-db",
+                    o.report.trim_end()
+                ))
+            })?;
+        return Ok((
+            own.map_or_else(|| control.clone(), |(pool, _)| pool),
+            control,
+        ));
+    };
+    let pool = connect(flags).await?;
+    let control = control_pool(flags, &pool).await?;
+    match operator::attachment(&control, space).await? {
+        Some(a) if a.db != db => Err(Outcome::failed(format!(
+            "the space's command log is in database `{}`, not in `{db}`. Name it with --db, and \
+             the one its runs are queued in with --control-db, or leave --db out",
+            a.db
+        ))),
+        _ => Ok((pool, control)),
     }
 }
 

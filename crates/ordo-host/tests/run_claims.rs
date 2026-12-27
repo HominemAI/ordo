@@ -113,6 +113,9 @@ struct Handler {
     began: Mutex<Vec<Run>>,
     /// Bodies cut before they ended.
     cut: Arc<AtomicUsize>,
+    /// What it answers when asked whether a run committed, in turn. `None`
+    /// is a read that failed. It answers no when they are used up.
+    committed: Mutex<Vec<Option<bool>>>,
 }
 
 struct CountCut(Option<Arc<AtomicUsize>>);
@@ -138,6 +141,15 @@ impl RunHandler for Handler {
             out
         })
     }
+
+    fn committed<'a>(&'a self, _run: &'a Run) -> BoxFut<'a, Result<bool, ordo_fault::Fail>> {
+        let mut answers = self.committed.lock().unwrap();
+        let next = match answers.is_empty() {
+            true => Some(false),
+            false => answers.remove(0),
+        };
+        Box::pin(async move { next.ok_or_else(|| "the log did not answer".into()) })
+    }
 }
 
 /// How a replica runs.
@@ -151,6 +163,8 @@ struct With {
     listeners: Vec<Listener>,
     /// Workers beside the trigger ones.
     others: Vec<Arc<dyn Worker>>,
+    /// [`Handler::committed`].
+    committed: Vec<Option<bool>>,
 }
 
 impl With {
@@ -162,6 +176,7 @@ impl With {
             adopts: None,
             listeners: Vec::new(),
             others: Vec::new(),
+            committed: Vec::new(),
         }
     }
 }
@@ -184,6 +199,7 @@ impl Replica {
             act: with.act,
             began: Mutex::default(),
             cut: Arc::default(),
+            committed: Mutex::new(with.committed),
         });
         let metrics = Arc::new(Metrics::new());
         let (db, h, m) = (db.to_string(), handler.clone(), metrics.clone());
@@ -644,6 +660,35 @@ async fn a_settle_that_fails_is_tried_again_and_stops_nothing_else() {
     let health = a.sup.health();
     assert_eq!(health["triggers.runner"]["failures"], 0, "{health}");
     assert_eq!(a.lost_claims(), 0);
+}
+
+/// No attempt is left, and whether the last one committed cannot be read. The
+/// run is not dead-lettered on a guess: it is asked again when its lease
+/// ends, and finishes when the answer is that it committed. The body never
+/// runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_may_have_committed_waits_for_the_answer() {
+    const DB: &str = "ordo_claims_unknown";
+    let pool = database(DB).await;
+    enqueue(&pool, "did").await;
+    pool.rows(&format!(
+        "UPDATE \"$triggerruns\" SET \"attempts\" = {}",
+        triggers::MAX_ATTEMPTS
+    ))
+    .await
+    .unwrap();
+    let with = With {
+        committed: vec![None, None, Some(true)],
+        ..With::new(finishes(), 1)
+    };
+    let r = Replica::start(DB, with).await;
+    until(Duration::from_secs(20), "it finishes", || async {
+        queued(&pool).await == 0
+    })
+    .await;
+    assert!(dead(&pool).await.is_empty());
+    assert_eq!(r.began(), []);
+    assert!(r.handler.committed.lock().unwrap().is_empty());
 }
 
 /// Test 15. A run that stops its replica every time ends in the dead

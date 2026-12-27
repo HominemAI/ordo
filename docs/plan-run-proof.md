@@ -141,13 +141,14 @@ Two.
 
 ### Option A. The run key in the chain (smallest)
 
-**Status: built, 2026-12-26** (owner: "Lets proceed with A"). It differs from the text below in 8 ways:
+**Status: built, 2026-12-26** (owner: "Lets proceed with A"). It differs from the text below in 9 ways:
 
 - The correlation is `run-` and 32 hex digits, a digest of the tenant and the run key. `run:<run_key>` would be replaced in the security stream, which takes no `:` or `@` and at most 64 bytes.
 - The run key was not unique. 2 batches of 1 listener opened in the same second shared it. The batch id now ends in a uuid. A key without one, from a server of the version before, may name 2 runs, so its entry keeps a minted `cg_` correlation.
 - 1 change could make 2 runs, with 2 keys, and both committed. 2 servers read 1 cursor, or a server stopped between the batch and the cursor. `$triggerdrains` now keeps how far the batches have read, moved in the batch's own transaction from the position the drain read.
 - 2 executions at the same moment meet as a serialization conflict, not as `DuplicateCorrelation`. So an execution that fails for any reason asks the chain whether the run committed.
 - `ordo triggers show` looks a run up by its key.
+- The chain is asked before a run is dead-lettered or recorded as skipped, and a commit whose answer was lost is told from a second execution by the entry's first command.
 - An `each` run is 1 group. The access grants a split copies are groups of their own in the same transaction.
 - `$fnruns` has the 2 columns. Function triggers fill them when they land. The op calls of a function are not covered.
 

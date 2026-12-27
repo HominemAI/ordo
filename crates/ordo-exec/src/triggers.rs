@@ -692,16 +692,21 @@ pub struct DeadLetter {
 /// What became of one run, by its key ([`run_standing`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStanding {
-    /// Its write is in the tenant's command log.
-    Committed(crate::commandlog::EntryPlace),
+    /// Its write is in the tenant's command log. `reverted` is the entry
+    /// that took it back, when one did and no later one put it back.
+    Committed {
+        entry: crate::commandlog::EntryPlace,
+        reverted: Option<crate::commandlog::EntryPlace>,
+    },
     /// It is waiting, or a replica has it. `attempts` have begun.
     Queued { attempts: i32 },
     /// It gave up, and wrote nothing.
     DeadLettered(DeadLetter),
     /// Neither the log nor the queue holds it. It changed nothing, was
-    /// skipped, never existed, or its entry was pruned or written by a
-    /// version whose entries carry no run key.
-    NotFound,
+    /// skipped, never existed, or was written by a version whose entries
+    /// carry no run key. Entries before index `log_from` were pruned, and
+    /// its own may have been one of them when that is not 0.
+    NotFound { log_from: u64 },
     /// Its key may be another run's too ([`run_correlation`] is `None`), so
     /// the log cannot be asked about this one.
     KeyMayBeShared,
@@ -712,8 +717,10 @@ pub enum RunStanding {
 /// there from the queue and the dead letters.
 ///
 /// The log is asked first because it is the proof: a run whose write
-/// committed can still be queued, its settle lost. `log_pool` is the
-/// tenant's database and `runs_pool` the one its runs are queued in.
+/// committed can still be queued, its settle lost. It is asked again after
+/// the queue, because a run can commit and leave the queue between the 2
+/// reads. `log_pool` is the tenant's database and `runs_pool` the one its
+/// runs are queued in.
 pub async fn run_standing(
     log_pool: &Pool,
     runs_pool: &Pool,
@@ -725,9 +732,50 @@ pub async fn run_standing(
     let Some(correlation) = run_correlation(space, run_key) else {
         return Ok(RunStanding::KeyMayBeShared);
     };
-    if let Some(entry) = store.try_place_of(space, &correlation).await? {
-        return Ok(RunStanding::Committed(entry));
+    if let Some(done) = committed_as(&store, space, &correlation).await? {
+        return Ok(done);
     }
+    let waiting = queued_or_dead(runs_pool, space, run_key).await?;
+    if let Some(done) = committed_as(&store, space, &correlation).await? {
+        return Ok(done);
+    }
+    Ok(match waiting {
+        Some(standing) => standing,
+        None => RunStanding::NotFound {
+            log_from: prune::verifiable_from(log_pool, space).await?,
+        },
+    })
+}
+
+/// [`RunStanding::Committed`] when the log holds `correlation`. A revert's
+/// correlation is made from the one it reverts, and a revert of that is a
+/// redo, so the last of them says whether the run's write stands.
+async fn committed_as(
+    store: &crate::commandlog::PgStore,
+    space: &SpaceId,
+    correlation: &CorrelationId,
+) -> Result<Option<RunStanding>, PoolError> {
+    let Some(entry) = store.try_place_of(space, correlation).await? else {
+        return Ok(None);
+    };
+    let mut reverted = None;
+    let mut next = ordo_commandlog::revert_correlation(correlation);
+    while let Some(place) = store.try_place_of(space, &next).await? {
+        reverted = match reverted {
+            None => Some(place),
+            Some(_) => None,
+        };
+        next = ordo_commandlog::revert_correlation(&next);
+    }
+    Ok(Some(RunStanding::Committed { entry, reverted }))
+}
+
+/// The run in the queue, else in the dead letters.
+async fn queued_or_dead(
+    runs_pool: &Pool,
+    space: &SpaceId,
+    run_key: &str,
+) -> Result<Option<RunStanding>, PoolError> {
     let key = format!(
         "\"space\" = {} AND \"run_key\" = {}",
         sql_lit(&space.0),
@@ -740,15 +788,12 @@ pub async fn run_standing(
         .await?;
     if let Some(row) = queued.first() {
         let attempts = row.first().and_then(|c| c.as_deref());
-        return Ok(RunStanding::Queued {
+        return Ok(Some(RunStanding::Queued {
             attempts: attempts.and_then(|a| a.parse().ok()).unwrap_or(0),
-        });
+        }));
     }
     let dead = dead_letters_where(runs_pool, space, &key).await?;
-    Ok(dead
-        .into_iter()
-        .next()
-        .map_or(RunStanding::NotFound, RunStanding::DeadLettered))
+    Ok(dead.into_iter().next().map(RunStanding::DeadLettered))
 }
 
 /// The operator surface. §7 calls a dead letter "an operator alert", and an

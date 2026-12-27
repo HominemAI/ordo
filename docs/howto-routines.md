@@ -181,7 +181,7 @@ Once, and only once:
 - A schedule fires once for the deployment, however many servers run.
 - The notices are queued after the commit. A run that rolled back tells nobody.
 - Write a body that marks its rows, as `fired` above, so the next run no longer matches them.
-- A crash between the commit and the queue loses that run's mail. It is not queued twice: a second execution of the run is refused, and queues nothing.
+- A crash between the commit and the queue loses that run's mail. So does a commit whose answer is lost, when the log cannot be read straight after it. The run's writes stand either way. It is not queued twice: a second execution of the run is refused, and queues nothing.
 - A queued notice is delivered at least once. A crash after the relay took it can send it again (`howto-sign-in.md` §9).
 
 `invalid_routine` refuses:
@@ -232,7 +232,7 @@ See `howto-pause.md` for what a pause is.
 **Retries:**
 
 - A failing run retries after 2s, 4s, 8s and 16s.
-- After 5 attempts it is dead-lettered.
+- After 5 attempts it is dead-lettered. The command log is asked first. A run that had committed is finished instead. When the log does not answer, the run waits for its lease to end and is asked again.
 - The server keeps serving.
 - The reason is in the log.
 
@@ -257,7 +257,11 @@ See `howto-pause.md` for what a pause is.
 - When a second execution is refused, the log says `a second execution of run <key> in <tenant> (attempt <n>) was refused`, with the correlation.
 - `ordo_trigger_repeats_refused_total` counts them, by listener. It is not a failed attempt, and the run is not dead-lettered.
 - The refusal lasts as long as the entry does. A pruned entry refuses nothing.
+- A revert does not take the entry away. A run that was reverted and is executed again writes nothing, and the revert stands.
+- A new version does not change a queued run's key, so a run is refused across a deploy too.
+- A run that committed is not recorded as skipped when its tenant is paused before it comes due again.
 - Entries an older version wrote for a routine have a `cg_` correlation and name no run.
+- So has the entry of a run an older version queued with a key that 2 runs can share. Such a run is not refused, and can write twice.
 
 ### Upgrading from a version without leases
 

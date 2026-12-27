@@ -313,6 +313,8 @@ pub struct EntryPlace {
     /// The time of its first command. `None` for a marker, which has none.
     pub at: Option<ordo_commandlog::Timestamp>,
     pub actor: ordo_commandlog::Actor,
+    /// The id of its first command, minted by the execution that wrote it.
+    pub first: Option<ordo_commandlog::CommandId>,
 }
 
 /// The durable [`Store`].
@@ -482,6 +484,7 @@ impl PgStore {
         Ok(Some(EntryPlace {
             index,
             at: group.commands.first().map(|c| c.at),
+            first: group.commands.first().map(|c| c.id.clone()),
             actor: group.actor,
         }))
     }

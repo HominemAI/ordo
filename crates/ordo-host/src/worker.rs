@@ -215,4 +215,12 @@ pub trait RunHandler: Send + Sync + 'static {
         run: &'a Run,
         ctx: &'a WorkerCtx,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>>;
+
+    /// Whether an earlier attempt of `run` committed its writes. Asked
+    /// before a run is dead-lettered: a run that did its work is finished,
+    /// whatever became of the replica that did it. An error means it is not
+    /// known. A handler that keeps no such record answers no.
+    fn committed<'a>(&'a self, _run: &'a Run) -> BoxFut<'a, Result<bool, ordo_fault::Fail>> {
+        Box::pin(async { Ok(false) })
+    }
 }

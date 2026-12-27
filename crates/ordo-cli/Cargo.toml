@@ -49,7 +49,7 @@ ordo-api = { path = "../ordo-api" }
 # `assemble_embedded` and the D2 schema delta both need; the harness's
 # market fixture and seeded-database helpers stay dev-only (used by tests
 # alone).
-ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 # 17u's HTTP client, and it is deliberately not a new dependency: the
 # workspace already owns a minimal HTTP/1.1 client over `tokio-rustls`
 # (`ordo_blob::http`, hand-rolled for the S3 surface), and `ordo-cli`
@@ -101,6 +101,7 @@ ed25519-dalek = "3"
 [dev-dependencies]
 # The harness's market fixture and its golden-file helper, for
 # ordo-host/tests/dev_loop.rs.
+ordo-conformance = { path = "../ordo-conformance" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # `tests/wire_apply.rs` stands a real deployment up on a loopback port, so
 # the `--host` mode is tested against a socket rather than against a

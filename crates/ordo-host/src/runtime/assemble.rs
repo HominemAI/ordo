@@ -218,7 +218,7 @@ pub async fn assemble(cfg: RuntimeConfig) -> Result<Runtime, BootRefusal> {
 /// from the registry's — which DDL it gates against, and why.
 pub async fn assemble_embedded(
     cfg: RuntimeConfig,
-    fixture: ordo_conformance::Fixture,
+    fixture: ordo_write::Fixture,
 ) -> Result<Runtime, BootRefusal> {
     assemble_program(cfg, ProgramSource::Embedded(Box::new(fixture))).await
 }
@@ -234,7 +234,7 @@ enum ProgramSource {
     /// `ordo dev`, a single-program self-host, the deployment tests: a
     /// fixture that did not come from the registry, gated exactly the same
     /// way (`Verified::from_gate`'s own doc names this caller).
-    Embedded(Box<ordo_conformance::Fixture>),
+    Embedded(Box<ordo_write::Fixture>),
 }
 
 /// The assembly itself, as a list of stages.

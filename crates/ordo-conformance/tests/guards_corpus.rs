@@ -32,9 +32,9 @@ mod gc_support;
 use gc_support::{
     class_of, db, fixture, schema_with, seeded_reads, ANA, ANON, BRAM, CLEO, DOV, GIL,
 };
-use ordo_conformance::write::{WriteDb, WriteFail};
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use ordo_schema::{GuardBody, GuardSource};
+use ordo_write::write::{WriteDb, WriteFail};
 use serde_json::{json, Value};
 
 /// Run a read case as a principal, panicking with the case id.
@@ -1283,7 +1283,7 @@ fn gc083_the_derived_admin_ops_converge_on_their_unique_key() {
         panic!("GC083: a `set`");
     };
     assert_eq!(
-        ordo_conformance::write::set_mode(&f.schema, &entity.name, fields).label(),
+        ordo_write::write::set_mode(&f.schema, &entity.name, fields).label(),
         "creates-or-converges",
         "GC083: R-G17's mode label"
     );
@@ -2269,7 +2269,7 @@ fn gc080_gc081_gc082_guard_semi_joins_classify_sql() {
         panic!("GC081: a `set`");
     };
     assert_eq!(
-        ordo_conformance::write::set_mode(&f.schema, &entity.name, fields).label(),
+        ordo_write::write::set_mode(&f.schema, &entity.name, fields).label(),
         "creates",
         "GC081: and a guarded create is still labelled `creates`"
     );

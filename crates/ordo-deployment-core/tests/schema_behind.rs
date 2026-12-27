@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::SpaceId;
 use ordo_deployment_core::deploy::Deployment;
 use ordo_deployment_core::spaces::Spaces;

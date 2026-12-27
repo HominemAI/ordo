@@ -64,7 +64,7 @@ transaction that rolls back. §5 records it and does not fix it.
 
 ### 0.3 How a converge binds its right-hand side [settled]
 
-`Fixture::run_write_body` (`crates/ordo-conformance/src/write.rs:519`)
+`Fixture::run_write_body` (`crates/ordo-write/src/write.rs:519`)
 parses the call, resolves the op in the registry (`:546`), binds
 parameters **by name** into `Vec<(String, Expr)>` (`:565-585`), substitutes
 `let`-bound descriptors before planning (`:611`), and plans each statement.
@@ -91,7 +91,7 @@ transaction (`:1024`) and commits (`:1033`).
 
 ### 0.4 The two image builders, and exactly how they differ [settled]
 
-`Fixture::row_image` (`crates/ordo-conformance/src/write.rs:2852`) and
+`Fixture::row_image` (`crates/ordo-write/src/write.rs:2852`) and
 `undo::row_image` (`crates/ordo-exec/src/undo.rs:1423`) both iterate
 `e.fields`, select `f.column()` for each, and decode by
 `f.ty.value_ty()` into `Id` / `Bool` / `Int` / `Text`, with a sealed field
@@ -143,6 +143,10 @@ space, which is why the chain has not been observed to be wrong. Difference
 serves two spaces.
 
 ### 0.5 The crate dependency direction [settled]
+
+Since 2026-12-27 `Fixture` and the write protocol are `ordo-write`, and
+read `ordo-write` for `ordo-conformance` below: same dependencies, same
+wasm constraint. `ordo-conformance` is the `psql` harness alone.
 
 `ordo-exec` depends on `ordo-conformance` (`crates/ordo-exec/Cargo.toml`),
 and `ordo-conformance` depends on `ordo-syntax`, `ordo-schema`,
@@ -463,7 +467,7 @@ image. `ordo_exec::blob::attach` is deleted, and with it the only entity-row
 ruling chose (c) for, and `only_the_write_protocol_updates_entity_rows` is
 the test that states it: a source scan for `UPDATE {` / `INSERT INTO {`
 against a schema-declared entity table outside
-`crates/ordo-conformance/src/write.rs` and the revert applier.
+`crates/ordo-write/src/write.rs` and the revert applier.
 
 ---
 
@@ -860,7 +864,7 @@ and corrected here rather than in the commit alone.
    upload is retried by the client, and the first object is leaked by
    §0.2's blind spot.
 3. **§2.5's "the only entity-row `UPDATE` outside the write protocol" is
-   not exact.** `crates/ordo-conformance/src/membership.rs` writes
+   not exact.** `crates/ordo-write/src/membership.rs` writes
    `members` and `groupMembers` outside `write.rs`, and
    `crates/ordo-exec/src/erase.rs` deletes entity rows for
    crypto-erasure. Neither is the same defect: membership images before

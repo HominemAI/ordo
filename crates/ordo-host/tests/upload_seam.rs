@@ -121,7 +121,7 @@ fn only_the_write_protocol_updates_entity_rows() {
     ];
     let allowed: &[(&str, &str)] = &[
         (
-            "ordo-conformance/src/write.rs",
+            "ordo-write/src/write.rs",
             "the write protocol itself: the one place an op's create, converge or delete \
              becomes SQL",
         ),
@@ -131,7 +131,7 @@ fn only_the_write_protocol_updates_entity_rows() {
              run backwards, and it images and appends a group for it",
         ),
         (
-            "ordo-conformance/src/membership.rs",
+            "ordo-write/src/membership.rs",
             "the membership surface: `members` and `groupMembers` are entity tables and this \
              writes them outside `write.rs`. It is not the blob door's old shape, because it \
              images before and after and stages a command group for every change (`append`), \
@@ -417,7 +417,7 @@ fn no_op_body_can_reach_the_platform_converge() {
     let sources = shipped_sources();
     let protocol = sources
         .iter()
-        .find(|(p, _)| short(p).ends_with("ordo-conformance/src/write.rs"))
+        .find(|(p, _)| short(p).ends_with("ordo-write/src/write.rs"))
         .map(|(_, b)| b.clone())
         .expect("the write protocol");
     // The trailing parenthesis matters: a doc comment naming the function
@@ -438,7 +438,7 @@ fn no_op_body_can_reach_the_platform_converge() {
 
     let callers: Vec<String> = sources
         .iter()
-        .filter(|(p, b)| b.contains(entry) && !short(p).ends_with("ordo-conformance/src/write.rs"))
+        .filter(|(p, b)| b.contains(entry) && !short(p).ends_with("ordo-write/src/write.rs"))
         .map(|(p, _)| short(p))
         .collect();
     assert_eq!(

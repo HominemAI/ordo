@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 
 use ordo_api::{AccessDecision, OpKind};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::PoolConfig;
 use ordo_host::shape::verify_registry;
 use ordo_host::DEFAULT_SPACE;

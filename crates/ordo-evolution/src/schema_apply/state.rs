@@ -189,7 +189,7 @@ pub async fn holds(pool: &Pool, registry: &Pool, version: &str) -> Result<(), No
             ))
         })?
         .ok_or_else(|| NotHeld::Unknown(version.to_string()))?;
-    let schema = ordo_conformance::Fixture::from_source(&stored.source, "")
+    let schema = ordo_write::Fixture::from_source(&stored.source, "")
         .map_err(|e| NotHeld::Uncompilable(e.to_string()))?
         .schema;
     match schema_state(pool, &schema).await.map_err(NotHeld::Unread)? {

@@ -22,7 +22,7 @@ futures = "0.3"
 getrandom = "0.2"
 ordo-api = { path = "../ordo-api" }
 ordo-commandlog = { path = "../ordo-commandlog" }
-ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 ordo-crypto = { path = "../ordo-crypto" }
 # The one door client (`step_door.rs`), shared with the console, the CLI
 # and the peer client.
@@ -42,6 +42,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+ordo-conformance = { path = "../ordo-conformance" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 
 [lints]

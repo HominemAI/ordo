@@ -457,19 +457,19 @@ pub struct ExternalGate {
 type TenantHold = (usize, BTreeMap<String, String>);
 
 /// The fixture the deployment serves now.
-pub type Source = Arc<dyn Fn() -> Arc<ordo_conformance::Fixture> + Send + Sync>;
+pub type Source = Arc<dyn Fn() -> Arc<ordo_write::Fixture> + Send + Sync>;
 /// Every version a node serves, by name, the active one first.
-pub type Served = Arc<dyn Fn() -> Vec<(String, Arc<ordo_conformance::Fixture>)> + Send + Sync>;
+pub type Served = Arc<dyn Fn() -> Vec<(String, Arc<ordo_write::Fixture>)> + Send + Sync>;
 /// The fixture that serves one tenant.
-pub type ForSpace = Arc<dyn Fn(&str) -> Arc<ordo_conformance::Fixture> + Send + Sync>;
+pub type ForSpace = Arc<dyn Fn(&str) -> Arc<ordo_write::Fixture> + Send + Sync>;
 
 /// The externals each op of one fixture reads, worked out once.
 struct Reads {
-    fixture: Arc<ordo_conformance::Fixture>,
+    fixture: Arc<ordo_write::Fixture>,
     by_op: Arc<BTreeMap<String, Vec<String>>>,
 }
 
-fn identity(f: &Arc<ordo_conformance::Fixture>) -> usize {
+fn identity(f: &Arc<ordo_write::Fixture>) -> usize {
     Arc::as_ptr(f) as usize
 }
 
@@ -495,7 +495,7 @@ fn mentioned(op: &impl std::fmt::Debug) -> Vec<String> {
 /// A read also follows refs, because a hop reaches the target; a write does
 /// not, because naming a ref in an assignment reads nothing (the write path
 /// checks the prefix only).
-fn reads_of(f: &ordo_conformance::Fixture, op: &str) -> Vec<String> {
+fn reads_of(f: &ordo_write::Fixture, op: &str) -> Vec<String> {
     let Some(decl) = f.registry.get(op) else {
         return Vec::new();
     };
@@ -625,7 +625,7 @@ impl ExternalGate {
 
     /// The externals each op reads, once per fixture (keyed by the fixture's
     /// identity, kept alive here so the identity cannot be reused).
-    fn reads_for(&self, f: &Arc<ordo_conformance::Fixture>) -> Arc<BTreeMap<String, Vec<String>>> {
+    fn reads_for(&self, f: &Arc<ordo_write::Fixture>) -> Arc<BTreeMap<String, Vec<String>>> {
         if let Some(r) = self
             .reads
             .read()
@@ -721,7 +721,7 @@ impl ExternalGate {
         })
     }
 
-    fn refusal_for(&self, op: &str, fixture: &Arc<ordo_conformance::Fixture>) -> Option<ExecError> {
+    fn refusal_for(&self, op: &str, fixture: &Arc<ordo_write::Fixture>) -> Option<ExecError> {
         // A program applied since the pass has no hold: it was checked
         // against the tables when it was applied, and the next pass reads
         // it again.
@@ -738,7 +738,7 @@ impl ExternalGate {
     fn refusal_from(
         &self,
         op: &str,
-        fixture: &Arc<ordo_conformance::Fixture>,
+        fixture: &Arc<ordo_write::Fixture>,
         down: &BTreeMap<String, String>,
     ) -> Option<ExecError> {
         let reads = self.reads_for(fixture);

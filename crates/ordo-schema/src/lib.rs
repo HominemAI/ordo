@@ -2183,7 +2183,7 @@ pub(crate) fn derived_op_names(link_name: &str) -> [String; 3] {
 /// groups yet, so a report would be a list that is empty for the wrong
 /// reason"* — has expired. Groups expand (the derived guards below carry the
 /// second disjunct) and `groupMembers` has a writer, so the list can be
-/// right; `ordo_conformance::membership::grant_paths` is that query,
+/// right; `ordo_write::membership::grant_paths` is that query,
 /// executed and asserted. What is still owed is the derivation: turning it
 /// into an **op** on every acl root, with the result shape and the manifest
 /// entries that follow. Recorded so the stale reason does not keep standing
@@ -2741,7 +2741,7 @@ pub fn std_ops(schema: &Schema) -> Program {
             // address no row at all — there is no key for the belief to be
             // about — so `ordo_plan::writes::set_mode` reads them as
             // `SetMode::Create`, and the write protocol refuses `rev` there
-            // by name (`invalid_binding_expr`, `ordo_conformance::write`'s
+            // by name (`invalid_binding_expr`, `ordo_write::write`'s
             // `plan_write_stmt`): "`rev` states a belief about ONE addressed
             // row, and `set E { … }` addresses none". Before this, the
             // derivation carried the belief unconditionally, so

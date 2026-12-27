@@ -32,7 +32,7 @@ Read on `bleeding` (561e201b), `origin/run-claims-lease` (b2be64ff) and `origin/
 
 ### 2.2 What ties a chain entry to a run
 
-- A routine's group has the actor `routine:<name>@<version>`: `routines.rs:1380`, `crates/ordo-conformance/src/routine.rs:95-96`, `crates/ordo-conformance/src/write.rs:493-503`.
+- A routine's group has the actor `routine:<name>@<version>`: `routines.rs:1380`, `crates/ordo-write/src/routine.rs:95-96`, `crates/ordo-write/src/write.rs:493-503`.
 - The actor is inside the hashed bytes: `chain.rs:32` (the grammar's `group` line).
 - The group's correlation is a fresh `cg_<n>`: `write.rs:551-556`. It is not the run key. Nothing in the entry names the run, the batch or the attempt.
 - A triggered function runs as `function:<name>@<version>` and gets `runKey` and `attempt` in its input: branch C `crates/ordo-host/src/functions.rs:1707`, `:1745-1752`. Its `$fnruns` row has no column for the run key, so 5 attempts of 1 run are 5 rows that nothing joins: branch C `functions.rs:83-104`.

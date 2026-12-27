@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use ordo_commandlog::Timestamp;
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::registry::{self, Activated, Applied, Artifact, RegistryRefusal};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::deploy::{self, Deployment, LoadRefusal};

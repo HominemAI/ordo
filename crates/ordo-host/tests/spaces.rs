@@ -69,7 +69,7 @@ use axum::http::{Method, Request};
 use ordo_api::blob::{BlobLimits, BlobPort, BlobState};
 use ordo_api::{router_with_blobs, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_blob::{BlobPipeline, BlobPolicy, BlobStore, FsStore};
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_crypto::SpaceId;
 use ordo_exec::route::PoolResolver;
 use ordo_exec::Pool;

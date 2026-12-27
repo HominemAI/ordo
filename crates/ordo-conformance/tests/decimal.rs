@@ -21,7 +21,7 @@
 //! - `/ 0` is a typed runtime error, loud — never null, never `internal`.
 //! - No float appears anywhere in a plan.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::json;
 
 /// This suite's own database, created on demand — the shared

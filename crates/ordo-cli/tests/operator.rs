@@ -27,7 +27,7 @@ use ordo_commandlog::{
     CorrelationId, Ed25519Signer, Image, RestoreMarker, RestoreSource, SpaceId, TamperKind,
     Timestamp, Value,
 };
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use ordo_exec::undo::{self, Anchor, Checkpointed, Db};
 use ordo_exec::witness::{Witness, WitnessKind};
 use ordo_exec::{Executor, LoggedExecutor, Pool, PoolConfig};

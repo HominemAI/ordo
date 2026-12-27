@@ -23,7 +23,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::Value;
 
 fn seeded() -> (Fixture, Pg) {

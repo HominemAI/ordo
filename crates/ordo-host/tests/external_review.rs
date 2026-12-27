@@ -14,7 +14,7 @@ mod refine_support;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::external_check::{self, ExternalGate, ExternalGated};
 use refine_support::{call, door_over};

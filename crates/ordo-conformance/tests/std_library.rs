@@ -22,7 +22,7 @@
 mod gc_support;
 
 use gc_support::{db, fixture, ANA, BRAM, CLEO, DOV};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::json;
 
 /// The error class of a refusal — every harness entry point puts the class

@@ -35,7 +35,7 @@ use ordo_api::{
     router, ApiState, BoundParams, ErrorCode, ExecOutcome, MemoryBus, MemoryReplayCache,
     OpExecutor, OpSpec, PageKey,
 };
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::auth::AuthState;
 use ordo_host::grantee_grants as cg;

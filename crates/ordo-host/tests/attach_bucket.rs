@@ -28,7 +28,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::bucket::{self, BucketCustody};
 use ordo_exec::registry;
 use ordo_host::bucket_ops::{BucketOps, BucketProbe, OwnStore, ATTACH_BUCKET, DETACH_BUCKET};

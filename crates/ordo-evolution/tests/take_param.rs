@@ -30,7 +30,7 @@
 //! Real Postgres, this suite's own database (`ordo_9e_take`).
 
 use ordo_api::spec::ParamTy;
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_evolution::op_catalog::build_specs;
 use serde_json::json;
 

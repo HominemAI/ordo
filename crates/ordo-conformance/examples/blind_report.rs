@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::Value;
 
 fn main() {

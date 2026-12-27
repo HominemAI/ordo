@@ -16,7 +16,7 @@
 mod gc_support;
 
 use gc_support::{db, ANA};
-use ordo_conformance::{Fixture, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, RunOnPsql, WriteLog, FIXTURE, SEED};
 
 /// A unique-keyed entity with a sealed field, and the ops that reach it and
 /// `orders.memo` in the shapes the seal has to answer for: a create, an

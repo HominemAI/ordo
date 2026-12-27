@@ -15,7 +15,7 @@
 
 use std::path::PathBuf;
 
-use ordo_conformance::{assert_golden, covered_case_sources, Fixture};
+use ordo_conformance::{assert_golden, covered_case_sources, Fixture, RunOnPsql};
 use ordo_schema::ddl_for;
 
 fn golden(name: &str) -> PathBuf {

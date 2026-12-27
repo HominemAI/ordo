@@ -3,8 +3,8 @@
 //! on 2026-09-20 (nothing in the tree created a deployment's schema; a first
 //! deployment meant pasting DDL out of `$artifacts` into psql).
 //!
-//! Every case here goes through `ordo_cli::operator::run`, argv and all,
-//! because the two commands' whole contract is what an operator types and
+//! Every case here goes through `ordo_cli::deployment::run`, argv and all,
+//! because the two commands' whole contract is what a deployment owner types and
 //! what the shell gets back. `ordo migrate --apply` was removed on
 //! 2026-11-23 (every evolution command is a door op, ruled 2026-11-05): the
 //! cases that ran it run `ordo evolve` through a door over the same
@@ -23,8 +23,8 @@ use std::path::PathBuf;
 
 mod support;
 use ordo_conformance::Pg;
+use support::deployment;
 use support::door::{door, runtime, serve, token, DEP_OWNER};
-use support::operator;
 
 const V1: &str = r#"
 entity b {
@@ -42,7 +42,7 @@ op listA unbounded =
 "#;
 
 /// V1 plus an optional field, a constant-defaulted field and an index:
-/// A2, A3 and A4, the three additive shapes an operator meets first.
+/// A2, A3 and A4, the three additive shapes a deployment owner meets first.
 const V2: &str = r#"
 entity b {
   title: text
@@ -121,7 +121,7 @@ op listA unbounded =
 "#;
 
 /// Write a program to its own directory so the commands can be given the
-/// path an operator would give them.
+/// path a deployment owner would give them.
 fn program(db: &str, tag: &str, text: &str) -> String {
     let dir: PathBuf = std::env::temp_dir().join(format!("ordo-sapply-{db}-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -138,9 +138,9 @@ fn empty(db: &str) -> Pg {
     pg
 }
 
-fn apply(path: &str, db: &str) -> operator::Outcome {
+fn apply(path: &str, db: &str) -> deployment::Outcome {
     all_at_once(db);
-    operator::run(
+    deployment::run(
         "apply",
         &[
             path.into(),
@@ -157,12 +157,12 @@ fn apply(path: &str, db: &str) -> operator::Outcome {
 /// through the deployment's door (`ordo evolve --run`), as the deployment
 /// owner. The report is both commands' output, the exit code the first
 /// that failed.
-fn evolve(path: &str, db: &str, pg: &Pg) -> operator::Outcome {
+fn evolve(path: &str, db: &str, pg: &Pg) -> deployment::Outcome {
     let from = one(
         pg,
         "SELECT version FROM \"$activations\" ORDER BY seq DESC LIMIT 1",
     );
-    let staged = operator::run(
+    let staged = deployment::run(
         "apply",
         &[
             path.into(),
@@ -191,8 +191,8 @@ fn evolve(path: &str, db: &str, pg: &Pg) -> operator::Outcome {
         .map(|a| a.to_string())
         .collect();
     args.extend(door(addr, &token(DEP_OWNER)));
-    let ran = operator::run("evolve", &args);
-    operator::Outcome {
+    let ran = deployment::run("evolve", &args);
+    deployment::Outcome {
         report: format!("{}{}", staged.report, ran.report),
         code: ran.code,
     }
@@ -720,7 +720,7 @@ fn ordo_migrate_refuses_naming_ordo_evolve() {
         vec![v2.clone(), "--apply".into(), "--db".into(), db.into()],
         vec![],
     ] {
-        let out = operator::run("migrate", &args);
+        let out = deployment::run("migrate", &args);
         assert_eq!(out.code, 2, "{}", out.report);
         assert!(
             out.report.contains("`ordo migrate` is removed"),
@@ -795,7 +795,7 @@ fn a_change_under_a_used_version_is_refused_and_bump_raises_it() {
         "file untouched"
     );
 
-    let bumped = operator::run(
+    let bumped = deployment::run(
         "apply",
         &[
             path.clone(),
@@ -867,7 +867,7 @@ fn versions_list_and_show_name_the_tenants_pinned() {
         v.extend(door(addr, &owner));
         v
     };
-    let list = operator::run("versions", &with_door(&["list"]));
+    let list = deployment::run("versions", &with_door(&["list"]));
     assert_eq!(list.code, 0, "{}", list.report);
     let newer = list
         .report
@@ -881,7 +881,7 @@ fn versions_list_and_show_name_the_tenants_pinned() {
         .unwrap_or_else(|| panic!("the older version, with none:\n{}", list.report));
     assert!(newer < older, "newest first:\n{}", list.report);
 
-    let show = operator::run("versions", &with_door(&["show", &second]));
+    let show = deployment::run("versions", &with_door(&["show", &second]));
     assert_eq!(show.code, 0, "{}", show.report);
     for want in [
         format!("version    #2 · {second}  <- active (new tenants)"),
@@ -895,7 +895,7 @@ fn versions_list_and_show_name_the_tenants_pinned() {
         assert!(show.report.contains(want), "`{want}` in:\n{}", show.report);
     }
 
-    let unknown = operator::run("versions", &with_door(&["show", "nope"]));
+    let unknown = deployment::run("versions", &with_door(&["show", "nope"]));
     assert_ne!(unknown.code, 0);
     assert!(unknown.report.contains("REFUSED"), "{}", unknown.report);
 }
@@ -959,7 +959,7 @@ fn a_version_carries_its_label_and_commit_and_two_compare() {
         } else {
             argv.extend(["--db".to_string(), db.to_string()]);
         }
-        operator::run(argv.remove(0).as_str(), &argv)
+        deployment::run(argv.remove(0).as_str(), &argv)
     };
     let first = run(&["apply", &path, "--label", "first cut", "--as", "test"]);
     assert_eq!(first.code, 0, "{}", first.report);
@@ -1082,7 +1082,7 @@ fn rollback_takes_an_order_number_and_revoke_times_print_in_utc() {
 
     // The database path, as when no host can boot: `--direct` records the
     // deployment owner when `--as` is not given.
-    let back = operator::run(
+    let back = deployment::run(
         "rollback",
         &["--version".into(), "#1".into(), "--db".into(), db.into()],
     );
@@ -1096,7 +1096,7 @@ fn rollback_takes_an_order_number_and_revoke_times_print_in_utc() {
         "deployment-owner:unattributed"
     );
 
-    let unknown = operator::run(
+    let unknown = deployment::run(
         "rollback",
         &["--version".into(), "#9".into(), "--db".into(), db.into()],
     );
@@ -1113,9 +1113,9 @@ fn rollback_takes_an_order_number_and_revoke_times_print_in_utc() {
         v.extend(door(addr, &owner));
         v
     };
-    let revoke = operator::run("versions", &with_door(&["revoke", "#2", "--reason", "bad"]));
+    let revoke = deployment::run("versions", &with_door(&["revoke", "#2", "--reason", "bad"]));
     assert_eq!(revoke.code, 0, "{}", revoke.report);
-    let revoked = operator::run("versions", &with_door(&["revoked"]));
+    let revoked = deployment::run("versions", &with_door(&["revoked"]));
     assert!(
         revoked.report.contains(" UTC  \"bad\""),
         "a UTC time, not epoch seconds:\n{}",

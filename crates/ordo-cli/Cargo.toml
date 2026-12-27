@@ -19,7 +19,7 @@ ordo-plan = { path = "../ordo-plan" }
 # The one generator behind `ordo gen ts`: both TypeScript packages are
 # generated from this implementation's own tables, never hand-maintained.
 ordo-gen = { path = "../ordo-gen" }
-# The operator commands (`verify`, `checkpoint`, `revert`) act on a running
+# The deployment commands (`verify`, `checkpoint`, `revert`) act on a running
 # deployment's database, and `ordo-exec` is the crate that owns the driver,
 # the pool and the transaction seam. This is what makes `ordo-cli` a
 # deployment tool rather than only a compiler front end.
@@ -33,7 +33,7 @@ ordo-crypto = { path = "../ordo-crypto" }
 ordo-secevent = { path = "../ordo-secevent" }
 # `ordo verify --proof` calls straight into the published verifier rather
 # than reimplementing it. One routine, two front doors: this one, where an
-# operator looks for verification, and the `ordo-verify-proof` binary, which
+# deployment owner looks for verification, and the `ordo-verify-proof` binary, which
 # links no driver and is what a third party is handed. A second
 # implementation of a verifier is the one place where a disagreement between
 # two correct-looking programs would read as tampering.

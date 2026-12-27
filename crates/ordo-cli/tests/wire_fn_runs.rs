@@ -20,7 +20,7 @@ mod support;
 use ordo_identity::principal::{PrincipalId, Timestamp};
 use ordo_identity::{TokenKey, TokenSpec};
 use serde_json::{json, Value};
-use support::operator;
+use support::deployment;
 
 const NOW: u64 = 1_000_000;
 const SECRET: &[u8] = b"wire-fn-runs-token-key";
@@ -172,7 +172,7 @@ fn the_owner_lists_runs_and_reads_one_runs_log() {
 
     // Every run, newest first: when, function, version cut short, tenant,
     // outcome, duration, log lines and who.
-    let out = operator::run("fn", &args(addr, &["runs"]));
+    let out = deployment::run("fn", &args(addr, &["runs"]));
     assert_eq!(out.code, 0, "{}", out.report);
     let lines: Vec<&str> = out.report.lines().collect();
     assert_eq!(lines.len(), 3, "{}", out.report);
@@ -185,15 +185,15 @@ fn the_owner_lists_runs_and_reads_one_runs_log() {
     assert!(lines[2].starts_with("8  "), "{}", out.report);
 
     // One function's runs, with a limit, sent as the op's query.
-    let out = operator::run("fn", &args(addr, &["runs", "chatty", "--limit", "5"]));
+    let out = deployment::run("fn", &args(addr, &["runs", "chatty", "--limit", "5"]));
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(out.report.contains("chatty"), "{}", out.report);
-    let out = operator::run("fn", &args(addr, &["runs", "nothing"]));
+    let out = deployment::run("fn", &args(addr, &["runs", "nothing"]));
     assert_eq!(out.code, 0, "{}", out.report);
     assert_eq!(out.report, "no runs of `nothing` are kept\n");
 
     // One run: its measures and its log, a secret as `[secret]`.
-    let out = operator::run("fn", &args(addr, &["log", "9"]));
+    let out = deployment::run("fn", &args(addr, &["log", "9"]));
     assert_eq!(out.code, 0, "{}", out.report);
     for want in [
         "run 9  suggestTitle@v-0123456789  in acme",
@@ -207,7 +207,7 @@ fn the_owner_lists_runs_and_reads_one_runs_log() {
     }
 
     // A run no longer kept: the door's answer, which names the setting.
-    let out = operator::run("fn", &args(addr, &["log", "77"]));
+    let out = deployment::run("fn", &args(addr, &["log", "77"]));
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(
         out.report.contains("ORDO_FN_RUN_RETENTION_DAYS"),
@@ -258,7 +258,7 @@ fn a_bad_argument_is_refused_before_anything_is_sent() {
         (vec!["tail"], "`runs` and `log`"),
     ] {
         let args: Vec<String> = head.iter().map(|s| s.to_string()).collect();
-        let out = operator::run("fn", &args);
+        let out = deployment::run("fn", &args);
         assert_eq!(out.code, 2, "{head:?}: {}", out.report);
         assert!(out.report.contains(want), "{head:?}: {}", out.report);
     }

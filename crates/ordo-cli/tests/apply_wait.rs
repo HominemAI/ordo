@@ -15,7 +15,7 @@ mod support;
 use ordo_conformance::Pg;
 use ordo_exec::nodes::{self, Node};
 use ordo_exec::{Pool, PoolConfig};
-use support::operator;
+use support::deployment;
 
 const V1: &str = "entity a {\n  name: text?\n}\n\nop listA unbounded =\n  a[name]\n";
 const V2: &str =
@@ -30,7 +30,7 @@ fn program(db: &str, tag: &str, text: &str) -> String {
     path.display().to_string()
 }
 
-fn apply(path: &str, db: &str, extra: &[&str]) -> operator::Outcome {
+fn apply(path: &str, db: &str, extra: &[&str]) -> deployment::Outcome {
     all_at_once(db);
     let mut args: Vec<String> = vec![
         path.into(),
@@ -40,7 +40,7 @@ fn apply(path: &str, db: &str, extra: &[&str]) -> operator::Outcome {
         "test".into(),
     ];
     args.extend(extra.iter().map(|s| s.to_string()));
-    operator::run("apply", &args)
+    deployment::run("apply", &args)
 }
 
 fn empty(db: &str) {

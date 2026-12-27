@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ordo_cli::operator::Outcome;
+use ordo_cli::deployment::Outcome;
 use ordo_cli::signin::{self, claims_of, parse_query, Ctx, SessionFile};
 use ordo_exec::PoolConfig;
 use ordo_identity::clock::Clock;

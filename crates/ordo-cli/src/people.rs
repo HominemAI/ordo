@@ -8,7 +8,7 @@
 
 use serde_json::{json, Value};
 
-use crate::operator::Outcome;
+use crate::deployment::Outcome;
 use crate::signin::{
     credential, touch_if_interactive, when, Args, Ctx, IdentityClient, SignInError,
     IDENTITY_URL_ENV,

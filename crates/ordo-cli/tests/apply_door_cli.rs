@@ -12,8 +12,8 @@
 
 mod support;
 use serde_json::json;
+use support::deployment;
 use support::fake_door::{row, serve, FakeDoor};
-use support::operator;
 
 fn temp(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("ordo-apply-door-{}-{name}", std::process::id()));
@@ -45,10 +45,10 @@ fn door_with(landed: &'static [&'static str]) -> FakeDoor {
     })
 }
 
-fn apply(door: &FakeDoor, file: &std::path::Path, more: &[&str]) -> operator::Outcome {
+fn apply(door: &FakeDoor, file: &std::path::Path, more: &[&str]) -> deployment::Outcome {
     let mut rest = vec![file.to_str().unwrap()];
     rest.extend(more);
-    operator::run("apply", &door.args(&rest))
+    deployment::run("apply", &door.args(&rest))
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn branch_refuses_the_flags_it_cannot_take_and_a_missing_door() {
             out.report
         );
     }
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &[
             file.to_str().unwrap().to_string(),
@@ -177,7 +177,7 @@ fn branch_refuses_the_flags_it_cannot_take_and_a_missing_door() {
         "{}",
         out.report
     );
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &[
             file.to_str().unwrap().to_string(),

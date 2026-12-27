@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 mod support;
-use support::operator;
+use support::deployment;
 
 const PASS: &str = "correct horse battery staple";
 
@@ -25,14 +25,14 @@ fn passfile(d: &std::path::Path, name: &str, text: &str) -> String {
     p.display().to_string()
 }
 
-/// S6-009: the env master is development only for the operator commands too.
+/// S6-009: the env master is development only for the deployment commands too.
 /// `ordo keys init` mints wrapped keys that reach backups, so with no file
 /// flags and no development flag it refuses before it dials, and says what
 /// to use instead.
 #[test]
 fn the_env_master_is_refused_by_ordo_keys_outside_development() {
     std::env::remove_var("ORDO_DEV_UNSAFE_TEST_KEYS");
-    let out = operator::run(
+    let out = deployment::run(
         "keys",
         &args(&["init", "--space", "acme", "--as", "adam@example.com"]),
     );
@@ -42,7 +42,7 @@ fn the_env_master_is_refused_by_ordo_keys_outside_development() {
     }
 }
 
-/// The whole ceremony, in the order an operator performs it: seal a master,
+/// The whole ceremony, in the order a deployment owner performs it: seal a master,
 /// initialise a space, and prove the deployment's own custody opens under
 /// it.
 #[test]
@@ -52,7 +52,7 @@ fn seal_master_then_init_provisions_a_space() {
     let _ = std::fs::remove_file(&master);
     let pass = passfile(&d, "pass", PASS);
 
-    let out = operator::run(
+    let out = deployment::run(
         "keys",
         &args(&[
             "seal-master",
@@ -68,14 +68,14 @@ fn seal_master_then_init_provisions_a_space() {
     assert!(out.report.contains("key-id  acme-1"), "{}", out.report);
     assert!(out.report.contains("fp      "), "{}", out.report);
     // The ceremony never prints the key, and it always prints the loss
-    // table — an operator who is told once and acts on it is worth more
+    // table — a deployment owner who is told once and acts on it is worth more
     // than a paragraph nobody finishes.
     assert!(!out.report.contains(PASS), "{}", out.report);
     assert!(out.report.contains("no escrow"), "{}", out.report);
 
     // A second seal over the same path is refused: clobbering a master key
     // file erases every space's custody.
-    let again = operator::run(
+    let again = deployment::run(
         "keys",
         &args(&[
             "seal-master",
@@ -95,7 +95,7 @@ fn seal_master_then_init_provisions_a_space() {
     // A too-short passphrase is refused with the reason, because there is
     // one derivation between it and every space's keys.
     let weak = passfile(&d, "weak", "short");
-    let refused = operator::run(
+    let refused = deployment::run(
         "keys",
         &args(&[
             "seal-master",
@@ -124,7 +124,7 @@ fn seal_master_then_init_provisions_a_space() {
     pg.exec(r#"DROP TABLE IF EXISTS "$keycustody""#).ok();
 
     let init = |space: &str| {
-        operator::run(
+        deployment::run(
             "keys",
             &args(&[
                 "init",
@@ -201,7 +201,7 @@ fn rewrap_master_moves_the_wrapping_and_no_digest() {
     let new_pass = passfile(&d, "new-pass", "a different passphrase entirely");
 
     for (path, p, id) in [(&old, &old_pass, "old"), (&new, &new_pass, "new")] {
-        let out = operator::run(
+        let out = deployment::run(
             "keys",
             &args(&[
                 "seal-master",
@@ -229,7 +229,7 @@ fn rewrap_master_moves_the_wrapping_and_no_digest() {
     pg.exec(r#"DROP TABLE IF EXISTS "$keycustody""#).ok();
 
     for space in ["acme", "beta"] {
-        let out = operator::run(
+        let out = deployment::run(
             "keys",
             &args(&[
                 "init",
@@ -271,8 +271,8 @@ fn rewrap_master_moves_the_wrapping_and_no_digest() {
     let before = digest(old_m, "acme");
 
     // A dry run does every unwrap and re-wrap and rolls back, so an
-    // operator finds out the old passphrase is wrong before anything moves.
-    let dry = operator::run(
+    // deployment owner finds out the old passphrase is wrong before anything moves.
+    let dry = deployment::run(
         "keys",
         &args(&[
             "rewrap-master",
@@ -296,7 +296,7 @@ fn rewrap_master_moves_the_wrapping_and_no_digest() {
     // Nothing moved: the old master still opens.
     assert_eq!(digest(old_m, "acme"), before, "a dry run moved rows");
 
-    let real = operator::run(
+    let real = deployment::run(
         "keys",
         &args(&[
             "rewrap-master",
@@ -344,7 +344,7 @@ fn rewrap_master_moves_the_wrapping_and_no_digest() {
 
     // Re-wrapping to the same key is refused: a no-op that looks like it
     // worked is the worst answer available.
-    let same = operator::run(
+    let same = deployment::run(
         "keys",
         &args(&[
             "rewrap-master",
@@ -369,7 +369,7 @@ fn rewrap_master_moves_the_wrapping_and_no_digest() {
 }
 
 /// K2 and K3 as commands. One database, one story, in the order an
-/// operator lives it: a payload sealed under epoch 1; `rotate` mints 2 and
+/// deployment owner lives it: a payload sealed under epoch 1; `rotate` mints 2 and
 /// enqueues the pass; `status` shows it; `destroy 1` refuses by name with
 /// the count; the pass runs; `destroy` without the token prints the
 /// consequence and stops; a token for the wrong epoch refuses; the right
@@ -381,7 +381,7 @@ fn rotate_status_and_destroy_walk_the_epoch_lifecycle() {
     let master = d.join("master.key");
     let _ = std::fs::remove_file(&master);
     let pass = passfile(&d, "pass", PASS);
-    let out = operator::run(
+    let out = deployment::run(
         "keys",
         &args(&[
             "seal-master",
@@ -429,7 +429,7 @@ fn rotate_status_and_destroy_walk_the_epoch_lifecycle() {
         v.push("--passphrase-file");
         v.push(&pass);
         v.extend_from_slice(extra);
-        operator::run("keys", &args(&v))
+        deployment::run("keys", &args(&v))
     };
     let init = keys("init", &[]);
     assert_eq!(init.code, 0, "{}", init.report);

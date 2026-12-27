@@ -1,6 +1,6 @@
-//! 8i: the operator surface for revert, checkpoint and verify, against a
+//! 8i: the deployment surface for revert, checkpoint and verify, against a
 //! real Postgres and the **durable** store — never `InMemoryStore`, which
-//! is the reference implementation and not the thing an operator runs.
+//! is the reference implementation and not the thing a deployment owner runs.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`). Every
 //! test owns its own database: they run in parallel against one cluster and
@@ -32,14 +32,14 @@ use ordo_exec::undo::{self, Anchor, Checkpointed, Db};
 use ordo_exec::witness::{Witness, WitnessKind};
 use ordo_exec::{Executor, LoggedExecutor, Pool, PoolConfig};
 use ordo_schema::Schema;
-use support::operator;
+use support::deployment;
 
 // ── plumbing ─────────────────────────────────────────────────────────────
 
 /// Serialises the one test that sets process environment against every
-/// other in-process `operator::run`.
+/// other in-process `deployment::run`.
 ///
-/// `operator::run` reads `ORDO_CHECKPOINT_KEY_ID` and friends as fallbacks
+/// `deployment::run` reads `ORDO_CHECKPOINT_KEY_ID` and friends as fallbacks
 /// (`verifier`), and the environment is shared by every test thread in this
 /// binary. The end-to-end test must set the signing pair in-process, so a
 /// verify running beside it saw a key id with no public key and exited 2.
@@ -55,13 +55,13 @@ fn needs_direct(cmd: &str) -> bool {
     matches!(cmd, "verify" | "restore" | "keys" | "identity")
 }
 
-fn run_op(cmd: &str, args: &[String]) -> operator::Outcome {
+fn run_op(cmd: &str, args: &[String]) -> deployment::Outcome {
     let _shared = PROCESS_ENV.read().unwrap_or_else(|e| e.into_inner());
     let mut args = args.to_vec();
     if needs_direct(cmd) && !args.iter().any(|a| a == "--direct") {
         args.push("--direct".into());
     }
-    operator::run(cmd, &args)
+    deployment::run(cmd, &args)
 }
 
 /// Holds the write side and unsets the checkpoint signing pair on drop, so
@@ -143,7 +143,7 @@ async fn seeded(db: &str) -> (Pool, Pg, Arc<Fixture>, Schema) {
 ///
 /// The binary has none to give — there is no `WrappedKeyStore` over
 /// Postgres for a `LocalKeyProvider` to unwrap per-space keys out of — so
-/// these tests drive the operator surface the way the operator meets it.
+/// these tests drive the deployment surface the way the deployment owner meets it.
 /// The sealed path with real custody is proved in `ordo-exec`, which is
 /// where a caller that HAS a provider lives.
 const NO_KEYS: Option<&dyn undo::KeyProvider> = None;
@@ -310,7 +310,7 @@ async fn doctor_body(pool: &Pool, idx: usize, replacement: &CommandGroup) {
 
 /// The claim `verify` has to earn: it finds a tamper somebody made in the
 /// database, and it says **where** and **what kind**. A verification that
-/// cannot say where is not useful — an operator's next move is to read the
+/// cannot say where is not useful — a deployment owner's next move is to read the
 /// entry, and "somewhere in your history" is not a place.
 #[tokio::test(flavor = "multi_thread")]
 async fn verify_names_the_first_bad_index_and_its_kind() {
@@ -369,7 +369,7 @@ async fn verify_names_the_first_bad_index_and_its_kind() {
 /// A link broken by deletion: the row at index 2 is removed outright, so
 /// index 3 points at a predecessor that is not there. The reported index is
 /// the stored `idx` — a verification that counted surviving rows would say
-/// "2" here and send the operator to the wrong entry.
+/// "2" here and send the deployment owner to the wrong entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_entry_breaks_the_link_at_the_stored_index() {
     let pool = fresh("ordo_op_hole").await;
@@ -722,7 +722,7 @@ async fn verify_anchors_on_the_newest_checkpoint_the_chain_agrees_with() {
 }
 
 /// Orphans are derived and listed, never deleted: deleting them is exactly
-/// what a dishonest operator would do.
+/// what a dishonest deployment owner would do.
 #[tokio::test(flavor = "multi_thread")]
 async fn orphaned_checkpoints_are_listed_and_kept() {
     let pool = fresh("ordo_op_r2b_orphans").await;
@@ -1704,7 +1704,7 @@ async fn restore_record_writes_the_marker_at_head_plus_one_and_the_custody_event
 }
 
 /// A restore from an unidentifiable source is refused. Usage, not failure:
-/// nothing was attempted, and the operator's next move is to type the
+/// nothing was attempted, and the deployment owner's next move is to type the
 /// source they restored from.
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_record_refuses_an_unidentifiable_source() {
@@ -1946,7 +1946,7 @@ async fn restore_refuses_a_tenant_id_and_a_host_together() {
 /// first, because after a whole-database restore that is the one record
 /// still holding the head the restore discarded. The test deletes the chain
 /// and the checkpoints, which is the shape such a restore leaves, and the
-/// marker still attests the right head without the operator naming it.
+/// marker still attests the right head without the deployment owner naming it.
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_record_defaults_the_pre_restore_head_to_the_witnessed_checkpoint() {
     let pool = fresh_for_restore("ordo_op_r2c_default").await;
@@ -2024,7 +2024,7 @@ async fn restore_record_twice_on_one_point_needs_again() {
         .expect("the first record");
     assert_eq!(first.idx, 3);
 
-    // Straight away again, which is what an operator who is not sure the
+    // Straight away again, which is what a deployment owner who is not sure the
     // first one worked actually does.
     let e = undo::record_restore(&pool, &w, &space(), rec())
         .await
@@ -2033,7 +2033,7 @@ async fn restore_record_twice_on_one_point_needs_again() {
         matches!(e, undo::RestoreError::AlreadyRecorded { idx: 3 }),
         "{e}"
     );
-    // And when the operator names the point, the plan's own reading of the
+    // And when the deployment owner names the point, the plan's own reading of the
     // same question refuses it too.
     let mut named = rec();
     named.restored_from = Some(2);
@@ -2097,7 +2097,7 @@ async fn restore_record_completes_a_missing_witness_row_on_rerun() {
 /// refuses them, because the boot assertion fires only when a record proves
 /// the chain was longer. Then `restored_from` says where history broke and
 /// the marker's `prev` says where it was written, and both are true. The
-/// command prints the gap rather than leaving an operator to notice it.
+/// command prints the gap rather than leaving a deployment owner to notice it.
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_record_reports_the_gap_when_writes_landed_first() {
     let pool = fresh_for_restore("ordo_op_r2c_gap").await;
@@ -2138,7 +2138,7 @@ async fn restore_record_reports_the_gap_when_writes_landed_first() {
     // Now the shape the gap exists for: history broke at index 0 and two
     // ordinary writes landed before anybody recorded it. The chain cannot
     // tell those two from any other write, so `--restored-from` is how the
-    // operator says where the break was.
+    // deployment owner says where the break was.
     rewind(&pool, 1).await;
     for n in 20..22 {
         append(&pool, &group(n)).await; // indices 1, 2
@@ -2236,7 +2236,7 @@ async fn a_row_whose_actor_claims_restore_without_a_marker_is_refused() {
     assert!(err.contains("index 1"), "{err}");
 }
 
-/// A checkpoint the operator cannot verify is not an anchor. Answering
+/// A checkpoint the deployment owner cannot verify is not an anchor. Answering
 /// "verified" against a marker signed by a key nobody vouches for would be
 /// the whole property inverted: the suffix would check out against a head
 /// an attacker chose.
@@ -2772,7 +2772,7 @@ async fn a_group_in_another_space_and_a_group_that_does_not_exist_answer_differe
 }
 
 /// `--dry-run`: the inverse computed and checked, nothing applied. An
-/// operator about to undo somebody's afternoon should be able to read the
+/// deployment owner about to undo somebody's afternoon should be able to read the
 /// plan first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dry_run_computes_the_inverse_and_touches_nothing() {
@@ -2841,7 +2841,7 @@ fn ordo(args: &[&str]) -> (String, String, i32) {
     )
 }
 
-/// The exit codes an operator's cron actually reads. Clean is 0; a broken
+/// The exit codes a deployment owner's cron actually reads. Clean is 0; a broken
 /// chain is 3, distinct from 1 — because "the chain at index 2 does not
 /// recompute" and "I could not reach the database" must page different
 /// people, and a cron job that only knows `!= 0` will treat a network blip
@@ -2889,12 +2889,12 @@ async fn the_binary_exits_0_on_a_clean_chain_and_3_on_a_broken_one() {
     assert_eq!(code, 2);
 }
 
-/// The whole surface driven the way an operator drives it: checkpoint the
+/// The whole surface driven the way a deployment owner drives it: checkpoint the
 /// head with the real signer, verify from that checkpoint, revert a group,
 /// and read the revert back out of the chain — all through
-/// `ordo_cli::operator::run`, which is what `main` calls.
+/// `ordo_cli::deployment::run`, which is what `main` calls.
 ///
-/// A plain `#[test]`: `operator::run` builds its own runtime, exactly as
+/// A plain `#[test]`: `deployment::run` builds its own runtime, exactly as
 /// `main` does, so it cannot be called from inside one. Setup gets a
 /// runtime of its own and gives it back before the commands run — which is
 /// itself a small proof that the surface is a *program*, not a library
@@ -2943,7 +2943,7 @@ fn the_three_commands_compose_the_way_an_operator_uses_them() {
             .collect()
     };
 
-    let cp = operator::run("checkpoint", &args(&[]));
+    let cp = deployment::run("checkpoint", &args(&[]));
     assert_eq!(cp.code, 0, "{}", cp.report);
     assert!(
         cp.report.contains("SIGNED  checkpoint upto 1"),
@@ -2959,7 +2959,7 @@ fn the_three_commands_compose_the_way_an_operator_uses_them() {
 
     // Verification now anchors at that checkpoint, from the published key
     // alone.
-    let v = operator::run(
+    let v = deployment::run(
         "verify",
         &args(&[
             "--key-id",
@@ -2979,7 +2979,7 @@ fn the_three_commands_compose_the_way_an_operator_uses_them() {
     // The revert, through the same front door.
     let mut revert_args = vec![fixture_path.to_string()];
     revert_args.extend(args(&["--group", &written.0, "--as", "mem_1"]));
-    let r = operator::run("revert", &revert_args);
+    let r = deployment::run("revert", &revert_args);
     assert_eq!(r.code, 0, "{}", r.report);
     assert!(r.report.contains("REVERTED as new history"), "{}", r.report);
     assert!(
@@ -2997,12 +2997,12 @@ fn the_three_commands_compose_the_way_an_operator_uses_them() {
     // A revert as somebody the guard refuses exits 1, not 0, and says why.
     let mut refused = vec![fixture_path.to_string()];
     refused.extend(args(&["--group", &written.0, "--as", "mem_2"]));
-    let refused = operator::run("revert", &refused);
+    let refused = deployment::run("revert", &refused);
     assert_eq!(refused.code, 1, "{}", refused.report);
 
     // And the chain, with the revert in it, still verifies from the
     // checkpoint that predates it.
-    let v = operator::run(
+    let v = deployment::run(
         "verify",
         &args(&[
             "--key-id",
@@ -3016,12 +3016,12 @@ fn the_three_commands_compose_the_way_an_operator_uses_them() {
     assert!(v.report.contains("VERIFIED 1 group "), "{}", v.report);
 }
 
-/// `ordo prune` — 5f's operator surface for the one command that destroys
+/// `ordo prune` — 5f's deployment surface for the one command that destroys
 /// audit evidence.
 ///
 /// Three things it has to get right, and none of them is the delete:
 ///
-/// - **`--dry-run` needs no key and answers the question an operator has**:
+/// - **`--dry-run` needs no key and answers the question a deployment owner has**:
 ///   where would you cut, and what is stopping you. It names the floor, the
 ///   bound, and the holder.
 /// - **A real prune without a verifying key is refused as usage**, not run
@@ -3098,7 +3098,7 @@ fn prune_shows_the_floor_before_it_would_destroy_anything() {
     );
 
     // No key, and not a dry run: usage, and the message says which of the
-    // two the operator wanted.
+    // two the deployment owner wanted.
     let (_, err, code) = ordo(&["prune", "--space", "conformance", "--db", db]);
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("--dry-run` needs no key"), "{err}");
@@ -3689,14 +3689,14 @@ const SEC_SEED_HEX: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
 /// `ordo checkpoint --security …`, through the **real binary** with the
 /// signing key in its own environment.
 ///
-/// A subprocess and not `operator::run`, for a reason specific to this key:
+/// A subprocess and not `deployment::run`, for a reason specific to this key:
 /// `security_verifier` falls back to `ORDO_SECURITY_CHECKPOINT_KEY_ID`, and
 /// these tests run in one process in parallel, so setting the signing pair
 /// in-process would hand a key to
 /// `security_entries_removed_from_the_end_are_caught_only_by_the_signed_checkpoint`'s
 /// deliberately keyless run and make it assert the opposite of its point.
 /// The child also exercises `main.rs`'s dispatch and the real exit code,
-/// which is what an operator's script sees.
+/// which is what a deployment owner's script sees.
 fn sign_through_the_binary(db: &str, scope_args: &[&str]) -> (i32, String) {
     let pg = Pg::default();
     let mut args = vec!["checkpoint", "--security", "--db", db];
@@ -3725,7 +3725,7 @@ fn sign_through_the_binary(db: &str, scope_args: &[&str]) -> (i32, String) {
 
 /// Sign a marker at the stream's current head, under the security key, and
 /// store it — what `ordo checkpoint` will do for this artifact and what an
-/// operator has today only by hand.
+/// deployment owner has today only by hand.
 async fn sign_stream_checkpoint(pool: &Pool, scope: &Scope) -> StreamCheckpoint {
     use ordo_commandlog::Signer;
     let store = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
@@ -3752,7 +3752,7 @@ async fn sign_stream_checkpoint(pool: &Pool, scope: &Scope) -> StreamCheckpoint 
     cp
 }
 
-/// The published half of the security key, as an operator would pass it.
+/// The published half of the security key, as a deployment owner would pass it.
 fn sec_key_flags() -> Vec<String> {
     use ordo_commandlog::Signer;
     let signer = sec_signer();
@@ -4015,7 +4015,7 @@ fn the_deployment_security_stream_is_verified_on_its_own() {
 ///
 /// Every earlier version of this property went through
 /// `sign_stream_checkpoint`, which is a test helper reaching into the
-/// database. Here the only thing that signs is the binary an operator runs,
+/// database. Here the only thing that signs is the binary a deployment owner runs,
 /// with the key in its environment, and the truncation is caught end to end.
 #[test]
 fn a_truncation_is_caught_by_the_marker_the_checkpoint_command_signs() {
@@ -4088,7 +4088,7 @@ fn a_truncation_is_caught_by_the_marker_the_checkpoint_command_signs() {
 /// **The signing command refuses to countersign a stream it can already see
 /// has been truncated.**
 ///
-/// The one act an operator could perform here that a verifier could not
+/// The one act a deployment owner could perform here that a verifier could not
 /// later undo. A marker at the shorter position would be a *true* statement
 /// about the surviving entries, which is exactly why writing it is the
 /// wrong answer: it puts the deployment's own signature beside the marker
@@ -4116,7 +4116,7 @@ fn the_checkpoint_command_refuses_to_countersign_a_truncated_stream() {
     drop(rt);
 
     let (code, report) = sign_through_the_binary(DB, &["--space", &space().0]);
-    // Exit 3, the verification-failed code: the operator typed a signing
+    // Exit 3, the verification-failed code: the deployment owner typed a signing
     // command and was handed a verification finding.
     assert_eq!(code, 3, "{report}");
     assert!(
@@ -4241,7 +4241,7 @@ fn key_flags_of(signer: &Ed25519Signer) -> Vec<String> {
 ///
 /// That matters more than an ergonomics bug. A deployment rotates its security
 /// key **because it suspects a compromise**, so the moment the record most
-/// needs to be readable was the moment it started crying wolf, and an operator
+/// needs to be readable was the moment it started crying wolf, and a deployment owner
 /// who had just rotated could not tell that finding from the real thing.
 #[test]
 fn a_rotated_security_key_reads_as_unreadable_not_as_tampering() {
@@ -4283,7 +4283,7 @@ fn a_rotated_security_key_reads_as_unreadable_not_as_tampering() {
         after.report
     );
 
-    // **Both keys, which is what an operator passes during the overlap.** Now
+    // **Both keys, which is what a deployment owner passes during the overlap.** Now
     // the marker is checked, so the end-of-stream property is back.
     let mut both = key_flags_of(&sec_signer());
     both.extend(key_flags_of(&rotated_sec_signer()));

@@ -20,7 +20,7 @@ use ordo_host::secrets::{SecretOps, SecretStore};
 use ordo_identity::principal::{PrincipalId, Timestamp};
 use ordo_identity::{TokenKey, TokenSpec};
 use serde_json::{json, Value};
-use support::operator;
+use support::deployment;
 
 const NOW: u64 = 1_000_000;
 const SECRET: &[u8] = b"wire-secret-token-key";
@@ -139,7 +139,7 @@ fn the_owner_sets_lists_and_removes_a_secret_and_never_sees_its_value() {
     let input = format!("{VALUE}\n");
 
     // Without a touch the door refuses a change, and the CLI says how.
-    let out = operator::run_with_input(
+    let out = deployment::run_with_input(
         "secret",
         &args(addr, &token(false), &["set", "openaiKey"]),
         input.as_bytes(),
@@ -149,7 +149,7 @@ fn the_owner_sets_lists_and_removes_a_secret_and_never_sees_its_value() {
     assert!(out.report.contains("ordo login --touch"), "{}", out.report);
 
     for version in [1, 2] {
-        let out = operator::run_with_input(
+        let out = deployment::run_with_input(
             "secret",
             &args(addr, &token(true), &["set", "openaiKey"]),
             input.as_bytes(),
@@ -170,7 +170,7 @@ fn the_owner_sets_lists_and_removes_a_secret_and_never_sees_its_value() {
     assert_eq!((listed[0].version, listed[0].set_by.as_str()), (2, OWNER));
 
     // A listing is a read: no touch, and never a value.
-    let out = operator::run("secret", &args(addr, &token(false), &["ls"]));
+    let out = deployment::run("secret", &args(addr, &token(false), &["ls"]));
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(
         out.report.contains("openaiKey  version 2"),
@@ -184,27 +184,27 @@ fn the_owner_sets_lists_and_removes_a_secret_and_never_sees_its_value() {
     );
     assert!(!out.report.contains(VALUE), "{}", out.report);
 
-    let out = operator::run("secret", &args(addr, &token(true), &["rm", "openaiKey"]));
+    let out = deployment::run("secret", &args(addr, &token(true), &["rm", "openaiKey"]));
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(
         out.report.contains("REMOVED  secret openaiKey"),
         "{}",
         out.report
     );
-    let out = operator::run("secret", &args(addr, &token(true), &["rm", "openaiKey"]));
+    let out = deployment::run("secret", &args(addr, &token(true), &["rm", "openaiKey"]));
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(
         out.report.contains("std.deployment.secrets"),
         "{}",
         out.report
     );
-    let out = operator::run("secret", &args(addr, &token(false), &["ls"]));
+    let out = deployment::run("secret", &args(addr, &token(false), &["ls"]));
     assert!(out.report.contains("no secrets are set"), "{}", out.report);
 }
 
 #[test]
 fn a_value_on_the_command_line_is_refused_before_anything_is_sent() {
-    let out = operator::run(
+    let out = deployment::run(
         "secret",
         &[
             "set".into(),
@@ -218,15 +218,15 @@ fn a_value_on_the_command_line_is_refused_before_anything_is_sent() {
     assert!(!out.report.contains(VALUE), "{}", out.report);
 
     // A second positional is a value typed where the name goes.
-    let out = operator::run("secret", &["set".into(), "k".into(), VALUE.into()]);
+    let out = deployment::run("secret", &["set".into(), "k".into(), VALUE.into()]);
     assert_eq!(out.code, 2, "{}", out.report);
     assert!(!out.report.contains(VALUE), "{}", out.report);
 
-    let out = operator::run_with_input("secret", &["set".into(), "k".into()], b"\n");
+    let out = deployment::run_with_input("secret", &["set".into(), "k".into()], b"\n");
     assert_eq!(out.code, 2, "{}", out.report);
     assert!(out.report.contains("held no value"), "{}", out.report);
 
-    let out = operator::run("secret", &["drop".into()]);
+    let out = deployment::run("secret", &["drop".into()]);
     assert_eq!(out.code, 2, "{}", out.report);
     assert!(
         out.report.contains("`set`, `ls` and `rm`"),

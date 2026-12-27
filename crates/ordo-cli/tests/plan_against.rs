@@ -1,6 +1,6 @@
 //! `ordo plan --against <db>` — the report, and its exit code.
 //!
-//! Increment 1's done-when clause is *"an operator can point `ordo plan
+//! Increment 1's done-when clause is *"a deployment owner can point `ordo plan
 //! --against` at a live database with a changed `.ordo` and get a truthful,
 //! classified, probed report"*. Truthful is the load-bearing word, and it
 //! has an exit code attached: §5 says a non-empty probe is a **refusal, not
@@ -8,7 +8,7 @@
 //! refusal must reach the shell — *"a cron that reads `!= 0` must not be
 //! able to gate a deploy on a report it did not read."*
 //!
-//! So every case here asserts both halves: what the operator reads, and what
+//! So every case here asserts both halves: what the deployment owner reads, and what
 //! the shell gets.
 //!
 //! The deployment is built the way a real one is — DDL applied, artifact
@@ -98,7 +98,7 @@ async fn deployment(db: &str, seed: &str) -> Pool {
 ///
 /// The program declares `name` unique. The database holds two rows sharing
 /// `'dup'` and two more holding null — and under DL's `null == null` the
-/// second null is a duplicate too, which is the half operators do not
+/// second null is a duplicate too, which is the half deployment owners do not
 /// expect. Nothing about the program says any of this; only the rows do.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_probe_that_finds_a_violation_refuses_and_exits_nonzero() {
@@ -150,7 +150,7 @@ op listA unbounded =
     assert!(
         out.report.contains("dup"),
         "the offending value should be shown, because recognising it is how \
-         an operator decides what to do:\n{}",
+         a deployment owner decides what to do:\n{}",
         out.report
     );
     assert!(
@@ -168,7 +168,7 @@ op listA unbounded =
     assert!(
         out.report
             .contains("Every\n  tenant has a database of its own"),
-        "§6's banner is unconditional — an operator who reads it after the \
+        "§6's banner is unconditional — a deployment owner who reads it after the \
          change list has already sized the outage wrong:\n{}",
         out.report
     );
@@ -312,7 +312,7 @@ op listA unbounded =
     );
     assert!(
         out.report.contains("listA"),
-        "the ops still reading it must be named, or the operator cannot fix \
+        "the ops still reading it must be named, or the deployment owner cannot fix \
          it:\n{}",
         out.report
     );

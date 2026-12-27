@@ -15,15 +15,15 @@
 //! One test: the flag is the process's environment. Needs the conformance
 //! cluster (`scripts/conformance-pg.sh start`).
 
-use ordo_cli::operator;
+use ordo_cli::deployment;
 use ordo_conformance::Pg;
 use ordo_exec::route::SinglePool;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::schema_apply::Program;
 
-fn run(args: &[&str]) -> operator::Outcome {
+fn run(args: &[&str]) -> deployment::Outcome {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    operator::run("release-check", &args)
+    deployment::run("release-check", &args)
 }
 
 const V1: &str = "domain board @ 0.1.0

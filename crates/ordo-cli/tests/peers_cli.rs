@@ -8,13 +8,13 @@
 //! flag it does not read.
 
 mod support;
-use support::operator;
+use support::deployment;
 
 #[test]
 fn peers_refuses_what_it_cannot_do_and_names_the_fix() {
     std::env::remove_var("ORDO_HOST");
 
-    let out = operator::run("peers", &[]);
+    let out = deployment::run("peers", &[]);
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(
         out.report.contains("ordo peers rotate-key"),
@@ -23,13 +23,13 @@ fn peers_refuses_what_it_cannot_do_and_names_the_fix() {
     );
 
     // `key` also has a direct path, so its refusal names both.
-    let out = operator::run("peers", &["key".into()]);
+    let out = deployment::run("peers", &["key".into()]);
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(out.report.contains("--host <url>"), "{}", out.report);
     assert!(out.report.contains("--direct"), "{}", out.report);
 
     // `--direct` is offered for `key` alone.
-    let out = operator::run("peers", &["rotate-key".into(), "--direct".into()]);
+    let out = deployment::run("peers", &["rotate-key".into(), "--direct".into()]);
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(
         out.report
@@ -38,11 +38,11 @@ fn peers_refuses_what_it_cannot_do_and_names_the_fix() {
         out.report
     );
 
-    let out = operator::run("peers", &["rotate-key".into()]);
+    let out = deployment::run("peers", &["rotate-key".into()]);
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(out.report.contains("--host <h>"), "{}", out.report);
 
-    let out = operator::run(
+    let out = deployment::run(
         "peers",
         &[
             "rotate-key".into(),
@@ -55,7 +55,7 @@ fn peers_refuses_what_it_cannot_do_and_names_the_fix() {
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(out.report.contains("--overlap-secs"), "{}", out.report);
 
-    let out = operator::run("peers", &["rotate".into()]);
+    let out = deployment::run("peers", &["rotate".into()]);
     assert_ne!(out.code, 0, "{}", out.report);
     assert!(
         out.report
@@ -160,7 +160,7 @@ fn rotate_key_sends_no_identity_token() {
         );
         Some((line, body))
     });
-    let out = operator::run(
+    let out = deployment::run(
         "peers",
         &[
             "rotate-key".into(),

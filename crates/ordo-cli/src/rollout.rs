@@ -4,7 +4,7 @@
 //! (owner, 2026-11-05: the CLI goes through the door). The rollout runs in
 //! the host; a closed terminal stops nothing.
 
-use crate::operator::{door_only, Flags, Outcome};
+use crate::deployment::{door_only, Flags, Outcome};
 
 pub(crate) const USAGE: &str = "\
 ordo rollout start <version> [--strategy rolling|all|canary|group|query] [--batch-interval <5m>]
@@ -68,7 +68,7 @@ pub(crate) async fn run(flags: Flags) -> Outcome {
         "--reason",
         "--clear",
     ];
-    allowed.extend(crate::operator::DOOR_FLAGS);
+    allowed.extend(crate::deployment::DOOR_FLAGS);
     if let Err(e) = flags.only(&allowed) {
         return Outcome::usage(format!("{e}\n{USAGE}\n"));
     }

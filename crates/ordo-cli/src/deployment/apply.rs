@@ -4,6 +4,7 @@ use super::connect::{connect, pool_config};
 use super::door::door_unless_direct;
 use super::flags::Flags;
 use super::outcome::Outcome;
+use super::version_changes::UNATTRIBUTED_OWNER;
 use super::version_lines::{numbered, provenance_lines};
 use ordo_exec::Pool;
 

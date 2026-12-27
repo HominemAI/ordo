@@ -185,7 +185,7 @@ async function hosts(): Promise<[number, number, number]> {
 //
 // First the case as it happens: 200 edits with both replicas draining, their
 // ticks at 20 ms so both visit the tenant at the start of the same second.
-// That is a race. With the fix taken out it failed 1 time in 5.
+// That is a race. With the fix taken out it failed 4 times in 10.
 //
 // Then the same case made certain. The cursor is kept from moving, so replica A
 // batches a first window and waits, with B paused. Once that window has run, B

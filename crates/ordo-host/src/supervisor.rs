@@ -68,7 +68,7 @@ use crate::metrics::Metrics;
 // The worker contract lives in the leaf `crate::worker`; its old paths stay.
 pub use crate::worker::{
     BoxFut, Cadence, Cancel, Progress, RunHandler, Timing, Worker, WorkerCtx, WorkerError,
-    TRIGGER_DEADLETTERS,
+    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS,
 };
 // ── metrics ──────────────────────────────────────────────────────────────
 

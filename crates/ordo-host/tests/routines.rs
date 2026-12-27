@@ -516,6 +516,55 @@ async fn a_failing_routine_backs_off_and_does_not_take_down_the_server() {
     stop(sup).await;
 }
 
+/// A run whose replica stopped with it is run by this one, through the
+/// program's own handler: once its lease ends, and once the adoption has
+/// given an end to one an older version claimed. (`run_claims.rs` kills the
+/// replica; this checks the binary's own worker set takes over.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_run_left_by_a_stopped_replica_is_run_by_this_one() {
+    const DB: &str = "ordo_rt_routine_left";
+    let pool = deploy(
+        DB,
+        "routine sweep {
+  trigger every 1h
+  run($now: datetime):
+    set orders(status == \"new\" and placed < $now) { status: \"seen\" }
+}",
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    call(&rt, "placeOrder($placed: \"2026-01-01T00:00:00Z\")").await;
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\", \
+           \"attempts\", \"next_attempt\", \"claimed\", \"claimed_by\", \"claim_attempt\") \
+         VALUES ('{SPACE}', 'left', 'routine:sweep', 'clock-1', 1, \
+           extract(epoch from now())::bigint + 3, true, 'a stopped replica', 1), \
+           ('{SPACE}', 'older', 'routine:sweep', 'clock-1', 1, 0, true, NULL, NULL)"
+    ))
+    .await
+    .expect("left behind");
+    let sup = rt.start_workers().await.expect("starts");
+    let ran = wait_until(Duration::from_secs(20), || async {
+        column(&pool, "SELECT \"status\" FROM \"orders\"").await == ["seen"]
+    })
+    .await;
+    assert!(
+        ran,
+        "the run was never taken over; census: {}",
+        sup.health()
+    );
+    let health = sup.health();
+    for w in ["triggers.runner", "triggers.renew", "triggers.adopt"] {
+        assert_eq!(health[w]["enabled"], serde_json::json!(true), "{health}");
+    }
+    let adopted = wait_until(Duration::from_secs(10), || async {
+        column(&pool, "SELECT \"claimed_by\" FROM \"$triggerruns\"").await == ["adopted"]
+    })
+    .await;
+    assert!(adopted, "only the older version's run is left, with an end");
+    stop(sup).await;
+}
+
 /// An `each` routine on a clock reads every matching row and writes each
 /// one, in one command group the chain names the routine for. A row its
 /// pipeline does not match is left alone.

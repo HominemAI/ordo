@@ -50,21 +50,9 @@ pub(super) async fn start_supervisor(
     // `ORDO_WORKERS` is the role switch `implementation.md`'s "one binary,
     // role by config" names: a worker pod runs the same image with a subset
     // and no traffic routed to it.
-    let allow = std::env::var("ORDO_WORKERS").ok().map(|s| {
-        let mut names = s
-            .split(',')
-            .map(|w| w.trim().to_string())
-            .filter(|w| !w.is_empty())
-            .collect::<Vec<_>>();
-        // The runner brings the two that keep its claims: without the
-        // renewal, every run longer than the lease would be dropped. A
-        // list written before they existed stays right.
-        if names.iter().any(|w| w == "triggers.runner") {
-            names.push(crate::trigger_runs::RENEW.into());
-            names.push(crate::trigger_runs::ADOPT.into());
-        }
-        names
-    });
+    let allow = std::env::var("ORDO_WORKERS")
+        .ok()
+        .map(|s| crate::trigger_runs::allowed(&s));
 
     // §3.4's per-worker tick overrides. Read here beside `ORDO_WORKERS` and
     // `ORDO_WORKER_PRUNE`, and refused rather than defaulted when
@@ -80,9 +68,10 @@ pub(super) async fn start_supervisor(
 
     if ticks.contains_key(crate::trigger_runs::RENEW) {
         return Err(BootRefusal::Invalid {
-            var: "ORDO_WORKER_TRIGGERS_RENEW_TICK_MS",
+            var: "ORDO_WORKER_<NAME>_TICK_MS",
             detail: format!(
-                "claims are renewed every third of {}; unset this and set that",
+                "`{}` takes no tick: it renews every third of {}. Unset its tick and set that",
+                crate::trigger_runs::RENEW,
                 crate::trigger_runs::LEASE_ENV
             ),
         });

@@ -1,7 +1,8 @@
 # Run claims: the decision
 
 Date: 2026-12-26. Read against `bleeding` at d6daf8d7 and `origin/stream-c-function-triggers` at 0343e9a8.
-Nothing was built or run. No repo file and no board entry was changed.
+Nothing was built or run when it was written. No repo file and no board entry was changed.
+**Status, 2026-12-26: pull request 1 is built (section 12): `ordo_pool::lease`, `triggers.rs` and `crates/ordo-host/src/trigger_runs.rs` on it. Pull requests 2 to 8 are not.**
 This file stands alone. A builder does not need the 2 designs it compares.
 
 ## 1. The decision in 10 lines

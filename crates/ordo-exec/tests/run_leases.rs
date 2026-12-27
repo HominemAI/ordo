@@ -519,22 +519,24 @@ async fn a_process_renews_only_the_claims_it_has_and_hears_of_the_lost_ones() {
     assert_eq!((a.attempts, a.spared, a.counted()), (2, 1, 1));
 }
 
-/// A claim nobody renews is given up by the process's own clock, before the
-/// row can be claimed again.
+/// A claim nobody renews is given up by the process's own clock, a lease
+/// after it was sent. The row comes due later than that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_gives_up_before_its_row_comes_due() {
     let pool = pool("ordo_lease_deadline").await;
     enqueue(&pool, ["r".into()]).await;
     let leases = Leases::new(RUNS, BootId::mint(), Duration::from_secs(1));
+    let before = cell(&pool, "SELECT extract(epoch from clock_timestamp())").await;
+    let sent = std::time::Instant::now();
     let (_, lease) = triggers::claim_runs(&leases, &pool, 1)
         .await
         .unwrap()
         .remove(0);
+    let due = cell(&pool, "SELECT \"next_attempt\" FROM \"$triggerruns\"").await;
+    let hidden = due.parse::<f64>().unwrap() - before.parse::<f64>().unwrap();
+    assert!(hidden > 1.0, "the row is due {hidden} s after the claim");
     assert_eq!(lease.lost().await, lease::Gone::Expired);
-    assert!(
-        claim(&pool, &BootId::mint(), 1, 1).await.is_empty(),
-        "claimable the moment its claimant gave up"
-    );
+    assert!(sent.elapsed() >= Duration::from_secs(1));
 }
 
 /// Test 6: a run enqueued by a replica whose clock is a day ahead, or

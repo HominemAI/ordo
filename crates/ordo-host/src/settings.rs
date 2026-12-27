@@ -2053,6 +2053,18 @@ pub static REGISTRY: &[Setting] = &[
         r#"10 s"#,
         r#""#,
     ),
+    s(
+        "ORDO_TRIGGERS_LEASE_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"15 to 3600"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_ADOPT_GRACE_SECS",
+        "Workers and periods",
+        r#"1800 s"#,
+        r#"60 to 90000"#,
+    ),
     s("ORDO_NODE_BEAT_SECS", "Workers and periods", r#"5"#, r#""#),
     s(
         "ORDO_FN_RUN_RETENTION_DAYS",

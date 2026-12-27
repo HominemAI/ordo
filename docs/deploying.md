@@ -383,7 +383,8 @@ and unmentioned is a feature a deployment owner believes is on. No secret, no
 derived secret, and no length of a secret appears in it.
 
 **Shutdown** is `SIGTERM` or `SIGINT`: stop accepting, drain in-flight HTTP
-bounded by `ORDO_SHUTDOWN_GRACE_SECS`, cancel the workers, flush the
+bounded by `ORDO_SHUTDOWN_GRACE_SECS`, cancel the workers and give their
+unfinished routine runs back to the other replicas, flush the
 security drain (the count is logged: a bounded, known loss of audit record
 belongs in the log rather than in nobody's memory), release leadership,
 close the pool. **`terminationGracePeriodSeconds` must exceed

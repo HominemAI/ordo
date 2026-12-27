@@ -31,6 +31,11 @@ const ADOPT_EVERY: Duration = Duration::from_secs(30);
 /// settles still being tried.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
+/// The three workers' names.
+pub const RUNNER: &str = "triggers.runner";
+pub const RENEW: &str = "triggers.renew";
+pub const ADOPT: &str = "triggers.adopt";
+
 // ── settings ─────────────────────────────────────────────────────────────
 
 pub const LEASE_ENV: &str = "ORDO_TRIGGERS_LEASE_SECS";
@@ -106,6 +111,21 @@ impl ClaimSettings {
     }
 }
 
+/// The workers an `ORDO_WORKERS` list names. `triggers.runner` brings the two
+/// that keep its claims: without the renewal, every run longer than the
+/// lease would be dropped. A list written before they existed stays right.
+pub fn allowed(list: &str) -> Vec<String> {
+    let mut names: Vec<String> = list
+        .split(',')
+        .map(|w| w.trim().to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if names.iter().any(|w| w == RUNNER) {
+        names.extend([RENEW.to_string(), ADOPT.to_string()]);
+    }
+    names
+}
+
 /// The three workers over one set of claims. `live` holds the handler in
 /// force.
 pub fn workers(
@@ -166,7 +186,7 @@ impl TriggersRunner {
 /// Nothing else is done to the row.
 fn lost(metrics: &Metrics, run: &Run, why: &str) {
     eprintln!(
-        "worker triggers.runner: run {} in {} (attempt {}) is no longer this replica's: {why}",
+        "worker {RUNNER}: run {} in {} (attempt {}) is no longer this replica's: {why}",
         run.run_key, run.space.0, run.attempts
     );
     metrics.incr(TRIGGER_LOST_CLAIMS, &[("listener", &run.listener)]);
@@ -195,7 +215,7 @@ async fn settle_again(pool: Pool, metrics: Arc<Metrics>, run: Run, lease: Lease,
             settled(&metrics, &run, &how, landed);
         }
         Err(e) => eprintln!(
-            "worker triggers.runner: run {} in {} could not be settled before its lease ended, \
+            "worker {RUNNER}: run {} in {} could not be settled before its lease ended, \
              and runs again: {e}",
             run.run_key, run.space.0
         ),
@@ -204,7 +224,7 @@ async fn settle_again(pool: Pool, metrics: Arc<Metrics>, run: Run, lease: Lease,
 
 impl Worker for TriggersRunner {
     fn name(&self) -> &'static str {
-        "triggers.runner"
+        RUNNER
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_millis(250))
@@ -227,7 +247,7 @@ impl Worker for TriggersRunner {
                 }
                 let how = if let Some(why) = triggers::past_last_attempt(lease.claim()) {
                     eprintln!(
-                        "worker triggers.runner: run {} in {} dead-letters without running: {why}",
+                        "worker {RUNNER}: run {} in {} dead-letters without running: {why}",
                         run.run_key, run.space.0
                     );
                     triggers::settle_failed(lease.claim(), &why)
@@ -259,7 +279,7 @@ impl Worker for TriggersRunner {
                                 .map(|c| format!(", store {c}"))
                                 .unwrap_or_default();
                             eprintln!(
-                                "worker triggers.runner: run {} in {} failed \
+                                "worker {RUNNER}: run {} in {} failed \
                                  (attempt {}{class}): {why}",
                                 run.run_key, run.space.0, run.attempts
                             );
@@ -267,7 +287,7 @@ impl Worker for TriggersRunner {
                         }
                         Err(Gone::Released) => {
                             eprintln!(
-                                "worker triggers.runner: run {} in {} was cut by the shutdown \
+                                "worker {RUNNER}: run {} in {} was cut by the shutdown \
                                  and given back",
                                 run.run_key, run.space.0
                             );
@@ -283,7 +303,7 @@ impl Worker for TriggersRunner {
                     Ok(landed) => done += u64::from(settled(&ctx.metrics, &run, &how, landed)),
                     Err(e) => {
                         eprintln!(
-                            "worker triggers.runner: run {} in {} was not settled, trying \
+                            "worker {RUNNER}: run {} in {} was not settled, trying \
                              again: {e}",
                             run.run_key, run.space.0
                         );
@@ -332,11 +352,6 @@ impl Worker for TriggersRunner {
 pub struct TriggersRenew {
     pub leases: Arc<Leases>,
 }
-
-/// `triggers.renew`.
-pub const RENEW: &str = "triggers.renew";
-/// `triggers.adopt`.
-pub const ADOPT: &str = "triggers.adopt";
 
 impl Worker for TriggersRenew {
     fn name(&self) -> &'static str {
@@ -427,6 +442,15 @@ mod tests {
             assert_eq!(var, ADOPT_GRACE_ENV);
             assert!(why.contains("the default is 1800"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_process_allowed_the_runner_renews_its_claims() {
+        assert_eq!(
+            allowed("triggers.drain, triggers.runner,"),
+            ["triggers.drain", RUNNER, RENEW, ADOPT]
+        );
+        assert_eq!(allowed("mail.send"), ["mail.send"]);
     }
 
     #[test]

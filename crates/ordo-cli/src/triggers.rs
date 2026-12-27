@@ -225,9 +225,19 @@ async fn show(flags: Flags) -> Outcome {
             }
             Outcome::ok(out)
         }
-        Ok(RunStanding::Queued { attempts }) => Outcome::failed(format!(
-            "{head}QUEUED  it has not committed. Attempts begun: {attempts}\n"
-        )),
+        Ok(RunStanding::Queued { attempts, rounds }) => {
+            let mut out =
+                format!("{head}QUEUED  it has not committed. Attempts begun: {attempts}\n");
+            if rounds > 0 {
+                out.push_str(&format!(
+                    "ROUNDS LOST  {rounds}. Each time, other writes of the space won on every \
+                     try, or it was over {}. After {} of them it is dead-lettered\n",
+                    ordo_exec::WRITE_ALONE_MAX_ENV,
+                    ordo_exec::triggers::MAX_ROUNDS_ENV,
+                ));
+            }
+            Outcome::failed(out)
+        }
         Ok(RunStanding::DeadLettered(d)) => Outcome::failed(format!(
             "{head}DEAD-LETTERED  it did not commit. It gave up after attempt {}, {}: {}\n",
             d.attempts,

@@ -357,7 +357,7 @@ pub fn purge_refusal_text(r: &ordo_egress::Refusal) -> String {
 pub fn after_deploy(
     bus: &crate::invalidation::PgInvalidationBus,
     public: &ordo_api::PublicPath,
-    fixture: &ordo_conformance::Fixture,
+    fixture: &ordo_write::Fixture,
 ) {
     bus.reindex(fixture);
     public.drop_all();

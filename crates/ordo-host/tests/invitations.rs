@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ordo_api::{BoundParams, ErrorCode};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::admission::{Admission, Arrival, Ceiling, Outcome, PolicyStore, Way};
 use ordo_host::invite_ops::{InviteOps, INVITATIONS, INVITE, REVOKE_INVITATION};
 use ordo_host::member_ops::MemberOps;

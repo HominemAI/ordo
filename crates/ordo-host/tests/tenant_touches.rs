@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use ordo_api::{BoundParams, ErrorCode, OpKind};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::presence::PresencePolicy;
 use ordo_host::profile_ops::TenantAccess;

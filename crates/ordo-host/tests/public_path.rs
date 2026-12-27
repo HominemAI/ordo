@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Request;
-use ordo_conformance::{fixture_space, Fixture, Pg};
+use ordo_conformance::{fixture_space, Fixture, Pg, RunOnPsql};
 use ordo_host::runtime::{assemble_embedded, door, CustodyChoice, RuntimeConfig};
 use serde_json::Value;
 use tower::util::ServiceExt;

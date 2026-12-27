@@ -39,7 +39,7 @@
 //! decompiles. Most do not, on purpose. The subject here is the ones that
 //! do, and whether they mean what they said.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_playground::decompile::decompile;
 use ordo_playground::server::row_multiset;
 use serde_json::Value;

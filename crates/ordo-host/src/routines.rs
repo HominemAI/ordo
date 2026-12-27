@@ -35,8 +35,8 @@ use ordo_exec::triggers::{self, ClockRoutine, Listener, Run};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_syntax::{RoutineDecl, RoutineTrigger};
 
-use crate::spaces::Spaces;
-use crate::worker::{BoxFut, RunHandler, WorkerCtx, TRIGGER_REPEATS_REFUSED};
+use crate::spaces::{SpaceRefusal, Spaces};
+use crate::worker::{BoxFut, RunHandler, Start, WorkerCtx, TRIGGER_REPEATS_REFUSED};
 
 /// The skip record. One row per run that was not executed, keyed like the
 /// run, so a redelivered run records once.
@@ -229,17 +229,13 @@ pub type Declared = HashMap<String, HashSet<String>>;
 
 /// The setting for [`Tenants`]' idle ceiling: the longest gap, in seconds,
 /// between two drain visits to a tenant whose chain has not moved.
-pub const IDLE_MAX_ENV: &str = "ORDO_TRIGGERS_IDLE_MAX_SECS";
+pub const IDLE_MAX_ENV: &str = crate::settings_declared::TRIGGERS_IDLE_MAX.name;
 /// Its default.
-pub const DEFAULT_IDLE_MAX_SECS: u64 = 10;
+pub const DEFAULT_IDLE_MAX_SECS: u64 = crate::settings_declared::TRIGGERS_IDLE_MAX.default();
 
-/// [`IDLE_MAX_ENV`], or the default when it is unset, zero or not a number.
+/// [`IDLE_MAX_ENV`], checked at boot.
 pub fn idle_max_from_env() -> u64 {
-    std::env::var(IDLE_MAX_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(DEFAULT_IDLE_MAX_SECS)
+    crate::settings_declared::TRIGGERS_IDLE_MAX.checked()
 }
 
 /// The op name on the record of a cursor the drain retired.
@@ -918,7 +914,7 @@ pub fn wiring_served(
         clock,
         handler: Some(Arc::new(RoutineRunner {
             spaces,
-            each_max: ordo_plan::each::each_max_rows_from_env(),
+            each_max: crate::settings_declared::ROUTINE_EACH_MAX_ROWS.checked() as usize,
             mail,
         })),
         tenants: Some(tenants),
@@ -986,6 +982,15 @@ impl LiveRoutines {
     /// Every tenant held paused on this replica, by id.
     pub fn paused_spaces(&self) -> Vec<String> {
         self.spaces.paused_spaces()
+    }
+
+    /// Whether `space` is served through `pool`'s own connections, and not
+    /// by a database of its own. A tenant that cannot be asked about is not.
+    pub async fn shares(&self, pool: &Pool, space: &str) -> bool {
+        match self.spaces.pool_of(space).await {
+            Ok(own) => own.same_connections(pool),
+            Err(_) => false,
+        }
     }
 
     /// The wiring in force now.
@@ -1093,7 +1098,7 @@ pub fn describe_one(r: &RoutineDecl) -> String {
         notes.push(format!(
             "each row of {}, at most {} a run",
             sources.join(" "),
-            ordo_plan::each::each_max_rows_from_env()
+            crate::settings_declared::ROUTINE_EACH_MAX_ROWS.checked() as usize
         ));
     }
     if r.flags.unguarded {
@@ -1132,12 +1137,12 @@ fn id_list(ids: &[String]) -> String {
 /// rows that name an active member with that level. It reads inside the
 /// run's own transaction, so it sees what the run wrote.
 fn holders(
-    db: &dyn ordo_conformance::write::WriteDb,
+    db: &dyn ordo_write::write::WriteDb,
     schema: &ordo_schema::Schema,
     entity: &str,
     ids: &[String],
     level: &str,
-) -> Result<Vec<String>, ordo_conformance::write::WriteFail> {
+) -> Result<Vec<String>, ordo_write::write::WriteFail> {
     let Some(home) = ordo_schema::routine::acl_home(schema, entity) else {
         return Ok(Vec::new());
     };
@@ -1448,13 +1453,16 @@ impl RoutineRunner {
     /// One run of a routine in its tenant: what the supervisor's worker
     /// does with each run it takes ([`RunHandler::handle`]). `active` is
     /// the version the door serves; `pool` is the deployment's database,
-    /// where skips are recorded and notices queued.
+    /// where skips are recorded and notices queued. `start` is told when the
+    /// write has its connection and the body is next: a run still waiting for
+    /// one has not begun.
     pub async fn run(
         &self,
         run: &Run,
         pool: &Pool,
         active: &str,
         clock: &(dyn Fn() -> u64 + Send + Sync),
+        start: Option<&Start>,
     ) -> Result<Ran, ordo_fault::Fail> {
         // **The tenant's own version** (`plan-versions.md` §1.10): the
         // run executes under the version its tenant is pinned to, and
@@ -1475,11 +1483,21 @@ impl RoutineRunner {
                 .map_err(ordo_exec::store_fault)?;
             return Ok(Ran::Ended);
         }
-        let bound = self
-            .spaces
-            .resolve(&run.space.0)
-            .await
-            .map_err(|e| format!("tenant {}: {e}", run.space.0))?;
+        let bound = self.spaces.resolve(&run.space.0).await.map_err(|e| {
+            let why = format!("tenant {}: {e}", run.space.0);
+            // Its database could not be reached, or was busy. That keeps its
+            // class, so the run waits and is not failed for it.
+            if matches!(
+                e,
+                SpaceRefusal::Unroutable { .. }
+                    | SpaceRefusal::Unserved { .. }
+                    | SpaceRefusal::Waking { .. }
+            ) {
+                ordo_fault::Fail::Store(ordo_fault::StoreFault::caused_by(e.class(), why, e))
+            } else {
+                why.into()
+            }
+        })?;
         let live = bound.live.clone();
         let schema = &live.fixture.schema;
         let domain = schema.domain.clone().unwrap_or_default();
@@ -1537,6 +1555,13 @@ impl RoutineRunner {
         let notify = routine.notify.clone();
         let told = Arc::new(Mutex::new(Vec::<String>::new()));
         let telling = told.clone();
+        // Not needed by the runs above, which write nothing in the tenant.
+        // What the body only reads (an `each` list, a peer's rows) is in the
+        // same transaction as what it writes, so it is inside the turn too.
+        let turn = match start {
+            Some(start) => Some(start.write_turn(&bound.view.exec).await?),
+            None => None,
+        };
         // One group for the run, under the run's own correlation: the chain
         // refuses it a second time. A key that may name 2 runs has none, and
         // its group gets a minted one.
@@ -1546,10 +1571,15 @@ impl RoutineRunner {
         // from another execution's.
         let wrote = Arc::new(Mutex::new(None::<ordo_commandlog::CommandId>));
         let writing = wrote.clone();
-        let work = move |db: &dyn ordo_conformance::write::WriteDb,
-                         log: &mut ordo_conformance::WriteLog| {
-            if let Some(once) = once {
-                log.open_batch(once.0);
+        let start = start.cloned();
+        let work = move |db: &dyn ordo_write::write::WriteDb, log: &mut ordo_write::WriteLog| {
+            // The transaction is open: this run has what it waited for.
+            if let Some(start) = &start {
+                start.begin_blocking()?;
+            }
+            // Each try has a log of its own.
+            if let Some(once) = &once {
+                log.open_batch(once.0.clone());
             }
             let rows = match &woken {
                 None => None,
@@ -1575,12 +1605,11 @@ impl RoutineRunner {
             );
             // An `each` run that stopped at the limit says so, once it
             // has committed.
-            if out.get("more").and_then(|m| m.as_bool()) == Some(true) {
-                *seen.lock().expect("more is not poisoned") =
-                    out.get("rows").and_then(|n| n.as_u64());
-            }
+            let more = out.get("more").and_then(|m| m.as_bool()) == Some(true);
+            *seen.lock().expect("more is not poisoned") =
+                out.get("rows").and_then(|n| n.as_u64()).filter(|_| more);
             let Some(group) = log.pending() else {
-                return Err(ordo_conformance::write::WriteFail::from(NOTHING_CHANGED));
+                return Err(ordo_write::write::WriteFail::from(NOTHING_CHANGED));
             };
             if let Some(n) = &routine.notify {
                 let mut written: Vec<(String, Vec<String>)> = Vec::new();
@@ -1618,7 +1647,7 @@ impl RoutineRunner {
         let mut ran = bound
             .view
             .exec
-            .platform_write_served(bound.log.clone(), peers, work)
+            .platform_write_served(bound.log.clone(), peers, turn, work)
             .await;
         let logged = match &ran {
             Ok(_) => Logged::No,
@@ -1680,7 +1709,7 @@ impl RoutineRunner {
                 "routine {name}: handled {n} rows in tenant {} and more matched; the \
                  limit is {each_max} a run ({}). The next run reads again",
                 run.space.0,
-                ordo_plan::each::EACH_MAX_ROWS_ENV
+                crate::settings_declared::ROUTINE_EACH_MAX_ROWS.name
             );
         }
         let (n, refused) = std::mem::take(&mut *skipped.lock().expect("skipped is not poisoned"));
@@ -1728,6 +1757,15 @@ impl RoutineRunner {
     }
 }
 
+/// Count an execution that was refused as a repeat.
+fn ended(run: &Run, ctx: &WorkerCtx, ran: Ran) -> Result<(), ordo_fault::Fail> {
+    if ran == Ran::AlreadyCommitted {
+        ctx.metrics
+            .incr(TRIGGER_REPEATS_REFUSED, &[("listener", &run.listener)]);
+    }
+    Ok(())
+}
+
 impl RunHandler for RoutineRunner {
     fn handle<'a>(
         &'a self,
@@ -1736,12 +1774,26 @@ impl RunHandler for RoutineRunner {
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
             let active = ctx.deployment.current().version.clone();
-            let ran = self.run(run, &ctx.pool, &active, &|| ctx.now()).await?;
-            if ran == Ran::AlreadyCommitted {
-                ctx.metrics
-                    .incr(TRIGGER_REPEATS_REFUSED, &[("listener", &run.listener)]);
-            }
-            Ok(())
+            let ran = self
+                .run(run, &ctx.pool, &active, &|| ctx.now(), None)
+                .await?;
+            ended(run, ctx, ran)
+        })
+    }
+
+    /// The attempt is counted once the run's write has its connection.
+    fn carry_out<'a>(
+        &'a self,
+        run: &'a Run,
+        ctx: &'a WorkerCtx,
+        start: &'a Start,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
+        Box::pin(async move {
+            let active = ctx.deployment.current().version.clone();
+            let ran = self
+                .run(run, &ctx.pool, &active, &|| ctx.now(), Some(start))
+                .await?;
+            ended(run, ctx, ran)
         })
     }
 

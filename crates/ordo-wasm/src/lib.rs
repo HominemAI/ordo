@@ -4,7 +4,7 @@
 //! HTML file with no server behind it: the page calls the **real** compiler,
 //! compiled to WebAssembly, not a re-implementation of it in JavaScript. The
 //! forward path is `ordo_syntax::parse_pipeline` → `ordo_sema::bind` →
-//! `ordo_plan::plan`, reached through [`ordo_conformance::Fixture`], which is
+//! `ordo_plan::plan`, reached through [`ordo_write::Fixture`], which is
 //! the same constructor the conformance suite uses. The reverse path is
 //! [`ordo_decompile::decompile`] plus its forward-verify.
 //!
@@ -54,9 +54,14 @@
 
 use std::cell::RefCell;
 
-use ordo_conformance::Fixture;
+use ordo_write::Fixture;
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::wasm_bindgen;
+
+/// The conformance corpus's market program and its rows, read as text: the
+/// crate that owns them runs `psql`, which a page has no use for.
+const FIXTURE: &str = include_str!("../../ordo-conformance/fixtures/market.ordo");
+const SEED: &str = include_str!("../../ordo-conformance/fixtures/seed.sql");
 
 /// The date every `since` window resolves against.
 ///
@@ -87,7 +92,7 @@ thread_local! {
 /// value, not a panic — the page's fixture box is editable.
 fn with_fixture<T>(src: &str, f: impl FnOnce(&Fixture) -> T) -> Result<T, String> {
     let src = if src.trim().is_empty() {
-        ordo_conformance::FIXTURE
+        FIXTURE
     } else {
         src
     };
@@ -97,7 +102,7 @@ fn with_fixture<T>(src: &str, f: impl FnOnce(&Fixture) -> T) -> Result<T, String
             // `SEED` is the fixture's row data. Nothing here executes a row,
             // so it is never read — but `Fixture` stores a `&'static str` for
             // it and this is the only static there is.
-            let fx = Fixture::from_source(src, ordo_conformance::SEED)?;
+            let fx = Fixture::from_source(src, SEED)?;
             *c = Some((src.to_string(), fx));
         }
         Ok(f(&c.as_ref().expect("just filled").1))
@@ -111,7 +116,7 @@ fn with_fixture<T>(src: &str, f: impl FnOnce(&Fixture) -> T) -> Result<T, String
 /// real source the reader can edit, rather than with a placeholder.
 #[wasm_bindgen]
 pub fn default_fixture() -> String {
-    ordo_conformance::FIXTURE.to_string()
+    FIXTURE.to_string()
 }
 
 /// Ordo → SQL. Mirrors `/api/forward` minus everything that needs rows.

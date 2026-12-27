@@ -71,8 +71,12 @@ pub struct Finisher {
     pub grace_secs: u64,
 }
 
+/// `ORDO_ERASED_DROP_AFTER_SECS`, declared.
+pub const DROP_AFTER: ordo_env::Number =
+    ordo_env::Number::new("ORDO_ERASED_DROP_AFTER_SECS", ordo_env::Unit::Secs, 60).at_most(86_400);
+
 impl Finisher {
-    pub const DEFAULT_GRACE_SECS: u64 = 60;
+    pub const DEFAULT_GRACE_SECS: u64 = DROP_AFTER.default();
 
     pub fn new(
         pool: Pool,
@@ -88,12 +92,9 @@ impl Finisher {
         }
     }
 
+    /// `ORDO_ERASED_DROP_AFTER_SECS`, checked at boot.
     pub fn grace_from_env() -> u64 {
-        std::env::var("ORDO_ERASED_DROP_AFTER_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s <= 86_400)
-            .unwrap_or(Self::DEFAULT_GRACE_SECS)
+        DROP_AFTER.checked()
     }
 
     /// Finish one deleted tenant. `Err` is a drop that did not happen and

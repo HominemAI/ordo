@@ -50,7 +50,7 @@ Read again when ellanor's readiness was reviewed. Nothing in §1 to §3 is built
 
 | Part | Where |
 |---|---|
-| Every write carries the `rev` it read; a stale one is `cas_miss`, never an overwrite | `clients/ordo-react/src/commit.ts` (three rules), `crates/ordo-conformance/src/write.rs` `check_cas` |
+| Every write carries the `rev` it read; a stale one is `cas_miss`, never an overwrite | `clients/ordo-react/src/commit.ts` (three rules), `crates/ordo-write/src/write.rs` `check_cas` |
 | `cas_miss` as a conflict state with refetch and retry | `clients/ordo-react/src/hooks/useCommit.ts` |
 | An idempotency key per attempt, a durable replay cache, `idempotency_mismatch` on a changed payload | `clients/ordo-sdk/src/core/client.ts:136`, `crates/ordo-api/src/router.rs:860-1089`, `crates/ordo-host/src/replay.rs` |
 | Synced rows sealed at rest, per space and principal, purged and poisoned on revocation | `clients/ordo-sdk/src/replica/replica.ts`, `seal.ts` |

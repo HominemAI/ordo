@@ -28,7 +28,7 @@ use crate::tenant_providers::TenantConnections;
 pub const DEFAULT_METHODS_MAX_AGE: u64 = 60;
 
 /// How long a hand-off code lives when `ORDO_AUTH_HANDOFF_SECS` is unset.
-pub const DEFAULT_HANDOFF_SECS: u64 = 60;
+pub const DEFAULT_HANDOFF_SECS: u64 = crate::settings_declared::HANDOFF.default();
 
 /// What enrolment adds to the sign-in routes: the tickets a person redeems,
 /// the admission a sign-in that names a tenant runs, and the credential ops

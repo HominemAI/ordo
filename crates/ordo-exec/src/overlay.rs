@@ -889,10 +889,12 @@ pub async fn apply_mirrors(
 /// not see the rename that committed while it waited, though its insert
 /// would land beside the new column.
 pub async fn renames_in(tx: &TxConn) -> Result<Vec<Rename>, PoolError> {
-    tx.rows("LOCK TABLE \"$renames\" IN ROW SHARE MODE").await?;
+    // 1 message, 2 statements: the second has its snapshot once the first
+    // has its lock.
     let rows = tx
         .rows(
-            "SELECT \"entity\", \"from\", \"field\", \"column\", \
+            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; \
+             SELECT \"entity\", \"from\", \"field\", \"column\", \
              to_jsonb(r) ->> 'split' FROM \"$renames\" r ORDER BY \"entity\", \"from\"",
         )
         .await?;
@@ -924,14 +926,22 @@ pub async fn renames_in(tx: &TxConn) -> Result<Vec<Rename>, PoolError> {
 /// a serialization conflict.
 ///
 /// The executor takes this turn only for a write that already lost to
-/// other writes ([`crate::Executor`]'s retry loop). Without it, a stream of
+/// other writes ([`crate::Executor`]'s retry loop), as the last of its
+/// tries, and waits for it for at most `wait` ([`PoolError::LockTimeout`]
+/// past it): every tenant's new writes stand behind this one while it waits,
+/// and a write in flight can be a slow run's. Without a turn, a stream of
 /// writes could cancel the same write on every try. Writes during a seal
 /// did: the seal overlay ([`apply_seals`]) reads back each row it wrote
 /// through the primary key, Postgres locks that read at the index page, and
 /// every other write to the table touches the same page, so two concurrent
 /// writers each depend on the other and one is cancelled.
-pub async fn take_turn(tx: &TxConn) -> Result<(), PoolError> {
-    tx.rows("LOCK TABLE \"$renames\" IN EXCLUSIVE MODE").await?;
+pub async fn take_turn(tx: &TxConn, wait: std::time::Duration) -> Result<(), PoolError> {
+    tx.rows(&format!(
+        "SET LOCAL lock_timeout = {}; LOCK TABLE \"$renames\" IN EXCLUSIVE MODE; \
+         SET LOCAL lock_timeout TO DEFAULT",
+        wait.as_millis()
+    ))
+    .await?;
     Ok(())
 }
 
@@ -2132,7 +2142,7 @@ mod tests {
     use super::*;
 
     fn schema(fields: &str) -> ordo_schema::Schema {
-        ordo_conformance::Fixture::from_source(
+        ordo_write::Fixture::from_source(
             &format!("entity note {{\n{fields}}}\n\nop allNotes unbounded =\n  note[body]\n"),
             "",
         )
@@ -2188,7 +2198,7 @@ mod tests {
             split: None,
         }];
         let entity = |name: &str| {
-            ordo_conformance::Fixture::from_source(
+            ordo_write::Fixture::from_source(
                 &format!(
                     "entity {name} {{\n  title: text\n}}\n\nop all unbounded =\n  {name}[title]\n"
                 ),
@@ -2223,7 +2233,7 @@ mod tests {
             ),
         }];
         let schema = |src: &str| {
-            ordo_conformance::Fixture::from_source(src, "")
+            ordo_write::Fixture::from_source(src, "")
                 .expect("compiles")
                 .schema
         };
@@ -2269,7 +2279,7 @@ mod tests {
             ),
         }];
         let schema = |src: &str| {
-            ordo_conformance::Fixture::from_source(src, "")
+            ordo_write::Fixture::from_source(src, "")
                 .expect("compiles")
                 .schema
         };

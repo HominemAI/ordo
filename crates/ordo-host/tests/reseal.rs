@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::{Anchor, BlindValue, Epoch, KeyError, KeyLease, KeyProvider, NonceBase, Purpose};
 use ordo_exec::reseal;
 use ordo_exec::{Pool, PoolConfig};
@@ -419,6 +419,9 @@ async fn a_rotation_reseals_under_the_supervisor() {
 struct RefusesReseal(Arc<dyn KeyProvider>);
 
 impl KeyProvider for RefusesReseal {
+    fn name(&self) -> &'static str {
+        "RefusesReseal"
+    }
     fn release(&self, s: &ordo_crypto::SpaceId, p: Purpose, c: &str) -> Result<KeyLease, KeyError> {
         if p == Purpose::Reseal {
             return Err(KeyError::NotLeased);
@@ -569,6 +572,7 @@ async fn a_wedged_pass_raises_the_stuck_gauge() {
                 backoff_unit: Duration::from_millis(100),
                 leader_tick: Duration::from_millis(200),
                 census_every: Duration::from_secs(60),
+                ..Timing::default()
             },
             ..Plan::default()
         },

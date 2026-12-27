@@ -17,6 +17,7 @@ members = [
   "crates/ordo-commandlog",
   "crates/ordo-secevent",
   "crates/ordo-api",
+  "crates/ordo-write",
   "crates/ordo-conformance",
   "crates/ordo-playground",
   "crates/ordo-crypto",

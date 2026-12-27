@@ -343,21 +343,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ordo-conformance"
-version = "0.5.1"
-dependencies = [
- "ordo-commandlog",
- "ordo-crypto",
- "ordo-fault",
- "ordo-plan",
- "ordo-schema",
- "ordo-sema",
- "ordo-syntax",
- "serde_json",
- "unicode-normalization",
-]
-
-[[package]]
 name = "ordo-crypto"
 version = "0.5.1"
 dependencies = [
@@ -433,14 +418,29 @@ name = "ordo-wasm"
 version = "0.1.0"
 dependencies = [
  "getrandom",
- "ordo-conformance",
  "ordo-decompile",
  "ordo-plan",
  "ordo-schema",
  "ordo-sema",
  "ordo-syntax",
+ "ordo-write",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "ordo-write"
+version = "0.5.1"
+dependencies = [
+ "ordo-commandlog",
+ "ordo-crypto",
+ "ordo-fault",
+ "ordo-plan",
+ "ordo-schema",
+ "ordo-sema",
+ "ordo-syntax",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

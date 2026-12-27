@@ -17,8 +17,8 @@ use crate::serve::PlatformState;
 use super::access::SwappableAccess;
 use super::blob::{blob_needed, SharedSigner};
 use super::config::{
-    parsed, store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting,
-    BootRefusal, RuntimeConfig,
+    store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting, BootRefusal,
+    RuntimeConfig,
 };
 use super::credentials::{
     bucket_credentials_for_routing, buckets_wired, platform_specs, report_deployment_owners,
@@ -218,7 +218,7 @@ pub async fn assemble(cfg: RuntimeConfig) -> Result<Runtime, BootRefusal> {
 /// from the registry's — which DDL it gates against, and why.
 pub async fn assemble_embedded(
     cfg: RuntimeConfig,
-    fixture: ordo_conformance::Fixture,
+    fixture: ordo_write::Fixture,
 ) -> Result<Runtime, BootRefusal> {
     assemble_program(cfg, ProgramSource::Embedded(Box::new(fixture))).await
 }
@@ -234,7 +234,7 @@ enum ProgramSource {
     /// `ordo dev`, a single-program self-host, the deployment tests: a
     /// fixture that did not come from the registry, gated exactly the same
     /// way (`Verified::from_gate`'s own doc names this caller).
-    Embedded(Box<ordo_conformance::Fixture>),
+    Embedded(Box<ordo_write::Fixture>),
 }
 
 /// The assembly itself, as a list of stages.
@@ -3107,16 +3107,7 @@ fn track_node(
         catchup.steps_with(apply.clone());
     }
     // What this node serves, in `$nodes`, so `ordo apply` can wait for it.
-    let beat_secs: u64 = parsed(
-        crate::node_status::BEAT_SETTING,
-        crate::node_status::DEFAULT_BEAT_SECS,
-    )?;
-    if beat_secs == 0 {
-        return Err(BootRefusal::Invalid {
-            var: crate::node_status::BEAT_SETTING,
-            detail: "a zero-second beat never sleeps between writes".into(),
-        });
-    }
+    let beat_secs = crate::settings_declared::NODE_BEAT.read()?;
     let node_status = crate::node_status::NodeStatus::new(
         pool.clone(),
         replica.clone(),

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::registry;
 use ordo_host::exit_ops::{ExitOps, DELETE, EXPORT};
@@ -46,6 +46,7 @@ const VIEWER: &str = "mem_4";
 
 struct Harness {
     state: ApiState,
+    door: Arc<ordo_host::IdentityAccess>,
     stream: Arc<ordo_secevent::Recorder>,
     engine: Arc<AccessEngine>,
     deployment: Arc<ordo_host::deploy::Deployment>,
@@ -71,16 +72,26 @@ async fn harness_with_blobs(db: &str, blob_dir: Option<&std::path::Path>) -> Har
 /// Either of the above, and with the E7 identity settlement wired when
 /// `identities` is set.
 async fn harness_full(db: &str, blob_dir: Option<&std::path::Path>, identities: bool) -> Harness {
+    harness_limited(db, blob_dir, identities, ordo_exec::PoolLimits::from_env()).await
+}
+
+async fn harness_limited(
+    db: &str,
+    blob_dir: Option<&std::path::Path>,
+    identities: bool,
+    limits: ordo_exec::PoolLimits,
+) -> Harness {
     let f = Arc::new(Fixture::load().expect("fixture"));
     let pg = Pg::named(db);
     f.reset(&pg).expect("seeded");
 
-    let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+    let cfg = ordo_exec::PoolConfig {
         db: db.to_string(),
         ..ordo_exec::PoolConfig::from_env()
-    })
-    .await
-    .expect("pool");
+    };
+    let pool = ordo_exec::Pool::connect_with(cfg, limits)
+        .await
+        .expect("pool");
     let grants = Arc::new(PgGrantRegistry::new(pool.clone()));
     grants.ensure_table().await.expect("platform table");
     ordo_exec::prune::ensure_tables(&pool)
@@ -211,7 +222,7 @@ async fn harness_full(db: &str, blob_dir: Option<&std::path::Path>, identities: 
             }),
             ops,
         )),
-        access,
+        access: access.clone(),
         quota: Arc::new(ordo_api::NoQuota),
         bus: Arc::new(MemoryBus::new()),
         replay: Arc::new(MemoryReplayCache::new()),
@@ -224,6 +235,7 @@ async fn harness_full(db: &str, blob_dir: Option<&std::path::Path>, identities: 
     };
     Harness {
         state,
+        door: access,
         stream,
         engine,
         deployment,
@@ -234,6 +246,14 @@ async fn harness_full(db: &str, blob_dir: Option<&std::path::Path>, identities: 
 }
 
 fn token(principal: &str, present: Option<u64>) -> String {
+    token_of(principal, present, None)
+}
+
+fn token_of(
+    principal: &str,
+    present: Option<u64>,
+    session: Option<ordo_identity::SessionClaim>,
+) -> String {
     ordo_identity::mint(
         &TokenKey::from_secret(SECRET),
         &TokenSpec {
@@ -243,7 +263,7 @@ fn token(principal: &str, present: Option<u64>) -> String {
             user_presence_at: present.map(IStamp),
             capability: None,
             delegation: None,
-            session: None,
+            session,
         },
     )
 }
@@ -1182,4 +1202,116 @@ async fn a_deleted_space_is_refused_like_an_unknown_one_before_any_refresh() {
         deleted, unknown,
         "a deleted space must answer exactly as a space that never existed"
     );
+}
+
+/// How many rows and wrapped keys the space still has.
+async fn left_of_the_space(h: &Harness) -> (usize, bool) {
+    let rows = h
+        .pool
+        .rows(&format!(
+            "SELECT count(*) FROM \"orders\" WHERE \"$space\" = '{DEFAULT_SPACE}'"
+        ))
+        .await
+        .expect("counted");
+    let n = rows[0][0].as_deref().unwrap().parse().unwrap();
+    let keys = h.deployment.current().exec.keys.clone();
+    (n, !ordo_host::custody_gone(keys.as_ref(), DEFAULT_SPACE))
+}
+
+/// The owner deletes a space while a long write of it is in flight. The
+/// deletion gives up at its setting, says so in the answer a client sends
+/// again, and has destroyed nothing. Sent again once the write has ended, it
+/// takes everything. It took up to 180 s, and then said 500 with the keys
+/// gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_behind_a_long_write_gives_up_with_nothing_destroyed() {
+    let limits = ordo_exec::PoolLimits {
+        erase_wait: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    let h = harness_limited("ordo_exp_door_delete_busy", None, false, limits).await;
+    let before = left_of_the_space(&h).await;
+    assert!(before.0 > 0 && before.1, "{before:?}");
+    // What a write beside others holds: the space's gate, shared.
+    let writer = h.pool.begin().await.unwrap();
+    writer
+        .rows(&format!(
+            "SELECT pg_advisory_xact_lock_shared({}, {})",
+            ordo_exec::turn::GATE_LOCK_NS,
+            ordo_exec::commandlog::space_lock_key(&ordo_commandlog::SpaceId(DEFAULT_SPACE.into()))
+        ))
+        .await
+        .unwrap();
+
+    let t = token(OWNER, Some(NOW));
+    let sent = std::time::Instant::now();
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
+    let took = sent.elapsed();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(class(&body), "server_busy", "{body}");
+    let said = body.to_string();
+    assert!(said.contains("nothing was deleted"), "{said}");
+    assert!(said.contains("ORDO_ERASE_WAIT_SECS"), "{said}");
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    assert_eq!(left_of_the_space(&h).await, before);
+
+    writer.rollback().await.unwrap();
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(left_of_the_space(&h).await, (0, false));
+}
+
+/// A deletion that stopped after the keys were destroyed left the space's
+/// rows. Its owner sends it again and it finishes. Every other call is told
+/// the space does not exist, and so is everyone else who asks to delete it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_that_stopped_halfway_is_finished_by_sending_it_again() {
+    let h = harness("ordo_exp_door_delete_half").await;
+    let keys = h.deployment.current().exec.keys.clone();
+    keys.destroy_space(&ordo_crypto::SpaceId(DEFAULT_SPACE.into()))
+        .expect("the first half");
+    let (rows, has_keys) = left_of_the_space(&h).await;
+    assert!(rows > 0 && !has_keys);
+
+    let t = token(OWNER, Some(NOW));
+    let unknown = get_in(&h.state, "/op/activeProducts", "spc_nowhere", &t).await;
+    let read = get_in(&h.state, "/op/activeProducts", DEFAULT_SPACE, &t).await;
+    assert_eq!(read, unknown, "a read of it");
+    let manager = token(MANAGER, Some(NOW));
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&manager)).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(left_of_the_space(&h).await.0, rows);
+
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(left_of_the_space(&h).await, (0, false));
+}
+
+/// The space requires a second step. The owner who finishes a deletion that
+/// stopped halfway still needs one.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_a_deletion_still_needs_the_space_s_second_step() {
+    use ordo_identity::second_step::{DeploymentMode, SecondStepKind, TenantMode};
+    let h = harness("ordo_exp_door_delete_second").await;
+    let levels = Arc::new(ordo_host::second_factors::SecondStepLevels::new(
+        DeploymentMode::Enabled,
+    ));
+    levels.set(DEFAULT_SPACE, TenantMode::Required);
+    h.door.wire_second_step(levels);
+    let keys = h.deployment.current().exec.keys.clone();
+    keys.destroy_space(&ordo_crypto::SpaceId(DEFAULT_SPACE.into()))
+        .expect("the first half");
+    let (rows, _) = left_of_the_space(&h).await;
+
+    let session = ordo_identity::SessionClaim::starting_at(IStamp(NOW));
+    let without = token_of(OWNER, Some(NOW), Some(session.clone()));
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&without)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(left_of_the_space(&h).await.0, rows);
+
+    let with = session.with_second_step(SecondStepKind::Totp);
+    let with = token_of(OWNER, Some(NOW), Some(with));
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&with)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(left_of_the_space(&h).await, (0, false));
 }

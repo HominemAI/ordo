@@ -783,6 +783,10 @@
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
  },
+ "e2e-tests-for-run-defects:1": {
+  "mark": "done",
+  "at": "2026-12-27T12:14:06+00:00"
+ },
  "ease-what-the-sdk-asks-of:1": {
   "mark": "done",
   "at": "2026-10-21T19:56:14+00:00"
@@ -2698,6 +2702,34 @@
  "snapshot-restore:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
+ },
+ "solid-audit-9-findings-3-of:1": {
+  "mark": "done",
+  "at": "2026-12-27T09:42:13+00:00"
+ },
+ "solid-audit-9-findings-3-of:2": {
+  "mark": "done",
+  "at": "2026-12-27T09:42:12+00:00"
+ },
+ "solid-audit-9-findings-3-of:3": {
+  "mark": "done",
+  "at": "2026-12-27T09:42:27+00:00"
+ },
+ "solid-audit-9-findings-3-of:4": {
+  "mark": "done",
+  "at": "2026-12-27T10:52:16+00:00"
+ },
+ "solid-audit-9-findings-3-of:5": {
+  "mark": "done",
+  "at": "2026-12-27T12:03:42+00:00"
+ },
+ "solid-audit-9-findings-3-of:6": {
+  "mark": "done",
+  "at": "2026-12-27T12:13:38+00:00"
+ },
+ "solid-audit-9-findings-3-of:7": {
+  "mark": "done",
+  "at": "2026-12-27T12:13:56+00:00"
  },
  "spec-does-a-routine-reading-a:1": {
   "mark": "done",

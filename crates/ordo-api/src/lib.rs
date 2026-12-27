@@ -69,6 +69,8 @@ pub use router::{
     ApiState, AGENT_PARAM, CHAIN_PARAM, FN_BODY_LIMIT, MAX_PEER_SPACES, OP_BODY_LIMIT,
     PEER_FROM_PARAM, PEER_SPACE_HEADER, PEER_SPACE_PARAM,
 };
+#[cfg(feature = "test-support")]
+pub use spec::access_fakes;
 pub use spec::{
     AccessChecker, AccessDecision, BoundParams, Bounds, CallerKind, CostClass, DoorRefusal,
     EmailGate, ExecError, ExecOutcome, ExecResult, FieldSpec, FieldTy, Hearing, InvalidationBus,

@@ -28,7 +28,7 @@ the cost is close to nothing: about thirty more bytes of associated data on
 a cipher that is already running. **That is true for every write that
 addresses one row, and it left out the case where it is not.**
 
-`Fixture::assignments` (`ordo-conformance/src/write.rs:3820`) seals a value
+`Fixture::assignments` (`ordo-write/src/write.rs:3820`) seals a value
 **once** and writes it as a constant into `UPDATE … SET col = '\x…'`. For a
 ranged write, `set notes(done == false) { memo: "x" }`, that one envelope
 lands on every row the condition matches.
@@ -246,7 +246,7 @@ tests in `ordo-crypto` for the label, including
 ### What surprised
 
 - The write path that seals a column value is the conformance fixture's
-  (`ordo-conformance/src/write.rs`), which the executor and the host both
+  (`ordo-write/src/write.rs`), which the executor and the host both
   run. Every seal on a column write is there, which made the count of call
   sites in section 2 misleading about where the work was.
 - The planner had no notion of a hidden output, so the row id could not be

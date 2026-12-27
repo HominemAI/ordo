@@ -5,6 +5,7 @@
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`). Each
 //! test uses its own database so the suites can run in parallel.
 
+use ordo_conformance::RunOnPsql;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

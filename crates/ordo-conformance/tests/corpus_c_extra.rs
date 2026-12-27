@@ -13,7 +13,7 @@
 //! no plan at all — a filter on a sealed field with no blind index does
 //! not bind. That is `giftOrders`' whole job in the fixture.
 
-use ordo_conformance::Fixture;
+use ordo_conformance::{Fixture, RunOnPsql};
 use ordo_plan::cost::classify;
 use ordo_sema::bind_op_generic;
 

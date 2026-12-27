@@ -3,7 +3,7 @@
 //! answers a caller with no identity, and a private field of the same row is
 //! never served, because no public op can name it.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::Value;
 
 const PROGRAM: &str = "

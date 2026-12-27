@@ -12832,12 +12832,13 @@ None has a go; each is filed so it cannot be lost.
 The owner: *"Backup codes and recovery. Add a backup codes system and 2FA
 with hardware token auth as an available option."*
 
-- [ ] **23a · Backup codes.** **Planned 2026-09-29 in `plan-second-factor.md` §6: NIST SP 800-63B look-up secrets, one set with two uses.** Planned as path B and step R4 of
+<!-- 23a, 23b, 27v ticked 2026-12-27: built (crates/ordo-identity/src/second_step.rs, totp.rs, crates/ordo-host/tests/second_factor.rs; crates/ordo-evolution/src/clones.rs masks by default). The "Planned" and "Not built" wording below predates the build. -->
+- [x] **23a · Backup codes.** **Planned 2026-09-29 in `plan-second-factor.md` §6: NIST SP 800-63B look-up secrets, one set with two uses.** Planned as path B and step R4 of
       `plan-passkey-recovery.md` (§3.2): ten codes, shown once, issued only
       to a session with fresh presence, voided on reissue. It was in the
       plan and on no list. Needs the recovery core, R1 to R3, first. Not
       built. Board: `second-factor`.
-- [ ] **23b · A second factor, with a hardware token as an option.** **Planned 2026-09-29 in `plan-second-factor.md`, T1 to T7; five questions with the owner.** New.
+- [x] **23b · A second factor, with a hardware token as an option.** **Planned 2026-09-29 in `plan-second-factor.md`, T1 to T7; five questions with the owner.** New.
       A security key already works as a passkey; a second step after a
       password or an outside sign-in does not exist. One settled rule bears
       on it: `security-logging-design.md` §2.1 rules out verifying
@@ -13301,7 +13302,7 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
 - [ ] **27u · Grant-based read-only SQL views of Ordo entities.** The
       owner: *"could be possible, maybe."* Not planned. Board:
       `external-entities`.
-- [ ] **27v · Staging clones mask personal data by default**, as the app
+- [x] **27v · Staging clones mask personal data by default**, as the app
       developer's setting under their contract with their users. Ruled
       2026-10-01. Board: `environments`.
 - [x] **27w · Pre-checks run every check against every tenant, and give

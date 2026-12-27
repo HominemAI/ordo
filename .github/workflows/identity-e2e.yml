@@ -195,6 +195,20 @@ jobs:
         working-directory: crates/ordo-identity-service/e2e
         run: npx playwright test
 
+      # Playwright's Firefox replaces navigator.credentials, so the run
+      # above never reaches Firefox's passkey code. These do, in a stock
+      # Firefox through geckodriver (both pinned by fetch.sh), against the
+      # same build and Postgres. Node 24 runs the TypeScript as it is.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !cancelled() && env.REACHED == 'true' }}
+        with:
+          node-version: '24'
+
+      - name: Passkeys in a stock Firefox
+        if: ${{ !cancelled() && env.REACHED == 'true' }}
+        working-directory: examples/e2e-webdriver
+        run: npm ci && npm run typecheck && npm run fetch && npm test
+
       - name: Upload the traces and service log
         if: ${{ env.REACHED == 'true' && (failure()) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -206,3 +220,4 @@ jobs:
           path: |
             crates/ordo-identity-service/e2e/test-results/
             crates/ordo-identity-service/e2e/.stack/*.log
+            examples/e2e-webdriver/.stack/*.log

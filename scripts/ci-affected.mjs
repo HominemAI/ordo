@@ -492,6 +492,8 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
         flags.notesE2e = flags.federationE2e = flags.consoleE2e = true;
         flags.identityE2e = flags.marketingSiteE2e = true;
       }
+      // The identity service's passkeys in a stock Firefox (identity-e2e.yml).
+      if (app === 'e2e-webdriver') flags.identityE2e = true;
       reader(f);
       continue;
     }

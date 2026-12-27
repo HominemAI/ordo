@@ -113,6 +113,67 @@ pub const FN_RUN_RETENTION: Number = Number::new("ORDO_FN_RUN_RETENTION_DAYS", U
     .at_least(1)
     .at_most(3_650);
 
+// ── routine runs (docs/settings.md says why each range) ──
+/// Unset, 1800 or the longest a function may run plus 61, the greater.
+pub const TRIGGERS_ADOPT_GRACE: Number = Number::optional(
+    "ORDO_TRIGGERS_ADOPT_GRACE_SECS",
+    Unit::Secs,
+    "the default, 1800 or ORDO_FN_WALL_CEILING_SECS plus 61 if that is more",
+)
+.at_least(60)
+.at_most(90_000);
+pub const TRIGGERS_RUN_MAX: Number = Number::optional(
+    "ORDO_TRIGGERS_RUN_MAX_SECS",
+    Unit::Secs,
+    "the default, ORDO_FN_WALL_CEILING_SECS plus 60",
+)
+.at_least(30)
+.at_most(90_000);
+pub const PG_QUEUE_POOL_SIZE: Number = Number::new("ORDO_PG_QUEUE_POOL_SIZE", Unit::Count, 2)
+    .at_least(1)
+    .at_most(32);
+pub const TRIGGERS_LEASE: Number = Number::new("ORDO_TRIGGERS_LEASE_SECS", Unit::Secs, 60)
+    .at_least(15)
+    .at_most(3600);
+pub const TRIGGERS_CLAIM_ROWS: Number = Number::new("ORDO_TRIGGERS_CLAIM_ROWS", Unit::Count, 256)
+    .at_least(1)
+    .at_most(4096);
+pub const TRIGGERS_MAX_ATTEMPTS: Number = Number::new(
+    "ORDO_TRIGGERS_MAX_ATTEMPTS",
+    Unit::Count,
+    ordo_exec::triggers::MAX_ATTEMPTS as u64,
+)
+.at_least(1)
+.at_most(20);
+pub const TRIGGERS_MAX_ROUNDS: Number = Number::new(
+    "ORDO_TRIGGERS_MAX_ROUNDS",
+    Unit::Count,
+    ordo_exec::triggers::MAX_ROUNDS as u64,
+)
+.at_least(1)
+.at_most(1000);
+pub const TRIGGERS_BACKOFF_MAX: Number = Number::new(
+    "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
+    Unit::Secs,
+    ordo_exec::triggers::BACKOFF_MAX_SECS,
+)
+.at_least(1)
+.at_most(DAY);
+pub const TRIGGERS_BUSY_WAIT: Number = Number::new("ORDO_TRIGGERS_BUSY_WAIT_SECS", Unit::Secs, 1)
+    .at_least(1)
+    .at_most(300);
+pub const TRIGGERS_TURN_WAIT: Number = Number::new("ORDO_TRIGGERS_TURN_WAIT_SECS", Unit::Secs, 10)
+    .at_least(1)
+    .at_most(300);
+pub const WORKER_QUARANTINE_AFTER: Number =
+    Number::new("ORDO_WORKER_QUARANTINE_AFTER", Unit::Count, 10)
+        .at_least(2)
+        .at_most(1000);
+pub const WORKER_SHUTDOWN_GRACE: Number =
+    Number::new("ORDO_WORKER_SHUTDOWN_GRACE_SECS", Unit::Secs, 10)
+        .at_least(1)
+        .at_most(3600);
+
 // ── sharing ──
 pub const SHARE_MAX: Number =
     Number::optional("ORDO_SHARE_MAX_SECS", Unit::Secs, "no ceiling").at_least(1);
@@ -262,6 +323,18 @@ pub static NUMBERS: &[Number] = &[
     ERASED_FINISH,
     ROUTINE_EACH_MAX_ROWS,
     FN_RUN_RETENTION,
+    TRIGGERS_ADOPT_GRACE,
+    TRIGGERS_RUN_MAX,
+    PG_QUEUE_POOL_SIZE,
+    TRIGGERS_LEASE,
+    TRIGGERS_CLAIM_ROWS,
+    TRIGGERS_MAX_ATTEMPTS,
+    TRIGGERS_MAX_ROUNDS,
+    TRIGGERS_BACKOFF_MAX,
+    TRIGGERS_BUSY_WAIT,
+    TRIGGERS_TURN_WAIT,
+    WORKER_QUARANTINE_AFTER,
+    WORKER_SHUTDOWN_GRACE,
     SHARE_MAX,
     SHARE_LINK_DEFAULT,
     JSON_MAX_BYTES,
@@ -286,6 +359,9 @@ pub static NUMBERS: &[Number] = &[
     ordo_exec::settings::SPACE_RESERVE,
     ordo_exec::settings::WRITE_RETRIES,
     ordo_exec::settings::WRITE_RETRY_MAX,
+    ordo_exec::settings::WRITE_ALONE_WAIT,
+    ordo_exec::settings::WRITE_ALONE_MAX,
+    ordo_exec::settings::ERASE_WAIT,
     ordo_exec::settings::REGEX_MAX_LEN,
     ordo_exec::dial_gate::TENANT_DIAL_CONCURRENCY,
     ordo_exec::dial_gate::TENANT_DIAL_WAIT,

@@ -1570,6 +1570,71 @@ async fn an_unset_security_checkpoint_key_is_made_once_and_reused_across_a_resta
     assert_eq!(again.2, "made at first boot");
 }
 
+/// Fails now and then, and works in between.
+#[derive(Default)]
+struct Stumbles(AtomicU64);
+
+impl Worker for Stumbles {
+    fn name(&self) -> &'static str {
+        "test.stumbles"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(std::time::Duration::from_millis(10))
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst).is_multiple_of(12) {
+                return Err(WorkerError("for the test".into()));
+            }
+            Ok(Progress::idle())
+        })
+    }
+}
+
+/// 15 failures with working passes between them are not 10 in a row, however
+/// short the passes are.
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_with_working_passes_between_them_never_quarantine_a_worker() {
+    const DB: &str = "ordo_rt_sup_stumbles";
+    let _ = (Pg {
+        db: "postgres".into(),
+        ..Pg::default()
+    })
+    .exec(&format!("CREATE DATABASE {DB}"));
+    let cfg = PoolConfig {
+        db: DB.into(),
+        size: 2,
+        ..PoolConfig::from_env()
+    };
+    let pool = Pool::connect(cfg.clone()).await.expect("pool");
+    let space = ordo_crypto::SpaceId("acme".into());
+    let keys: Arc<dyn ordo_crypto::KeyProvider> =
+        Arc::new(ordo_crypto::TestProvider::with_space("acme"));
+    let deployment =
+        ordo_host::deploy::Deployment::empty(space.clone(), pool.clone(), keys.clone())
+            .expect("an empty deployment");
+    let plan = Plan {
+        workers: vec![Arc::new(Stumbles::default())],
+        timing: ordo_host::supervisor::Timing {
+            backoff_unit: std::time::Duration::from_millis(10),
+            ..Default::default()
+        },
+        ..Plan::default()
+    };
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = Supervisor::start(pool, keys, deployment, metrics, space, cfg, plan)
+        .await
+        .expect("starts");
+    let started = std::time::Instant::now();
+    let failed = |h: &serde_json::Value| h["test.stumbles"]["failures"].as_u64().unwrap();
+    while failed(&sup.health()) < 15 && started.elapsed().as_secs() < 20 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let health = sup.health();
+    assert!(failed(&health) >= 15, "{health}");
+    assert_eq!(health["test.stumbles"]["quarantined"], false, "{health}");
+}
+
 /// The prune worker says when an entry a newer Ordo wrote holds the log. It
 /// answered `NothingToPrune` and dropped the reason.
 #[tokio::test(flavor = "multi_thread")]

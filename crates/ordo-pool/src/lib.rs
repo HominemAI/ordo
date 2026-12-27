@@ -420,6 +420,15 @@ pub struct PoolLimits {
     /// write. The pause before try `n` is a random time up to
     /// `min(this, 4 ms * 2^n)`.
     pub write_retry_max: Duration,
+    /// [`WRITE_ALONE_WAIT_ENV`]: how long a request's write that lost to
+    /// others waits to hold them up, before it goes on beside them.
+    pub write_alone_wait: Duration,
+    /// [`WRITE_ALONE_MAX_ENV`]: how long the body of a run's write may hold
+    /// up its tenant's other writes.
+    pub write_alone_max: Duration,
+    /// [`ERASE_WAIT_ENV`]: how long the erasure of a tenant tries to delete
+    /// its rows while other writes are in the way.
+    pub erase_wait: Duration,
     /// Where the pool reads the time when it asks whether a connection has
     /// sat idle for [`PoolLimits::idle_timeout`]. The system's monotonic
     /// clock unless a test stands it still ([`PoolClock::manual`]).
@@ -493,6 +502,13 @@ impl Eq for PoolClock {}
 pub const WRITE_RETRIES_ENV: &str = "ORDO_WRITE_RETRIES";
 /// The longest pause between two tries of a write, in milliseconds.
 pub const WRITE_RETRY_MAX_ENV: &str = "ORDO_WRITE_RETRY_MAX_MS";
+/// How long a request's write that lost to others waits to be alone, in
+/// milliseconds.
+pub const WRITE_ALONE_WAIT_ENV: &str = "ORDO_WRITE_ALONE_WAIT_MS";
+/// How long a run's write may hold up its tenant's others, in seconds.
+pub const WRITE_ALONE_MAX_ENV: &str = "ORDO_WRITE_ALONE_MAX_SECS";
+/// How long an erasure waits for the tenant's other writes, in seconds.
+pub const ERASE_WAIT_ENV: &str = "ORDO_ERASE_WAIT_SECS";
 
 /// The longest `matches` pattern a statement runs, in characters. A longer
 /// one, and one holding a backreference, is refused before the regex engine
@@ -519,6 +535,9 @@ impl Default for PoolLimits {
             idle_timeout: Some(PoolLimits::DEFAULT_IDLE),
             write_retries: PoolLimits::DEFAULT_WRITE_RETRIES,
             write_retry_max: PoolLimits::DEFAULT_WRITE_RETRY_MAX,
+            write_alone_wait: PoolLimits::DEFAULT_WRITE_ALONE_WAIT,
+            write_alone_max: PoolLimits::DEFAULT_WRITE_ALONE_MAX,
+            erase_wait: PoolLimits::DEFAULT_ERASE_WAIT,
             clock: PoolClock::SYSTEM,
         }
     }
@@ -542,6 +561,22 @@ impl PoolLimits {
     pub const DEFAULT_WRITE_RETRY_MAX: Duration = Duration::from_millis(250);
     /// The longest ceiling a deployment may set, in milliseconds.
     pub const MAX_WRITE_RETRY_MAX_MS: u64 = 10_000;
+    /// A quarter second: many short writes one after another, and about as
+    /// long as another tenant can wait unnoticed. On a request's last try
+    /// every tenant in the database waits behind it.
+    pub const DEFAULT_WRITE_ALONE_WAIT: Duration = Duration::from_millis(250);
+    /// The range of [`WRITE_ALONE_WAIT_ENV`]. Below 10 ms not even 1 short
+    /// write ends in time.
+    pub const WRITE_ALONE_WAIT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+    /// Under the 30 s a page waits by default, so the page outlasts it.
+    pub const DEFAULT_WRITE_ALONE_MAX: Duration = Duration::from_secs(20);
+    /// The range of [`WRITE_ALONE_MAX_ENV`].
+    pub const WRITE_ALONE_MAX_SECS: std::ops::RangeInclusive<u64> = 1..=3_600;
+    /// Over the 20 s a run may be in front of it by default, and about as
+    /// long as a person waits for an answer.
+    pub const DEFAULT_ERASE_WAIT: Duration = Duration::from_secs(30);
+    /// The range of [`ERASE_WAIT_ENV`].
+    pub const ERASE_WAIT_SECS: std::ops::RangeInclusive<u64> = 1..=3_600;
     /// The idle period when nothing sets it: thirty seconds. Long enough
     /// that a burst of requests reuses the connections it just opened, short
     /// enough that a tenant who stopped using the app stops costing the
@@ -564,6 +599,9 @@ impl PoolLimits {
             idle_timeout: none_at_zero(settings::IDLE),
             write_retries: settings::WRITE_RETRIES.checked() as u32,
             write_retry_max: settings::WRITE_RETRY_MAX.checked_duration(),
+            write_alone_wait: settings::WRITE_ALONE_WAIT.checked_duration(),
+            write_alone_max: settings::WRITE_ALONE_MAX.checked_duration(),
+            erase_wait: settings::ERASE_WAIT.checked_duration(),
             clock: PoolClock::SYSTEM,
         }
     }
@@ -1578,6 +1616,12 @@ impl Pool {
         self.space.as_deref()
     }
 
+    /// Whether `other` hands out the same connections, whatever space either
+    /// is charged to.
+    pub fn same_connections(&self, other: &Pool) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Whether `other` is this handle: the same connections, the same
     /// space, and the same observer.
     ///
@@ -1669,7 +1713,7 @@ impl Pool {
                                 share.acquire_owned(),
                             )
                             .await
-                            .map_err(|_| self.saturated())?
+                            .map_err(|_| self.saturated(PoolError::SpaceSaturated))?
                             .expect("space share semaphore never closes"),
                         )
                     }
@@ -1682,7 +1726,7 @@ impl Pool {
             self.shared.permits.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| self.saturated())?
+        .map_err(|_| self.saturated(PoolError::Saturated))?
         .expect("pool semaphore never closes");
         Ok(Permit {
             _global: global,
@@ -1698,14 +1742,14 @@ impl Pool {
 
     /// Report the refusal under the space that was refused, then be the
     /// refusal.
-    fn saturated(&self) -> PoolError {
+    fn saturated(&self, refusal: PoolError) -> PoolError {
         if let (Some(o), Some(space)) = (self.observer(), self.space.as_deref()) {
             o.pool_saturated(space);
         }
         if let Some(h) = self.shared.holders.get() {
             h.refused(self.label.as_ref());
         }
-        PoolError::Saturated
+        refusal
     }
 
     async fn acquire(&self) -> Result<(Client, Permit), PoolError> {
@@ -1892,6 +1936,11 @@ impl Pool {
         self.shared.limits
     }
 
+    /// [`PoolLimits::statement_timeout`]: `None` for no bound.
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.shared.limits.statement_timeout
+    }
+
     /// Every try a serializable write gets: the first, plus
     /// [`PoolLimits::write_retries`].
     pub fn write_attempts(&self) -> u32 {
@@ -1911,7 +1960,7 @@ impl Pool {
 }
 
 /// Whether try `attempt` of `attempts` takes its turn alone
-/// (`overlay::take_turn`): from the third try, and always the last try
+/// (`ordo_exec`'s `turn::open` says beside whom): from the third try, and always the last try
 /// when there is more than one. Two lost tries is the point where losing
 /// again is no longer bad luck: the writes beside it keep winning
 /// (writes during a seal, Reported fix 2026-11-24). A first try never
@@ -1949,7 +1998,7 @@ fn backoff_pause(attempt: u32, max: Duration, draw: u64) -> Duration {
 
 /// A random number from the operating system. When that fails, the clock's
 /// noise, which still differs between processes.
-fn random_u64() -> u64 {
+pub fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     match getrandom::getrandom(&mut b) {
         Ok(()) => u64::from_le_bytes(b),
@@ -2017,7 +2066,45 @@ pub struct TxConn {
     _permit: Permit,
 }
 
+/// Ends the statement a transaction is in, from outside it
+/// ([`TxConn::canceller`]).
+pub struct Canceller {
+    token: tokio_postgres::CancelToken,
+}
+
+/// How long a cancel may take to reach the database.
+const CANCEL_WITHIN: Duration = Duration::from_secs(2);
+
+impl Canceller {
+    /// Ask the database to end the statement in flight. It goes over a socket
+    /// of its own, so a full pool does not stop it. The answer says only that
+    /// it was sent: it can arrive when no statement is in flight, and then
+    /// ends none, or the next one. So send it again until the statement has
+    /// ended, and do not give the connection back to the pool afterwards.
+    pub async fn cancel(&self) -> Result<(), PoolError> {
+        match tokio::time::timeout(CANCEL_WITHIN, self.token.cancel_query(NoTls)).await {
+            Ok(sent) => sent.map_err(driver_error),
+            Err(_) => Err(PoolError::db(format!(
+                "a cancel did not reach the database within {} s",
+                CANCEL_WITHIN.as_secs()
+            ))),
+        }
+    }
+}
+
 impl TxConn {
+    /// What ends a statement of this transaction while something else waits
+    /// for it.
+    pub fn canceller(&self) -> Canceller {
+        Canceller {
+            token: self
+                .client
+                .as_ref()
+                .expect("live until consumed")
+                .cancel_token(),
+        }
+    }
+
     /// The handle this transaction was begun on: its observer, its space.
     pub fn pool(&self) -> &Pool {
         &self.pool

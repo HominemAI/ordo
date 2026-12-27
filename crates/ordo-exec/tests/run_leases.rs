@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use ordo_exec::lease::{self, BootId, Claim, Leases, Settle, Settled};
-use ordo_exec::triggers::{self, MAX_ATTEMPTS, RUNS, TRIGGERS_DDL};
+use ordo_exec::triggers::{self, Retries, MAX_ATTEMPTS, RUNS, TRIGGERS_DDL};
 use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError};
 
 /// `$triggerruns` as the version before leases made it.
@@ -90,7 +90,7 @@ async fn row(pool: &Pool, k: &str) -> String {
 }
 
 async fn claim(pool: &Pool, by: &BootId, secs: u64, n: i64) -> Vec<Claim> {
-    lease::claim(pool, &RUNS, by, secs, n)
+    lease::claim(pool, &RUNS, by, secs, n, &[])
         .await
         .unwrap()
         .into_iter()
@@ -348,7 +348,7 @@ async fn two_claimers_never_get_one_row_and_a_claim_never_exceeds_its_chunk() {
     }
     let keys: HashSet<_> = all.iter().map(|c| c.key.clone()).collect();
     assert_eq!((all.len(), keys.len()), (200, 200));
-    assert!(all.iter().all(|c| c.attempts == 1 && c.spared == 0));
+    assert!(all.iter().all(|c| (c.attempts, c.counted()) == (1, 0)));
 }
 
 /// Test 2, on the database's real clock.
@@ -397,6 +397,7 @@ async fn a_late_replica_changes_nothing_after_the_row_was_claimed_again() {
             ..stale.clone()
         },
         "late",
+        &Retries::default(),
     );
     let Settle::Take { insert } = how else {
         panic!("the last attempt dead-letters: {how:?}")
@@ -414,11 +415,19 @@ async fn a_late_replica_changes_nothing_after_the_row_was_claimed_again() {
             Settled::Lost
         );
         assert_eq!(
+            lease::spare(&pool, &RUNS, &late, c, 5).await.unwrap(),
+            Settled::Lost
+        );
+        assert_eq!(
             lease::take(&pool, &RUNS, &late, c, &insert).await.unwrap(),
             Settled::Lost
         );
         let one = std::slice::from_ref(c);
         assert_eq!(lease::release(&pool, &RUNS, &late, one).await.unwrap(), 0);
+        assert!(lease::begin(&pool, &RUNS, &late, one)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(lease::renew(&pool, &RUNS, &late, 600, one)
             .await
             .unwrap()
@@ -479,7 +488,7 @@ async fn a_process_renews_only_the_claims_it_has_and_hears_of_the_lost_ones() {
     let pool = pool("ordo_lease_process").await;
     enqueue(&pool, ["a", "b", "c"].map(String::from)).await;
     let leases = Leases::new(RUNS, BootId::mint(), Duration::from_secs(60));
-    let mut runs = triggers::claim_runs(&leases, &pool, 3).await.unwrap();
+    let mut runs = triggers::claim_runs(&leases, &pool, 3, &[]).await.unwrap();
     runs.sort_by(|a, b| a.0.run_key.cmp(&b.0.run_key));
     let (_, c) = runs.pop().unwrap();
     let (_, b) = runs.pop().unwrap();
@@ -510,13 +519,16 @@ async fn a_process_renews_only_the_claims_it_has_and_hears_of_the_lost_ones() {
         1
     );
     assert_eq!(waiting.await.unwrap(), lease::Gone::Released);
-    assert!(leases.claim(&pool, 3).await.unwrap().is_empty(), "closed");
+    assert!(
+        leases.claim(&pool, 3, &[]).await.unwrap().is_empty(),
+        "closed"
+    );
     let next = claim(&pool, &BootId::mint(), 60, 3).await;
     let a = next
         .iter()
         .find(|c| c.key == key("a"))
         .expect("due at once");
-    assert_eq!((a.attempts, a.spared, a.counted()), (2, 1, 1));
+    assert_eq!((a.attempts, a.counted()), (2, 0));
 }
 
 /// A shutdown that meets a run which has just ended leaves its row to the
@@ -536,7 +548,7 @@ async fn a_release_leaves_a_run_that_is_settling_to_its_settle() {
     .unwrap();
     enqueue(&pool, ["ended".to_string(), "going".to_string()]).await;
     let leases = Leases::new(RUNS, BootId::mint(), Duration::from_secs(60));
-    let mut got = leases.claim(&pool, 2).await.unwrap();
+    let mut got = leases.claim(&pool, 2, &[]).await.unwrap();
     let (going, _) = got.pop().unwrap();
     let (ended, _) = got.pop().unwrap();
     let [ended_key, going_key] = [&ended, &going].map(|l| l.claim().key[1].clone());
@@ -572,7 +584,7 @@ async fn a_process_gives_up_before_its_row_comes_due() {
     let leases = Leases::new(RUNS, BootId::mint(), Duration::from_secs(1));
     let before = cell(&pool, "SELECT extract(epoch from clock_timestamp())").await;
     let sent = std::time::Instant::now();
-    let (_, lease) = triggers::claim_runs(&leases, &pool, 1)
+    let (_, lease) = triggers::claim_runs(&leases, &pool, 1, &[])
         .await
         .unwrap()
         .remove(0);
@@ -632,8 +644,8 @@ async fn the_claim_after_the_last_attempt_is_a_dead_letter() {
     .await
     .unwrap();
     let leases = Leases::new(RUNS, BootId::mint(), Duration::from_secs(60));
-    for (run, lease) in triggers::claim_runs(&leases, &pool, 10).await.unwrap() {
-        let past = triggers::past_last_attempt(lease.claim());
+    for (run, lease) in triggers::claim_runs(&leases, &pool, 10, &[]).await.unwrap() {
+        let past = triggers::past_last_attempt(lease.claim(), &Retries::default());
         if run.run_key == "spared" {
             assert_eq!(past, None, "a spared claim does not count");
             continue;
@@ -643,15 +655,115 @@ async fn the_claim_after_the_last_attempt_is_a_dead_letter() {
             why,
             "the replica running attempt 5 stopped; no attempt is left"
         );
-        let how = triggers::settle_failed(lease.claim(), &why);
+        let how = triggers::dead_letter(lease.claim().counted(), &why);
         assert_eq!(lease.settle(&pool, &how).await.unwrap(), Settled::Done);
     }
     let dead = triggers::dead_letters(&pool, &ordo_commandlog::SpaceId("sp".into()))
         .await
         .unwrap();
     assert_eq!(dead.len(), 1);
-    assert_eq!(dead[0].run_key, "r");
+    assert_eq!((dead[0].run_key.as_str(), dead[0].attempts), ("r", 5));
     assert!(dead[0].reason.contains("attempt 5 stopped"), "{dead:?}");
+}
+
+/// Test 7, and what an attempt is. A claim counts none, however it ends. The
+/// mark that the work begins counts 1, once however often it is sent. A
+/// spared release gives it back, a retry keeps it, and `attempts`, the fence,
+/// rises with every claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_is_counted_when_the_work_begins_and_a_spared_one_is_not() {
+    let pool = pool("ordo_lease_counts").await;
+    enqueue(&pool, ["r".into()]).await;
+    let by = BootId::mint();
+    let counts = "SELECT \"attempts\" || ' ' || \"attempts\" - \"spared\" FROM \"$triggerruns\"";
+    let counts = counts.replace("\"attempts\" - \"spared\"", "(\"attempts\" - \"spared\")");
+    // Claimed and left to run out: a process that stopped.
+    claim(&pool, &by, 60, 1).await;
+    assert_eq!(cell(&pool, &counts).await, "1 0");
+    end_leases(&pool).await;
+    // Begun, marked twice as a lost answer would have it, and spared.
+    let c = claim(&pool, &by, 60, 1).await;
+    for _ in 0..2 {
+        assert_eq!(lease::begin(&pool, &RUNS, &by, &c).await.unwrap().len(), 1);
+        assert_eq!(cell(&pool, &counts).await, "2 1");
+    }
+    let spared = lease::spare(&pool, &RUNS, &by, &c[0], 0).await.unwrap();
+    assert_eq!(spared, Settled::Done);
+    assert_eq!(cell(&pool, &counts).await, "2 0");
+    // Begun and given back by a shutdown.
+    let c = claim(&pool, &by, 60, 1).await;
+    lease::begin(&pool, &RUNS, &by, &c).await.unwrap();
+    assert_eq!(lease::release(&pool, &RUNS, &by, &c).await.unwrap(), 1);
+    assert_eq!(cell(&pool, &counts).await, "3 0");
+    // Failed, whether or not it had begun.
+    for (begins, after) in [(true, "4 1"), (false, "5 2")] {
+        let c = claim(&pool, &by, 60, 1).await;
+        if begins {
+            lease::begin(&pool, &RUNS, &by, &c).await.unwrap();
+        }
+        let back = lease::retry(&pool, &RUNS, &by, &c[0], 0).await.unwrap();
+        assert_eq!(back, Settled::Done);
+        assert_eq!(cell(&pool, &counts).await, after);
+    }
+}
+
+/// 600 claims at once: every one is renewed by key in 1 statement, all are
+/// marked as begun together, and only the ones a claim skips are left.
+#[tokio::test(flavor = "multi_thread")]
+async fn hundreds_of_claims_are_renewed_and_begun_together() {
+    let pool = pool("ordo_lease_many").await;
+    enqueue(&pool, (0..600).map(|i| format!("r{i:03}"))).await;
+    pool.rows(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         VALUES ('busy', 'a', 'l', 'b')",
+    )
+    .await
+    .unwrap();
+    let leases = Leases::new(RUNS, BootId::mint(), Duration::from_secs(60));
+    let got = leases
+        .claim(&pool, 1000, &["busy".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 600);
+    let young = Duration::from_secs(60);
+    assert_eq!(leases.waiting(young), 600);
+    assert_eq!(leases.waiting(Duration::ZERO), 0, "held up by its own");
+
+    // A row trigger that counts statements.
+    pool.rows(
+        "DROP SEQUENCE IF EXISTS statements; CREATE SEQUENCE statements; \
+         CREATE OR REPLACE FUNCTION count_statement() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM nextval('statements'); RETURN NULL; END $$; \
+         DROP TRIGGER IF EXISTS count_statement ON \"$triggerruns\"; \
+         CREATE TRIGGER count_statement AFTER UPDATE ON \"$triggerruns\" \
+         FOR EACH STATEMENT EXECUTE FUNCTION count_statement()",
+    )
+    .await
+    .unwrap();
+    let sent = || cell(&pool, "SELECT last_value FROM statements");
+    let started = std::time::Instant::now();
+    assert_eq!(leases.renew(&pool).await.unwrap(), 600);
+    println!("600 renewed in {:?}", started.elapsed());
+    assert_eq!(sent().await, "1");
+
+    let started = std::time::Instant::now();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (lease, _) in &got {
+        let (mark, pool) = (lease.mark(), pool.clone());
+        tasks.spawn(async move { mark.begin(&pool).await.unwrap() });
+    }
+    while let Some(done) = tasks.join_next().await {
+        assert_eq!(done.unwrap(), Settled::Done);
+    }
+    let statements: i64 = sent().await.parse().unwrap();
+    println!(
+        "600 begun in {:?}, {statements} statements",
+        started.elapsed()
+    );
+    assert!(statements < 200, "{statements} statements for 600 marks");
+    assert_eq!(leases.waiting(young), 0);
+    let begun = "SELECT count(*) FROM \"$triggerruns\" WHERE \"attempts\" - \"spared\" = 1";
+    assert_eq!(cell(&pool, begun).await, "600");
 }
 
 /// Test 9: the claim reads the head of the queue by index and never sorts
@@ -669,7 +781,7 @@ async fn the_claim_reads_the_queue_by_its_index() {
     let plan: Vec<String> = pool
         .rows(&format!(
             "EXPLAIN {}",
-            RUNS.claim_sql(&BootId::mint(), 60, 16)
+            RUNS.claim_sql(&BootId::mint(), 60, 16, &["busy".to_string()])
         ))
         .await
         .unwrap()

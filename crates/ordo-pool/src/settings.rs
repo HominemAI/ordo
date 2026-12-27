@@ -51,3 +51,24 @@ pub const REGEX_MAX_LEN: Number = Number::new(
 )
 .at_least(1)
 .at_most(crate::REGEX_MAX_LEN_MAX as u64);
+pub const WRITE_ALONE_WAIT: Number = Number::new(
+    crate::WRITE_ALONE_WAIT_ENV,
+    Unit::Millis,
+    PoolLimits::DEFAULT_WRITE_ALONE_WAIT.as_millis() as u64,
+)
+.at_least(*PoolLimits::WRITE_ALONE_WAIT_MS.start())
+.at_most(*PoolLimits::WRITE_ALONE_WAIT_MS.end());
+pub const WRITE_ALONE_MAX: Number = Number::new(
+    crate::WRITE_ALONE_MAX_ENV,
+    Unit::Secs,
+    PoolLimits::DEFAULT_WRITE_ALONE_MAX.as_secs(),
+)
+.at_least(*PoolLimits::WRITE_ALONE_MAX_SECS.start())
+.at_most(*PoolLimits::WRITE_ALONE_MAX_SECS.end());
+pub const ERASE_WAIT: Number = Number::new(
+    crate::ERASE_WAIT_ENV,
+    Unit::Secs,
+    PoolLimits::DEFAULT_ERASE_WAIT.as_secs(),
+)
+.at_least(*PoolLimits::ERASE_WAIT_SECS.start())
+.at_most(*PoolLimits::ERASE_WAIT_SECS.end());

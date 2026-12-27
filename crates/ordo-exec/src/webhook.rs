@@ -77,7 +77,7 @@ pub use crate::attest_sink::{
 };
 use crate::cadence::{Attestation, LogPolicy};
 use crate::commandlog::{bytea_lit, chain_hash_of};
-use crate::triggers::{backoff_secs, MAX_ATTEMPTS};
+use crate::triggers::{backoff_secs, BACKOFF_MAX_SECS, MAX_ATTEMPTS};
 use crate::{sql_lit, OpClass, Pool, PoolError};
 
 /// The published payload schema. Versioned, and in the payload, so a receiver
@@ -467,7 +467,7 @@ pub async fn fail_delivery(
         tx.commit().await?;
         return Ok(Failed::DeadLettered);
     }
-    let at = now + backoff_secs(d.attempts);
+    let at = now + backoff_secs(d.attempts, BACKOFF_MAX_SECS);
     pool.rows(&format!(
         "UPDATE \"$attestdeliveries\" SET \"claimed\" = false, \"next_attempt\" = {at} \
          WHERE \"space\" = {} AND \"upto\" = {} AND \"head\" = {}",

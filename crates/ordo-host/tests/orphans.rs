@@ -163,6 +163,7 @@ async fn erasing_a_space_removes_its_orphaned_values() {
         1_900_000_000,
         "s1",
         None,
+        async {},
     )
     .await
     .expect("erases");

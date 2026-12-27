@@ -422,6 +422,20 @@ fn show_answers_a_queued_and_a_dead_lettered_run() {
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(out.report.contains("QUEUED"), "{}", out.report);
     assert!(out.report.contains("Attempts begun: 2"), "{}", out.report);
+    assert!(!out.report.contains("ROUNDS LOST"), "{}", out.report);
+    // It is claimed for the 5th time and has begun twice.
+    sql(
+        &pool,
+        "UPDATE \"$triggerruns\" SET \"attempts\" = 5, \"spared\" = 3, \"rounds\" = 3",
+    );
+    let out = show(db, "clock-2:tally@v1");
+    assert!(out.report.contains("Attempts begun: 2"), "{}", out.report);
+    assert!(out.report.contains("ROUNDS LOST  3"), "{}", out.report);
+    assert!(
+        out.report.contains("ORDO_TRIGGERS_MAX_ROUNDS"),
+        "{}",
+        out.report
+    );
     let out = show(db, "clock-3:tally@v1");
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(

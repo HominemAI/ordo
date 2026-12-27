@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::Request;
-use ordo_api::{AccessChecker, AccessDecision};
+use ordo_api::access_fakes::PermissiveAccess;
+use ordo_api::AccessDecision;
 use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::deploy::Deployment;
@@ -47,7 +48,7 @@ entity docs (key: doc) {
 struct OwnerOnly;
 
 #[async_trait::async_trait]
-impl AccessChecker for OwnerOnly {
+impl PermissiveAccess for OwnerOnly {
     fn check(&self, token: &str, _space: &str, op: &str) -> AccessDecision {
         if token == "owner" && op == ordo_host::serve::HEALTH_DEEP_OP {
             AccessDecision::allow("owner")

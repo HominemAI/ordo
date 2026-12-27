@@ -235,6 +235,7 @@ async fn erasure_makes_a_surviving_envelope_unopenable() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("erasure");
@@ -301,6 +302,9 @@ async fn a_custody_refusal_leaves_every_row_where_it_was() {
 
     struct Refusing;
     impl KeyProvider for Refusing {
+        fn name(&self) -> &'static str {
+            "Refusing"
+        }
         fn release(
             &self,
             _s: &SpaceId,
@@ -402,6 +406,7 @@ async fn a_custody_refusal_leaves_every_row_where_it_was() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect_err("custody refused, so the deletion must not proceed");
@@ -469,6 +474,7 @@ async fn a_non_evictable_consumer_behind_the_head_refuses_and_a_mirror_does_not(
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect_err("an archive behind the head pins the deletion");
@@ -506,6 +512,7 @@ async fn a_non_evictable_consumer_behind_the_head_refuses_and_a_mirror_does_not(
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("a caught-up archive does not pin");
@@ -566,6 +573,7 @@ async fn the_undo_horizon_is_a_number_on_the_report_and_not_a_refusal() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("the horizon does not refuse — the owner's guarantee is theirs to spend");
@@ -590,6 +598,7 @@ async fn the_confirmation_is_the_spaces_own_id() {
             NOW,
             wrong,
             None,
+            async {},
         )
         .await
         .expect_err("`{wrong}` is not a confirmation");
@@ -652,6 +661,7 @@ async fn platform_rows_are_swept_by_discovery_and_the_security_stream_survives()
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("erasure");
@@ -724,6 +734,7 @@ async fn referenced_and_referencing_rows_go_in_one_statement() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("one statement, no ordering problem");
@@ -762,6 +773,7 @@ async fn the_system_space_has_no_exit() {
         NOW,
         "$catalogue",
         None,
+        async {},
     )
     .await
     .expect_err("a system space has no exit");
@@ -785,6 +797,7 @@ async fn the_system_space_has_no_exit() {
         NOW,
         ordo_exec::erase::SYSTEM_SPACE,
         None,
+        async {},
     )
     .await
     .expect_err("the deployment's own system space has no exit either");
@@ -804,6 +817,7 @@ async fn the_system_space_has_no_exit() {
         NOW,
         "not-the-id",
         None,
+        async {},
     )
     .await
     .expect_err("a wrong confirmation is still a refusal");

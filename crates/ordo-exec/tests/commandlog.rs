@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_commandlog::{
-    checkpoint, Actor, ChainHash, Command, CommandGroup, CommandId, CommandKind, CorrelationId,
-    Ed25519Signer, Image, SpaceId, Store, TamperKind, Timestamp, Value,
+    checkpoint, Actor, AppendError, ChainHash, Command, CommandGroup, CommandId, CommandKind,
+    CorrelationId, Ed25519Signer, Image, SpaceId, Store, TamperKind, Timestamp, Value,
 };
 use ordo_exec::commandlog::PgStore;
-use ordo_exec::{Pool, PoolConfig};
+use ordo_exec::{OpClass, Pool, PoolConfig};
 
 /// Each test owns its database. The suites run in parallel against one
 /// cluster and every one of them writes to `$commandlog`, so sharing a
@@ -469,6 +469,37 @@ fn space_lock_keys_are_stable_and_distinct() {
     let b = SpaceId("spc_b".into());
     assert_eq!(space_lock_key(&a), space_lock_key(&SpaceId("spc_a".into())));
     assert_ne!(space_lock_key(&a), space_lock_key(&b));
+}
+
+/// An entry that landed after the transaction's snapshot has the index this
+/// append takes for free. It is a lost race, for the caller to try again, and
+/// no broken log.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_onto_an_entry_its_snapshot_lacks_is_retryable() {
+    let pool = fresh("ordo_rt_log_stale", 3).await;
+    let stale = pool.begin_for(OpClass::MultiStatementGroup).await.unwrap();
+    stale.rows("SELECT 1 FROM \"$commandlog\"").await.unwrap();
+    let other = pool.begin().await.unwrap();
+    other.append_group(&group(0)).await.unwrap();
+    other.commit().await.unwrap();
+    let err = stale.append_group(&group(1)).await.unwrap_err();
+    assert!(matches!(err, AppendError::Retryable(_)), "{err:?}");
+}
+
+/// A wait at the append lock that outlasts the statement timeout says that,
+/// and not that the log is broken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_the_append_lock_ends_as_a_timeout() {
+    let pool = fresh("ordo_rt_log_wait", 3).await;
+    let first = pool.begin().await.unwrap();
+    first.append_group(&group(0)).await.unwrap();
+    let second = pool.begin().await.unwrap();
+    second
+        .rows("SET LOCAL statement_timeout = 200")
+        .await
+        .unwrap();
+    let err = second.append_group(&group(1)).await.unwrap_err();
+    assert!(matches!(err, AppendError::TimedOut(_)), "{err:?}");
 }
 
 /// Two spaces are independent: a writer holding one space's append lock

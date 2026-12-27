@@ -1380,6 +1380,10 @@ impl MeteredKeys {
 }
 
 impl ordo_crypto::KeyProvider for MeteredKeys {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
     fn release(
         &self,
         space: &ordo_crypto::SpaceId,
@@ -1816,6 +1820,9 @@ mod tests {
     struct RefusingKeys;
 
     impl KeyProvider for RefusingKeys {
+        fn name(&self) -> &'static str {
+            "RefusingKeys"
+        }
         fn release(
             &self,
             _s: &CSpaceId,

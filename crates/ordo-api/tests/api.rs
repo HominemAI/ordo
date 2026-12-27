@@ -22,10 +22,11 @@ use tokio::time::timeout;
 use tower::util::ServiceExt;
 
 use ordo_api::{
-    router, AccessChecker, AccessDecision, ApiState, BoundParams, Bounds, CostClass, ErrorCode,
-    ExecError, ExecResult, FieldSpec, FieldTy, MapRegistry, MemoryBus, MemoryReplayCache,
-    NotSyncable, OpCost, OpExecutor, OpKind, OpSpec, PageCursor, PageKey, ParamSpec, ParamTy,
-    RefineCond, RefineOp, RefineTier, Refinement, RegistryHandle, SpecError, Syncability,
+    access_fakes::PermissiveAccess, router, AccessDecision, ApiState, BoundParams, Bounds,
+    CostClass, ErrorCode, ExecError, ExecResult, FieldSpec, FieldTy, MapRegistry, MemoryBus,
+    MemoryReplayCache, NotSyncable, OpCost, OpExecutor, OpKind, OpSpec, PageCursor, PageKey,
+    ParamSpec, ParamTy, RefineCond, RefineOp, RefineTier, Refinement, RegistryHandle, SpecError,
+    Syncability,
 };
 
 // ── canned ops ──
@@ -432,7 +433,7 @@ struct FakeAccess;
 static MAIL_ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[async_trait::async_trait]
-impl AccessChecker for FakeAccess {
+impl PermissiveAccess for FakeAccess {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
         let principal = match token {
             "tok-ok" => "usr_ok",

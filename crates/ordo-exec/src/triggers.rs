@@ -51,8 +51,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ordo_commandlog::{Actor, ChainedGroup, CommandGroup, CommandKind, SpaceId};
+use ordo_commandlog::{Actor, ChainedGroup, CommandGroup, CommandKind, CorrelationId, SpaceId};
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
+use sha2::{Digest, Sha256};
 
 use ordo_conformance::write::WriteDb;
 
@@ -486,7 +487,29 @@ pub struct Run {
     pub events: Vec<String>,
 }
 
+/// **The correlation of the one command group a run may commit**: `run-`
+/// and 32 hex digits, the start of the SHA-256 of the tenant's id, a newline
+/// and the run key.
+///
+/// The chain holds a correlation once in a tenant, so a run executed twice
+/// commits once. Every attempt has the same key and so the same correlation.
+/// The tenant is in it because a clock run has one key in every tenant, and
+/// a correlation names one group of the deployment.
+///
+/// A digest and not the key, because a key holds `:` and `@` and passes 64
+/// bytes, and `ordo_secevent::correlation::adopt` replaces such an id: the
+/// key release of a revert (`rev-run-...`) would no longer name the revert.
+pub fn run_correlation(space: &SpaceId, run_key: &str) -> CorrelationId {
+    let digest = Sha256::digest(format!("{}\n{run_key}", space.0));
+    CorrelationId(format!("run-{}", &ordo_crypto::hex(&digest)[..32]))
+}
+
 impl Run {
+    /// [`run_correlation`] of this run.
+    pub fn correlation(&self) -> CorrelationId {
+        run_correlation(&self.space, &self.run_key)
+    }
+
     /// The `$trigger` this run hands its body.
     pub fn context(&self, at: u64) -> TriggerContext {
         TriggerContext {
@@ -1196,6 +1219,22 @@ mod tests {
         );
         assert!(k.contains(&EventKind::Fed));
         assert!(k.contains(&EventKind::Ingested));
+    }
+
+    /// The security stream takes a run's correlation, and its revert's, as
+    /// given. 1 key in 2 tenants is 2 correlations.
+    #[test]
+    fn a_run_s_correlation_is_one_the_security_stream_keeps() {
+        let key = format!("b-{}-100-x:tally@1", "market.orders.created".repeat(9));
+        let (a, b) = (SpaceId("a".into()), SpaceId("b".into()));
+        let c = run_correlation(&a, &key);
+        assert_eq!(c, run_correlation(&a, &key));
+        assert_ne!(c, run_correlation(&b, &key));
+        assert_ne!(c, run_correlation(&a, "another"));
+        let revert = ordo_commandlog::revert_correlation(&c);
+        for id in [c, revert] {
+            assert_eq!(ordo_secevent::correlation::adopt(&id.0), id);
+        }
     }
 
     #[test]

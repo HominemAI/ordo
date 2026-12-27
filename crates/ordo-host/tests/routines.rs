@@ -1522,3 +1522,462 @@ async fn a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_hear
     );
     assert!(after.contains(&SPACE.to_string()), "{after:?}");
 }
+
+// ── a run commits once ───────────────────────────────────────────────────
+//
+// The one command group a run commits has the run's own correlation, so a
+// second execution of the run is refused by the chain (`plan-run-proof.md`,
+// option A).
+
+/// Queue one run of the scheduled routine `routine`.
+async fn enqueue(pool: &Pool, routine: &str, key: &str) {
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         VALUES ('{SPACE}', '{key}', 'routine:{routine}', 'clock-1')"
+    ))
+    .await
+    .expect("queued");
+}
+
+/// The run `key` of a scheduled routine, as a claim hands it over.
+fn run_of(routine: &str, key: &str) -> ordo_exec::triggers::Run {
+    ordo_exec::triggers::Run {
+        space: ordo_commandlog::SpaceId(SPACE.into()),
+        run_key: key.into(),
+        listener: format!("routine:{routine}"),
+        attempts: 1,
+        batch: "clock-1".into(),
+        ids: Vec::new(),
+        events: Vec::new(),
+    }
+}
+
+/// One execution of a run, outside any worker. `mail` as the deployment has it.
+async fn execute(
+    rt: &runtime::Runtime,
+    run: &ordo_exec::triggers::Run,
+    mail: bool,
+) -> Result<ordo_host::routines::Ran, ordo_fault::Fail> {
+    let runner = ordo_host::routines::RoutineRunner {
+        spaces: rt.spaces.clone(),
+        each_max: 500,
+        mail,
+    };
+    let active = rt.deployment.current().version.clone();
+    runner.run(run, &rt.pool, &active, &|| 1_800_000_000).await
+}
+
+fn repeats_refused(rt: &runtime::Runtime) -> u64 {
+    rt.metrics
+        .render_prometheus()
+        .lines()
+        .filter(|l| l.starts_with("ordo_trigger_repeats_refused_total{"))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// The whole chain recomputes, as `ordo verify` recomputes it.
+async fn chain_verifies(pool: &Pool) {
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    tokio::task::spawn_blocking(move || {
+        ordo_commandlog::Store::verify(&store, &ordo_commandlog::SpaceId(SPACE.into()))
+    })
+    .await
+    .unwrap()
+    .expect("the chain verifies");
+}
+
+async fn drained(pool: &Pool) -> bool {
+    wait_until(Duration::from_secs(20), || async {
+        column(pool, "SELECT count(*) FROM \"$triggerruns\"").await == ["0"]
+    })
+    .await
+}
+
+/// A routine that only adds rows, which a second execution would add again.
+const APPENDS: &str = "routine tick {
+  trigger every 1h
+  run:
+    set counters { n: 1, d: 1 }
+}";
+
+const EACH: &str = "routine seeAll {
+  trigger every 1h
+  run($now: datetime):
+    orders(status == \"new\" and placed < $now)[id]
+    each ->
+      set orders { id: id, status: \"seen\" }
+}";
+
+/// The settle of a run was lost after its write committed, so the run is
+/// executed again. It writes nothing, is finished at once, and is no failed
+/// attempt and no dead letter. The chain began with entries of the version
+/// before, a routine's own `cg_` one among them, and still verifies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_executed_twice_commits_once_and_both_executions_finish() {
+    const DB: &str = "ordo_rt_proof_twice";
+    let pool = deploy(DB, APPENDS).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    call(&rt, "addCounter($n: 7, $d: 7)").await;
+    // What a routine's entry was before: a minted correlation.
+    let bound = rt.spaces.resolve(SPACE).await.expect("resolves");
+    let f = bound.view.fixture.clone();
+    let old = move |db: &dyn ordo_conformance::write::WriteDb,
+                    log: &mut ordo_conformance::WriteLog| {
+        log.act_as_routine(Some("tick@old".into()));
+        f.run_write_on(
+            db,
+            log,
+            "addCounter($n: 8, $d: 8)",
+            Some("routine:tick@old"),
+        )
+    };
+    bound
+        .view
+        .exec
+        .platform_write(bound.log.clone(), old)
+        .await
+        .expect("the old entry");
+
+    let sup = rt.start_workers().await.expect("starts");
+    for execution in 1..=2u64 {
+        enqueue(&pool, "tick", "clock-9:tick@v").await;
+        assert!(drained(&pool).await, "execution {execution} finishes");
+        assert_eq!(repeats_refused(&rt), execution - 1);
+    }
+    let ticks = "SELECT count(*) FROM \"counters\" WHERE \"n\" = 1";
+    assert_eq!(column(&pool, ticks).await, ["1"], "written once");
+    let groups = routine_groups(&pool, "tick").await;
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    assert!(groups[0].correlation.0.starts_with("cg_"));
+    assert_eq!(
+        groups[1].correlation,
+        run_of("tick", "clock-9:tick@v").correlation()
+    );
+    let dead = "SELECT count(*) FROM \"$deadletters\"";
+    assert_eq!(column(&pool, dead).await, ["0"]);
+    // The next run is another run.
+    enqueue(&pool, "tick", "clock-10:tick@v").await;
+    assert!(drained(&pool).await);
+    assert_eq!(column(&pool, ticks).await, ["2"]);
+    chain_verifies(&pool).await;
+    stop(sup).await;
+}
+
+/// 2 executions of 1 run at the same moment, each held inside its body
+/// until both are there. One commits. The other ends as finished whichever
+/// way it met the first: at the append for a body that adds rows, at a row
+/// both change for an `each`.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_simultaneous_executions_of_a_run_commit_once() {
+    use ordo_host::routines::Ran;
+    const DB: &str = "ordo_rt_proof_together";
+    let pool = deploy(DB, &format!("{APPENDS}\n{EACH}")).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    for day in ["01", "02", "03"] {
+        call(
+            &rt,
+            &format!("placeOrder($placed: \"2026-01-{day}T00:00:00Z\")"),
+        )
+        .await;
+    }
+    pool.rows(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$",
+    )
+    .await
+    .unwrap();
+    for t in ["counters", "orders"] {
+        pool.rows(&format!(
+            "CREATE TRIGGER slow BEFORE INSERT OR UPDATE ON \"{t}\" \
+             FOR EACH ROW EXECUTE FUNCTION slow()"
+        ))
+        .await
+        .unwrap();
+    }
+    for (routine, commands) in [("tick", 1), ("seeAll", 3)] {
+        for round in 0..5 {
+            if routine == "seeAll" {
+                pool.rows("UPDATE \"orders\" SET \"status\" = 'new'")
+                    .await
+                    .unwrap();
+            }
+            let run = run_of(routine, &format!("{routine}-{round}"));
+            let (a, b) = tokio::join!(execute(&rt, &run, false), execute(&rt, &run, false));
+            let mut ended = [a.expect("settles as done"), b.expect("settles as done")];
+            ended.sort_by_key(|r| *r == Ran::AlreadyCommitted);
+            assert_eq!(
+                ended,
+                [Ran::Ended, Ran::AlreadyCommitted],
+                "{routine} {round}"
+            );
+            let groups = routine_groups(&pool, routine).await;
+            assert_eq!(groups.len(), round + 1, "{routine}");
+            assert_eq!(groups[round].correlation, run.correlation());
+            assert_eq!(groups[round].commands.len(), commands);
+        }
+    }
+    chain_verifies(&pool).await;
+}
+
+/// A replica freezes inside a body. Its lease ends, another replica runs
+/// the run and finishes it, and then the first one wakes and goes on to its
+/// commit. It commits nothing, and its settle matches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_wakes_after_its_lease_ended_commits_nothing() {
+    use ordo_exec::lease::{BootId, Leases, Settle, Settled};
+    use ordo_exec::triggers::{claim_runs, RUNS};
+    use ordo_host::routines::Ran;
+    const DB: &str = "ordo_rt_proof_frozen";
+    let pool = deploy(DB, APPENDS).await;
+    let rt = Arc::new(runtime::assemble(config(DB)).await.expect("assembles"));
+    // The first body to write waits for a lock this test holds.
+    pool.rows("CREATE SEQUENCE bodies").await.unwrap();
+    pool.rows(
+        "CREATE FUNCTION hold_first() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN IF nextval('bodies') = 1 THEN PERFORM pg_advisory_xact_lock(4242); END IF; \
+         RETURN NEW; END $$",
+    )
+    .await
+    .unwrap();
+    pool.rows(
+        "CREATE TRIGGER hold_first BEFORE INSERT ON \"counters\" \
+         FOR EACH ROW EXECUTE FUNCTION hold_first()",
+    )
+    .await
+    .unwrap();
+    let ice = pool.begin().await.unwrap();
+    ice.rows("SELECT pg_advisory_xact_lock(4242)")
+        .await
+        .unwrap();
+
+    enqueue(&pool, "tick", "frozen").await;
+    let first = Leases::new(RUNS, BootId::mint(), Duration::from_secs(1));
+    let (run, lease) = claim_runs(&first, &pool, 1).await.unwrap().remove(0);
+    let frozen = tokio::spawn({
+        let rt = rt.clone();
+        async move { execute(&rt, &run, false).await }
+    });
+    let inside = wait_until(Duration::from_secs(10), || async {
+        column(&pool, "SELECT \"is_called\"::text FROM bodies").await == ["true"]
+    })
+    .await;
+    assert!(inside, "the first body never wrote");
+
+    let second = Leases::new(RUNS, BootId::mint(), Duration::from_secs(60));
+    let mut taken = Vec::new();
+    for _ in 0..50 {
+        taken = claim_runs(&second, &pool, 1).await.unwrap();
+        if !taken.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (run, theirs) = taken.pop().expect("the lease ended");
+    assert_eq!(run.attempts, 2);
+    assert_eq!(execute(&rt, &run, false).await.unwrap(), Ran::Ended);
+    let landed = theirs.settle(&pool, &Settle::Finish).await.unwrap();
+    assert_eq!(landed, Settled::Done);
+
+    ice.commit().await.unwrap();
+    assert_eq!(frozen.await.unwrap().unwrap(), Ran::AlreadyCommitted);
+    let late = lease.settle(&pool, &Settle::Finish).await.unwrap();
+    assert_eq!(late, Settled::Lost);
+    assert_eq!(
+        column(&pool, "SELECT count(*) FROM \"counters\"").await,
+        ["1"]
+    );
+    assert_eq!(routine_groups(&pool, "tick").await.len(), 1);
+}
+
+/// A second execution can fail before it reaches the append, on what the
+/// first one wrote. It is finished too, and not tried 5 times and
+/// dead-lettered. A run that never committed still fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_that_fails_on_the_first_execution_s_rows_is_finished() {
+    use ordo_host::routines::Ran;
+    const DB: &str = "ordo_rt_proof_fails_early";
+    let pool = deploy(DB, APPENDS).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    pool.rows("CREATE UNIQUE INDEX one_n ON \"counters\" (\"n\")")
+        .await
+        .unwrap();
+    let run = run_of("tick", "early");
+    assert_eq!(execute(&rt, &run, false).await.unwrap(), Ran::Ended);
+    assert_eq!(
+        execute(&rt, &run, false).await.unwrap(),
+        Ran::AlreadyCommitted
+    );
+    execute(&rt, &run_of("tick", "another"), false)
+        .await
+        .expect_err("a run with nothing in the chain keeps its failure");
+}
+
+/// A run with nothing to change writes no entry however often it runs, and
+/// no execution of it counts as refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_changes_nothing_leaves_no_entry() {
+    const DB: &str = "ordo_rt_proof_nothing";
+    let pool = deploy(DB, EACH).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let sup = rt.start_workers().await.expect("starts");
+    for _ in 0..2 {
+        enqueue(&pool, "seeAll", "idle").await;
+        assert!(drained(&pool).await);
+    }
+    assert!(routine_groups(&pool, "seeAll").await.is_empty());
+    assert_eq!(repeats_refused(&rt), 0);
+    stop(sup).await;
+}
+
+/// A `coalesce` routine: each run's entry is found from its own key, and
+/// every change is reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coalesced_run_s_entry_carries_its_run_s_correlation() {
+    const DB: &str = "ordo_rt_proof_coalesce";
+    let pool = deploy(
+        DB,
+        "routine reviewNew {
+  trigger when shop.orders.created coalesce
+  run:
+    set orders(reviewed == false) { reviewed: true }
+}",
+    )
+    .await;
+    // The run rows go when they finish, so their keys are kept aside.
+    pool.rows("CREATE TABLE ran (run_key text)").await.unwrap();
+    pool.rows(
+        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO ran VALUES (NEW.run_key); RETURN NEW; END $$",
+    )
+    .await
+    .unwrap();
+    pool.rows(
+        "CREATE TRIGGER keep AFTER INSERT ON \"$triggerruns\" \
+         FOR EACH ROW EXECUTE FUNCTION keep()",
+    )
+    .await
+    .unwrap();
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let sup = rt.start_workers().await.expect("starts");
+    for day in 1..=6 {
+        call(
+            &rt,
+            &format!("placeOrder($placed: \"2026-01-0{day}T00:00:00Z\")"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let all = wait_until(Duration::from_secs(20), || async {
+        column(&pool, "SELECT count(*) FROM \"orders\" WHERE \"reviewed\"").await == ["6"]
+    })
+    .await;
+    assert!(all, "a change was lost; census: {}", sup.health());
+    assert!(drained(&pool).await);
+    let mut from_keys: Vec<String> = column(&pool, "SELECT run_key FROM ran")
+        .await
+        .iter()
+        .map(|k| run_of("reviewNew", k).correlation().0)
+        .collect();
+    let mut in_chain: Vec<String> = routine_groups(&pool, "reviewNew")
+        .await
+        .into_iter()
+        .map(|g| g.correlation.0)
+        .collect();
+    from_keys.sort();
+    in_chain.sort();
+    assert!(!in_chain.is_empty());
+    assert_eq!(from_keys, in_chain);
+    stop(sup).await;
+}
+
+/// `notify`: the execution that commits queues the mail, and the refused
+/// one queues none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_repeat_sends_no_notice() {
+    use ordo_host::routines::Ran;
+    const DB: &str = "ordo_rt_proof_notify";
+    let pool = deploy(
+        DB,
+        "entity notes {
+  title: text
+  told:  int
+  acl (read, write, admin)
+}
+
+op addNote($title: text) =
+  set notes { title: $title, told: 0 }
+
+routine remind {
+  trigger every 1h
+  notify admin \"A reminder is due\"
+  run($now: datetime):
+    set notes(title == \"a\") { told: told + 1 }
+}",
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    ordo_host::principal_directory::ensure_table(&pool)
+        .await
+        .expect("directory");
+    ordo_host::contact_email::ensure_table(&pool)
+        .await
+        .expect("contact");
+    ordo_host::mail::ensure_table(&pool).await.expect("outbox");
+    for row in [
+        r#"INSERT INTO "$principal" ("id", "kind", "display", "created_at")
+           VALUES ('p_ada', 'person', 'Ada', 1)"#,
+        r#"INSERT INTO "$authenticator" ("authenticator", "principal", "linked_at")
+           VALUES ('email:ada@example.com', 'p_ada', 1)"#,
+        r#"INSERT INTO "members" ("$space", "id", "rev", "principal", "displayName", "kind",
+             "memberCount", "status", "joined")
+           VALUES ('acme', 'mem_1', 1, 'p_ada', 'Ada', 'principal', 0, 'active', now())"#,
+    ] {
+        pool.rows(row).await.expect("a person with an address");
+    }
+    call(&rt, "addNote($title: \"a\")").await;
+    pool.rows(
+        "INSERT INTO \"notesAccess\" (\"$space\", \"id\", \"rev\", \"note\", \"member\", \"level\") \
+         SELECT 'acme', 'acc_1', 1, \"id\", 'mem_1', 'admin' FROM \"notes\"",
+    )
+    .await
+    .expect("she is an admin of it");
+    let mails = "SELECT count(*) FROM \"$mailoutbox\" WHERE \"kind\" = 'routine.notice'";
+    let run = run_of("remind", "told");
+    assert_eq!(execute(&rt, &run, true).await.unwrap(), Ran::Ended);
+    assert_eq!(column(&pool, mails).await, ["1"]);
+    assert_eq!(
+        execute(&rt, &run, true).await.unwrap(),
+        Ran::AlreadyCommitted
+    );
+    assert_eq!(column(&pool, mails).await, ["1"], "told once");
+    // The same write in a run of its own tells her again.
+    let next = run_of("remind", "told again");
+    assert_eq!(execute(&rt, &next, true).await.unwrap(), Ran::Ended);
+    assert_eq!(column(&pool, mails).await, ["2"]);
+}
+
+/// `$fnruns` made by an older version gains the columns that tie a
+/// function's attempts to 1 run. A row from before has neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_function_run_table_gains_its_run_key_and_attempt() {
+    const DB: &str = "ordo_rt_proof_fnruns";
+    let pool = deploy(DB, APPENDS).await;
+    let ensure = || ordo_host::functions::ensure_tables(&pool);
+    ensure().await.expect("made");
+    pool.rows(
+        "ALTER TABLE \"$fnruns\" DROP COLUMN \"run_key\", DROP COLUMN \"attempt\"; \
+         INSERT INTO \"$fnruns\" (\"function\", \"version\", \"space\", \"wake\", \"principal\", \
+           \"started_at\", \"wall_ms\", \"cpu_ms\", \"peak_memory\", \"fetches\", \"hosts\", \
+           \"bytes_out\", \"bytes_in\", \"outcome\", \"message\", \"logs\") \
+         VALUES ('f', 'v', 'acme', 'call', 'p', 1, 1, 1, 1, 0, '', 0, 0, 'ok', '', '[]')",
+    )
+    .await
+    .expect("as an older version left it");
+    ensure().await.expect("added");
+    ensure().await.expect("a second boot changes nothing");
+    let seen = "SELECT coalesce(\"run_key\", '-') || ':' || coalesce(\"attempt\"::text, '-') \
+                FROM \"$fnruns\"";
+    assert_eq!(column(&pool, seen).await, ["-:-"]);
+}

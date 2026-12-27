@@ -181,7 +181,7 @@ Once, and only once:
 - A schedule fires once for the deployment, however many servers run.
 - The notices are queued after the commit. A run that rolled back tells nobody.
 - Write a body that marks its rows, as `fired` above, so the next run no longer matches them.
-- A crash between the commit and the queue loses that run's mail. It is never sent twice.
+- A crash between the commit and the queue loses that run's mail. It is never sent twice: a second execution of the run is refused, and queues nothing.
 
 `invalid_routine` refuses:
 
@@ -214,7 +214,8 @@ See `howto-pause.md` for what a pause is.
 
 ## Failures and retries
 
-- Runs are at-least-once. Write bodies that give the same result when run twice.
+- **A run commits once.** A run can execute more than once, and its writes land once. The command log refuses the second one.
+- That covers the rows of the tenant the run is in, in both kinds of body. A run that found nothing to change left nothing to refuse, so a repeat of it reads the rows again.
 - A failing run retries after 2s, 4s, 8s and 16s.
 - After 5 attempts it is dead-lettered.
 - The server keeps serving.
@@ -227,15 +228,26 @@ See `howto-pause.md` for what a pause is.
 - A server that is shut down in order gives its unfinished runs back at once. That attempt does not count.
 - A server that cannot renew drops the run. The run commits nothing, and another server has it, or will.
 - A dropped run stops at its next statement. The statement it is in goes on until it ends, 30 s at most by default, and keeps the run's row locks until then. The other server's run can wait on them.
-- Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over.
+- Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over. One of them commits. The other writes nothing and the run is finished.
 - A run that stops its server every time is dead-lettered after 5 attempts, with the reason "the replica running attempt 5 stopped; no attempt is left".
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.
+
+### The proof that a run was done
+
+- A run that wrote has 1 entry in the tenant's command log. The entry's correlation is made from the run's key.
+- It holds the rows before and after, and names the routine and its version. `ordo verify` proves it was not changed (`howto-audit.md`).
+- The correlation is `run-` and 32 hex digits: the start of the SHA-256 of the tenant's id, a newline and the run key.
+- While a split is being moved, the access grants it copies are entries of their own beside the run's, with their own correlations. They commit with it or not at all. The run's proof is the 1 entry with the run's correlation.
+- When a second execution is refused, the log says `a second execution of run <key> in <tenant> (attempt <n>) was refused`, with the correlation.
+- `ordo_trigger_repeats_refused_total` counts them, by listener. It is not a failed attempt, and the run is not dead-lettered.
+- The refusal lasts as long as the entry does. A pruned entry refuses nothing.
+- Entries an older version wrote for a routine have a `cg_` correlation and name no run.
 
 ### Upgrading from a version without leases
 
 - A run an older version claimed and never finished is found by the new one. It runs again after `ORDO_TRIGGERS_ADOPT_GRACE_SECS`, 30 minutes by default.
 - A `coalesce` routine that such a run had stopped starts again then.
-- Old and new servers can run side by side. A run an old server claimed and has not finished when the grace ends can run twice. It is never lost. See `deploying.md`, "Shutdown".
+- Old and new servers can run side by side. A run an old server claimed and has not finished when the grace ends can run twice, and write twice: an older version gives its entry no run correlation. It is never lost. See `deploying.md`, "Shutdown".
 - The upgrade adds 2 indexes to `$triggerruns`. Writes to that table wait while they are built, which is short unless many runs are queued.
 - After a rollback, runs the new version had claimed at that moment stay claimed until a new version runs again.
 

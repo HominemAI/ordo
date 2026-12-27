@@ -9,7 +9,7 @@ A deployment's command log is tamper-evident. This guide explains what the platf
 Every write appends an attributed group to the per-space chain. Each group is one database transaction, one or more commands, and lives in `$commandlog` as an immutable row.
 
 A group carries:
-- **Correlation ID**: unique per space, stable across retries, and the handle by which it can be reverted
+- **Correlation ID**: unique per space, stable across retries, and the handle by which it can be reverted. A routine run's is `run-` and 32 hex digits made from the run's key, so a run is in the chain at most once (`howto-routines.md`, "The proof that a run was done")
 - **Actor attribution**: who ran the commands, in canonical form (e.g., `user:alice` or `system:bootstrap`)
 - **Count and sequence**: how many commands and their order
 - **Index**: its position in the chain (0-based)

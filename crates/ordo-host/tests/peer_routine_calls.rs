@@ -228,16 +228,24 @@ impl Reader {
             .find(|r| r.name.name == routine)
             .expect("the routine is declared");
         let domain = schema.domain.clone().unwrap_or_default();
+        // Each call is a run of its own: one key commits once.
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run = Run {
             space: ordo_commandlog::SpaceId(space.into()),
-            run_key: format!("run_{routine}_{space}"),
+            run_key: format!("run_{routine}_{space}_{n}"),
             listener: run_keys(r, &domain, &active),
             attempts: 0,
             batch: "cg_test".into(),
             ids: ids.iter().map(|s| s.to_string()).collect(),
             events: Vec::new(),
         };
-        self.runner.run(&run, &self.pool, &active, &*self.now).await
+        let ran = self
+            .runner
+            .run(&run, &self.pool, &active, &*self.now)
+            .await?;
+        assert_eq!(ran, ordo_host::routines::Ran::Ended);
+        Ok(())
     }
 
     /// An account in `space` whose entry is the granter's journal `entry`,

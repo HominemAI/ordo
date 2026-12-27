@@ -26,6 +26,9 @@ pub const TRIGGER_DEADLETTERS: &str = "ordo_trigger_deadletters_total";
 /// `ordo_trigger_lost_claims_total{listener}`: runs this replica had
 /// claimed and no longer has.
 pub const TRIGGER_LOST_CLAIMS: &str = "ordo_trigger_lost_claims_total";
+/// `ordo_trigger_repeats_refused_total{listener}`: executions of a run whose
+/// write was already in the command log. They wrote nothing.
+pub const TRIGGER_REPEATS_REFUSED: &str = "ordo_trigger_repeats_refused_total";
 
 // ── the contract ─────────────────────────────────────────────────────────
 

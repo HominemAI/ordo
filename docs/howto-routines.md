@@ -220,15 +220,28 @@ See `howto-pause.md` for what a pause is.
 - The server keeps serving.
 - The reason is in the log.
 
+### Runs go in parallel
+
+- Runs start as soon as they are due, side by side, and beside the requests people make. Ordo sets no limit on how many run at once.
+- **Ordo promises no order between runs.** 2 runs of one routine in one tenant can overlap, and a later change's run can finish before an earlier one's. A routine whose work must happen in order has to see to that itself, for example with a condition on the rows it writes.
+- A `coalesce` routine still has 1 run at a time in each tenant.
+- What does limit them is the database. Each run that writes needs a connection, and one tenant's runs and requests together may hold only that tenant's share (`ORDO_PG_SPACE_RESERVE` in `settings.md`).
+- A run that gets no connection in time is put back for about a second and tried again. That is not a failed attempt, and it is never given up on for it. `ordo_trigger_spared_total` counts these, by listener.
+- **Nothing is held back for requests.** They wait for the same connections as the runs.
+- **Writes in one tenant that overlap are tried again until one at a time gets through.** So a tenant's slow runs that write take about as long together as they would one after another, and people's writes in that tenant wait among them. Measured 2026-12-26 with 300 runs of 200 ms each in one tenant and 20 writes a second beside them: half the writes that got through took over 3 s, and a quarter to a half were refused as `server_busy`. Without the runs they took 5 ms.
+- A larger pool or a lower `ORDO_TRIGGERS_CLAIM_ROWS` did not change that. Shorter runs do: write fewer rows a run.
+- Work outside that tenant was not slowed with 4 connections or more. With 2, it waited over a second.
+- A run may take `ORDO_TRIGGERS_RUN_MAX_SECS` at most. Past it the run is stopped and counts as failed.
+
 ### When a server stops in the middle of a run
 
 - A server claims a run for `ORDO_TRIGGERS_LEASE_SECS`, 60 s by default, and renews the claim while the run goes on.
-- A server that stops renews nothing. Another server runs the run again within about that long. The attempt counts.
-- A server that is shut down in order gives its unfinished runs back at once. That attempt does not count.
+- A server that stops renews nothing. Another server runs the run again within about that long. The attempt counts if the run had begun. A run that was still waiting for a connection has lost none.
+- A server that is shut down in order lets its runs go on for `ORDO_WORKER_SHUTDOWN_GRACE_SECS`, 10 s by default, and gives back the ones that did not end. That attempt does not count.
 - A server that cannot renew drops the run. The run commits nothing, and another server has it, or will.
 - A dropped run stops at its next statement. The statement it is in goes on until it ends, 30 s at most by default, and keeps the run's row locks until then. The other server's run can wait on them.
 - Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over.
-- A run that stops its server every time is dead-lettered after 5 attempts, with the reason "the replica running attempt 5 stopped; no attempt is left".
+- A run that stops its server every time is dead-lettered after `ORDO_TRIGGERS_MAX_ATTEMPTS`, 5 by default, with the reason "the replica running attempt 5 stopped; no attempt is left". Runs that had begun beside it on that server lose that attempt too.
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.
 
 ### Upgrading from a version without leases

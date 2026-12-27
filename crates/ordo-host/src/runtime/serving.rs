@@ -267,7 +267,8 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
         Err(_) => {
             eprintln!(
                 "shutdown: in-flight requests did not finish within {}s — \
-                 terminationGracePeriodSeconds must exceed ORDO_SHUTDOWN_GRACE_SECS",
+                 terminationGracePeriodSeconds must exceed ORDO_SHUTDOWN_GRACE_SECS \
+                 plus ORDO_WORKER_SHUTDOWN_GRACE_SECS",
                 grace.as_secs()
             );
             true

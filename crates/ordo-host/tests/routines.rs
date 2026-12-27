@@ -1527,3 +1527,264 @@ async fn a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_hear
     );
     assert!(after.contains(&SPACE.to_string()), "{after:?}");
 }
+
+// ── many runs at once ────────────────────────────────────────────────────
+
+/// Each run adds 1 row, so runs meet only where writes in a tenant do.
+const COUNTS: &str = "routine count {
+  trigger every 1h
+  run:
+    set counters { n: 0, d: 1 }
+}";
+
+/// A deployment whose pool has `size` connections, with only the runner and
+/// its renewals at work, claiming `claim_rows` at a time.
+async fn runner_on(
+    db: &str,
+    size: usize,
+    claim_rows: u64,
+) -> (
+    runtime::Runtime,
+    Arc<ordo_exec::lease::Leases>,
+    ordo_host::supervisor::Supervisor,
+) {
+    use ordo_host::supervisor::{Plan, Supervisor};
+    use ordo_host::trigger_runs::{ClaimSettings, TriggersRenew, TriggersRunner};
+    let mut cfg = config(db);
+    cfg.pg.size = size;
+    let rt = runtime::assemble(cfg).await.expect("assembles");
+    let settings = ClaimSettings {
+        claim_rows,
+        ..ClaimSettings::default()
+    };
+    let leases = ordo_exec::lease::Leases::new(
+        ordo_exec::triggers::RUNS,
+        ordo_exec::lease::BootId::mint(),
+        Duration::from_secs(settings.lease_secs),
+    );
+    let queue = Pool::connect_without_ddl(settings.queue_pool(&rt.pg))
+        .await
+        .expect("the queue's pool");
+    let sup = Supervisor::start(
+        rt.pool.clone(),
+        rt.keys.clone(),
+        rt.deployment.clone(),
+        rt.metrics.clone(),
+        rt.space.clone(),
+        rt.pg.clone(),
+        Plan {
+            workers: vec![
+                Arc::new(TriggersRunner::new(
+                    rt.routines.clone(),
+                    leases.clone(),
+                    queue.clone(),
+                    settings,
+                )),
+                Arc::new(TriggersRenew::new(leases.clone(), queue)),
+            ],
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("starts");
+    (rt, leases, sup)
+}
+
+async fn enqueue_counts(pool: &Pool, n: usize) {
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         SELECT '{SPACE}', 'r' || i, 'routine:count', 'clock-' || i \
+         FROM generate_series(1, {n}) AS i"
+    ))
+    .await
+    .expect("enqueued");
+}
+
+/// How many times runs were put back because the deployment was busy.
+fn spared(rt: &runtime::Runtime) -> u64 {
+    rt.metrics
+        .render_prometheus()
+        .lines()
+        .filter(|l| l.starts_with("ordo_trigger_spared_total{"))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// 1000 runs of a real routine against a pool of 4 connections, of which
+/// the tenant may use 3. Each writes once. Many are refused a connection on
+/// the way, and none is given up on for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thousand_runs_on_a_small_pool_all_finish_and_none_is_given_up_on() {
+    const DB: &str = "ordo_rt_routine_thousand";
+    let pool = deploy(DB, COUNTS).await;
+    // Slow enough that 1 claim's worth cannot all have a connection in time.
+    pool.rows(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_sleep(0.03); RETURN NEW; END $$; \
+         CREATE TRIGGER slow BEFORE INSERT ON \"counters\" \
+         FOR EACH ROW EXECUTE FUNCTION slow()",
+    )
+    .await
+    .unwrap();
+    enqueue_counts(&pool, 1000).await;
+    let started = std::time::Instant::now();
+    let (rt, leases, sup) = runner_on(DB, 4, 256).await;
+    let mut most = 0;
+    let done = wait_until(Duration::from_secs(120), || {
+        most = most.max(leases.waiting(Duration::from_secs(60)));
+        async { column(&pool, "SELECT count(*) FROM \"$triggerruns\"").await == ["0"] }
+    })
+    .await;
+    println!(
+        "1000 routine runs on 4 connections: {:?}, {} spared, at most {most} waiting",
+        started.elapsed(),
+        spared(&rt)
+    );
+    assert!(done, "census: {}", sup.health());
+    assert!(most <= 256, "{most} waited");
+    assert_eq!(
+        column(&pool, "SELECT count(*) FROM \"counters\"").await,
+        ["1000"],
+        "each took effect once"
+    );
+    assert_eq!(
+        column(&pool, "SELECT count(*) FROM \"$deadletters\"").await,
+        ["0"]
+    );
+    stop(Arc::new(sup)).await;
+}
+
+/// What a backlog of slow runs costs the writes people make in the same
+/// tenant, and how fast short runs go. A measurement: it asserts that
+/// everything finishes, and prints the rest.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a load measurement, run in the perf tier"]
+async fn requests_beside_a_backlog_of_slow_runs() {
+    const DB: &str = "ordo_rt_routine_beside";
+    const RUNS: usize = 300;
+    for (size, claim_rows, runs) in [
+        (2, 256, 0),
+        (4, 256, 0),
+        (8, 256, 0),
+        (2, 256, RUNS),
+        (4, 256, RUNS),
+        (8, 256, RUNS),
+        (2, 16, RUNS),
+        (4, 16, RUNS),
+        (8, 16, RUNS),
+    ] {
+        let pool = deploy(DB, COUNTS).await;
+        // A routine's row holds its connection for 200 ms.
+        pool.rows(
+            "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.\"n\" = 0 THEN PERFORM pg_sleep(0.2); END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER slow BEFORE INSERT ON \"counters\" \
+             FOR EACH ROW EXECUTE FUNCTION slow()",
+        )
+        .await
+        .unwrap();
+        let (rt, _, sup) = runner_on(DB, size, claim_rows).await;
+        let rt = Arc::new(rt);
+        enqueue_counts(&pool, runs).await;
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let emptied = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                while column(&pool, "SELECT count(*) FROM \"$triggerruns\"").await != ["0"] {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                started.elapsed()
+            }
+        });
+        // 1 write every 50 ms for 10 s, each on its own as requests are.
+        // Beside each, 1 statement charged to no tenant's share: what
+        // another tenant's work on the same pool meets.
+        let mut writes = tokio::task::JoinSet::new();
+        let mut others = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            let shared = rt.pool.clone();
+            others.spawn(async move {
+                let sent = std::time::Instant::now();
+                let ok = shared.rows("SELECT 1").await.is_ok();
+                (sent.elapsed(), ok)
+            });
+            let rt = rt.clone();
+            writes.spawn(async move {
+                let sent = std::time::Instant::now();
+                let bound = match rt.spaces.resolve(SPACE).await {
+                    Ok(bound) => bound,
+                    Err(e) => return (sent.elapsed(), Some(e.to_string())),
+                };
+                let f = bound.view.fixture.clone();
+                let wrote = bound
+                    .view
+                    .exec
+                    .write_chained(
+                        f,
+                        bound.log.clone(),
+                        "addCounter($n: 1, $d: 1)".into(),
+                        "mem_1".into(),
+                        None,
+                    )
+                    .await;
+                (sent.elapsed(), wrote.err().map(|e| e.to_string()))
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut took = Vec::new();
+        let mut refused = std::collections::BTreeMap::<String, usize>::new();
+        while let Some(done) = writes.join_next().await {
+            let (elapsed, wrote) = done.unwrap();
+            match wrote {
+                None => took.push(elapsed),
+                Some(why) => {
+                    let word = why.split(':').next().unwrap_or_default().to_string();
+                    *refused.entry(word).or_default() += 1
+                }
+            }
+        }
+        took.sort();
+        let mut beside: Vec<_> = others.join_all().await;
+        let beside_refused = beside.iter().filter(|(_, ok)| !ok).count();
+        beside.retain(|(_, ok)| *ok);
+        beside.sort();
+        let at = |q: usize| took.get(took.len() * q / 100).copied().unwrap_or_default();
+        let done = tokio::time::timeout(Duration::from_secs(150), emptied).await;
+        println!(
+            "MEASURED pool {size} claim_rows {claim_rows} runs {runs}: writes p50 {:?} p95 {:?} \
+             max {:?}, of 200 refused {refused:?}; outside the tenant p50 {:?} p95 {:?}, {beside_refused} \
+             refused; runs done in {:?}, {} spared",
+            at(50),
+            at(95),
+            took.last().copied().unwrap_or_default(),
+            beside.get(beside.len() / 2).map(|b| b.0),
+            beside.get(beside.len() * 95 / 100).map(|b| b.0),
+            done.as_ref().map(|d| *d.as_ref().unwrap()),
+            spared(&rt),
+        );
+        assert!(done.is_ok(), "census: {}", sup.health());
+        assert_eq!(
+            column(&pool, "SELECT count(*) FROM \"$deadletters\"").await,
+            ["0"]
+        );
+        stop(Arc::new(sup)).await;
+    }
+    for size in [2, 4, 8] {
+        let pool = deploy(DB, COUNTS).await;
+        enqueue_counts(&pool, 2000).await;
+        let started = std::time::Instant::now();
+        let (rt, _, sup) = runner_on(DB, size, 256).await;
+        let done = wait_until(Duration::from_secs(120), || async {
+            column(&pool, "SELECT count(*) FROM \"$triggerruns\"").await == ["0"]
+        })
+        .await;
+        println!(
+            "MEASURED pool {size}: 2000 short routine runs in {:?}, {} spared",
+            started.elapsed(),
+            spared(&rt)
+        );
+        assert!(done, "census: {}", sup.health());
+        stop(Arc::new(sup)).await;
+    }
+}

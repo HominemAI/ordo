@@ -2,7 +2,7 @@
 
 Date: 2026-12-26. Read against `bleeding` at d6daf8d7 and `origin/stream-c-function-triggers` at 0343e9a8.
 Nothing was built or run when it was written. No repo file and no board entry was changed.
-**Status, 2026-12-26: pull request 1 is built (section 12): `ordo_pool::lease`, `triggers.rs` and `crates/ordo-host/src/trigger_runs.rs` on it. Pull requests 2 to 8 are not.**
+**Status, 2026-12-26: pull request 1 is built (section 12): `ordo_pool::lease`, `triggers.rs` and `crates/ordo-host/src/trigger_runs.rs` on it. So is pull request 2, the parallel runner; "As built" in section 5 says where it differs from the text. Pull request 6 is dropped (owner, 2026-12-26: "These things should not be serial... they should be in parallel"), and Ordo promises no order between runs. 3 to 5, 7 and 8 are not built.**
 This file stands alone. A builder does not need the 2 designs it compares.
 
 ## 1. The decision in 10 lines
@@ -203,6 +203,20 @@ Pull request 1 keeps the serial loop, and claims 1 run at a time: a claim counts
 ### 5.9 Enqueue
 
 The 2 inserts into `$triggerruns` (`triggers.rs:413-423`, `:929-943`) write `next_attempt` as database now, not the replica's `now`. A replica whose clock is ahead no longer delays its own runs.
+
+### 5.10 As built in pull request 2
+
+These replace what 5.3, 5.6, 5.7 and section 9 say.
+
+- **A claim counts no attempt.** Counting at the claim cannot be right for a chunk: a run that stops its replica would cost each run waiting beside it an attempt. The claim raises `attempts` and `spared` together, so `attempts` is still the fence and the count (`attempts - spared`) stands still.
+- **An attempt is counted when a run begins.** A fenced update lowers `spared` by 1 and is durable before the body executes. For a routine that is after its write has a connection. It is 1 small write a run, sent for all the runs that begin together.
+- A spared or released run sets `spared` back, whether or not it had begun. A failure always counts.
+- Runs that had really begun beside one that stops the replica do lose that attempt. The database cannot tell which of them did it.
+- **The rule against hoarding uses that mark, not the age of the claim.** Not every wait before a run begins is bounded by the acquire budget: reaching a tenant can wait on its keys (10 s), a dial and several checkouts. So `waiting` is the claims that have not begun, and one older than twice the budget no longer counts, so 1 slow tenant cannot stop the claims of the rest.
+- **A tenant at its share is told apart from a full pool** (`PoolError::SpaceSaturated`). The first skips the tenant. The second pauses the claims, unless the pool is the tenant's own.
+- **A routine's write is tried again when it loses a race** (`40001`), as a request's is. It was tried once, which the serial runner hid.
+- The queue pool waits for a connection for a sixth of the lease, not 2 s, so runs that all end together are not refused their settles.
+- There is no gate and no reserve for requests (section 9, pull request 6). Measured cost, 300 runs of 200 ms and 20 writes a second in 1 tenant: the writes took 3.0 to 4.6 s at the median and 23 to 52 of 100 were refused as busy, on pools of 2, 4 and 8 alike. The runs took 64 s on each: writes that overlap in 1 tenant lose a serialization race and are tried again, so they go about 1 at a time. The pool is not what limits them. Work outside the tenant was not slowed from 4 connections up.
 
 ## 6. Table changes and the upgrade path
 
@@ -433,11 +447,11 @@ Sizes are in agent sessions (AGENTS.md "Sizing work"). A CI round is about 12 mi
 | # | What | Size | Paces it |
 |---|---|---|---|
 | 1 | **Closes the defect.** `ordo_pool::lease` (claim, renew, finish, retry, take, adopt, `Leases`), the columns and 2 indexes on `$triggerruns`, enqueue on the database clock. `triggers.rs` onto it. The runner stays serial and claims 1 run at a time, but: claims are leases, a renew worker runs, each settle is fenced, autocommit and retried on its own, a lost claim drops the run, the claim past the last attempt dead-letters, `on_shutdown` releases. The adoption worker. `ORDO_TRIGGERS_LEASE_SECS`, `ORDO_TRIGGERS_ADOPT_GRACE_SECS`. Tests 1 to 6, 8 to 15. The "Reported fixes" task | L: 2 sessions, a review between | 2 to 3 CI rounds. The kill tests wait on real leases of a few seconds |
-| 2 | The parallel runner: the dispatcher, a task per run, the rule against hoarding, `Busy` and `spared` for the pool's refusal, the skip list, the queue pool, the remaining `ORDO_TRIGGERS_*` settings, the shutdown grace. Tests 7, 16 to 22. Fix the stale `ORDO_PG_SPACE_RESERVE` default in the docs | L | A review. A measured run at a few thousand runs a second against the conformance cluster |
+| 2 | **Built.** The parallel runner: the dispatcher, a task per run, the rule against hoarding, `Busy` and `spared` for the pool's refusal, the skip list, the queue pool, the remaining `ORDO_TRIGGERS_*` settings, the shutdown grace. Tests 7, 16 to 22. Fix the stale `ORDO_PG_SPACE_RESERVE` default in the docs | L | A review. A measured run at a few thousand runs a second against the conformance cluster |
 | 3 | The function path keeps its class: `run_triggered` answers `Fail`, `FnError::Busy` keeps its scope, `ORDO_FN_PER_TENANT`, `ORDO_FN_PER_REPLICA`. Needs the function triggers branch merged | S | that merge; owner decision 2 for the defaults |
 | 4 | Attestation deliveries onto the lease. `ORDO_ATTEST_LEASE_SECS`, `ORDO_ATTEST_CLAIM_ROWS` | S to M | 1 CI round |
 | 5 | Mail onto the lease: `claimed_by`, the database clock, 1 row at a time as now, no renewal. Delete `claim_jobs` and `finish_job` | M | 1 to 2 CI rounds. The `outbox-claimed-not-sent` suite stays green |
-| 6 | `Pool::background()`, the gate, `ORDO_PG_BACKGROUND_RESERVE`. Runs use it | M | owner decision 1 for the default. Can land before 2 if he answers early |
+| 6 | **Dropped by the owner, 2026-12-26.** `Pool::background()`, the gate, `ORDO_PG_BACKGROUND_RESERVE`. Runs use it | M | owner decision 1 for the default. Can land before 2 if he answers early |
 | 7 | The process kill test | S | may take 2 tries to make steady on CI |
 | 8 | 1 release later: remove adoption, the `old_claims` index and the writes of `claimed` | S | a release in between |
 

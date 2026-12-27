@@ -261,6 +261,11 @@
     ],
     "crates/ordo-host/src/pause.rs": "all",
     "crates/ordo-host/src/peer_door.rs": "all",
+    "crates/ordo-host/src/grant_key_ops.rs": [
+      "grant_keys",
+      "presence",
+      "runtime"
+    ],
     "crates/ordo-host/src/peer_ops.rs": "all",
     "crates/ordo-host/src/signin_ops/people_ops.rs": "all",
     "crates/ordo-host/src/evolution_ops/pin_stream.rs": "all",

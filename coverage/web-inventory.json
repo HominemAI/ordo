@@ -321,6 +321,7 @@
     "crates/ordo-host/src/fleet.rs",
     "crates/ordo-host/src/fn_runs.rs",
     "crates/ordo-host/src/functions.rs",
+    "crates/ordo-host/src/grant_key_ops.rs",
     "crates/ordo-host/src/grants.rs",
     "crates/ordo-host/src/lib.rs",
     "crates/ordo-host/src/link_password.rs",
@@ -447,6 +448,7 @@
     "crates/ordo-identity/src/directory.rs",
     "crates/ordo-identity/src/federation.rs",
     "crates/ordo-identity/src/grants.rs",
+    "crates/ordo-identity/src/hashed_secret.rs",
     "crates/ordo-identity/src/jose.rs",
     "crates/ordo-identity/src/lib.rs",
     "crates/ordo-identity/src/oauth2.rs",
@@ -476,6 +478,7 @@
     "crates/ordo-metrics/src/metrics.rs",
     "crates/ordo-metrics/src/node_status.rs",
     "crates/ordo-metrics/src/observed_cost.rs",
+    "crates/ordo-peer/src/grant_keys.rs",
     "crates/ordo-peer/src/grantee_grants.rs",
     "crates/ordo-peer/src/lib.rs",
     "crates/ordo-peer/src/peer_client.rs",
@@ -3914,6 +3917,27 @@
       "expression": "std.deployment.observedCost",
       "symbol": "OBSERVED_COST",
       "id": "crates/ordo-metrics/src/observed_cost.rs:operation-candidate:std.deployment.observedCost"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/grant_keys.rs",
+      "expression": "std.deployment.issueKey",
+      "symbol": "ISSUE",
+      "id": "crates/ordo-peer/src/grant_keys.rs:operation-candidate:std.deployment.issueKey"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/grant_keys.rs",
+      "expression": "std.deployment.keys",
+      "symbol": "KEYS",
+      "id": "crates/ordo-peer/src/grant_keys.rs:operation-candidate:std.deployment.keys"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-peer/src/grant_keys.rs",
+      "expression": "std.deployment.revokeKey",
+      "symbol": "REVOKE",
+      "id": "crates/ordo-peer/src/grant_keys.rs:operation-candidate:std.deployment.revokeKey"
     },
     {
       "kind": "operation-candidate",

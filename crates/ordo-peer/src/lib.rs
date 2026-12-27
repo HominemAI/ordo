@@ -6,6 +6,7 @@
 //! peer ops stay in `ordo-host`, which re-exports each module here at its
 //! old path (`docs/plan-host-split.md`, "Federation").
 
+pub mod grant_keys;
 pub mod grantee_grants;
 pub mod peer_client;
 pub mod peer_key;

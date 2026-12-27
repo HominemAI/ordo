@@ -811,6 +811,75 @@ async fn a_grantee_calls_as_itself_only_under_a_grant_marked_as_itself() {
     );
 }
 
+/// A caller at this door needs a registered key and a grant tied to its
+/// name, and no Ordo deployment behind it. `nightly-report` is a program
+/// that runs none: its key comes from no master key, and it signs its own
+/// client assertion. Its registration by route is
+/// `ordo-identity-service/tests/federation_exchange.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_is_no_ordo_deployment_calls_a_granted_op_as_itself_and_no_other() {
+    const PROGRAM: &str = "nightly-report";
+    let ids = Ids::start("outside_program").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 71).await;
+    let key = SigningKey::from_bytes(&[77; 32]);
+    ids.svc
+        .register_deployment(
+            HOST,
+            &Registration {
+                handle: PROGRAM.into(),
+                client_origins: vec!["https://nightly-report.invalid".into()],
+                return_urls: vec![],
+                sign_up: SignUp::Invite,
+                grantee_key: Some(peer_token::public_text(&key.verifying_key())),
+            },
+        )
+        .await
+        .expect("registered");
+    // The granter's owner ties `grant billing as itself` to the program.
+    let granter = Granter::start_with(
+        "outside_program",
+        &ids,
+        &ada,
+        Provisioning::AutoOnboard,
+        &[("ORDO_GRANTEE_BILLING_CLIENT", PROGRAM)],
+    )
+    .await;
+
+    let signed = peer_token::client_assertion(
+        PROGRAM,
+        &format!("{}/oidc/token", ids.issuer),
+        &key,
+        NOW,
+        NOW + 60,
+        "nightly-1",
+    );
+    let (s, v) = ids
+        .token(&[
+            ("grant_type", GRANT_CLIENT_CREDENTIALS),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &signed),
+            ("audience", "notes"),
+        ])
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let t = v["access_token"].as_str().unwrap().to_string();
+
+    // The op its grant names.
+    let got = granter.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    // One it does not.
+    let why = refused(&granter.call(&t, "addEntry").await);
+    assert!(
+        why.contains("grantee `nightly-report`, op `addEntry`"),
+        "{why}"
+    );
+    // A tenant's space: it names no calling space, so none let it in.
+    assert!(matches!(
+        granter.door.check(&t, "elsewhere", "std.journal.list"),
+        ordo_api::AccessDecision::Deny
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_for_another_deployment_an_expired_one_a_loop_and_a_forgery_are_refused() {
     let (ids, granter, cookie, _ada) = stage("refusals").await;

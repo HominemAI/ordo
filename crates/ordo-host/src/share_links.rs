@@ -139,7 +139,6 @@ use ordo_identity::grants::register_share;
 use ordo_identity::principal::{GrantId, PrincipalId, SpaceId, Timestamp};
 use ordo_identity::{AccessEngine, Argon2idHasher, PasswordHasher};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::auth::store_failure::IntoFault;
 use crate::link_password::{self as pw, Deployment as PwDeployment, Effective, Field, Layer};
@@ -313,10 +312,7 @@ pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
 
 /// The hash a secret is stored under.
 pub fn hash_of(secret: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(b"ordo.sharelink.v1\0");
-    h.update(secret.as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    ordo_identity::hashed_secret::hash_of("ordo.sharelink.v1", secret)
 }
 
 fn well_formed_secret(secret: &str) -> bool {
@@ -326,11 +322,7 @@ fn well_formed_secret(secret: &str) -> bool {
 }
 
 fn mint_secret() -> String {
-    format!(
-        "{SECRET_PREFIX}{}{}",
-        random_principal_suffix(),
-        random_principal_suffix()
-    )
+    format!("{SECRET_PREFIX}{}", ordo_identity::hashed_secret::mint())
 }
 
 /// The specs of this module's ops.

@@ -11,6 +11,7 @@
 //! | Creating a tenant | off | off | on |
 //! | Deleting or reaping a tenant | off | on | on |
 //! | Console keys | on | on | on |
+//! | API keys | off | on | on |
 //! | Export and import | off | on | on |
 //! | Membership and admission | off | off | on |
 //! | Recovery and contests | on | on | on |
@@ -104,6 +105,7 @@ pub enum Situation {
     CreatingTenant,
     DeletingTenant,
     ConsoleKeys,
+    ApiKeys,
     ExportImport,
     Membership,
     Recovery,
@@ -118,11 +120,12 @@ pub enum Situation {
 
 impl Situation {
     /// Every situation, in the table's order.
-    pub const ALL: [Situation; 14] = [
+    pub const ALL: [Situation; 15] = [
         Situation::Deploying,
         Situation::CreatingTenant,
         Situation::DeletingTenant,
         Situation::ConsoleKeys,
+        Situation::ApiKeys,
         Situation::ExportImport,
         Situation::Membership,
         Situation::Recovery,
@@ -143,6 +146,7 @@ impl Situation {
             Situation::CreatingTenant => "creating-tenant",
             Situation::DeletingTenant => "deleting-tenant",
             Situation::ConsoleKeys => "console-keys",
+            Situation::ApiKeys => "api-keys",
             Situation::ExportImport => "export-import",
             Situation::Membership => "membership",
             Situation::Recovery => "recovery",
@@ -189,6 +193,7 @@ impl Situation {
             Situation::CreatingTenant => "creating a tenant",
             Situation::DeletingTenant => "deleting or reaping a tenant",
             Situation::ConsoleKeys => "console keys",
+            Situation::ApiKeys => "API keys",
             Situation::ExportImport => "export and import",
             Situation::Membership => "membership and admission",
             Situation::Recovery => "recovery and contests",
@@ -211,8 +216,8 @@ pub fn asks(level: SecurityLevel, situation: Situation) -> bool {
         ConsoleKeys | Recovery | ConsoleInTenant | IdentityAccountPage => true,
         PlatformReads => false,
         Deploying | CreatingTenant | Membership => level == High,
-        DeletingTenant | ExportImport | TenantStorage | ApprovingDelegation | AccountSecurity
-        | ContactEmail => level >= Standard,
+        DeletingTenant | ApiKeys | ExportImport | TenantStorage | ApprovingDelegation
+        | AccountSecurity | ContactEmail => level >= Standard,
     }
 }
 
@@ -226,6 +231,11 @@ pub fn situation_of(op: &str) -> Option<Situation> {
         // Breaking glass on the rehearsal gate always asks the deployment
         // owner to reauth, at every level (owner, 2026-11-25).
         ("std.deployment", "breakGlassRehearsal") => ConsoleKeys,
+        // A key gives standing access to the deployment as itself. Asked by
+        // default, and `ORDO_STEP_UP_EXEMPT_OPS` takes it off (owner,
+        // 2026-12-27). `rotateKey` is placed before it is built (increment
+        // K5), so it never falls to the row below.
+        ("std.deployment", "issueKey" | "rotateKey" | "revokeKey") => ApiKeys,
         // Every other act on the deployment is deploying, versions or the
         // deployment's settings, the ruling's first row. Moving a tenant's
         // version (`pin`) asks no touch at any level
@@ -369,6 +379,7 @@ mod tests {
         assert_eq!(row(CreatingTenant), [false, false, true]);
         assert_eq!(row(DeletingTenant), [false, true, true]);
         assert_eq!(row(ConsoleKeys), [true, true, true]);
+        assert_eq!(row(ApiKeys), [false, true, true]);
         assert_eq!(row(ExportImport), [false, true, true]);
         assert_eq!(row(Membership), [false, false, true]);
         assert_eq!(row(Recovery), [true, true, true]);

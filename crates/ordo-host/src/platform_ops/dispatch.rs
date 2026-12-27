@@ -418,6 +418,13 @@ impl PlatformOps {
                 let principal = person(&self.engine(), space, caller).0;
                 ops.execute(name, space, bound, &principal).await
             }
+            name if crate::grant_keys::OPS.contains(&name) => {
+                let ops = wired(&self.grant_keys, "the API key ops", "for them")?;
+                // The row and the record name the principal, as console
+                // keys do.
+                let principal = person(&self.engine(), space, caller).0;
+                ops.execute(name, space, bound, &principal).await
+            }
             name if crate::secrets::OPS.contains(&name) => {
                 let ops = wired(&self.secrets, "the secret ops", "for them")?;
                 // `$caller` is the member id in this space; the record

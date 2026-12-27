@@ -153,6 +153,9 @@ pub struct PlatformOps {
     /// assembly with no sign-in, which the three ops refuse naming the
     /// setting.
     pub console_keys: Option<Arc<crate::console_keys::ConsoleKeyOps>>,
+    /// API keys under a grant ([`crate::grant_keys`]). `None` is an
+    /// assembly that registered the ops and wired nothing, which they refuse.
+    pub grant_keys: Option<Arc<crate::grant_keys::GrantKeyOps>>,
     /// The app secrets ([`crate::secrets`]). `None` is an assembly that
     /// registered the ops and wired nothing, which they refuse.
     pub secrets: Option<Arc<crate::secrets::SecretOps>>,
@@ -265,6 +268,7 @@ impl PlatformOps {
             profiles: None,
             observed_cost: None,
             console_keys: None,
+            grant_keys: None,
             secrets: None,
             fn_runs: None,
             tenant_list: None,
@@ -448,6 +452,11 @@ impl PlatformOps {
         ops: Arc<crate::console_keys::ConsoleKeyOps>,
     ) -> PlatformOps {
         self.console_keys = Some(ops);
+        self
+    }
+
+    pub fn with_grant_keys(mut self, ops: Arc<crate::grant_keys::GrantKeyOps>) -> PlatformOps {
+        self.grant_keys = Some(ops);
         self
     }
 

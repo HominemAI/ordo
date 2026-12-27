@@ -38,6 +38,7 @@ pub mod deployment_token;
 pub mod directory;
 pub mod federation;
 pub mod grants;
+pub mod hashed_secret;
 pub mod jose;
 pub mod oauth2;
 pub mod oidc;

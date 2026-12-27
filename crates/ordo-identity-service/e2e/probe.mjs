@@ -1,5 +1,5 @@
 // Temporary: what Firefox's own software passkey can do (removed before merge).
-import { cpSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,6 +9,8 @@ const server = createServer((q, r) => { r.writeHead(200, { 'content-type': 'text
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const url = `http://localhost:${server.address().port}/`;
 const prefs = { 'security.webauth.webauthn_enable_softtoken': true, 'security.webauth.webauthn_enable_usbtoken': false };
+
+const log = join(mkdtempSync(join(tmpdir(), 'ff-log-')), 'cfg.log');
 
 function withAuthenticator() {
   const from = dirname(firefox.executablePath());
@@ -22,23 +24,47 @@ function withAuthenticator() {
     '',
   ].join('\n'));
   writeFileSync(join(gre, 'mozilla.cfg'), `// first line is skipped
-Services.obs.addObserver(function add() {
-  Services.obs.removeObserver(add, 'profile-after-change');
-  try {
-    Cc['@mozilla.org/webauthn/service;1'].getService(Ci.nsIWebAuthnService)
-      .addVirtualAuthenticator('ctap2_1', 'internal', true, true, true, true);
-    dump('passkey-authenticator: added\\n');
-  } catch (e) {
-    dump('passkey-authenticator: ' + e + '\\n');
+(function () {
+  let added = false;
+  function note(text) {
+    try {
+      const file = Components.classes['@mozilla.org/file/local;1'].createInstance(Components.interfaces.nsIFile);
+      file.initWithPath(${JSON.stringify(log)});
+      const out = Components.classes['@mozilla.org/network/file-output-stream;1'].createInstance(Components.interfaces.nsIFileOutputStream);
+      out.init(file, 0x02 | 0x08 | 0x10, 0o600, 0);
+      out.write(text + '\\n', text.length + 1);
+      out.close();
+    } catch (e) {}
   }
-}, 'profile-after-change');
+  function add(when) {
+    if (added) return;
+    try {
+      const id = Components.classes['@mozilla.org/webauthn/service;1']
+        .getService(Components.interfaces.nsIWebAuthnService)
+        .addVirtualAuthenticator('ctap2_1', 'internal', true, true, true, true);
+      added = true;
+      note(when + ': added ' + id);
+    } catch (e) {
+      note(when + ': ' + e);
+    }
+  }
+  note('cfg read');
+  try {
+    const observers = Components.classes['@mozilla.org/observer-service;1'].getService(Components.interfaces.nsIObserverService);
+    for (const topic of ['profile-after-change', 'final-ui-startup', 'browser-delayed-startup-finished', 'http-on-modify-request']) {
+      observers.addObserver({ observe: () => add(topic) }, topic);
+    }
+  } catch (e) {
+    note('observers: ' + e);
+  }
+})();
 `);
   return join(to, 'firefox');
 }
 
 async function probe(label, executablePath) {
   console.log(`== ${label}`);
-  const browser = await firefox.launch({ firefoxUserPrefs: prefs, executablePath, logger: { isEnabled: () => true, log: (_n, _s, m) => { if (/passkey-authenticator|mozilla\.cfg|autoconfig/i.test(String(m))) console.log(String(m)); } } });
+  const browser = await firefox.launch({ firefoxUserPrefs: prefs, executablePath });
   console.log('version', browser.version());
   const open = async () => {
     const page = await (await browser.newContext()).newPage();
@@ -48,6 +74,7 @@ async function probe(label, executablePath) {
   const ceremony = (page, args) => page.evaluate(async ({ kind, name, exclude }) => {
     const b = () => crypto.getRandomValues(new Uint8Array(32));
     const native = String(navigator.credentials[kind]).includes('[native code]');
+    const before = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
     try {
       const uvpaa = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
       if (kind === 'create') {
@@ -63,7 +90,7 @@ async function probe(label, executablePath) {
       const g = await navigator.credentials.get({ publicKey: { challenge: b(), rpId: 'localhost', userVerification: 'required', timeout: 8000 } });
       const d = new DataView(g.response.authenticatorData);
       return { native, uvpaa, ok: true, flags: d.getUint8(32), counter: d.getUint32(33), user: new TextDecoder().decode(g.response.userHandle) };
-    } catch (e) { return { native, error: `${e.name}: ${e.message}` }; }
+    } catch (e) { return { native, uvpaa: before, error: `${e.name}: ${e.message}` }; }
   }, args);
   const a = await open();
   const made = await ceremony(a, { kind: 'create', name: 'ann' });
@@ -78,6 +105,7 @@ async function probe(label, executablePath) {
     console.log('get with 2 passkeys', JSON.stringify(await ceremony(b, { kind: 'get' })));
   }
   await browser.close();
+  console.log('cfg log:', existsSync(log) ? readFileSync(log, 'utf8') : 'none');
 }
 
 await probe('prefs only', undefined);

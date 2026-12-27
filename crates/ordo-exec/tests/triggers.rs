@@ -576,3 +576,126 @@ async fn the_clock_fires_once_per_schedule_at_its_own_cadence() {
         assert!(r.context(at).ids.is_empty());
     }
 }
+
+async fn append(pool: &Pool, row: &str) {
+    let g = group(
+        "tasks",
+        &[(row, CommandKind::Create)],
+        Actor::Source("hub".into()),
+        &format!("cg_{row}"),
+    );
+    let tx = pool.begin().await.unwrap();
+    tx.append_group(&g).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A listener does not pass an entry it cannot read: what is before it is
+/// delivered, the cursor waits at it, and nothing after it is delivered out
+/// of order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_stops_at_an_entry_a_newer_ordo_wrote() {
+    let pool = pool("ordo_trig_newer").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for row in ["task_0", "task_1", "task_2"] {
+        append(&pool, row).await;
+    }
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        "sp_trig",
+        2,
+    ))
+    .await
+    .unwrap();
+    append(&pool, "task_3").await;
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 0, 0)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let e = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+            .await
+            .expect_err("the drain reports the entry");
+        assert!(matches!(e, ordo_exec::PoolError::NewerForm(_)), "{e}");
+        assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 2);
+    }
+    let b = batches(&pool).await;
+    assert_eq!(b.len(), 1);
+    assert!(b[0].1.contains("task_0") && b[0].1.contains("task_1"));
+    assert!(!b[0].1.contains("task_3"), "{b:?}");
+
+    // The same log under an Ordo that reads the entry: it goes on from
+    // there, and nothing was lost.
+    pool.rows(
+        "UPDATE \"$commandlog\" SET \"body\" = substring(\"body\" FOR length(\"body\") - 1) \
+         WHERE \"idx\" = 2",
+    )
+    .await
+    .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 600)
+        .await
+        .expect("readable now");
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 4);
+    let b = batches(&pool).await;
+    assert!(
+        b[0].1.contains("task_2") && b[0].1.contains("task_3"),
+        "{b:?}"
+    );
+}
+
+/// A cursor is a chain index. Once a prune removed a prefix, reading by row
+/// count skipped as many live entries as the prune had removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_after_a_prune_skips_nothing() {
+    let pool = pool("ordo_trig_pruned").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for row in ["task_0", "task_1", "task_2", "task_3"] {
+        append(&pool, row).await;
+    }
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 2, 0)
+        .await
+        .unwrap();
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 2")
+        .await
+        .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+        .await
+        .unwrap();
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 4);
+    let b = batches(&pool).await;
+    assert!(
+        b[0].1.contains("task_2") && b[0].1.contains("task_3"),
+        "{b:?}"
+    );
+}
+
+/// A cursor from before 2026-12-26 that counted rows, below a pruned prefix.
+/// It had delivered 1 of the 3 stored entries, and only the other 2 are
+/// owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_that_counted_rows_is_read_as_one() {
+    let pool = pool("ordo_trig_row_cursor").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for n in 0..7 {
+        append(&pool, &format!("task_{n}")).await;
+    }
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 4")
+        .await
+        .unwrap();
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 1, 0)
+        .await
+        .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+        .await
+        .unwrap();
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 7);
+    let b = batches(&pool).await;
+    assert!(!b[0].1.contains("task_4"), "{b:?}");
+}

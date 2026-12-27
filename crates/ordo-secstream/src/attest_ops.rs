@@ -557,11 +557,13 @@ pub async fn build_proof(
         .await
         .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
 
+    // Rows, not decoded groups: a proof carries links, so an entry a newer
+    // Ordo wrote is proved like any other.
     let entries = store
-        .try_entries(space, from as usize, (to - from + 1) as usize)
+        .try_rows(space, from, (to - from + 1) as usize)
         .await
         .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
-    if entries.is_empty() {
+    if entries.first().is_none_or(|(idx, _)| *idx != from) {
         return Err(ExecError::new(
             ErrorCode::ProofUnavailable,
             format!(
@@ -587,14 +589,15 @@ pub async fn build_proof(
     // is a *claim* the platform makes and which the checkpoints below are
     // what turn into evidence. Stated in the document rather than implied, so
     // a verifier reading a mid-chain proof knows what it is trusting.
-    let anchor = entries[0].prev;
+    let rows: Vec<ordo_commandlog::StoredRow> = entries.into_iter().map(|(_, row)| row).collect();
+    let anchor = rows[0].prev;
 
     // The platform verifies its own segment before publishing it. This proves
     // nothing to a third party — that is the whole point of the exercise —
     // but it stops the deployment handing out a proof over a chain that does
     // not recompute locally, which would be a proof of the wrong thing
     // arriving with a confident schema on it.
-    if let Err(t) = ordo_commandlog::verify_chain_from(space, &entries, anchor, from as usize) {
+    if let Err(t) = ordo_commandlog::verify_stored_from(space, &rows, anchor, from as usize) {
         return Err(ExecError::new(
             ErrorCode::ProofUnavailable,
             format!(
@@ -605,7 +608,7 @@ pub async fn build_proof(
         ));
     }
 
-    let links: Vec<serde_json::Value> = entries
+    let links: Vec<serde_json::Value> = rows
         .iter()
         .enumerate()
         .map(|(i, e)| {
@@ -664,7 +667,7 @@ pub async fn build_proof(
         // zero bytes, which the verifier checks rather than takes on trust.
         "anchor": anchor.to_string(),
         "genesis": anchor == ChainHash::GENESIS,
-        "head": entries[entries.len() - 1].hash.to_string(),
+        "head": rows[rows.len() - 1].hash.to_string(),
         "links": links,
         "anchors": anchors,
     }))

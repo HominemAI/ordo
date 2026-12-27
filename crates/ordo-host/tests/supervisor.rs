@@ -1634,3 +1634,82 @@ async fn failures_with_working_passes_between_them_never_quarantine_a_worker() {
     assert!(failed(&health) >= 15, "{health}");
     assert_eq!(health["test.stumbles"]["quarantined"], false, "{health}");
 }
+
+/// The prune worker says when an entry a newer Ordo wrote holds the log. It
+/// answered `NothingToPrune` and dropped the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_held_by_a_newer_entry_shows_on_the_prune_worker() {
+    const DB: &str = "ordo_sup_prune_newer";
+    let pool = deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    ordo_exec::prune::ensure_tables(&pool)
+        .await
+        .expect("tables");
+    ordo_exec::cadence::ensure_tables(&pool)
+        .await
+        .expect("tables");
+    pool.rows("DELETE FROM \"$commandlog\"").await.unwrap();
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    use ordo_commandlog as log;
+    for n in 0..2 {
+        store
+            .try_append(&log::CommandGroup {
+                correlation: log::CorrelationId(format!("cg_{n}")),
+                actor: log::Actor::User("usr_1".into()),
+                commands: vec![log::Command {
+                    id: log::CommandId(format!("cmd_{n}")),
+                    space: log::SpaceId(SPACE.into()),
+                    entity: "orders".into(),
+                    row_id: format!("order_{n}"),
+                    kind: log::CommandKind::Create,
+                    before: None,
+                    after: Some(log::Image::new()),
+                    at: log::Timestamp(5),
+                }],
+                owner_administration: false,
+                restored_unverified: false,
+                restore: None,
+                backfill: None,
+            })
+            .await
+            .expect("append");
+    }
+    pool.rows(&ordo_conformance::newer_entry_sql("$commandlog", SPACE, 1))
+        .await
+        .unwrap();
+    let tx = pool.begin().await.unwrap();
+    tx.schedule("commandlog.prune", 0).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let verifier = log::Ed25519Signer::from_seed("prune-test-key", &[5u8; 32]).verifier();
+    let sup = Supervisor::start(
+        pool.clone(),
+        rt.deployment.current().fixture.keys.clone(),
+        rt.deployment.clone(),
+        rt.metrics.clone(),
+        ordo_crypto::SpaceId(SPACE.into()),
+        pg_cfg(DB),
+        Plan {
+            workers: vec![Arc::new(ordo_host::workers::CommandlogPrune {
+                verifier,
+                policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+                period: Duration::from_secs(1),
+            })],
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while sup.health()["commandlog.prune"]["runs"] == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let health = sup.health();
+    assert_eq!(
+        health["commandlog.prune"]["waits_on_newer_entry"], 1,
+        "{health}"
+    );
+    assert_eq!(health["commandlog.prune"]["failures"], 0, "{health}");
+    sup.shutdown(Duration::from_secs(5)).await;
+}

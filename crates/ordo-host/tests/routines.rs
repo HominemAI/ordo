@@ -2062,3 +2062,113 @@ async fn a_slow_run_beside_steady_writes_is_not_put_back_without_end() {
     drop(rt);
     stop(Arc::new(sup)).await;
 }
+
+/// `space`'s stored entries before `idx`, removed as a prune removes them.
+async fn cut_before(pool: &Pool, idx: u64) {
+    pool.rows(&format!(
+        "DELETE FROM \"$commandlog\" WHERE \"space\" = '{SPACE}' AND \"idx\" < {idx}"
+    ))
+    .await
+    .expect("cut");
+}
+
+/// "The head" is an index. A routine first deployed after a prune was
+/// registered at the number of rows left, and replayed old changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_deployed_after_a_prune_replays_nothing() {
+    const DB: &str = "ordo_rt_routine_pruned";
+    let pool = deploy(DB, REVIEW_ON_CREATE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    for day in ["01", "02", "03", "04", "05"] {
+        call(
+            &rt,
+            &format!("placeOrder($placed: \"2026-01-{day}T00:00:00Z\")"),
+        )
+        .await;
+    }
+    let sp = ordo_commandlog::SpaceId(SPACE.into());
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let end = store.try_end(&sp).await.expect("the end");
+    // More rows stay than were cut, so a row count is still an index that
+    // is stored, and nothing marks it as a count.
+    cut_before(&pool, end - 3).await;
+
+    let version = rt.deployment.current().version.clone();
+    let listeners = rt.triggers.listeners.clone();
+    let t = ordo_host::routines::Tenants::new(rt.spaces.clone(), SPACE.into(), version.clone());
+    t.register(&pool, SPACE, &listeners, true, 0)
+        .await
+        .expect("registers");
+    assert_eq!(
+        ordo_exec::triggers::cursor(&pool, &sp, &listeners[0])
+            .await
+            .expect("cursor"),
+        end
+    );
+    let pass = t
+        .drain_pass(&rt.pool, &listeners, &version, 256, 100)
+        .await
+        .expect("drains");
+    assert_eq!(pass.units, 0, "old changes were delivered again");
+}
+
+/// A listener at an entry a newer Ordo wrote waits, the pass goes on, and
+/// the wait stays on the metrics and `/health/deep` for as long as it lasts,
+/// though an idle tenant is not visited again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_waiting_at_a_newer_entry_shows_in_health() {
+    const DB: &str = "ordo_rt_routine_newer";
+    let pool = deploy(DB, REVIEW_ON_CREATE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let version = rt.deployment.current().version.clone();
+    let listeners = rt.triggers.listeners.clone();
+    let t = ordo_host::routines::Tenants::new(rt.spaces.clone(), SPACE.into(), version.clone());
+    t.register(&pool, SPACE, &listeners, true, 0)
+        .await
+        .expect("registers");
+    call(&rt, "placeOrder($placed: \"2026-01-01T00:00:00Z\")").await;
+    call(&rt, "placeOrder($placed: \"2026-01-02T00:00:00Z\")").await;
+    let sp = ordo_commandlog::SpaceId(SPACE.into());
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let last = store.try_end(&sp).await.expect("the end") - 1;
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        SPACE,
+        last,
+    ))
+    .await
+    .expect("rewrites");
+
+    for now in [100, 101, 102] {
+        let pass = t
+            .drain_pass(&rt.pool, &listeners, &version, 256, now)
+            .await
+            .expect("one waiting listener does not fail the pass");
+        assert_eq!(pass.waiting.len(), 1, "at {now}: {pass:?}");
+        assert!(pass.waiting[0].contains("newer Ordo"), "{pass:?}");
+    }
+    assert_eq!(
+        ordo_exec::triggers::cursor(&pool, &sp, &listeners[0])
+            .await
+            .expect("cursor"),
+        last
+    );
+
+    let sup = rt.start_workers().await.expect("starts");
+    let shown = wait_until(Duration::from_secs(20), || async {
+        sup.health()["triggers.drain"]["waits_on_newer_entry"] == 1
+    })
+    .await;
+    assert!(shown, "{}", sup.health());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let health = sup.health();
+    assert_eq!(health["triggers.drain"]["waits_on_newer_entry"], 1);
+    assert_eq!(health["triggers.drain"]["failures"], 0, "{health}");
+    assert!(rt
+        .metrics
+        .render_prometheus()
+        .contains("ordo_newer_entry_waits{worker=\"triggers.drain\"} 1"));
+    stop(sup).await;
+}

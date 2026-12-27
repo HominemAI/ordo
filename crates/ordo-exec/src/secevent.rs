@@ -57,13 +57,16 @@
 //! `$commandlog` body inserted here fails to decode instead of verifying as
 //! something.
 
-use ordo_commandlog::{ChainHash, SpaceId, TamperAt, TamperKind, Timestamp};
+use ordo_commandlog::{ChainHash, SpaceId, StoredRow, TamperAt, TamperKind, Timestamp, Unread};
 use ordo_fault::StoreFault;
-use ordo_secevent::chain::{decode_entry, encode_entry, hash_entry, ChainedEntry};
+use ordo_secevent::chain::{
+    encode_entry, hash_entry, read_entry, verify_stored_stream_from, ChainedEntry, StoredEntry,
+};
 use ordo_secevent::store::{StreamCheckpoint, VERIFY_BATCH};
 use ordo_secevent::{Scope, SecurityStore, StreamEntry, StreamError};
 use sha2::{Digest, Sha256};
 
+use crate::commandlog::{bytea_of, chain_hash_of, stored_row};
 use crate::{sql_lit, Pool, PoolError, TxConn};
 
 pub use ordo_pool::platform_ddl::SECEVENT_DDL;
@@ -95,21 +98,6 @@ fn bytea_lit(bytes: &[u8]) -> String {
     }
     s.push_str("'::bytea");
     s
-}
-
-fn bytea_of(cell: Option<&String>) -> Option<Vec<u8>> {
-    let text = cell?.strip_prefix("\\x")?;
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
-fn chain_hash_of(cell: Option<&String>) -> Option<ChainHash> {
-    Some(ChainHash(<[u8; 32]>::try_from(bytea_of(cell)?).ok()?))
 }
 
 fn store_err(e: PoolError) -> StreamError {
@@ -373,12 +361,14 @@ impl PgSecurityStore {
             .and_then(|c| chain_hash_of(Some(c))))
     }
 
-    pub async fn try_entries(
+    /// At most `limit` stored rows in order, from the `from`-th still
+    /// stored, with nothing decoded.
+    pub async fn try_rows(
         &self,
         scope: &Scope,
         from: usize,
         limit: usize,
-    ) -> Result<Vec<ChainedEntry>, PoolError> {
+    ) -> Result<Vec<StoredRow>, PoolError> {
         let rows = self
             .pool
             .rows(&format!(
@@ -387,21 +377,33 @@ impl PgSecurityStore {
                 sql_lit(&scope.key().0)
             ))
             .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let prev = chain_hash_of(row.first().and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("stream row has no prev".into()))?;
-            let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("stream row has no hash".into()))?;
-            let body = bytea_of(row.get(2).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("stream row has no body".into()))?;
-            // A body that does not decode is corruption and is reported as
-            // such rather than skipped — including a command-chain body
-            // stored here, which fails on the domain tag.
-            let entry = decode_entry(&body).map_err(|e| PoolError::db(e.to_string()))?;
-            out.push(ChainedEntry { entry, prev, hash });
-        }
-        Ok(out)
+        rows.iter()
+            .map(|row| stored_row(row, 0).ok_or_else(broken_row))
+            .collect()
+    }
+
+    /// [`Self::try_rows`], decoded. Refused at the first entry this Ordo
+    /// cannot decode: corruption, or a newer Ordo's form, each with its own
+    /// error. A caller that goes on past such an entry reads
+    /// [`Self::try_rows`].
+    pub async fn try_entries(
+        &self,
+        scope: &Scope,
+        from: usize,
+        limit: usize,
+    ) -> Result<Vec<ChainedEntry>, PoolError> {
+        self.try_rows(scope, from, limit)
+            .await?
+            .into_iter()
+            .map(|row| match read_body(&row.body)? {
+                StoredEntry::Known(entry) => Ok(ChainedEntry {
+                    entry: *entry,
+                    prev: row.prev,
+                    hash: row.hash,
+                }),
+                StoredEntry::Opaque(o) => Err(PoolError::NewerForm(o.newer_form())),
+            })
+            .collect()
     }
 
     /// One page of a scope's entries that pass `filter`, each with its
@@ -411,14 +413,16 @@ impl PgSecurityStore {
     /// just before one, newest first. The filter runs in SQL on the
     /// denormalized columns, then again on each decoded body, so a doctored
     /// column can hide a row from a query but never put a row into an
-    /// answer it does not belong to.
+    /// answer it does not belong to. An entry this Ordo cannot decode has
+    /// only the columns' word for the filter, and is returned as
+    /// [`StoredEntry::Opaque`] for the caller to show as unread.
     pub async fn try_entries_where(
         &self,
         scope: &Scope,
         filter: &EntryFilter,
         page: Page,
         limit: usize,
-    ) -> Result<Vec<(usize, ChainedEntry)>, PoolError> {
+    ) -> Result<Vec<(usize, StoredEntry)>, PoolError> {
         let mut clauses = vec![format!("\"scope\" = {}", sql_lit(&scope.key().0))];
         if let Some(k) = &filter.kind {
             clauses.push(format!("\"kind\" = {}", sql_lit(k)));
@@ -447,7 +451,7 @@ impl PgSecurityStore {
         let rows = self
             .pool
             .rows(&format!(
-                "SELECT \"idx\", \"prev\", \"hash\", \"body\" FROM \"$secevents\" \
+                "SELECT \"idx\", \"body\" FROM \"$secevents\" \
                  WHERE {} ORDER BY \"idx\" {order} LIMIT {limit}",
                 clauses.join(" AND ")
             ))
@@ -459,15 +463,14 @@ impl PgSecurityStore {
                 .and_then(|c| c.as_deref())
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| PoolError::Db("stream row has no index".into()))?;
-            let prev = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("stream row has no prev".into()))?;
-            let hash = chain_hash_of(row.get(2).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("stream row has no hash".into()))?;
-            let body = bytea_of(row.get(3).and_then(|c| c.as_ref()))
-                .ok_or_else(|| PoolError::Db("stream row has no body".into()))?;
-            let entry = decode_entry(&body).map_err(|e| PoolError::db(e.to_string()))?;
-            if filter.admits(&entry) {
-                out.push((idx, ChainedEntry { entry, prev, hash }));
+            let body = bytea_of(row.get(1).and_then(|c| c.as_ref())).ok_or_else(broken_row)?;
+            let stored = read_body(&body)?;
+            let keep = match &stored {
+                StoredEntry::Known(entry) => filter.admits(entry),
+                StoredEntry::Opaque(_) => true,
+            };
+            if keep {
+                out.push((idx, stored));
             }
         }
         Ok(out)
@@ -663,9 +666,8 @@ impl PgSecurityStore {
             .map(|_| ())
     }
 
-    /// [`Self::try_verify_from`], returning the `(upto, head)` the walk
-    /// **arrived at** — one past the last verified position, and that
-    /// entry's hash. `None` for a stream with nothing stored.
+    /// [`Self::try_verify_from`], returning what the walk **arrived at**
+    /// and how many entries it could check and not understand.
     ///
     /// # Why the walk returns its head rather than the caller re-reading it
     ///
@@ -695,15 +697,15 @@ impl PgSecurityStore {
         scope: &Scope,
         anchor: ChainHash,
         base_index: usize,
-    ) -> Result<Option<(u64, ChainHash)>, TamperAt> {
+    ) -> Result<StreamWalk, TamperAt> {
         let mut expected = anchor;
         let mut from = 0usize;
-        let mut head: Option<(u64, ChainHash)> = None;
+        let mut walk = StreamWalk::default();
         loop {
-            let batch = match self.try_entries(scope, from, VERIFY_BATCH).await {
+            let batch = match self.try_rows(scope, from, VERIFY_BATCH).await {
                 Ok(batch) => batch,
-                // **Which entry, not which window.** `try_entries` fails the
-                // whole read on the first row it cannot decode and its error
+                // **Which entry, not which window.** `try_rows` fails the
+                // whole read on the first row it cannot take apart and its error
                 // carries no position, so reporting it directly would name
                 // the start of a 512-entry window and send an operator to
                 // the wrong entry. The command chain does not do that — its
@@ -723,14 +725,15 @@ impl PgSecurityStore {
                 }
             };
             if batch.is_empty() {
-                return Ok(head);
+                return Ok(walk);
             }
-            ordo_secevent::verify_stream_from(scope, &batch, expected, base_index + from)?;
-            expected = batch.last().expect("non-empty").hash;
-            from += batch.len();
-            head = Some(((base_index + from) as u64, expected));
+            let intact = verify_stored_stream_from(scope, &batch, expected, base_index + from)?;
+            expected = intact.head;
+            from += intact.checked;
+            intact.tally(&mut walk.unread);
+            walk.head = Some(((base_index + from) as u64, expected));
             if batch.len() < VERIFY_BATCH {
-                return Ok(head);
+                return Ok(walk);
             }
         }
     }
@@ -744,7 +747,7 @@ impl PgSecurityStore {
     /// position picked to look precise.
     async fn first_unreadable(&self, scope: &Scope, from: usize) -> usize {
         for offset in 0..VERIFY_BATCH {
-            match self.try_entries(scope, from + offset, 1).await {
+            match self.try_rows(scope, from + offset, 1).await {
                 Ok(rows) if rows.is_empty() => return 0,
                 Ok(_) => continue,
                 Err(_) => return offset,
@@ -756,6 +759,26 @@ impl PgSecurityStore {
     fn block<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
         self.handle.block_on(fut)
     }
+}
+
+/// What a walk over a stream arrived at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamWalk {
+    /// One past the last verified position, and that entry's hash. `None`
+    /// for a stream with nothing stored.
+    pub head: Option<(u64, ChainHash)>,
+    /// The entries in a form this Ordo does not know: checked, not read.
+    pub unread: Unread,
+}
+
+fn broken_row() -> PoolError {
+    PoolError::Db("a stream row has no readable prev, hash or body".into())
+}
+
+/// A body that is no entry, such as a command-chain body stored here, is
+/// corruption and is reported as such rather than skipped.
+fn read_body(body: &[u8]) -> Result<StoredEntry, PoolError> {
+    read_entry(body).map_err(|e| PoolError::db(e.to_string()))
 }
 
 // ── the audit: what a verification of this stream actually checked ───────
@@ -798,6 +821,10 @@ pub struct StreamAudit {
     /// a key rotation needs and the one whose absence made `ordo verify`
     /// report tampering the day after a rotation.
     pub unreadable_marker: Option<String>,
+    /// The entries a newer Ordo wrote in a form this one does not know.
+    /// Their bytes recompute; what they say was not read. Not a failure, and
+    /// not "all clear".
+    pub unread: Unread,
 }
 
 impl StreamAudit {
@@ -891,6 +918,7 @@ pub async fn audit_stream(
         latest_checkpoint: latest.as_ref().map(|c| c.upto),
         failure: None,
         unreadable_marker: None,
+        unread: Unread::default(),
     };
 
     // Check 1.
@@ -961,9 +989,12 @@ pub async fn audit_stream(
     };
 
     // Check 3.
-    if let Err(t) = store.try_verify_from(scope, anchor, base as usize).await {
-        audit.failure = Some(describe_tamper(&t));
-        return Ok(audit);
+    match store.try_verify_to_head(scope, anchor, base as usize).await {
+        Ok(walk) => audit.unread = walk.unread,
+        Err(t) => {
+            audit.failure = Some(describe_tamper(&t));
+            return Ok(audit);
+        }
     }
     // The head, read after the walk rather than before: it is the value the
     // walk arrived at, and reading it first would report a head that a
@@ -1009,7 +1040,7 @@ pub async fn audit_stream(
         // Only meaningful while that entry is still retained.
         if cp.upto > base {
             let at = (cp.upto - 1 - base) as usize;
-            match store.try_entries(scope, at, 1).await?.first() {
+            match store.try_rows(scope, at, 1).await?.first() {
                 Some(e) if e.hash == cp.head => {}
                 Some(_) => {
                     audit.failure = Some(format!(
@@ -1040,6 +1071,7 @@ fn describe_tamper(t: &TamperAt) -> String {
     let what = match t.kind {
         TamperKind::HashMismatch => "its recorded hash is not the hash of its contents",
         TamperKind::BrokenLink => "it does not follow the entry before it",
+        TamperKind::NotCanonical => "its stored bytes are not canonical",
         TamperKind::Unreadable => "it could not be read",
     };
     format!("entry {} of {}: {what}", t.index, t.space.0)
@@ -1301,8 +1333,10 @@ pub async fn checkpoint_scope(
     };
 
     let (upto, head) = match store.try_verify_to_head(scope, anchor, base).await {
-        Ok(Some(head)) => head,
-        Ok(None) => return Ok(StreamCheckpointed::EmptyStream),
+        Ok(StreamWalk {
+            head: Some(head), ..
+        }) => head,
+        Ok(StreamWalk { head: None, .. }) => return Ok(StreamCheckpointed::EmptyStream),
         Err(t) => {
             return Ok(StreamCheckpointed::Refused(
                 CheckpointRefusal::WouldAnchorTamperedHistory(t),
@@ -1498,7 +1532,7 @@ pub async fn retain_scope(
     let upto = cp.upto as usize;
     let stored_head = if upto > base && upto <= end as usize {
         store
-            .try_entries(scope, upto - base - 1, 1)
+            .try_rows(scope, upto - base - 1, 1)
             .await?
             .first()
             .map(|e| e.hash)

@@ -812,3 +812,29 @@ async fn the_system_space_has_no_exit() {
         "the gate must not swallow ordinary spaces: {wrong}"
     );
 }
+
+/// Cursors and the horizon are chain indexes, so they are compared with the
+/// head's index. Against the number of stored groups, a consumer that had
+/// not received the last of them read as caught up once a prune had run.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_prune_a_consumer_behind_the_head_still_pins_a_deletion() {
+    let (pg, pool, schema, keys, _store) = env("ordo_exp_erase_pruned").await;
+    seed(&pg, keys.as_ref(), SPACE);
+    let space = SpaceId(SPACE.into());
+    let sid = ordo_commandlog::SpaceId(SPACE.into());
+    for i in 0..5 {
+        log_a_group(&pool, SPACE, i).await;
+    }
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 3")
+        .await
+        .unwrap();
+    ordo_exec::prune::register_consumer(&pool, &sid, "coldstore", ConsumerKind::Archive, 4, NOW)
+        .await
+        .expect("register");
+    let d = disclose(&pool, &space, &schema, &LogPolicy::DEFAULT, NOW)
+        .await
+        .expect("disclose");
+    assert_eq!((d.log_groups, d.head), (2, 5));
+    assert_eq!(d.inside_undo_horizon, 2);
+    assert_eq!(d.pinned.len(), 1, "one group was never received");
+}

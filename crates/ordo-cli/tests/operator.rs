@@ -4350,3 +4350,264 @@ fn security_key_flags_pair_in_order_and_refuse_a_mismatched_count() {
     );
     assert!(out.report.contains("pair up in order"), "{}", out.report);
 }
+
+// ── entries a newer Ordo wrote ───────────────────────────────────────────
+
+/// `verify` of `db` through the binary, as a cron job reads it.
+fn verify_binary(db: &str, extra: &[&str]) -> (String, i32) {
+    let mut args = vec!["verify", "--db", db];
+    args.extend_from_slice(extra);
+    let (out, err, code) = ordo(&args);
+    (format!("{out}{err}"), code)
+}
+
+/// The third answer (owner, 2026-12-26). An actor form this Ordo does not
+/// know decodes, and used to pass at exit 0 without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_exits_4_when_the_chain_holds_an_actor_form_it_does_not_know() {
+    const DB: &str = "ordo_op_newer_actor";
+    let pool = fresh_with_stream(DB).await;
+    append(&pool, &group(0)).await;
+    for n in 1..3 {
+        append(
+            &pool,
+            &CommandGroup {
+                actor: Actor::read("gadget:g@1").unwrap(),
+                ..group(n)
+            },
+        )
+        .await;
+    }
+    append(&pool, &group(3)).await;
+    drop(pool);
+
+    let (out, code) = verify_binary(DB, &["--space", "conformance"]);
+    assert_eq!(code, 4, "{out}");
+    assert!(out.contains("INTACT 4 groups"), "{out}");
+    assert!(!out.contains("VERIFIED 4 groups"), "{out}");
+    assert!(
+        out.contains("2 entries from a newer Ordo, the first at index 1"),
+        "{out}"
+    );
+    assert!(out.contains("gadget:g@1"), "{out}");
+    assert!(out.contains("not vouched for"), "{out}");
+    assert!(out.contains("Upgrade this Ordo"), "{out}");
+}
+
+/// An entry that does not decode at all, and precedence: an altered entry
+/// is still 3, whichever part of the run finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undecodable_newer_entry_is_4_and_an_altered_one_is_still_3() {
+    const DB: &str = "ordo_op_newer_group";
+    let pool = fresh_with_stream(DB).await;
+    for n in 0..3 {
+        append(&pool, &group(n)).await;
+    }
+    append_denials(&pool, &sec_scope(), 2).await;
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        "conformance",
+        2,
+    ))
+    .await
+    .unwrap();
+
+    let (out, code) = verify_binary(DB, &["--space", "conformance"]);
+    assert_eq!(code, 4, "{out}");
+    assert!(
+        out.contains("1 entry from a newer Ordo, the first at index 2"),
+        "{out}"
+    );
+    assert!(out.contains("VERIFIED  2 entries"), "{out}");
+
+    // The security stream is broken and the chain is only unread: 3.
+    pool.rows("UPDATE \"$secevents\" SET \"body\" = '\\xdeadbeef'::bytea WHERE \"idx\" = 1")
+        .await
+        .unwrap();
+    let (out, code) = verify_binary(DB, &["--space", "conformance"]);
+    assert_eq!(code, 3, "{out}");
+
+    // The unread entry's own bytes changed without its hash: tampering.
+    pool.rows("UPDATE \"$commandlog\" SET \"body\" = \"body\" || '\\x06'::bytea WHERE \"idx\" = 2")
+        .await
+        .unwrap();
+    let (out, code) = verify_binary(DB, &["--space", "conformance"]);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("content hash mismatch at index 2"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_entry_in_the_security_stream_is_4_for_a_space_and_a_deployment() {
+    const DB: &str = "ordo_op_newer_sec";
+    let pool = fresh_with_stream(DB).await;
+    append(&pool, &group(0)).await;
+    for (scope, key) in [
+        (sec_scope(), "conformance"),
+        (Scope::Deployment, "$deployment"),
+    ] {
+        append_denials(&pool, &scope, 3).await;
+        pool.rows(&ordo_conformance::newer_entry_sql("$secevents", key, 2))
+            .await
+            .unwrap();
+    }
+    drop(pool);
+    for args in [&["--space", "conformance"][..], &["--deployment"][..]] {
+        let (out, code) = verify_binary(DB, args);
+        assert_eq!(code, 4, "{out}");
+        assert!(out.contains("INTACT    3 entries"), "{out}");
+        assert!(
+            out.contains("1 entry from a newer Ordo, the first at index 2"),
+            "{out}"
+        );
+    }
+}
+
+/// A restore marker this Ordo cannot read may be what explains an orphaned
+/// checkpoint. It is neither taken as the explanation nor reported as an
+/// unrecorded rewind.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unread_restore_marker_is_named_when_a_checkpoint_needs_it() {
+    let pool = fresh("ordo_op_newer_marker").await;
+    let (keys, _) = restored_once(&pool, 61).await;
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        "conformance",
+        4,
+    ))
+    .await
+    .unwrap();
+    let db = Db::Pool(&pool);
+    let (anchor, hash) = undo::choose_anchor(db, &space(), Some(&keys))
+        .await
+        .unwrap();
+    let e = undo::verify(db, &space(), anchor, hash)
+        .await
+        .expect_err("the orphan is not explained");
+    assert!(
+        matches!(e, undo::VerifyFailure::UnreadMarker { index: 4, .. }),
+        "{e}"
+    );
+    let strict = undo::restore_markers(Db::Pool(&pool), &space()).await;
+    assert!(
+        matches!(strict, Err(ordo_exec::PoolError::NewerForm(_))),
+        "{strict:?}"
+    );
+}
+
+/// Undoing a group nobody here can read is refused by name, and writes
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_of_a_newer_group_is_refused() {
+    let (pool, _pg, _f, schema) = seeded("ordo_op_newer_revert").await;
+    append(
+        &pool,
+        &CommandGroup {
+            actor: Actor::read("gadget:g@1").unwrap(),
+            ..group(0)
+        },
+    )
+    .await;
+    append(&pool, &group(1)).await;
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        "conformance",
+        1,
+    ))
+    .await
+    .unwrap();
+    for n in 0..2 {
+        let e = undo::revert(
+            &pool,
+            &schema,
+            NO_KEYS,
+            None,
+            None,
+            &space(),
+            &CorrelationId(format!("cg_{n}")),
+            "mem_1",
+            Timestamp(90_000),
+        )
+        .await
+        .expect_err("not understood, so not undone");
+        assert!(
+            matches!(
+                e,
+                undo::RevertFailure::Plan(ordo_commandlog::RevertError::NewerForm(_))
+            ),
+            "{e}"
+        );
+    }
+    assert_eq!(chain_len(&pool, &space()).await, 2);
+}
+
+/// Signing over an entry does not read it. With a key the walk starts after
+/// the checkpoint, and the answer is still 4.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_over_a_newer_entry_does_not_make_it_read() {
+    const DB: &str = "ordo_op_newer_signed";
+    let pool = fresh_with_stream(DB).await;
+    append(&pool, &group(0)).await;
+    append(
+        &pool,
+        &CommandGroup {
+            actor: Actor::read("gadget:g@1").unwrap(),
+            ..group(1)
+        },
+    )
+    .await;
+    append(&pool, &group(2)).await;
+    let signer = Ed25519Signer::from_seed("chk-op", &[67; 32]);
+    let public = signer.verifier().public_hex();
+    let args = [
+        "--space",
+        "conformance",
+        "--key-id",
+        "chk-op",
+        "--public-key",
+        &public,
+    ];
+    let sign = |at| {
+        let (pool, signer) = (pool.clone(), &signer);
+        async move {
+            undo::sign_checkpoint(
+                &pool,
+                &space(),
+                signer,
+                Timestamp(at),
+                &Witness::new(pool.clone()),
+            )
+            .await
+            .expect("signs over the bytes")
+        }
+    };
+    sign(500).await;
+    // The checkpoint is the head, and then there is a suffix with an unread
+    // entry of its own.
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 4, "{out}");
+    assert!(out.contains("anchor  checkpoint"), "{out}");
+    assert!(out.contains("INTACT 0 groups"), "{out}");
+    assert!(
+        out.contains("1 entry from a newer Ordo, the first at index 1"),
+        "{out}"
+    );
+    assert!(out.contains("1 of them is before the checkpoint"), "{out}");
+
+    append(
+        &pool,
+        &CommandGroup {
+            actor: Actor::read("gadget:g@1").unwrap(),
+            ..group(3)
+        },
+    )
+    .await;
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 4, "{out}");
+    assert!(
+        out.contains("2 entries from a newer Ordo, the first at index 1"),
+        "{out}"
+    );
+    sign(600).await;
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 4, "{out}");
+}

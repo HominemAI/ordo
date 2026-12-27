@@ -1307,6 +1307,11 @@ anchor  checkpoint upto 1200 signed by my-key-id
 VERIFIED 47 groups · head index 1246 = abc123def456…
 ```
 
+**With entries a newer Ordo wrote (exit code 4):** the first word is `INTACT`
+and an `UNREAD` line names how many and the first index. Every hash holds, and
+those entries were not read. Upgrade this Ordo and verify again. See
+[Entries a newer Ordo wrote](howto-audit.md#entries-a-newer-ordo-wrote).
+
 **After a recorded restore (exit code 0):**
 ```
 space   myspace
@@ -1375,6 +1380,8 @@ FAILED  tamper at index 20: Unreadable (body cannot be decoded as a command grou
 **Exit codes:**
 - `0`: the chain is clean from the anchor to the head (or the space has no history).
 - `3`: the chain is broken. The message names the index and the tamper kind (`HashMismatch`, `Unreadable`, `LinkBroken`).  This is separate from exit code 1 deliberately: a verification failure pages the security team; a transient database error pages the ops team.
+- `4`: every hash holds, and some entries are from a newer Ordo and were not read. Upgrade this Ordo and verify again. A checkpoint signed over such an entry does not change the answer. 3 wins over 4.
+- `1`: the run failed or was refused, such as a database that could not be reached.
 - `2`: usage error (missing flag, unknown flag, bad flag value).
 
 By default, verification starts from the latest signed checkpoint if one exists and a verifying key is supplied. Use `--from-genesis` to check from the beginning. A checkpoint is signed with the deployment's Ed25519 key; the verifying key and key id must match exactly. Every receiver who has the published key can verify the checkpoint independently. If no checkpoint exists yet or no key is supplied, verification starts from genesis.

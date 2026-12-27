@@ -245,6 +245,12 @@ See `howto-pause.md` for what a pause is.
 - A run that stops its server every time is dead-lettered after `ORDO_TRIGGERS_MAX_ATTEMPTS`, 5 by default, with the reason "the replica running attempt 5 stopped; no attempt is left". Runs that had begun beside it on that server lose that attempt too.
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.
 
+### When a routine waits at an entry from a newer Ordo
+
+- After an image rollback, the log can hold an entry this Ordo cannot read. A triggered routine waits there and skips nothing.
+- `/health/deep` shows it as `waits_on_newer_entry` under `triggers.drain`, and so does the gauge `ordo_newer_entry_waits`. The log names the routine.
+- Run the newer Ordo again and the routine goes on.
+
 ### Upgrading from a version without leases
 
 - A run an older version claimed and never finished is found by the new one. It runs again after `ORDO_TRIGGERS_ADOPT_GRACE_SECS`, 30 minutes by default.

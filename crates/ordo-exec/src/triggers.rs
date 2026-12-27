@@ -499,14 +499,48 @@ pub struct Run {
 /// A digest and not the key, because a key holds `:` and `@` and passes 64
 /// bytes, and `ordo_secevent::correlation::adopt` replaces such an id: the
 /// key release of a revert (`rev-run-...`) would no longer name the revert.
-pub fn run_correlation(space: &SpaceId, run_key: &str) -> CorrelationId {
+///
+/// `None` for a key that may name more than 1 run ([`names_one_run`]). Such
+/// a run is logged under a minted correlation, as every run once was: the
+/// chain must not refuse the second run's own changes.
+pub fn run_correlation(space: &SpaceId, run_key: &str) -> Option<CorrelationId> {
+    if !names_one_run(run_key) {
+        return None;
+    }
     let digest = Sha256::digest(format!("{}\n{run_key}", space.0));
-    CorrelationId(format!("run-{}", &ordo_crypto::hex(&digest)[..32]))
+    Some(CorrelationId(format!(
+        "run-{}",
+        &ordo_crypto::hex(&digest)[..32]
+    )))
+}
+
+/// Whether `run_key` can never be another run's too.
+///
+/// A clock run's cannot: a schedule fires at most once a second. A batch's
+/// cannot when its id ends in the uuid [`accumulate`] draws. A replica of
+/// the version before opens batches whose id ends in the second, and 2 of
+/// those can share one key while a rollout goes on.
+fn names_one_run(run_key: &str) -> bool {
+    if run_key.starts_with("clock-") {
+        return true;
+    }
+    let Some((batch, _routine)) = run_key.rsplit_once(':') else {
+        return false;
+    };
+    let id = batch.as_bytes();
+    let Some(at) = id.len().checked_sub(37) else {
+        return false;
+    };
+    id[at] == b'-'
+        && id[at + 1..].iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 impl Run {
     /// [`run_correlation`] of this run.
-    pub fn correlation(&self) -> CorrelationId {
+    pub fn correlation(&self) -> Option<CorrelationId> {
         run_correlation(&self.space, &self.run_key)
     }
 
@@ -668,6 +702,9 @@ pub enum RunStanding {
     /// skipped, never existed, or its entry was pruned or written by a
     /// version whose entries carry no run key.
     NotFound,
+    /// Its key may be another run's too ([`run_correlation`] is `None`), so
+    /// the log cannot be asked about this one.
+    KeyMayBeShared,
 }
 
 /// **Did this run commit?** Read from the tenant's command log by the run's
@@ -685,7 +722,9 @@ pub async fn run_standing(
 ) -> Result<RunStanding, PoolError> {
     let store =
         crate::commandlog::PgStore::new(log_pool.clone(), tokio::runtime::Handle::current());
-    let correlation = run_correlation(space, run_key);
+    let Some(correlation) = run_correlation(space, run_key) else {
+        return Ok(RunStanding::KeyMayBeShared);
+    };
     if let Some(entry) = store.try_place_of(space, &correlation).await? {
         return Ok(RunStanding::Committed(entry));
     }
@@ -1290,15 +1329,33 @@ mod tests {
     /// given. 1 key in 2 tenants is 2 correlations.
     #[test]
     fn a_run_s_correlation_is_one_the_security_stream_keeps() {
-        let key = format!("b-{}-100-x:tally@1", "market.orders.created".repeat(9));
+        let uuid = "0b8f8a3e-6a0e-4c5e-9d0b-0123456789ab";
+        let listener = "tally:market.orders.created".repeat(9);
+        let key = format!("b-{listener}-100-{uuid}:tally@1");
         let (a, b) = (SpaceId("a".into()), SpaceId("b".into()));
-        let c = run_correlation(&a, &key);
-        assert_eq!(c, run_correlation(&a, &key));
-        assert_ne!(c, run_correlation(&b, &key));
-        assert_ne!(c, run_correlation(&a, "another"));
+        let of = |s: &SpaceId, k: &str| run_correlation(s, k).expect("a unique key");
+        let c = of(&a, &key);
+        assert_eq!(c, of(&a, &key));
+        assert_ne!(c, of(&b, &key));
+        assert_ne!(c, of(&a, "clock-100:tally@1"));
         let revert = ordo_commandlog::revert_correlation(&c);
         for id in [c, revert] {
             assert_eq!(ordo_secevent::correlation::adopt(&id.0), id);
+        }
+    }
+
+    /// The keys a version before made can name 2 runs, so they name none.
+    #[test]
+    fn a_key_that_can_be_shared_has_no_correlation() {
+        let a = SpaceId("a".into());
+        for key in [
+            "b-tally:market.orders.created-1766700000:tally@1",
+            "b-tally:x-1766700000-0b8f8a3e:tally@1",
+            "0b8f8a3e-6a0e-4c5e-9d0b-0123456789ab:tally@1",
+            "early",
+            "",
+        ] {
+            assert_eq!(run_correlation(&a, key), None, "{key}");
         }
     }
 

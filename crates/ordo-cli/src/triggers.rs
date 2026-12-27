@@ -202,7 +202,7 @@ async fn show(flags: Flags) -> Outcome {
     };
     let head = format!(
         "space   {space}\nrun     {run}\ngroup   {}\n",
-        run_correlation(&space, &run).0
+        run_correlation(&space, &run).map_or("none".into(), |c| c.0)
     );
     match run_standing(&pool, &control, &space, &run).await {
         Ok(RunStanding::Committed(e)) => Outcome::ok(format!(
@@ -227,6 +227,10 @@ async fn show(flags: Flags) -> Outcome {
              carry no key, so their entries are not found by it. A pruned entry is gone.\n\
              Check the key and the space. If runs are queued in another database, name it with \
              --control-db.\n"
+        )),
+        Ok(RunStanding::KeyMayBeShared) => Outcome::failed(format!(
+            "{head}CANNOT TELL  this key may be another run's too, so its entry does not carry \
+             it.\n"
         )),
         Err(e) => Outcome::failed(format!("{head}database: {e}\n")),
     }

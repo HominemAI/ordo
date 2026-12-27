@@ -1653,7 +1653,7 @@ async fn a_run_executed_twice_commits_once_and_both_executions_finish() {
     assert!(groups[0].correlation.0.starts_with("cg_"));
     assert_eq!(
         groups[1].correlation,
-        run_of("tick", "clock-9:tick@v").correlation()
+        run_of("tick", "clock-9:tick@v").correlation().unwrap()
     );
     let dead = "SELECT count(*) FROM \"$deadletters\"";
     assert_eq!(column(&pool, dead).await, ["0"]);
@@ -1703,7 +1703,7 @@ async fn two_simultaneous_executions_of_a_run_commit_once() {
                     .await
                     .unwrap();
             }
-            let run = run_of(routine, &format!("{routine}-{round}"));
+            let run = run_of(routine, &format!("clock-{round}:{routine}@v"));
             let (a, b) = tokio::join!(execute(&rt, &run, false), execute(&rt, &run, false));
             let mut ended = [a.expect("settles as done"), b.expect("settles as done")];
             ended.sort_by_key(|r| *r == Ran::AlreadyCommitted);
@@ -1714,7 +1714,7 @@ async fn two_simultaneous_executions_of_a_run_commit_once() {
             );
             let groups = routine_groups(&pool, routine).await;
             assert_eq!(groups.len(), round + 1, "{routine}");
-            assert_eq!(groups[round].correlation, run.correlation());
+            assert_eq!(Some(&groups[round].correlation), run.correlation().as_ref());
             assert_eq!(groups[round].commands.len(), commands);
         }
     }
@@ -1752,7 +1752,7 @@ async fn a_replica_that_wakes_after_its_lease_ended_commits_nothing() {
         .await
         .unwrap();
 
-    enqueue(&pool, "tick", "frozen").await;
+    enqueue(&pool, "tick", "clock-9:tick@v").await;
     let first = Leases::new(RUNS, BootId::mint(), Duration::from_secs(1));
     let (run, lease) = claim_runs(&first, &pool, 1).await.unwrap().remove(0);
     let frozen = tokio::spawn({
@@ -1803,15 +1803,41 @@ async fn a_repeat_that_fails_on_the_first_execution_s_rows_is_finished() {
     pool.rows("CREATE UNIQUE INDEX one_n ON \"counters\" (\"n\")")
         .await
         .unwrap();
-    let run = run_of("tick", "early");
+    let run = run_of("tick", "clock-1:tick@v");
     assert_eq!(execute(&rt, &run, false).await.unwrap(), Ran::Ended);
     assert_eq!(
         execute(&rt, &run, false).await.unwrap(),
         Ran::AlreadyCommitted
     );
-    execute(&rt, &run_of("tick", "another"), false)
+    execute(&rt, &run_of("tick", "clock-2:tick@v"), false)
         .await
         .expect_err("a run with nothing in the chain keeps its failure");
+}
+
+/// A replica of the version before opens batches named by the second, so 2
+/// batches of 1 second have 1 run key when the first has finished before the
+/// second is queued. During a rollout this version may execute both. The
+/// second one's changes are its own, and it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_an_older_version_gave_to_2_runs_runs_both() {
+    const DB: &str = "ordo_rt_proof_old_key";
+    let pool = deploy(DB, APPENDS).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let sup = rt.start_workers().await.expect("starts");
+    for _ in 0..2 {
+        enqueue(&pool, "tick", "b-tick:shop.orders.created-1766700000:tick@v").await;
+        assert!(drained(&pool).await);
+    }
+    assert_eq!(
+        column(&pool, "SELECT count(*) FROM \"counters\"").await,
+        ["2"],
+        "the second run's change was dropped"
+    );
+    let groups = routine_groups(&pool, "tick").await;
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().all(|g| g.correlation.0.starts_with("cg_")));
+    assert_eq!(repeats_refused(&rt), 0);
+    stop(sup).await;
 }
 
 /// A run with nothing to change writes no entry however often it runs, and
@@ -1823,7 +1849,7 @@ async fn a_run_that_changes_nothing_leaves_no_entry() {
     let rt = runtime::assemble(config(DB)).await.expect("assembles");
     let sup = rt.start_workers().await.expect("starts");
     for _ in 0..2 {
-        enqueue(&pool, "seeAll", "idle").await;
+        enqueue(&pool, "seeAll", "clock-9:seeAll@v").await;
         assert!(drained(&pool).await);
     }
     assert!(routine_groups(&pool, "seeAll").await.is_empty());
@@ -1878,7 +1904,7 @@ async fn a_coalesced_run_s_entry_carries_its_run_s_correlation() {
     let mut from_keys: Vec<String> = column(&pool, "SELECT run_key FROM ran")
         .await
         .iter()
-        .map(|k| run_of("reviewNew", k).correlation().0)
+        .map(|k| run_of("reviewNew", k).correlation().unwrap().0)
         .collect();
     let mut in_chain: Vec<String> = routine_groups(&pool, "reviewNew")
         .await
@@ -1944,7 +1970,7 @@ routine remind {
     .await
     .expect("she is an admin of it");
     let mails = "SELECT count(*) FROM \"$mailoutbox\" WHERE \"kind\" = 'routine.notice'";
-    let run = run_of("remind", "told");
+    let run = run_of("remind", "clock-1:remind@v");
     assert_eq!(execute(&rt, &run, true).await.unwrap(), Ran::Ended);
     assert_eq!(column(&pool, mails).await, ["1"]);
     assert_eq!(
@@ -1953,7 +1979,7 @@ routine remind {
     );
     assert_eq!(column(&pool, mails).await, ["1"], "told once");
     // The same write in a run of its own tells her again.
-    let next = run_of("remind", "told again");
+    let next = run_of("remind", "clock-2:remind@v");
     assert_eq!(execute(&rt, &next, true).await.unwrap(), Ran::Ended);
     assert_eq!(column(&pool, mails).await, ["2"]);
 }

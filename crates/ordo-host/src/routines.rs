@@ -1257,12 +1257,16 @@ pub enum Ran {
 /// or came after it, can also fail before its append: it loses a row to it
 /// (a serialization conflict), or a row it would create exists by now. So
 /// any other failure asks the chain. A read that fails answers no, and the
-/// failure stands.
+/// failure stands. So does one of a run whose key may be another run's too
+/// ([`Run::correlation`] is `None`).
 async fn already_logged(
     exec: &ordo_exec::Executor,
     e: &ordo_exec::ExecFail,
-    correlation: &ordo_commandlog::CorrelationId,
+    correlation: Option<&ordo_commandlog::CorrelationId>,
 ) -> bool {
+    let Some(correlation) = correlation else {
+        return false;
+    };
     if matches!(e, ordo_exec::ExecFail::AlreadyLogged(_)) {
         return true;
     }
@@ -1438,12 +1442,15 @@ impl RoutineRunner {
         let told = Arc::new(Mutex::new(Vec::<String>::new()));
         let telling = told.clone();
         // One group for the run, under the run's own correlation: the chain
-        // refuses it a second time.
+        // refuses it a second time. A key that may name 2 runs has none, and
+        // its group gets a minted one.
         let correlation = run.correlation();
         let once = correlation.clone();
         let work = move |db: &dyn ordo_conformance::write::WriteDb,
                          log: &mut ordo_conformance::WriteLog| {
-            log.open_batch(once.0);
+            if let Some(once) = once {
+                log.open_batch(once.0);
+            }
             let rows = match &woken {
                 None => None,
                 Some(entity) => {
@@ -1522,11 +1529,14 @@ impl RoutineRunner {
                 }
             }
             Err(ordo_exec::ExecFail::Compile(m)) if m == NOTHING_CHANGED => {}
-            Err(e) if already_logged(&bound.view.exec, &e, &correlation).await => {
+            Err(e) if already_logged(&bound.view.exec, &e, correlation.as_ref()).await => {
                 eprintln!(
                     "routine {name}: a second execution of run {} in {} (attempt {}) was refused: \
                      its write is already in the command log as {}. The run is finished",
-                    run.run_key, run.space.0, run.attempts, correlation.0
+                    run.run_key,
+                    run.space.0,
+                    run.attempts,
+                    correlation.map(|c| c.0).unwrap_or_default()
                 );
                 return Ok(Ran::AlreadyCommitted);
             }

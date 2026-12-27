@@ -35,7 +35,7 @@ use ordo_exec::triggers::{self, ClockRoutine, Listener, Run};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_syntax::{RoutineDecl, RoutineTrigger};
 
-use crate::spaces::Spaces;
+use crate::spaces::{SpaceRefusal, Spaces};
 use crate::worker::{BoxFut, RunHandler, Start, WorkerCtx};
 
 /// The skip record. One row per run that was not executed, keyed like the
@@ -1351,13 +1351,17 @@ impl RoutineRunner {
         }
         let bound = self.spaces.resolve(&run.space.0).await.map_err(|e| {
             let why = format!("tenant {}: {e}", run.space.0);
-            match e.class() {
-                // Busy keeps its class, so the run waits and is not
-                // failed for it.
-                class if class.is_busy() => {
-                    ordo_fault::Fail::Store(ordo_fault::StoreFault::caused_by(class, why, e))
-                }
-                _ => why.into(),
+            // Its database could not be reached, or was busy. That keeps its
+            // class, so the run waits and is not failed for it.
+            if matches!(
+                e,
+                SpaceRefusal::Unroutable { .. }
+                    | SpaceRefusal::Unserved { .. }
+                    | SpaceRefusal::Waking { .. }
+            ) {
+                ordo_fault::Fail::Store(ordo_fault::StoreFault::caused_by(e.class(), why, e))
+            } else {
+                why.into()
             }
         })?;
         let live = bound.live.clone();

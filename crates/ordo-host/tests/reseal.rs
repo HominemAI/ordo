@@ -569,6 +569,7 @@ async fn a_wedged_pass_raises_the_stuck_gauge() {
                 backoff_unit: Duration::from_millis(100),
                 leader_tick: Duration::from_millis(200),
                 census_every: Duration::from_secs(60),
+                ..Timing::default()
             },
             ..Plan::default()
         },

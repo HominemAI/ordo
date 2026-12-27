@@ -1788,3 +1788,131 @@ async fn requests_beside_a_backlog_of_slow_runs() {
         stop(Arc::new(sup)).await;
     }
 }
+
+// ── beside other writes ──────────────────────────────────────────────────
+
+/// A second tenant in the same database.
+const TWIN: &str = "globex";
+
+/// Make [`TWIN`] in `db`.
+fn add_twin(db: &str) {
+    ordo_crypto::LocalKeyProvider::from_master(
+        master(),
+        Box::new(ordo_exec::keystore::PgKeyStore::open(pg_cfg(db)).expect("store")),
+    )
+    .create_space(&ordo_crypto::SpaceId(TWIN.into()))
+    .expect("custody");
+}
+
+/// One write in `space`, as the door makes it.
+async fn write_in(rt: &runtime::Runtime, space: &str) -> Result<(), String> {
+    let bound = rt.spaces.resolve(space).await.map_err(|e| e.to_string())?;
+    bound
+        .view
+        .exec
+        .write_chained(
+            bound.view.fixture.clone(),
+            bound.log.clone(),
+            "addCounter($n: 1, $d: 1)".into(),
+            "mem_1".into(),
+            None,
+        )
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// A run whose write loses 5 tries to other writes of its tenant. On no try
+/// does it hold up a write of another tenant in the same database, nor one
+/// of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_keeps_losing_never_stops_another_tenant_s_writes() {
+    const DB: &str = "ordo_rt_routine_loses";
+    let pool = deploy(DB, COUNTS).await;
+    add_twin(DB);
+    let rt = Arc::new(runtime::assemble(config(DB)).await.expect("assembles"));
+    write_in(&rt, TWIN).await.expect("the other tenant writes");
+    let bound = rt.spaces.resolve(SPACE).await.expect("resolves");
+    let f = bound.view.fixture.clone();
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (made, beside) = (tries.clone(), rt.clone());
+    let wrote = bound
+        .view
+        .exec
+        .platform_write_served(bound.log.clone(), None, move |db, log| {
+            let out = f.run_write_on(db, log, "addCounter($n: 0, $d: 1)", Some("mem_1"))?;
+            if made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 5 {
+                tokio::runtime::Handle::current().block_on(async {
+                    for space in [TWIN, SPACE] {
+                        tokio::time::timeout(Duration::from_secs(3), write_in(&beside, space))
+                            .await
+                            .unwrap_or_else(|_| panic!("a write of {space} was held up"))
+                            .unwrap();
+                    }
+                });
+            }
+            Ok(out)
+        })
+        .await;
+    assert!(wrote.is_ok(), "{wrote:?}");
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(
+        column(&pool, "SELECT count(*) FROM \"counters\" WHERE \"n\" = 0").await,
+        ["1"]
+    );
+}
+
+/// A run loses its claim while its COMMIT is on the way. The commit lands and
+/// the run does not know, so it is run again: a body that only appends has
+/// its effect twice. This is at least once, as documented. The run proof of
+/// pull request 240 refuses the second commit; with it, this count is 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cut_during_its_commit_may_have_committed_and_runs_again() {
+    const DB: &str = "ordo_rt_routine_commit_cut";
+    let pool = deploy(DB, COUNTS).await;
+    pool.rows(
+        "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$; \
+         CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON \"counters\" \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_commit()",
+    )
+    .await
+    .unwrap();
+    enqueue_counts(&pool, 1).await;
+    let (rt, leases, sup) = runner_on(DB, 4, 16).await;
+    let committing = "SELECT count(*) FROM pg_stat_activity \
+                      WHERE datname = current_database() AND query ILIKE 'COMMIT%' \
+                      AND state = 'active'";
+    let seen = wait_until(Duration::from_secs(20), || async {
+        column(&pool, committing).await != ["0"]
+    })
+    .await;
+    assert!(seen, "no commit was seen on the way");
+    pool.rows(
+        "UPDATE \"$triggerruns\" SET \"attempts\" = \"attempts\" + 1, \
+         \"claim_attempt\" = \"attempts\" + 1, \"claimed_by\" = 'other', \
+         \"next_attempt\" = extract(epoch from now())::bigint + 8",
+    )
+    .await
+    .unwrap();
+    leases.renew(&pool).await.unwrap();
+    let count = "SELECT count(*) FROM \"counters\"";
+    let landed = wait_until(Duration::from_secs(6), || async {
+        column(&pool, count).await == ["1"]
+    })
+    .await;
+    assert!(landed, "the commit on the way lands");
+    assert_eq!(
+        column(&pool, "SELECT \"claimed_by\" FROM \"$triggerruns\"").await,
+        ["other"],
+        "the run is not finished by a replica that lost it"
+    );
+    let again = wait_until(Duration::from_secs(30), || async {
+        column(&pool, "SELECT count(*) FROM \"$triggerruns\"").await == ["0"]
+    })
+    .await;
+    assert!(again, "census: {}", sup.health());
+    assert_eq!(column(&pool, count).await, ["2"]);
+    drop(rt);
+    stop(Arc::new(sup)).await;
+}

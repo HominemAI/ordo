@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS \"$triggerruns\" ( \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"claimed_by\" text; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"claim_attempt\" int; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"spared\" int NOT NULL DEFAULT 0; \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"lost\" int NOT NULL DEFAULT 0; \
 CREATE INDEX IF NOT EXISTS \"$triggerruns_due\" \
   ON \"$triggerruns\" (\"next_attempt\", \"run_key\"); \
 CREATE INDEX IF NOT EXISTS \"$triggerruns_old_claims\" \

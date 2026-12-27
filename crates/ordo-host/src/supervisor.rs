@@ -93,7 +93,9 @@ pub const SUPERVISOR_LEADER: &str = "ordo_supervisor_leader";
 /// the fault the operator is looking for.
 pub const SUPERVISOR_LEADERSHIP_CHANGES: &str = "ordo_supervisor_leadership_changes_total";
 
-/// How many consecutive failures before a worker stops being restarted.
+/// How many consecutive failures before a worker stops being restarted, when
+/// `ORDO_WORKER_QUARANTINE_AFTER` does not say. Quarantine is for a bug. A
+/// failure while the database does not answer is never one of them ([`fail`]).
 ///
 /// An infinite retry against a permanently broken dependency is a log flood
 /// that hides every other fault, which is how an incident gets longer. And
@@ -105,6 +107,11 @@ pub const SUPERVISOR_LEADERSHIP_CHANGES: &str = "ordo_supervisor_leadership_chan
 /// At-least-once is preserved throughout: nothing is dropped, delivery is
 /// paused.
 pub const QUARANTINE_AFTER: u64 = 10;
+
+/// 2 to 1000. Floor 2: one failure is not a pattern. Cap 1000: a worker that
+/// cannot succeed must stop somewhere it is seen.
+pub const QUARANTINE_AFTER_ENV: &str = "ORDO_WORKER_QUARANTINE_AFTER";
+pub const QUARANTINE_AFTER_RANGE: (u64, u64) = (2, 1000);
 
 /// A loop the supervisor reports on and does not run.
 ///
@@ -138,8 +145,8 @@ pub struct WorkerStatus {
     pub runs: AtomicU64,
     pub units: AtomicU64,
     pub failures: AtomicU64,
-    /// Consecutive failures, reset by a run that succeeded and lasted
-    /// longer than the current backoff.
+    /// Consecutive failures, reset once the worker has gone on without one
+    /// for longer than the current backoff.
     pub consecutive: AtomicU64,
     pub last_success_secs: AtomicU64,
     pub leader: AtomicBool,
@@ -912,6 +919,8 @@ async fn worker_loop(
     use futures::FutureExt;
 
     let name = worker.name();
+    // Since when every pass has succeeded.
+    let mut well_since: Option<std::time::Instant> = None;
 
     while !cancel.is_cancelled() {
         // Leader-only workers idle rather than exit when this replica is a
@@ -940,7 +949,11 @@ async fn worker_loop(
                         "the schedule could not be claimed (store {}): {e}",
                         e.class()
                     );
+                    well_since = None;
                     fail(&ctx, &status, name, "error", &what, &cancel, tick).await;
+                    if status.quarantined.load(Ordering::Relaxed) {
+                        return;
+                    }
                     continue;
                 }
             }
@@ -964,14 +977,18 @@ async fn worker_loop(
                         .incr_by(WORKER_UNITS, &[("worker", name)], progress.units);
                 }
                 status.last_success_secs.store(ctx.now(), Ordering::Relaxed);
-                // **The reset rule.** Consecutive failures reset on a run
-                // that succeeded *and lasted longer than the current
+                // **The reset rule.** Consecutive failures reset once the
+                // worker *has gone on succeeding for longer than the current
                 // backoff*, not on any success: a worker that fails after
                 // doing one unit of work would otherwise sit at attempt 1
                 // forever and hammer a broken dependency at one-second
-                // intervals while reporting progress.
+                // intervals while reporting progress. Measured over passes
+                // and not within one: most passes are short, and a worker
+                // whose passes are would count failures days apart as
+                // consecutive.
+                let well = *well_since.get_or_insert(started);
                 let attempts = status.consecutive.load(Ordering::Relaxed);
-                if attempts == 0 || started.elapsed() >= ctx.timing.backoff(attempts) {
+                if attempts == 0 || well.elapsed() >= ctx.timing.backoff(attempts) {
                     status.consecutive.store(0, Ordering::Relaxed);
                 }
                 if progress.more {
@@ -983,8 +1000,12 @@ async fn worker_loop(
                     cancel.sleep(tick).await;
                 }
             }
-            Ok(Err(e)) => fail(&ctx, &status, name, "error", &e.0, &cancel, tick).await,
+            Ok(Err(e)) => {
+                well_since = None;
+                fail(&ctx, &status, name, "error", &e.0, &cancel, tick).await
+            }
             Err(panic) => {
+                well_since = None;
                 let what = panic
                     .downcast_ref::<&str>()
                     .map(|s| s.to_string())
@@ -1053,7 +1074,15 @@ async fn fail(
         .incr(WORKER_RESTARTS, &[("worker", name), ("reason", outcome)]);
     eprintln!("worker {name}: {outcome} ({n} consecutive) — {what}");
 
-    if n >= QUARANTINE_AFTER {
+    // A database that is away is no fault of the worker's, and it comes back:
+    // the count starts over and the worker keeps trying. Asked only here, at
+    // the end of the count, so it costs nothing while things work.
+    let bug = n >= ctx.timing.quarantine_after && (outcome == "panic" || answers(&ctx.pool).await);
+    if n >= ctx.timing.quarantine_after && !bug {
+        eprintln!("worker {name}: the database does not answer; not quarantined, trying on");
+        status.consecutive.store(0, Ordering::Relaxed);
+    }
+    if bug {
         status.quarantined.store(true, Ordering::Relaxed);
         status.enabled.store(false, Ordering::Relaxed);
         if let Ok(mut r) = status.reason.lock() {
@@ -1069,6 +1098,13 @@ async fn fail(
     // The platform's ONE backoff, called rather than re-derived; the unit
     // is one second outside a test (see `Timing`).
     cancel.sleep(retry_wait(ctx.timing.backoff(n), tick)).await;
+}
+
+/// Whether the deployment's database answers now.
+async fn answers(pool: &Pool) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), pool.rows("SELECT 1"))
+        .await
+        .is_ok_and(|r| r.is_ok())
 }
 
 /// How long a failed worker waits before its next attempt: the backoff,

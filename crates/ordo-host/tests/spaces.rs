@@ -1740,6 +1740,27 @@ async fn a_recovering_target_lifts_its_own_quarantine() {
         [TWIN],
         "the down target's tenant is registered"
     );
+    // A routine's run there hears it as its store's fault, so it is not a
+    // failed attempt.
+    let runner = ordo_host::routines::RoutineRunner {
+        spaces: h.spaces.clone(),
+        each_max: 1,
+        mail: false,
+    };
+    let run = ordo_exec::triggers::Run {
+        space: ordo_commandlog::SpaceId(TWIN.into()),
+        run_key: "r".into(),
+        listener: "routine:r".into(),
+        attempts: 1,
+        batch: "clock-1".into(),
+        ids: Vec::new(),
+        events: Vec::new(),
+    };
+    let why = runner
+        .run(&run, &h.pool, "v", &|| 1, None)
+        .await
+        .expect_err("the database is down");
+    assert!(why.store_class().is_some(), "{why}");
 
     // 2 — recover it for real: create the database the attachment already
     // names. Waited past `route.rs`'s own dial backoff, so the next resolve

@@ -112,9 +112,13 @@ fn busy(e: PoolError) -> ordo_fault::Fail {
     ordo_exec::store_fault(e).into()
 }
 
+/// A tenant whose database cannot be reached until the flag says so.
+type Away = (&'static str, Arc<std::sync::atomic::AtomicBool>);
+
 struct Handler {
     act: Act,
     gate: Option<Gate>,
+    away: Option<Away>,
     began: Mutex<Vec<Run>>,
     /// Bodies cut before they ended.
     cut: Arc<AtomicUsize>,
@@ -157,6 +161,11 @@ impl RunHandler for Handler {
         start: &'a Start,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
+            if let Some((tenant, back)) = &self.away {
+                if run.space.0 == *tenant && !back.load(Ordering::SeqCst) {
+                    return Err(busy(PoolError::db("connection refused")));
+                }
+            }
             // The run that stops its replica gets through at once, so what is
             // claimed beside it is still waiting when it does.
             let gate = self.gate.as_ref().filter(|_| run.run_key != "a_poison");
@@ -179,6 +188,7 @@ impl RunHandler for Handler {
 struct With {
     act: Act,
     gate: Option<Gate>,
+    away: Option<Away>,
     settings: ClaimSettings,
     lease: Duration,
     /// Whether its claims are renewed. A frozen process renews nothing.
@@ -195,6 +205,7 @@ impl With {
         With {
             act,
             gate: None,
+            away: None,
             settings: ClaimSettings::default(),
             lease: Duration::from_secs(lease_secs),
             renews: true,
@@ -225,6 +236,7 @@ impl Replica {
         let handler = Arc::new(Handler {
             act: with.act,
             gate: with.gate,
+            away: with.away,
             began: Mutex::default(),
             cut: Arc::default(),
             running: AtomicUsize::new(0),
@@ -1149,4 +1161,257 @@ async fn a_full_pool_stops_neither_renewals_nor_settles() {
     assert_eq!((a.cut(), a.lost_claims()), (0, 0));
     assert_eq!(a.began().len(), 51);
     drop(all);
+}
+
+/// A run whose write lost every try to other writes did nothing. It is put
+/// back, although its body began, and no attempt is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_loses_every_race_is_put_back_uncounted() {
+    const DB: &str = "ordo_claims_raced";
+    let pool = database(DB).await;
+    enqueue(&pool, "r").await;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let made = tries.clone();
+    let act: Act = Arc::new(move |_, _| {
+        let lost = made.fetch_add(1, Ordering::SeqCst) < 6;
+        Box::pin(async move {
+            if lost {
+                return Err(busy(PoolError::RetryExhausted {
+                    attempts: 6,
+                    last: Box::new(PoolError::Serialization("for the test".to_string().into())),
+                }));
+            }
+            Ok(())
+        })
+    });
+    let a = Replica::start(DB, With::new(act, 30)).await;
+    drains(&pool, Duration::from_secs(30)).await;
+    assert_eq!(a.began(), vec![("r".to_string(), 1); 7]);
+    assert!(dead(&pool).await.is_empty());
+}
+
+/// One tenant's database is away for 10 s, twice as long as 5 attempts a
+/// second apart last. Its runs have not begun, so none is given up on. They
+/// all run once it is back, and another tenant's never waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_of_a_tenant_whose_database_is_away_wait_and_none_is_given_up_on() {
+    const DB: &str = "ordo_claims_away";
+    let pool = database(DB).await;
+    enqueue_many(&pool, "tenant_x", "a", 60).await;
+    enqueue_many(&pool, "tenant_y", "b", 60).await;
+    let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let a = Replica::start(
+        DB,
+        With {
+            away: Some(("tenant_x", back.clone())),
+            settings: ClaimSettings {
+                retries: triggers::Retries {
+                    backoff_max_secs: 1,
+                    ..Default::default()
+                },
+                ..ClaimSettings::default()
+            },
+            ..With::new(finishes(), 30)
+        },
+    )
+    .await;
+    until(Duration::from_secs(5), "tenant_y's runs", || async {
+        a.began().len() == 60
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(a.began().len(), 60, "tenant_x's cannot begin");
+    assert!(dead(&pool).await.is_empty());
+    assert_eq!(queued(&pool).await, 60);
+    back.store(true, Ordering::SeqCst);
+    drains(&pool, Duration::from_secs(10)).await;
+    assert!(dead(&pool).await.is_empty());
+    assert_eq!(a.began().len(), 120);
+    assert!(a.began().iter().all(|(_, attempt)| *attempt == 1));
+}
+
+/// Reads the deployment's database on every pass, and fails when it cannot.
+struct Reads;
+
+impl Worker for Reads {
+    fn name(&self) -> &'static str {
+        "test.reads"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(50))
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            ctx.pool.rows("SELECT 1").await?;
+            Ok(Progress::idle())
+        })
+    }
+}
+
+/// The database is away for 5 s, as in a restart. Far more than 10 claims
+/// fail. The runner, and a worker that only fails, go on by themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_runner_goes_on_by_itself_after_the_database_was_away() {
+    const DB: &str = "ordo_claims_db_away";
+    let pool = database(DB).await;
+    let admin = Pool::connect(pg_cfg("postgres")).await.unwrap();
+    let a = Replica::start(
+        DB,
+        With {
+            others: vec![Arc::new(Reads)],
+            ..With::new(finishes(), 30)
+        },
+    )
+    .await;
+    enqueue(&pool, "before").await;
+    drains(&pool, Duration::from_secs(5)).await;
+    let allow = |yes: bool| format!("ALTER DATABASE {DB} WITH ALLOW_CONNECTIONS {yes}");
+    let end =
+        format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{DB}'");
+    admin.rows(&allow(false)).await.unwrap();
+    let away = Instant::now();
+    while away.elapsed() < Duration::from_secs(5) {
+        admin.rows(&end).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    admin.rows(&allow(true)).await.unwrap();
+    until(Duration::from_secs(10), "it can be reached", || async {
+        pool.rows("SELECT 1").await.is_ok()
+    })
+    .await;
+    enqueue(&pool, "after").await;
+    drains(&pool, Duration::from_secs(15)).await;
+    assert_eq!(a.began().last().unwrap().0, "after");
+    let health = a.sup.health();
+    for w in ["triggers.runner", "triggers.renew", "test.reads"] {
+        assert_eq!(health[w]["quarantined"], false, "{w}: {health}");
+    }
+}
+
+/// A run stops its replica each time while others are running beside it, so
+/// they lose an attempt with it. After 2 of those they run apart from it, and
+/// it alone ends in the dead letters.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_begun_beside_one_that_stops_its_replica_survive_it() {
+    const DB: &str = "ordo_claims_poison_begun";
+    let pool = database(DB).await;
+    enqueue_many(&pool, SPACE, "b", 8).await;
+    enqueue(&pool, "a_poison").await;
+    let act: Act = Arc::new(|run, _| {
+        let poison = run.run_key == "a_poison";
+        Box::pin(async move {
+            if poison {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(())
+        })
+    });
+    let mut most = 0;
+    for attempt in 1..=triggers::MAX_ATTEMPTS {
+        let r = Replica::start(DB, With::new(act.clone(), 1)).await;
+        let poison = ("a_poison".to_string(), attempt);
+        until(Duration::from_secs(60), "the poison runs", || async {
+            r.began().contains(&poison)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if attempt == 1 {
+            assert_eq!(r.began().len(), 9, "all were begun beside it");
+        }
+        most = most.max(r.began().iter().map(|b| b.1).max().unwrap());
+        r.kill();
+    }
+    assert_eq!(most, triggers::MAX_ATTEMPTS);
+    let last = Replica::start(DB, With::new(act, 1)).await;
+    drains(&pool, Duration::from_secs(60)).await;
+    drop(last);
+    let dead = dead(&pool).await;
+    let dead: Vec<_> = dead.iter().map(|d| d.run_key.as_str()).collect();
+    assert_eq!(dead, ["a_poison"]);
+}
+
+/// A tenant's backlog that moves fast, so none of it is ever refused, is
+/// ahead of another tenant's only run. That run does not wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_tenant_s_backlog_does_not_hold_up_another_tenant_s_run() {
+    const DB: &str = "ordo_claims_turns";
+    const BACKLOG: usize = 6000;
+    let pool = database(DB).await;
+    enqueue_many(&pool, "tenant_x", "a", BACKLOG).await;
+    enqueue_many(&pool, "tenant_y", "b", 1).await;
+    let act: Act = Arc::new(|_, _| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        })
+    });
+    let a = Replica::start(
+        DB,
+        With {
+            // About 1000 a second.
+            gate: Some(Arc::new(tokio::sync::Semaphore::new(20))),
+            ..With::new(act, 30)
+        },
+    )
+    .await;
+    let started = Instant::now();
+    let single = ("b0000".to_string(), 1);
+    until(Duration::from_secs(20), "the single run", || async {
+        a.began().contains(&single)
+    })
+    .await;
+    let ahead = a.began().len();
+    println!(
+        "the single run began after {:?}, behind {ahead}",
+        started.elapsed()
+    );
+    assert!(ahead < BACKLOG / 4, "{ahead} of the backlog went first");
+    assert_eq!(
+        a.counter("ordo_trigger_spared_total"),
+        0,
+        "none was refused"
+    );
+}
+
+/// A `coalesce` listener has 1 run at a time in a tenant with 2 replicas
+/// too, and each change is in exactly 1 run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coalesce_listener_has_1_run_at_a_time_on_2_replicas() {
+    const DB: &str = "ordo_claims_coalesce_2";
+    let pool = database(DB).await;
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (now, peak) = (running.clone(), most.clone());
+    let act: Act = Arc::new(move |_, _| {
+        let (now, peak) = (now.clone(), peak.clone());
+        Box::pin(async move {
+            peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            now.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    let with = || With {
+        listeners: vec![coalesced()],
+        ..With::new(act.clone(), 30)
+    };
+    let a = Replica::start(DB, with()).await;
+    let b = Replica::start(DB, with()).await;
+    let made: Vec<String> = (0..20).map(|n| format!("ord_{n:02}")).collect();
+    for id in &made {
+        change(&pool, id).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let seen = || {
+        let mut all: Vec<String> = ids(&a).into_iter().chain(ids(&b)).flatten().collect();
+        all.sort();
+        all
+    };
+    until(Duration::from_secs(20), "every change is run", || async {
+        seen().len() >= made.len() && queued(&pool).await == 0
+    })
+    .await;
+    assert_eq!(seen(), made);
+    assert_eq!(most.load(Ordering::SeqCst), 1);
 }

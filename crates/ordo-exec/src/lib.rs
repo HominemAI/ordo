@@ -816,7 +816,7 @@ impl Executor {
             .expect("write log")
             .open_batch(correlation.clone());
         let out = self
-            .racing(|alone| {
+            .racing(true, |alone| {
                 let w = work.clone();
                 self.attempt(
                     log.clone(),
@@ -834,8 +834,11 @@ impl Executor {
 
     /// The one retry loop: `attempt`, again from scratch each time it loses
     /// a race with another write, up to `ORDO_WRITE_RETRIES` more times. It
-    /// is told whether to take its turn alone ([`runs_alone`]).
-    async fn racing<F, Fut, T>(&self, mut attempt: F) -> Result<T, ExecFail>
+    /// is told whether to take its turn alone ([`runs_alone`]), which holds
+    /// up every write in the database, of every tenant, until it commits. A
+    /// request's write may; `may_stop_all` is false for work nobody waits
+    /// for, which is put back instead when it keeps losing.
+    async fn racing<F, Fut, T>(&self, may_stop_all: bool, mut attempt: F) -> Result<T, ExecFail>
     where
         F: FnMut(bool) -> Fut,
         Fut: std::future::Future<Output = Result<T, ExecFail>>,
@@ -843,7 +846,7 @@ impl Executor {
         let attempts = self.pool.write_attempts();
         let mut last = None;
         for n in 1..=attempts {
-            match attempt(runs_alone(n, attempts)).await {
+            match attempt(may_stop_all && runs_alone(n, attempts)).await {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
                     last = Some(e);
                     self.pool.lost_race(&self.space.0, n, attempts).await;
@@ -880,7 +883,7 @@ impl Executor {
         append_to: Option<ordo_commandlog::SpaceId>,
         peers: Option<peer_reads::PeerWrite>,
     ) -> Result<Option<serde_json::Value>, ExecFail> {
-        self.racing(|alone| {
+        self.racing(true, |alone| {
             self.write_attempt(
                 fixture.clone(),
                 log.clone(),
@@ -1656,9 +1659,10 @@ impl Executor {
     /// [`Executor::platform_write`] for a routine's run: the peer reads
     /// `work` makes are served through their doors with `peers`, as
     /// [`Executor::write_chained_served`] serves an op's, and a try that
-    /// lost a race with another write is made again, as an op's is. Runs go
-    /// in parallel, with each other and with requests, so a lost race is
-    /// ordinary and not the run's failure.
+    /// lost a race with another write is made again, as an op's is. A lost
+    /// race is ordinary for a run and not its failure. Unlike an op's, no try
+    /// takes the database for itself: a run's body may be slow, and every
+    /// tenant's writes would wait for it.
     pub async fn platform_write_served<W>(
         &self,
         log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
@@ -1674,7 +1678,7 @@ impl Executor {
             + Send
             + 'static,
     {
-        self.racing(|alone| {
+        self.racing(false, |alone| {
             let w = work.clone();
             self.attempt(
                 log.clone(),

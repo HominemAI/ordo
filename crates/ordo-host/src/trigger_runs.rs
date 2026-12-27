@@ -10,7 +10,7 @@
 //! are running. What limits them is what they use: a database's connections,
 //! a tenant's share of them. No order between runs is promised.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -28,18 +28,33 @@ use crate::worker::{
     TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED,
 };
 
-/// How often the runner looks for due runs when the last look found fewer
-/// than it had room for.
+// The periods below are not settings: nothing a deployment has or does
+// makes another value right.
+
+/// How often the runner looks for due runs when the last look found all of
+/// them. `ORDO_WORKER_TRIGGERS_RUNNER_TICK_MS` changes it.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 /// How often it looks for room when enough of its claims are still waiting.
+/// It reads memory only, so sooner than anything it waits for is soon enough.
 const ROOM_EVERY: Duration = Duration::from_millis(10);
 
-/// How often a replica looks for runs an older version claimed.
+/// The longest wait after a claim that failed. Short: when the database is
+/// back, due runs are already late.
+const CLAIM_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// How long a run that was lost before is left when another such run is
+/// running here. It may be a long one.
+const APART_WAIT_SECS: u64 = 8;
+
+/// How often a replica looks for runs an older version claimed. Small beside
+/// the grace it then gives them, 60 s at the least, and it reads an empty
+/// index.
 const ADOPT_EVERY: Duration = Duration::from_secs(30);
 
 /// How long shutdown waits for a run it has cut to stop, and then for
-/// settles still being tried.
+/// settles still being tried. Beside the shutdown's own grace, which is the
+/// setting: a body that was cut stops at its next statement.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// The three workers' names.
@@ -251,10 +266,21 @@ pub fn workers(
 /// `claim_rows` claims wait here for their run to begin ([`Start::begin`]),
 /// and a pass claims only what is missing from that.
 ///
+/// **Tenants take turns.** Runs are claimed oldest first, so a tenant with a
+/// backlog would keep the others waiting behind all of it. Each claim takes
+/// at most half of the free places, and at least every [`LOOK_EVERY`] a round
+/// of claims leaves out the tenants that already had theirs ([`Round`]).
+///
 /// A run that ends as busy is put back and spared. One refused at its
 /// tenant's share of the connections, or by a database of the tenant's own,
 /// has that tenant left alone for a busy wait; one refused by the pool
-/// everyone shares stops the claiming for as long.
+/// everyone shares stops the claiming for as long. One that could not reach its
+/// tenant's database has not begun, and is spared too, for longer each time.
+///
+/// **A run that was lost before runs apart.** When a replica stops, every run
+/// it had begun loses an attempt, whichever of them stopped it. Those that
+/// were lost twice begin 1 at a time on each replica, so from then on only
+/// the one that does it is there when it does.
 pub struct TriggersRunner {
     runs: Arc<Runs>,
     /// A task for each run in hand, until it is settled.
@@ -273,10 +299,37 @@ struct Runs {
     settings: ClaimSettings,
     /// Tenants that were busy, and until when their runs are left alone.
     busy: Mutex<HashMap<String, Instant>>,
-    /// The deployment was busy: claim nothing until then.
+    /// Tenants whose database could not be reached: how often in a row, and
+    /// until when their runs are left alone.
+    away: Mutex<HashMap<String, (i32, Instant)>>,
+    /// The deployment was busy, or its database away: claim nothing until
+    /// then.
     paused: Mutex<Option<Instant>>,
+    /// Claims that failed since the last that did not.
+    failed_claims: AtomicU64,
+    round: Mutex<Round>,
+    /// Held by the 1 run that was lost before and is running now.
+    apart: tokio::sync::Mutex<()>,
     /// Runs finished since the last pass reported them.
     finished: AtomicU64,
+}
+
+/// Which tenants have had their turn.
+struct Round {
+    /// Tenants whose runs were claimed since every tenant with due runs was
+    /// last known to have had some.
+    served: HashSet<String>,
+    /// When the ones left out are looked for next. Not on every claim: that
+    /// look reads past the whole backlog of the served.
+    next: Instant,
+}
+
+/// How a claim is made: how many it may take, and whose runs it leaves.
+struct Look {
+    n: usize,
+    skip: Vec<String>,
+    /// It leaves the tenants already served.
+    of_the_rest: bool,
 }
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -298,7 +351,14 @@ impl TriggersRunner {
                 queue,
                 settings,
                 busy: Mutex::default(),
+                away: Mutex::default(),
                 paused: Mutex::default(),
+                failed_claims: AtomicU64::new(0),
+                round: Mutex::new(Round {
+                    served: HashSet::new(),
+                    next: Instant::now(),
+                }),
+                apart: tokio::sync::Mutex::default(),
                 finished: AtomicU64::new(0),
             }),
             tasks: Mutex::new(JoinSet::new()),
@@ -362,6 +422,22 @@ enum Cut {
     TooLong,
 }
 
+/// Whether the run's write lost every one of its tries to other writes.
+fn raced(why: &ordo_fault::Fail) -> bool {
+    matches!(
+        why.store().and_then(ordo_exec::pool_cause),
+        Some(PoolError::RetryExhausted { .. })
+    )
+}
+
+/// How often a run may be lost beside others before it runs apart: twice, or
+/// once when that leaves it no attempt. After the first loss the runs that
+/// were lost together go in parallel again, because 1 lost replica is far more
+/// often an accident than a run, and a replica can have had hundreds.
+fn apart_after(retries: &Retries) -> i32 {
+    (retries.max_attempts - 1).clamp(1, 2)
+}
+
 impl Runs {
     /// How long a claim counts as waiting. Reaching a tenant and opening its
     /// write each wait for a connection once, for at most the acquire budget.
@@ -373,11 +449,81 @@ impl Runs {
     }
 
     /// The tenants to leave alone now.
-    fn busy_tenants(&self) -> Vec<String> {
-        let mut busy = held(&self.busy);
+    fn left_alone(&self) -> Vec<String> {
         let now = Instant::now();
+        let mut busy = held(&self.busy);
         busy.retain(|_, until| *until > now);
-        busy.keys().cloned().collect()
+        let away = held(&self.away);
+        let away = away.iter().filter(|(_, (_, until))| *until > now);
+        busy.keys().chain(away.map(|(t, _)| t)).cloned().collect()
+    }
+
+    /// The next claim to make, or `None` while there is no room for one.
+    fn look(&self, ctx: &WorkerCtx) -> Option<Look> {
+        let most = self.settings.claim_rows as usize;
+        let room = most.saturating_sub(self.leases.waiting(Runs::waits_at_most(ctx)));
+        let round = held(&self.round);
+        let of_the_rest = !round.served.is_empty() && round.next <= Instant::now();
+        // A round takes what room there is. Otherwise not for a few at a
+        // time: 3 quarters of the most are waiting, so nothing stands idle.
+        if room == 0 || (!of_the_rest && room * 4 < most) {
+            return None;
+        }
+        let mut skip = self.left_alone();
+        if of_the_rest {
+            skip.extend(round.served.iter().cloned());
+        }
+        Some(Look {
+            n: room.div_ceil(2),
+            skip,
+            of_the_rest,
+        })
+    }
+
+    /// `look` claimed runs of these tenants. Answers whether to look again at
+    /// once.
+    fn looked<'a>(&self, look: &Look, of: impl ExactSizeIterator<Item = &'a str>) -> bool {
+        let full = of.len() == look.n;
+        let mut round = held(&self.round);
+        round.served.extend(of.map(String::from));
+        if !full {
+            // Nobody is left out: the next round starts from the front.
+            round.served.clear();
+            round.next = Instant::now() + LOOK_EVERY;
+        }
+        full || look.of_the_rest
+    }
+
+    /// A claim could not be made. The database is away or busy, which is no
+    /// fault of this worker's and passes: wait, twice as long each time up to
+    /// [`CLAIM_RETRY_MAX`], and try on. The supervisor never hears of it, so
+    /// it never quarantines the runner for it.
+    fn claim_failed(&self, e: &PoolError) {
+        let n = self.failed_claims.fetch_add(1, Ordering::Relaxed) + 1;
+        let wait = LOOK_EVERY
+            .saturating_mul(1 << n.min(16))
+            .min(CLAIM_RETRY_MAX);
+        *held(&self.paused) = Some(Instant::now() + wait);
+        eprintln!(
+            "worker {RUNNER}: no runs could be claimed ({n} in a row), trying again in \
+             {} ms: {e}",
+            wait.as_millis()
+        );
+    }
+
+    /// Wait to be the only run here that was lost before, for at most a busy
+    /// wait. `Err` when another is running.
+    async fn apart(
+        &self,
+        claim: &Claim,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, tokio::time::error::Elapsed> {
+        if claim.lost < apart_after(&self.settings.retries) {
+            return Ok(None);
+        }
+        let wait = Duration::from_secs(self.settings.busy_wait_secs);
+        tokio::time::timeout(wait, self.apart.lock())
+            .await
+            .map(Some)
     }
 
     /// One run, from its claim to its settle.
@@ -388,6 +534,7 @@ impl Runs {
         run: Run,
         lease: Lease,
     ) {
+        let _apart;
         let how = match triggers::past_last_attempt(lease.claim(), &self.settings.retries) {
             Some(why) => {
                 eprintln!(
@@ -396,19 +543,37 @@ impl Runs {
                 );
                 triggers::dead_letter(lease.claim().counted(), &why)
             }
-            None => match self.execute(&ctx, handler, &run, &lease).await {
-                Some(how) => how,
-                None => return,
-            },
+            None => {
+                // Kept until the run is settled.
+                _apart = match self.apart(lease.claim()).await {
+                    Ok(turn) => turn,
+                    Err(_) => {
+                        let how = Settle::Spare {
+                            wait_secs: APART_WAIT_SECS,
+                        };
+                        self.settle(&ctx, &run, &lease, &how).await;
+                        return;
+                    }
+                };
+                match self.execute(&ctx, handler, &run, &lease).await {
+                    Some(how) => how,
+                    None => return,
+                }
+            }
         };
-        let landed = match lease.settle(&self.queue, &how).await {
+        self.settle(&ctx, &run, &lease, &how).await;
+    }
+
+    /// Settle the run, trying until it lands or its lease ends.
+    async fn settle(&self, ctx: &WorkerCtx, run: &Run, lease: &Lease, how: &Settle) {
+        let landed = match lease.settle(&self.queue, how).await {
             Ok(landed) => landed,
             Err(e) => {
                 eprintln!(
                     "worker {RUNNER}: run {} in {} was not settled, trying again: {e}",
                     run.run_key, run.space.0
                 );
-                match lease.settle_until_gone(&self.queue, &how).await {
+                match lease.settle_until_gone(&self.queue, how).await {
                     Ok(landed) => landed,
                     Err(e) => {
                         eprintln!(
@@ -421,7 +586,7 @@ impl Runs {
                 }
             }
         };
-        if settled(&ctx.metrics, &run, &how, landed) {
+        if settled(&ctx.metrics, run, how, landed) {
             self.finished.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -450,12 +615,21 @@ impl Runs {
             // 17n M1a: an attempt executed a body whichever way it ended,
             // so it is counted on every arm.
             ctx.metrics.usage_worker_run(&run.space.0);
+            held(&self.away).remove(&run.space.0);
         }
         let why = match outcome {
             Ok(Ok(Ok(()))) => return Some(Settle::Finish),
             Ok(Ok(Err(why))) => {
                 if why.store_class().is_some_and(|c| c.is_busy()) {
                     return Some(self.spare(ctx, run, &why).await);
+                }
+                if raced(&why) {
+                    // Every try lost to another write of the tenant, and
+                    // nothing it did landed.
+                    return Some(self.put_back(ctx, run));
+                }
+                if !start.begun() && !start.refused() && why.store_class().is_some() {
+                    return Some(self.not_reached(ctx, run, &why));
                 }
                 if start.refused() && !start.begun() {
                     // The body never executed.
@@ -507,6 +681,29 @@ impl Runs {
             run.run_key, run.space.0, run.attempts
         );
         Some(self.failed(lease.claim(), &why.to_string()))
+    }
+
+    /// The run could not begin, because its tenant's database could not be
+    /// reached. The run is put back with no attempt counted, and the tenant's
+    /// runs are left alone: 2 s, then twice as long each time.
+    fn not_reached(&self, ctx: &WorkerCtx, run: &Run, why: &ordo_fault::Fail) -> Settle {
+        let now = Instant::now();
+        let mut away = held(&self.away);
+        let (n, until) = away.entry(run.space.0.clone()).or_insert((0, now));
+        // The runs claimed together find out together: that is 1 time.
+        if *until <= now {
+            *n = n.saturating_add(1);
+            let wait = triggers::backoff_secs(*n, self.settings.retries.backoff_max_secs);
+            *until = now + Duration::from_secs(wait);
+            eprintln!(
+                "worker {RUNNER}: the runs of tenant {} wait {wait} s: {why}",
+                run.space.0
+            );
+        }
+        let wait_secs = (*until - now).as_secs() + 1;
+        ctx.metrics
+            .incr(TRIGGER_SPARED, &[("listener", &run.listener)]);
+        Settle::Spare { wait_secs }
     }
 
     fn failed(&self, claim: &Claim, why: &str) -> Settle {
@@ -562,18 +759,20 @@ impl Worker for TriggersRunner {
             if held(&runs.paused).is_some_and(|until| until > Instant::now()) {
                 return look_again(false);
             }
-            let most = runs.settings.claim_rows as usize;
-            let waiting = runs.leases.waiting(Runs::waits_at_most(ctx));
-            let room = most.saturating_sub(waiting);
-            // Not for a few at a time: 3 quarters of the most are waiting,
-            // so nothing stands idle meanwhile.
-            if room * 4 < most {
+            let Some(look) = runs.look(ctx) else {
                 ctx.cancel.sleep(ROOM_EVERY).await;
                 return look_again(true);
-            }
-            let skip = runs.busy_tenants();
+            };
             let claimed =
-                triggers::claim_runs(&runs.leases, &runs.queue, room as i64, &skip).await?;
+                triggers::claim_runs(&runs.leases, &runs.queue, look.n as i64, &look.skip).await;
+            let claimed = match claimed {
+                Ok(claimed) => claimed,
+                Err(e) => {
+                    runs.claim_failed(&e);
+                    return look_again(false);
+                }
+            };
+            runs.failed_claims.store(0, Ordering::Relaxed);
             if ctx.cancel.is_cancelled() {
                 // None was started, and this process is stopping: another
                 // replica takes them now. If this fails, their leases end.
@@ -581,8 +780,7 @@ impl Worker for TriggersRunner {
                 let _ = runs.leases.give_back(&runs.queue, unused).await;
                 return look_again(false);
             }
-            // As many as were asked for, so more may be due.
-            let more = claimed.len() == room;
+            let more = runs.looked(&look, claimed.iter().map(|(run, _)| run.space.0.as_str()));
             let shared = Arc::new(ctx.clone());
             let mut tasks = held(&self.tasks);
             for (run, lease) in claimed {

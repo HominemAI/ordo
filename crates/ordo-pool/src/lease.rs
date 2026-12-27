@@ -27,6 +27,12 @@
 //! written as a value worked out from the claim, never as one more or one
 //! less, so a statement sent twice changes nothing the second time.
 //!
+//! `lost` counts, the same way, the times work began and nothing settled it:
+//! its process stopped, or lost the claim. [`Mark::begin`] adds the one and
+//! any settle takes it back. Work that began beside work that stops its
+//! process loses an attempt with it and cannot be told from it, so a caller
+//! runs what was lost more than once apart from the others.
+//!
 //! # Whose clock
 //!
 //! Every instant in a row is the database's ([`crate::clock::DB_NOW`]),
@@ -69,8 +75,8 @@ pub struct KeyColumn {
 
 /// A queue table, described. Its names are the platform's own constants.
 ///
-/// The table has an integer `attempts`, a text `claimed_by` and an integer
-/// `spared` beside what is named here.
+/// The table has the integers `attempts`, `spared` and `lost` and a text
+/// `claimed_by` beside what is named here.
 #[derive(Debug, Clone, Copy)]
 pub struct Queue {
     pub table: &'static str,
@@ -119,6 +125,9 @@ pub struct Claim {
     /// How many of those do not count toward giving up on the row. This one
     /// is among them until its work begins.
     pub spared: i32,
+    /// How often work on this row began before this claim and was never
+    /// settled.
+    pub lost: i32,
 }
 
 impl Claim {
@@ -206,16 +215,17 @@ impl Queue {
     }
 
     /// `(VALUES ...) AS k(...)` over the claims, and the join to it. `k` has
-    /// each claim's own `spared` too.
+    /// each claim's own `spared` and `lost` too.
     fn listed(&self, claims: &[Claim]) -> (String, String) {
         let rows: Vec<String> = claims
             .iter()
             .map(|c| {
                 format!(
-                    "({}, {}, {})",
+                    "({}, {}, {}, {})",
                     self.key_values(c).join(", "),
                     c.attempts,
-                    c.spared
+                    c.spared,
+                    c.lost
                 )
             })
             .collect();
@@ -223,7 +233,7 @@ impl Queue {
         let on: Vec<String> = names.iter().map(|n| format!("r.{n} = k.{n}")).collect();
         (
             format!(
-                "(VALUES {}) AS k({}, \"attempts\", \"spared\")",
+                "(VALUES {}) AS k({}, \"attempts\", \"spared\", \"lost\")",
                 rows.join(", "),
                 names.join(", ")
             ),
@@ -289,7 +299,7 @@ impl Queue {
                \"spared\" = r.\"spared\" + 1, \"claimed_by\" = {by}{mark}, \
                {due} = (SELECT \"now\" FROM \"t\") + {lease_secs} + 1 \
              FROM \"next\" WHERE {on} \
-             RETURNING {answer}, r.\"attempts\", r.\"spared\"{payload}",
+             RETURNING {answer}, r.\"attempts\", r.\"spared\", r.\"lost\"{payload}",
             keys = self.key_list(""),
             table = self.table,
             order = order.join(", "),
@@ -320,8 +330,9 @@ pub async fn claim(
                 key: q.key_of(&r)?,
                 attempts: count(&r, k)?,
                 spared: count(&r, k + 1)?,
+                lost: count(&r, k + 2)?,
             };
-            Some((claim, r[k + 2..].to_vec()))
+            Some((claim, r[k + 3..].to_vec()))
         })
         .collect())
 }
@@ -340,7 +351,8 @@ pub async fn begin(
         let (values, on) = q.listed(piece);
         let rows = pool
             .rows(&format!(
-                "UPDATE \"{}\" AS r SET \"spared\" = k.\"spared\" - 1 \
+                "UPDATE \"{}\" AS r SET \"spared\" = k.\"spared\" - 1, \
+                   \"lost\" = k.\"lost\" + 1 \
                  FROM {values} WHERE {on} AND r.\"claimed_by\" = {} RETURNING {}",
                 q.table,
                 sql_lit(by.as_str()),
@@ -428,10 +440,12 @@ async fn put_back(
 ) -> Result<Settled, PoolError> {
     let rows = pool
         .rows(&format!(
-            "UPDATE \"{}\" SET {}, \"spared\" = {spared}, \"{}\" = {DB_NOW} + {wait_secs} \
+            "UPDATE \"{}\" SET {}, \"spared\" = {spared}, \"lost\" = {}, \
+               \"{}\" = {DB_NOW} + {wait_secs} \
              WHERE {} RETURNING 1",
             q.table,
             q.unclaimed(),
+            claim.lost,
             q.due,
             q.fenced(by, claim)
         ))
@@ -473,7 +487,8 @@ pub async fn release(
         let (values, on) = q.listed(piece);
         released += pool
             .rows(&format!(
-                "UPDATE \"{}\" AS r SET {}, \"spared\" = k.\"spared\", \"{}\" = {DB_NOW} \
+                "UPDATE \"{}\" AS r SET {}, \"spared\" = k.\"spared\", \
+                   \"lost\" = k.\"lost\", \"{}\" = {DB_NOW} \
                  FROM {values} WHERE {on} AND r.\"claimed_by\" = {} RETURNING 1",
                 q.table,
                 q.unclaimed(),
@@ -544,6 +559,8 @@ struct Entry {
     since: Instant,
     /// The work was marked as begun.
     begun: AtomicBool,
+    /// The work waits behind other work of its tenant ([`Mark::in_line`]).
+    lined: AtomicBool,
     /// The work ended and the claim is being settled. It is not renewed
     /// again, so a settle that never lands ends with the lease.
     settling: AtomicBool,
@@ -612,19 +629,39 @@ impl Leases {
             .collect()
     }
 
-    /// The claims whose work has neither begun nor ended, and that are
-    /// younger than `young`: the ones another replica with room could have
-    /// had. An older one is held up by something of its own, and must not
-    /// stop this process from claiming for everyone else.
+    /// The claims that are younger than `young` and not being worked on: the
+    /// work has not begun, or it ended and its settle has not landed. Another
+    /// replica with room could have had them. An older one is held up by
+    /// something of its own, and must not stop this process from claiming for
+    /// everyone else. One that stands in its tenant's line is not here: see
+    /// [`Leases::lines`].
     pub fn waiting(&self, young: Duration) -> usize {
         self.entries()
             .values()
             .filter(|e| {
-                !e.begun.load(Ordering::SeqCst)
-                    && !e.settling.load(Ordering::SeqCst)
-                    && e.since.elapsed() < young
+                let working = e.begun.load(Ordering::SeqCst) && !e.settling.load(Ordering::SeqCst);
+                !working && !e.lined.load(Ordering::SeqCst) && e.since.elapsed() < young
             })
             .count()
+    }
+
+    /// How many claims of each tenant wait behind that tenant's other work.
+    /// More of its rows would only make the line longer.
+    pub fn lines(&self) -> HashMap<String, usize> {
+        let at = self
+            .queue
+            .key
+            .iter()
+            .position(|k| k.name == self.queue.tenant);
+        let mut lines = HashMap::new();
+        for e in self.entries().values() {
+            if let Some(tenant) = at.and_then(|at| e.claim.key.get(at)) {
+                if e.lined.load(Ordering::SeqCst) {
+                    *lines.entry(tenant.clone()).or_default() += 1;
+                }
+            }
+        }
+        lines
     }
 
     /// Claim up to `n` due rows, none of a tenant in `skip`. Each comes with
@@ -655,6 +692,7 @@ impl Leases {
                     }),
                     since,
                     begun: AtomicBool::new(false),
+                    lined: AtomicBool::new(false),
                     settling: AtomicBool::new(false),
                     claim,
                 });
@@ -813,6 +851,12 @@ impl Mark {
             Settled::Lost => self.entry.lose(Gone::Claimed),
         }
         Ok(marked)
+    }
+
+    /// The work waits (or no longer waits) behind other work of its tenant,
+    /// with nothing but its claim in hand.
+    pub fn in_line(&self, waits: bool) {
+        self.entry.lined.store(waits, Ordering::SeqCst);
     }
 
     pub fn begun(&self) -> bool {

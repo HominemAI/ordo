@@ -98,6 +98,9 @@ pub struct Timing {
     pub leader_tick: Duration,
     /// How often the orphaned-cursor census is re-read.
     pub census_every: Duration,
+    /// Failures in a row before a worker is quarantined
+    /// (`ORDO_WORKER_QUARANTINE_AFTER`).
+    pub quarantine_after: u64,
 }
 
 impl Default for Timing {
@@ -106,6 +109,7 @@ impl Default for Timing {
             backoff_unit: Duration::from_secs(1),
             leader_tick: Duration::from_secs(5),
             census_every: Duration::from_secs(60),
+            quarantine_after: crate::supervisor::QUARANTINE_AFTER,
         }
     }
 }
@@ -227,8 +231,8 @@ impl Cancel {
 ///
 /// A run that failed answers why as a [`ordo_fault::Fail`]: refused in
 /// words, or its store's fault with the class kept (AGENTS.md rule 9). A
-/// busy fault is not the run's failure: the run is put back and no attempt
-/// is counted.
+/// busy fault is not the run's failure, and neither is any store fault before
+/// [`Start::begin`]: the run is put back and no attempt is counted.
 pub trait RunHandler: Send + Sync + 'static {
     fn handle<'a>(
         &'a self,

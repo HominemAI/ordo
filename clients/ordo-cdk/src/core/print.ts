@@ -208,6 +208,7 @@ function printField(f: FieldNode): string {
     s = `${f.name}: ${printType(f.kind.ty, f.textMax)}${f.optional ? '?' : ''}`;
   }
   if (f.unique) s += ' unique';
+  if (f.index) s += ' index';
   if (f.sealed) s += ' sealed';
   if (f.indexed) s += ' indexed';
   if (f.public) s += ' public';
@@ -276,6 +277,7 @@ function printEntity(e: EntityNode): string {
   for (const u of e.uniqueKeys) lines.push(`  unique (${u.join(', ')})`);
   for (const i of e.indexes) lines.push(`  index (${i.join(', ')})`);
   for (const c of e.checks) lines.push(`  check ${printCond(c)}`);
+  if (e.stdSealed) lines.push('  std sealed');
   if (e.acl) lines.push(`  acl (${e.acl.join(', ')})`);
   if (e.public) lines.push(e.public === 'cascade' ? '  public*' : '  public');
   if (e.accessRead) lines.push(`  access read ${printGuardClause(e.accessRead)}`);
@@ -460,6 +462,8 @@ function printParams(params: readonly ParamNode[]): string {
     .map((p) => {
       let s = `$${p.name}: ${printType(p.ty, p.textMax)}`;
       if (p.max) s += ` <= ${printExpr(p.max)}`;
+      // After the bound and before a default, as `param_decl` reads it.
+      if (p.filled) s += ' filled';
       if (p.default) s += ` = ${printExpr(p.default)}`;
       return s;
     })
@@ -500,20 +504,20 @@ function printRoutine(r: RoutineNode): string {
       : `  trigger when ${r.trigger.pattern}` +
         (r.trigger.modifiers ? ` ${r.trigger.modifiers}` : '');
   const run = `  run${printParams(r.params)}${printFlags(r.flags)}:`;
+  // `notify` sits between the trigger and `run`, the one place it parses.
+  const top = r.notify
+    ? [head, trigger, `  notify ${r.notify.level} ${strLit(r.notify.text)}`, run]
+    : [head, trigger, run];
   if (r.each) {
     return [
-      head,
-      trigger,
-      run,
+      ...top,
       ...printPipeline(r.each, '    '),
       '    each ->' + r.peerAt.map((a) => ` peer ${a.peer} at ${a.field}`).join(''),
       ...r.statements.map((w) => '      ' + printEmission(w)),
       '}',
     ].join('\n');
   }
-  return [head, trigger, run, ...r.statements.map((w) => '    ' + printWrite(w)), '}'].join(
-    '\n',
-  );
+  return [...top, ...r.statements.map((w) => '    ' + printWrite(w)), '}'].join('\n');
 }
 
 function printOp(o: OpNode): string {
@@ -661,6 +665,8 @@ export function printDeclaration(d: Declaration): string {
   switch (d.kind) {
     case 'domain':
       return d.version ? `domain ${d.name} @ ${d.version}` : `domain ${d.name}`;
+    case 'edition':
+      return `edition ${d.number}`;
     case 'peer':
       return [`peer ${d.name} {`, ...d.uses.map((op) => `  ${op}`), '}'].join('\n');
     case 'grant': {

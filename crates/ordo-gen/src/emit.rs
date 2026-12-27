@@ -14,6 +14,10 @@
 //! - a node kind with no builder spelling **fails `cargo build`** (no arm), or
 //!   fails loudly by name (an arm that returns `Err`), and the corpus report
 //!   lists it as a miss rather than skipping it;
+//! - a node *field* the emitter does not spell fails `cargo build` too: every
+//!   declaration struct is destructured without `..`, so a field added to the
+//!   AST has to be emitted, refused by name, or named here as layout (a span)
+//!   before this crate compiles again;
 //! - a node kind that *is* reachable in the corpus is emitted, run through
 //!   `synth`, reparsed, and compared against the original tree — so the
 //!   builder's spelling of it is checked against the parser's, not against
@@ -32,10 +36,12 @@
 use std::collections::BTreeMap;
 
 use ordo_syntax::decl::{
-    AggDecl, CheckDecl, EntityDecl, ExternalDecl, FieldDecl, FieldKind, FunctionDecl, GuardAtom,
-    GuardClause, GuardExpr, LetDecl, MatchKind, OpBody, OpDecl, ParamDecl, Pipeline, ProjItem,
-    ReassignTarget, ReleaseDecl, ReleaseEffect, ReleaseMode, RoutineDecl, RoutineTrigger, ScalarTy,
-    Source, SourceArg, Step, TakeCount, WriteStmt,
+    AggDecl, CheckDecl, DomainDecl, EditionDecl, EntityDecl, ExternalDecl, ExternalField,
+    FieldDecl, FieldKind, FunctionDecl, FunctionHost, FunctionLimits, GrantDecl, GuardAtom,
+    GuardClause, GuardExpr, LetDecl, MatchKind, OpBody, OpDecl, OpFlags, ParamDecl, PeerAt,
+    PeerDecl, PeerUse, Pipeline, ProjItem, ReassignTarget, ReleaseDecl, ReleaseEffect, ReleaseMode,
+    RoutineDecl, RoutineNotify, RoutineTrigger, ScalarTy, SecretDecl, Source, SourceArg, Step,
+    TakeCount, WriteStmt,
 };
 use ordo_syntax::{AggShape, CondArm, Condition, Expr, Program};
 use ordo_syntax::{AGGREGATE_SHAPES, ALLOCATE_MODES};
@@ -63,6 +69,7 @@ const IMPORTABLE: &[&str] = &[
     "domain",
     "durationLit",
     "each",
+    "edition",
     "entity",
     "every",
     "external",
@@ -104,67 +111,108 @@ const FUNCTION_BUILDER: &str = "fn";
 /// under — a relative path inside the package's own tests, the package name
 /// outside it.
 pub fn emit_program(program: &Program, import_from: &str) -> Result<String, String> {
+    // Every part of a program, by name: a part added to `Program` fails this
+    // build until it is emitted here or refused by name.
+    let Program {
+        domain,
+        edition,
+        entities,
+        ops,
+        release,
+        routines,
+        functions,
+        secrets,
+        auth,
+        externals,
+        peers,
+        grants,
+    } = program;
     let mut e = Emitter::default();
     let mut body = String::new();
     let mut synth_args: Vec<String> = Vec::new();
     let mut needs_external = false;
     let mut needs_key = false;
-    let needs_peer = !program.peers.is_empty();
-    let needs_grant = program.grants.iter().any(|g| !g.provider);
-    let needs_grant_provider = program.grants.iter().any(|g| g.provider);
-    let needs_secret = !program.secrets.is_empty();
-    let needs_function = !program.functions.is_empty();
+    let needs_peer = !peers.is_empty();
+    let needs_grant = grants.iter().any(|g| !g.provider);
+    let needs_grant_provider = grants.iter().any(|g| g.provider);
+    let needs_secret = !secrets.is_empty();
+    let needs_function = !functions.is_empty();
+    let needs_edition = edition.is_some();
 
-    if let Some(d) = &program.domain {
-        synth_args.push(match &d.version {
-            Some(v) => format!("domain({}, {})", ts::str_lit(&d.name.name), ts::str_lit(v)),
-            None => format!("domain({})", ts::str_lit(&d.name.name)),
+    if let Some(DomainDecl {
+        name,
+        version,
+        span: _,
+    }) = domain
+    {
+        synth_args.push(match version {
+            Some(v) => format!("domain({}, {})", ts::str_lit(&name.name), ts::str_lit(v)),
+            None => format!("domain({})", ts::str_lit(&name.name)),
         });
     }
-    if let Some(a) = &program.auth {
+    // `edition 2`. Absent is edition 1, and stays absent.
+    if let Some(EditionDecl { number, span: _ }) = edition {
+        synth_args.push(format!("edition({number})"));
+    }
+    if let Some(a) = auth {
         synth_args.push(auth_call(a));
     }
     // Peers print before the externals that read them, as `synth` requires.
-    for p in &program.peers {
-        let bind = e.bind(&p.name.name);
+    for PeerDecl {
+        name,
+        uses,
+        span: _,
+    } in peers
+    {
+        let bind = e.bind(&name.name);
         // A block lists the granter's ops this deployment calls (step G4).
-        let uses = p
-            .uses
+        let uses = uses
             .iter()
-            .map(|u| ts::str_lit(&u.op))
+            .map(|PeerUse { op, span: _ }| ts::str_lit(op))
             .collect::<Vec<_>>()
             .join(", ");
         body.push_str(&format!(
             "const {bind} = peer({}, [{uses}]);\n\n",
-            ts::str_lit(&p.name.name)
+            ts::str_lit(&name.name)
         ));
-        e.peers.insert(p.name.name.clone(), bind.clone());
+        e.peers.insert(name.name.clone(), bind.clone());
         synth_args.push(bind);
     }
     // A grant's lines are strings, as written; what they match is the
     // apply's question.
-    for g in &program.grants {
-        let lines = g
-            .lines
+    for g in grants {
+        let GrantDecl {
+            name,
+            provider,
+            as_itself,
+            lines,
+            span: _,
+        } = g;
+        let lines = lines
             .iter()
             .map(|l| ts::str_lit(&l.text()))
             .collect::<Vec<_>>()
             .join(", ");
-        let name = ts::str_lit(&g.name.name);
-        synth_args.push(if g.provider {
-            format!("grantProvider({name}, [{lines}])")
-        } else if g.as_itself {
-            format!("grant({name}, [{lines}], {{ asItself: true }})")
-        } else {
-            format!("grant({name}, [{lines}])")
+        let lit = ts::str_lit(&name.name);
+        synth_args.push(match (provider, as_itself) {
+            (true, true) => {
+                return Err(format!(
+                    "`grant provider {} as itself`: the CDK's `grantProvider` is on \
+                     behalf of a person only",
+                    name.name
+                ))
+            }
+            (true, false) => format!("grantProvider({lit}, [{lines}])"),
+            (false, true) => format!("grant({lit}, [{lines}], {{ asItself: true }})"),
+            (false, false) => format!("grant({lit}, [{lines}])"),
         });
     }
-    for ent in &program.entities {
+    for ent in entities {
         let bind = e.bind(&ent.name.name);
         body.push_str(&format!("const {bind} = {};\n\n", e.entity(ent)?));
         synth_args.push(bind);
     }
-    for ext in &program.externals {
+    for ext in externals {
         // `external(...)` and its `key.<ty>(...)` line are written by `Emitter::external`.
         needs_external = true;
         needs_key = true;
@@ -172,30 +220,35 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
         body.push_str(&format!("const {bind} = {};\n\n", e.external(ext)?));
         synth_args.push(bind);
     }
-    for op in &program.ops {
+    for op in ops {
         let bind = e.bind(&op.name.name);
         body.push_str(&format!("const {bind} = {};\n\n", e.op(op)?));
         synth_args.push(bind);
     }
-    for r in &program.routines {
+    for r in routines {
         let bind = e.bind(&r.name.name);
         body.push_str(&format!("const {bind} = {};\n\n", e.routine(r)?));
         synth_args.push(bind);
     }
-    if let Some(r) = &program.release {
+    if let Some(r) = release {
         synth_args.push(e.release(r)?);
     }
     // `secret name for host, …`, or the bare signing key `secret name`.
-    for sd in &program.secrets {
-        let name = ts::str_lit(&sd.name.name);
-        synth_args.push(if sd.hosts.is_empty() {
+    for SecretDecl {
+        name,
+        hosts,
+        span: _,
+    } in secrets
+    {
+        let name = ts::str_lit(&name.name);
+        synth_args.push(if hosts.is_empty() {
             format!("secret({name})")
         } else {
-            let hosts: Vec<String> = sd.hosts.iter().map(|h| ts::str_lit(h)).collect();
+            let hosts: Vec<String> = hosts.iter().map(|h| ts::str_lit(h)).collect();
             format!("secret({name}, [{}])", hosts.join(", "))
         });
     }
-    for f in &program.functions {
+    for f in functions {
         let bind = e.bind(&f.name.name);
         body.push_str(&format!("const {bind} = {};\n\n", e.function(f)?));
         synth_args.push(bind);
@@ -224,6 +277,9 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
                 needs_secret
             } else if *n == FUNCTION_BUILDER {
                 needs_function
+            } else if *n == "edition" {
+                // Also a field name (`edition: t.int()`); its use is a call.
+                needs_edition
             } else {
                 mentioned
             }
@@ -287,16 +343,30 @@ fn limit_size(function: &str, bytes: u64) -> Result<String, String> {
 /// both sides of the round trip.
 fn auth_call(a: &ordo_syntax::AuthDecl) -> String {
     use ordo_syntax::{ProviderSource, Provisioning, RememberMax};
+    // Every clause by name, as `emit_program` takes `Program`.
+    let ordo_syntax::AuthDecl {
+        methods,
+        providers,
+        passkey_name,
+        provisioning,
+        self_serve,
+        guest,
+        linking,
+        second_factor,
+        user_verification,
+        session,
+        remember,
+        span: _,
+    } = a;
     let s = |t: &str| ts::str_lit(t);
     let d = |x: &ordo_syntax::AuthDuration| ts::str_lit(&x.spelled());
     let mut keys: Vec<String> = Vec::new();
-    if let Some(m) = &a.methods {
+    if let Some(m) = methods {
         let names: Vec<String> = m.names.iter().map(|n| s(&n.name)).collect();
         keys.push(format!("methods: [{}]", names.join(", ")));
     }
-    if !a.providers.is_empty() {
-        let ps: Vec<String> = a
-            .providers
+    if !providers.is_empty() {
+        let ps: Vec<String> = providers
             .iter()
             .map(|p| {
                 let how = match &p.source {
@@ -313,10 +383,10 @@ fn auth_call(a: &ordo_syntax::AuthDecl) -> String {
             .collect();
         keys.push(format!("providers: {{ {} }}", ps.join(", ")));
     }
-    if let Some(t) = &a.passkey_name {
+    if let Some(t) = passkey_name {
         keys.push(format!("passkeyName: {}", s(&t.text)));
     }
-    if let Some(p) = &a.provisioning {
+    if let Some(p) = provisioning {
         keys.push(match &p.mode {
             Provisioning::Domains(ds) => format!(
                 "provisioning: {{ domains: [{}] }}",
@@ -325,10 +395,10 @@ fn auth_call(a: &ordo_syntax::AuthDecl) -> String {
             other => format!("provisioning: {}", s(other.mode())),
         });
     }
-    if let Some(x) = &a.self_serve {
+    if let Some(x) = self_serve {
         keys.push(format!("selfServe: {}", x.on));
     }
-    if let Some(g) = &a.guest {
+    if let Some(g) = guest {
         let keep = g
             .keep
             .as_ref()
@@ -336,7 +406,7 @@ fn auth_call(a: &ordo_syntax::AuthDecl) -> String {
             .unwrap_or_default();
         keys.push(format!("guest: {{ on: {}{keep} }}", g.on));
     }
-    if let Some(l) = &a.linking {
+    if let Some(l) = linking {
         let window = l
             .window
             .as_ref()
@@ -344,13 +414,13 @@ fn auth_call(a: &ordo_syntax::AuthDecl) -> String {
             .unwrap_or_default();
         keys.push(format!("linking: {{ on: {}{window} }}", l.on));
     }
-    if let Some(x) = &a.second_factor {
+    if let Some(x) = second_factor {
         keys.push(format!("secondFactor: {}", s(x.level.as_str())));
     }
-    if let Some(x) = &a.user_verification {
+    if let Some(x) = user_verification {
         keys.push(format!("userVerification: {}", s(x.level.as_str())));
     }
-    if let Some(x) = &a.session {
+    if let Some(x) = session {
         let mut v = format!("token: {}", d(&x.token));
         if let Some(m) = &x.max {
             v.push_str(&format!(", max: {}", d(m)));
@@ -360,7 +430,7 @@ fn auth_call(a: &ordo_syntax::AuthDecl) -> String {
         }
         keys.push(format!("session: {{ {v} }}"));
     }
-    if let Some(r) = &a.remember {
+    if let Some(r) = remember {
         let mut v = format!("on: {}", r.on);
         if let Some(i) = &r.idle {
             v.push_str(&format!(", idle: {}", d(i)));
@@ -471,25 +541,49 @@ impl Emitter {
     // ── shapes ───────────────────────────────────────────────────────────
 
     fn entity(&self, e: &EntityDecl) -> Result<String, String> {
-        let fields: Vec<String> = e
-            .fields
+        let EntityDecl {
+            name,
+            key,
+            prev,
+            prev_span: _,
+            fields,
+            access_read,
+            access_write,
+            acl,
+            unique_keys,
+            indexes,
+            checks,
+            std_sealed,
+            public,
+            span: _,
+        } = e;
+        let fields: Vec<String> = fields
             .iter()
             .map(|f| self.field(f))
             .collect::<Result<_, _>>()?;
-        let opts = match &e.key {
-            Some(k) => format!(", {{ key: {} }}", ts::str_lit(&k.name)),
-            None => String::new(),
+        // `(key: proj, prev: clients)`: both are options of `entity()`.
+        let mut opts: Vec<String> = Vec::new();
+        if let Some(k) = key {
+            opts.push(format!("key: {}", ts::str_lit(&k.name)));
+        }
+        if let Some(p) = prev {
+            opts.push(format!("prev: {}", ts::str_lit(&p.name)));
+        }
+        let opts = if opts.is_empty() {
+            String::new()
+        } else {
+            format!(", {{ {} }}", opts.join(", "))
         };
         let mut s = format!(
             "entity({}, {{\n{}\n}}{opts})",
-            ts::str_lit(&e.name.name),
+            ts::str_lit(&name.name),
             fields
                 .iter()
                 .map(|f| format!("  {f},"))
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
-        for u in &e.unique_keys {
+        for u in unique_keys {
             s.push_str(&format!(
                 "\n  .unique({})",
                 u.iter()
@@ -498,7 +592,7 @@ impl Emitter {
                     .join(", ")
             ));
         }
-        for i in &e.indexes {
+        for i in indexes {
             s.push_str(&format!(
                 "\n  .index({})",
                 i.iter()
@@ -507,11 +601,14 @@ impl Emitter {
                     .join(", ")
             ));
         }
-        for c in &e.checks {
-            let CheckDecl { cond, .. } = c;
+        for c in checks {
+            let CheckDecl { cond, span: _ } = c;
             s.push_str(&format!("\n  .check({})", self.cond(cond)?));
         }
-        if let Some(levels) = &e.acl {
+        if *std_sealed {
+            s.push_str("\n  .stdSealed()");
+        }
+        if let Some(levels) = acl {
             s.push_str(&format!(
                 "\n  .acl({})",
                 levels
@@ -521,17 +618,17 @@ impl Emitter {
                     .join(", ")
             ));
         }
-        if let Some(mark) = &e.public {
+        if let Some(mark) = public {
             s.push_str(if mark.cascade {
                 "\n  .publicAll()"
             } else {
                 "\n  .public()"
             });
         }
-        if let Some(gr) = &e.access_read {
+        if let Some(gr) = access_read {
             s.push_str(&format!("\n  .accessRead({})", self.guard_clause(gr)?));
         }
-        if let Some(gw) = &e.access_write {
+        if let Some(gw) = access_write {
             s.push_str(&format!("\n  .accessWrite({})", self.guard_clause(gw)?));
         }
         Ok(s)
@@ -540,64 +637,126 @@ impl Emitter {
     /// An `external`: the key line, then each mapped field with its
     /// `.column()`, then `.public()` and `.accessRead()` as `entity` does.
     fn external(&self, x: &ExternalDecl) -> Result<String, String> {
+        let ExternalDecl {
+            name,
+            key,
+            schema,
+            table,
+            shared,
+            public,
+            key_column,
+            key_ty,
+            fields,
+            access_read,
+            span: _,
+        } = x;
+        if !shared {
+            // The parser refuses an external without `shared`; the CDK
+            // builds only the shared form.
+            return Err(format!(
+                "external `{}` is not `shared`; the CDK builds `shared: true` only",
+                name.name
+            ));
+        }
         let mut lines = vec![format!(
             "  id: key.{}({}),",
-            x.key_ty.as_str(),
-            ts::str_lit(&x.key_column.name)
+            key_ty.as_str(),
+            ts::str_lit(&key_column.name)
         )];
-        for f in &x.fields {
-            let mut s = match &f.kind {
-                FieldKind::Ref { target, .. } => format!("t.ref({})", ts::str_lit(&target.name)),
+        for f in fields {
+            let ExternalField {
+                name: fname,
+                kind,
+                optional,
+                column,
+                public,
+            } = f;
+            let mut s = match kind {
+                FieldKind::Ref {
+                    target,
+                    owned: false,
+                    tree: false,
+                } => format!("t.ref({})", ts::str_lit(&target.name)),
+                FieldKind::Ref { .. } => {
+                    return Err(format!(
+                        "`{}.{}`: an external ref is never `owned` or `tree`",
+                        name.name, fname.name
+                    ))
+                }
                 FieldKind::Scalar(ty) => self.scalar_ctor(*ty)?,
             };
-            if f.optional {
+            if *optional {
                 s.push_str(".optional()");
             }
-            if f.public {
+            if *public {
                 s.push_str(".public()");
             }
-            s.push_str(&format!(".column({})", ts::str_lit(&f.column.name)));
-            lines.push(format!("  {}: {s},", ts::key(&f.name.name)));
+            s.push_str(&format!(".column({})", ts::str_lit(&column.name)));
+            lines.push(format!("  {}: {s},", ts::key(&fname.name)));
         }
-        let mut opts = match self.peers.get(&x.schema.name) {
-            Some(bind) => format!("peer: {bind}, table: {}", ts::str_lit(&x.table.name)),
+        let mut opts = match self.peers.get(&schema.name) {
+            Some(bind) => format!("peer: {bind}, table: {}", ts::str_lit(&table.name)),
             None => format!(
                 "schema: {}, table: {}",
-                ts::str_lit(&x.schema.name),
-                ts::str_lit(&x.table.name)
+                ts::str_lit(&schema.name),
+                ts::str_lit(&table.name)
             ),
         };
-        if let Some(k) = &x.key {
+        if let Some(k) = key {
             opts.push_str(&format!(", key: {}", ts::str_lit(&k.name)));
         }
         opts.push_str(", shared: true");
         let mut s = format!(
             "external({}, {{\n{}\n}}, {{ {opts} }})",
-            ts::str_lit(&x.name.name),
+            ts::str_lit(&name.name),
             lines.join("\n"),
         );
-        if x.public.is_some() {
+        if public.is_some() {
             s.push_str("\n  .public()");
         }
-        if let Some(gr) = &x.access_read {
+        if let Some(gr) = access_read {
             s.push_str(&format!("\n  .accessRead({})", self.guard_clause(gr)?));
         }
         Ok(s)
     }
 
     fn field(&self, f: &FieldDecl) -> Result<String, String> {
-        let mut s = match &f.kind {
+        let FieldDecl {
+            name,
+            kind,
+            optional,
+            text_max,
+            default,
+            unique,
+            index,
+            sealed,
+            indexed,
+            refinable,
+            private,
+            inline,
+            normalize,
+            public,
+            prev,
+            prev_span: _,
+            span: _,
+        } = f;
+        let mut s = match kind {
             // The target is always the string spelling, never the binding of
             // an already-declared entity: a tree self-edge references the
             // entity being declared, so a binding would be a use-before-init
             // in half the schemas that have one.
             FieldKind::Ref { target, .. } => format!("t.ref({})", ts::str_lit(&target.name)),
-            FieldKind::Scalar(ty) => self.typed(*ty, f.text_max)?,
+            FieldKind::Scalar(ty) => self.typed(*ty, *text_max)?,
         };
-        if f.optional {
+        if *optional {
             s.push_str(".optional()");
         }
-        if let FieldKind::Ref { owned, tree, .. } = &f.kind {
+        if let FieldKind::Ref {
+            owned,
+            tree,
+            target: _,
+        } = kind
+        {
             if *owned {
                 s.push_str(".owned()");
             }
@@ -605,34 +764,33 @@ impl Emitter {
                 s.push_str(".tree()");
             }
         }
-        if f.unique {
-            s.push_str(".unique()");
+        for (on, call) in [
+            (*unique, ".unique()"),
+            (*index, ".index()"),
+            (*sealed, ".sealed()"),
+            (*indexed, ".indexed()"),
+            (*public, ".public()"),
+            (*refinable, ".refinable()"),
+            (*inline, ".inline()"),
+            (*private, ".private()"),
+        ] {
+            if on {
+                s.push_str(call);
+            }
         }
-        if f.sealed {
-            s.push_str(".sealed()");
-        }
-        if f.indexed {
-            s.push_str(".indexed()");
-        }
-        if f.public {
-            s.push_str(".public()");
-        }
-        if f.refinable {
-            s.push_str(".refinable()");
-        }
-        if f.inline {
-            s.push_str(".inline()");
-        }
-        if f.private {
-            s.push_str(".private()");
-        }
-        if let Some(n) = &f.normalize {
+        if let Some(n) = normalize {
             s.push_str(&format!(".normalize({})", ts::str_lit(&n.name)));
         }
-        if let Some(d) = &f.default {
+        // `prev(name)`, `prev(first, last)`, `prev(orders.note)`: the
+        // field's names in the version serving now.
+        if !prev.is_empty() {
+            let names: Vec<String> = prev.iter().map(|p| ts::str_lit(&p.text())).collect();
+            s.push_str(&format!(".prev({})", names.join(", ")));
+        }
+        if let Some(d) = default {
             s.push_str(&format!(".default({})", self.expr(d)?));
         }
-        Ok(format!("{}: {s}", ts::key(&f.name.name)))
+        Ok(format!("{}: {s}", ts::key(&name.name)))
     }
 
     /// [`Self::scalar_ctor`], with a `text(64)` bound as `t.text(64)`.
@@ -651,28 +809,49 @@ impl Emitter {
     /// parser's clause order. It answers `json` and is called `by member`,
     /// the only forms the CDK builds; any other is refused by name.
     fn function(&mut self, f: &FunctionDecl) -> Result<String, String> {
-        let name = &f.name.name;
-        if f.returns.name != "json" {
+        let FunctionDecl {
+            name,
+            domain,
+            params,
+            returns,
+            by,
+            code,
+            code_span: _,
+            egress,
+            secrets,
+            uses,
+            limits,
+            nopause,
+            call_span: _,
+            span: _,
+        } = f;
+        let FunctionLimits {
+            wall_ms,
+            cpu_ms,
+            memory_bytes,
+            span: _,
+        } = limits;
+        let name = &name.name;
+        if returns.name != "json" {
             return Err(format!(
                 "function `{name}` answers `{}`; the CDK builds `-> json`",
-                f.returns.name
+                returns.name
             ));
         }
-        if f.by.name != "member" {
+        if by.name != "member" {
             return Err(format!(
                 "function `{name}` is `by {}`; the CDK builds `by member`",
-                f.by.name
+                by.name
             ));
         }
         // No `p.` namespace is in scope: a default naming a parameter is
         // spelled `param('x')`.
         self.declared.clear();
         let mut keys: Vec<String> = Vec::new();
-        if let Some(d) = &f.domain {
+        if let Some(d) = domain {
             keys.push(format!("in: {}", ts::str_lit(&d.name)));
         }
-        let params: Vec<String> = f
-            .params
+        let params: Vec<String> = params
             .iter()
             .map(|p| self.param(p))
             .collect::<Result<_, _>>()?;
@@ -681,7 +860,7 @@ impl Emitter {
         } else {
             format!("call: {{ {} }}", params.join(", "))
         });
-        keys.push(format!("code: {}", ts::str_lit(&f.code)));
+        keys.push(format!("code: {}", ts::str_lit(code)));
         let list = |items: Vec<&str>| {
             items
                 .iter()
@@ -689,32 +868,35 @@ impl Emitter {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        if !f.egress.is_empty() {
-            let hosts = f.egress.iter().map(|h| h.name.as_str()).collect();
+        if !egress.is_empty() {
+            let hosts = egress
+                .iter()
+                .map(|FunctionHost { name, span: _ }| name.as_str())
+                .collect();
             keys.push(format!("egress: [{}]", list(hosts)));
         }
-        if !f.secrets.is_empty() {
-            let names = f.secrets.iter().map(|s| s.name.as_str()).collect();
+        if !secrets.is_empty() {
+            let names = secrets.iter().map(|s| s.name.as_str()).collect();
             keys.push(format!("secrets: [{}]", list(names)));
         }
-        if !f.uses.is_empty() {
-            let names = f.uses.iter().map(|s| s.name.as_str()).collect();
+        if !uses.is_empty() {
+            let names = uses.iter().map(|s| s.name.as_str()).collect();
             keys.push(format!("uses: [{}]", list(names)));
         }
         let mut limits: Vec<String> = Vec::new();
-        if let Some(ms) = f.limits.wall_ms {
-            limits.push(format!("wall: {}", ts::str_lit(&limit_duration(ms))));
+        if let Some(ms) = wall_ms {
+            limits.push(format!("wall: {}", ts::str_lit(&limit_duration(*ms))));
         }
-        if let Some(ms) = f.limits.cpu_ms {
-            limits.push(format!("cpu: {}", ts::str_lit(&limit_duration(ms))));
+        if let Some(ms) = cpu_ms {
+            limits.push(format!("cpu: {}", ts::str_lit(&limit_duration(*ms))));
         }
-        if let Some(b) = f.limits.memory_bytes {
-            limits.push(format!("memory: {}", ts::str_lit(&limit_size(name, b)?)));
+        if let Some(b) = memory_bytes {
+            limits.push(format!("memory: {}", ts::str_lit(&limit_size(name, *b)?)));
         }
         if !limits.is_empty() {
             keys.push(format!("limit: {{ {} }}", limits.join(", ")));
         }
-        if f.nopause {
+        if *nopause {
             keys.push("nopause: true".to_string());
         }
         Ok(format!(
@@ -765,7 +947,7 @@ impl Emitter {
 
     fn guard_clause(&self, c: &GuardClause) -> Result<String, String> {
         Ok(match c {
-            GuardClause::Open { .. } => "g.OPEN".to_string(),
+            GuardClause::Open { span: _ } => "g.OPEN".to_string(),
             GuardClause::Walk(w) => format!("g.walk({})", self.guard_expr(w)?),
         })
     }
@@ -799,8 +981,12 @@ impl Emitter {
                     }
                 }
             }
-            GuardAtom::Bare { path, .. } => format!("g.bare({})", ts::str_lit(&dotted(path))),
-            GuardAtom::Step { path, inner, .. } => format!(
+            GuardAtom::Bare { path, span: _ } => format!("g.bare({})", ts::str_lit(&dotted(path))),
+            GuardAtom::Step {
+                path,
+                inner,
+                span: _,
+            } => format!(
                 "g.step({}, {})",
                 ts::str_lit(&dotted(path)),
                 self.guard_expr(inner)?
@@ -811,8 +997,12 @@ impl Emitter {
     // ── release ──────────────────────────────────────────────────────────
 
     fn release(&self, r: &ReleaseDecl) -> Result<String, String> {
-        let effects: Vec<String> = r
-            .effects
+        let ReleaseDecl {
+            mode,
+            effects,
+            span: _,
+        } = r;
+        let effects: Vec<String> = effects
             .iter()
             .map(|e| self.release_effect(e))
             .collect::<Result<_, _>>()?;
@@ -821,9 +1011,9 @@ impl Emitter {
         } else {
             format!("[{}]", effects.join(", "))
         };
-        Ok(match &r.mode {
-            ReleaseMode::Open { .. } => format!("release.member.open({tail})"),
-            ReleaseMode::Locked { .. } => format!("release.member.locked({tail})"),
+        Ok(match mode {
+            ReleaseMode::Open { span: _ } => format!("release.member.open({tail})"),
+            ReleaseMode::Locked { span: _ } => format!("release.member.locked({tail})"),
             ReleaseMode::When(c) => {
                 let disjuncts: Vec<String> = c
                     .disjuncts
@@ -831,14 +1021,21 @@ impl Emitter {
                     .map(|d| {
                         let atoms: Vec<String> = d
                             .iter()
-                            .map(|a| {
-                                Ok::<String, String>(format!(
-                                    "rel.{}({}, {})",
-                                    if a.negated { "none" } else { "has" },
-                                    ts::str_lit(&a.entity.name),
-                                    self.guard_expr(&a.inner)?
-                                ))
-                            })
+                            .map(
+                                |ordo_syntax::decl::ReleaseAtom {
+                                     negated,
+                                     entity,
+                                     inner,
+                                     span: _,
+                                 }| {
+                                    Ok::<String, String>(format!(
+                                        "rel.{}({}, {})",
+                                        if *negated { "none" } else { "has" },
+                                        ts::str_lit(&entity.name),
+                                        self.guard_expr(inner)?
+                                    ))
+                                },
+                            )
                             .collect::<Result<_, _>>()?;
                         Ok::<String, String>(format!("rel.all({})", atoms.join(", ")))
                     })
@@ -855,7 +1052,11 @@ impl Emitter {
 
     fn release_effect(&self, e: &ReleaseEffect) -> Result<String, String> {
         Ok(match e {
-            ReleaseEffect::Remove { entity, field, .. } => format!(
+            ReleaseEffect::Remove {
+                entity,
+                field,
+                span: _,
+            } => format!(
                 "rel.remove({})",
                 ts::str_lit(&format!("{}.{}", entity.name, field.name))
             ),
@@ -866,7 +1067,7 @@ impl Emitter {
                     .iter()
                     .map(|t| {
                         Ok::<String, String>(match t {
-                            ReassignTarget::Owner { .. } => "rel.owner".to_string(),
+                            ReassignTarget::Owner { span: _ } => "rel.owner".to_string(),
                             ReassignTarget::Lookup {
                                 entity,
                                 inner,
@@ -893,18 +1094,24 @@ impl Emitter {
     // ── ops ──────────────────────────────────────────────────────────────
 
     fn op(&mut self, o: &OpDecl) -> Result<String, String> {
-        self.declared = o.params.iter().map(|p| p.name.name.clone()).collect();
-        let params: Vec<String> = o
-            .params
+        let OpDecl {
+            name,
+            params,
+            flags,
+            body,
+            span: _,
+        } = o;
+        self.declared = params.iter().map(|p| p.name.name.clone()).collect();
+        let param_list: Vec<String> = params
             .iter()
             .map(|p| self.param(p))
             .collect::<Result<_, _>>()?;
-        let params_obj = if params.is_empty() {
+        let params_obj = if param_list.is_empty() {
             "{}".to_string()
         } else {
-            format!("{{ {} }}", params.join(", "))
+            format!("{{ {} }}", param_list.join(", "))
         };
-        let body = match &o.body {
+        let body = match body {
             OpBody::Read(pipe) => self.pipeline(pipe, "b")?,
             OpBody::Write(stmts) => {
                 let out: Vec<String> = stmts
@@ -917,28 +1124,30 @@ impl Emitter {
         // `p` is named even when unused; TypeScript's `noUnusedParameters`
         // ignores an unused parameter that is not followed by a used one, and
         // a body with no parameters never mentions it.
-        let head = if o.params.is_empty() { "(b)" } else { "(b, p)" };
+        let head = if params.is_empty() { "(b)" } else { "(b, p)" };
         let mut s = format!(
             "op({}, {params_obj}, {head} =>\n  {body})",
-            ts::str_lit(&o.name.name)
+            ts::str_lit(&name.name)
         );
-        if o.flags.unbounded {
-            s.push_str("\n  .unbounded()");
-        }
-        if o.flags.unguarded {
-            s.push_str("\n  .unguarded()");
-        }
-        if o.flags.reproducible {
-            s.push_str("\n  .reproducible()");
-        }
-        if o.flags.nopause {
-            s.push_str("\n  .nopause()");
-        }
-        if o.flags.public {
-            s.push_str("\n  .public()");
-        }
-        if o.flags.download {
-            s.push_str("\n  .download()");
+        let OpFlags {
+            unbounded,
+            unguarded,
+            reproducible,
+            nopause,
+            public,
+            download,
+        } = flags;
+        for (on, call) in [
+            (unbounded, "\n  .unbounded()"),
+            (unguarded, "\n  .unguarded()"),
+            (reproducible, "\n  .reproducible()"),
+            (nopause, "\n  .nopause()"),
+            (public, "\n  .public()"),
+            (download, "\n  .download()"),
+        ] {
+            if *on {
+                s.push_str(call);
+            }
         }
         Ok(s)
     }
@@ -946,14 +1155,37 @@ impl Emitter {
     // ── routines ─────────────────────────────────────────────────────────
 
     fn routine(&mut self, r: &RoutineDecl) -> Result<String, String> {
-        if r.notify.is_some() {
+        let RoutineDecl {
+            name,
+            domain,
+            trigger,
+            trigger_span: _,
+            params,
+            flags,
+            each,
+            peer_at,
+            body,
+            notify,
+            span: _,
+        } = r;
+        let OpFlags {
+            unbounded,
+            unguarded,
+            reproducible,
+            nopause,
+            public,
+            download,
+        } = flags;
+        // The `run` header takes four flags; the parser never sets these two.
+        if *public || *download {
             return Err(format!(
-                "routine `{}` says `notify`, which the CDK cannot spell yet; keep it in `.ordo`",
-                r.name.name
+                "routine `{}`: a `run` header takes `unbounded`, `unguarded`, `reproducible` \
+                 and `nopause`, never `public` or `download`",
+                name.name
             ));
         }
-        self.declared = r.params.iter().map(|p| p.name.name.clone()).collect();
-        let trigger = match &r.trigger {
+        self.declared = params.iter().map(|p| p.name.name.clone()).collect();
+        let trigger = match trigger {
             RoutineTrigger::Clock(schedule) => {
                 let text = schedule.render();
                 match text.strip_prefix("every day ") {
@@ -990,78 +1222,115 @@ impl Emitter {
             }
         };
         let mut opts = Vec::new();
-        if let Some(d) = &r.domain {
+        if let Some(d) = domain {
             opts.push(format!("in: {}", ts::str_lit(&d.name)));
         }
         opts.push(format!("trigger: {trigger}"));
-        if !r.params.is_empty() {
-            let params: Vec<String> = r
-                .params
+        if !params.is_empty() {
+            let params: Vec<String> = params
                 .iter()
                 .map(|p| self.param(p))
                 .collect::<Result<_, _>>()?;
             opts.push(format!("params: {{ {} }}", params.join(", ")));
         }
-        let stmts: Vec<String> = r
-            .body
+        // `notify admin "A reminder is due"`.
+        if let Some(RoutineNotify {
+            level,
+            text,
+            span: _,
+        }) = notify
+        {
+            opts.push(format!(
+                "notify: {{ level: {}, text: {} }}",
+                ts::str_lit(&level.name),
+                ts::str_lit(text)
+            ));
+        }
+        let stmts: Vec<String> = body
             .iter()
             .map(|w| self.write(w))
             .collect::<Result<_, _>>()?;
-        let head = if r.params.is_empty() { "(b)" } else { "(b, p)" };
-        let mut s = match &r.each {
-            None => format!(
-                "routine({}, {{ {} }}, {head} => [\n    {},\n  ])",
-                ts::str_lit(&r.name.name),
-                opts.join(", "),
-                stmts.join(",\n    ")
-            ),
+        let head = if params.is_empty() { "(b)" } else { "(b, p)" };
+        let mut s = match each {
+            None => {
+                if !peer_at.is_empty() {
+                    // The parser refuses `peer … at` without `each ->`.
+                    return Err(format!(
+                        "routine `{}`: `peer <name> at <field>` follows `each ->`, and this \
+                         body has none",
+                        name.name
+                    ));
+                }
+                format!(
+                    "routine({}, {{ {} }}, {head} => [\n    {},\n  ])",
+                    ts::str_lit(&name.name),
+                    opts.join(", "),
+                    stmts.join(",\n    ")
+                )
+            }
             Some(pipe) => {
                 // `each -> peer <name> at <field>`: the CDK's `peerAt`.
-                let at = if r.peer_at.is_empty() {
+                let at = if peer_at.is_empty() {
                     String::new()
                 } else {
-                    let pairs: Vec<String> = r
-                        .peer_at
+                    let pairs: Vec<String> = peer_at
                         .iter()
-                        .map(|a| {
-                            format!("{}: {}", ts::key(&a.peer.name), ts::str_lit(&a.field.name))
-                        })
+                        .map(
+                            |PeerAt {
+                                 peer,
+                                 field,
+                                 span: _,
+                             }| {
+                                format!("{}: {}", ts::key(&peer.name), ts::str_lit(&field.name))
+                            },
+                        )
                         .collect();
                     format!(", {{ peerAt: {{ {} }} }}", pairs.join(", "))
                 };
                 format!(
                     "routine({}, {{ {} }}, {head} =>\n  each({}, [\n    {},\n  ]{at}))",
-                    ts::str_lit(&r.name.name),
+                    ts::str_lit(&name.name),
                     opts.join(", "),
                     self.pipeline(pipe, "b")?,
                     stmts.join(",\n    ")
                 )
             }
         };
-        if r.flags.unbounded {
-            s.push_str("\n  .unbounded()");
-        }
-        if r.flags.unguarded {
-            s.push_str("\n  .unguarded()");
-        }
-        if r.flags.reproducible {
-            s.push_str("\n  .reproducible()");
-        }
-        if r.flags.nopause {
-            s.push_str("\n  .nopause()");
+        for (on, call) in [
+            (unbounded, "\n  .unbounded()"),
+            (unguarded, "\n  .unguarded()"),
+            (reproducible, "\n  .reproducible()"),
+            (nopause, "\n  .nopause()"),
+        ] {
+            if *on {
+                s.push_str(call);
+            }
         }
         Ok(s)
     }
 
     fn param(&self, p: &ParamDecl) -> Result<String, String> {
-        let mut s = self.typed(p.ty, p.text_max)?;
-        if let Some(m) = &p.max {
+        let ParamDecl {
+            name,
+            ty,
+            max,
+            text_max,
+            default,
+            filled,
+            span: _,
+        } = p;
+        let mut s = self.typed(*ty, *text_max)?;
+        if let Some(m) = max {
             s.push_str(&format!(".max({})", self.expr(m)?));
         }
-        if let Some(d) = &p.default {
+        // `$today: date filled`.
+        if *filled {
+            s.push_str(".filled()");
+        }
+        if let Some(d) = default {
             s.push_str(&format!(".default({})", self.expr(d)?));
         }
-        Ok(format!("{}: {s}", ts::key(&p.name.name)))
+        Ok(format!("{}: {s}", ts::key(&name.name)))
     }
 
     fn write(&self, w: &WriteStmt) -> Result<String, String> {
@@ -1108,9 +1377,19 @@ impl Emitter {
     // ── pipelines ────────────────────────────────────────────────────────
 
     fn pipeline(&self, p: &Pipeline, base: &str) -> Result<String, String> {
+        let Pipeline {
+            lets,
+            sources,
+            steps,
+            span: _,
+        } = p;
         let mut head = base.to_string();
-        for (i, l) in p.lets.iter().enumerate() {
-            let LetDecl { name, pipeline, .. } = l;
+        for (i, l) in lets.iter().enumerate() {
+            let LetDecl {
+                name,
+                pipeline,
+                span: _,
+            } = l;
             let inner_base = format!("b{}", i + 1);
             head = format!(
                 "{head}\n    .let_({}, ({inner_base}) => {})",
@@ -1118,26 +1397,34 @@ impl Emitter {
                 self.pipeline(pipeline, &inner_base)?
             );
         }
-        let sources: Vec<String> = p
-            .sources
+        let sources: Vec<String> = sources
             .iter()
             .map(|s| self.source(s))
             .collect::<Result<_, _>>()?;
         let mut out = format!("{head}\n    .source({})", sources.join(", "));
-        for s in &p.steps {
+        for s in steps {
             out.push_str(&format!("\n    {}", self.step(s)?));
         }
         Ok(out)
     }
 
     fn source(&self, s: &Source) -> Result<String, String> {
-        let mut out = format!("src({})", ts::str_lit(&s.name.name));
-        if !s.args.is_empty() {
-            let args: Vec<String> = s
-                .args
+        let Source {
+            name,
+            args,
+            projection,
+            span: _,
+        } = s;
+        let mut out = format!("src({})", ts::str_lit(&name.name));
+        if !args.is_empty() {
+            let args: Vec<String> = args
                 .iter()
                 .map(|a| match a {
-                    SourceArg::Named { name, value, .. } => Ok(format!(
+                    SourceArg::Named {
+                        name,
+                        value,
+                        span: _,
+                    } => Ok(format!(
                         "named({}, {})",
                         ts::str_lit(&name.name),
                         self.expr(value)?
@@ -1147,7 +1434,7 @@ impl Emitter {
                 .collect::<Result<_, String>>()?;
             out.push_str(&format!(".args({})", args.join(", ")));
         }
-        if let Some(proj) = &s.projection {
+        if let Some(proj) = projection {
             let items: Vec<String> = proj
                 .iter()
                 .map(|i| self.proj_item(i))
@@ -1159,10 +1446,14 @@ impl Emitter {
 
     fn proj_item(&self, i: &ProjItem) -> Result<String, String> {
         Ok(match i {
-            ProjItem::Star { .. } => "star()".to_string(),
-            ProjItem::Exclude { name, .. } => format!("minus({})", ts::str_lit(&name.name)),
-            ProjItem::Field { path, .. } => ts::str_lit(&dotted(path)),
-            ProjItem::Named { out, value, .. } => {
+            ProjItem::Star { span: _ } => "star()".to_string(),
+            ProjItem::Exclude { name, span: _ } => format!("minus({})", ts::str_lit(&name.name)),
+            ProjItem::Field { path, span: _ } => ts::str_lit(&dotted(path)),
+            ProjItem::Named {
+                out,
+                value,
+                span: _,
+            } => {
                 format!("as_({}, {})", ts::str_lit(&out.name), self.expr(value)?)
             }
         })
@@ -1170,23 +1461,29 @@ impl Emitter {
 
     fn step(&self, s: &Step) -> Result<String, String> {
         Ok(match s {
-            Step::Filter { cond, .. } => format!(".where({})", self.cond(cond)?),
-            Step::Sort { keys, .. } => {
+            Step::Filter { cond, span: _ } => format!(".where({})", self.cond(cond)?),
+            Step::Sort { keys, span: _ } => {
                 let ks: Vec<String> = keys
                     .iter()
-                    .map(|k| {
-                        Ok(format!(
-                            "{}({})",
-                            if k.desc { "desc" } else { "asc" },
-                            self.expr(&k.expr)?
-                        ))
-                    })
+                    .map(
+                        |ordo_syntax::decl::SortKey {
+                             expr,
+                             desc,
+                             span: _,
+                         }| {
+                            Ok(format!(
+                                "{}({})",
+                                if *desc { "desc" } else { "asc" },
+                                self.expr(expr)?
+                            ))
+                        },
+                    )
                     .collect::<Result<_, String>>()?;
                 format!(".sort({})", ks.join(", "))
             }
-            Step::Take { keys, n, .. } => {
+            Step::Take { keys, n, span: _ } => {
                 let count = match n {
-                    TakeCount::Lit { n, .. } => int_arg(i128::from(*n)),
+                    TakeCount::Lit { n, span: _ } => int_arg(i128::from(*n)),
                     TakeCount::Param { name } => {
                         if self.declared.contains(&name.name) {
                             format!("p{}", ts::access(&name.name))
@@ -1205,16 +1502,20 @@ impl Emitter {
                     format!(".take([{}], {count})", ks.join(", "))
                 }
             }
-            Step::Group { keys, aggs, .. } => {
+            Step::Group {
+                keys,
+                aggs,
+                span: _,
+            } => {
                 let ks: Vec<String> = keys
                     .iter()
                     .map(|k| self.expr(k))
                     .collect::<Result<_, String>>()?;
                 format!(".group([{}], {})", ks.join(", "), self.aggs(aggs)?)
             }
-            Step::Reduce { aggs, .. } => format!(".reduce({})", self.aggs(aggs)?),
-            Step::Distinct { .. } => ".distinct()".to_string(),
-            Step::Match { kind, .. } => match kind {
+            Step::Reduce { aggs, span: _ } => format!(".reduce({})", self.aggs(aggs)?),
+            Step::Distinct { span: _ } => ".distinct()".to_string(),
+            Step::Match { kind, span: _ } => match kind {
                 MatchKind::Any(s) => format!(".matchAny({})", self.source(s)?),
                 MatchKind::None(s) => format!(".matchNone({})", self.source(s)?),
                 MatchKind::Ref { path } => {
@@ -1222,7 +1523,7 @@ impl Emitter {
                 }
                 MatchKind::On { col } => format!(".matchOn({})", ts::str_lit(&col.name)),
             },
-            Step::Append { source, .. } => format!(".append({})", self.source(source)?),
+            Step::Append { source, span: _ } => format!(".append({})", self.source(source)?),
         })
     }
 
@@ -1248,25 +1549,43 @@ impl Emitter {
     }
 
     fn agg(&self, a: &AggDecl) -> Result<String, String> {
-        let name = a.func.name.as_str();
+        let AggDecl {
+            out,
+            func,
+            arg,
+            arg2,
+            cond,
+            span: _,
+        } = a;
+        let name = func.name.as_str();
         let Some(&(_, shape)) = AGGREGATE_SHAPES.iter().find(|(n, _)| *n == name) else {
             return Err(format!("`{name}` is not an aggregate"));
         };
+        // Each shape spells its own parts; a part another shape owns would be
+        // dropped, so it is refused by name.
+        let stray = match shape {
+            AggShape::NoneOrCondition => arg.is_some() || arg2.is_some(),
+            AggShape::OneExpr => cond.is_some() || arg2.is_some(),
+            AggShape::ExprAndFraction | AggShape::ExprAndSeparator => cond.is_some(),
+        };
+        if stray {
+            return Err(format!(
+                "aggregate `{}: {name}` carries a part its shape does not take",
+                out.name
+            ));
+        }
         Ok(match shape {
-            AggShape::NoneOrCondition => match &a.cond {
+            AggShape::NoneOrCondition => match cond {
                 Some(c) => format!("agg{}({})", ts::access(name), self.cond(c)?),
                 None => format!("agg{}()", ts::access(name)),
             },
             AggShape::OneExpr => {
-                let arg = a
-                    .arg
-                    .as_ref()
-                    .ok_or("an aggregate is missing its argument")?;
+                let arg = arg.as_ref().ok_or("an aggregate is missing its argument")?;
                 format!("agg{}({})", ts::access(name), self.expr(arg)?)
             }
             AggShape::ExprAndFraction => {
-                let arg = a.arg.as_ref().ok_or("percentile is missing its field")?;
-                let Some(Expr::DecimalLit { digits, .. }) = a.arg2.as_ref() else {
+                let arg = arg.as_ref().ok_or("percentile is missing its field")?;
+                let Some(Expr::DecimalLit { digits, span: _ }) = arg2.as_ref() else {
                     return Err("percentile's fraction is a decimal literal".into());
                 };
                 format!(
@@ -1277,8 +1596,8 @@ impl Emitter {
                 )
             }
             AggShape::ExprAndSeparator => {
-                let arg = a.arg.as_ref().ok_or("joined is missing its field")?;
-                let Some(Expr::StrLit { value, .. }) = a.arg2.as_ref() else {
+                let arg = arg.as_ref().ok_or("joined is missing its field")?;
+                let Some(Expr::StrLit { value, span: _ }) = arg2.as_ref() else {
                     return Err("joined's separator is a text literal".into());
                 };
                 format!(
@@ -1295,55 +1614,73 @@ impl Emitter {
 
     fn cond(&self, c: &Condition) -> Result<String, String> {
         Ok(match c {
-            Condition::Compare { op, lhs, rhs, .. } => format!(
+            Condition::Compare {
+                op,
+                lhs,
+                rhs,
+                span: _,
+            } => format!(
                 "{}.{}({})",
                 self.expr(lhs)?,
                 spell::cmp(*op),
                 self.expr(rhs)?
             ),
-            Condition::In { expr, list, .. } => {
+            Condition::In {
+                expr,
+                list,
+                span: _,
+            } => {
                 let items: Vec<String> = list
                     .iter()
                     .map(|e| self.expr(e))
                     .collect::<Result<_, String>>()?;
                 format!("{}.in({})", self.expr(expr)?, items.join(", "))
             }
-            Condition::Text { op, lhs, rhs, .. } => format!(
+            Condition::Text {
+                op,
+                lhs,
+                rhs,
+                span: _,
+            } => format!(
                 "{}.{}({})",
                 self.expr(lhs)?,
                 spell::text_op(*op),
                 self.expr(rhs)?
             ),
-            Condition::IsNull { expr, negated, .. } => format!(
+            Condition::IsNull {
+                expr,
+                negated,
+                span: _,
+            } => format!(
                 "{}.{}()",
                 self.expr(expr)?,
                 if *negated { "isNotNull" } else { "isNull" }
             ),
-            Condition::Since { expr, dur, .. } => {
+            Condition::Since { expr, dur, span: _ } => {
                 format!("{}.since({})", self.expr(expr)?, self.expr(dur)?)
             }
-            Condition::Under { expr, id, .. } => {
+            Condition::Under { expr, id, span: _ } => {
                 format!("{}.under({})", self.expr(expr)?, self.expr(id)?)
             }
-            Condition::Above { expr, id, .. } => {
+            Condition::Above { expr, id, span: _ } => {
                 format!("{}.above({})", self.expr(expr)?, self.expr(id)?)
             }
             Condition::BareBool(e) => format!("bare({})", self.expr(e)?),
-            Condition::And { items, .. } => {
+            Condition::And { items, span: _ } => {
                 let parts: Vec<String> = items
                     .iter()
                     .map(|i| self.cond(i))
                     .collect::<Result<_, String>>()?;
                 format!("and({})", parts.join(", "))
             }
-            Condition::Or { items, .. } => {
+            Condition::Or { items, span: _ } => {
                 let parts: Vec<String> = items
                     .iter()
                     .map(|i| self.cond(i))
                     .collect::<Result<_, String>>()?;
                 format!("or({})", parts.join(", "))
             }
-            Condition::Not { inner, .. } => format!("not({})", self.cond(inner)?),
+            Condition::Not { inner, span: _ } => format!("not({})", self.cond(inner)?),
         })
     }
 
@@ -1351,10 +1688,10 @@ impl Emitter {
 
     fn expr(&self, e: &Expr) -> Result<String, String> {
         Ok(match e {
-            Expr::IntLit { value, .. } => format!("lit({})", int_arg(*value)),
-            Expr::DecimalLit { digits, .. } => format!("decLit({})", ts::str_lit(digits)),
-            Expr::StrLit { value, .. } => format!("lit({})", ts::str_lit(value)),
-            Expr::DateLit { y, m, d, .. } => {
+            Expr::IntLit { value, span: _ } => format!("lit({})", int_arg(*value)),
+            Expr::DecimalLit { digits, span: _ } => format!("decLit({})", ts::str_lit(digits)),
+            Expr::StrLit { value, span: _ } => format!("lit({})", ts::str_lit(value)),
+            Expr::DateLit { y, m, d, span: _ } => {
                 format!("dateLit({})", ts::str_lit(&format!("{y:04}-{m:02}-{d:02}")))
             }
             Expr::DatetimeLit {
@@ -1369,29 +1706,42 @@ impl Emitter {
                 "datetimeLit({})",
                 ts::str_lit(&format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
             ),
-            Expr::DurationLit { n, unit, .. } => format!(
+            Expr::DurationLit { n, unit, span: _ } => format!(
                 "durationLit({n}, {})",
                 ts::str_lit(spell::duration_unit(*unit))
             ),
-            Expr::BoolLit { value, .. } => format!("lit({value})"),
-            Expr::NullLit { .. } => "nul()".to_string(),
-            Expr::Param { name, .. } => {
+            Expr::BoolLit { value, span: _ } => format!("lit({value})"),
+            Expr::NullLit { span: _ } => "nul()".to_string(),
+            Expr::Param { name, span: _ } => {
                 if self.declared.contains(name) {
                     format!("p{}", ts::access(name))
                 } else {
                     format!("param({})", ts::str_lit(name))
                 }
             }
-            Expr::Path { segments, .. } => self.path(segments),
-            Expr::Neg { expr, .. } => format!("{}.neg()", self.expr(expr)?),
-            Expr::Binary { op, lhs, rhs, .. } => format!(
+            Expr::Path { segments, span: _ } => self.path(segments),
+            Expr::Neg { expr, span: _ } => format!("{}.neg()", self.expr(expr)?),
+            Expr::Binary {
+                op,
+                lhs,
+                rhs,
+                span: _,
+            } => format!(
                 "{}.{}({})",
                 self.expr(lhs)?,
                 spell::bin_op(*op),
                 self.expr(rhs)?
             ),
-            Expr::FnCall { name, args, .. } => self.fn_call(&name.name, args)?,
-            Expr::Cond { arms, else_, .. } => {
+            Expr::FnCall {
+                name,
+                args,
+                span: _,
+            } => self.fn_call(&name.name, args)?,
+            Expr::Cond {
+                arms,
+                else_,
+                span: _,
+            } => {
                 let a: Vec<String> = arms
                     .iter()
                     .map(|CondArm { condition, value }| {
@@ -1437,7 +1787,7 @@ impl Emitter {
         // the builder types it as the closed union, so the emitter passes the
         // word rather than a value.
         if name == "allocate" && args.len() == 3 {
-            let Expr::Path { segments, .. } = &args[2] else {
+            let Expr::Path { segments, span: _ } = &args[2] else {
                 return Err("`allocate`'s third argument is a mode name".into());
             };
             let mode = dotted(segments);

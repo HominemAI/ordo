@@ -61,6 +61,8 @@ const MARKET: &str = include_str!("../../../crates/ordo-conformance/fixtures/mar
 const EXTERNAL: &str = include_str!("fixtures/external.ordo");
 const GRANT: &str = include_str!("fixtures/grant.ordo");
 const FUNCTION: &str = include_str!("fixtures/function.ordo");
+const MODIFIERS: &str = include_str!("fixtures/modifiers.ordo");
+const ROUTINE: &str = include_str!("fixtures/routine.ordo");
 const WIDE: &str = include_str!("../../../crates/ordo-conformance/fixtures/wide.ordo");
 
 /// The `auth` block, every clause written
@@ -169,7 +171,12 @@ fn lead_word(text: &str) -> &str {
         .unwrap_or("")
 }
 
-const DECL_HEADS: &[&str] = &["domain", "peer", "reader", "entity", "op", "routine"];
+/// The words that open a declaration. A block that opens with any other is
+/// a bare pipeline and is wrapped in an `op`.
+const DECL_HEADS: &[&str] = &[
+    "domain", "edition", "peer", "grant", "external", "entity", "op", "routine", "release", "auth",
+    "secret", "function",
+];
 
 /// Every corpus candidate: the two conformance fixtures, and every fenced
 /// block of `syntax-examples.md` that `parse_program` accepts — the same set
@@ -209,6 +216,18 @@ fn candidates() -> Vec<Candidate> {
             name: "fixture-function".into(),
             source: FUNCTION.to_string(),
         },
+        // And `edition`, the field `index`, `std sealed`, `filled`, and the
+        // evolution marks `prev(...)` and `(prev: x)`.
+        Candidate {
+            name: "fixture-modifiers".into(),
+            source: MODIFIERS.to_string(),
+        },
+        // And a routine's `notify` line, `each -> peer <name> at <field>`,
+        // and each trigger form.
+        Candidate {
+            name: "fixture-routine".into(),
+            source: ROUTINE.to_string(),
+        },
     ];
     for (line, text) in blocks(SYNTAX) {
         let head = lead_word(&text);
@@ -244,7 +263,13 @@ fn candidates() -> Vec<Candidate> {
 /// twenty visitors that could each forget a field, and forgetting one would
 /// make the test *pass* more often.
 /// The field names that hold a `Span`.
-const SPAN_KEYS: &[&str] = &["span", "trigger_span", "call_span", "code_span"];
+const SPAN_KEYS: &[&str] = &[
+    "span",
+    "trigger_span",
+    "call_span",
+    "code_span",
+    "prev_span",
+];
 
 fn strip_spans(program: &Program) -> String {
     let text = format!("{program:#?}");
@@ -286,7 +311,10 @@ fn strip_spans(program: &Program) -> String {
         // An optional span (a function's `limit` clause): `Some(` opens a
         // block that closes with `)` at the same indentation. `None` stays,
         // so a clause written on one side only still shows.
-        if t.starts_with("span: Some(") {
+        if SPAN_KEYS
+            .iter()
+            .any(|k| t.starts_with(&format!("{k}: Some(")))
+        {
             skip_until_paren = Some(indent);
             continue;
         }

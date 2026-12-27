@@ -37,7 +37,7 @@
 use ordo_exec::migrate::{self, UniqueKey};
 use ordo_schema::diff::LiveTable;
 
-use crate::operator::{connect, Flags, Outcome};
+use crate::deployment::{connect, Flags, Outcome};
 
 /// Why the generator wrote nothing. Each says what the caller can do.
 #[derive(Debug, Clone, PartialEq, Eq)]

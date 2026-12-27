@@ -19,11 +19,11 @@
 
 mod support;
 use serde_json::json;
+use support::deployment;
 use support::fake_door::{refusal, row, serve, FakeDoor};
-use support::operator;
 
-fn evolve(door: &FakeDoor, rest: &[&str]) -> operator::Outcome {
-    operator::run("evolve", &door.args(rest))
+fn evolve(door: &FakeDoor, rest: &[&str]) -> deployment::Outcome {
+    deployment::run("evolve", &door.args(rest))
 }
 
 fn temp(name: &str) -> std::path::PathBuf {

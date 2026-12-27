@@ -5,11 +5,11 @@
 //! that is not one is named, a change needs a reason, and `--direct` is
 //! refused naming `--host`.
 
-use ordo_cli::operator;
+use ordo_cli::deployment;
 
-fn run(args: &[&str]) -> operator::Outcome {
+fn run(args: &[&str]) -> deployment::Outcome {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    operator::run("touches", &args)
+    deployment::run("touches", &args)
 }
 
 #[test]

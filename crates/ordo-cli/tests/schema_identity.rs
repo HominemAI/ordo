@@ -15,7 +15,7 @@
 //! program version, `Applied::AlreadyStored`, `Activated::AlreadyActive` —
 //! and the new DDL, which *did* differ, was discarded. `ordo apply` printed
 //! "already present, byte-identical" and "already active; nothing
-//! re-pointed", and the operator's change was gone.
+//! re-pointed", and the deployment owner's change was gone.
 //!
 //! # What is asserted, and in which order
 //!
@@ -38,7 +38,7 @@
 //!
 //! # One correction to the plan, found by writing this
 //!
-//! §1.1(a) names `unique (a, b)` as the worse example — *"the operator now
+//! §1.1(a) names `unique (a, b)` as the worse example — *"the deployment owner now
 //! believes a uniqueness constraint is deployed and it is not"*. The
 //! consequence is right and the premise is not: a composite unique key
 //! derives `std.<entity>.put`, so the document already moved on that change.
@@ -155,7 +155,7 @@ fn only_the_declaration_moved(what: &str, changed: &str, ddl_expect: Ddl) {
 /// `unique (a, b)` — and a correction to the plan, found here.
 ///
 /// §1.1(a) names this one as *"worse"* than `index (a, b)` because *"the
-/// operator now believes a uniqueness constraint is deployed and it is
+/// deployment owner now believes a uniqueness constraint is deployed and it is
 /// not."* The consequence is right; the premise is not. A composite unique
 /// key is what `writes::set_mode` reads to decide that an unconditioned
 /// `set` **addresses** a row, so declaring one derives `std.<entity>.put`,
@@ -402,7 +402,7 @@ op listA unbounded =
 /// **stored**, not swallowed.
 ///
 /// The three assertions above are about hashes. This one is about the
-/// sentence an operator reads. `registry::store` answers `AlreadyStored` on
+/// sentence a deployment owner reads. `registry::store` answers `AlreadyStored` on
 /// a version it already holds, `ordo apply` prints *"already present,
 /// byte-identical"*, and the differing DDL never reaches the column it is
 /// stored in — so the deploy is a no-op with a success message on it. The

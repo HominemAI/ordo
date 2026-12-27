@@ -16,7 +16,7 @@ use ordo_exec::prune::{self, ConsumerKind};
 use ordo_exec::secevent::PgSecurityStore;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_secevent::{EventKind, Scope};
-use support::operator;
+use support::deployment;
 
 const SPACE: &str = "spc_triggers_dereg";
 const LIVE: &str = "digest:*.tasks.created";
@@ -141,10 +141,10 @@ fn args(db: &str, rest: &[&str]) -> Vec<String> {
     v
 }
 
-fn run(sub: &str, a: Vec<String>) -> operator::Outcome {
+fn run(sub: &str, a: Vec<String>) -> deployment::Outcome {
     let mut all = vec![sub.to_string()];
     all.extend(a);
-    operator::run("triggers", &all)
+    deployment::run("triggers", &all)
 }
 
 /// The command's whole point: an orphan is retired, its cursor is gone, the
@@ -372,7 +372,7 @@ fn sql(pool: &Pool, statement: &str) {
         .unwrap();
 }
 
-fn show(db: &str, key: &str) -> ordo_cli::operator::Outcome {
+fn show(db: &str, key: &str) -> ordo_cli::deployment::Outcome {
     run("show", args(db, &["--run", key]))
 }
 

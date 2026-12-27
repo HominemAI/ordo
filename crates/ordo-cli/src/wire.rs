@@ -1,7 +1,7 @@
 //! 17u — the CLI talking to a deployment instead of to its database.
 //!
 //! The owner: *"CLI should interact with the endpoint, should be adjusted
-//! with a flag."* The operator surface was written when there was no
+//! with a flag."* The deployment surface was written when there was no
 //! server, so every command reaches into Postgres directly, which is why
 //! deploying to the cluster needs database credentials in whatever runs the
 //! CLI. With a server, the ordinary path is the door.
@@ -10,7 +10,7 @@
 //!
 //! `apply` moves, because 18l gave it a door. The ruling names what stays
 //! on the database and why: **custody init, chain verification, revert**
-//! must work when the door does not. An operator reaching for `ordo verify`
+//! must work when the door does not. A deployment owner reaching for `ordo verify`
 //! is very often reaching for it *because* the engine is refusing requests,
 //! and a verification that can only be performed by the thing under
 //! suspicion is not a verification. `ordo keys init` is sharper still: it
@@ -40,7 +40,7 @@
 //!   deployment up, and the case that matters there is a config that meant
 //!   `http` for a local gateway — silently upgrading it produces a TLS
 //!   handshake against a plaintext port, the least legible error in the set.
-//! - A `--host` is typed by an operator at a shell, and the default it
+//! - A `--host` is typed by a deployment owner at a shell, and the default it
 //!   overrides is a bare public hostname. Refusing `--host ordo.example.com`
 //!   for want of a scheme would be a refusal with nothing to learn from,
 //!   and plaintext by default is the one wrong answer here: this request
@@ -75,8 +75,8 @@
 //!
 //! `--token`, or `ORDO_TOKEN`. It is an ordinary **bearer token from the
 //! deployment's own sign-in**, which is the whole point of "use what the
-//! door already accepts": there is no operator credential, no API key and
-//! no second notion of an administrator with its own secret. An operator
+//! door already accepts": there is no deployment owner credential, no API key and
+//! no second notion of an administrator with its own secret. A deployment owner
 //! gets one by signing in as a principal who is an owner of the
 //! deployment's own space:
 //!
@@ -104,7 +104,7 @@
 //! # What is asserted, and what is not
 //!
 //! `--as` is refused in this mode. On the database path it is an assertion
-//! an operator holding credentials makes about themselves; over the door
+//! a deployment owner holding credentials makes about themselves; over the door
 //! the actor written into `$migrations` is the principal
 //! `IdentityAccess::check` proved. Taking the flag and ignoring it would
 //! put a string in a command line that does not reach the audit record it
@@ -115,14 +115,14 @@ use std::time::Duration;
 use ordo_door_client::{DoorClient, DoorError, DoorRequest, DoorUrl};
 use serde_json::{json, Value};
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 
 /// The host an empty `--host` selects: the address `ordo dev` serves on.
 /// Local until the project has a public domain (owner, 2026-10-31).
 pub const DEFAULT_HOST: &str = "http://127.0.0.1:4000";
 
 /// The environment variable `--host` overrides, spelled like the rest of
-/// the operator surface's (`ORDO_PG_HOST`, `ORDO_MASTER_KEY`,
+/// the deployment surface's (`ORDO_PG_HOST`, `ORDO_MASTER_KEY`,
 /// `ORDO_CHECKPOINT_KEY_ID`).
 pub const HOST_ENV: &str = "ORDO_HOST";
 /// The bearer token `--token` overrides.
@@ -279,7 +279,7 @@ pub(crate) fn door_failure(e: &DoorError) -> Outcome {
 /// Did this invocation ask for the door?
 ///
 /// `Some` when `--host` was given or `ORDO_HOST` is set. `None` is the
-/// database path, which stays the default: an operator who has always run
+/// database path, which stays the default: a deployment owner who has always run
 /// `ordo apply --db …` must not start talking to a public hostname because
 /// a flag grew a default. An empty `--host` selects [`DEFAULT_HOST`].
 pub fn requested(flags: &Flags) -> Option<Result<Host, String>> {
@@ -445,10 +445,10 @@ pub async fn apply_over_the_wire(
     };
     match ordo_host::apply_op::Report::from_json(row) {
         // The same renderer the direct path uses, over the same value. See
-        // `operator::render_apply`.
+        // `deployment::render_apply`.
         Ok(report) => {
-            let out = crate::operator::render_apply(&report, path, db);
-            match (wait, crate::operator::served_version(&report)) {
+            let out = crate::deployment::render_apply(&report, path, db);
+            match (wait, crate::deployment::served_version(&report)) {
                 (Some(limit), Some(version)) => {
                     let ask = format!("/health/deploy?version={version}");
                     // A door that has no `/health/deploy` (one built before it,
@@ -577,7 +577,7 @@ pub async fn create_space_over_the_wire(flags: &Flags) -> Outcome {
     //
     // Minted per invocation unless `--idempotency-key` pins it, and the key
     // used is **printed**, which is the point of the flag: a run that dies
-    // after the door accepted it leaves an operator unable to tell "no tenant
+    // after the door accepted it leaves a deployment owner unable to tell "no tenant
     // was made" from "a tenant was made and I did not see the answer". Re-run
     // with the same key and the door replays the first answer instead of
     // building a second tenant.
@@ -595,7 +595,7 @@ pub async fn create_space_over_the_wire(flags: &Flags) -> Outcome {
 
     let op_path = format!("/op/{}", ordo_host::tenant_ops::CREATE);
     // **The key is printed on the failure**, which is the case it is for.
-    // A transport error leaves an operator unable to tell "the door never
+    // A transport error leaves a deployment owner unable to tell "the door never
     // saw it" from "the door built a tenant and the answer was lost", and
     // those need opposite next steps. Re-running with this key settles it
     // without risking a second tenant.
@@ -630,7 +630,7 @@ pub async fn create_space_over_the_wire(flags: &Flags) -> Outcome {
     render_created(row)
 }
 
-/// The created tenant, as an operator reads it.
+/// The created tenant, as a deployment owner reads it.
 ///
 /// `reachable` carries the one thing a caller cannot otherwise tell.
 /// `tenant_ops.rs`'s module doc says why the op has to be honest about it,
@@ -790,7 +790,7 @@ pub async fn import_over_the_wire(flags: &Flags) -> Outcome {
     };
     // Defaulted to the bundle's own name, which is the common case and is
     // still explicit in the report. Two runs naming one bundle resume each
-    // other, which is what an operator re-running after a lost connection
+    // other, which is what a deployment owner re-running after a lost connection
     // wants; two different `--name`s over one bundle are two imports, which
     // is what somebody loading the same bundle into a second space wants.
     let name = flags
@@ -843,10 +843,10 @@ pub async fn import_over_the_wire(flags: &Flags) -> Outcome {
     render_imported(row)
 }
 
-/// What an import did, as an operator reads it.
+/// What an import did, as a deployment owner reads it.
 ///
 /// **The skipped counts are printed even when they are zero.** A resume is
-/// the case this command exists to make safe, and an operator who cannot see
+/// the case this command exists to make safe, and a deployment owner who cannot see
 /// that a run skipped 900 batches cannot tell a resume from a fresh import
 /// that found nothing to do.
 fn render_imported(row: &Value) -> Outcome {
@@ -1247,7 +1247,7 @@ pub async fn label_over_the_wire(
         Err(o) => return o,
     };
     let row = &value["rows"][0];
-    Outcome::ok(crate::operator::labelled(
+    Outcome::ok(crate::deployment::labelled(
         row["ordinal"].as_u64(),
         row["version"].as_str().unwrap_or(version),
         row["label"].as_str(),
@@ -1529,7 +1529,7 @@ mod tests {
             Ok(Some(Duration::from_secs(5)))
         );
         // Every command that takes `--host` takes the bound.
-        let mut flags = crate::operator::Flags::default();
+        let mut flags = crate::deployment::Flags::default();
         flags
             .named
             .insert("--host".into(), "http://127.0.0.1:4000".into());
@@ -1579,7 +1579,7 @@ mod tests {
         let e = door_max_answer_from(Some("1"), None).unwrap_err();
         assert!(e.starts_with(DOOR_MAX_ANSWER_FLAG), "{e}");
         // Every command that takes `--host` takes it.
-        let mut flags = crate::operator::Flags::default();
+        let mut flags = crate::deployment::Flags::default();
         flags
             .named
             .insert("--host".into(), "http://127.0.0.1:4000".into());
@@ -1592,7 +1592,7 @@ mod tests {
 
     #[test]
     fn a_host_command_takes_the_identity_flags_for_its_sign_in() {
-        let mut flags = crate::operator::Flags::default();
+        let mut flags = crate::deployment::Flags::default();
         flags
             .named
             .insert("--host".into(), "http://127.0.0.1:4000".into());
@@ -1687,7 +1687,7 @@ mod tests {
 
     #[test]
     fn an_empty_host_selects_the_local_dev_address() {
-        let mut flags = crate::operator::Flags::default();
+        let mut flags = crate::deployment::Flags::default();
         flags.named.insert("--host".into(), "".into());
         let host = requested(&flags).unwrap().unwrap();
         assert_eq!(host.url("/op/x"), "http://127.0.0.1:4000/op/x");

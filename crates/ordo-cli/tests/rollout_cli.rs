@@ -7,11 +7,11 @@
 //! What the door does with each call is proved against Postgres in
 //! `ordo-host/tests/rollouts.rs`.
 
-use ordo_cli::operator;
+use ordo_cli::deployment;
 
-fn run(args: &[&str]) -> operator::Outcome {
+fn run(args: &[&str]) -> deployment::Outcome {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    operator::run("rollout", &args)
+    deployment::run("rollout", &args)
 }
 
 const HOST: &str = "http://127.0.0.1:9";
@@ -93,7 +93,7 @@ fn each_subcommand_goes_to_the_door() {
 fn ordo_versions_set_takes_the_backfill_settings() {
     let versions = |args: &[&str]| {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        operator::run("versions", &args)
+        deployment::run("versions", &args)
     };
     let out = versions(&[
         "set",

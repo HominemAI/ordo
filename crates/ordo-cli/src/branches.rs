@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-use crate::operator::{door_only, Flags, Outcome};
+use crate::deployment::{door_only, Flags, Outcome};
 
 pub(crate) const USAGE: &str = "\
 ordo apply <dir|file.ordo> --branch <name> [--seed <file>] [--label \"<text>\"]
@@ -96,7 +96,7 @@ pub(crate) async fn apply(
         Ok(r) => r,
         Err(e) => return Outcome::failed(format!("REFUSED  {e}\n")),
     };
-    let mut out = crate::operator::render_apply(&report, path, db);
+    let mut out = crate::deployment::render_apply(&report, path, db);
     let b = &row["branch"];
     let space = b["space"].as_str().unwrap_or_default().to_string();
     let created = b["created"].as_bool().unwrap_or(false);
@@ -169,7 +169,7 @@ fn idle_words(secs: u64) -> String {
 /// `ordo branches list|delete`.
 pub(crate) async fn run(flags: Flags) -> Outcome {
     let mut allowed = vec!["--reason"];
-    allowed.extend(crate::operator::DOOR_FLAGS);
+    allowed.extend(crate::deployment::DOOR_FLAGS);
     if let Err(e) = flags.only(&allowed) {
         return Outcome::usage(format!("{e}\n{USAGE}\n"));
     }

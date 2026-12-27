@@ -4,7 +4,7 @@
 //! session `ordo login` stored in the config folder. A test must see none
 //! of the developer's. So every test that runs a command goes through here:
 //!
-//! - `operator::run` is `ordo_cli::operator::run` after [`isolate`];
+//! - `deployment::run` is `ordo_cli::deployment::run` after [`isolate`];
 //! - [`ordo`] is the binary with the same settings on its own environment.
 //!
 //! [`isolate`] runs once per test binary: it points `ORDO_CONFIG_DIR` at an
@@ -61,9 +61,9 @@ pub fn ordo() -> Command {
     c
 }
 
-/// `ordo_cli::operator`, with `run` isolated.
-pub mod operator {
-    pub use ordo_cli::operator::*;
+/// `ordo_cli::deployment`, with `run` isolated.
+pub mod deployment {
+    pub use ordo_cli::deployment::*;
 
     /// The commands that must work with no server open the database only
     /// behind `--direct` (owner, 2026-11-05). A test that names a database
@@ -89,11 +89,11 @@ pub mod operator {
 
     pub fn run(cmd: &str, args: &[String]) -> Outcome {
         super::isolate();
-        ordo_cli::operator::run(cmd, &with_direct(cmd, args))
+        ordo_cli::deployment::run(cmd, &with_direct(cmd, args))
     }
 
     pub fn run_with_input(cmd: &str, args: &[String], input: &[u8]) -> Outcome {
         super::isolate();
-        ordo_cli::operator::run_with_input(cmd, &with_direct(cmd, args), input)
+        ordo_cli::deployment::run_with_input(cmd, &with_direct(cmd, args), input)
     }
 }

@@ -261,7 +261,7 @@ impl World {
             // No host can sign this in; the direct path, recorded.
             "--direct".into(),
         ];
-        let out = tokio::task::spawn_blocking(move || ordo_cli::operator::run("apply", &args))
+        let out = tokio::task::spawn_blocking(move || ordo_cli::deployment::run("apply", &args))
             .await
             .expect("apply ran");
         assert_eq!(out.code, 0, "ordo apply {}:\n{}", dir.display(), out.report);
@@ -298,7 +298,7 @@ impl World {
     async fn release_check(&self) -> (i32, String) {
         let args = vec!["--db".to_string(), self.db.clone(), "--direct".into()];
         let out =
-            tokio::task::spawn_blocking(move || ordo_cli::operator::run("release-check", &args))
+            tokio::task::spawn_blocking(move || ordo_cli::deployment::run("release-check", &args))
                 .await
                 .expect("release-check ran");
         (out.code, out.report)
@@ -325,7 +325,7 @@ impl World {
     async fn verify(&self, args: &[&str]) -> (i32, String) {
         let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         args.push("--direct".into());
-        let out = tokio::task::spawn_blocking(move || ordo_cli::operator::run("verify", &args))
+        let out = tokio::task::spawn_blocking(move || ordo_cli::deployment::run("verify", &args))
             .await
             .expect("verify ran");
         (out.code, out.report)

@@ -358,7 +358,7 @@
   "ordo-cli::operator the_checkpoint_command_refuses_to_countersign_a_truncated_stream": 0.5,
   "ordo-cli::operator the_deployment_security_stream_is_checkpointed_on_its_own": 0.3,
   "ordo-cli::operator the_deployment_security_stream_is_verified_on_its_own": 0.5,
-  "ordo-cli::operator the_three_commands_compose_the_way_an_operator_uses_them": 1.4,
+  "ordo-cli::operator the_three_commands_compose_the_way_a_deployment_owner_uses_them": 1.4,
   "ordo-cli::operator two_restores_are_two_discontinuities_in_order": 0.4,
   "ordo-cli::operator two_usage_runs_over_a_closed_period_are_byte_identical": 0.3,
   "ordo-cli::operator usage_output_reconstructs_the_tables_exactly": 0.4,

@@ -2,7 +2,7 @@
 //! entities (ruled 2026-11-15, `external-entities`, slice B).
 //!
 //! Each case makes a foreign table by raw SQL in the conformance cluster,
-//! runs the verb as an operator types it, and asserts the text it printed.
+//! runs the verb as a deployment owner types it, and asserts the text it printed.
 //! The loop-closing case then compiles that text with the parser and applies
 //! it, and the foreign table is exactly as it was.
 //!
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 mod support;
 use ordo_cli::Sources;
 use ordo_conformance::Pg;
-use support::operator;
+use support::deployment;
 
 fn reset(db: &str, foreign: &str) -> Pg {
     let pg = Pg::named(db);
@@ -29,10 +29,10 @@ fn reset(db: &str, foreign: &str) -> Pg {
     pg
 }
 
-fn introspect(db: &str, extra: &[&str]) -> operator::Outcome {
+fn introspect(db: &str, extra: &[&str]) -> deployment::Outcome {
     let mut args: Vec<String> = vec!["--db".into(), db.into()];
     args.extend(extra.iter().map(|s| s.to_string()));
-    operator::run("introspect", &args)
+    deployment::run("introspect", &args)
 }
 
 fn one(text: &str) -> Sources {
@@ -147,7 +147,7 @@ fn the_printed_block_compiles_and_applies_and_leaves_the_table_alone() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("p.ordo");
     std::fs::write(&path, &out.report).expect("write program");
-    let applied = operator::run(
+    let applied = deployment::run(
         "apply",
         &[
             path.display().to_string(),
@@ -282,9 +282,9 @@ fn a_missing_table_is_refused_external_missing() {
 /// A usage error names the shape, and nothing runs without `--external`.
 #[test]
 fn the_flags_are_checked() {
-    let out = operator::run("introspect", &["--external".into(), "customers".into()]);
+    let out = deployment::run("introspect", &["--external".into(), "customers".into()]);
     assert_eq!(out.code, 2, "{}", out.report);
-    let out = operator::run("introspect", &[]);
+    let out = deployment::run("introspect", &[]);
     assert_eq!(out.code, 2, "{}", out.report);
     assert!(out.report.contains("--external <schema>.<table>"));
 }

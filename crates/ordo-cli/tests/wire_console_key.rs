@@ -19,7 +19,7 @@ use ordo_host::console_keys::{ConsoleKeyOps, ConsoleKeyStore, ConsoleKeys, KeyRo
 use ordo_identity::principal::{PrincipalId, Timestamp};
 use ordo_identity::{TokenKey, TokenSpec};
 use serde_json::{json, Value};
-use support::operator;
+use support::deployment;
 
 const NOW: u64 = 1_000_000;
 const SECRET: &[u8] = b"wire-console-key-secret";
@@ -117,8 +117,8 @@ async fn serve() -> (std::net::SocketAddr, Arc<ConsoleKeyOps>) {
     (addr, ops)
 }
 
-fn revoke(addr: std::net::SocketAddr, tok: &str, id: &str) -> operator::Outcome {
-    operator::run(
+fn revoke(addr: std::net::SocketAddr, tok: &str, id: &str) -> deployment::Outcome {
+    deployment::run(
         "console-key",
         &[
             "revoke".into(),
@@ -164,7 +164,7 @@ fn the_owner_revokes_a_console_key_and_its_sessions_end() {
     assert!(out.report.contains("consoleKeys"), "{}", out.report);
 
     // The subcommand and its flags are checked before anything is sent.
-    let out = operator::run("console-key", &["drop".into()]);
+    let out = deployment::run("console-key", &["drop".into()]);
     assert_eq!(out.code, 2, "{}", out.report);
     assert!(out.report.contains("revoke"), "{}", out.report);
 }

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 mod support;
 use ordo_conformance::Pg;
-use support::operator;
+use support::deployment;
 
 const VIEWER: &str = r#"
 peer journal {
@@ -39,8 +39,8 @@ op titles =
   take 10
 "#;
 
-fn apply(db: &str, path: &Path) -> operator::Outcome {
-    operator::run(
+fn apply(db: &str, path: &Path) -> deployment::Outcome {
+    deployment::run(
         "apply",
         &[
             path.display().to_string(),

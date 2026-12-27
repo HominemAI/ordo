@@ -230,3 +230,21 @@ function inspectCampaignFile in marketing {
   uses oneCampaign, campaignFiles
   limit wall 10s, memory 32 mb
 }
+
+# Page edits, and a routine that stamps each one once. The routine adds 1 to
+# `stamps` on every edit it is woken for, so the list shows what ran: 1 is one
+# run, 2 is a change that ran twice, 0 is a change that was lost. The e2e
+# suite's routine-run tests read it (e2e/tests/api/routine-runs.spec.ts).
+entity pageEdits {
+  path:   text(200)
+  stamps: int = 0
+}
+op logPageEdit($path: text(200)) =
+  set pageEdits { path: $path }
+op pageEditList unbounded =
+  pageEdits[id, path, stamps]
+routine stampPageEdits in marketing {
+  trigger when marketing.pageEdits.created
+  run:
+    set pageEdits(stamps >= 0) { stamps: stamps + 1 }
+}

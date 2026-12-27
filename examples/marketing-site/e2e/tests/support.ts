@@ -3,17 +3,43 @@ import { fileURLToPath } from 'node:url';
 import { expect, type APIRequestContext, type APIResponse } from '@playwright/test';
 export const state = process.env['E2E_STATE'] ?? fileURLToPath(new URL('../.stack', import.meta.url));
 export const stack = (): { door: string; doorB: string; page: string; ordo: string; psql: string; program: string; pg: { host: string; port: string; user: string; db: string } } => JSON.parse(readFileSync(`${state}/stack.json`, 'utf8'));
-export async function owner(request: APIRequestContext, account = 'owner') {
-  const response = await request.post(`${stack().door}/auth/complete`, {
-    headers: { Origin: stack().page },
-    data: { method: 'guest', kind: 'resume', secret: readFileSync(`${state}/${account}-secret`, 'utf8').trim() },
+export async function owner(request: APIRequestContext, account = 'owner', from: { state: string; door: string; page: string } = { state, ...stack() }) {
+  const response = await request.post(`${from.door}/auth/complete`, {
+    headers: { Origin: from.page },
+    data: { method: 'guest', kind: 'resume', secret: readFileSync(`${from.state}/${account}-secret`, 'utf8').trim() },
   });
   expect(response.status(), await response.text()).toBe(200);
-  return { Origin: stack().page, Authorization: `Bearer ${(await response.json()).token}`, 'X-Ordo-Space': 'system' };
+  return { Origin: from.page, Authorization: `Bearer ${(await response.json()).token}`, 'X-Ordo-Space': 'system' };
 }
 export async function rows(response: APIResponse): Promise<Record<string, any>[]> {
   expect(response.status(), await response.text()).toBe(200);
   return (await response.json()).rows;
+}
+/**
+ * Wait until both replicas serve a tenant just made. The replica that made it
+ * serves it at once; the other learns of it in its own time and answers 403
+ * `access_denied` until then. `headers` are the owner's, naming the tenant.
+ */
+export async function served(request: APIRequestContext, headers: Record<string, string>) {
+  for (const door of [stack().door, stack().doorB]) {
+    await expect.poll(async () => (await request.get(`${door}/op/campaignList`, { headers })).status(),
+      { timeout: 30_000, message: `${door} serves tenant ${headers['X-Ordo-Space']}` }).toBe(200);
+  }
+}
+/**
+ * Delete a tenant, at `door`. The site has a change routine, and a tenant is
+ * not deleted while that routine's listener is behind the tenant's log
+ * (`space_pinned`). After a write the listener catches up when the drain next
+ * visits, within `ORDO_TRIGGERS_IDLE_MAX_SECS` (10 s), so wait for that. Any
+ * other refusal fails at once.
+ */
+export async function deleteTenant(request: APIRequestContext, door: string, headers: Record<string, string>, tenant: string) {
+  await expect.poll(async () => {
+    const response = await request.delete(`${door}/op/std.space.delete`, { headers, params: { confirm: tenant } });
+    if (response.status() === 409 && (await response.json()).error.code === 'space_pinned') return false;
+    await rows(response);
+    return true;
+  }, { timeout: 30_000, message: `tenant ${tenant} is deleted once its listener has caught up` }).toBe(true);
 }
 export async function refused(response: APIResponse, status: number, code: string) {
   expect(response.status(), await response.text()).toBe(status);

@@ -491,6 +491,10 @@
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
  },
+ "cli-subcommand-help:1": {
+  "mark": "done",
+  "at": "2026-12-27T16:06:32+00:00"
+ },
  "close-the-coverage-gap-through-the:1": {
   "mark": "done",
   "at": "2026-11-23T21:14:07+00:00"
@@ -782,6 +786,10 @@
  "durable-auth:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
+ },
+ "e2e-tests-for-run-defects:1": {
+  "mark": "done",
+  "at": "2026-12-27T12:14:06+00:00"
  },
  "ease-what-the-sdk-asks-of:1": {
   "mark": "done",
@@ -2718,6 +2726,18 @@
  "solid-audit-9-findings-3-of:5": {
   "mark": "done",
   "at": "2026-12-27T12:03:42+00:00"
+ },
+ "solid-audit-9-findings-3-of:6": {
+  "mark": "done",
+  "at": "2026-12-27T12:13:38+00:00"
+ },
+ "solid-audit-9-findings-3-of:7": {
+  "mark": "done",
+  "at": "2026-12-27T12:13:56+00:00"
+ },
+ "solid-audit-9-findings-3-of:8": {
+  "mark": "done",
+  "at": "2026-12-27T16:06:15+00:00"
  },
  "spec-does-a-routine-reading-a:1": {
   "mark": "done",

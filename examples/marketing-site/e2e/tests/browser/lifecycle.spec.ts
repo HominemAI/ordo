@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused } from '../support.js';
+import { stack, state, rows, refused, deleteTenant, served } from '../support.js';
 
 // Owner authority comes from an actual WebAuthn ceremony, not a minted test token.
 // These requests use supported application operations against production hosts.
@@ -18,6 +18,7 @@ test('an owner creates a tenant, pauses it, preserves data and resumes both repl
   expect(tenant).not.toBe('system');
   const scoped = { ...headers, 'X-Ordo-Space': tenant };
   const doors = [stack().door, stack().doorB];
+  await served(request, scoped);
   const title = `Preserved ${randomUUID()}`;
   const campaign = (await rows(await request.post(`${doors[0]}/op/createCampaign`, {
     headers: scoped, data: { title, brief: 'Kept across pause', tags: [], budget: '12.34', due: null,
@@ -90,7 +91,7 @@ test('an owner creates a tenant, pauses it, preserves data and resumes both repl
     });
   } finally {
     // Only the disposable tenant minted by this test can be erased.
-    await rows(await request.delete(`${doors[0]}/op/std.space.delete`, { headers: scoped, params: { confirm: tenant } }));
+    await deleteTenant(request, doors[0], scoped, tenant);
   }
   for (const door of doors) {
     // The status and body together, so a wrong answer is shown in full.
@@ -170,6 +171,7 @@ test('live quota changes warn, refuse, recover and preserve tenant isolation on 
   });
   const read = (door: string) => request.get(`${door}/op/campaignList`, { headers: scoped });
   try {
+    await served(request, scoped);
     const campaign = (await rows(await request.post(`${doors[0]}/op/createCampaign`, { headers: scoped, data: {
       title: 'Retained through quota refusal', brief: 'Acknowledged before the limit', tags: [], budget: '2.00', due: null,
       created: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -203,6 +205,6 @@ test('live quota changes warn, refuse, recover and preserve tenant isolation on 
     // Lift the test limit before tenant deletion; never alter another tenant.
     await rows(await set(100000, 0));
     for (const door of doors) await expect.poll(async () => (await read(door)).status(), { timeout: 30_000 }).toBe(200);
-    await rows(await request.delete(`${doors[0]}/op/std.space.delete`, { headers: scoped, params: { confirm: tenant } }));
+    await deleteTenant(request, doors[0], scoped, tenant);
   }
 });

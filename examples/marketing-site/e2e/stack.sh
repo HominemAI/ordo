@@ -87,7 +87,8 @@ kill -TERM "$bootstrap_pid"
 wait "$bootstrap_pid"
 pids=''
 mv "$state/door.log" "$state/bootstrap.log"
-ORDO_DEPLOYMENT_OWNERS="$(cat "$state/owner-principal"),$(cat "$state/cache-owner-principal"),$(cat "$state/browser-owner-principal")"
+ORDO_DEPLOYMENT_OWNERS="$(cat "$state/owner-principal"),$(cat "$state/cache-owner-principal")"
+[ "${E2E_NO_BROWSER:-}" = 1 ] || ORDO_DEPLOYMENT_OWNERS="$ORDO_DEPLOYMENT_OWNERS,$(cat "$state/browser-owner-principal")"
 export ORDO_DEPLOYMENT_OWNERS
 start_door
 ORDO_URL="$door" SITE_DEV_PAGE="$page" SITE_DEV_DIR="$state" \

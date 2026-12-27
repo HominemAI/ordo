@@ -488,6 +488,10 @@ console.log('ok   testFilter');
   // A push to bleeding (2026-12-05): the whole Rust suite, the rest by reach.
   const push = (...files) => outputs({ ...pushNet(affected({ files, packages, readersOf, io, hostMap }), packages), e2e: 'evolution', e2eTierTests: ['notes_app'] });
   const rustAll = { full: 'false', perf: 'false', crates: 'all', test_filter: '', tests_only: '', unit: 'true', rest: 'true', host: 'true', s3: 'true', upgrade: 'true', authz: 'true' };
+  check('push to bleeding that reaches the marketing site runs its routine-run tests', push('crates/ordo-exec/src/triggers.rs'), { marketing_runs_e2e: 'true', marketing_site_e2e: 'false' });
+  check('push to bleeding that does not reach it: no routine-run tests', push('crates/ordo-blob/src/lib.rs'), { marketing_runs_e2e: 'false' });
+  check('the full tier runs them in the suite, not twice', tiered('full', 'examples/marketing-site/site.ordo'), { marketing_runs_e2e: 'false', marketing_site_e2e: 'true' });
+  check('pull request into bleeding: no routine-run tests', tiered('none', 'examples/marketing-site/site.ordo'), { marketing_runs_e2e: 'false' });
   check('push to bleeding: the notes evolution path only', push('crates/ordo-host/src/lib.rs'), {
     host: 'true', notes_e2e: 'true', e2e: 'evolution', ...off,
   });

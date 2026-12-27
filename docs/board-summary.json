@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-27. Merged today: PR 241 (parallel runner, write turn), and from the SOLID audit PR 243, 244 and 245. E2e is running on bleeding at 8b1c2173. Waiting on your go: PR 242 ([[e2e-tests-for-run-defects]]), PR 246 and PR 248 ([[solid-audit-9-findings-3-of]], which also has 1 ask). New defect: [[security-events-deadlock-two-replicas]].",
+ "text": "2026-12-27. Merged today: PR 241 (parallel runner), PR 242 (e2e tests for the run defects), and from the SOLID audit PR 243, 244, 245 and 246. E2e is running on bleeding at 5bf4bafd. 2 asks for you: merge PR 247 ([[solid-audit-9-findings-3-of]]) and build 2 small usability fixes ([[cli-subcommand-help]]). PR 248 is being brought up to date, then merges.",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,12 @@
  ],
  "look": [
   {
-   "id": "e2e-tests-for-run-defects",
-   "why": "PR 242 ready"
+   "id": "solid-audit-9-findings-3-of",
+   "why": "1 ask; PR 248 merging"
   },
   {
-   "id": "solid-audit-9-findings-3-of",
-   "why": "2 ready, 1 ask"
+   "id": "cli-subcommand-help",
+   "why": "1 ask"
   },
   {
    "id": "security-events-deadlock-two-replicas",

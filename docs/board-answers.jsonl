@@ -2181,7 +2181,7 @@
 {"seq": 2184, "item": "live-instance", "ask": 1, "at": "2026-12-27T16:33:06Z", "status": "open", "text": "Yes, once today's open pull requests are merged and the e2e runs are counted.", "source": "page", "read": true}
 {"seq": 2185, "item": "live-instance", "ask": 0, "at": "2026-12-27T16:33:09Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2186, "item": "live-instance", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "Yes, once today's open pull requests are merged and the e2e runs are counted.", "source": "record", "read": true}
-{"seq": 2187, "item": "function-code-store-deadlock", "ask": 1, "at": "2026-12-27T16:57:12Z", "status": "open", "text": "merge.", "source": "page", "read": false}
-{"seq": 2188, "item": "function-code-store-deadlock", "ask": 0, "at": "2026-12-27T16:57:22Z", "status": "decided", "text": "", "source": "page", "read": false}
-{"seq": 2189, "item": "exports-carry-no-money-places", "ask": 1, "at": "2026-12-27T16:57:37Z", "status": "open", "text": "Yes.", "source": "page", "read": false}
-{"seq": 2190, "item": "exports-carry-no-money-places", "ask": 0, "at": "2026-12-27T16:57:44Z", "status": "decided", "text": "", "source": "page", "read": false}
+{"seq": 2187, "item": "function-code-store-deadlock", "ask": 1, "at": "2026-12-27T16:57:12Z", "status": "open", "text": "merge.", "source": "page", "read": true}
+{"seq": 2188, "item": "function-code-store-deadlock", "ask": 0, "at": "2026-12-27T16:57:22Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2189, "item": "exports-carry-no-money-places", "ask": 1, "at": "2026-12-27T16:57:37Z", "status": "open", "text": "Yes.", "source": "page", "read": true}
+{"seq": 2190, "item": "exports-carry-no-money-places", "ask": 0, "at": "2026-12-27T16:57:44Z", "status": "decided", "text": "", "source": "page", "read": true}

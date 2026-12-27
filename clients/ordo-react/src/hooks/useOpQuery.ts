@@ -15,6 +15,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { OrdoNetworkError } from '@hominemai/ordo-sdk/core/network.js';
 import type { Params, Row } from '../client.js';
 import { sameRows } from '../pages.js';
 import type { PlatformOpName, PlatformRows } from '../platform.js';
@@ -57,6 +58,12 @@ export interface UseOpQuery<R = Row> {
   readonly singleRow: boolean;
   readonly loading: boolean;
   readonly refusal: Refusal | null;
+  /**
+   * The last fetch got no answer (`timeout`, `unreachable`, `blocked`), or
+   * `null`. The rows already shown stay; `refetch()` asks again, and the next
+   * answer clears it. Always `null` from the device.
+   */
+  readonly error: OrdoNetworkError | null;
   /**
    * True when {@link refusal} is a revocation (`access_denied`, `access_guard`
    * or `delegation_required`): this caller may no longer have these rows. The
@@ -125,6 +132,7 @@ function useOpQueryRows<R>(opName: string, options: UseOpQueryOptions<unknown, s
   const [rows, setRows] = useState<readonly R[]>([]);
   const [loading, setLoading] = useState(enabled);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
+  const [error, setError] = useState<OrdoNetworkError | null>(null);
   const [stale, setStale] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [tick, setTick] = useState(0);
@@ -173,6 +181,7 @@ function useOpQueryRows<R>(opName: string, options: UseOpQueryOptions<unknown, s
         setRows((old) => (sameRows(old, res.rows) ? old : res.rows));
         setStale(res.stale);
         setRefusal(null);
+        setError(null);
         fetchedKey.current = key;
       } catch (e) {
         if (seq !== latest.current) return;
@@ -180,6 +189,7 @@ function useOpQueryRows<R>(opName: string, options: UseOpQueryOptions<unknown, s
         if (e instanceof OrdoRefusal) {
           const r = e.refusal as Refusal;
           setRefusal(r);
+          setError(null);
           if (isRevoking(r)) {
             // The door says this caller may not have these rows. Showing the
             // last ones would be showing what was just withdrawn, and the
@@ -187,7 +197,8 @@ function useOpQueryRows<R>(opName: string, options: UseOpQueryOptions<unknown, s
             setRows([]);
             if (deviceCopy && isSyncable(op)) void deviceCopy.revokeOp(op.op);
           }
-        } else throw e;
+        } else if (e instanceof OrdoNetworkError) setError(e);
+        else throw e;
       } finally {
         if (seq === latest.current) setLoading(false);
       }
@@ -213,6 +224,7 @@ function useOpQueryRows<R>(opName: string, options: UseOpQueryOptions<unknown, s
     singleRow: op.result.single_row,
     loading: onDevice ? answer.loading : loading,
     refusal: onDevice ? answer.refusal : refusal,
+    error: onDevice ? null : error,
     revoked: isRevoking(onDevice ? answer.refusal : refusal),
     stale: onDevice ? false : stale,
     retrying: onDevice ? false : retrying,

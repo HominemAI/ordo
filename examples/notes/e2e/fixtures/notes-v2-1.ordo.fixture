@@ -1,4 +1,4 @@
-# E2E FIXTURE, not an example: notes v2 as a compatible update, 0.2.2.
+# E2E FIXTURE, not an example: notes v2 as a compatible update, 0.2.3.
 # A copy of examples/notes-v2/notes.ordo with one optional field added
 # (`notes.color`) and the version raised. Not named `.ordo`: it sits under
 # examples/notes, and `ordo apply` of notes v1 would read it. The upgrade
@@ -31,7 +31,7 @@
 # All four are additive, so `ordo apply` makes them itself
 # (ORDO_APPLY_SAFE_CHANGES, on by default) and no v1 row is touched.
 
-domain notes @ 0.2.2
+domain notes @ 0.2.3
 
 # note_viewer (examples/note-viewer) is a second deployment that reads these
 # notes through this deployment's door, never its tables. This block is
@@ -53,11 +53,11 @@ entity notes {
   title: text
   body:  text = ""
   tags:  json = []
-  created: datetime
+  created: datetime index
   pinned: bool = false
   # When the note was archived. Null is a note in the list.
   archived: datetime?
-  # 0.2.2: the one change, an optional field.
+  # 0.2.3: the one change, an optional field.
   color: text?
   acl (read, write, admin)
 }
@@ -72,7 +72,7 @@ entity attachments {
   name: text
   kind: text = ""
   size: int = 0
-  created: datetime
+  created: datetime index
   file: blob?
 }
 
@@ -106,7 +106,7 @@ op unshareNote($note: id, $member: id) =
 # `myReminders`, so a guest who reads the note never sees its reminder.
 entity reminders {
   note -> notes owned unique
-  due: datetime
+  due: datetime index
   # When the routine below fired it. Null is a reminder still to come.
   fired: datetime?
 }

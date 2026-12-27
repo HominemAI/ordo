@@ -77,7 +77,7 @@ entity notes {
   # 0.3.1: was `title`. The rename landed in 0.3.2.
   heading: text = ""
   body:  text = ""
-  created: datetime
+  created: datetime index
   pinned: bool = false
   # When the note was archived. Null is a note in the list.
   archived: datetime?
@@ -96,7 +96,7 @@ entity attachments {
   name: text
   # v3: was `kind`. The media type of the file.
   mediaType: text = "" prev(kind)
-  created: datetime
+  created: datetime index
   file: blob?
 }
 
@@ -140,7 +140,7 @@ op unshareNote($note: id, $member: id) =
 # `myReminders`, so a guest who reads the note never sees its reminder.
 entity reminders {
   note -> notes owned unique
-  due: datetime
+  due: datetime index
   # When the routine below fired it. Null is a reminder still to come.
   fired: datetime?
 }

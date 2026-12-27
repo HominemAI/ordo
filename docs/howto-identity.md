@@ -667,8 +667,8 @@ door, the console and the service's admin routes refuse it.
 
 One Ordo deployment, the grantee, may call another's door, the granter
 (`plan-federation-grants.md`). The service says who is calling. The
-granter's own grant decides what they may do. Today the service side is
-built; the door's check and the host's side come next.
+granter's own grant decides what they may do. A program that is not an
+Ordo deployment can call the same way (next section).
 
 The grantee proves itself with its **grantee key**. It is Ed25519,
 derived from the grantee's master key and its handle, so nobody makes
@@ -720,7 +720,8 @@ At `POST /oidc/token`, with a client assertion
 (`client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`,
 an EdDSA JWT with `iss` and `sub` the handle, `aud` the token endpoint, a
 `jti` used once, and an `exp` at most
-`ORDO_IDENTITY_CLIENT_ASSERTION_SECS` away, 120 by default):
+`ORDO_IDENTITY_CLIENT_ASSERTION_SECS` away, 120 by default, with the
+header `typ` `ordo-client-assertion+jwt`):
 
 - **On behalf of a person.**
   `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the
@@ -738,7 +739,7 @@ sends `ordo_space`: the space in the grantee deployment the call is made
 from. The grantee's host sends the space it executes the call in; app
 code cannot set it. A value that is not a space id is refused with
 `bad_request`, naming `ordo_space`. With none sent, the token has no
-`from`. Nothing at the granter acts on `from` yet.
+`from`, and a call as itself reaches no tenant of the granter.
 
 Both live `ORDO_IDENTITY_PEER_TOKEN_SECS`, 300 by default. A token on
 behalf of a person never outlives the person's ID token. Each try by a
@@ -747,9 +748,141 @@ grantee that proved itself is in the audit log, `oidc.exchange` or
 
 | Refusal | Means | Fix |
 |---|---|---|
-| `invalid_client` | no assertion, or not signed by the registered key, expired, used before, for another endpoint, or no key registered | register the key; sign a fresh assertion for each request |
+| `invalid_client` | no assertion, or not signed by the registered key, expired, used before, for another endpoint, with another header `typ`, or no key registered | register the key; set `typ` to `ordo-client-assertion+jwt`; sign a fresh assertion for each request |
 | `invalid_target` | `audience` is not a live registered deployment, or is the grantee | name the granter by its handle (`deployment list`) |
 | `invalid_grant` | the person's token is expired, foreign, not an ID token, issued to another app, or the person left the grantee | sign the person in again |
+
+### Let a program that is not an Ordo deployment call an op
+
+A script, a scheduled job or a private service can call a deployment's
+ops as itself. It needs a key of its own and no web address. It needs
+this identity service, and the granter must use the same one.
+
+What it reaches:
+
+- The ops the granter's `grant` block lists, and no other.
+- The granter deployment's own space.
+- A tenant's space only once an owner of that tenant lets it in (step 5).
+
+No person can sign in to it, and no browser page is trusted for it.
+
+**1. Make a key.** It is an Ed25519 key. The program keeps the private
+half. This writes it to `key.pem` and prints the public half, 43
+characters:
+
+```
+node -e '
+const c = require("crypto"), fs = require("fs");
+const { privateKey, publicKey } = c.generateKeyPairSync("ed25519");
+fs.writeFileSync("key.pem", privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600, flag: "wx" });
+console.log(publicKey.export({ format: "jwk" }).x);'
+```
+
+**2. Register it**, on the identity service's host:
+
+```
+ordo-identity-service deployment add nightly-report --grantee-key <public key>
+```
+
+Or over HTTP, with a token of the home (a fresh reauth) or the
+provisioner's machine key:
+
+```
+curl -s https://auth.example.com/deployments \
+  -H "Authorization: Bearer $HOME_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"handle": "nightly-report", "granteeKey": "<public key>"}'
+```
+
+`deployment list` shows it as `calls only`. `GET /deployments` shows empty
+`clientOrigins` and `returnUrls`, and its `granteeKey`.
+
+**3. Grant it ops**, in the granter's file, then apply:
+
+```
+grant billing as itself {
+  std.notes.list
+}
+```
+
+On the granter, set `ORDO_GRANTEE_BILLING_CLIENT=nightly-report`. The name
+in the setting is the grant's, in capitals.
+
+**4. Call.** Save this as `assertion.mjs`. It needs Node and no package:
+
+```js
+import { createPrivateKey, randomUUID, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+const [handle, endpoint] = process.argv.slice(2);
+const key = createPrivateKey(readFileSync("key.pem"));
+const part = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+const now = Math.floor(Date.now() / 1000);
+const input = [
+  part({ alg: "EdDSA", typ: "ordo-client-assertion+jwt" }),
+  part({ iss: handle, sub: handle, aud: endpoint, iat: now, exp: now + 60, jti: randomUUID() }),
+].join(".");
+console.log(`${input}.${sign(null, Buffer.from(input), key).toString("base64url")}`);
+```
+
+Trade the assertion for a token, then call the op. `audience` is the
+granter's handle:
+
+```
+ENDPOINT=https://auth.example.com/oidc/token
+TOKEN=$(curl -s "$ENDPOINT" \
+  -d grant_type=client_credentials \
+  -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+  --data-urlencode "client_assertion=$(node assertion.mjs nightly-report "$ENDPOINT")" \
+  -d audience=notes | node -p 'JSON.parse(require("fs").readFileSync(0)).access_token')
+
+curl -s https://notes.example.com/op/std.notes.list -H "Authorization: Bearer $TOKEN"
+```
+
+A read is a `GET`. A write is a `POST` with its parameters as a JSON body.
+The token works for `ORDO_IDENTITY_PEER_TOKEN_SECS`, 300 by default. Ask
+again with a new assertion; each works once. When the service has a base
+path, it is part of the endpoint.
+
+**Using an OAuth library.** Choose `private_key_jwt` with EdDSA, and set
+the assertion's header `typ` to `ordo-client-assertion+jwt`. Most
+libraries write `JWT`, which is refused as `invalid_client`. The `typ` is
+what keeps an assertion apart from a key rotation statement: the program
+signs both with one key, and their `iss`, `sub` and `aud` can be the same.
+
+**5. Reach a tenant.** Add `-d ordo_space=main` to the token request. The
+value is a name the program picks for where it calls from: letters,
+digits, `_` or `-`. An owner of the tenant lets that name in, signed in at
+the granter:
+
+```
+POST /op/std.space.setGrantee  {"grantee": "nightly-report", "from": "main", "on": true}
+```
+
+Then send the tenant's space with the call: `-H 'X-Ordo-Space: <tenant>'`.
+The owner turns it off with `"on": false`.
+
+**6. Rotate the key.** Make the new key beside the old one and sign a key
+rotation statement with the old one. It is made as the assertion is, with
+these 3 differences:
+
+- the header `typ` is `ordo-key-rotation+jwt`;
+- `aud` is the service's issuer, `https://auth.example.com`, with its base
+  path when it has one;
+- it has one more claim, `granteeKey`, the new public half.
+
+```
+curl -s https://auth.example.com/deployments/nightly-report/grantee-key \
+  -H 'Content-Type: application/json' -d '{"rotation": "<statement>"}'
+```
+
+It needs no token. The old key still gets tokens for the overlap,
+`ORDO_IDENTITY_GRANTEE_KEY_OVERLAP_SECS`. For a lost or stolen key, an
+admin sets a new one, and the old one stops at once:
+`ordo-identity-service deployment grantee-key nightly-report <new public key>`.
+
+**7. End it**: `ordo-identity-service deployment end nightly-report`, or
+`POST /deployments/nightly-report/end` with a token of the home. It gets
+no new token. One it already holds works until it expires.
 
 ## What it does not do
 

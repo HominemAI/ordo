@@ -30,6 +30,11 @@
 //! that handle ([`crate::deployments::Registered::grantee_key`]). Each
 //! `jti` works once: its tagged hash is kept until the assertion expires.
 //!
+//! Its header `typ` is `ordo-client-assertion+jwt`, and the `JWT` most
+//! libraries write is refused. A key rotation statement carries the same
+//! `iss`, `sub` and `aud` under the same key, so the `typ` is the one thing
+//! that says which of the 2 the grantee signed.
+//!
 //! The grantee key is derived from the deployment's master key
 //! (`ordo_identity::peer_token::grantee_key`), so no person makes or
 //! stores a private key. The public half is registered with the

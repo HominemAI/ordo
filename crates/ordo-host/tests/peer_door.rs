@@ -827,7 +827,7 @@ async fn a_program_that_is_no_ordo_deployment_calls_a_granted_op_as_itself_and_n
             HOST,
             &Registration {
                 handle: PROGRAM.into(),
-                client_origins: vec!["https://nightly-report.invalid".into()],
+                client_origins: vec![],
                 return_urls: vec![],
                 sign_up: SignUp::Invite,
                 grantee_key: Some(peer_token::public_text(&key.verifying_key())),

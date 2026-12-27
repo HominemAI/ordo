@@ -38,7 +38,7 @@ use ordo_api::{
 };
 use ordo_exec::secevent::{EntryFilter, Page, PgSecurityStore};
 use ordo_exec::Pool;
-use ordo_secevent::{EventKind, Scope, StreamEntry};
+use ordo_secevent::{EventKind, Scope, StoredEntry, StreamEntry, KIND_UNREAD};
 use serde_json::{json, Value};
 
 /// `std.deployment.securityEvents($kind?, $tenant?, $since?, $until?,
@@ -257,6 +257,19 @@ pub fn row(index: usize, e: &StreamEntry) -> Value {
     })
 }
 
+/// [`row`], or for an entry a newer Ordo wrote its index and why it was not
+/// read. The other fields are null.
+fn stored_row(index: usize, stored: &StoredEntry) -> Value {
+    match stored {
+        StoredEntry::Known(e) => row(index, e),
+        StoredEntry::Opaque(o) => json!({
+            "index": index,
+            "kind": KIND_UNREAD,
+            "detail": o.newer_form().to_string(),
+        }),
+    }
+}
+
 impl SecurityRecordOps {
     /// `std.deployment.securityEvents`.
     pub async fn execute(&self, space: &str, bound: &BoundParams) -> Result<ExecResult, ExecError> {
@@ -323,7 +336,7 @@ impl SecurityRecordOps {
             })?;
         Ok(ExecResult {
             position: None,
-            rows: entries.iter().map(|(i, c)| row(*i, &c.entry)).collect(),
+            rows: entries.iter().map(|(i, e)| stored_row(*i, e)).collect(),
             next_cursor: None,
         })
     }

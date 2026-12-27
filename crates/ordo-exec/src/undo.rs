@@ -134,10 +134,11 @@
 use std::collections::BTreeMap;
 
 use ordo_commandlog::{
-    chain::{decode_group, ChainHash, ChainedGroup, TamperAt, TamperKind},
-    invert_group, verify_chain_from, Actor, Checkpoint, CheckpointVerifier, Command, CommandGroup,
-    CommandId, CommandKind, CorrelationId, Ed25519Signer, Image, RestoreMarker, RestoreSource,
-    RevertError, Signer, SpaceId, Timestamp, Value, VERIFY_BATCH,
+    chain::{ChainHash, TamperAt, TamperKind},
+    invert_group, read_canonical, read_group, verify_rows, Actor, Checkpoint, CheckpointVerifier,
+    Command, CommandGroup, CommandId, CommandKind, CorrelationId, Ed25519Signer, Image, NewerForm,
+    RestoreMarker, RestoreSource, RevertError, Signer, SpaceId, StoredGroup, StoredRow, Timestamp,
+    Unread, Value, VERIFY_BATCH,
 };
 use ordo_crypto::{KeyLease, Purpose, SpaceId as CryptoSpace};
 
@@ -153,7 +154,7 @@ pub use ordo_secevent::Recorder;
 use ordo_sema::guard_filter_query;
 
 pub use crate::chain_agreement::{agreement, Agreement, Db};
-use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, APPEND_LOCK_NS};
+use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, stored_row, APPEND_LOCK_NS};
 use crate::sealed::{self, Reader, Resolved};
 use crate::{sql_lit, CommandLogTx, OpClass, Pool, PoolError, SecurityLogTx, TxConn};
 
@@ -240,7 +241,7 @@ fn space_pred(space: &SpaceId) -> String {
 /// A stored chain entry, with the position the database gave it.
 struct StoredEntry {
     idx: usize,
-    chained: ChainedGroup,
+    row: StoredRow,
 }
 
 /// One keyset window of the chain: `idx >= from`, in order, at most
@@ -249,7 +250,7 @@ struct StoredEntry {
 /// missing, which is precisely the case verification exists to name.
 ///
 /// The error carries the position, because the position is the answer.
-/// Every row is decoded carrying the `idx` the database gave it, so a
+/// Every row is read carrying the `idx` the database gave it, so a
 /// corrupt entry names itself rather than naming the window it was in; only
 /// a failure of the read itself has no row to blame, and then the honest
 /// answer is where the read started.
@@ -277,14 +278,8 @@ async fn window(
             .and_then(|c| c.as_deref())
             .and_then(|s| s.parse().ok())
             .unwrap_or(from + offset);
-        let prev = chain_hash_of(row.get(1).and_then(|c| c.as_ref())).ok_or(idx)?;
-        let hash = chain_hash_of(row.get(2).and_then(|c| c.as_ref())).ok_or(idx)?;
-        let body = bytea_of(row.get(3).and_then(|c| c.as_ref())).ok_or(idx)?;
-        let group = decode_group(&body).map_err(|_| idx)?;
-        out.push(StoredEntry {
-            idx,
-            chained: ChainedGroup { group, prev, hash },
-        });
+        let row = stored_row(row, 1).ok_or(idx)?;
+        out.push(StoredEntry { idx, row });
     }
     Ok(out)
 }
@@ -391,40 +386,69 @@ fn checkpoint_of(space: &SpaceId, row: &crate::TextRow) -> Result<Checkpoint, Po
 /// located by this plaintext column and confirmed by decoding its body.
 const RESTORE_ACTOR: &str = "system:restore";
 
-/// Every restore marker in a space's stored chain, oldest first, as
-/// `(index, marker)`.
+/// The restore markers in a space's stored chain, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Markers {
+    /// The ones this Ordo reads, as `(index, marker)`.
+    pub known: Vec<(usize, RestoreMarker)>,
+    /// The first entry attributed to `system:restore` that a newer Ordo
+    /// wrote in a form this one cannot read. What it attests is not known,
+    /// so it explains nothing, and a caller that needed an explanation
+    /// refuses with this instead of answering that there is none.
+    pub unread: Option<(usize, NewerForm)>,
+}
+
+impl Markers {
+    /// [`explained_by`] over the markers that can be read. `Err` when none
+    /// of them explains the position and one could not be read.
+    pub fn explain(&self, upto: u64) -> Result<Option<usize>, NewerForm> {
+        match (explained_by(&self.known, upto), &self.unread) {
+            (None, Some((_, newer))) => Err(newer.clone()),
+            (by, _) => Ok(by),
+        }
+    }
+}
+
+/// Every restore marker in a space's stored chain.
 ///
 /// Located by `$commandlog`'s plaintext `actor` column and confirmed by
-/// decoding the row's body. The actor is hashed through the body, so on an
+/// reading the row's body. The actor is hashed through the body, so on an
 /// untampered chain the two agree; a row whose column says
-/// `system:restore` and whose body carries no marker is refused, naming
-/// its index, rather than skipped. `CommandGroup::validate` refuses a
-/// marker under any other actor, so the column finds every marker the
-/// append gate admitted.
+/// `system:restore` and whose body is another actor's, or carries no
+/// marker, is refused, naming its index, rather than skipped.
+/// `CommandGroup::validate` refuses a marker under any other actor, so the
+/// column finds every marker the append gate admitted.
+pub async fn read_markers(db: Db<'_>, space: &SpaceId) -> Result<Markers, PoolError> {
+    markers_where(db, space, "ORDER BY \"idx\"").await
+}
+
+/// [`read_markers`] for a caller that needs all of them read: refused when
+/// one is in a newer Ordo's form.
 pub async fn restore_markers(
     db: Db<'_>,
     space: &SpaceId,
 ) -> Result<Vec<(usize, RestoreMarker)>, PoolError> {
-    markers_where(db, space, "ORDER BY \"idx\"").await
+    all_read(read_markers(db, space).await?)
 }
 
 /// The newest restore marker in a space's stored chain, as
-/// `(index, marker)`; see [`restore_markers`] for how it is found and
+/// `(index, marker)`; see [`read_markers`] for how it is found and
 /// what is refused.
 pub async fn latest_restore_marker(
     db: Db<'_>,
     space: &SpaceId,
 ) -> Result<Option<(usize, RestoreMarker)>, PoolError> {
-    Ok(markers_where(db, space, "ORDER BY \"idx\" DESC LIMIT 1")
-        .await?
-        .pop())
+    Ok(all_read(markers_where(db, space, "ORDER BY \"idx\" DESC LIMIT 1").await?)?.pop())
 }
 
-async fn markers_where(
-    db: Db<'_>,
-    space: &SpaceId,
-    tail: &str,
-) -> Result<Vec<(usize, RestoreMarker)>, PoolError> {
+fn all_read(markers: Markers) -> Result<Vec<(usize, RestoreMarker)>, PoolError> {
+    match markers.unread {
+        Some((_, newer)) => Err(PoolError::NewerForm(newer)),
+        None => Ok(markers.known),
+    }
+}
+
+async fn markers_where(db: Db<'_>, space: &SpaceId, tail: &str) -> Result<Markers, PoolError> {
     let rows = db
         .rows(&format!(
             "SELECT \"idx\", \"body\" FROM \"$commandlog\" \
@@ -433,7 +457,7 @@ async fn markers_where(
             sql_lit(RESTORE_ACTOR)
         ))
         .await?;
-    let mut out = Vec::with_capacity(rows.len());
+    let mut out = Markers::default();
     for row in &rows {
         let idx: usize = row
             .first()
@@ -447,14 +471,19 @@ async fn markers_where(
             ))
         };
         let body = bytea_of(row.get(1).and_then(|c| c.as_ref())).ok_or_else(claims)?;
-        let group = decode_group(&body).map_err(|e| {
+        let stored = read_group(&body).map_err(|e| {
             PoolError::db(format!(
                 "$commandlog index {idx} is attributed to `{RESTORE_ACTOR}` and its body \
                  does not decode: {e}"
             ))
         })?;
-        let marker = group.restore.ok_or_else(claims)?;
-        out.push((idx, marker));
+        match stored {
+            StoredGroup::Known(group) => out.known.push((idx, group.restore.ok_or_else(claims)?)),
+            StoredGroup::Opaque(o) if o.actor() == RESTORE_ACTOR => {
+                out.unread.get_or_insert((idx, o.newer_form()));
+            }
+            StoredGroup::Opaque(_) => return Err(claims()),
+        }
     }
     Ok(out)
 }
@@ -625,7 +654,7 @@ pub async fn continuity(
     if stored.is_empty() && witnessed.is_empty() {
         return Ok(Continuity::Intact);
     }
-    let markers = restore_markers(db, space).await?;
+    let markers = read_markers(db, space).await?;
     let head = head_of(db, space).await?.map(|(idx, _)| idx);
 
     // A `restore` row explains a witnessed checkpoint written before it,
@@ -688,7 +717,8 @@ pub async fn continuity(
                 .filter(|(s, _)| *s > seq)
                 .map(|(_, upto)| upto.saturating_sub(1) as usize)
                 .min()
-                .or_else(|| {
+                .map(|idx| Ok(Some(idx)))
+                .unwrap_or_else(|| {
                     // **The bound rule is available only until a restore is
                     // recorded after this head was witnessed.** A checkpoint
                     // whose `seq` is above a `restore` row was signed over
@@ -704,13 +734,16 @@ pub async fn continuity(
                         .iter()
                         .any(|w| w.kind == WitnessKind::Restore && w.seq < seq);
                     if recorded_earlier {
-                        None
+                        Ok(None)
                     } else {
-                        explained_by(&markers, r.upto)
+                        markers.explain(r.upto)
                     }
                 }),
-            None => explained_by(&markers, r.upto),
-        };
+            None => markers.explain(r.upto),
+        }
+        // Neither "explained" nor "rewound" is known here: the marker that
+        // may explain it is in a form this Ordo cannot read.
+        .map_err(PoolError::NewerForm)?;
         match by {
             Some(marker_idx) => {
                 explained.get_or_insert(Continuity::Explained {
@@ -811,7 +844,7 @@ pub async fn classify_records(
 ) -> Result<Vec<RecordVerdict>, PoolError> {
     use crate::witness::WitnessKind;
 
-    let markers = restore_markers(db, space).await?;
+    let markers = read_markers(db, space).await?;
     let witnessed = match witness {
         Some(w) => w.rows(space).await?,
         None => Vec::new(),
@@ -839,6 +872,10 @@ pub async fn classify_records(
         out.push((RecordOrigin::Receiver { index }, *upto, *head, None));
     }
 
+    let by_marker = |upto| {
+        let by = markers.explain(upto)?;
+        Ok(by.map(|idx| Explanation::Marker { idx }))
+    };
     let mut verdicts = Vec::with_capacity(out.len());
     for (origin, upto, head, seq) in out {
         let agreement = agreement(db, space, upto, head).await?;
@@ -849,19 +886,20 @@ pub async fn classify_records(
                     .copied()
                     .filter(|s| *s > seq)
                     .min()
-                    .map(|seq| Explanation::RestoreRow { seq })
-                    .or_else(|| {
+                    .map(|seq| Ok(Some(Explanation::RestoreRow { seq })))
+                    .unwrap_or_else(|| {
                         let recorded_earlier = witnessed
                             .iter()
                             .any(|w| w.kind == WitnessKind::Restore && w.seq < seq);
                         if recorded_earlier {
-                            None
+                            Ok(None)
                         } else {
-                            explained_by(&markers, upto).map(|idx| Explanation::Marker { idx })
+                            by_marker(upto)
                         }
                     }),
-                None => explained_by(&markers, upto).map(|idx| Explanation::Marker { idx }),
+                None => by_marker(upto),
             }
+            .map_err(PoolError::NewerForm)?
         } else {
             None
         };
@@ -928,6 +966,10 @@ pub struct Verified {
     /// Every entry here is one a restore marker explains: an orphan
     /// nothing attests fails verification rather than being listed.
     pub orphaned_checkpoints: Vec<(u64, ChainHash)>,
+    /// The entries that are intact and hold a form this Ordo does not know.
+    /// Not a failure, and not "all clear": they were hashed and not
+    /// understood, so a caller says so apart from its green answer.
+    pub unread: Unread,
 }
 
 /// Why verification did not come back green.
@@ -963,6 +1005,16 @@ pub enum VerifyFailure {
         upto: u64,
         head: ChainHash,
     },
+    /// The chain contradicts a stored checkpoint, no marker this Ordo reads
+    /// explains it, and the restore marker at `index` is in a newer Ordo's
+    /// form. It may be the explanation, so this is not
+    /// [`VerifyFailure::UnexplainedOrphan`]; it is not known to be, so the
+    /// chain does not pass.
+    UnreadMarker {
+        upto: u64,
+        index: usize,
+        newer: NewerForm,
+    },
     Store(PoolError),
 }
 
@@ -987,12 +1039,25 @@ impl std::fmt::Display for VerifyFailure {
                  head at or above it — record the restore (`ordo restore --record`) or restore \
                  the missing history"
             ),
+            VerifyFailure::UnreadMarker { upto, index, newer } => write!(
+                f,
+                "the chain no longer holds the stored checkpoint at position {upto}, and the \
+                 restore marker at index {index} that may explain it could not be read: {newer}"
+            ),
             VerifyFailure::Store(e) => write!(f, "{e}"),
         }
     }
 }
 
-impl std::error::Error for VerifyFailure {}
+impl std::error::Error for VerifyFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            VerifyFailure::UnreadMarker { newer, .. } => Some(newer),
+            VerifyFailure::Store(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// Pick the anchor: a stored checkpoint if there is one and the operator
 /// can verify it, genesis otherwise.
@@ -1060,6 +1125,9 @@ pub async fn choose_anchor(
 }
 
 /// Recompute a space's chain from `anchor`, naming the first bad index.
+///
+/// Hashes are taken over the stored bytes, so an entry in a newer Ordo's
+/// form is checked like any other. It is counted in [`Verified::unread`].
 pub async fn verify(
     db: Db<'_>,
     space: &SpaceId,
@@ -1100,6 +1168,7 @@ pub async fn verify(
                     head: None,
                     discontinuities: Vec::new(),
                     orphaned_checkpoints: judge_orphans(db, space, None).await?,
+                    unread: Unread::default(),
                 }),
                 None => Err(tamper(0, TamperKind::Unreadable)),
                 // The anchor IS the head: the checkpoint covers everything
@@ -1111,6 +1180,7 @@ pub async fn verify(
                     head: Some((last, hash)),
                     discontinuities: Vec::new(),
                     orphaned_checkpoints: judge_orphans(db, space, Some(last)).await?,
+                    unread: Unread::default(),
                 }),
                 // **Truncation.** The checkpoint's signature says the chain
                 // reached `base`; it does not. This is the one rewrite a
@@ -1139,6 +1209,7 @@ pub async fn verify(
     let mut checked = 0usize;
     let mut head: Option<(usize, ChainHash)> = None;
     let mut discontinuities = Vec::new();
+    let mut unread = Unread::default();
     loop {
         let batch = match window(db, space, next, VERIFY_BATCH).await {
             Ok(b) => b,
@@ -1158,24 +1229,28 @@ pub async fn verify(
                 return Err(tamper(next + offset, TamperKind::Unreadable));
             }
         }
-        let slice: Vec<ChainedGroup> = batch.iter().map(|e| e.chained.clone()).collect();
-        verify_chain_from(space, &slice, expected, next).map_err(VerifyFailure::Tamper)?;
-        // Collected only once the window has verified: a marker is a
-        // statement the chain vouches for, and one in an entry that did
-        // not recompute is not a statement anybody made.
-        discontinuities.extend(batch.iter().filter_map(|e| {
-            e.chained
-                .group
-                .restore
-                .clone()
-                .map(|marker| Discontinuity { idx: e.idx, marker })
-        }));
-        let last = batch.last().expect("non-empty");
-        expected = last.chained.hash;
-        head = Some((last.idx, last.chained.hash));
-        checked += batch.len();
-        next = last.idx + 1;
-        if batch.len() < VERIFY_BATCH {
+        let read = batch.len();
+        let last = batch.last().expect("non-empty").idx;
+        let rows: Vec<StoredRow> = batch.into_iter().map(|e| e.row).collect();
+        // A marker is collected here because it counts only when the walk
+        // answers `Ok`: a marker is a statement the chain vouches for, and
+        // one in an entry that did not recompute is a statement nobody made.
+        let intact = verify_rows(space, &rows, expected, next, |idx, body| {
+            let stored = read_canonical(body)?;
+            if let StoredGroup::Known(group) = &stored {
+                if let Some(marker) = group.restore.clone() {
+                    discontinuities.push(Discontinuity { idx, marker });
+                }
+            }
+            Ok(stored.newer_form())
+        })
+        .map_err(VerifyFailure::Tamper)?;
+        expected = intact.head;
+        head = Some((last, intact.head));
+        checked += read;
+        intact.tally(&mut unread);
+        next = last + 1;
+        if read < VERIFY_BATCH {
             break;
         }
     }
@@ -1188,6 +1263,7 @@ pub async fn verify(
         head,
         discontinuities,
         orphaned_checkpoints,
+        unread,
     })
 }
 
@@ -1215,7 +1291,7 @@ async fn judge_orphans(
     // them is what refuses a row whose plaintext `actor` claims a marker its
     // body does not carry, and a chain with no checkpoint yet is exactly
     // where such a row would otherwise sit unexamined.
-    let markers = restore_markers(db, space)
+    let markers = read_markers(db, space)
         .await
         .map_err(VerifyFailure::Store)?;
     let stored = stored_checkpoints(db, space)
@@ -1231,7 +1307,14 @@ async fn judge_orphans(
         {
             continue;
         }
-        if explained_by(&markers, cp.upto).is_none() {
+        if explained_by(&markers.known, cp.upto).is_none() {
+            if let Some((index, newer)) = markers.unread {
+                return Err(VerifyFailure::UnreadMarker {
+                    upto: cp.upto,
+                    index,
+                    newer,
+                });
+            }
             return Err(if cp.upto > reached {
                 VerifyFailure::Tamper(TamperAt {
                     space: space.clone(),
@@ -2005,10 +2088,10 @@ async fn plan_inner(
     now: Timestamp,
 ) -> Result<(CommandGroup, i64), RevertFailure> {
     let db = Db::Pool(pool);
-    let entry = find_group(db, space, correlation).await?;
-    refuse_backfill(&entry.group)?;
+    let group = find_group(db, space, correlation).await?;
+    refuse_backfill(&group)?;
     let idx = group_index(db, space, correlation).await?;
-    let inverse = invert_group(&entry.group, &Actor::User(principal.to_string()), now)
+    let inverse = invert_group(&group, &Actor::User(principal.to_string()), now)
         .map_err(RevertFailure::Plan)?;
     refuse_unreproducible(schema, &inverse, keys.is_some())?;
     // Resolution is part of planning, not of applying: a payload this
@@ -2438,9 +2521,14 @@ async fn find_group(
     db: Db<'_>,
     space: &SpaceId,
     correlation: &CorrelationId,
-) -> Result<ChainedGroup, RevertFailure> {
-    if let Some(entry) = find(db, space, correlation).await? {
-        return Ok(entry);
+) -> Result<CommandGroup, RevertFailure> {
+    if let Some(stored) = find(db, space, correlation).await? {
+        // A group in a newer Ordo's form is found and refused: inverting
+        // what is only half understood could write wrong rows.
+        return stored
+            .understood()
+            .cloned()
+            .map_err(|newer| RevertFailure::Plan(newer.into()));
     }
     // Logged, but not here: a loud, distinct answer. A cross-space revert
     // attempt is worth alerting on, and answering it identically to a typo
@@ -2467,10 +2555,10 @@ async fn find(
     db: Db<'_>,
     space: &SpaceId,
     correlation: &CorrelationId,
-) -> Result<Option<ChainedGroup>, RevertFailure> {
+) -> Result<Option<StoredGroup>, RevertFailure> {
     let rows = db
         .rows(&format!(
-            "SELECT \"prev\", \"hash\", \"body\" FROM \"$commandlog\" \
+            "SELECT \"body\" FROM \"$commandlog\" \
              WHERE \"space\" = {} AND \"correlation\" = {}",
             sql_lit(&space.0),
             sql_lit(&correlation.0)
@@ -2481,11 +2569,8 @@ async fn find(
         return Ok(None);
     };
     let bad = || RevertFailure::Store(PoolError::Db("stored group will not decode".into()));
-    let prev = chain_hash_of(row.first().and_then(|c| c.as_ref())).ok_or_else(bad)?;
-    let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref())).ok_or_else(bad)?;
-    let body = bytea_of(row.get(2).and_then(|c| c.as_ref())).ok_or_else(bad)?;
-    let group = decode_group(&body).map_err(|_| bad())?;
-    Ok(Some(ChainedGroup { group, prev, hash }))
+    let body = bytea_of(row.first().and_then(|c| c.as_ref())).ok_or_else(bad)?;
+    Ok(Some(read_group(&body).map_err(|_| bad())?))
 }
 
 /// Apply the planned inverse, returning the group as it should be
@@ -3676,6 +3761,9 @@ pub struct ObjectsVerified {
     /// shape and for the same two reasons [`Reverted::unverified`]
     /// carries them.
     pub unverified: Vec<UnverifiedObject>,
+    /// Entries holding a form this Ordo does not know. The images of one
+    /// that did not decode were not looked at.
+    pub unread: Unread,
 }
 
 /// The correlation `verify_objects` releases its one key lease under.
@@ -3760,19 +3848,29 @@ pub async fn verify_objects(
     };
     let mut images = 0usize;
     let mut unverified = Vec::new();
+    let mut unread = Unread::default();
     let mut next = 0usize;
     loop {
-        let batch = window(db, space, next, VERIFY_BATCH).await.map_err(|idx| {
+        let broken = |idx| {
             RevertFailure::Store(PoolError::db(format!(
                 "index {idx} of `{space}`'s chain will not decode"
             )))
-        })?;
-        if batch.is_empty() {
+        };
+        let batch = window(db, space, next, VERIFY_BATCH)
+            .await
+            .map_err(broken)?;
+        let Some(last) = batch.last().map(|e| e.idx) else {
             break;
-        }
+        };
         let read = batch.len();
         for entry in &batch {
-            let group = &entry.chained.group;
+            let stored = read_group(&entry.row.body).map_err(|_| broken(entry.idx))?;
+            if let Some(newer) = stored.newer_form() {
+                unread.add(entry.idx, newer);
+            }
+            let StoredGroup::Known(group) = &stored else {
+                continue;
+            };
             for cmd in &group.commands {
                 for image in [cmd.before.as_ref(), cmd.after.as_ref()]
                     .into_iter()
@@ -3799,12 +3897,16 @@ pub async fn verify_objects(
                 }
             }
         }
-        next += read;
+        next = last + 1;
         if read < VERIFY_BATCH {
             break;
         }
     }
-    Ok(ObjectsVerified { images, unverified })
+    Ok(ObjectsVerified {
+        images,
+        unverified,
+        unread,
+    })
 }
 
 /// The full field image of one row, as the log records it — the same

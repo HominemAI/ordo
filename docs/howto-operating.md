@@ -1307,6 +1307,11 @@ anchor  checkpoint upto 1200 signed by my-key-id
 VERIFIED 47 groups · head index 1246 = abc123def456…
 ```
 
+**With entries a newer Ordo wrote (exit code 4):** the first word is `INTACT`
+and an `UNREAD` line names how many and the first index. Every hash holds, and
+those entries were not read. Upgrade this Ordo and verify again. See
+[Entries a newer Ordo wrote](howto-audit.md#entries-a-newer-ordo-wrote).
+
 **After a recorded restore (exit code 0):**
 ```
 space   myspace

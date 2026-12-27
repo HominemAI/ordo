@@ -39,7 +39,7 @@ pub use store::{
     CheckpointError, InMemoryStore, RevertError, Signer, Store, VERIFY_BATCH,
 };
 pub use stored::{
-    read_group, verify_rows, verify_stored_from, Intact, NewerForm, OpaqueGroup, StoredGroup,
-    StoredRow, UnknownForm,
+    read_canonical, read_group, verify_rows, verify_stored_from, Intact, NewerForm, OpaqueGroup,
+    StoredGroup, StoredRow, UnknownForm, Unread,
 };
 pub use value::{Image, Value};

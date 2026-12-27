@@ -158,7 +158,7 @@ pub use collapse::{
 };
 pub use event::{
     sanitize_host, sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry,
-    Subject, SubjectKind, TokenFacts, DEPLOYMENT_KEY,
+    Subject, SubjectKind, TokenFacts, DEPLOYMENT_KEY, KIND_UNREAD,
 };
 pub use recorder::{
     relationship, route, BlockedEgress, Observation, Recorder, Relationship, Stamp,

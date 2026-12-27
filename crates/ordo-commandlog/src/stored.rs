@@ -209,6 +209,37 @@ pub struct Intact {
     pub newer: Vec<(usize, NewerForm)>,
 }
 
+impl Intact {
+    /// Add this slice's findings to a walk's running count.
+    pub fn tally(self, unread: &mut Unread) {
+        for (index, form) in self.newer {
+            unread.add(index, form);
+        }
+    }
+}
+
+/// The entries of a walk that hold a form this Ordo does not know: how
+/// many, and the first. Bounded, whatever the length of the chain.
+///
+/// Their bytes are the ones the chain hashed. Nothing here says what they
+/// mean, so nothing here vouches for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unread {
+    pub count: usize,
+    pub first: Option<(usize, NewerForm)>,
+}
+
+impl Unread {
+    pub fn add(&mut self, index: usize, form: NewerForm) {
+        self.count += 1;
+        self.first.get_or_insert((index, form));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
 /// Verify a slice over its stored bytes, against an explicit anchor. Same
 /// anchor and index rules as [`crate::chain::verify_chain_from`]. The order
 /// is link, hash, then reading; the first failure is returned.
@@ -218,25 +249,33 @@ pub fn verify_stored_from(
     anchor: ChainHash,
     base_index: usize,
 ) -> Result<Intact, TamperAt> {
-    verify_rows(space, rows, anchor, base_index, |body| {
-        let stored = read_group(body).map_err(|_| TamperKind::Unreadable)?;
-        if stored.encode() != body {
-            return Err(TamperKind::NotCanonical);
-        }
-        Ok(stored.newer_form())
+    verify_rows(space, rows, anchor, base_index, |_, body| {
+        Ok(read_canonical(body)?.newer_form())
     })
+}
+
+/// [`read_group`] for a body whose hash held, with the finding a verifier
+/// reports when the bytes are no group, or a second spelling of one.
+pub fn read_canonical(body: &[u8]) -> Result<StoredGroup, TamperKind> {
+    let stored = read_group(body).map_err(|_| TamperKind::Unreadable)?;
+    if stored.encode() != body {
+        return Err(TamperKind::NotCanonical);
+    }
+    Ok(stored)
 }
 
 /// The walk behind [`verify_stored_from`] and the security stream's own.
 ///
-/// `read` sees a body only after its hash held. It answers with the form it
-/// did not know, if any, or with why the bytes are no entry at all.
+/// `read` is given a body and its index. It answers with the form it did
+/// not know, if any, or with why the bytes are no entry at all. What it says
+/// counts only when the walk returns `Ok`, since it is also asked about a
+/// body whose hash did not hold, to name the finding.
 pub fn verify_rows(
     space: &SpaceId,
     rows: &[StoredRow],
     anchor: ChainHash,
     base_index: usize,
-    read: impl Fn(&[u8]) -> Result<Option<NewerForm>, TamperKind>,
+    mut read: impl FnMut(usize, &[u8]) -> Result<Option<NewerForm>, TamperKind>,
 ) -> Result<Intact, TamperAt> {
     let mut head = anchor;
     let mut newer = Vec::new();
@@ -251,9 +290,14 @@ pub fn verify_rows(
             return Err(bad(TamperKind::BrokenLink));
         }
         if hash_bytes(row.prev, &row.body) != row.hash {
-            return Err(bad(TamperKind::HashMismatch));
+            // Bytes that are no entry at all are named as that, the more
+            // telling of the two findings.
+            return Err(bad(match read(index, &row.body) {
+                Err(TamperKind::Unreadable) => TamperKind::Unreadable,
+                _ => TamperKind::HashMismatch,
+            }));
         }
-        if let Some(form) = read(&row.body).map_err(bad)? {
+        if let Some(form) = read(index, &row.body).map_err(bad)? {
             newer.push((index, form));
         }
         head = row.hash;

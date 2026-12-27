@@ -98,8 +98,9 @@ impl Worker for TriggersDrain {
             if self.live.paused(&ctx.space.0) {
                 return Ok(Progress::idle());
             }
+            let mut stopped = None;
             for l in wiring.listeners.iter() {
-                let read = triggers::drain_listener(
+                let drained = triggers::drain_listener(
                     &ctx.pool,
                     &self.store,
                     &LogSpace(ctx.space.0.clone()),
@@ -107,9 +108,22 @@ impl Worker for TriggersDrain {
                     DRAIN_LIMIT,
                     now,
                 )
-                .await?;
+                .await;
+                let read = match drained {
+                    Ok(read) => read,
+                    // This listener waits at an entry a newer Ordo wrote.
+                    // The others go on, and the pass then reports it.
+                    Err(e @ ordo_exec::PoolError::NewerForm(_)) => {
+                        stopped.get_or_insert(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 units += read as u64;
                 more |= read == DRAIN_LIMIT;
+            }
+            if let Some(e) = stopped {
+                return Err(e.into());
             }
             Ok(Progress { units, more })
         })

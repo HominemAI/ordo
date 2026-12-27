@@ -238,7 +238,13 @@ fn a_changed_byte_in_a_future_group_is_tampering() {
         for at in 0..body.len() {
             let mut rows = around(body.clone());
             rows[1].body[at] ^= 1;
-            assert_eq!(verify(&rows), Err((1, TamperKind::HashMismatch)));
+            // A change to the length that opens the body leaves no entry at
+            // all, which has its own name.
+            let kind = match read_group(&rows[1].body) {
+                Ok(_) => TamperKind::HashMismatch,
+                Err(_) => TamperKind::Unreadable,
+            };
+            assert_eq!(verify(&rows), Err((1, kind)));
         }
         let mut rows = around(body);
         rows.remove(1);

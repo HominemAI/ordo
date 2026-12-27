@@ -550,7 +550,7 @@ pub fn verify_stored_stream_from(
     anchor: ChainHash,
     base_index: usize,
 ) -> Result<Intact, TamperAt> {
-    verify_rows(&scope.key(), rows, anchor, base_index, |body| {
+    verify_rows(&scope.key(), rows, anchor, base_index, |_, body| {
         let stored = read_entry(body).map_err(|_| TamperKind::Unreadable)?;
         if stored.encode() != body {
             return Err(TamperKind::NotCanonical);

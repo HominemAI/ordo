@@ -464,8 +464,19 @@ impl Tenants {
             }
             let mut more = false;
             for l in listeners {
-                let read =
-                    triggers::drain_listener_to(&pool, &store, control, &id, l, limit, now).await?;
+                let drained =
+                    triggers::drain_listener_to(&pool, &store, control, &id, l, limit, now).await;
+                let read = match drained {
+                    Ok(read) => read,
+                    // This listener waits at an entry a newer Ordo wrote. The
+                    // other listeners and tenants go on.
+                    Err(e @ PoolError::NewerForm(_)) => {
+                        pass.misses
+                            .push(format!("{space}: listener `{}` stopped: {e}", l.key()));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 pass.units += read as u64;
                 more |= read == limit;
             }

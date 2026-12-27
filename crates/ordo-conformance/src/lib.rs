@@ -44,6 +44,23 @@ pub use membership::{GrantPath, GroupCommand};
 use write::sql_str;
 pub use write::WriteLog;
 
+/// The statement that turns the stored entry at `idx` into one only a newer
+/// Ordo could have written: a trailer kind no version has, with the entry's
+/// own hash recomputed. `table` is `$commandlog` or `$secevents`. The entry
+/// must be the newest, or the next one no longer links.
+pub fn newer_entry_sql(table: &str, space: &str, idx: u64) -> String {
+    let chain = if table == "$secevents" {
+        "scope"
+    } else {
+        "space"
+    };
+    let body = "\"body\" || '\\x05'::bytea";
+    format!(
+        "UPDATE \"{table}\" SET \"body\" = {body}, \"hash\" = sha256(\"prev\" || {body}) \
+         WHERE \"{chain}\" = '{space}' AND \"idx\" = {idx}"
+    )
+}
+
 pub const FIXTURE: &str = include_str!("../fixtures/market.ordo");
 pub const SEED: &str = include_str!("../fixtures/seed.sql");
 

@@ -8,8 +8,16 @@ compatible. Recommended: keep the bytes, make the reader tolerant, and add
 one marker for the forms a reader must understand. About 4 agent sessions.
 
 **Status.** Ruled 2026-12-26: option B, a distinct exit code, and the
-security stream in the same work. Row 1 of "The work" is built. Rows 2 to 4
-are open. Section 1 describes the code before row 1.
+security stream in the same work. Rows 1 and 2 of "The work" are built, in one
+pull request. Rows 3 and 4 are open. Section 1 describes the code before row 1.
+
+**What building it corrected here:**
+
+- `Actor::parse` cannot become tolerant: a test pins that it refuses `admin:root`. `Actor::read` is the tolerant one.
+- Pruning by age does need a decoder. It reads each group's newest `at`.
+- The plain `actor` and `correlation` columns are not hashed, so an opaque group's own are read from its bytes.
+- Option C's marker would read as `Unreadable` today, not as a newer form.
+- The export gap was real. `group_json` left out trailers `0x02`, `0x03` and `0x04`. Fixed in row 2.
 
 ## 1. Facts
 
@@ -72,7 +80,7 @@ are open. Section 1 describes the code before row 1.
 - The security stream shares the problem. Its subject can hold an actor and it calls the same `Actor::parse` (`ordo-secevent/src/chain.rs:496`).
 - The chain proof carries links (`prev`, `hash`) and signed markers. By its module doc it never decodes a group. A new actor form does not touch it.
 - The export writes each group as JSON with the actor as a string (`export.rs:1523-1549`). An outside reader re-encodes to check the hash.
-- **Gap found.** `group_json` emits `ownerAdministration` and nothing for trailers `0x02`, `0x03`, `0x04`. A grep of `export.rs` on `bleeding` finds no `restored_unverified`, `restore` or `backfill` field. A group with one of those would re-encode short and read as tampering outside. Confirm, then file under "Reported fixes".
+- **Gap found.** `group_json` emits `ownerAdministration` and nothing for trailers `0x02`, `0x03`, `0x04`. A grep of `export.rs` on `bleeding` finds no `restored_unverified`, `restore` or `backfill` field. A group with one of those would re-encode short and read as tampering outside. Confirmed and fixed in row 2.
 
 ### Federation
 
@@ -225,8 +233,37 @@ Option B. Reasons:
 - An opaque group's correlation and actor come from the hashed bytes, not from the plain columns, which nothing hashes.
 - Bytes that do not start with a correlation and an actor (or, in the security stream, with its domain) are no newer form. They stay `Unreadable`. Otherwise a body moved from one table to the other would pass.
 - So option C's impossible-length marker needs its own rule in `read_group` before a release relies on it. Row 4 reserves the marker.
-- No caller in `ordo-exec` reads through these yet. That is row 2.
-- **Until row 2 lands**, `ordo verify` exits 0 and says nothing about an entry whose only unknown form is its actor, and exits 3 for an opaque one. Rows 1 and 2 ship in the same release.
+
+**Row 2, as built.** What each caller does with a newer form:
+
+| Caller | Unknown actor | Group it cannot decode |
+|---|---|---|
+| `ordo verify` (every mode) | Exit 4, counted | Exit 4, counted |
+| Undo | Refused, `RevertError::NewerForm` | Refused, the same |
+| Find a restore marker | Not a marker | Kept as unread. A checkpoint that needs it is `VerifyFailure::UnreadMarker`, exit 3 |
+| Prune | By its age | Stops there. `FloorHolder::NewerForm` says so |
+| Blob sweep | By its age | Refused. Nothing is deleted |
+| Triggered routines | Stop there, cursor kept | The same |
+| Migration's undo count | Counted by its fields | Counted as unread and printed |
+| Export | Actor as written | `body` in hex |
+| Checkpoint, attestation, chain proof | Go on | Go on |
+| Security events (HTTP and console) | Subject as written | A row of kind `unread` |
+| `verify --identity` | Read | Counted, and a note says a link may show as unexplained |
+| Federation | Reads no log | Reads no log |
+
+- `PoolError::NewerForm` carries the one typed error out of the store.
+- One reader takes a stored row apart (`commandlog.rs`, `stored_row`). It replaced the copies in 3 files.
+- The cost of stopping a routine: after an image rollback, routines in a space that holds a newer entry wait until the upgrade. Skipping would lose events.
+- **Defect found and fixed.** A listener's cursor is a chain index, and the drain read by row count. After a prune removed N entries, the drain skipped up to N live ones. Chain proofs and the export's `idx` had the same slip. All 3 read by index now (`PgStore::try_rows`).
+
+### Risks
+
+- **Garbage can pass as "newer".** Someone who can write the database can put bytes that start with a correlation and an actor at an entry past the last signed checkpoint, and recompute the hashes from there. `ordo verify` then answers 4 where it answered 3 before.
+  - Signed checkpoints, the witness and receivers' attestations bound it. Anything at or below one of those heads cannot be rewritten without exit 3.
+  - Exit 4 is not 0, and its text says the entries are unread and not vouched for.
+  - Row 3 narrows it. With a stored chain level, an entry above that level is not a lawful newer form.
+  - The same person could already append a well-formed false entry past the last checkpoint, and that reads as 0. So the hole is not new, only noisier.
+- **A checkpoint signs bytes, not meaning.** `ordo checkpoint` signs over entries it could not read. After that the signature says they were there, not that anyone understood them.
 
 - Total: 3 M and 1 S. About 4 agent sessions and 5 to 7 CI rounds.
 - What sets the pace: the owner's pick between A, B and C, the review of pull request 1 (it changes what "verified" means), and CI at about 12 minutes a round.
@@ -245,6 +282,5 @@ These are for the coordinator to put on the board as asks. None was asked here.
 - Peer read call graph (grep only).
 - Whether 0.5.1 refuses to load a program with a triggered function.
 - The attestation payload's handling of an unknown version.
-- The export gap for trailers `0x02` to `0x04` is from a grep with no match, not from a test.
 - All statements about outside standards are from memory.
 - That the instance at 0.5.1 is a test instance comes from the ruling's note, not from the repo.

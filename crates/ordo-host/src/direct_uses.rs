@@ -149,11 +149,20 @@ pub async fn confirm(pool: &Pool) -> Result<usize, PoolError> {
             break;
         };
         from = last + 1;
-        stored.extend(page.iter().filter_map(|(_, c)| match &c.entry.kind {
-            ordo_secevent::EventKind::Deploy { act, detail } if act == ACT && c.entry.op == OP => {
-                use_of(detail)
+        stored.extend(page.iter().filter_map(|(_, stored)| {
+            // An entry a newer Ordo wrote confirms nothing, so the use stays
+            // pending and is carried again: recorded twice, never lost.
+            let ordo_secevent::StoredEntry::Known(entry) = stored else {
+                return None;
+            };
+            match &entry.kind {
+                ordo_secevent::EventKind::Deploy { act, detail }
+                    if act == ACT && entry.op == OP =>
+                {
+                    use_of(detail)
+                }
+                _ => None,
             }
-            _ => None,
         }));
     }
     let carried: Vec<String> = uses

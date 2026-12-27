@@ -1022,6 +1022,10 @@ pub struct StreamEntry {
     pub correlations: Vec<CorrelationId>,
 }
 
+/// The word a list of entries shows for one whose kind was not read,
+/// because a newer Ordo wrote the entry. No [`EventKind::label`] is it.
+pub const KIND_UNREAD: &str = "unread";
+
 impl StreamEntry {
     /// A one-shot entry: one observation, recorded as itself.
     pub fn single(

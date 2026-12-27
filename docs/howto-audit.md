@@ -168,6 +168,45 @@ design.
 ordo verify --direct --deployment --db ordo --security-key-id sec-2026 --security-public-key <hex>
 ```
 
+### Entries a newer Ordo wrote
+
+An entry can hold a form this Ordo does not know: a new kind of actor, or a new
+part of the entry. It happens after an image rollback, or while a rollout has
+two images running. `ordo verify` then exits **4**:
+
+```
+space   spc_7kq
+anchor  genesis
+INTACT 112 groups · head index 111 = 357b69…
+UNREAD    3 entries from a newer Ordo, the first at index 104 (the actor `gadget:g@1`)
+          Their hashes hold. What they say was not read and is not vouched for.
+          Upgrade this Ordo to the version that wrote them, or a later one, and verify again.
+          If no newer Ordo has written here, treat this as a finding.
+```
+
+| Exit | Meaning |
+|---|---|
+| 0 | Every entry was checked and read |
+| 1 | The run failed or was refused |
+| 2 | Usage |
+| 3 | Verification failed. An entry was altered, or could not be read |
+| 4 | Every hash holds, and some entries are from a newer Ordo and were not read |
+
+- 3 wins over 4. A run that finds both exits 3.
+- 4 covers the command log, the security stream, `--deployment`, `--identity` and `--objects`.
+- Someone who can rewrite the database can make an entry look newer and recompute the hashes after it. A signed checkpoint past that entry catches it. Entries after the last checkpoint have no such proof.
+
+What the rest of Ordo does with such an entry:
+
+| Act | Behaviour |
+|---|---|
+| Undo | Refused for that group |
+| Prune | Stops at an entry it cannot decode, and keeps it and all after it |
+| Triggered routines | Deliver up to the entry, then wait there. They go on after the upgrade |
+| Export | Writes the entry with its stored bytes as `body` |
+| Checkpoint, proof | Go on. They cover the bytes, not the meaning |
+| Security events list | Shows a row of kind `unread` |
+
 ### What a run without the security key does *not* tell you
 
 The key is optional and its absence narrows the claim rather than blocking the

@@ -135,7 +135,7 @@
 use std::time::Duration;
 
 use ordo_commandlog::{
-    chain::decode_group, ChainHash, Checkpoint, CheckpointVerifier, SpaceId, Timestamp,
+    read_group, ChainHash, Checkpoint, CheckpointVerifier, SpaceId, StoredGroup, Timestamp,
     VERIFY_BATCH,
 };
 
@@ -465,6 +465,12 @@ pub enum FloorHolder {
     /// retained past the horizon is bounded by the history the restore
     /// discarded, not by the age of the marker.
     RestoreMarker { index: u64, orphan_upto: u64 },
+    /// **An entry a newer Ordo wrote, which this one cannot decode.** Its
+    /// age is inside the bytes, so whether it is past the undo horizon is
+    /// not known, and nothing at or after it is cut. The entries before it
+    /// are pruned as usual. It lifts when an Ordo that reads the entry runs
+    /// the prune.
+    NewerForm { index: u64 },
 }
 
 impl std::fmt::Display for FloorHolder {
@@ -484,6 +490,11 @@ impl std::fmt::Display for FloorHolder {
                 f,
                 "the restore marker at index {index}, which explains the orphaned checkpoint at \
                  position {orphan_upto}; the cut lifts once that position falls below the floor"
+            ),
+            FloorHolder::NewerForm { index } => write!(
+                f,
+                "the entry at index {index}, which a newer Ordo wrote and this one cannot read, \
+                 so its age is not known. Run that version of Ordo or a later one"
             ),
         }
     }
@@ -536,11 +547,15 @@ async fn floor_in(
     now: u64,
 ) -> Result<Floor, PoolError> {
     let cutoff = now.saturating_sub(policy.undo_horizon.as_secs());
-    let horizon = horizon_position_in(tx, space, cutoff).await?;
+    let (horizon, stopped_at_newer) = horizon_position_in(tx, space, cutoff).await?;
 
     // The duration is already a position; only now is `min` well typed.
     let mut live_bound = horizon;
-    let mut holder = FloorHolder::UndoHorizon;
+    let mut holder = if stopped_at_newer {
+        FloorHolder::NewerForm { index: horizon }
+    } else {
+        FloorHolder::UndoHorizon
+    };
     let mut evicted = Vec::new();
     for c in consumers_in(tx, space).await? {
         let idle = now.saturating_sub(c.advanced_at);
@@ -601,15 +616,22 @@ async fn floor_in(
 ///
 /// See the module doc for why this scans bodies rather than reading a
 /// timestamp column, and for the direction its error takes under clock
-/// skew.
+/// skew. An entry this Ordo cannot decode counts as inside the horizon, for
+/// [`FloorHolder::NewerForm`]'s reason.
 pub async fn horizon_position(pool: &Pool, space: &SpaceId, cutoff: u64) -> Result<u64, PoolError> {
     let tx = pool.begin_for(OpClass::Read).await?;
     let out = horizon_position_in(&tx, space, cutoff).await;
     tx.commit().await?;
-    out
+    out.map(|(position, _)| position)
 }
 
-async fn horizon_position_in(tx: &TxConn, space: &SpaceId, cutoff: u64) -> Result<u64, PoolError> {
+/// The horizon's position, and whether what stopped the scan there is an
+/// entry this Ordo cannot decode.
+async fn horizon_position_in(
+    tx: &TxConn,
+    space: &SpaceId,
+    cutoff: u64,
+) -> Result<(u64, bool), PoolError> {
     let mut from = first_stored_in(tx, space).await?;
     loop {
         let rows = tx
@@ -620,7 +642,7 @@ async fn horizon_position_in(tx: &TxConn, space: &SpaceId, cutoff: u64) -> Resul
             ))
             .await?;
         if rows.is_empty() {
-            return Ok(from);
+            return Ok((from, false));
         }
         for row in &rows {
             let idx: u64 = row
@@ -630,15 +652,18 @@ async fn horizon_position_in(tx: &TxConn, space: &SpaceId, cutoff: u64) -> Resul
                 .ok_or_else(|| PoolError::Db("chain entry has no index".into()))?;
             let body = bytea_of(row.get(1).and_then(|c| c.as_ref()))
                 .ok_or_else(|| PoolError::db(format!("chain entry {idx} has no body")))?;
-            // A body that will not decode is not something to skip past. It
-            // is exactly what `verify` exists to name, and the prune will
-            // meet it again in step 3; stopping here keeps the horizon from
-            // being computed over entries nobody could read.
-            let group = decode_group(&body)
+            // Bytes that are no group are not something to skip past. They
+            // are exactly what `verify` exists to name, and the prune will
+            // meet them again in step 3; stopping here keeps the horizon
+            // from being computed over entries nobody could read.
+            let stored = read_group(&body)
                 .map_err(|_| PoolError::db(format!("chain entry {idx} will not decode")))?;
+            let StoredGroup::Known(group) = stored else {
+                return Ok((idx, true));
+            };
             let latest = group.commands.iter().map(|c| c.at.0).max().unwrap_or(0);
             if latest > cutoff {
-                return Ok(idx);
+                return Ok((idx, false));
             }
         }
         let last: u64 = rows
@@ -649,7 +674,7 @@ async fn horizon_position_in(tx: &TxConn, space: &SpaceId, cutoff: u64) -> Resul
             .ok_or_else(|| PoolError::Db("chain entry has no index".into()))?;
         from = last + 1;
         if rows.len() < VERIFY_BATCH {
-            return Ok(from);
+            return Ok((from, false));
         }
     }
 }
@@ -688,9 +713,17 @@ pub async fn group_time_at(
     // `horizon_position_in`'s reason: it is exactly what `verify` exists
     // to name, and a sweep computing a cutoff over an entry nobody can
     // read would be deciding to delete bytes on the strength of a
-    // corrupted record.
-    let group = decode_group(&body)
-        .map_err(|_| PoolError::db(format!("chain entry {idx} will not decode")))?;
+    // corrupted record. One a newer Ordo wrote is refused the same way,
+    // with its own error: the sweep deletes nothing until it can be read.
+    let StoredGroup::Known(group) = read_group(&body)
+        .map_err(|_| PoolError::db(format!("chain entry {idx} will not decode")))
+        .and_then(|stored| match stored {
+            StoredGroup::Opaque(o) => Err(PoolError::NewerForm(o.newer_form())),
+            known => Ok(known),
+        })?
+    else {
+        return Ok(None);
+    };
     Ok(Some(
         group.commands.iter().map(|c| c.at.0).max().unwrap_or(0),
     ))
@@ -711,7 +744,9 @@ async fn marker_holding_the_floor(
     cut: u64,
 ) -> Result<Option<(u64, u64)>, PoolError> {
     let db = Db::Tx(tx);
-    let markers = undo::restore_markers(db, space).await?;
+    // One this Ordo cannot read is never below the cut, so it needs no
+    // holding: the horizon stopped at it ([`FloorHolder::NewerForm`]).
+    let markers = undo::read_markers(db, space).await?.known;
     if markers.is_empty() {
         return Ok(None);
     }

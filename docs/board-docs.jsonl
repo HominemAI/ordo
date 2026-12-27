@@ -36,6 +36,7 @@
 {"file": "plan-ci-images.md", "kind": "plan", "what": "CI and container images."}
 {"file": "plan-client-cache.md", "kind": "plan", "what": "The client runtime and its local replica (5g-pre)."}
 {"file": "plan-client-loading-fixes.md", "kind": "plan", "what": "How to fix the client loading findings (H1 to H4, M3 first): in-memory rows per screen, batched store writes, chunked sort, sync pacing settings; increments, budgets, invariants"}
+{"file": "plan-command-log-compat.md", "kind": "plan", "what": "Design, 2026-12-26: making the command log readable by older and newer Ordo versions. Facts, 3 options, recommends the tolerant reader (B). Not yet ruled."}
 {"file": "plan-configuration-in-the-file.md", "kind": "plan", "what": "Plan for the auth block, the needs declaration and their SDK equivalents, under the 2026-11-14 configuration rule"}
 {"file": "plan-console.md", "kind": "plan", "what": "The plan for the Ordo console (18o): screens and the ops each calls, the gaps, stack, shipping, security, build order, and owner decisions"}
 {"file": "plan-delegation-surface.md", "kind": "plan", "what": "The delegation surface."}
@@ -59,6 +60,7 @@
 {"file": "plan-key-service.md", "kind": "plan", "what": "An outside key service for the master key, for after the first deployment (SH-11, 18y)."}
 {"file": "plan-member-release.md", "kind": "plan", "what": "Leaving a tenant and deleting one's own account, gated by a tenant's release rule (checklist 27aq)"}
 {"file": "plan-offline.md", "kind": "plan", "what": "Offline writes (an outbox, and the client-first path) and counts and grouped results on the device; filed for after deployment (18ad)."}
+{"file": "plan-opentelemetry.md", "kind": "plan", "what": "Audit and plan, 2026-12-26: Ordo's logging, metrics and traces against OpenTelemetry, a verdict per signal, and 9 pull requests to meet it. Not yet ruled; spec details need checking."}
 {"file": "plan-opslog.md", "kind": "plan", "what": "The deployment's operational security log (11-22)."}
 {"file": "plan-passkey-recovery.md", "kind": "plan", "what": "The way back in when a passkey is lost."}
 {"file": "plan-passkey-signin.md", "kind": "plan", "what": "Serving passkey sign-in and registration at the door, S0 to S7 (20b)."}

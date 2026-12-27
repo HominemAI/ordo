@@ -157,7 +157,10 @@ impl RunHandler for Handler {
         start: &'a Start,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
-            let _room = match &self.gate {
+            // The run that stops its replica gets through at once, so what is
+            // claimed beside it is still waiting when it does.
+            let gate = self.gate.as_ref().filter(|_| run.run_key != "a_poison");
+            let _room = match gate {
                 None => None,
                 Some(gate) => Some(
                     tokio::time::timeout(Duration::from_secs(2), gate.acquire())
@@ -861,8 +864,6 @@ async fn a_run_that_stops_its_replica_costs_the_ones_waiting_beside_it_nothing()
     enqueue_many(&pool, SPACE, "b", 300).await;
     // Sorts first, so every claim has it.
     enqueue(&pool, "a_poison").await;
-    // Every other body is held until the poison has begun, so all of them
-    // are waiting at the moment the replica stops.
     let hangs_only: Act = Arc::new(|run, _| {
         let poison = run.run_key == "a_poison";
         Box::pin(async move {
@@ -874,29 +875,32 @@ async fn a_run_that_stops_its_replica_costs_the_ones_waiting_beside_it_nothing()
     });
     let counted = "SELECT count(*) FROM \"$triggerruns\" \
                    WHERE \"run_key\" <> 'a_poison' AND \"attempts\" <> \"spared\"";
-    let mut others = Vec::new();
     for attempt in 1..=triggers::MAX_ATTEMPTS {
         let r = Replica::start(
             DB,
             With {
-                gate: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+                // No other body begins, so all that are claimed wait.
+                gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
                 ..With::new(hangs_only.clone(), 1)
             },
         )
         .await;
         let poison = ("a_poison".to_string(), attempt);
-        until(Duration::from_secs(30), "the poison begins", || async {
-            r.began().contains(&poison)
-        })
+        until(
+            Duration::from_secs(30),
+            "the poison runs and others wait",
+            || async {
+                r.began().contains(&poison) && r.leases.waiting(Duration::from_secs(60)) > 0
+            },
+        )
         .await;
-        assert!(r.leases.waiting(Duration::from_secs(60)) > 0, "none waits");
-        others.extend(r.began().into_iter().filter(|b| *b != poison));
+        assert_eq!(r.began(), [poison], "no other body began");
         r.kill();
         assert_eq!(cell(&pool, counted).await, "0", "after attempt {attempt}");
     }
     let last = Replica::start(DB, With::new(hangs_only, 1)).await;
     drains(&pool, Duration::from_secs(30)).await;
-    others.extend(last.began());
+    let mut others = last.began();
     others.sort();
     let once: Vec<_> = (0..300).map(|n| (format!("b{n:04}"), 1)).collect();
     assert_eq!(others, once, "each ran once, at its first attempt");

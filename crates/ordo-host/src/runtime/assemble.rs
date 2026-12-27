@@ -3417,8 +3417,8 @@ impl Runtime {
                 r.summary()
             ),
             None => println!(
-                "  program     (none) — no version is active; run `ordo apply` and \
-                 this node will swap it in"
+                "  program     (none): no program is applied, so the door refuses to serve \
+                 the app (503). Run `ordo apply` and this node will swap it in"
             ),
         }
         println!("  door        identity tokens; delegations: registry present");

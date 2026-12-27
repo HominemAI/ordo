@@ -25,22 +25,6 @@ impl PlatformOps {
         bound: &'a BoundParams,
         caller: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
-        match &self.program_gate {
-            Some(gate) => Box::pin(async move {
-                gate.check(&op.name).await?;
-                self.dispatch(op, space, bound, caller).await
-            }),
-            None => self.dispatch(op, space, bound, caller),
-        }
-    }
-
-    fn dispatch<'a>(
-        &'a self,
-        op: &'a OpSpec,
-        space: &'a str,
-        bound: &'a BoundParams,
-        caller: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
         let name = op.name.as_str();
         if crate::deploy_ops::OPS.contains(&name)
             && name != crate::apply_op::APPLY

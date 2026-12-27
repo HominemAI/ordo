@@ -341,7 +341,6 @@
     "crates/ordo-host/src/platform_ops/kit.rs",
     "crates/ordo-host/src/platform_ops/manifest.rs",
     "crates/ordo-host/src/platform_ops/names.rs",
-    "crates/ordo-host/src/platform_ops/program_gate.rs",
     "crates/ordo-host/src/platform_ops/specs.rs",
     "crates/ordo-host/src/presence.rs",
     "crates/ordo-host/src/presence/upstream.rs",

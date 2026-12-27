@@ -36,6 +36,15 @@ pub fn reserved_or_platform(op: &str) -> bool {
     RESERVED_PREFIXES.iter().any(|p| op.starts_with(p)) || UNPREFIXED.contains(&op)
 }
 
+/// Does `op` act on the deployment itself, not on the app? These are what a
+/// deployment owner uses before there is a program (applying one is among
+/// them), so a deployment with none still answers them.
+pub fn acts_on_the_deployment(op: &str) -> bool {
+    ["std.deployment.", "std.identity."]
+        .iter()
+        .any(|family| op.starts_with(family))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

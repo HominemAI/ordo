@@ -1,11 +1,10 @@
-//! A deployment nothing has been applied to says so (reported fix,
-//! 2026-11-12). The console's pages read the program's tables through the
-//! door; with none, the database answered a missing table, the door a 503,
-//! and the console "the deployment is busy".
+//! A deployment nothing has been applied to does not serve the app (owner,
+//! 2026-12-27): a plain 503 that says nothing about why, while what acts on
+//! the deployment still answers, applying a program first of all.
 //!
-//! The reads go through the real door of a booted runtime, with a deployment
+//! The calls go through the real door of a booted runtime, with a deployment
 //! admin's token from a stand-in identity service's key, which is how the one
-//! image's console calls. A regression looks like a 503 here.
+//! image's console calls.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
@@ -56,7 +55,12 @@ fn config(db: &str, owners: &[&str]) -> RuntimeConfig {
         security_checkpoint: false,
         apex_domain: None,
         cors: None,
-        blob: None,
+        blob: Some(runtime::BlobBinding {
+            store: ordo_blob::FsStore::shared(dir().join("blobs").to_str().expect("utf-8"))
+                .expect("a store"),
+            label: "fs for the no-program suite".into(),
+            own: None,
+        }),
         exit_bundles: None,
         import_bundles: None,
         replica: "no-program-test".into(),
@@ -163,8 +167,42 @@ fn admin_token(key: &SigningKey) -> String {
     )
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_on_a_deployment_with_no_program_says_so_and_is_not_busy() {
+const PROGRAM: &str = r#"
+entity note {
+  title: text
+}
+
+op listNotes unbounded =
+  note[title]
+"#;
+
+/// Sign-in is read from the environment, which this workspace cannot set in
+/// its own process (`set_var` is `unsafe`): the test runs itself again with
+/// passkeys on, which is what gives a deployment its recovery cases.
+#[test]
+fn a_deployment_with_no_program_refuses_the_app_until_one_is_applied() {
+    const CHILD: &str = "ORDO_NOPROG_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return tokio::runtime::Runtime::new()
+            .expect("a runtime")
+            .block_on(with_passkeys());
+    }
+    let ran = std::process::Command::new(std::env::current_exe().expect("this test"))
+        .args([
+            "--exact",
+            "a_deployment_with_no_program_refuses_the_app_until_one_is_applied",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("ORDO_AUTH_METHODS", "passkey")
+        .env("ORDO_APEX_DOMAIN", "example.com")
+        .env("ORDO_AUTH_ORIGINS", "https://app.example.com")
+        .status()
+        .expect("runs");
+    assert!(ran.success(), "{ran}");
+}
+
+async fn with_passkeys() {
     const DB: &str = "ordo_noprog_door";
     let admin = Pg {
         db: "postgres".into(),
@@ -175,54 +213,92 @@ async fn a_read_on_a_deployment_with_no_program_says_so_and_is_not_busy() {
         .exec(&format!("CREATE DATABASE {DB}"))
         .expect("an empty database");
     seal();
-    let rt = runtime::assemble(config(DB, &[])).await.expect("assembles");
+    let mut cfg = config(DB, &[]);
+    cfg.auth = RuntimeConfig::auth_from_env().expect("passkey sign-in");
+    let rt = runtime::assemble(cfg).await.expect("assembles");
     let key = SigningKey::from_bytes(&[3; 32]);
     rt.access.current().wire_identity_keys(issuer(&key).await);
     let token = admin_token(&key);
     let app = runtime::door(&rt);
+    // The served process beside it: its listener is what swaps an applied
+    // program into this same deployment.
+    let deployment = rt.platform.deployment.clone();
+    tokio::spawn(runtime::serve(rt));
 
-    let read = |op: &'static str| {
+    let call = |method: &'static str, path: &'static str, body: Option<Value>| {
         let (app, token) = (app.clone(), token.clone());
         async move {
-            let request = Request::builder()
-                .uri(format!("/op/{op}"))
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("x-ordo-space", SPACE)
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty())
-                .expect("request");
-            let resp = app.oneshot(request).await.expect("an answer");
-            let status = resp.status().as_u16();
-            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .header("authorization", format!("Bearer {token}"));
+            if body.is_some() {
+                request = request
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", "no-program-apply");
+            }
+            let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+            let resp = app
+                .oneshot(request.body(body).expect("request"))
                 .await
-                .expect("a body");
-            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            (status, body)
+                .expect("an answer");
+            let status = resp.status().as_u16();
+            let retry = resp.headers().contains_key("retry-after");
+            // A live stream that opens never ends: its status is enough.
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20);
+            let body = match tokio::time::timeout(Duration::from_secs(2), body).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes.expect("a body")).into_owned(),
+                Err(_) => String::new(),
+            };
+            (status, retry, body)
         }
     };
 
-    // The first read of the People, Tenants, Usage and Shares pages.
-    for op in [
-        "std.space.members",
-        "std.deployment.tenants",
-        "std.space.links",
-        "std.space.shares",
-    ] {
-        let (status, body) = read(op).await;
-        assert_eq!(status, 409, "{op}: {body}");
-        assert_eq!(body["error"]["code"], "no_program", "{op}: {body}");
-        let said = body["error"]["message"].as_str().unwrap_or("");
-        assert!(said.contains("ordo apply"), "{op}: {body}");
+    // An app op (a public one is the same request with no token), the
+    // tenant's own ops, the live stream, a blob and a function.
+    let served = [
+        ("GET", "/op/listNotes"),
+        ("GET", "/op/std.space.members"),
+        ("GET", "/live"),
+        ("GET", "/blob/nothing"),
+        ("POST", "/fn/nothing"),
+    ];
+    for (method, path) in served {
+        let (status, retry, body) = call(method, path, None).await;
+        assert_eq!(status, 503, "{path}: {body}");
+        assert!(!retry, "{path}");
+        let said: Value = serde_json::from_str(&body).expect("an envelope");
+        assert_eq!(said["error"]["code"], "space_unavailable", "{path}: {body}");
+        assert_eq!(said["error"]["message"], "service unavailable", "{path}");
+        for word in ["program", "apply", "deploy"] {
+            assert!(!body.contains(word), "{path}: {body}");
+        }
     }
-    // What needs no program still answers, and nothing else those pages go
-    // on to read is taken for a busy store.
-    for op in [
-        "std.space.grants",
-        "std.space.grantees",
-        "std.deployment.quotas",
-        "std.deployment.observedCost",
-        "std.deployment.settings",
-    ] {
-        let (status, body) = read(op).await;
-        assert!(status < 500, "{op}: {status} {body}");
+
+    // The two deployment-wide reads of tables a program brings are empty.
+    for path in ["/op/std.deployment.tenants", "/op/std.identity.openCases"] {
+        let (status, _, body) = call("GET", path, None).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let said: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(said["rows"], json!([]), "{path}: {body}");
+    }
+
+    let apply = json!({ "program": PROGRAM });
+    let (status, _, body) = call("POST", "/op/std.deployment.apply", Some(apply)).await;
+    assert_eq!(status, 200, "apply: {body}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while deployment.current().version.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no version served");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The same calls now reach what answers them.
+    for (method, path) in served {
+        let (status, _, body) = call(method, path, None).await;
+        assert!(
+            !body.contains("\"service unavailable\""),
+            "{path}: {status} {body}"
+        );
     }
 }

@@ -123,7 +123,7 @@ pub enum ConsoleError {
         url: String,
         error: crate::door::DoorError,
     },
-    /// The deployment answered `no_program`: nothing has been applied to it.
+    /// Nothing has been applied to the deployment (`DoorAs::app_is_served`).
     NoProgram,
     /// A call to the supervisor's socket failed or was refused
     /// (`crate::runtime`): it did not answer, refused the call, or a

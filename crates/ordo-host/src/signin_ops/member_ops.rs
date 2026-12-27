@@ -240,6 +240,13 @@ impl MemberOps {
             return Ok(None);
         }
         let pool = self.pool(space).await?;
+        // No directory yet (nothing applied): the id names nobody.
+        let directory = pool.table_exists("members").await.map_err(|e| {
+            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
+        })?;
+        if !directory {
+            return Ok(None);
+        }
         let rows = pool
             .rows(&format!(
                 r#"SELECT "principal" FROM "members"

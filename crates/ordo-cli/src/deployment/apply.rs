@@ -80,7 +80,7 @@ use ordo_exec::Pool;
 /// applied with different content (owner, 2026-11-03, asks 12 and 13). The
 /// file is changed only on that refusal, and only with `--bump`.
 pub(super) async fn apply(flags: Flags) -> Outcome {
-    let first = apply_once(&flags).await;
+    let first = name_first_apply(&flags, apply_once(&flags).await);
     if first.code == 0 && flags.has("--remove-landed-prev") {
         return remove_landed_prev(&flags, first);
     }
@@ -107,6 +107,28 @@ pub(super) async fn apply(flags: Flags) -> Outcome {
         }
         Err(e) => Outcome::failed(format!("{}REFUSED  --bump: {e}\n", first.report)),
     }
+}
+
+/// A deployment without the identity service writes its owners into the
+/// `members` table the first program makes, so before that program the door
+/// refuses everyone, a console key's session too. The door answers a
+/// stranger and a named owner alike, so the way in is said here, where only
+/// the person applying reads it.
+fn name_first_apply(flags: &Flags, mut done: Outcome) -> Outcome {
+    if flags.direct
+        || flags.named_value("--branch").is_some()
+        || !done.report.contains("[access_denied]")
+    {
+        return done;
+    }
+    let path = flags.positional.first().map_or("<dir>", String::as_str);
+    done.report.push_str(&format!(
+        "         first program, and no identity service? This deployment has no owner until a \
+         program is applied.\n         Run it once where the deployment's database settings \
+         are: `ordo apply {path} --as <you> --direct`\n         (docs/first-deployment.md, \
+         step 7)\n"
+    ));
+    done
 }
 
 /// `--remove-landed-prev`: after a clean apply, cut the `prev` marks it

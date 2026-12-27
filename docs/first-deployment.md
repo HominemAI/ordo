@@ -210,6 +210,23 @@ From a terminal, sign in once with
 does the same, with no token to copy (`howto-identity.md`, section 7;
 `deploying.md`, section 7).
 
+**Without the identity service** (no `ORDO_IDENTITY_URL` at the door), the
+first program does not go through the door. An owner named in
+`ORDO_DEPLOYMENT_OWNERS` is a row in the `members` table, and the first
+program makes that table. Until then the door refuses everyone with a 403,
+and no console key can be made. Do this once:
+
+1. On a machine with the deployment's `ORDO_PG_*` settings, run
+   `ordo apply <dir> --as <you> --direct`. The running deployment picks the
+   program up with no restart.
+2. Register on the app's sign-in page. Read your account id (`usr_...`), set
+   `ORDO_DEPLOYMENT_OWNERS` to it and restart. If it was already set, the
+   first apply wrote the owner row.
+3. Link the console, if you run one. This makes its console key.
+
+Every later apply goes through the door (`--host`) and asks for reauth.
+[`deploying.md`](deploying.md), section 4c, has the detail.
+
 You should see: a report like
 
 ```

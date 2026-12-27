@@ -561,8 +561,14 @@ but the pages, for poking at the doors with curl. The artifact
 
 `examples/marketing-site/e2e` runs the real public site against a throwaway
 database. Install the web and e2e packages with `npm ci`, then run
-`npx playwright test` from the e2e directory. It has `api` and `browser`
-projects. See the example README for ports, PostgreSQL and binary overrides.
+`npm test` from the e2e directory. That is 2 runs, each on its own stack:
+`api` and `browser` (Chromium), then `firefox` with `E2E_BROWSER=firefox`.
+The stack's passkey owner is enrolled by the browser under test, and the real
+console takes its first owner once, so the browsers cannot share a stack. See
+the example README for ports, PostgreSQL and binary overrides.
+
+Passkeys come from `examples/e2e-shared/passkeys.ts`: Chromium's DevTools test
+authenticator, and in Firefox Playwright's stand-in for `navigator.credentials`.
 
 The stack applies `site.ordo`, creates an owner through guest sign-in,
 restarts with that owner and runs `dev/seed`. Its private product sentinel

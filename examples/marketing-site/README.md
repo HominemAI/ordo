@@ -114,9 +114,13 @@ cargo build -p ordo-host -p ordo-cli
 (cd examples/marketing-site/web && npm ci)
 cd examples/marketing-site/e2e
 npm ci
-npx playwright install chromium
-npx playwright test
+npx playwright install chromium firefox
+npm test
 ```
+
+`npm test` runs twice, each time on a stack of its own: `npx playwright test`
+is the API and Chromium projects, and `E2E_BROWSER=firefox npx playwright test`
+is the same browser specs in Firefox.
 
 PostgreSQL 15 or later is required. `ORDO_PGBIN` names its binary directory.
 `ORDO` and `ORDO_HOST_BIN` can name prebuilt binaries. The default door and

@@ -1656,3 +1656,91 @@ async fn a_grantee_on_the_release_before_registers_under_the_old_names() {
     assert_eq!(v["granteeKey"], json!(public), "{v}");
     assert_eq!(v["consumerKey"], json!(public), "the old name too: {v}");
 }
+
+/// A client assertion as a program with no Ordo code builds it: a compact
+/// JWS over its own claims, signed with its own Ed25519 key.
+fn hand_made_assertion(typ: &str, client: &str, key: &SigningKey, now: u64, jti: &str) -> String {
+    use ed25519_dalek::Signer;
+    let part = |v: Value| b64url_encode(v.to_string().as_bytes());
+    let input = format!(
+        "{}.{}",
+        part(json!({ "alg": "EdDSA", "typ": typ })),
+        part(json!({
+            "iss": client,
+            "sub": client,
+            "aud": ENDPOINT,
+            "iat": now,
+            "exp": now + 60,
+            "jti": jti,
+        }))
+    );
+    let sig = key.sign(input.as_bytes());
+    format!("{input}.{}", b64url_encode(&sig.to_bytes()))
+}
+
+/// The service checks a name, an address and a key; it never asks whether
+/// an Ordo deployment stands behind them. `nightly-report` is a program
+/// that runs none: its key comes from no master key, and nothing listens
+/// at its address. What a granter's door does with its token is
+/// `ordo-host/tests/peer_door.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_is_no_ordo_deployment_registers_its_own_key_and_gets_a_token_as_itself() {
+    const PROGRAM: &str = "nightly-report";
+    let h = three("fed-outside-program", &[]).await;
+    let (_, s) = h.person("Adam").await;
+    let own = h.svc.token(&s.secret, AUD).await.unwrap().token;
+    let key = SigningKey::from_bytes(&[77; 32]);
+    let public = b64url_encode(key.verifying_key().as_bytes());
+
+    // It must name an address, though a script has none to give.
+    let (st, v) = h
+        .bearer(
+            "POST",
+            "/deployments",
+            &own,
+            json!({ "handle": PROGRAM, "granteeKey": public }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("at least 1 client origin"), "{v}");
+
+    // Any https address does. Nothing is fetched from it.
+    let (st, v) = h
+        .bearer(
+            "POST",
+            "/deployments",
+            &own,
+            json!({
+                "handle": PROGRAM,
+                "clientOrigins": ["https://nightly-report.invalid"],
+                "granteeKey": public,
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // The `typ` a JWT library writes by default is refused; the program
+    // has to set Ordo's own.
+    let got = as_itself(
+        &h,
+        &hand_made_assertion("JWT", PROGRAM, &key, h.now(), "p-1"),
+        "viewer",
+    )
+    .await;
+    refused(got, StatusCode::UNAUTHORIZED, "invalid_client");
+
+    let (st, v) = as_itself(
+        &h,
+        &hand_made_assertion("ordo-client-assertion+jwt", PROGRAM, &key, h.now(), "p-2"),
+        "viewer",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let t = v["access_token"].as_str().unwrap();
+    assert_eq!(header_of(t)["typ"], "ordo-client+jwt");
+    let c = verified(&h, t).await;
+    assert_eq!(c["sub"], PROGRAM);
+    assert_eq!(c["client_id"], PROGRAM);
+    assert_eq!(c["aud"], "ordo-peer:viewer");
+    assert_eq!(c["kind"], "client");
+}

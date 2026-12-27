@@ -1080,6 +1080,97 @@ async fn a_full_pool_under_the_function_table_is_busy() {
     drop(held);
 }
 
+/// A fresh database and `n` pools of 1 connection on it, each standing for
+/// one process.
+async fn processes(db: &str, n: usize) -> Vec<ordo_exec::Pool> {
+    let cfg = ordo_exec::PoolConfig {
+        db: db.to_string(),
+        size: 1,
+        acquire_timeout: std::time::Duration::from_secs(30),
+        ..ordo_exec::PoolConfig::from_env()
+    };
+    ordo_exec::drop_database(&cfg, db).await.expect("drop");
+    ordo_exec::create_database(&cfg, db).await.expect("create");
+    let mut pools = Vec::new();
+    for _ in 0..n {
+        let pool = ordo_exec::Pool::connect(cfg.clone()).await.expect("pool");
+        pools.push(pool);
+    }
+    pools
+}
+
+/// **Applies running at once all store their code.** Each `ordo apply` of a
+/// program with functions stores its code in a process of its own. Storing
+/// used to run the function tables' whole DDL as one transaction, on tables
+/// already made: `CREATE INDEX IF NOT EXISTS` took SHARE on `$fnruns`, which
+/// 2 processes hold together, and `ALTER TABLE` then wanted ACCESS EXCLUSIVE,
+/// which each refused the other. Postgres killed one, and its apply was
+/// REFUSED with "deadlock detected" (CI run 52108856663, 2026-12-27).
+///
+/// Every third round starts with no tables, and every third with `$fnruns`
+/// as an older version left it, so the DDL is really needed. Hosts boot
+/// beside the applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn applies_storing_code_at_once_never_deadlock() {
+    let pools = processes("ordo_fn_store_race", 8).await;
+    functions::ensure_tables(&pools[0]).await.expect("made");
+    let mut lost = Vec::new();
+    for round in 0..60 {
+        let before = match round % 3 {
+            1 => "DROP TABLE \"$fncode\", \"$fnruns\"",
+            2 => "ALTER TABLE \"$fnruns\" DROP COLUMN \"run_key\", DROP COLUMN \"attempt\"",
+            _ => "SELECT 1",
+        };
+        pools[0].rows(before).await.expect("the round's start");
+        let start = Arc::new(tokio::sync::Barrier::new(pools.len()));
+        let racers: Vec<_> = pools
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, pool)| {
+                let start = start.clone();
+                tokio::spawn(async move {
+                    start.wait().await;
+                    if i == 0 {
+                        pool.ensure_platform_tables().await.expect("a boot");
+                    }
+                    let code = format!("export default {{ round: {round}, apply: {i} }}");
+                    functions::store_code(&pool, code.as_bytes()).await
+                })
+            })
+            .collect();
+        for racer in racers {
+            if let Err(e) = racer.await.expect("joined") {
+                lost.push(format!("round {round}: {e}"));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{} refused: {lost:#?}", lost.len());
+}
+
+/// **Storing code takes no lock on `$fnruns` once the tables are made**, so
+/// it waits on nobody who holds one. The other process is stood in for by
+/// the lock its `CREATE INDEX IF NOT EXISTS` takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn storing_code_on_made_tables_waits_on_no_table_lock() {
+    let pools = processes("ordo_fn_store_no_lock", 2).await;
+    functions::ensure_tables(&pools[0]).await.expect("made");
+    let other = pools[0].begin().await.expect("another process");
+    other
+        .rows("LOCK TABLE \"$fnruns\" IN SHARE MODE")
+        .await
+        .expect("its lock");
+    let stored = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        functions::store_code(&pools[1], b"export default {}"),
+    )
+    .await;
+    other.rollback().await.ok();
+    stored
+        .expect("storing code waited on a lock on `$fnruns`")
+        .expect("stored");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_kernel_refuses_a_host_the_secret_is_not_bound_to() {
     let (addr, _seen) = far_end("{}".into()).await;

@@ -1226,33 +1226,48 @@ impl Pool {
             // ([`platform_ddl::HELD_DDL`]).
             platform_ddl::HELD_DDL,
         ] {
-            let pending = self.pending_statements(ddl).await?;
-            if pending.is_empty() {
-                continue;
-            }
-            let tx = self.begin().await?;
-            // Ordo's own tables are made outside the per-statement bound
-            // (owner, 2026-11-04): a slow change to a big table must not
-            // stop the host starting, and a boot waiting its turn behind
-            // another replica's is not stuck. A wait on a table lock that
-            // traffic holds stays bounded, by `lock_timeout` at the same
-            // value. The catalog probes above are plain reads and keep the
-            // bound.
-            tx.rows("SET LOCAL statement_timeout = 0").await?;
-            tx.rows(&format!(
-                "SELECT pg_advisory_xact_lock({PLATFORM_DDL_LOCK_NS}, 0)"
-            ))
-            .await?;
-            if let Some(bound) = self.shared.limits.statement_timeout {
-                tx.rows(&format!("SET LOCAL lock_timeout = {}", bound.as_millis()))
-                    .await?;
-            }
-            for stmt in &pending {
-                tx.rows(stmt).await?;
-            }
-            tx.commit().await?;
+            self.ensure_ddl(ddl).await?;
         }
         Ok(())
+    }
+
+    /// Run one platform DDL list, under the guard every such list shares:
+    /// nothing at all when the catalog shows it in place, and otherwise the
+    /// statements that would change something, in one transaction that holds
+    /// [`PLATFORM_DDL_LOCK_NS`]. For [`Pool::ensure_platform_tables`], and
+    /// for a table made on first use by the code that needs it.
+    ///
+    /// Running such a list bare is not safe beside a second process, even on
+    /// tables already made. `CREATE INDEX IF NOT EXISTS` keeps SHARE on the
+    /// table, which 2 transactions hold together, and an `ALTER TABLE` after
+    /// it wants ACCESS EXCLUSIVE, which each then refuses the other: a
+    /// deadlock (`$fnruns`, 2026-12-27).
+    pub async fn ensure_ddl(&self, ddl: &str) -> Result<(), PoolError> {
+        let pending = self.pending_statements(ddl).await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let tx = self.begin().await?;
+        // Ordo's own tables are made outside the per-statement bound
+        // (owner, 2026-11-04): a slow change to a big table must not
+        // stop the host starting, and a boot waiting its turn behind
+        // another replica's is not stuck. A wait on a table lock that
+        // traffic holds stays bounded, by `lock_timeout` at the same
+        // value. The catalog probes above are plain reads and keep the
+        // bound.
+        tx.rows("SET LOCAL statement_timeout = 0").await?;
+        tx.rows(&format!(
+            "SELECT pg_advisory_xact_lock({PLATFORM_DDL_LOCK_NS}, 0)"
+        ))
+        .await?;
+        if let Some(bound) = self.shared.limits.statement_timeout {
+            tx.rows(&format!("SET LOCAL lock_timeout = {}", bound.as_millis()))
+                .await?;
+        }
+        for stmt in &pending {
+            tx.rows(stmt).await?;
+        }
+        tx.commit().await
     }
 
     /// Create the deployment's schema ([`PoolConfig::schema`]) if it is

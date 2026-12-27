@@ -70,6 +70,7 @@ python3 scripts/board.py set <id> sub="..." status=ok:Done explain=@/path/to/fil
 python3 scripts/board.py set <id> --reask   put a task to him again
 python3 scripts/board.py add <id> name="..." ask=@file suggest=@file --group "Needs you"
 python3 scripts/board.py record <id> "his ruling, in his words" [--when 2026-09-29] [--ask N]
+python3 scripts/board.py reword <id> consumer grantee [--dry-run]   swap a retired word in asks; opens nothing
 python3 scripts/board.py rm <id>
 python3 scripts/board.py group "New section" --before "Done"
 ```

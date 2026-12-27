@@ -186,6 +186,14 @@ pub struct FnTable {
     pub by_name: BTreeMap<String, FnEntry>,
 }
 
+/// The boot log line for a function whose limit is over a ceiling lowered
+/// since its version was accepted.
+fn held_line(function: &str, version: &str, why: &str) -> String {
+    format!(
+        "function `{function}` of version {version} is held under this deployment's ceiling: {why}"
+    )
+}
+
 impl FnTable {
     /// Builds the table from the compiled schema, the stored artifact
     /// document (which holds each code hash) and the code by hash.
@@ -210,10 +218,7 @@ impl FnTable {
                 if accepting {
                     return Err(e.message);
                 }
-                eprintln!(
-                    "function `{}` of version {version} is held under this deployment's ceiling: {}",
-                    f.name.name, e.message
-                );
+                eprintln!("{}", held_line(&f.name.name, version, &e.message));
             }
             let hash = code_hash_in(doc, &f.name.name).ok_or_else(|| {
                 format!(
@@ -950,6 +955,35 @@ mod settings_tests {
         ] {
             assert!(read(&[(var, cap)]).is_ok(), "{var}");
         }
+    }
+
+    /// The boot line for a function held under a lowered ceiling names the
+    /// function, the version and the setting to raise (PR 229).
+    #[test]
+    fn the_boot_line_for_a_function_held_under_a_lowered_ceiling_names_the_setting() {
+        use super::{held_line, WALL_CEILING_ENV};
+        let src = "domain notes\nentity notes { title: text }\n\
+            function suggestTitle in notes {\n  call($text: text) -> json\n  \
+            code \"fn/s.js\"\n  limit wall 20m\n}\n";
+        let program = ordo_syntax::parse_program(src).unwrap();
+        let schema = ordo_schema::build_with_ceilings(
+            &program,
+            &ordo_schema::KeyTable::default(),
+            &ordo_schema::function::FnCeilings::caps(),
+        )
+        .unwrap();
+        let lowered = read(&[(WALL_CEILING_ENV, "600")]).unwrap();
+        let f = &schema.functions[0];
+        let e = ordo_schema::function::check_limits(f, &lowered.schema_ceilings())
+            .expect_err("20m is over a lowered ceiling");
+        let line = held_line(&f.name.name, "v1", &e.message);
+        assert!(
+            line.starts_with(
+                "function `suggestTitle` of version v1 is held under this deployment's ceiling: "
+            ),
+            "{line}"
+        );
+        assert!(line.contains(WALL_CEILING_ENV), "{line}");
     }
 
     /// Owner, 2026-12-24: blocked calls go to the security log, "on by

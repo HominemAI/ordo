@@ -12547,3 +12547,141 @@ to be the most common. That is ask 14 on the same task.
   owner answered: *"We will do this in parallel with fable."* Read as a go
   to build, in sessions run in parallel. The design is
   `docs/plan-backend-functions.md` sections 7 and 12.
+
+- **2026-12-26, `board-change-a-retired-word-in`, ask 1 (board).** Asked
+  whether to add a board command that swaps a retired word in ruled asks
+  and keeps their answers closed, the owner answered: *"Yes"*.
+  - Built the same day: `board.py reword`. "consumer" became "grantee" in
+    2 built federation tasks, 36 mentions; no ask reopened.
+  - Claude's reasoning: a word swap is not a new question, so the answers
+    still fit. The ask named "consumer" only; "holder" was not changed.
+
+- **2026-12-26, `spec-does-a-routine-reading-a`, ask 1 (board).** First
+  asked whether the spec's "the language has no I/O" should be reworded
+  now that a routine reads a peer, the owner answered: *"Confirm the
+  reading of peer deployment here. There is ambiguity that could indicate
+  the a granter routine could read from a grantee deployment and that
+  should not be the case."* Confirmed in code
+  (`crates/ordo-schema/src/routine.rs`: a routine may name only a `peer`
+  block of its own file, and only a grantee has one). Asked again with the
+  direction stated, the owner answered: *"This should be an inherited
+  implication but if needed we can add the redundancy for now."*
+  - Ruled: a granter's routine never reads a grantee.
+  - Claude's reading: the reworded line may say so, as a redundancy; the
+    direction already follows from who holds a `peer` block. The wording
+    change is queued behind PR 231, which edits the same glossary
+    paragraph.
+
+- **2026-12-26, `cdk-catch-up`, ask 1 (board and conversation).** The plan
+  named the CDK builder for a backend function `fn(...)`, and the CDK
+  already used `fn` for the language's built-in expression functions
+  (`fn.month(...)`). Claude recommended `backendFunction`. The owner asked
+  what an expression function is, then in conversation proposed renaming
+  the built-ins' namespace so that `fn` is free, and weighed whether the
+  concept needs another word (system call, procedure). On the concept:
+  *"okay we'll keep function."* On the namespace he turned down `x` (*"x is
+  that standard var"*), found `expr` verbose, and asked about `xp`, `ex` and
+  `fx`. Asked "Shall I record `fx` and `fn` as your decision and have the
+  rename made in PR 233?", he answered: *"yes record it"*.
+  - Ruled: the concept stays "function" (backend function in prose).
+  - Ruled: in the CDK, the built-in expression functions are `fx`
+    (`fx.month(...)`), and a backend function is built with `fn(...)`, as
+    the CLI, the tables and the code path already say.
+  - Claude's reasoning for `fx`: a spreadsheet's formula bar is labelled fx
+    and lists its built-in functions; no habitual variable is named `fx`.
+    Its cost: FX also reads as foreign exchange beside the `money` type.
+  - This breaks CDK files that say `fn.month(...)`; they change to `fx`.
+
+- **2026-12-26, `firefox-in-every-browser-test`, asks 1 and 2 (board and
+  conversation).** Ask 2, whether the token benchmark suite stays on
+  Chromium alone: *"yes"*. Ask 1 recommended that Firefox sign in by
+  emailed code, since every Firefox test failed on the Chromium-only test
+  passkey. The owner asked on the board *"Why can we not add passkey
+  testing for chromium?"*, then in conversation: *"The whole point is to
+  make sure all functionality is consistent accross firefox and chromium.
+  Firefoxes passkey implementation is different than chromiums if I
+  understand correctly."* Told that Playwright 1.61 added a `credentials`
+  API said to work in Firefox, with the caveat that it may stand in for
+  the browser's own WebAuthn, he answered: *"update the board to try the
+  credentials API."*
+  - Ruled: passkey tests are to run in Firefox; try Playwright's
+    `credentials` API first. The emailed-code recommendation is withdrawn.
+  - Claude's earlier statement that Playwright has no test passkey for
+    Firefox was out of date. Nothing has been run yet; the spike reports
+    whether the API drives Firefox's real WebAuthn.
+
+- **2026-12-26, `a-routine-run-claimed-by-a`, ask 1 (board).** Told that a
+  routine run claimed by a replica that then stops is never retried, and
+  asked whether to fix it before function triggers merge, the owner
+  answered: *"Yes. First spawn 2 fable agents to provide a solution on how
+  to design the consensus system and a third to compare them, and choose
+  between them, combine them, or provide a better means of consensus. Then
+  implement that."*
+  - Ruled: fix it; 2 independent designs, a third agent compares, chooses,
+    combines or betters them; then build.
+
+- **2026-12-26, `backend-functions-started-by-a-schedule`, asks 2 to 5
+  (board).**
+  - Ask 2, whether routine and function runs should go side by side, up to
+    a set number: *"they should all eb able to run in parallel this is able
+    to provide service to thousands of users these things can execute in
+    milliseconds at times, there should be no cap, only limits goes at the
+    datbase level which concurrency limitations are handled elsewhere,"*.
+    Ruled: runs go in parallel with no cap of the runner's own. Against the
+    recommendation, which was a set number. Claude's reading: what bounds a
+    flood is the limits that already exist (the database's, and others the
+    design must name); the run claim design carries this.
+  - Ask 3, whether to accept that an older Ordo cannot read a tenant's log
+    once it holds `function:<name>@<version>`: *"currently there is no
+    "older ordo version" if that is what we mean. If there is a standard
+    log protocol, we should design it to be forward/backwards compatible.
+    Also look at how we log and provide observability and if we are able to
+    hit OTEL standards/protocols, if not use fable to plan work to make it
+    so."* Not a yes to the question as asked. Ruled: the log's format is to
+    be designed forward and backward compatible; logging and observability
+    are to be audited against OpenTelemetry and, where they fall short, a
+    Fable agent plans the work. Claude's note: 0.5.1 runs on the test
+    instance, and a rollout may run 2 versions against one database; the
+    design checks both.
+  - Ask 4, whether `unguarded` written on the function lifts the
+    changed-rows limit: *"okayok"*. Ruled: yes.
+  - Ask 5, whether `ordo check` should warn when a change-triggered
+    function's ops write the entity it listens to: *"Agreed."* Ruled: a
+    warning, for functions and routines.
+
+- **2026-12-26, `firefox-in-every-browser-test`, asks 3 and 4 (board).**
+  Ask 3, keep Chromium on its real test passkey and use Playwright's
+  stand-in in Firefox only: *"yes"*. Ask 4, try Firefox's built-in software
+  passkey to test Firefox's own passkey code: *"yes"*.
+
+### 2026-12-26: the command log's compatibility design, and observability's place
+
+- **Command log, design B** (board `command-log-compatibility`, ask 1). The owner: "but for this I think B is fine". The reader keeps and verifies a form it does not know, with a gate for forms that must be understood. Reasoning in `docs/plan-command-log-compat.md` section 3. The same answer said what matters to him: that someone can lift or scrape "those logs" into their own platform ("OTEL, loki, splunk, etc"). That is about access to logs, not about the format choice, and is carried to the observability work.
+- **`ordo verify` gets its own exit code** for a log that is intact and holds entries from a newer Ordo (ask 2: "Yes.").
+- **The security stream is made compatible the same way, in the same work** (ask 3: "yes").
+- **Observability is future work** (board `opentelemetry-logging-and-observability`, ask 1). The owner: "Lets move this into future work. As QOL. After current streams and in parallel as one feature set i.e. one full pull request. In addition add scrapeable prometheus telemetry as well for future roadmap." So the plan's 9 pull requests become 1, and `/metrics` in Prometheus text stays beside OTLP.
+- **Tenant id on traces and logs by default** (ask 2): "yes, any relevant details, scraping can decide what to leave out." Wider than the recommendation, which kept a person's id off by default.
+- **JSON log lines on stderr by default** (ask 3: "yes").
+- **Not ruled:** ask 4, the collector's address. The owner wrote: "Don't we have egress rules for this specifically.... We should not limit what the dev wants to connect to....." `ORDO_EGRESS_PRIVATE_HOSTS` is that rule. Whether the endpoint setting alone is enough, or the host must also be listed there, is confirmed when the work is built.
+
+### 2026-12-26: runs go in parallel beside requests; the collector uses the outbound rules
+
+- **No connections are reserved for requests, and Ordo promises no order between runs** (board `a-routine-run-claimed-by-a`, ask 1). The owner first: "DB belongs to the door so a call from a routine is no different from a call from a web page." Then, when I read that back as "runs and requests wait in 1 line": "These things should not be serial... they should be in parallel.... its a web service... If there is OOO that is up to the dev to do them in order not ours." So the plan's pull request 6 (a background gate and `ORDO_PG_BACKGROUND_RESERVE`) is dropped, and the parallel runner (pull request 2) is not held behind it. What remains true and is stated, not ruled: a replica's pool is `ORDO_PG_POOL_SIZE` connections (2 to 8 by default), so work beyond that waits for a connection, runs and requests alike.
+- **The telemetry collector is reached through the existing outbound rules** (board `opentelemetry-logging-and-observability`, ask 4; board `egress`). The owner: "Don't we have egress rules for this specifically.... We should not limit what the dev wants to connect to.....", then "I thought egress was already built confirm in code". Confirmed: `crates/ordo-egress`, `ORDO_EGRESS_PRIVATE_HOSTS` in `src/deny.rs`. No rule is added for the collector.
+
+### 2026-12-26: function calls wait; quality of service goes on the roadmap
+
+- **A function call over the limit waits; the per-tenant limit is dropped; the replica limit is a setting** (board `a-routine-run-claimed-by-a`, ask 2). The owner: "Yes wwaiting is the only thing that makes sense - but also see what options there are in terms of standardized design that allows consensus / provability that the work was done." The 10 and 100 were constants from 2026-10-31 that nobody measured. The replica default is set from a measurement of what 1 call uses. The second half of the answer is a research request, not a ruling: standard designs for proving a run was done.
+- **Quality of service is a roadmap item, not designed** (board `quality-of-service-requests-and-runs`). The owner, on what the dropped connection reserve was for: "it makes more sence to have QOS in this case ... I think? Maybe add that to the roadmap." Tentative, so it is filed as future work and nothing is built.
+
+### 2026-12-26: proof of a run is option A; Firefox's own passkey is tried through geckodriver
+
+- **Build option A of `docs/plan-run-proof.md`** (board `runs-proof-that-a-run-was`, ask 1). The owner: "Lets proceed with A - no guarantee/no guarantee split - add no guarantee split to roadmap for QOL". So a routine's writes carry the run's key as the command log correlation, there is no split into guaranteed and not guaranteed triggers now, and that split is filed as future work (board `best-effort-triggers`).
+- **A run that changed nothing leaves no record by default, with a setting for a counted summary** (ask 3: "agreed."). It belongs to option B.
+- **Not ruled:** ask 2. The owner: "The deployment itself, i.e. a deployment op against a job id might make sense to confirm against?" Read as a lookup by run id, and put back to him as an ask.
+- **Firefox's own passkey code is tried through geckodriver 0.37 with Selenium** (board `firefox-in-every-browser-test`, ask 5): "Sounds like the research didn't turn back much so we can go ahead and try this."
+- **A lookup by run id is part of option A** (board `runs-proof-that-a-run-was`, ask 2: "yes", 2026-12-26). A command takes a run's id and answers whether that run committed, read from the command log, as a CLI command and a console row. It came from the owner's own idea: "a deployment op against a job id might make sense to confirm against?"
+
+### 2026-12-26: a tenant's runs wait their write turn without holding a connection
+
+- Board `a-routine-run-claimed-by-a`, ask 1, as reasked with the parallel runner's measurement (300 runs of 200 ms plus 20 writes a second in 1 tenant: page writes went from 5 ms to 3.0 to 4.6 s, 23 to 52% refused). The owner: "yes" to fixing it before the parallel runner merges, in the shape proposed: a tenant's runs wait for their write turn without holding a connection; runs still start in parallel; nothing is counted or capped. It matches a limit the database already has (a tenant's writes conflict with each other), so it stands beside the earlier ruling of no reserve and no cap. The review's conditions are part of the build: runs only, taken before the connection, a bounded wait that spares the run. Requests getting priority over runs is not ruled; it belongs to `quality-of-service-requests-and-runs`.

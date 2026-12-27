@@ -1231,3 +1231,50 @@ async fn a_full_pool_at_the_peer_door_is_busy() {
     ));
     drop(held);
 }
+
+/// **A broken store at the peer door is `space_unavailable`** (AGENTS.md
+/// rule 9, PR 229 and 230): a grant read the store cannot answer is not
+/// busy. `std.peer.grant` answers it `space_unavailable`, which a caller
+/// retries later, never `server_busy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_store_at_the_peer_door_is_space_unavailable() {
+    let pg = Pg::scoped("ordo_peer_door_broken");
+    pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .expect("reset");
+    let pool = ordo_exec::Pool::connect(PoolConfig {
+        db: pg.db.clone(),
+        size: 2,
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("a pool");
+    let now: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| NOW);
+    let keys = Arc::new(IdentityKeys::new(
+        IdentitySettings {
+            url: ordo_host::identity_keys::service_url("https://ids.invalid", false).unwrap(),
+            issuer: "https://ids.invalid".into(),
+            audience: ordo_identity::deployment_token::audience("notes"),
+        },
+        IdentityKeyStore::memory(),
+        now.clone(),
+    ));
+    let peer = PeerDoor::new(
+        keys,
+        None,
+        Some(pool.clone()),
+        Arc::new(|_: &str| None),
+        now,
+    );
+    // The versions table is gone: the read fails, and it is not busy.
+    let e = peer
+        .grants_for("billing")
+        .await
+        .expect_err("no versions table to read the serving version from");
+    assert!(!e.is_busy(), "{e}");
+    let answer = ordo_host::op_store_unavailable(e);
+    assert_eq!(
+        answer.code,
+        ordo_api::ErrorCode::SpaceUnavailable,
+        "{answer:?}"
+    );
+}

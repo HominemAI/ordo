@@ -46,6 +46,7 @@ pub mod holders;
 pub mod incident;
 pub mod jobs;
 pub mod keystore;
+pub mod lease;
 pub mod metrics;
 pub mod nfc;
 pub mod nodes;

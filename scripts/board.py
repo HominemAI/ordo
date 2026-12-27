@@ -933,6 +933,44 @@ def cmd_reask(con, a):
     print(f"put to the owner again on {a.id}: ask {', '.join(map(str, a.n))}; the others keep their answers")
 
 
+def cmd_reword(con, a):
+    """Swap a retired word in a task's asks and explanation, and open nothing
+    (owner, 2026-12-26). A word swap is not a new question, so each ask keeps
+    its answer closed. Whole words only, so a name in code that contains the
+    word is left alone; a plural and a capital are kept."""
+    pat = re.compile(rf"\b({re.escape(a.old)}|{re.escape(a.old.capitalize())})(s?)\b")
+
+    def swap(m):
+        return (a.new.capitalize() if m.group(1)[0].isupper() and a.old[0].islower() else a.new) + m.group(2)
+
+    with write(con):
+        r = con.execute("select * from items where id=?", (a.id,)).fetchone()
+        if not r:
+            sys.exit(f"no task with id {a.id}")
+        asks, changed = json.loads(r["asks"]), 0
+        for n, ask in enumerate(asks, 1):
+            for part in ("text", "suggest"):
+                was = ask.get(part, "")
+                now, k = pat.subn(swap, was)
+                if k:
+                    ask[part] = now
+                    changed += k
+                    print(f"ask {n} {part}: {' '.join(html.unescape(TAG.sub('', now)).split())[:110]}")
+        explain, k = pat.subn(swap, r["explain"])
+        if k:
+            changed += k
+            print(f"explain: {k} changed")
+        if a.dry_run:
+            print(f"{changed} would change on {a.id}; nothing written")
+            return
+        if changed:
+            set_asks(con, a.id, asks)
+            con.execute("update items set explain=? where id=?", (explain, a.id))
+    if changed:
+        index(con, a.id)
+    print(f"reworded {changed} on {a.id}: {a.old} to {a.new}; every answer stays closed")
+
+
 def cmd_task(con, a):
     f = sections(sys.stdin.read() if not sys.stdin.isatty() else "")
     if a.update:
@@ -1347,6 +1385,9 @@ def main():
     c.add_argument("--drop-tile", action="append", metavar="LABEL"); c.add_argument("--date")
     c = s.add_parser("reask", help="put some asks of a task to the owner again; body on stdin")
     c.add_argument("id"); c.add_argument("n", type=int, nargs="+"); c.add_argument("--sub")
+    c = s.add_parser("reword", help="swap a retired word in a task's asks; opens nothing")
+    c.add_argument("id"); c.add_argument("old"); c.add_argument("new")
+    c.add_argument("--dry-run", action="store_true")
     c = s.add_parser("task", help="add a task with its asks; the body is read from stdin")
     c.add_argument("name", nargs="?"); c.add_argument("--id"); c.add_argument("--ref", default="new")
     c.add_argument("--update", metavar="ID",

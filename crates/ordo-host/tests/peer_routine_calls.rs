@@ -162,6 +162,9 @@ impl Reader {
         })
         .await
         .expect("a pool");
+        ordo_host::routines::ensure_tables(&pool)
+            .await
+            .expect("the skip table");
         for (space, member) in [(X, "mem_ada_x"), (Y, "mem_ada_y")] {
             ordo_host::provision::provision_space(
                 &pool,
@@ -635,6 +638,13 @@ async fn one_tenant_of_3_refusing_skips_its_row_and_serves_the_rest() {
         reader.accounts(X),
         ["acc_a=acme entry", "acc_b=beta entry", "acc_g=-"]
     );
+    // Recorded durably: the peer, the count and the reason.
+    let first = ordo_host::routines::skips(&reader.pool, X).await.unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].peer, "notes");
+    assert_eq!(first[0].routine, "nameAccounts");
+    assert_eq!(first[0].count, 1);
+    assert!(first[0].reason.contains("spc_gray"), "{:?}", first[0]);
     assert!(
         records(&g.door())
             .contains(&(Some(RecordedDecision::GranteeNotLetIn), Some(X.to_string()))),
@@ -654,6 +664,12 @@ async fn one_tenant_of_3_refusing_skips_its_row_and_serves_the_rest() {
         .await
         .expect("all refusing still succeeds");
     assert_eq!(reader.accounts(X), ["acc_a=-", "acc_b=-", "acc_g=-"]);
+    // The repeat folds into the same entry: still 1, the count up by 3,
+    // so the table is bounded by routines times peers, not by runs.
+    let folded = ordo_host::routines::skips(&reader.pool, X).await.unwrap();
+    assert_eq!(folded.len(), 1, "{folded:?}");
+    assert_eq!(folded[0].count, 4);
+    assert!(folded[0].at >= first[0].at);
 }
 
 /// A granter that does not answer is not a tenant refusing: the run fails

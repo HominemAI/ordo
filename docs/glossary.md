@@ -667,7 +667,10 @@ scopes *derived* from the ops the body uses. The language has no I/O, so a rule
 cannot misbehave and sandboxing is moot. **Tier 2 services** are heavy
 intelligence (LLM categorizers, vision) living *outside* the platform as
 external service-principals calling the generated API with capability tokens
-and declared egress. The platform hosts no foreign code in v1. Owned by:
+and declared egress. A routine hosts no foreign code. The only code the
+platform runs for an app is a backend function (`howto-functions.md`): a
+WebAssembly module that a page calls, with declared egress and limits. A
+routine does not start one yet. Owned by:
 `definition-language.md` §8 (Routines, two tiers). Ignorable until your app
 needs to act on its own. Routine names are ordinary identifiers and therefore
 lowerCamel (`thirstCheck`, never `thirst-check`, because a hyphen lexes as

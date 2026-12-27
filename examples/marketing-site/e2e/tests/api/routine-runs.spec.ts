@@ -10,7 +10,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -395,25 +396,30 @@ test('after a prune, a change runs once and nothing is run again', async ({ requ
     expect(Number(lowest), 'the oldest entries are gone').not.toBe(0);
 
     // A new version with a second change routine on the same rows.
-    const folder = info.outputPath('program');
-    await mkdir(folder, { recursive: true });
+    // Not under the example's folder: the next stack applies that folder with
+    // everything in it, and would read this program too.
+    const folder = await mkdtemp(join(tmpdir(), 'ordo-runs-program-'));
     const source = await readFile(site.s.program, 'utf8');
     const changed = source.replace(/(\n {2}stamps: int = 0\n)/, '$1  echoes: int = 0\n');
     expect(changed).not.toBe(source);
-    await writeFile(join(folder, 'site.ordo'), `${changed}
+    try {
+      await writeFile(join(folder, 'site.ordo'), `${changed}
 routine echoPageEdits in marketing {
   trigger when marketing.pageEdits.created
   run:
     set pageEdits(echoes >= 0) { echoes: echoes + 1 }
 }
 `);
-    await cp(join(dirname(site.s.program), 'fn'), join(folder, 'fn'), { recursive: true });
-    // By default tenants move to a new version a few at a time; move all at once.
-    await rows(await site.request.post(`${site.s.door}/op/std.deployment.setVersionSetting`, {
-      headers: { ...site.admin, 'Idempotency-Key': randomUUID() },
-      data: { setting: 'rollout.strategy', value: 'all', reason: 'e2e: every tenant takes the new version now' },
-    }));
-    await ordo('apply', folder, '--bump', '--direct', '--as', 'marketing-e2e', '--wait-secs', '200');
+      await cp(join(dirname(site.s.program), 'fn'), join(folder, 'fn'), { recursive: true });
+      // By default tenants move to a new version a few at a time; move all at once.
+      await rows(await site.request.post(`${site.s.door}/op/std.deployment.setVersionSetting`, {
+        headers: { ...site.admin, 'Idempotency-Key': randomUUID() },
+        data: { setting: 'rollout.strategy', value: 'all', reason: 'e2e: every tenant takes the new version now' },
+      }));
+      await ordo('apply', folder, '--bump', '--direct', '--as', 'marketing-e2e', '--wait-secs', '200');
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
     const echo = 'echoPageEdits:marketing.pageEdits.created';
     await expect.poll(async () => (await sql(
       `SELECT "position" FROM "$logconsumers" WHERE "consumer" = '${echo}'`, site.space, site.s)).length,

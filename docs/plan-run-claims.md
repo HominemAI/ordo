@@ -2,7 +2,7 @@
 
 Date: 2026-12-26. Read against `bleeding` at d6daf8d7 and `origin/stream-c-function-triggers` at 0343e9a8.
 Nothing was built or run when it was written. No repo file and no board entry was changed.
-**Status, 2026-12-26: pull request 1 is built (section 12): `ordo_pool::lease`, `triggers.rs` and `crates/ordo-host/src/trigger_runs.rs` on it. Pull requests 2 to 8 are not.**
+**Status, 2026-12-26: pull request 1 is built (section 12): `ordo_pool::lease`, `triggers.rs` and `crates/ordo-host/src/trigger_runs.rs` on it. So is pull request 2, the parallel runner; "As built" in section 5 says where it differs from the text. Pull request 6 is dropped (owner, 2026-12-26: "These things should not be serial... they should be in parallel"), and Ordo promises no order between runs. 3 to 5, 7 and 8 are not built.**
 This file stands alone. A builder does not need the 2 designs it compares.
 
 ## 1. The decision in 10 lines
@@ -192,7 +192,7 @@ Pull request 1 keeps the serial loop, and claims 1 run at a time: a claim counts
 
 - `Busy` must reach the runner as a type. `PoolError::Saturated` already arrives as `Fail::Store` with class `Busy` (`ordo-fault/src/fail.rs:40`). The function path loses it: `run_triggered` answers a `String`. It changes to answer `ordo_fault::Fail`, and `FnError::Busy { scope }` keeps its scope. `BusyScope::Process` and `BusyScope::Tenant` already exist on the branch.
 - A busy run is released with `spared + 1`. `attempts` still rises, so the fence holds. Backoff and the dead-letter test both use `attempts - spared`.
-- A run can be spared without end. That is load. It shows as `ordo_trigger_spared_total` and as the age of the oldest due run. It is never dead-lettered for it.
+- A run can be spared without end. That is load. It shows as `ordo_trigger_spared_total` and as the age of the oldest due run. It is never dead-lettered for it. A run that had what it needed and lost its race every time is another case, and does end (5.10, rounds).
 
 ### 5.8 Connections of its own
 
@@ -204,6 +204,37 @@ Pull request 1 keeps the serial loop, and claims 1 run at a time: a claim counts
 
 The 2 inserts into `$triggerruns` (`triggers.rs:413-423`, `:929-943`) write `next_attempt` as database now, not the replica's `now`. A replica whose clock is ahead no longer delays its own runs.
 
+### 5.10 As built in pull request 2
+
+These replace what 5.3, 5.6, 5.7 and section 9 say.
+
+- **A claim counts no attempt.** Counting at the claim cannot be right for a chunk: a run that stops its replica would cost each run waiting beside it an attempt. The claim raises `attempts` and `spared` together, so `attempts` is still the fence and the count (`attempts - spared`) stands still.
+- **An attempt is counted when a run begins.** A fenced update lowers `spared` by 1 and is durable before the body executes. For a routine that is after its write has a connection. It is 1 small write a run, sent for all the runs that begin together.
+- A spared or released run sets `spared` back, whether or not it had begun. A failure always counts.
+- Runs that had really begun beside one that stops the replica do lose that attempt. The database cannot tell which of them did it.
+- **The rule against hoarding uses that mark, not the age of the claim.** Not every wait before a run begins is bounded by the acquire budget: reaching a tenant can wait on its keys (10 s), a dial and several checkouts. So `waiting` is the claims that have not begun, and one older than twice the budget no longer counts, so 1 slow tenant cannot stop the claims of the rest.
+- **A tenant at its share is told apart from a full pool** (`PoolError::SpaceSaturated`). The first skips the tenant. The second pauses the claims, unless the pool is the tenant's own.
+- **A routine's write is tried again when it loses a race** (`40001`), as a request's is. It was tried once, which the serial runner hid.
+- The queue pool waits for a connection for a sixth of the lease, not 2 s, so runs that all end together are not refused their settles.
+- There is no gate and no reserve for requests (section 9, pull request 6). Measured cost before the write turn below, 300 runs of 200 ms and 20 writes a second in 1 tenant: the writes took 3.0 to 4.6 s at the median and 23 to 52 of 100 were refused as busy, on pools of 2, 4 and 8 alike. The runs took 64 s on each: writes that overlap in 1 tenant lose a serialization race and are tried again, so they go about 1 at a time. The pool is not what limits them. Work outside the tenant was not slowed from 4 connections up.
+- **The write turn** (owner, 2026-12-26; `ordo_exec::turn`). A tenant's runs write 1 after another on each replica. A run waits for its turn before it takes a connection, and is put back uncounted when it does not come in time. Requests never take it. It is per replica: nothing depends on it to be correct.
+- A run in line does not count as waiting to begin, and a tenant with a long line has no more claimed. So 1 tenant's line stops no other tenant's claims.
+- **A run's last try holds up its own tenant's writes** (the gate, below). Measured without it: 5 runs of 200 ms beside 20 page writes a second, and none had committed after 30 s. With it all 5 had after 6.3 s, 1 round of tries each. Over 140 runs, 2 needed a second round: Postgres can still cancel the last try for a read/write dependency. So the bound is 1 round of tries, rarely 2, after its turn comes; it is not absolute. No try of a run holds up another tenant directly.
+- Same load with the turn and the gate: page writes 5 to 6 ms at the median, 0.22 to 0.25 s at the 99th percentile, none refused. Another tenant's: 5 ms and 18 to 19 ms (0.19 to 0.42 s before the gate). The 300 runs took 71 to 72 s, not 64, because they give way. A page write with nothing beside it takes 1.0 ms and 1.3 ms, with the gate and without.
+- **The gate** (`turn::open`, second review). An advisory lock for each tenant, held until the commit. Every write shares it, and a run's last try takes it for itself.
+  - The order is `$renames`, the gate, rows, the append lock, for every write. Taking the append lock first turned that order around: a page that had a row and waited for the append lock was in a deadlock with a run that then came to the row, and the run lost each time.
+  - A write only looks whether the gate is free. If not, it ends its transaction and looks again later, with no connection in hand. So nothing waits for the gate with a lock another write wants, and no write has a snapshot from before its wait.
+  - A person's write takes it for itself from its third try, if it comes within `ORDO_WRITE_ALONE_WAIT_MS` (250 ms).
+  - Those that want it alone line up in the process first, and the first keeps its place until it has committed. At the gate many at once kept each other out: with 120 people on 1 row the longest write took 1.0 to 1.5 s, and 0.2 to 0.3 s with the line. A session lock would do the same across replicas, and the write path takes none (`implementation.md`).
+  - A run has it for `ORDO_WRITE_ALONE_MAX_SECS` at most (20 s). Its statement is then cancelled, and it is put back uncounted. The cancel has a socket of its own and is sent until the body has ended, so a full pool does not stop it. A call to a peer is left at once. The connection is not used again: a late cancel would end someone else's statement. A run dropped while it has the gate, by a lost lease or a shutdown, gives way the same, and a shutdown waits up to 2 s for that.
+  - **Between 2 runs that hold it alone, the others get in.** With 2 replicas the second run waited in the queue and had the gate the moment the first let go, so pages waited for both. A run that finds the gate shut now waits until it is open and 100 ms more. The worst wait of a page's try, with any number of replicas: 250 ms of a run standing in the queue, 20 s of its hold, what its statements after the body take, and 64 ms to the next look.
+  - Only its last try asks for the whole database (`overlay::take_turn`), for 250 ms at most. It waited without a bound before: another tenant's write took 19.9 s beside a run of 10 s.
+  - Erasing a tenant takes it alone too, first before anything is destroyed, for `ORDO_ERASE_WAIT_SECS` at most. So a refusal leaves the tenant whole. If it stops after the keys are gone, the owner sends the same deletion again, and the door lets that 1 call through. The other replicas hear that the keys are gone as soon as they are, and stop serving the tenant then. Writes that do not go through `Executor::attempt` (undo, prune, import) and replicas from before the gate do not take it.
+- **Rounds** (owner, 2026-12-27). A run that lost its last try, or was over its hold, is put back uncounted, and `rounds` on its row goes up by 1 in the same statement. At `ORDO_TRIGGERS_MAX_ROUNDS` it is dead-lettered, by the path a failed run takes. On the row and not in memory, so a restart or another replica goes on counting.
+- **A claim that the database refuses** shows as `ordo_trigger_claims_failing` and as `claims_failing` in the health answer. It quarantines the runner only when waiting cannot mend it: a table, a column or a permission is missing.
+- **Left:** a step of a schema change (`"$renames"` in `EXCLUSIVE` mode) waits for the writes in flight, and every tenant's new writes wait behind it. Beside a slow run that is as long as the run.
+- **Left:** a long write transaction fills Postgres's table of predicate locks, and then writes in every tenant are refused (`howto-routines.md`).
+
 ## 6. Table changes and the upgrade path
 
 All in `ordo_pool::platform_ddl`, appended to `TRIGGERS_DDL`, run at boot by `ensure_platform_tables` under its lock.
@@ -212,6 +243,7 @@ All in `ordo_pool::platform_ddl`, appended to `TRIGGERS_DDL`, run at boot by `en
 ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "claimed_by" text;
 ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "claim_attempt" int;
 ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "spared" int NOT NULL DEFAULT 0;
+ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "rounds" int NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS "$triggerruns_due" ON "$triggerruns" ("next_attempt", "run_key");
 CREATE INDEX IF NOT EXISTS "$triggerruns_old_claims" ON "$triggerruns" ("space", "run_key")
   WHERE "claimed" AND "claim_attempt" IS DISTINCT FROM "attempts";
@@ -269,8 +301,10 @@ Each gets a row in `docs/settings.md` and an entry in `ordo_host::settings::REGI
 | `ORDO_TRIGGERS_ADOPT_GRACE_SECS` | How long a row claimed the old way is left before it is due. A value set must exceed `ORDO_FN_WALL_CEILING_SECS` plus 60, or the boot is refused naming both | 1800, or that ceiling plus 61 if more | 60 | 90000 | 1 |
 | `ORDO_TRIGGERS_CLAIM_ROWS` | Rows 1 claim statement takes. Replaces `RUN_BATCH = 16` (`workers.rs:23`). Not a limit on running work | 256 | 1 | 4096 | 2 |
 | `ORDO_TRIGGERS_MAX_ATTEMPTS` | Counted attempts before a dead letter. Replaces `MAX_ATTEMPTS = 5` (`triggers.rs:502`) | 5 | 1 | 20 | 2 |
+| `ORDO_TRIGGERS_MAX_ROUNDS` | Rounds lost to other writes of the tenant before a dead letter (5.10) | 20 | 1 | 1000 | 2 |
 | `ORDO_TRIGGERS_BACKOFF_MAX_SECS` | Longest wait between attempts. Replaces the 6 in `1 << min(attempts, 6)` (`triggers.rs:505-507`) | 64 | 1 | 86400 | 2 |
 | `ORDO_TRIGGERS_BUSY_WAIT_SECS` | Wait before a busy run is due again, jittered from half to one and a half. Also how long a busy tenant is skipped and claiming pauses | 1 | 1 | 300 | 2 |
+| `ORDO_TRIGGERS_TURN_WAIT_SECS` | How long a run waits for its tenant's turn to write before it is put back, uncounted (5.10) | 10 | 1 | 300 | 2 |
 | `ORDO_TRIGGERS_RUN_MAX_SECS` | Longest 1 run may take on a live replica before it is dropped and settled as failed. Must exceed `ORDO_FN_WALL_CEILING_SECS` | that ceiling plus 60 | 30 | 90000 | 2 |
 | `ORDO_PG_QUEUE_POOL_SIZE` | Connections claim, renew and settle use, apart from the request pool | 2 | 1 | 32 | 2 |
 | `ORDO_WORKER_SHUTDOWN_GRACE_SECS` | How long workers get at shutdown before unfinished runs are released. Replaces the literal 10 (`serving.rs:284`) | 10 | 1 | 3600 | 2 |
@@ -435,11 +469,11 @@ Sizes are in agent sessions (AGENTS.md "Sizing work"). A CI round is about 12 mi
 | # | What | Size | Paces it |
 |---|---|---|---|
 | 1 | **Closes the defect.** `ordo_pool::lease` (claim, renew, finish, retry, take, adopt, `Leases`), the columns and 2 indexes on `$triggerruns`, enqueue on the database clock. `triggers.rs` onto it. The runner stays serial and claims 1 run at a time, but: claims are leases, a renew worker runs, each settle is fenced, autocommit and retried on its own, a lost claim drops the run, the claim past the last attempt dead-letters, `on_shutdown` releases. The adoption worker. `ORDO_TRIGGERS_LEASE_SECS`, `ORDO_TRIGGERS_ADOPT_GRACE_SECS`. Tests 1 to 6, 8 to 15. The "Reported fixes" task | L: 2 sessions, a review between | 2 to 3 CI rounds. The kill tests wait on real leases of a few seconds |
-| 2 | The parallel runner: the dispatcher, a task per run, the rule against hoarding, `Busy` and `spared` for the pool's refusal, the skip list, the queue pool, the remaining `ORDO_TRIGGERS_*` settings, the shutdown grace. Tests 7, 16 to 22. Fix the stale `ORDO_PG_SPACE_RESERVE` default in the docs | L | A review. A measured run at a few thousand runs a second against the conformance cluster |
+| 2 | **Built.** The parallel runner: the dispatcher, a task per run, the rule against hoarding, `Busy` and `spared` for the pool's refusal, the skip list, the queue pool, the remaining `ORDO_TRIGGERS_*` settings, the shutdown grace. Tests 7, 16 to 22. Fix the stale `ORDO_PG_SPACE_RESERVE` default in the docs | L | A review. A measured run at a few thousand runs a second against the conformance cluster |
 | 3 | The function path keeps its class: `run_triggered` answers `Fail`, `FnError::Busy` keeps its scope, `ORDO_FN_PER_TENANT`, `ORDO_FN_PER_REPLICA`. Needs the function triggers branch merged | S | that merge; owner decision 2 for the defaults |
 | 4 | Attestation deliveries onto the lease. `ORDO_ATTEST_LEASE_SECS`, `ORDO_ATTEST_CLAIM_ROWS` | S to M | 1 CI round |
 | 5 | Mail onto the lease: `claimed_by`, the database clock, 1 row at a time as now, no renewal. Delete `claim_jobs` and `finish_job` | M | 1 to 2 CI rounds. The `outbox-claimed-not-sent` suite stays green |
-| 6 | `Pool::background()`, the gate, `ORDO_PG_BACKGROUND_RESERVE`. Runs use it | M | owner decision 1 for the default. Can land before 2 if he answers early |
+| 6 | **Dropped by the owner, 2026-12-26.** `Pool::background()`, the gate, `ORDO_PG_BACKGROUND_RESERVE`. Runs use it | M | owner decision 1 for the default. Can land before 2 if he answers early |
 | 7 | The process kill test | S | may take 2 tries to make steady on CI |
 | 8 | 1 release later: remove adoption, the `old_claims` index and the writes of `claimed` | S | a release in between |
 

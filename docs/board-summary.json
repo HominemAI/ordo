@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-27. Merged: PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]), and PR 243, the SOLID audit's 3 small fixes. E2e is running on bleeding. On your go, PR 244 and PR 245 merge once brought up to date ([[solid-audit-9-findings-3-of]]). Building: [[e2e-tests-for-run-defects]] (PR 242) and 3 more audit findings. No asks are open.",
+ "text": "2026-12-27. Merged today: PR 241 (parallel runner, write turn), and from the SOLID audit PR 243, 244 and 245. E2e is running on bleeding at 8b1c2173. Waiting on your go: PR 242 ([[e2e-tests-for-run-defects]]), PR 246 and PR 248 ([[solid-audit-9-findings-3-of]], which also has 1 ask). New defect: [[security-events-deadlock-two-replicas]].",
  "tiles": [
   [
    "4,060",
@@ -55,12 +55,16 @@
  ],
  "look": [
   {
-   "id": "solid-audit-9-findings-3-of",
-   "why": "2 merging, 3 building"
+   "id": "e2e-tests-for-run-defects",
+   "why": "PR 242 ready"
   },
   {
-   "id": "e2e-tests-for-run-defects",
-   "why": "PR 242, 1 flaky test being fixed"
+   "id": "solid-audit-9-findings-3-of",
+   "why": "2 ready, 1 ask"
+  },
+  {
+   "id": "security-events-deadlock-two-replicas",
+   "why": "found by the new e2e"
   },
   {
    "id": "healthy-runs-dead-lettered-under-load",

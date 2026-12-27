@@ -1540,8 +1540,14 @@ pub static REGISTRY: &[Setting] = &[
     s(
         "ORDO_PG_SPACE_RESERVE",
         "Databases and pools",
-        r#"0"#,
-        r#""#,
+        r#"a quarter of `ORDO_PG_POOL_SIZE`, at least 1"#,
+        r#"0 to 1 less than the pool"#,
+    ),
+    s(
+        "ORDO_PG_QUEUE_POOL_SIZE",
+        "Databases and pools",
+        r#"2"#,
+        r#"1 to 32"#,
     ),
     s(
         "ORDO_WRITE_RETRIES",
@@ -1554,6 +1560,24 @@ pub static REGISTRY: &[Setting] = &[
         "Databases and pools",
         r#"250 ms"#,
         r#"1 to 10000"#,
+    ),
+    s(
+        "ORDO_WRITE_ALONE_WAIT_MS",
+        "Databases and pools",
+        r#"250 ms"#,
+        r#"10 to 10000"#,
+    ),
+    s(
+        "ORDO_WRITE_ALONE_MAX_SECS",
+        "Databases and pools",
+        r#"20 s"#,
+        r#"1 to 3600"#,
+    ),
+    s(
+        "ORDO_ERASE_WAIT_SECS",
+        "Databases and pools",
+        r#"30 s"#,
+        r#"1 to 3600"#,
     ),
     s(
         "ORDO_APPLY_LOCK_TIMEOUT_MS",
@@ -2064,6 +2088,60 @@ pub static REGISTRY: &[Setting] = &[
         "Workers and periods",
         r#"1800 s, or `ORDO_FN_WALL_CEILING_SECS` + 61 if more"#,
         r#"60 to 90000"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_CLAIM_ROWS",
+        "Workers and periods",
+        r#"256"#,
+        r#"1 to 4096"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_MAX_ATTEMPTS",
+        "Workers and periods",
+        r#"5"#,
+        r#"1 to 20"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_MAX_ROUNDS",
+        "Workers and periods",
+        r#"20"#,
+        r#"1 to 1000"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
+        "Workers and periods",
+        r#"64 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_BUSY_WAIT_SECS",
+        "Workers and periods",
+        r#"1 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_TURN_WAIT_SECS",
+        "Workers and periods",
+        r#"10 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_RUN_MAX_SECS",
+        "Workers and periods",
+        r#"`ORDO_FN_WALL_CEILING_SECS` + 60"#,
+        r#"30 to 90000"#,
+    ),
+    s(
+        "ORDO_WORKER_QUARANTINE_AFTER",
+        "Workers and periods",
+        r#"10"#,
+        r#"2 to 1000"#,
+    ),
+    s(
+        "ORDO_WORKER_SHUTDOWN_GRACE_SECS",
+        "Workers and periods",
+        r#"10 s"#,
+        r#"1 to 3600"#,
     ),
     s("ORDO_NODE_BEAT_SECS", "Workers and periods", r#"5"#, r#""#),
     s(

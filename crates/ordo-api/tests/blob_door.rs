@@ -13,8 +13,9 @@ use std::sync::Mutex;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use ordo_api::access_fakes::PermissiveAccess;
 use ordo_api::blob::{BlobBody, BlobLimits, BlobPort, BlobRead, BlobRequest, BlobState};
-use ordo_api::spec::{AccessChecker, AccessDecision, TokenGate};
+use ordo_api::spec::{AccessChecker, AccessDecision};
 use ordo_api::{router_with_blobs, ApiError, ApiState, ErrorCode, MapRegistry, RegistryHandle};
 use tower::ServiceExt;
 
@@ -23,7 +24,7 @@ const SPACE: &str = "spc_01";
 struct Access;
 
 #[async_trait::async_trait]
-impl AccessChecker for Access {
+impl PermissiveAccess for Access {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
         if token != "tok-ok" || space != SPACE {
             return AccessDecision::Deny;
@@ -38,9 +39,6 @@ impl AccessChecker for Access {
             principal: "usr_ok".into(),
             agent: None,
         }
-    }
-    async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
-        TokenGate::Pass
     }
 }
 
@@ -58,12 +56,9 @@ struct FakePort {
 struct OpenAccess;
 
 #[async_trait::async_trait]
-impl AccessChecker for OpenAccess {
+impl PermissiveAccess for OpenAccess {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
-        Access.check(token, space, op)
-    }
-    async fn token_gate(&self, _token: &str, _op: &str) -> TokenGate {
-        TokenGate::Pass
+        PermissiveAccess::check(&Access, token, space, op)
     }
     fn anonymous_space(&self) -> Option<String> {
         Some(SPACE.into())

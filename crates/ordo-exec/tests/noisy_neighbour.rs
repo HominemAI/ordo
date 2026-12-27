@@ -59,7 +59,7 @@ async fn starve(reserve: usize) -> (usize, Result<(), PoolError>) {
     for _ in 0..4 {
         match noisy.begin().await {
             Ok(tx) => held.push(tx),
-            Err(PoolError::Saturated) => break,
+            Err(PoolError::SpaceSaturated | PoolError::Saturated) => break,
             Err(e) => panic!("unexpected: {e}"),
         }
     }
@@ -103,7 +103,7 @@ async fn a_capped_space_is_served_again_once_it_lets_go() {
         v
     };
     assert!(
-        matches!(noisy.rows("SELECT 1").await, Err(PoolError::Saturated)),
+        matches!(noisy.rows("SELECT 1").await, Err(PoolError::SpaceSaturated)),
         "the fourth checkout is refused while three are held"
     );
     for tx in held {

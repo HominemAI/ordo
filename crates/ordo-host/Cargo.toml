@@ -70,6 +70,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "0.26"
 
 [dev-dependencies]
+# `test-support`: the permissive base a test's access checker starts from.
+ordo-api = { path = "../ordo-api", features = ["test-support"] }
 # `tests/promotion.rs` matches the step door's failure on the shared door
 # client's typed error.
 ordo-door-client = { path = "../ordo-door-client" }

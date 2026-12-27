@@ -481,6 +481,8 @@ pub struct Run {
     pub space: SpaceId,
     pub run_key: String,
     pub listener: String,
+    /// Which attempt this is, from 1. Claims that never began, and ones that
+    /// were spared, are not among them.
     pub attempts: i32,
     pub batch: String,
     pub ids: Vec<String>,
@@ -556,18 +558,45 @@ impl Run {
     }
 }
 
-/// How many attempts a run gets before it dead-letters.
-///
-/// Engine-pinned. §7 says "failures retry with backoff, then dead-letter as
-/// an operator alert" and gives no number, and no document in the corpus
-/// does. A number is required for the sentence to be implementable at all,
-/// so it is named here where an operator can find it rather than buried at a
-/// call site.
+/// How many counted attempts a run gets before it dead-letters, when nothing
+/// sets it. §7 says "failures retry with backoff, then dead-letter" and
+/// gives no number.
 pub const MAX_ATTEMPTS: i32 = 5;
 
-/// Exponential, capped. Attempt 1 waits a second, attempt 5 waits sixteen.
-pub fn backoff_secs(attempts: i32) -> u64 {
-    1u64 << attempts.clamp(0, 6)
+/// The longest wait between attempts, in seconds, when nothing sets it.
+pub const BACKOFF_MAX_SECS: u64 = 64;
+
+/// Exponential, capped at `max` seconds. Attempt 1 waits 2 seconds, attempt
+/// 4 waits 16.
+pub fn backoff_secs(attempts: i32, max: u64) -> u64 {
+    (1u64 << attempts.clamp(0, 62)).min(max)
+}
+
+/// How often a failed run is tried, and how long it waits in between
+/// (`ORDO_TRIGGERS_MAX_ATTEMPTS`, `ORDO_TRIGGERS_BACKOFF_MAX_SECS`), and how
+/// many rounds one gets that loses every try to other writes
+/// ([`MAX_ROUNDS_ENV`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retries {
+    pub max_attempts: i32,
+    pub backoff_max_secs: u64,
+    pub max_rounds: i32,
+}
+
+/// How many rounds a run may lose before it is dead-lettered.
+pub const MAX_ROUNDS_ENV: &str = "ORDO_TRIGGERS_MAX_ROUNDS";
+/// 20 rounds are about a quarter of an hour of waits with the default
+/// backoff, and the rounds themselves: longer than a burst of writes.
+pub const MAX_ROUNDS: i32 = 20;
+
+impl Default for Retries {
+    fn default() -> Retries {
+        Retries {
+            max_attempts: MAX_ATTEMPTS,
+            backoff_max_secs: BACKOFF_MAX_SECS,
+            max_rounds: MAX_ROUNDS,
+        }
+    }
 }
 
 /// `$triggerruns` as a queue of leases. Replicas of the version before
@@ -585,13 +614,14 @@ pub const RUNS: Queue = Queue {
         },
     ],
     due: "next_attempt",
+    tenant: "space",
     then_by: &["run_key"],
     payload: &["listener", "payload"],
     old_claims: true,
 };
 
-/// Claim up to `n` runs that are due for an attempt, each with the lease
-/// that keeps it (`ordo_pool::lease`). A replica that stops leaves its runs
+/// Claim up to `n` runs that are due for an attempt, none of a tenant in
+/// `skip`, each with the lease that keeps it (`ordo_pool::lease`). A replica that stops leaves its runs
 /// to come due again when their leases end.
 ///
 /// A run past its last attempt is claimed too. [`past_last_attempt`] says so,
@@ -600,9 +630,10 @@ pub async fn claim_runs(
     leases: &Arc<Leases>,
     pool: &Pool,
     n: i64,
+    skip: &[String],
 ) -> Result<Vec<(Run, Lease)>, PoolError> {
     Ok(leases
-        .claim(pool, n)
+        .claim(pool, n, skip)
         .await?
         .into_iter()
         .filter_map(|(lease, payload)| Some((run_of(lease.claim(), &payload)?, lease)))
@@ -622,7 +653,7 @@ fn run_of(claim: &Claim, r: &[Option<String>]) -> Option<Run> {
         space: SpaceId(space.clone()),
         run_key: run_key.clone(),
         listener: r.first()?.clone()?,
-        attempts: claim.attempts,
+        attempts: claim.attempt(),
         batch,
         ids: split_csv(ids),
         events: split_csv(events),
@@ -636,18 +667,22 @@ fn split_csv(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether this claim is one more than a run gets, with the reason its dead
-/// letter carries. The attempt before it was claimed and never settled: an
-/// attempt is counted when it is claimed, so a run that stops its replica
-/// every time still ends in the dead letters.
-pub fn past_last_attempt(claim: &Claim) -> Option<String> {
-    let counted = claim.counted();
-    (counted > MAX_ATTEMPTS).then(|| {
-        format!(
-            "the replica running attempt {} stopped; no attempt is left",
-            counted - 1
-        )
-    })
+/// Why this run gets no other attempt, when it does not: the reason its
+/// dead letter carries. The last attempt began and was never settled, so a
+/// run that stops its replica every time still ends in the dead letters
+/// ([`dead_letter`]).
+pub fn past_last_attempt(claim: &Claim, retries: &Retries) -> Option<String> {
+    let (made, max) = (claim.counted(), retries.max_attempts);
+    match made.cmp(&max) {
+        std::cmp::Ordering::Less => None,
+        std::cmp::Ordering::Equal => Some(format!(
+            "the replica running attempt {made} stopped; no attempt is left"
+        )),
+        // The limit was lowered since.
+        std::cmp::Ordering::Greater => Some(format!(
+            "{made} attempts were made and the limit is {max}; no attempt is left"
+        )),
+    }
 }
 
 /// How a failed run settles: back off, or dead-letter.
@@ -661,17 +696,57 @@ pub fn past_last_attempt(claim: &Claim) -> Option<String> {
 ///
 /// A run that succeeded settles as [`Settle::Finish`]. Its row goes away,
 /// which is what frees a `coalesce`d listener to queue its next batch.
-pub fn settle_failed(claim: &Claim, reason: &str) -> Settle {
-    if claim.counted() < MAX_ATTEMPTS {
+pub fn settle_failed(claim: &Claim, reason: &str, retries: &Retries) -> Settle {
+    let attempt = claim.attempt();
+    if attempt < retries.max_attempts {
         return Settle::Retry {
-            wait_secs: backoff_secs(claim.counted()),
+            wait_secs: backoff_secs(attempt, retries.backoff_max_secs),
         };
     }
+    dead_letter(attempt, reason)
+}
+
+/// How a run settles that lost every try of its write to other writes, or was
+/// over its hold on the tenant: another round after a wait that is twice as
+/// long each time, with no attempt counted, or the dead letters when
+/// [`Retries::max_rounds`] are spent (owner, 2026-12-27). The count is on the
+/// row, so every replica adds to the same one.
+pub fn settle_round(claim: &Claim, why: &str, retries: &Retries) -> Settle {
+    let round = claim.rounds.saturating_add(1);
+    if round < retries.max_rounds {
+        return Settle::Round {
+            wait_secs: backoff_secs(claim.rounds, retries.backoff_max_secs),
+        };
+    }
+    let reason = format!(
+        "it could not finish beside the other writes of its tenant in {round} round(s), the most \
+         {MAX_ROUNDS_ENV} allows. It finishes if its writes take less time, or with more of {}, \
+         {} or {MAX_ROUNDS_ENV}. The last round: {why}",
+        crate::WRITE_ALONE_MAX_ENV,
+        crate::WRITE_RETRIES_ENV,
+    );
+    dead_letter(claim.attempt(), &reason)
+}
+
+/// How many queued runs have lost a round, in every tenant whose runs are
+/// queued in `pool`.
+pub async fn runs_losing(pool: &Pool) -> Result<u64, PoolError> {
+    let rows = pool
+        .rows("SELECT count(*) FROM \"$triggerruns\" WHERE \"rounds\" > 0")
+        .await?;
+    let n = rows
+        .first()
+        .and_then(|r| r.first()?.as_deref()?.parse().ok());
+    Ok(n.unwrap_or(0))
+}
+
+/// Move the run to the dead letters, saying how many attempts it had.
+pub fn dead_letter(attempts: i32, reason: &str) -> Settle {
     Settle::Take {
         insert: format!(
             "INSERT INTO \"$deadletters\" \
                (\"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", \"at\", \"reason\") \
-             SELECT \"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", {DB_NOW}, {} \
+             SELECT \"space\", \"run_key\", \"listener\", \"payload\", {attempts}, {DB_NOW}, {} \
              FROM \"gone\" ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
             sql_lit(reason)
         ),
@@ -698,8 +773,9 @@ pub enum RunStanding {
         entry: crate::commandlog::EntryPlace,
         reverted: Option<crate::commandlog::EntryPlace>,
     },
-    /// It is waiting, or a replica has it. `attempts` have begun.
-    Queued { attempts: i32 },
+    /// It is waiting, or a replica has it. `attempts` have begun, and it lost
+    /// `rounds` to other writes ([`settle_round`]).
+    Queued { attempts: i32, rounds: i32 },
     /// It gave up, and wrote nothing.
     DeadLettered(DeadLetter),
     /// Neither the log nor the queue holds it. It changed nothing, was
@@ -783,13 +859,17 @@ async fn queued_or_dead(
     );
     let queued = runs_pool
         .rows(&format!(
-            "SELECT \"attempts\" FROM \"$triggerruns\" WHERE {key}"
+            // As JSON, because a table an older version made has fewer columns.
+            "SELECT \"attempts\" - coalesce((to_jsonb(r)->>'spared')::int, 0), \
+             coalesce((to_jsonb(r)->>'rounds')::int, 0) \
+             FROM \"$triggerruns\" AS r WHERE {key}"
         ))
         .await?;
     if let Some(row) = queued.first() {
-        let attempts = row.first().and_then(|c| c.as_deref());
+        let count = |n: usize| row.get(n)?.as_deref()?.parse().ok();
         return Ok(Some(RunStanding::Queued {
-            attempts: attempts.and_then(|a| a.parse().ok()).unwrap_or(0),
+            attempts: count(0).unwrap_or(0),
+            rounds: count(1).unwrap_or(0),
         }));
     }
     let dead = dead_letters_where(runs_pool, space, &key).await?;
@@ -1683,9 +1763,11 @@ mod tests {
 
     #[test]
     fn backoff_grows_and_stops_growing() {
-        assert_eq!(backoff_secs(1), 2);
-        assert_eq!(backoff_secs(4), 16);
-        assert_eq!(backoff_secs(99), backoff_secs(6));
+        assert_eq!(backoff_secs(1, 64), 2);
+        assert_eq!(backoff_secs(4, 64), 16);
+        assert_eq!(backoff_secs(99, 64), backoff_secs(6, 64));
+        assert_eq!(backoff_secs(20, 86_400), 86_400);
+        assert_eq!(backoff_secs(3, 1), 1);
     }
 
     #[test]

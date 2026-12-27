@@ -655,6 +655,9 @@ struct FailingKeys {
 }
 
 impl ordo_crypto::KeyProvider for FailingKeys {
+    fn name(&self) -> &'static str {
+        "FailingKeys"
+    }
     fn release(
         &self,
         s: &CryptoSpace,

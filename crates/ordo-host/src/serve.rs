@@ -994,7 +994,7 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
             "key_provider": {
                 // The concrete provider a deployment selected is exactly
                 // what F0 wants disclosed to an operator and to nobody else.
-                "provider": provider_name(state.keys.as_ref()),
+                "provider": state.keys.name(),
                 "reachable": epoch.is_some(),
                 "current_epoch": epoch,
             },
@@ -1074,13 +1074,6 @@ fn security_stream(state: &PlatformState, now: u64) -> Value {
             "source": source,
         })),
     })
-}
-
-fn provider_name(keys: &dyn ordo_crypto::KeyProvider) -> String {
-    // The type name is the honest answer and needs no registry of names to
-    // drift from the providers themselves.
-    let full = std::any::type_name_of_val(keys);
-    full.rsplit("::").next().unwrap_or(full).to_string()
 }
 
 // ── metrics ──────────────────────────────────────────────────────────────

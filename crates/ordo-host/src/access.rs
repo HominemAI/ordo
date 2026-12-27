@@ -244,7 +244,9 @@ impl IdentityAccess {
     /// - **A deleted space is a space that does not exist** (PR 59
     ///   finding). The engine still holds its profile until this door is
     ///   rebuilt; its keys are already gone. Recorded as the engine records
-    ///   a space it has no profile for.
+    ///   a space it has no profile for. Its owner's own `std.space.delete`
+    ///   goes through: the keys go first, so a deletion that stopped halfway
+    ///   left rows only the same deletion takes away.
     /// - **A space that requires a second step refuses a session that
     ///   skipped it.** A person who signed in without naming the tenant met
     ///   no requirement then, and meets it here, for every op. Recorded with
@@ -257,10 +259,12 @@ impl IdentityAccess {
         &self,
         claims: &ordo_identity::TokenClaims,
         space: &str,
+        op: &str,
         for_a_person: bool,
     ) -> Option<ordo_secevent::RecordedDecision> {
         use ordo_secevent::RecordedDecision;
-        if self.erased(space) {
+        let finishes = op == crate::exit_ops::DELETE && !for_a_person;
+        if !finishes && self.erased(space) {
             return Some(RecordedDecision::NoProfileForSpace);
         }
         let levels = self.second_step.get()?;
@@ -769,7 +773,7 @@ impl IdentityAccess {
                     .check(&claims, &ispace, op, ordo_identity::Timestamp(at))
                 {
                     Decision::Allow => {
-                        if let Some(why) = self.refused_after_allow(&claims, space, true) {
+                        if let Some(why) = self.refused_after_allow(&claims, space, op, true) {
                             return deny(subject, why, &person.0);
                         }
                         allowed(subject);
@@ -1288,6 +1292,28 @@ impl AccessChecker for IdentityAccess {
         self.peer.get()?.from_of(token)
     }
 
+    /// Answered by the served door ([`crate::runtime::SwappableAccess`]),
+    /// which holds the tenants being set up. This engine knows of none.
+    fn not_ready(&self, _token: &str, _space: &str) -> Option<u64> {
+        None
+    }
+
+    /// Answered by the served door, which knows whether its last rebuild
+    /// read every space. One engine is as current as its construction.
+    fn behind(&self, _token: &str, _space: &str) -> bool {
+        false
+    }
+
+    /// Answered by the served door, which holds the address table.
+    async fn email_required(
+        &self,
+        _token: &str,
+        _principal: &str,
+        _op: &str,
+    ) -> Option<ordo_api::EmailGate> {
+        None
+    }
+
     fn versions_disagree(&self, token: &str, space: &str, op: &str) -> Option<String> {
         use ordo_identity::access::{Decision, DenyReason};
         let now = ordo_identity::principal::Timestamp((self.now)());
@@ -1484,7 +1510,7 @@ impl AccessChecker for IdentityAccess {
             Decision::Allow => {
                 // The checks every allowed call meets, shared with the
                 // door for another deployment's call for a person.
-                if let Some(why) = self.refused_after_allow(&claims, space, false) {
+                if let Some(why) = self.refused_after_allow(&claims, space, op, false) {
                     let relationship = match why {
                         RecordedDecision::SecondStepRequired => {
                             ordo_secevent::relationship(&self.engine, &claims, &cspace)

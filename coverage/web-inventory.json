@@ -243,6 +243,7 @@
     "crates/ordo-exec/src/secevent.rs",
     "crates/ordo-exec/src/spacedb.rs",
     "crates/ordo-exec/src/triggers.rs",
+    "crates/ordo-exec/src/turn.rs",
     "crates/ordo-exec/src/undo.rs",
     "crates/ordo-exec/src/webhook.rs",
     "crates/ordo-exec/src/witness.rs",

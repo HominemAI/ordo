@@ -5,6 +5,7 @@
     "ordo-blob": 87.07,
     "ordo-cli": 75.4,
     "ordo-commandlog": 93.29,
+    "ordo-conformance": 84.8,
     "ordo-console": 87.3,
     "ordo-crypto": 96.53,
     "ordo-decompile": 91.75,
@@ -33,13 +34,14 @@
     "ordo-supervisor": 48.03,
     "ordo-syntax": 94.33,
     "ordo-verify-proof": 47.23,
-    "ordo-write": 86.65
+    "ordo-write": 86.86
   },
   "examples": {
     "ordo-api": 59.05,
     "ordo-blob": 22.96,
     "ordo-cli": 4.62,
     "ordo-commandlog": 21.89,
+    "ordo-conformance": 0,
     "ordo-console": 0,
     "ordo-crypto": 54.21,
     "ordo-deployment-core": 67.91,
@@ -66,6 +68,6 @@
     "ordo-supervisor": 0,
     "ordo-syntax": 40.3,
     "ordo-verify-proof": 0,
-    "ordo-write": 36.4
+    "ordo-write": 41.0
   }
 }

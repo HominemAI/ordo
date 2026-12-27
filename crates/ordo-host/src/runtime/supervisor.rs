@@ -90,7 +90,16 @@ pub(super) async fn start_supervisor(
             disabled,
             external,
             listeners: listeners.iter().map(|l| l.key()).collect(),
-            timing: crate::supervisor::Timing::default(),
+            timing: crate::supervisor::Timing {
+                quarantine_after: super::config::bounded_setting(
+                    &|k| std::env::var(k).ok(),
+                    crate::supervisor::QUARANTINE_AFTER_ENV,
+                    crate::supervisor::QUARANTINE_AFTER,
+                    crate::supervisor::QUARANTINE_AFTER_RANGE.0,
+                    crate::supervisor::QUARANTINE_AFTER_RANGE.1,
+                )?,
+                ..Default::default()
+            },
             ticks,
         },
     )
@@ -461,8 +470,8 @@ async fn trigger_workers(
         }));
     }
 
-    // `ORDO_TRIGGERS_LEASE_SECS` and `ORDO_TRIGGERS_ADOPT_GRACE_SECS`,
-    // refused whether or not a routine is declared.
+    // The `ORDO_TRIGGERS_*` settings and `ORDO_PG_QUEUE_POOL_SIZE`, refused
+    // whether or not a routine is declared.
     let env = |k: &str| std::env::var(k).ok();
     let invalid = |(var, detail)| BootRefusal::Invalid { var, detail };
     let ceiling = crate::functions::FnSettings::from_vars(&env)
@@ -475,7 +484,15 @@ async fn trigger_workers(
             .map_err(|e| BootRefusal::Database(e.to_string()))?;
     }
     if rt.triggers.handler.is_some() || follows {
-        workers.extend(crate::trigger_runs::workers(rt.routines.clone(), claims));
+        // The tables are made. Held to its size, and closed when idle.
+        let queue = ordo_exec::Pool::connect_without_ddl(claims.queue_pool(&rt.pg))
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+        workers.extend(crate::trigger_runs::workers(
+            rt.routines.clone(),
+            claims,
+            queue,
+        ));
     } else {
         disabled.push((
             "triggers.runner".into(),

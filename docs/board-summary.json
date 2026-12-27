@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. Merged today: PR 234, 233, 232, 237; bleeding is green and all 5 e2e suites passed. Green and waiting on your go: PR 238 ([[command-log-compatibility]]), PR 239 ([[firefox-in-every-browser-test]]), PR 236 ([[cdk-catch-up]]). Finishing after review: PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]), and PR 240, run proof ([[runs-proof-that-a-run-was]]). A full disk stopped both builds for a while; 110 GB was freed. No asks are open.",
+ "text": "2026-12-26. Merged today: PR 234, 233, 232, 237, 238 ([[command-log-compatibility]]) and 240 ([[runs-proof-that-a-run-was]]), which also fixes [[trigger-batches-same-second-lost]] and [[one-change-two-runs]]. CI and e2e are running on bleeding at 82086ba1. Green and waiting on your go: PR 239 ([[firefox-in-every-browser-test]]) and PR 236 ([[cdk-catch-up]]). Finishing: PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]). End-to-end tests for the run defects are being planned with you in chat.",
  "tiles": [
   [
    "4,060",
@@ -55,10 +55,6 @@
  ],
  "look": [
   {
-   "id": "command-log-compatibility",
-   "why": "PR 238 waits on your go"
-  },
-  {
    "id": "firefox-in-every-browser-test",
    "why": "PR 239 waits on your go"
   },
@@ -72,15 +68,11 @@
   },
   {
    "id": "runs-proof-that-a-run-was",
-   "why": "PR 240: finishing"
-  },
-  {
-   "id": "one-change-two-runs",
-   "why": "fixed on PR 240"
+   "why": "merged; e2e tests planned"
   },
   {
    "id": "host-tests-two-timing-flakes",
-   "why": "1 cause unknown"
+   "why": "2 causes unknown"
   },
   {
    "id": "backend-functions-started-by-a-schedule",

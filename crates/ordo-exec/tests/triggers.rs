@@ -17,8 +17,9 @@ use ordo_commandlog::{
     Actor, Command, CommandGroup, CommandId, CommandKind, CorrelationId, Image, SpaceId, Timestamp,
 };
 use ordo_exec::commandlog::PgStore;
+use ordo_exec::lease::{BootId, Leases, Settle, Settled};
 use ordo_exec::prune::{self, ConsumerKind};
-use ordo_exec::triggers::{self, ClockRoutine, Failed, Listener, MAX_ATTEMPTS, TRIGGERS_DDL};
+use ordo_exec::triggers::{self, ClockRoutine, Listener, MAX_ATTEMPTS, TRIGGERS_DDL};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_syntax::trigger::{ListenerPattern, Modifiers, Schedule};
 
@@ -55,6 +56,11 @@ async fn pool(db: &str) -> Pool {
         pool.rows(&format!("DELETE FROM \"{t}\"")).await.unwrap();
     }
     pool
+}
+
+/// One replica's claims, on a lease no test here outlasts.
+fn replica() -> std::sync::Arc<Leases> {
+    Leases::new(triggers::RUNS, BootId::mint(), Duration::from_secs(60))
 }
 
 fn space() -> SpaceId {
@@ -208,12 +214,10 @@ async fn a_debounced_batch_is_one_run_and_redelivery_is_a_no_op() {
 
     // The run carries every row id the batch accumulated, deduplicated,
     // which is what `$trigger.ids` is for.
-    let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, 200, 10).await.unwrap();
-    tx.commit().await.unwrap();
+    let runs = triggers::claim_runs(&replica(), &pool, 10).await.unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].ids.len(), 10);
-    assert_eq!(runs[0].events.len(), 10);
+    assert_eq!(runs[0].0.ids.len(), 10);
+    assert_eq!(runs[0].0.events.len(), 10);
 
     // Redelivery: re-enqueueing the same batch is a no-op, not a second run.
     let tx = pool.begin().await.unwrap();
@@ -223,7 +227,7 @@ async fn a_debounced_batch_is_one_run_and_redelivery_is_a_no_op() {
          VALUES ('{}', '{}', '{}', 100, 100, '', '')",
         space().0,
         l.key(),
-        runs[0].batch,
+        runs[0].0.batch,
     ))
     .await
     .unwrap();
@@ -287,18 +291,17 @@ async fn coalesce_caps_pending_runs_at_one_without_losing_events() {
     );
 
     // The first run finishes; the held batch is now free to fire.
+    let runs = triggers::claim_runs(&replica(), &pool, 10).await.unwrap();
+    let finished = runs[0].1.settle(&pool, &Settle::Finish).await.unwrap();
+    assert_eq!(finished, Settled::Done);
     let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, 200, 10).await.unwrap();
-    triggers::finish_run(&tx, &runs[0]).await.unwrap();
     let fired = triggers::fire_due(&tx, std::slice::from_ref(&l), 300)
         .await
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(fired.len(), 1);
-    let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, 300, 10).await.unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(runs[0].ids, vec!["task_2"], "the held event ran");
+    let runs = triggers::claim_runs(&replica(), &pool, 10).await.unwrap();
+    assert_eq!(runs[0].0.ids, vec!["task_2"], "the held event ran");
 }
 
 /// §7: "failures retry with backoff, then **dead-letter as an operator
@@ -328,34 +331,33 @@ async fn a_failing_run_backs_off_then_dead_letters() {
         .unwrap();
     tx.commit().await.unwrap();
 
-    let mut now = 100u64;
-    let mut last = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        let tx = pool.begin().await.unwrap();
-        let runs = triggers::claim_runs(&tx, now, 10).await.unwrap();
+        let runs = triggers::claim_runs(&replica(), &pool, 10).await.unwrap();
         assert_eq!(runs.len(), 1, "attempt {attempt} must be claimable");
-        assert_eq!(runs[0].attempts, attempt);
-        let outcome = triggers::fail_run(&tx, &runs[0], "the routine blew up", now)
+        let (run, lease) = &runs[0];
+        assert_eq!(run.attempts, attempt);
+        assert!(triggers::past_last_attempt(lease.claim()).is_none());
+        let how = triggers::settle_failed(lease.claim(), "the routine blew up");
+        assert_eq!(lease.settle(&pool, &how).await.unwrap(), Settled::Done);
+        if attempt == MAX_ATTEMPTS {
+            assert!(matches!(how, Settle::Take { .. }), "{how:?}");
+            continue;
+        }
+        let wait_secs = triggers::backoff_secs(attempt);
+        assert_eq!(how, Settle::Retry { wait_secs });
+        // A claim before the backoff elapses finds nothing — that is the
+        // backoff being real rather than advisory.
+        assert!(
+            triggers::claim_runs(&replica(), &pool, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "still backing off"
+        );
+        pool.rows("UPDATE \"$triggerruns\" SET \"next_attempt\" = 0")
             .await
             .unwrap();
-        tx.commit().await.unwrap();
-        last = Some(outcome);
-        if let Failed::Retrying { at } = outcome {
-            // A claim before the backoff elapses finds nothing — that is the
-            // backoff being real rather than advisory.
-            let tx = pool.begin().await.unwrap();
-            assert!(
-                triggers::claim_runs(&tx, at - 1, 10)
-                    .await
-                    .unwrap()
-                    .is_empty(),
-                "still backing off"
-            );
-            tx.commit().await.unwrap();
-            now = at;
-        }
     }
-    assert_eq!(last, Some(Failed::DeadLettered));
     assert_eq!(run_count(&pool).await, 0, "no longer in the queue");
 
     let dl = triggers::dead_letters(&pool, &space()).await.unwrap();
@@ -556,11 +558,9 @@ async fn the_clock_fires_once_per_schedule_at_its_own_cadence() {
     assert_eq!(fired.len(), 2, "both are due by now: {fired:?}");
 
     // §7: "Clock-fired runs get an empty id set."
-    let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, at, 10).await.unwrap();
-    tx.commit().await.unwrap();
+    let runs = triggers::claim_runs(&replica(), &pool, 10).await.unwrap();
     assert_eq!(runs.len(), 3);
-    for r in &runs {
+    for (r, _) in &runs {
         assert!(r.ids.is_empty(), "{}: a clock run names no rows", r.run_key);
         assert!(r.context(at).ids.is_empty());
     }

@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. 4 pull requests are green and wait on your go: PR 234 ([[notes-e2e-groups-broken-unseen]]), PR 233 ([[cdk-catch-up]]), PR 232 ([[firefox-in-every-browser-test]]), PR 237 ([[a-routine-run-claimed-by-a]]). Ruled today: [[command-log-compatibility]] is design B, building; [[opentelemetry-logging-and-observability]] is future work, 1 pull request. 3 asks came back to you with your questions answered: 2 on run claims, 1 on Firefox. Draft PR 235 is green; its CDK part waits on PR 233.",
+ "text": "2026-12-26. Merged on your go: PR 234, PR 233 ([[cdk-catch-up]]), PR 232 ([[firefox-in-every-browser-test]]) and PR 237 ([[a-routine-run-claimed-by-a]]). CI and all 5 e2e suites are running on bleeding. Building: the parallel runner, run proof option A with its lookup ([[runs-proof-that-a-run-was]]), Firefox's own passkey. PR 238 ([[command-log-compatibility]]) has review fixes queued. A defect found today is being fixed: [[trigger-batches-same-second-lost]]. No asks are open.",
  "tiles": [
   [
    "4,060",
@@ -55,28 +55,28 @@
  ],
  "look": [
   {
-   "id": "notes-e2e-groups-broken-unseen",
-   "why": "PR 234 waits on your go"
+   "id": "a-routine-run-claimed-by-a",
+   "why": "merged; parallel runner building"
   },
   {
-   "id": "cdk-catch-up",
-   "why": "PR 233 waits on your go"
+   "id": "runs-proof-that-a-run-was",
+   "why": "building"
   },
   {
    "id": "firefox-in-every-browser-test",
-   "why": "PR 232 waits on your go; 1 ask"
-  },
-  {
-   "id": "a-routine-run-claimed-by-a",
-   "why": "PR 237 waits on your go; 2 asks"
+   "why": "merged; real passkey try running"
   },
   {
    "id": "command-log-compatibility",
-   "why": "ruled, building"
+   "why": "PR 238: review fixes queued"
+  },
+  {
+   "id": "trigger-batches-same-second-lost",
+   "why": "defect, fix building"
   },
   {
    "id": "backend-functions-started-by-a-schedule",
-   "why": "PR 235 green, CDK part owed"
+   "why": "PR 235: CDK part now unblocked"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

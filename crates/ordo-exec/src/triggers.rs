@@ -49,11 +49,15 @@
 //! already the only way a non-evictable kind leaves the calculation.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use ordo_commandlog::{read_group, Actor, CommandGroup, CommandKind, SpaceId};
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
 
 use ordo_conformance::write::WriteDb;
+
+use ordo_pool::clock::DB_NOW;
+use ordo_pool::lease::{Claim, KeyColumn, Lease, Leases, Queue, Settle};
 
 use crate::{prune, sql_lit, Pool, PoolError, SecurityLogTx, TxConn};
 
@@ -413,7 +417,7 @@ pub async fn fire_due_holding(
             tx.rows(&format!(
                 "INSERT INTO \"$triggerruns\" \
                    (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\") \
-                 VALUES ({}, {}, {}, {}, {now}) \
+                 VALUES ({}, {}, {}, {}, {DB_NOW}) \
                  ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
                 sql_lit(&b.space.0),
                 sql_lit(&run_key),
@@ -465,7 +469,7 @@ fn encode_payload(b: &Batch) -> String {
     )
 }
 
-// ── runs: claim, finish, retry, dead-letter ──────────────────────────────
+// ── runs: claim, settle, dead-letter ──────────────────────────────
 
 /// One unit of routine work, claimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,39 +510,59 @@ pub fn backoff_secs(attempts: i32) -> u64 {
     1u64 << attempts.clamp(0, 6)
 }
 
-/// Claim up to `n` runs that are due for an attempt.
+/// `$triggerruns` as a queue of leases. Replicas of the version before
+/// claimed its rows with a flag.
+pub const RUNS: Queue = Queue {
+    table: "$triggerruns",
+    key: &[
+        KeyColumn {
+            name: "space",
+            ty: "text",
+        },
+        KeyColumn {
+            name: "run_key",
+            ty: "text",
+        },
+    ],
+    due: "next_attempt",
+    then_by: &["run_key"],
+    payload: &["listener", "payload"],
+    old_claims: true,
+};
+
+/// Claim up to `n` runs that are due for an attempt, each with the lease
+/// that keeps it (`ordo_pool::lease`). A replica that stops leaves its runs
+/// to come due again when their leases end.
 ///
-/// `FOR UPDATE SKIP LOCKED` for the reason `claim_jobs` gives: replicas
-/// compete without a broker, and a row another worker holds is skipped
-/// rather than waited on.
-pub async fn claim_runs(tx: &TxConn, now: u64, n: i64) -> Result<Vec<Run>, PoolError> {
-    let rows = tx
-        .rows(&format!(
-            // A MATERIALIZED CTE so at most `n` are claimed whatever the
-            // plan (`jobs::claim_jobs`).
-            "WITH \"next\" AS MATERIALIZED ( \
-               SELECT \"space\", \"run_key\" FROM \"$triggerruns\" \
-               WHERE NOT \"claimed\" AND \"next_attempt\" <= {now} \
-               ORDER BY \"next_attempt\", \"run_key\" LIMIT {n} FOR UPDATE SKIP LOCKED) \
-             UPDATE \"$triggerruns\" AS r SET \"claimed\" = true, \"attempts\" = r.\"attempts\" + 1 \
-             FROM \"next\" WHERE r.\"space\" = \"next\".\"space\" AND r.\"run_key\" = \"next\".\"run_key\" \
-             RETURNING r.\"space\", r.\"run_key\", r.\"listener\", r.\"payload\", r.\"attempts\""
-        ))
-        .await?;
-    Ok(rows.iter().filter_map(|r| run_of(r)).collect())
+/// A run past its last attempt is claimed too. [`past_last_attempt`] says so,
+/// and it is dead-lettered without being run.
+pub async fn claim_runs(
+    leases: &Arc<Leases>,
+    pool: &Pool,
+    n: i64,
+) -> Result<Vec<(Run, Lease)>, PoolError> {
+    Ok(leases
+        .claim(pool, n)
+        .await?
+        .into_iter()
+        .filter_map(|(lease, payload)| Some((run_of(lease.claim(), &payload)?, lease)))
+        .collect())
 }
 
-fn run_of(r: &[Option<String>]) -> Option<Run> {
-    let payload = r.get(3)?.clone()?;
+fn run_of(claim: &Claim, r: &[Option<String>]) -> Option<Run> {
+    let payload = r.get(1)?.clone()?;
     let mut parts = payload.split(SEP);
     let batch = parts.next()?.to_string();
     let ids = parts.next().unwrap_or_default();
     let events = parts.next().unwrap_or_default();
+    let [space, run_key] = claim.key.as_slice() else {
+        return None;
+    };
     Some(Run {
-        space: SpaceId(r.first()?.clone()?),
-        run_key: r.get(1)?.clone()?,
-        listener: r.get(2)?.clone()?,
-        attempts: r.get(4)?.clone()?.parse().ok()?,
+        space: SpaceId(space.clone()),
+        run_key: run_key.clone(),
+        listener: r.first()?.clone()?,
+        attempts: claim.attempts,
         batch,
         ids: split_csv(ids),
         events: split_csv(events),
@@ -552,29 +576,21 @@ fn split_csv(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// A run that succeeded. The record goes away, which is what frees a
-/// `coalesce`d listener to queue its next batch.
-pub async fn finish_run(tx: &TxConn, run: &Run) -> Result<(), PoolError> {
-    tx.rows(&format!(
-        "DELETE FROM \"$triggerruns\" WHERE \"space\" = {} AND \"run_key\" = {}",
-        sql_lit(&run.space.0),
-        sql_lit(&run.run_key),
-    ))
-    .await
-    .map(|_| ())
+/// Whether this claim is one more than a run gets, with the reason its dead
+/// letter carries. The attempt before it was claimed and never settled: an
+/// attempt is counted when it is claimed, so a run that stops its replica
+/// every time still ends in the dead letters.
+pub fn past_last_attempt(claim: &Claim) -> Option<String> {
+    let counted = claim.counted();
+    (counted > MAX_ATTEMPTS).then(|| {
+        format!(
+            "the replica running attempt {} stopped; no attempt is left",
+            counted - 1
+        )
+    })
 }
 
-/// What happened to a failed run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Failed {
-    /// Released for another attempt at the returned instant.
-    Retrying { at: u64 },
-    /// Out of attempts. The run is in `$deadletters` and an operator has to
-    /// look at it.
-    DeadLettered,
-}
-
-/// A run that failed: back off, or dead-letter.
+/// How a failed run settles: back off, or dead-letter.
 ///
 /// §7: "failures retry with backoff, then **dead-letter as an operator
 /// alert**". Dead-lettering is deliberately not a silent drop and not an
@@ -582,36 +598,24 @@ pub enum Failed {
 /// forever while doing nothing, and a drop is at-least-once quietly becoming
 /// zero-times. The dead letter keeps the payload, so the batch's ids survive
 /// for whoever replays it.
-pub async fn fail_run(tx: &TxConn, run: &Run, reason: &str, now: u64) -> Result<Failed, PoolError> {
-    if run.attempts >= MAX_ATTEMPTS {
-        tx.rows(&format!(
+///
+/// A run that succeeded settles as [`Settle::Finish`]. Its row goes away,
+/// which is what frees a `coalesce`d listener to queue its next batch.
+pub fn settle_failed(claim: &Claim, reason: &str) -> Settle {
+    if claim.counted() < MAX_ATTEMPTS {
+        return Settle::Retry {
+            wait_secs: backoff_secs(claim.counted()),
+        };
+    }
+    Settle::Take {
+        insert: format!(
             "INSERT INTO \"$deadletters\" \
                (\"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", \"at\", \"reason\") \
-             SELECT \"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", {now}, {reason} \
-             FROM \"$triggerruns\" WHERE \"space\" = {space} AND \"run_key\" = {rk} \
-             ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
-            reason = sql_lit(reason),
-            space = sql_lit(&run.space.0),
-            rk = sql_lit(&run.run_key),
-        ))
-        .await?;
-        tx.rows(&format!(
-            "DELETE FROM \"$triggerruns\" WHERE \"space\" = {} AND \"run_key\" = {}",
-            sql_lit(&run.space.0),
-            sql_lit(&run.run_key),
-        ))
-        .await?;
-        return Ok(Failed::DeadLettered);
+             SELECT \"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", {DB_NOW}, {} \
+             FROM \"gone\" ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
+            sql_lit(reason)
+        ),
     }
-    let at = now + backoff_secs(run.attempts);
-    tx.rows(&format!(
-        "UPDATE \"$triggerruns\" SET \"claimed\" = false, \"next_attempt\" = {at} \
-         WHERE \"space\" = {} AND \"run_key\" = {}",
-        sql_lit(&run.space.0),
-        sql_lit(&run.run_key),
-    ))
-    .await?;
-    Ok(Failed::Retrying { at })
 }
 
 /// One dead-lettered run, as an operator sees it.
@@ -946,7 +950,7 @@ pub async fn fire_clock_in(
                 tx.rows(&format!(
                     "INSERT INTO \"$triggerruns\" \
                        (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\") \
-                     VALUES ({}, {}, {}, {}, {now}) \
+                     VALUES ({}, {}, {}, {}, {DB_NOW}) \
                      ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
                     sql_lit(&space.0),
                     sql_lit(&run_key),

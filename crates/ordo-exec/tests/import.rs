@@ -1727,7 +1727,17 @@ async fn money_round_trips_at_its_places_negative_and_whole_too() {
     .await
     .expect("the source exports");
 
+    // A field that was once rescaled says so; here none was.
+    assert_eq!(
+        bundle.get("places.jsonl"),
+        Some(concat!(
+            "{\"changes\":[],\"entity\":\"prices\",\"field\":\"amount\",\"places\":2}\n",
+            "{\"changes\":[],\"entity\":\"prices\",\"field\":\"units\",\"places\":0}\n",
+        )),
+    );
+
     let dst_keys = Arc::new(TestProvider::with_space(DST_SPACE));
+    let keys_again = dst_keys.clone();
     let d = dest("ordo_imp_money_dst", &art, PRICED, dst_keys).await;
     let report = import_space(
         &d.exec,
@@ -1753,6 +1763,46 @@ async fn money_round_trips_at_its_places_negative_and_whole_too() {
         ],
         "the same minor units as the source: 42.75, -0.05, -1234.56 and whole units"
     );
+
+    // Places the destination does not declare: refused, naming the field.
+    let mut other = MemorySource::from(&bundle);
+    let body = bundle
+        .get("places.jsonl")
+        .expect("places")
+        .replace("\"amount\",\"places\":2", "\"amount\",\"places\":3");
+    other.put("places.jsonl", body.clone());
+    edit_manifest(&mut other, |m| {
+        for d in m["digests"].as_array_mut().expect("digests") {
+            if d["member"] == "places.jsonl" {
+                d["sha256"] = ordo_exec::export::bundle_digest(body.as_bytes()).into();
+            }
+        }
+    });
+    let again = dest("ordo_imp_money_other", &art, PRICED, keys_again).await;
+    let refused = import_space(&again.exec, &again.request("money", &art, 10), &other).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ImportError::PlacesMismatch { field, bundle: 3, deployed: 2, .. })
+                if field == "amount"
+        ),
+        "{refused:?}"
+    );
+
+    // A bundle made before `places.jsonl` still imports.
+    let mut before = MemorySource::from(&bundle);
+    before.members.remove("places.jsonl");
+    edit_manifest(&mut before, |m| {
+        m.as_object_mut().expect("a manifest").remove("places");
+        m["digests"]
+            .as_array_mut()
+            .expect("digests")
+            .retain(|d| d["member"] != "places.jsonl");
+    });
+    let older = import_space(&again.exec, &again.request("older", &art, 10), &before)
+        .await
+        .expect("a bundle without places imports");
+    assert_eq!(older.rows(), 3);
 }
 
 // ── two imports, one database ────────────────────────────────────────────

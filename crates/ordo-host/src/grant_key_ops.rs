@@ -108,23 +108,6 @@ pub struct GrantKeyOps {
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-/// Refuse an `Idempotency-Key` on the issue: the replay cache keeps a
-/// write's whole answer, and this one holds the secret nothing may keep.
-pub fn refuse_replay(op: &str, keyed: bool) -> Result<(), ExecError> {
-    if keyed && op == ISSUE {
-        return Err(ExecError::new(
-            ErrorCode::InvalidParam,
-            format!(
-                "{ISSUE} takes no `Idempotency-Key` header: the answer holds the key's secret, \
-                 and the header would keep a copy of it for a retry. Nothing was issued. Fix: \
-                 send the call without it; if an answer is lost, revoke that key and issue \
-                 another"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 fn given<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
     bound
         .0

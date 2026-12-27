@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. Merged on your go: PR 234, PR 233 ([[cdk-catch-up]]), PR 232 ([[firefox-in-every-browser-test]]) and PR 237 ([[a-routine-run-claimed-by-a]]). CI and all 5 e2e suites are running on bleeding. Building: the parallel runner, run proof option A with its lookup ([[runs-proof-that-a-run-was]]), Firefox's own passkey. PR 238 ([[command-log-compatibility]]) has review fixes queued. A defect found today is being fixed: [[trigger-batches-same-second-lost]]. No asks are open.",
+ "text": "2026-12-26. Merged today: PR 234, 233, 232, 237; bleeding is green and all 5 e2e suites passed. PR 238 ([[command-log-compatibility]]) is green after review and waits on your go. Being fixed after review: PR 241, the parallel runner with the tenant's write turn ([[a-routine-run-claimed-by-a]]), and PR 240, run proof ([[runs-proof-that-a-run-was]]). PR 239 tests Firefox's own passkey ([[firefox-in-every-browser-test]]). Defects found today: [[trigger-batches-same-second-lost]], [[one-change-two-runs]], [[drain-after-prune-skips-entries]]. No asks are open.",
  "tiles": [
   [
    "4,060",
@@ -55,28 +55,32 @@
  ],
  "look": [
   {
+   "id": "command-log-compatibility",
+   "why": "PR 238 waits on your go"
+  },
+  {
    "id": "a-routine-run-claimed-by-a",
-   "why": "merged; parallel runner building"
+   "why": "PR 241: fixes building"
   },
   {
    "id": "runs-proof-that-a-run-was",
-   "why": "building"
+   "why": "PR 240: fixes building"
   },
   {
    "id": "firefox-in-every-browser-test",
-   "why": "merged; real passkey try running"
+   "why": "PR 239: checks finishing"
   },
   {
-   "id": "command-log-compatibility",
-   "why": "PR 238: review fixes queued"
-  },
-  {
-   "id": "trigger-batches-same-second-lost",
+   "id": "one-change-two-runs",
    "why": "defect, fix building"
   },
   {
+   "id": "host-tests-two-timing-flakes",
+   "why": "1 cause unknown"
+  },
+  {
    "id": "backend-functions-started-by-a-schedule",
-   "why": "PR 235: CDK part now unblocked"
+   "why": "PR 235: CDK part owed"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

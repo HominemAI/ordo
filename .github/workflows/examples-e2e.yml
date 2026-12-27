@@ -280,6 +280,11 @@ jobs:
             coverage-out/toolchain-marketing-${{ inputs.public_only && 'public' || 'site' }}.txt
           if-no-files-found: error
 
+      # 2 replicas on one database: a deadlock Ordo retried fails the job.
+      - name: No deadlock in the Postgres log
+        if: ${{ always() && env.REACHED == 'true' }}
+        run: bash scripts/ci-pg-deadlocks.sh "${{ job.services.postgres.id }}"
+
       - name: Upload journey outcomes, traces and stack logs
         if: ${{ always() && env.REACHED == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -384,6 +389,11 @@ jobs:
         env:
           REPEAT: ${{ inputs.runs_repeat || '1' }}
         run: npx playwright test -c playwright.runs.config.ts --repeat-each="$REPEAT"
+
+      # 2 replicas on one database: a deadlock Ordo retried fails the job.
+      - name: No deadlock in the Postgres log
+        if: ${{ always() && env.REACHED == 'true' }}
+        run: bash scripts/ci-pg-deadlocks.sh "${{ job.services.postgres.id }}"
 
       - name: Upload outcomes and stack logs
         if: ${{ always() && env.REACHED == 'true' }}

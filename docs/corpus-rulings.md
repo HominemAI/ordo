@@ -12673,3 +12673,10 @@ to be the most common. That is ask 14 on the same task.
 
 - **A function call over the limit waits; the per-tenant limit is dropped; the replica limit is a setting** (board `a-routine-run-claimed-by-a`, ask 2). The owner: "Yes wwaiting is the only thing that makes sense - but also see what options there are in terms of standardized design that allows consensus / provability that the work was done." The 10 and 100 were constants from 2026-10-31 that nobody measured. The replica default is set from a measurement of what 1 call uses. The second half of the answer is a research request, not a ruling: standard designs for proving a run was done.
 - **Quality of service is a roadmap item, not designed** (board `quality-of-service-requests-and-runs`). The owner, on what the dropped connection reserve was for: "it makes more sence to have QOS in this case ... I think? Maybe add that to the roadmap." Tentative, so it is filed as future work and nothing is built.
+
+### 2026-12-26: proof of a run is option A; Firefox's own passkey is tried through geckodriver
+
+- **Build option A of `docs/plan-run-proof.md`** (board `runs-proof-that-a-run-was`, ask 1). The owner: "Lets proceed with A - no guarantee/no guarantee split - add no guarantee split to roadmap for QOL". So a routine's writes carry the run's key as the command log correlation, there is no split into guaranteed and not guaranteed triggers now, and that split is filed as future work (board `best-effort-triggers`).
+- **A run that changed nothing leaves no record by default, with a setting for a counted summary** (ask 3: "agreed."). It belongs to option B.
+- **Not ruled:** ask 2. The owner: "The deployment itself, i.e. a deployment op against a job id might make sense to confirm against?" Read as a lookup by run id, and put back to him as an ask.
+- **Firefox's own passkey code is tried through geckodriver 0.37 with Selenium** (board `firefox-in-every-browser-test`, ask 5): "Sounds like the research didn't turn back much so we can go ahead and try this."

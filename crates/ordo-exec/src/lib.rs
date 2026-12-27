@@ -490,7 +490,16 @@ pub fn canonical(
                     (Some(s), ScalarTy::Json) => {
                         serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))
                     }
-                    (Some(s), _) => serde_json::json!(s),
+                    (
+                        Some(s),
+                        ScalarTy::Text
+                        | ScalarTy::Decimal(_)
+                        | ScalarTy::Date
+                        | ScalarTy::Datetime
+                        | ScalarTy::Id
+                        | ScalarTy::Blob
+                        | ScalarTy::Uri,
+                    ) => serde_json::json!(s),
                 };
                 obj.insert(name.clone(), v);
             }

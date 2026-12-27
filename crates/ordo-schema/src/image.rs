@@ -250,7 +250,14 @@ pub fn image_of_row(
                 // Dates/money ride as text in the conformance images; the
                 // executor's epoch/minor-unit encoding is F5's, unchanged
                 // by this consolidation.
-                _ => Value::Text(raw.clone()),
+                ScalarTy::Text
+                | ScalarTy::Money(_)
+                | ScalarTy::Date
+                | ScalarTy::Datetime
+                | ScalarTy::Duration(_)
+                | ScalarTy::Blob
+                | ScalarTy::Uri
+                | ScalarTy::Json => Value::Text(raw.clone()),
             },
         };
         if cell.is_some() && is_external_blob(f) {

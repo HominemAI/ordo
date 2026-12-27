@@ -449,7 +449,7 @@ fn render_expr(entity: &str, cx: &Cx, e: &Expr) -> Result<String, SchemaError> {
             // dollars (27ak): `check price <= 100.00` reads the column in
             // major units, which is exact — a multiplication by a power of
             // ten rounds nothing. At places 0 the column is read as it is.
-            if let FieldTy::Scalar(ordo_syntax::ScalarTy::Money(p)) = f.ty {
+            if let Some(p) = f.ty.value_ty().minor_unit_places() {
                 if p > 0 {
                     return Ok(format!(
                         "({} * {})",
@@ -778,7 +778,7 @@ pub fn field_type(f: &Field) -> Option<MapTy> {
             S::Bool => t(Family::Bool, None),
             S::Date => t(Family::Date, None),
             S::Datetime => t(Family::Datetime, None),
-            _ => None,
+            S::Duration(_) | S::Blob | S::Json => None,
         },
     }
 }

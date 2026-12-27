@@ -1050,6 +1050,12 @@ fn coerce(raw: Option<String>, ty: ScalarTy) -> Value {
         ScalarTy::Bool => json!(s == "t" || s == "true"),
         // A document is JSON in the result, as on the wire (28b).
         ScalarTy::Json => serde_json::from_str(&s).unwrap_or(json!(s)),
-        _ => json!(s),
+        ScalarTy::Text
+        | ScalarTy::Decimal(_)
+        | ScalarTy::Date
+        | ScalarTy::Datetime
+        | ScalarTy::Id
+        | ScalarTy::Blob
+        | ScalarTy::Uri => json!(s),
     }
 }

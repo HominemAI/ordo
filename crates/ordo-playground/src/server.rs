@@ -287,10 +287,7 @@ pub fn door_spelling(rows: Value, outputs: &[(String, ordo_syntax::ScalarTy)]) -
     };
     let money: Vec<(&str, u8)> = outputs
         .iter()
-        .filter_map(|(name, ty)| match ty {
-            ordo_syntax::ScalarTy::Money(p) => Some((name.as_str(), *p)),
-            _ => None,
-        })
+        .filter_map(|(name, ty)| Some((name.as_str(), ty.minor_unit_places()?)))
         .collect();
     Value::Array(
         rows.into_iter()

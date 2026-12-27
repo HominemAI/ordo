@@ -698,10 +698,10 @@ pub(super) fn mapping_fits(
 
 /// The places of a `money` field, or `None` for any other.
 pub(super) fn money_places(f: &ordo_schema::Field) -> Option<u8> {
-    match f.ty {
-        ordo_schema::FieldTy::Scalar(ordo_syntax::ScalarTy::Money(p)) if !f.sealed => Some(p),
-        _ => None,
+    if f.sealed {
+        return None;
     }
+    f.ty.value_ty().minor_unit_places()
 }
 
 /// A mapping's SQL as `f`'s column stores it. A mapping reads and gives

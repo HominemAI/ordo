@@ -112,6 +112,11 @@ pub enum ExecFail {
         code: &'static str,
         message: String,
     },
+    /// The chain already holds a group with this write's correlation, so
+    /// the write was rolled back. The append's own error is kept. A caller
+    /// whose correlation names its work ([`triggers::Run::correlation`])
+    /// reads it as "already done".
+    AlreadyLogged(ordo_commandlog::AppendError),
 }
 
 impl ExecFail {
@@ -119,7 +124,10 @@ impl ExecFail {
     pub fn pool_error(&self) -> Option<&PoolError> {
         match self {
             ExecFail::Pool(e) => Some(e),
-            ExecFail::Compile(_) | ExecFail::Venue(_) | ExecFail::Peer { .. } => None,
+            ExecFail::Compile(_)
+            | ExecFail::Venue(_)
+            | ExecFail::Peer { .. }
+            | ExecFail::AlreadyLogged(_) => None,
         }
     }
 
@@ -141,8 +149,12 @@ impl ExecFail {
 
 impl std::error::Error for ExecFail {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.pool_error()
-            .map(|e| e as &(dyn std::error::Error + 'static))
+        match self {
+            ExecFail::AlreadyLogged(e) => Some(e),
+            _ => self
+                .pool_error()
+                .map(|e| e as &(dyn std::error::Error + 'static)),
+        }
     }
 }
 
@@ -178,6 +190,7 @@ impl std::fmt::Display for ExecFail {
             ExecFail::Compile(m) | ExecFail::Venue(m) => f.write_str(m),
             ExecFail::Peer { code, message } => write!(f, "{code}: {message}"),
             ExecFail::Pool(e) => write!(f, "{e}"),
+            ExecFail::AlreadyLogged(e) => write!(f, "log_append_failed: {e}"),
         }
     }
 }
@@ -1519,6 +1532,9 @@ impl Executor {
                         return Err(match e {
                             ordo_commandlog::AppendError::Retryable(m) => {
                                 ExecFail::Pool(PoolError::Serialization(m.into()))
+                            }
+                            e @ ordo_commandlog::AppendError::DuplicateCorrelation(_) => {
+                                ExecFail::AlreadyLogged(e)
                             }
                             other => ExecFail::Compile(format!("log_append_failed: {other}")),
                         });

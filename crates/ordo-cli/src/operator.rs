@@ -39,6 +39,7 @@
 //! | 2 | usage: a missing or unknown flag |
 //! | 3 | **verification failed** — the chain is broken, or could not be read |
 //! | 4 | **intact, and not all of it was read** — every hash holds, and some entries are in a form a newer Ordo wrote |
+//! | 5 | the question could not be answered (`ordo triggers show`): no database, or the record cannot say |
 //!
 //! 3 is separate from 1 on purpose. "The chain at index 41 does not
 //! recompute" and "I could not reach the database" must page different
@@ -82,6 +83,11 @@ impl Outcome {
     }
     pub(crate) fn usage(report: String) -> Outcome {
         Outcome { report, code: 2 }
+    }
+    /// The command was asked a question and cannot answer it. Not 1, which
+    /// a script would read as the answer "no".
+    pub(crate) fn cannot_tell(report: String) -> Outcome {
+        Outcome { report, code: 5 }
     }
     fn tampered(report: String) -> Outcome {
         Outcome { report, code: 3 }
@@ -590,16 +596,21 @@ pub(crate) async fn connect(flags: &Flags) -> Result<Pool, Outcome> {
 /// A second pool rather than a clone when the names differ, because they
 /// are two databases.
 pub(crate) async fn witness_for(flags: &Flags, space_pool: &Pool) -> Result<Witness, Outcome> {
+    control_pool(flags, space_pool).await.map(Witness::new)
+}
+
+/// The control database: `--control-db` when it names another one than
+/// `--db`, else the space's own pool.
+pub(crate) async fn control_pool(flags: &Flags, space_pool: &Pool) -> Result<Pool, Outcome> {
     match flags.named.get("--control-db") {
         Some(db) if Some(db) != flags.named.get("--db") => {
             let mut cfg = pool_config(flags);
             cfg.db = db.clone();
             Pool::connect(cfg)
                 .await
-                .map(Witness::new)
                 .map_err(|e| Outcome::failed(format!("control database: {e}")))
         }
-        _ => Ok(Witness::new(space_pool.clone())),
+        _ => Ok(space_pool.clone()),
     }
 }
 
@@ -1767,67 +1778,88 @@ async fn restore_target(
     // case, and correct here for the identical reason. `--db` itself is
     // refused alongside `--tenant` above, so this can only read the
     // default or an explicit `--control-db`.
-    let mut control_cfg = pool_config(flags);
+    let control = directory_pool(flags).await?;
+    // The witness is always the control database (R-O2: the witness is
+    // never restored, and it is what makes a restore checkable), never the
+    // resolved target — a tenant on its own perimeter has no witness of its
+    // own to be.
+    let witness = Witness::new(control.clone());
+    Ok(match tenant_pool(flags, &control, space).await? {
+        // Unattached: this tenant's rows are on the database this call is
+        // already holding open, exactly as every space with no `$spacedb`
+        // row is served from the deployment's default.
+        None => (
+            control,
+            witness,
+            Some("default (unattached)".to_string()),
+            None,
+        ),
+        Some((pool, label)) => (pool, witness, Some(label), Some(control)),
+    })
+}
+
+/// The database that says where each tenant's rows are: `--control-db`, or
+/// the default one.
+pub(crate) async fn directory_pool(flags: &Flags) -> Result<Pool, Outcome> {
+    let mut cfg = pool_config(flags);
     if let Some(db) = flags.named.get("--control-db") {
-        control_cfg.db = db.clone();
+        cfg.db = db.clone();
     }
-    let control = Pool::connect(control_cfg)
+    Pool::connect(cfg)
         .await
-        .map_err(|e| Outcome::failed(format!("database: {e}")))?;
+        .map_err(|e| Outcome::failed(format!("database: {e}")))
+}
+
+/// Where `control` says `space`'s rows are, or `None` for a space on
+/// `control` itself.
+pub(crate) async fn attachment(
+    control: &Pool,
+    space: &SpaceId,
+) -> Result<Option<ordo_exec::spacedb::DbAttachment>, Outcome> {
     // `$spacedb` is not part of `ensure_platform_tables` (it is written by
     // exactly one production caller, `prepare_target`, and read by the
     // resolver and by this command) — an operator dialling a control
     // database from before 18d shipped anywhere near it must still get a
     // clean "unattached" rather than a table-does-not-exist refusal.
-    ordo_exec::spacedb::ensure_table(&control)
+    ordo_exec::spacedb::ensure_table(control)
         .await
         .map_err(|e| Outcome::failed(format!("database: {e}")))?;
     // `spacedb` keys on `ordo_crypto::SpaceId`; this module's `SpaceId` is
     // `ordo_commandlog`'s, the chain's own type. Both are a bare string
     // newtype over the identical id, so this is a rewrap, not a lookup.
     let lookup_key = ordo_crypto::custody::SpaceId(space.0.clone());
-    match ordo_exec::spacedb::lookup(&control, &lookup_key)
+    ordo_exec::spacedb::lookup(control, &lookup_key)
         .await
-        .map_err(|e| Outcome::failed(format!("database: {e}")))?
-    {
-        // Unattached: this tenant's rows are on the database this call is
-        // already holding open, exactly as every space with no `$spacedb`
-        // row is served from the deployment's default.
-        None => {
-            let witness = Witness::new(control.clone());
-            Ok((
-                control,
-                witness,
-                Some("default (unattached)".to_string()),
-                None,
-            ))
-        }
-        Some(a) => {
-            let label = ordo_exec::route::target_label(&a.host, a.port, &a.db);
-            let template = pool_config(flags);
-            // `$deployment` is the password this command already holds for
-            // the control database, so a tenant on the deployment's own
-            // cluster needs no second copy in the directory: the door dials
-            // it the same way (`runtime::tenant_credentials`). Any other
-            // label is refused naming ORDO_TENANT_CREDENTIALS.
-            let credentials = ordo_host::runtime::tenant_credentials(
-                ordo_host::runtime::credentials_from_env()
-                    .map_err(|e| Outcome::failed(format!("{e}")))?,
-                template.password.clone(),
-            );
-            let cfg = ordo_exec::route::target_config(&a, credentials.as_ref(), &template)
-                .map_err(|e| Outcome::failed(format!("database ({label}): {e}")))?;
-            let pool = Pool::connect(cfg)
-                .await
-                .map_err(|e| Outcome::failed(format!("database ({label}): {e}")))?;
-            // The witness is always the control database (R-O2: the
-            // witness is never restored, and it is what makes a restore
-            // checkable), never the resolved target — a tenant on its own
-            // perimeter has no witness of its own to be.
-            let witness = Witness::new(control.clone());
-            Ok((pool, witness, Some(label), Some(control)))
-        }
-    }
+        .map_err(|e| Outcome::failed(format!("database: {e}")))
+}
+
+/// `space`'s own database and its label, found through `control`, or `None`
+/// for a space on `control` itself.
+pub(crate) async fn tenant_pool(
+    flags: &Flags,
+    control: &Pool,
+    space: &SpaceId,
+) -> Result<Option<(Pool, String)>, Outcome> {
+    let Some(a) = attachment(control, space).await? else {
+        return Ok(None);
+    };
+    let label = ordo_exec::route::target_label(&a.host, a.port, &a.db);
+    let template = pool_config(flags);
+    // `$deployment` is the password this command already holds for
+    // the control database, so a tenant on the deployment's own
+    // cluster needs no second copy in the directory: the door dials
+    // it the same way (`runtime::tenant_credentials`). Any other
+    // label is refused naming ORDO_TENANT_CREDENTIALS.
+    let credentials = ordo_host::runtime::tenant_credentials(
+        ordo_host::runtime::credentials_from_env().map_err(|e| Outcome::failed(format!("{e}")))?,
+        template.password.clone(),
+    );
+    let cfg = ordo_exec::route::target_config(&a, credentials.as_ref(), &template)
+        .map_err(|e| Outcome::failed(format!("database ({label}): {e}")))?;
+    let pool = Pool::connect(cfg)
+        .await
+        .map_err(|e| Outcome::failed(format!("database ({label}): {e}")))?;
+    Ok(Some((pool, label)))
 }
 
 /// `--source pitr --at <secs>` or `--source bundle --digest <hex>`.

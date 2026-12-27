@@ -97,7 +97,9 @@ CREATE INDEX IF NOT EXISTS \"$fnruns_space\" ON \"$fnruns\" (\"space\", \"seq\")
 CREATE INDEX IF NOT EXISTS \"$fnruns_started\" ON \"$fnruns\" (\"started_at\"); \
 ALTER TABLE \"$fnruns\" \
   ADD COLUMN IF NOT EXISTS \"blocked\" text NOT NULL DEFAULT '[]', \
-  ADD COLUMN IF NOT EXISTS \"blocked_more\" bigint NOT NULL DEFAULT 0";
+  ADD COLUMN IF NOT EXISTS \"blocked_more\" bigint NOT NULL DEFAULT 0, \
+  ADD COLUMN IF NOT EXISTS \"run_key\" text, \
+  ADD COLUMN IF NOT EXISTS \"attempt\" integer";
 
 /// The largest code file `ordo apply` stores (§9).
 pub const MAX_CODE_BYTES: usize = 20 * 1024 * 1024;

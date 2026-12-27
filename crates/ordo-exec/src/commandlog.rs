@@ -342,6 +342,21 @@ async fn append_under_lock(
     })
 }
 
+/// One entry of a chain, without its rows ([`PgStore::try_place_of`]).
+///
+/// An entry in a form a newer Ordo wrote is in the chain like any other, and
+/// its correlation says whose it is. Its index is known, and `at`, `actor`
+/// and `first` are `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryPlace {
+    pub index: u64,
+    /// The time of its first command. `None` for a marker, which has none.
+    pub at: Option<ordo_commandlog::Timestamp>,
+    pub actor: Option<ordo_commandlog::Actor>,
+    /// The id of its first command, minted by the execution that wrote it.
+    pub first: Option<ordo_commandlog::CommandId>,
+}
+
 /// The durable [`Store`].
 ///
 /// # Blocking, and where it is legal
@@ -484,6 +499,49 @@ impl PgStore {
             .await?
             .into_iter()
             .next())
+    }
+
+    /// Where a correlation's entry is in a space's chain, when it was
+    /// written and by whom: 1 read of the correlation index.
+    pub async fn try_place_of(
+        &self,
+        space: &SpaceId,
+        correlation: &CorrelationId,
+    ) -> Result<Option<EntryPlace>, PoolError> {
+        let rows = self
+            .pool
+            .rows(&format!(
+                "SELECT \"idx\", \"body\" FROM \"$commandlog\" \
+                 WHERE \"space\" = {} AND \"correlation\" = {}",
+                sql_lit(&space.0),
+                sql_lit(&correlation.0)
+            ))
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let index = row
+            .first()
+            .and_then(|c| c.as_deref())
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| PoolError::Db("chain row has no index".into()))?;
+        let body = bytea_of(row.get(1).and_then(|c| c.as_ref()))
+            .ok_or_else(|| PoolError::Db("chain row has no body".into()))?;
+        let stored = read_group(&body)
+            .map_err(|e| PoolError::db(format!("chain entry {index} will not decode: {e}")))?;
+        let first = match &stored {
+            StoredGroup::Known(group) => group.commands.first(),
+            StoredGroup::Opaque(_) => None,
+        };
+        Ok(Some(EntryPlace {
+            index,
+            at: first.map(|c| c.at),
+            first: first.map(|c| c.id.clone()),
+            actor: match &stored {
+                StoredGroup::Known(group) => Some(group.actor.clone()),
+                StoredGroup::Opaque(_) => None,
+            },
+        }))
     }
 
     pub async fn try_entries(

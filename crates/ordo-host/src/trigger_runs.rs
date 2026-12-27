@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::metrics::Metrics;
 use crate::worker::{
-    BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError, TRIGGER_DEADLETTERS,
+    BoxFut, Cadence, Progress, RunHandler, Worker, WorkerCtx, WorkerError, TRIGGER_DEADLETTERS,
     TRIGGER_LOST_CLAIMS,
 };
 
@@ -215,6 +215,34 @@ fn settled(metrics: &Metrics, run: &Run, how: &Settle, landed: Settled) -> bool 
     }
 }
 
+/// `how` again, unless it dead-letters a run whose writes are committed: that
+/// run finishes. `None` when it cannot be told now. The run is then left
+/// unsettled, and comes due again when its lease ends.
+async fn before_a_dead_letter(handler: &dyn RunHandler, run: &Run, how: Settle) -> Option<Settle> {
+    if !matches!(how, Settle::Take { .. }) {
+        return Some(how);
+    }
+    match handler.committed(run).await {
+        Ok(false) => Some(how),
+        Ok(true) => {
+            eprintln!(
+                "worker {RUNNER}: run {} in {} is finished and not dead-lettered: an earlier \
+                 attempt had committed",
+                run.run_key, run.space.0
+            );
+            Some(Settle::Finish)
+        }
+        Err(why) => {
+            eprintln!(
+                "worker {RUNNER}: run {} in {} is not dead-lettered yet: whether it committed \
+                 could not be read. It is looked at again when its lease ends: {why}",
+                run.run_key, run.space.0
+            );
+            None
+        }
+    }
+}
+
 /// Try a settle again until it lands or its lease ends.
 async fn settle_again(pool: Pool, metrics: Arc<Metrics>, run: Run, lease: Lease, how: Settle) {
     match lease.settle_until_gone(&pool, &how).await {
@@ -256,7 +284,7 @@ impl Worker for TriggersRunner {
             }
             let how = if let Some(why) = triggers::past_last_attempt(lease.claim()) {
                 eprintln!(
-                    "worker {RUNNER}: run {} in {} dead-letters without running: {why}",
+                    "worker {RUNNER}: run {} in {} does not run again: {why}",
                     run.run_key, run.space.0
                 );
                 triggers::settle_failed(lease.claim(), &why)
@@ -300,6 +328,10 @@ impl Worker for TriggersRunner {
                         return ended(0);
                     }
                 }
+            };
+            let how = match before_a_dead_letter(handler.as_ref(), &run, how).await {
+                Some(how) => how,
+                None => return ended(0),
             };
             match lease.settle(&ctx.pool, &how).await {
                 Ok(landed) => ended(u64::from(settled(&ctx.metrics, &run, &how, landed))),

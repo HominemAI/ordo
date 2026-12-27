@@ -139,6 +139,11 @@ CREATE TABLE IF NOT EXISTS \"$seccheckpoints\" ( \
 /// replicas of the version before, which read nothing else, and
 /// `$triggerruns_old_claims` finds the rows they claimed. It is empty once
 /// every replica claims by lease, and goes with `lease::adopt`.
+///
+/// `$triggerdrains` is how far each listener's batches have read its
+/// tenant's log. It is written in the batch's own transaction, and it stays
+/// when the batch fires, so a drain that starts from an older position adds
+/// nothing twice.
 pub const TRIGGERS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$triggerbatches\" ( \
   \"space\" text NOT NULL, \
@@ -148,6 +153,13 @@ CREATE TABLE IF NOT EXISTS \"$triggerbatches\" ( \
   \"last_at\" bigint NOT NULL, \
   \"ids\" text NOT NULL, \
   \"events\" text NOT NULL, \
+  PRIMARY KEY (\"space\", \"listener\") \
+); \
+CREATE TABLE IF NOT EXISTS \"$triggerdrains\" ( \
+  \"space\" text NOT NULL, \
+  \"listener\" text NOT NULL, \
+  \"position\" bigint NOT NULL, \
+  \"last\" text NOT NULL, \
   PRIMARY KEY (\"space\", \"listener\") \
 ); \
 CREATE TABLE IF NOT EXISTS \"$triggerruns\" ( \

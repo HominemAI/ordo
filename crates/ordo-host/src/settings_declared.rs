@@ -367,6 +367,7 @@ pub static NUMBERS: &[Number] = &[
     ordo_exec::dial_gate::TENANT_DIAL_WAIT,
     ordo_metrics::observed_cost::MAX_OPS,
     ordo_metrics::observed_cost::MAX_SPACE_ENTRIES,
+    ordo_exec::cadence::UNDO_HORIZON,
     ordo_secevent::alert::THRESHOLD,
     ordo_secevent::alert::WINDOW,
     ordo_secevent::DEPLOYMENT_RETENTION_DAYS,

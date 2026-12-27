@@ -1964,10 +1964,9 @@ async fn prune(flags: Flags) -> Outcome {
         Ok(v) => v,
         Err(e) => return Outcome::usage(e),
     };
-    let horizon = std::env::var(ordo_exec::cadence::UNDO_HORIZON_ENV).ok();
-    let policy = match ordo_exec::cadence::LogPolicy::for_pruning(horizon.as_deref()) {
+    let policy = match ordo_exec::cadence::LogPolicy::for_pruning() {
         Ok(p) => p,
-        Err(e) => return Outcome::usage(format!("{}: {e}", ordo_exec::cadence::UNDO_HORIZON_ENV)),
+        Err(e) => return Outcome::usage(e.to_string()),
     };
     let pool = match connect(&flags).await {
         Ok(p) => p,

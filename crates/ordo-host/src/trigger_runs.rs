@@ -25,7 +25,8 @@ use tokio::time::Instant;
 use crate::metrics::Metrics;
 use crate::worker::{
     BoxFut, Cadence, Progress, RunHandler, Start, Worker, WorkerCtx, WorkerError,
-    TRIGGER_CLAIMS_FAILING, TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED,
+    TRIGGER_CLAIMS_FAILING, TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_ROUNDS_LOST,
+    TRIGGER_RUNS_LOSING, TRIGGER_SPARED,
 };
 
 // The periods below are not settings: nothing a deployment has or does
@@ -59,10 +60,6 @@ const ADOPT_EVERY: Duration = Duration::from_secs(30);
 /// setting: a body that was cut stops at its next statement.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
-/// How long a run that lost every try is remembered by this replica. Longer
-/// than any wait between 2 of its rounds that is not the queue's.
-const LOSING_KEPT: Duration = Duration::from_secs(2 * 86_400);
-
 /// The three workers' names.
 pub const RUNNER: &str = "triggers.runner";
 pub const RENEW: &str = "triggers.renew";
@@ -75,6 +72,7 @@ pub const ADOPT_GRACE_ENV: &str = "ORDO_TRIGGERS_ADOPT_GRACE_SECS";
 
 pub const CLAIM_ROWS_ENV: &str = "ORDO_TRIGGERS_CLAIM_ROWS";
 pub const MAX_ATTEMPTS_ENV: &str = "ORDO_TRIGGERS_MAX_ATTEMPTS";
+pub use ordo_exec::triggers::MAX_ROUNDS_ENV;
 pub const BACKOFF_MAX_ENV: &str = "ORDO_TRIGGERS_BACKOFF_MAX_SECS";
 pub const BUSY_WAIT_ENV: &str = "ORDO_TRIGGERS_BUSY_WAIT_SECS";
 pub const TURN_WAIT_ENV: &str = "ORDO_TRIGGERS_TURN_WAIT_SECS";
@@ -100,7 +98,8 @@ pub struct ClaimSettings {
     /// here at once, and so the most 1 claim takes. Not a limit on running
     /// ones.
     pub claim_rows: u64,
-    /// `ORDO_TRIGGERS_MAX_ATTEMPTS` and `ORDO_TRIGGERS_BACKOFF_MAX_SECS`.
+    /// `ORDO_TRIGGERS_MAX_ATTEMPTS`, `ORDO_TRIGGERS_BACKOFF_MAX_SECS` and
+    /// `ORDO_TRIGGERS_MAX_ROUNDS`.
     pub retries: Retries,
     /// `ORDO_TRIGGERS_BUSY_WAIT_SECS`: how long a run waits after the
     /// deployment was too busy for it.
@@ -200,6 +199,7 @@ impl ClaimSettings {
             retries: Retries {
                 max_attempts: whole(MAX_ATTEMPTS_ENV, d.retries.max_attempts as u64, 1, 20)? as i32,
                 backoff_max_secs: whole(BACKOFF_MAX_ENV, d.retries.backoff_max_secs, 1, 86_400)?,
+                max_rounds: whole(MAX_ROUNDS_ENV, d.retries.max_rounds as u64, 1, 1000)? as i32,
             },
             busy_wait_secs: whole(BUSY_WAIT_ENV, d.busy_wait_secs, 1, 300)?,
             turn_wait_secs: whole(TURN_WAIT_ENV, d.turn_wait_secs, 1, 300)?,
@@ -327,8 +327,6 @@ struct Runs {
     /// Claims that failed since the last that did not.
     failed_claims: AtomicU64,
     round: Mutex<Round>,
-    /// Runs that lost every try: how often in a row, and when last.
-    losing: Mutex<HashMap<(String, String), (i32, Instant)>>,
     /// Held by the 1 run that was lost before and is running now.
     apart: tokio::sync::Mutex<()>,
     /// Runs finished since the last pass reported them.
@@ -385,7 +383,6 @@ impl TriggersRunner {
                     next: Instant::now(),
                     in_line: Vec::new(),
                 }),
-                losing: Mutex::default(),
                 apart: tokio::sync::Mutex::default(),
                 finished: AtomicU64::new(0),
             }),
@@ -435,11 +432,25 @@ fn settled(metrics: &Metrics, run: &Run, how: &Settle, landed: Settled) -> bool 
             false
         }
         (Settled::Done, Settle::Finish) => true,
-        (Settled::Done, Settle::Retry { .. } | Settle::Spare { .. }) => false,
+        (Settled::Done, Settle::Retry { .. } | Settle::Spare { .. } | Settle::Round { .. }) => {
+            false
+        }
         (Settled::Done, Settle::Take { .. }) => {
             metrics.incr(TRIGGER_DEADLETTERS, &[("listener", &run.listener)]);
             false
         }
+    }
+}
+
+/// Show how many runs have lost a round and are still queued. Counted when a
+/// run here has lost one or ends after that, and every [`ADOPT_EVERY`] for what
+/// the other replicas did.
+async fn show_losing(ctx: &WorkerCtx, queue: &Pool) {
+    match triggers::runs_losing(queue).await {
+        Ok(n) => ctx
+            .metrics
+            .gauge(TRIGGER_RUNS_LOSING, &[("worker", RUNNER)], n),
+        Err(e) => eprintln!("worker {RUNNER}: the runs that lost a round were not counted: {e}"),
     }
 }
 
@@ -700,6 +711,9 @@ impl Runs {
         if settled(&ctx.metrics, run, how, landed) {
             self.finished.fetch_add(1, Ordering::Relaxed);
         }
+        if lease.claim().rounds > 0 || matches!(how, Settle::Round { .. }) {
+            show_losing(ctx, &self.queue).await;
+        }
     }
 
     /// Run the body. Answers how the run settles, or `None` when it is no
@@ -740,9 +754,6 @@ impl Runs {
             // so it is counted on every arm.
             ctx.metrics.usage_worker_run(&run.space.0);
             held(&self.away).remove(&run.space.0);
-            if !matches!(&outcome, Ok(Ok(Err(why))) if raced(why)) {
-                held(&self.losing).remove(&(run.space.0.clone(), run.run_key.clone()));
-            }
         }
         let why = match outcome {
             Ok(Ok(Ok(()))) => return Some(Settle::Finish),
@@ -756,7 +767,7 @@ impl Runs {
                     return Some(self.put_back(ctx, run));
                 }
                 if raced(&why) {
-                    return Some(self.lost_a_round(ctx, run, &why));
+                    return Some(self.lost_a_round(ctx, run, lease.claim(), &why));
                 }
                 if !start.begun() && !start.refused() && why.store_class().is_some() {
                     return Some(self.not_reached(ctx, run, &why));
@@ -839,28 +850,36 @@ impl Runs {
     }
 
     /// Every try lost to other writes, the last one too, and nothing the run
-    /// did landed. It is put back with no attempt counted. That is rare once,
-    /// so each time in a row it is said, and the wait is twice as long.
-    fn lost_a_round(&self, ctx: &WorkerCtx, run: &Run, why: &ordo_fault::Fail) -> Settle {
-        let mut losing = held(&self.losing);
-        // One that another replica finished is never seen here again.
-        losing.retain(|_, (_, at)| at.elapsed() < LOSING_KEPT);
-        let key = (run.space.0.clone(), run.run_key.clone());
-        let (n, at) = losing.entry(key).or_insert((0, Instant::now()));
-        (*n, *at) = (n.saturating_add(1), Instant::now());
-        let wait_secs = match ctx.cancel.is_cancelled() {
-            // Another replica may have it now.
-            true => 0,
-            false => triggers::backoff_secs(*n - 1, self.settings.retries.backoff_max_secs),
+    /// did landed. It is put back with no attempt counted, a set number of
+    /// times ([`triggers::settle_round`]). That is rare once, so each is said.
+    fn lost_a_round(
+        &self,
+        ctx: &WorkerCtx,
+        run: &Run,
+        claim: &Claim,
+        why: &ordo_fault::Fail,
+    ) -> Settle {
+        let mut how = triggers::settle_round(claim, &why.to_string(), &self.settings.retries);
+        let next = match &mut how {
+            Settle::Round { wait_secs } => {
+                if ctx.cancel.is_cancelled() {
+                    // Another replica may have it now.
+                    *wait_secs = 0;
+                }
+                format!("is tried again in {wait_secs} s")
+            }
+            _ => "is given up on".to_string(),
         };
         eprintln!(
-            "worker {RUNNER}: run {} in {} lost every try to other writes of its tenant, {n} \
-             time(s) in a row, and is tried again in {wait_secs} s: {why}",
-            run.run_key, run.space.0
+            "worker {RUNNER}: run {} in {} lost every try to other writes of its tenant, for the \
+             {} time, and {next}: {why}",
+            run.run_key,
+            run.space.0,
+            claim.rounds + 1
         );
         ctx.metrics
-            .incr(TRIGGER_SPARED, &[("listener", &run.listener)]);
-        Settle::Spare { wait_secs }
+            .incr(TRIGGER_ROUNDS_LOST, &[("listener", &run.listener)]);
+        how
     }
 
     fn failed(&self, claim: &Claim, why: &str) -> Settle {
@@ -1050,7 +1069,8 @@ impl Worker for TriggersRenew {
 /// rollout. There is one leadership for the whole deployment. A process that
 /// runs only the trigger workers must not take it from the one that has the
 /// clock and the checkpoints, and a leader with no runner would adopt nothing.
-/// Goes one release after the lease does, with `$triggerruns_old_claims`.
+/// Goes one release after the lease does, with `$triggerruns_old_claims`. What
+/// it shows beside that ([`show_losing`]) then needs another tick.
 pub struct TriggersAdopt {
     pub grace_secs: u64,
     pub every: Duration,
@@ -1064,8 +1084,9 @@ impl Worker for TriggersAdopt {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
     }
-    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
+            show_losing(ctx, &self.queue).await;
             let n = lease::adopt(&self.queue, &triggers::RUNS, self.grace_secs).await?;
             if n > 0 {
                 println!(
@@ -1111,6 +1132,13 @@ mod tests {
             assert_eq!(var, ADOPT_GRACE_ENV);
             assert!(why.contains("the default is 1800"), "{why}");
         }
+        let rounds = |n| read(&[(MAX_ROUNDS_ENV, n)], 900).map(|s| s.retries.max_rounds);
+        assert_eq!((rounds("1"), rounds("1000")), (Ok(1), Ok(1000)));
+        for bad in ["0", "1001"] {
+            let (var, why) = rounds(bad).unwrap_err();
+            assert_eq!(var, MAX_ROUNDS_ENV);
+            assert!(why.contains("the default is 20"), "{why}");
+        }
     }
 
     #[test]
@@ -1152,6 +1180,7 @@ mod tests {
             Retries {
                 max_attempts: 20,
                 backoff_max_secs: 86_400
+                max_rounds: 20,
             }
         );
         assert_eq!((set.busy_wait_secs, set.run_max_secs), (300, 901));

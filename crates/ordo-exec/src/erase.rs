@@ -436,6 +436,11 @@ pub async fn erase_space(
         });
     }
 
+    // Nothing is destroyed yet, and from the next line on there is no way
+    // back. So whoever is writing is waited for here, where giving up costs
+    // nothing.
+    clear_the_way(pool, space).await?;
+
     // Keys first. See the module doc on why the order is the argument.
     keys.destroy_space(space)
         .map_err(|e| EraseRefusal::Custody(e.to_string()))?;
@@ -705,17 +710,31 @@ async fn delete_rows(
     // (`turn::open`): the writes in flight have ended, and none begins. It
     // took the append lock and then rows, the other way round than a write
     // does, and could be in a deadlock with one. Tried again when it loses to
-    // what does not go through the gate.
+    // what does not go through the gate, for as long as the setting says.
     let delete = format!("WITH {} SELECT {}", ctes.join(", "), counts.join(", "));
-    let attempts = pool.write_attempts();
+    let most = pool.limits().erase_wait;
+    let give_up = tokio::time::Instant::now() + most;
+    let left = || give_up.saturating_duration_since(tokio::time::Instant::now());
     let mut attempt = 1;
     let rows = loop {
-        match delete_once(pool, space, &delete).await {
-            Err(e) if e.is_retryable() && attempt < attempts => {
-                pool.lost_race(&space.0, attempt, attempts).await;
+        match delete_once(pool, space, &delete, left()).await {
+            Err(e) if e.is_retryable() && !left().is_zero() => {
+                // There is always a next one: time is the bound.
+                pool.lost_race(&space.0, attempt, attempt + 1).await;
                 attempt += 1;
             }
-            Err(e) if e.is_retryable() => return Err(PoolError::exhausted(attempts, Some(e))),
+            Err(e) if e.is_retryable() => {
+                return Err(PoolError::LockTimeout(
+                    format!(
+                        "the space is not erased yet. Its keys and files are destroyed, and its \
+                         rows are still here: other writes were in the way for all of {} s, the \
+                         most {} allows. Send the same deletion again to delete them ({e})",
+                        most.as_secs(),
+                        crate::ERASE_WAIT_ENV
+                    )
+                    .into(),
+                ))
+            }
             done => break done?,
         }
     };
@@ -735,13 +754,41 @@ async fn delete_rows(
         .collect())
 }
 
+/// Wait until no write of the space is in flight, for at most
+/// `ORDO_ERASE_WAIT_SECS`. It does not keep them out: with its keys gone the
+/// space's calls are refused and its runs do not begin, so what comes after
+/// this is what was already on its way.
+async fn clear_the_way(pool: &Pool, space: &SpaceId) -> Result<(), PoolError> {
+    let most = pool.limits().erase_wait;
+    let space = ordo_commandlog::SpaceId(space.0.clone());
+    let alone = crate::turn::Alone::InTenant;
+    match crate::turn::open_within(pool, alone, Some(&space), most).await {
+        Ok(gate) => {
+            gate.read?;
+            gate.tx.rollback().await
+        }
+        Err(e) if e.is_retryable() => Err(PoolError::LockTimeout(
+            format!(
+                "nothing was deleted: other writes of the space were in flight for all of {} s, \
+                 the most {} allows. The same deletion can be sent again",
+                most.as_secs(),
+                crate::ERASE_WAIT_ENV
+            )
+            .into(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 async fn delete_once(
     pool: &Pool,
     space: &SpaceId,
     delete: &str,
+    wait: std::time::Duration,
 ) -> Result<Vec<Vec<Option<String>>>, PoolError> {
     let space = ordo_commandlog::SpaceId(space.0.clone());
-    let gate = crate::turn::open(pool, crate::turn::Alone::InTenant, Some(&space)).await?;
+    let alone = crate::turn::Alone::InTenant;
+    let gate = crate::turn::open_within(pool, alone, Some(&space), wait).await?;
     gate.read?;
     // Beside undo, prune and import, which take this and not the gate.
     gate.tx

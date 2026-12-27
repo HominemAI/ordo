@@ -134,8 +134,8 @@ CREATE TABLE IF NOT EXISTS \"$seccheckpoints\" ( \
 /// database enforcing it rather than a read-then-write a race could straddle.
 ///
 /// A claim is a lease ([`crate::lease`], `docs/plan-run-claims.md` section 6).
-/// `claimed_by`, `claim_attempt` and `spared` came with it, on tables that
-/// already held rows. `claimed` is no longer the truth: it is written for
+/// `claimed_by`, `claim_attempt`, `spared`, `lost` and `rounds` came with it,
+/// on tables that already held rows. `claimed` is no longer the truth: it is written for
 /// replicas of the version before, which read nothing else, and
 /// `$triggerruns_old_claims` finds the rows they claimed. It is empty once
 /// every replica claims by lease, and goes with `lease::adopt`.
@@ -176,6 +176,9 @@ ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"claimed_by\" text; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"claim_attempt\" int; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"spared\" int NOT NULL DEFAULT 0; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"lost\" int NOT NULL DEFAULT 0; \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"rounds\" int NOT NULL DEFAULT 0; \
+CREATE INDEX IF NOT EXISTS \"$triggerruns_rounds\" \
+  ON \"$triggerruns\" (\"rounds\") WHERE \"rounds\" > 0; \
 CREATE INDEX IF NOT EXISTS \"$triggerruns_due\" \
   ON \"$triggerruns\" (\"next_attempt\", \"run_key\"); \
 CREATE INDEX IF NOT EXISTS \"$triggerruns_old_claims\" \

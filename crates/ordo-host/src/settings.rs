@@ -1574,6 +1574,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 3600"#,
     ),
     s(
+        "ORDO_ERASE_WAIT_SECS",
+        "Databases and pools",
+        r#"30 s"#,
+        r#"1 to 3600"#,
+    ),
+    s(
         "ORDO_APPLY_LOCK_TIMEOUT_MS",
         "Databases and pools",
         r#"2000 ms"#,
@@ -2094,6 +2100,12 @@ pub static REGISTRY: &[Setting] = &[
         "Workers and periods",
         r#"5"#,
         r#"1 to 20"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_MAX_ROUNDS",
+        "Workers and periods",
+        r#"20"#,
+        r#"1 to 1000"#,
     ),
     s(
         "ORDO_TRIGGERS_BACKOFF_MAX_SECS",

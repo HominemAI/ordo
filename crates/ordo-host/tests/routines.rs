@@ -1627,10 +1627,15 @@ async fn enqueue_counts_in(pool: &Pool, space: &str, n: usize) {
 
 /// How many times runs were put back because the deployment was busy.
 fn spared(rt: &runtime::Runtime) -> u64 {
+    counted(rt, "ordo_trigger_spared_total")
+}
+
+/// A metric's value, over its listeners.
+fn counted(rt: &runtime::Runtime, metric: &str) -> u64 {
     rt.metrics
         .render_prometheus()
         .lines()
-        .filter(|l| l.starts_with("ordo_trigger_spared_total{"))
+        .filter(|l| l.starts_with(&format!("{metric}{{")))
         .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
         .sum()
 }
@@ -3004,9 +3009,14 @@ async fn a_slow_run_and_busy_pages_hold_up_no_other_tenant() {
     sup.shutdown(Duration::from_millis(100)).await;
 }
 
-/// `name`, in a process of its own with `ORDO_WRITE_RETRIES` set. The pools
-/// read it where they are made, and other tests here make some.
+/// `name`, in a process of its own with `ORDO_WRITE_RETRIES` set.
 fn with_retries(name: &str, retries: &str) -> bool {
+    with_set(name, &[("ORDO_WRITE_RETRIES", retries)])
+}
+
+/// `name`, in a process of its own with these settings. The pools read them
+/// where they are made, and other tests here make some.
+fn with_set(name: &str, settings: &[(&str, &str)]) -> bool {
     const INSIDE: &str = "ORDO_TEST_INSIDE";
     if std::env::var(INSIDE).is_ok() {
         return true;
@@ -3014,7 +3024,7 @@ fn with_retries(name: &str, retries: &str) -> bool {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(INSIDE, "1")
-        .env("ORDO_WRITE_RETRIES", retries)
+        .envs(settings.iter().copied())
         .output()
         .expect("runs");
     let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
@@ -3111,6 +3121,186 @@ async fn two_replicas_with_one_tenant_s_runs_finish_them_all_once() {
     assert!(ended, "census: {}", sup_a.health());
     assert_eq!(seen.lock().unwrap().len(), 2, "both replicas had some");
     assert_eq!(count_of(&pool, "\"counters\" WHERE \"n\" = 0").await, RUNS);
+    assert_eq!(count_of(&pool, "\"$deadletters\"").await, 0);
+    drop(a);
+    stop(Arc::new(sup_a)).await;
+}
+
+/// Whether a write has a tenant's gate for itself.
+const SOMEONE_ALONE: &str = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+     AND granted AND mode = 'ExclusiveLock' AND classid::bigint = 1330792276 \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+
+/// A run holds up its tenant with a statement of 20 s, and its limit is 1 s.
+/// The pool has no other connection, and the tenant's share none: the
+/// statement is ended all the same. It took a connection to end it, got none,
+/// and the tenant waited for the statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_at_its_limit_is_ended_with_no_connection_left() {
+    const NAME: &str = "a_run_at_its_limit_is_ended_with_no_connection_left";
+    let set = [
+        ("ORDO_WRITE_RETRIES", "0"),
+        ("ORDO_WRITE_ALONE_MAX_SECS", "1"),
+    ];
+    if !with_set(NAME, &set) {
+        return;
+    }
+    const DB: &str = "ordo_rt_limit_full";
+    let pool = deploy(DB, COUNTS).await;
+    pool.rows(&slow_for(20.0)).await.unwrap();
+    let (rt, _, sup) = runner_on(DB, 4, 8).await;
+    let rt = Arc::new(rt);
+    enqueue_counts(&pool, 1).await;
+    let alone = || async { column(&pool, SOMEONE_ALONE).await != ["0"] };
+    assert!(wait_until(Duration::from_secs(20), alone).await, "no hold");
+    let held = std::time::Instant::now();
+    // Everything that is left, of the tenant's share and then of the pool.
+    let of = |space: Option<&str>| {
+        let (p, s) = (
+            rt.pool.clone(),
+            space.map(|s| ordo_crypto::SpaceId(s.into())),
+        );
+        async move {
+            let p = match s {
+                Some(s) => p.for_space(&s),
+                None => p,
+            };
+            let mut all = Vec::new();
+            while let Ok(Ok(tx)) = tokio::time::timeout(Duration::from_millis(100), p.begin()).await
+            {
+                all.push(tx);
+            }
+            all
+        }
+    };
+    let (own, rest) = (of(Some(SPACE)).await, of(None).await);
+    assert_eq!(own.len() + rest.len(), 3, "the run has the 4th");
+    let free = wait_until(Duration::from_secs(15), || async { !alone().await }).await;
+    let took = held.elapsed();
+    drop((own, rest));
+    assert!(free && took < Duration::from_secs(4), "held for {took:?}");
+    drop(rt);
+    stop(Arc::new(sup)).await;
+}
+
+/// A run that can never finish: its write takes 30 s, and it may hold up its
+/// tenant for 1. It is put back with no attempt counted, and shown. The
+/// server restarts after a round, and the count goes on: at 3 rounds, which is
+/// the setting, it is dead-lettered with what would let it finish.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_can_never_finish_is_given_up_on_after_its_rounds() {
+    const NAME: &str = "a_run_that_can_never_finish_is_given_up_on_after_its_rounds";
+    let set = [
+        ("ORDO_WRITE_RETRIES", "0"),
+        ("ORDO_WRITE_ALONE_MAX_SECS", "1"),
+    ];
+    if !with_set(NAME, &set) {
+        return;
+    }
+    const DB: &str = "ordo_rt_rounds";
+    let pool = deploy(DB, COUNTS).await;
+    pool.rows(&slow_for(30.0)).await.unwrap();
+    let settings = ordo_host::trigger_runs::ClaimSettings {
+        retries: ordo_exec::triggers::Retries {
+            max_rounds: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    enqueue_counts(&pool, 1).await;
+    let row = "SELECT \"rounds\" || ' ' || (\"attempts\" - \"spared\") FROM \"$triggerruns\" \
+               WHERE \"claimed_by\" IS NULL";
+    let (rt, _, sup) = runner_with(DB, 4, settings).await;
+    let one = || async { column(&pool, row).await == ["1 0"] };
+    assert!(wait_until(Duration::from_secs(20), one).await, "a round");
+    let shown = || async { sup.health()["triggers.runner"]["runs_losing"] == 1 };
+    let shown = wait_until(Duration::from_secs(5), shown).await;
+    assert!(shown, "census: {}", sup.health());
+    assert_eq!(counted(&rt, "ordo_trigger_rounds_lost_total"), 1);
+    assert_eq!(spared(&rt), 0, "it is not counted as busy");
+    drop(rt);
+    stop(Arc::new(sup)).await;
+
+    let (rt, _, sup) = runner_with(DB, 4, settings).await;
+    let dead = || async { count_of(&pool, "\"$deadletters\"").await == 1 };
+    let dead = wait_until(Duration::from_secs(30), dead).await;
+    assert!(dead, "census: {}", sup.health());
+    let why = column(&pool, "SELECT \"reason\" FROM \"$deadletters\"").await;
+    for name in [
+        "3 round(s)",
+        "ORDO_TRIGGERS_MAX_ROUNDS",
+        "ORDO_WRITE_ALONE_MAX_SECS",
+        "ORDO_WRITE_RETRIES",
+    ] {
+        assert!(why[0].contains(name), "{name}: {why:?}");
+    }
+    assert_eq!(queued_in(&pool, SPACE).await, 0);
+    let over = || async { sup.health()["triggers.runner"]["runs_losing"].is_null() };
+    assert!(
+        wait_until(Duration::from_secs(5), over).await,
+        "still shown"
+    );
+    drop(rt);
+    stop(Arc::new(sup)).await;
+}
+
+/// 2 replicas have a line of runs each in 1 tenant, and every run holds up its
+/// tenant for 1.5 s. A page waits for 1 of them and not for one after another:
+/// a run leaves the gate to those that waited before it asks for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_waits_for_1_run_however_many_replicas_have_some() {
+    const DB: &str = "ordo_rt_gate_2_replicas";
+    const NAME: &str = "a_page_waits_for_1_run_however_many_replicas_have_some";
+    const RUNS: usize = 12;
+    if std::env::var_os(FIRST_S_DIR).is_some() {
+        let (rt, _, sup) = runner_on(DB, 6, 1).await;
+        // Until the first one closes this.
+        let wait = || std::io::read_to_string(std::io::stdin());
+        tokio::task::spawn_blocking(wait).await.unwrap().unwrap();
+        drop(rt);
+        return stop(Arc::new(sup)).await;
+    }
+    if !with_retries(NAME, "0") {
+        return;
+    }
+    let pool = deploy(DB, COUNTS).await;
+    pool.rows(&slow_for(1.5)).await.unwrap();
+    let (a, _, sup_a) = runner_on(DB, 6, 1).await;
+    let mut b = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env(FIRST_S_DIR, dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the second replica");
+    let a = Arc::new(a);
+    enqueue_counts(&pool, RUNS).await;
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let both = wait_until(Duration::from_secs(20), || async {
+        let by = "SELECT \"claimed_by\" FROM \"$triggerruns\" WHERE \"claimed\"";
+        let now = column(&pool, by).await;
+        seen.lock().unwrap().extend(now);
+        let n = seen.lock().unwrap().len();
+        n == 2
+    })
+    .await;
+    let over = Arc::default();
+    let page = person(&a, SPACE, "addCounter($n: 1, $d: 1)", SOON, &over);
+    let ended = wait_until(Duration::from_secs(90), || async {
+        queued_in(&pool, SPACE).await == 0
+    })
+    .await;
+    over.store(true, std::sync::atomic::Ordering::SeqCst);
+    let page = page.await.unwrap();
+    let longest = page.took.last().copied().unwrap();
+    println!("MEASURED gate, 2 replicas: a person {page}, longest {longest:?}");
+    drop(b.stdin.take());
+    let b = b.wait_with_output().unwrap();
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stdout));
+    assert!(both && ended, "census: {}", sup_a.health());
+    assert!(page.refused.is_empty(), "{page}");
+    // 1 run, the 250 ms one may stand in the queue before it, and the looks.
+    assert!(longest < Duration::from_millis(2500), "{longest:?}");
     assert_eq!(count_of(&pool, "\"$deadletters\"").await, 0);
     drop(a);
     stop(Arc::new(sup_a)).await;

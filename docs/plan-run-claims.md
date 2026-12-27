@@ -192,7 +192,7 @@ Pull request 1 keeps the serial loop, and claims 1 run at a time: a claim counts
 
 - `Busy` must reach the runner as a type. `PoolError::Saturated` already arrives as `Fail::Store` with class `Busy` (`ordo-fault/src/fail.rs:40`). The function path loses it: `run_triggered` answers a `String`. It changes to answer `ordo_fault::Fail`, and `FnError::Busy { scope }` keeps its scope. `BusyScope::Process` and `BusyScope::Tenant` already exist on the branch.
 - A busy run is released with `spared + 1`. `attempts` still rises, so the fence holds. Backoff and the dead-letter test both use `attempts - spared`.
-- A run can be spared without end. That is load. It shows as `ordo_trigger_spared_total` and as the age of the oldest due run. It is never dead-lettered for it.
+- A run can be spared without end. That is load. It shows as `ordo_trigger_spared_total` and as the age of the oldest due run. It is never dead-lettered for it. A run that had what it needed and lost its race every time is another case, and does end (5.10, rounds).
 
 ### 5.8 Connections of its own
 
@@ -226,9 +226,11 @@ These replace what 5.3, 5.6, 5.7 and section 9 say.
   - A write only looks whether the gate is free. If not, it ends its transaction and looks again later, with no connection in hand. So nothing waits for the gate with a lock another write wants, and no write has a snapshot from before its wait.
   - A person's write takes it for itself from its third try, if it comes within `ORDO_WRITE_ALONE_WAIT_MS` (250 ms).
   - Those that want it alone line up in the process first, and the first keeps its place until it has committed. At the gate many at once kept each other out: with 120 people on 1 row the longest write took 1.0 to 1.5 s, and 0.2 to 0.3 s with the line. A session lock would do the same across replicas, and the write path takes none (`implementation.md`).
-  - A run has it for `ORDO_WRITE_ALONE_MAX_SECS` at most (20 s). Its statement is then cancelled, and it is put back uncounted.
+  - A run has it for `ORDO_WRITE_ALONE_MAX_SECS` at most (20 s). Its statement is then cancelled, and it is put back uncounted. The cancel has a socket of its own and is sent until the body has ended, so a full pool does not stop it. A call to a peer is left at once. The connection is not used again: a late cancel would end someone else's statement.
+  - **Between 2 runs that hold it alone, the others get in.** With 2 replicas the second run waited in the queue and had the gate the moment the first let go, so pages waited for both. A run that finds the gate shut now waits until it is open and 100 ms more. The worst wait of a page's try, with any number of replicas: 250 ms of a run standing in the queue, 20 s of its hold, what its statements after the body take, and 64 ms to the next look.
   - Only its last try asks for the whole database (`overlay::take_turn`), for 250 ms at most. It waited without a bound before: another tenant's write took 19.9 s beside a run of 10 s.
-  - Erasing a tenant takes it alone too. Writes that do not go through `Executor::attempt` (undo, prune, import) and replicas from before the gate do not take it.
+  - Erasing a tenant takes it alone too, first before anything is destroyed, for `ORDO_ERASE_WAIT_SECS` at most. So a refusal leaves the tenant whole. If it stops after the keys are gone, the owner sends the same deletion again, and the door lets that 1 call through. Writes that do not go through `Executor::attempt` (undo, prune, import) and replicas from before the gate do not take it.
+- **Rounds** (owner, 2026-12-27). A run that lost its last try, or was over its hold, is put back uncounted, and `rounds` on its row goes up by 1 in the same statement. At `ORDO_TRIGGERS_MAX_ROUNDS` it is dead-lettered, by the path a failed run takes. On the row and not in memory, so a restart or another replica goes on counting.
 - **A claim that the database refuses** shows as `ordo_trigger_claims_failing` and as `claims_failing` in the health answer. It quarantines the runner only when waiting cannot mend it: a table, a column or a permission is missing.
 - **Left:** a step of a schema change (`"$renames"` in `EXCLUSIVE` mode) waits for the writes in flight, and every tenant's new writes wait behind it. Beside a slow run that is as long as the run.
 - **Left:** a long write transaction fills Postgres's table of predicate locks, and then writes in every tenant are refused (`howto-routines.md`).
@@ -241,6 +243,7 @@ All in `ordo_pool::platform_ddl`, appended to `TRIGGERS_DDL`, run at boot by `en
 ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "claimed_by" text;
 ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "claim_attempt" int;
 ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "spared" int NOT NULL DEFAULT 0;
+ALTER TABLE "$triggerruns" ADD COLUMN IF NOT EXISTS "rounds" int NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS "$triggerruns_due" ON "$triggerruns" ("next_attempt", "run_key");
 CREATE INDEX IF NOT EXISTS "$triggerruns_old_claims" ON "$triggerruns" ("space", "run_key")
   WHERE "claimed" AND "claim_attempt" IS DISTINCT FROM "attempts";
@@ -298,6 +301,7 @@ Each gets a row in `docs/settings.md` and an entry in `ordo_host::settings::REGI
 | `ORDO_TRIGGERS_ADOPT_GRACE_SECS` | How long a row claimed the old way is left before it is due. A value set must exceed `ORDO_FN_WALL_CEILING_SECS` plus 60, or the boot is refused naming both | 1800, or that ceiling plus 61 if more | 60 | 90000 | 1 |
 | `ORDO_TRIGGERS_CLAIM_ROWS` | Rows 1 claim statement takes. Replaces `RUN_BATCH = 16` (`workers.rs:23`). Not a limit on running work | 256 | 1 | 4096 | 2 |
 | `ORDO_TRIGGERS_MAX_ATTEMPTS` | Counted attempts before a dead letter. Replaces `MAX_ATTEMPTS = 5` (`triggers.rs:502`) | 5 | 1 | 20 | 2 |
+| `ORDO_TRIGGERS_MAX_ROUNDS` | Rounds lost to other writes of the tenant before a dead letter (5.10) | 20 | 1 | 1000 | 2 |
 | `ORDO_TRIGGERS_BACKOFF_MAX_SECS` | Longest wait between attempts. Replaces the 6 in `1 << min(attempts, 6)` (`triggers.rs:505-507`) | 64 | 1 | 86400 | 2 |
 | `ORDO_TRIGGERS_BUSY_WAIT_SECS` | Wait before a busy run is due again, jittered from half to one and a half. Also how long a busy tenant is skipped and claiming pauses | 1 | 1 | 300 | 2 |
 | `ORDO_TRIGGERS_TURN_WAIT_SECS` | How long a run waits for its tenant's turn to write before it is put back, uncounted (5.10) | 10 | 1 | 300 | 2 |

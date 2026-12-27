@@ -623,13 +623,14 @@ impl Supervisor {
             if waits > 0 {
                 v["waits_on_newer_entry"] = serde_json::json!(waits);
             }
-            let failing = crate::worker::gauge_of(
-                &self.ctx.metrics,
-                crate::worker::TRIGGER_CLAIMS_FAILING,
-                r.status.name,
-            );
-            if failing > 0 {
-                v["claims_failing"] = serde_json::json!(failing);
+            for (field, gauge) in [
+                ("claims_failing", crate::worker::TRIGGER_CLAIMS_FAILING),
+                ("runs_losing", crate::worker::TRIGGER_RUNS_LOSING),
+            ] {
+                let n = crate::worker::gauge_of(&self.ctx.metrics, gauge, r.status.name);
+                if n > 0 {
+                    v[field] = serde_json::json!(n);
+                }
             }
             o.insert(r.status.name.to_string(), v);
         }

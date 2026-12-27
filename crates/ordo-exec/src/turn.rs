@@ -140,6 +140,11 @@ const STAND: Duration = Duration::from_millis(250);
 const LOOK_AGAIN_MS: u64 = 8;
 const LOOK_AGAIN_MAX_MS: u64 = 64;
 
+/// How long a run leaves an open gate to the others before it asks for it.
+/// Over [`LOOK_AGAIN_MAX_MS`], so every write that waited has looked again,
+/// with time left for the look itself.
+const LET_IN: Duration = Duration::from_millis(LOOK_AGAIN_MAX_MS + 36);
+
 /// How long a write waits at a gate when statements have no bound.
 const UNBOUNDED: Duration = Duration::from_secs(30);
 
@@ -176,12 +181,28 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 /// would stay with the connection and the tenant could write no more
 /// (`implementation.md`).
 ///
+/// **Between 2 that nobody waits for, the others get in.** Each replica has a
+/// run that wants the gate for itself. One that found it shut waits until it
+/// is open and then for [`LET_IN`], before it asks again. So a page waits for
+/// 1 of them, however many replicas there are.
+///
 /// A replica of a version before the gate does not take it. Beside one, a
 /// run's last try can lose as any other.
 pub(crate) async fn open(
     pool: &Pool,
     alone: Alone,
     space: Option<&ordo_commandlog::SpaceId>,
+) -> Result<Opened, PoolError> {
+    let bound = pool.statement_timeout().unwrap_or(UNBOUNDED);
+    open_within(pool, alone, space, bound).await
+}
+
+/// [`open`], waiting at the gate for at most `bound`.
+pub(crate) async fn open_within(
+    pool: &Pool,
+    alone: Alone,
+    space: Option<&ordo_commandlog::SpaceId>,
+    bound: Duration,
 ) -> Result<Opened, PoolError> {
     let soon = pool.limits().write_alone_wait;
     if alone == Alone::InDatabaseSoon {
@@ -195,20 +216,15 @@ pub(crate) async fn open(
         return Ok(Opened::beside(begin(pool).await?, Ok(())));
     };
     let key = format!("{GATE_LOCK_NS}, {}", space_lock_key(space));
-    let bound = pool.statement_timeout().unwrap_or(UNBOUNDED);
     let wait = match alone {
         Alone::InTenant => Some(bound),
         Alone::InTenantSoon => Some(soon),
         Alone::No | Alone::InDatabaseSoon => None,
     };
-    if alone == Alone::InTenant {
-        // The runs of a line follow each other at once. Every write that
-        // waited while the last one was alone looks again within this pause,
-        // and goes first.
-        tokio::time::sleep(Duration::from_millis(LOOK_AGAIN_MAX_MS)).await;
-    }
     if let Some(wait) = wait {
-        if let Some(opened) = alone_within(pool, space, &key, wait).await? {
+        if let Some(opened) =
+            alone_within(pool, space, &key, wait, alone == Alone::InTenant).await?
+        {
             return Ok(opened);
         }
         if alone == Alone::InTenant {
@@ -225,8 +241,8 @@ pub(crate) async fn open(
     let give_up = Instant::now() + bound;
     let mut longest = LOOK_AGAIN_MS;
     loop {
-        if let Some((tx, _, read)) = look(pool, &share).await? {
-            return Ok(Opened::beside(tx, read));
+        if let Look::Through(tx, read) = look(pool, &share, "false").await? {
+            return Ok(Opened::beside(*tx, read));
         }
         if Instant::now() >= give_up {
             return Err(PoolError::LockTimeout(
@@ -245,12 +261,15 @@ pub(crate) async fn open(
 }
 
 /// [`open`], for one that wants the gate for itself. `None` when it did not
-/// get it within `wait`.
+/// get it within `wait`. One that `lets_in` leaves it to the others for a
+/// while after it was shut, and before it asks at all: the run before it on
+/// this replica has just had it.
 async fn alone_within(
     pool: &Pool,
     space: &ordo_commandlog::SpaceId,
     key: &str,
     wait: Duration,
+    lets_in: bool,
 ) -> Result<Option<Opened>, PoolError> {
     let give_up = Instant::now() + wait;
     let left = || give_up.saturating_duration_since(Instant::now());
@@ -258,22 +277,41 @@ async fn alone_within(
         return Ok(None);
     };
     let take = format!("pg_try_advisory_xact_lock({key})");
+    let share = format!("pg_try_advisory_xact_lock_shared({key})");
+    let mut was_shut = lets_in;
     loop {
-        if let Some((tx, backend, read)) = look(pool, &take).await? {
-            return Ok(Some(Opened {
-                tx,
-                read,
-                alone: Some(Held {
-                    backend,
-                    key: key.to_string(),
-                    _place: place,
-                }),
-            }));
+        if was_shut {
+            match look(pool, &share, "false").await? {
+                // Open. An error is met again below, and handled by the caller.
+                Look::Through(tx, read) => {
+                    if read.is_ok() {
+                        tx.rollback().await?;
+                    }
+                    tokio::time::sleep(left().min(LET_IN)).await;
+                }
+                _ if left().is_zero() => return Ok(None),
+                _ => {
+                    let pause = Duration::from_millis(LOOK_AGAIN_MAX_MS);
+                    tokio::time::sleep(left().min(pause)).await;
+                    continue;
+                }
+            }
+        }
+        match look(pool, &take, &share).await? {
+            Look::Through(tx, read) => {
+                return Ok(Some(Opened {
+                    tx: *tx,
+                    read,
+                    alone: Some(Held { _place: place }),
+                }))
+            }
+            Look::Shut => was_shut = lets_in,
+            Look::Open => was_shut = false,
         }
         if left().is_zero() {
             return Ok(None);
         }
-        if !queue(pool, key, left().min(STAND)).await? {
+        if !was_shut && !queue(pool, key, left().min(STAND)).await? {
             // Something slow is in flight. The others go on meanwhile.
             tokio::time::sleep(left().min(STAND)).await;
         }
@@ -300,61 +338,44 @@ impl Opened {
     }
 }
 
-/// A tenant's gate, had alone, and this process's place in front of it.
+/// A tenant's gate, had alone: this process's place in front of it.
 pub(crate) struct Held {
-    /// The server process of the transaction that has it.
-    backend: String,
-    key: String,
     _place: WriteTurn,
-}
-
-impl Held {
-    /// End the statement the transaction is in. Without this a write that is
-    /// over its time holds up its tenant until that statement ends, up to the
-    /// statement timeout. The gate is looked at in the same statement, and
-    /// nobody else of this process can have it before `self` is dropped, so
-    /// this cannot reach another write on the same connection.
-    pub(crate) async fn end_statement(&self, pool: &Pool) -> Result<(), PoolError> {
-        let (ns, key) = self.key.split_once(", ").unwrap_or_default();
-        pool.rows(&format!(
-            "SELECT pg_cancel_backend(pid) FROM pg_locks \
-             WHERE locktype = 'advisory' AND granted AND mode = 'ExclusiveLock' \
-             AND objsubid = 2 AND classid::bigint = {ns} \
-             AND objid::bigint = ({key}::bigint & 4294967295) AND pid = {}",
-            self.backend
-        ))
-        .await
-        .map(drop)
-    }
 }
 
 async fn begin(pool: &Pool) -> Result<TxConn, PoolError> {
     pool.begin_for(crate::OpClass::MultiStatementGroup).await
 }
 
-/// Begin, and see whether the gate is free: the transaction, its server
-/// process, and what the statement said. `None` when it is not free, with
-/// nothing held.
-async fn look(
-    pool: &Pool,
-    take: &str,
-) -> Result<Option<(TxConn, String, Result<(), PoolError>)>, PoolError> {
+/// What a look at the gate found.
+enum Look {
+    /// It is through: the transaction, and what its first statement said.
+    Through(Box<TxConn>, Result<(), PoolError>),
+    /// Others are through and more can follow, and it cannot have it alone.
+    Open,
+    /// Someone has it alone, or stands in its queue.
+    Shut,
+}
+
+/// Begin, and `take` the gate if that can be done now. If not, `open` says
+/// whether others could share it, and nothing is held.
+async fn look(pool: &Pool, take: &str, open: &str) -> Result<Look, PoolError> {
     let tx = begin(pool).await?;
     let took = tx
         .rows(&format!(
-            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; SELECT {take}, pg_backend_pid()"
+            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; SELECT {take}, {open}"
         ))
         .await;
-    let cell = |rows: &[Vec<Option<String>>], n: usize| {
-        rows.first().and_then(|r| r.get(n)).cloned().flatten()
+    let is = |rows: &[Vec<Option<String>>], n: usize| {
+        rows.first().and_then(|r| r.get(n)?.as_deref()) == Some("t")
     };
     match took {
-        Ok(rows) if cell(&rows, 0).as_deref() == Some("t") => {
-            let backend = cell(&rows, 1).unwrap_or_default();
-            Ok(Some((tx, backend, Ok(()))))
+        Ok(rows) if is(&rows, 0) => Ok(Look::Through(Box::new(tx), Ok(()))),
+        Ok(rows) => {
+            tx.rollback().await?;
+            Ok(if is(&rows, 1) { Look::Open } else { Look::Shut })
         }
-        Ok(_) => tx.rollback().await.map(|()| None),
-        Err(e) => Ok(Some((tx, String::new(), Err(e)))),
+        Err(e) => Ok(Look::Through(Box::new(tx), Err(e))),
     }
 }
 

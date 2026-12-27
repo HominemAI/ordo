@@ -30,6 +30,13 @@ pub const TRIGGER_LOST_CLAIMS: &str = "ordo_trigger_lost_claims_total";
 /// `ordo_trigger_spared_total{listener}`: runs put back because the
 /// deployment was busy, with no attempt counted.
 pub const TRIGGER_SPARED: &str = "ordo_trigger_spared_total";
+/// `ordo_trigger_rounds_lost_total{listener}`: runs put back, or given up on,
+/// because they lost every try to other writes of their tenant or were over
+/// `ORDO_WRITE_ALONE_MAX_SECS`. Not in `ordo_trigger_spared_total`.
+pub const TRIGGER_ROUNDS_LOST: &str = "ordo_trigger_rounds_lost_total";
+/// `ordo_trigger_runs_losing{worker}`: how many queued runs of the deployment
+/// have lost such a round.
+pub const TRIGGER_RUNS_LOSING: &str = "ordo_trigger_runs_losing";
 /// `ordo_trigger_claims_failing{worker}`: how many claims of due runs failed
 /// in a row. 0 once one works.
 pub const TRIGGER_CLAIMS_FAILING: &str = "ordo_trigger_claims_failing";

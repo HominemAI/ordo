@@ -429,6 +429,9 @@ pub struct PoolLimits {
     /// [`WRITE_ALONE_MAX_ENV`]: how long the body of a run's write may hold
     /// up its tenant's other writes.
     pub write_alone_max: Duration,
+    /// [`ERASE_WAIT_ENV`]: how long the erasure of a tenant tries to delete
+    /// its rows while other writes are in the way.
+    pub erase_wait: Duration,
     /// Where the pool reads the time when it asks whether a connection has
     /// sat idle for [`PoolLimits::idle_timeout`]. The system's monotonic
     /// clock unless a test stands it still ([`PoolClock::manual`]).
@@ -507,6 +510,8 @@ pub const WRITE_RETRY_MAX_ENV: &str = "ORDO_WRITE_RETRY_MAX_MS";
 pub const WRITE_ALONE_WAIT_ENV: &str = "ORDO_WRITE_ALONE_WAIT_MS";
 /// How long a run's write may hold up its tenant's others, in seconds.
 pub const WRITE_ALONE_MAX_ENV: &str = "ORDO_WRITE_ALONE_MAX_SECS";
+/// How long an erasure waits for the tenant's other writes, in seconds.
+pub const ERASE_WAIT_ENV: &str = "ORDO_ERASE_WAIT_SECS";
 
 /// The longest `matches` pattern a statement runs, in characters. A longer
 /// one, and one holding a backreference, is refused before the regex engine
@@ -550,6 +555,7 @@ impl Default for PoolLimits {
             write_retry_max: PoolLimits::DEFAULT_WRITE_RETRY_MAX,
             write_alone_wait: PoolLimits::DEFAULT_WRITE_ALONE_WAIT,
             write_alone_max: PoolLimits::DEFAULT_WRITE_ALONE_MAX,
+            erase_wait: PoolLimits::DEFAULT_ERASE_WAIT,
             clock: PoolClock::SYSTEM,
         }
     }
@@ -584,6 +590,11 @@ impl PoolLimits {
     pub const DEFAULT_WRITE_ALONE_MAX: Duration = Duration::from_secs(20);
     /// The range of [`WRITE_ALONE_MAX_ENV`].
     pub const WRITE_ALONE_MAX_SECS: std::ops::RangeInclusive<u64> = 1..=3_600;
+    /// Over the 20 s a run may be in front of it by default, and about as
+    /// long as a person waits for an answer.
+    pub const DEFAULT_ERASE_WAIT: Duration = Duration::from_secs(30);
+    /// The range of [`ERASE_WAIT_ENV`].
+    pub const ERASE_WAIT_SECS: std::ops::RangeInclusive<u64> = 1..=3_600;
     /// The idle period when nothing sets it: thirty seconds. Long enough
     /// that a burst of requests reuses the connections it just opened, short
     /// enough that a tenant who stopped using the app stops costing the
@@ -638,6 +649,8 @@ impl PoolLimits {
                 .map_or(PoolLimits::DEFAULT_WRITE_ALONE_WAIT, Duration::from_millis),
             write_alone_max: whole(WRITE_ALONE_MAX_ENV, PoolLimits::WRITE_ALONE_MAX_SECS)
                 .map_or(PoolLimits::DEFAULT_WRITE_ALONE_MAX, Duration::from_secs),
+            erase_wait: whole(ERASE_WAIT_ENV, PoolLimits::ERASE_WAIT_SECS)
+                .map_or(PoolLimits::DEFAULT_ERASE_WAIT, Duration::from_secs),
             clock: PoolClock::SYSTEM,
         }
     }
@@ -2102,7 +2115,45 @@ pub struct TxConn {
     _permit: Permit,
 }
 
+/// Ends the statement a transaction is in, from outside it
+/// ([`TxConn::canceller`]).
+pub struct Canceller {
+    token: tokio_postgres::CancelToken,
+}
+
+/// How long a cancel may take to reach the database.
+const CANCEL_WITHIN: Duration = Duration::from_secs(2);
+
+impl Canceller {
+    /// Ask the database to end the statement in flight. It goes over a socket
+    /// of its own, so a full pool does not stop it. The answer says only that
+    /// it was sent: it can arrive when no statement is in flight, and then
+    /// ends none, or the next one. So send it again until the statement has
+    /// ended, and do not give the connection back to the pool afterwards.
+    pub async fn cancel(&self) -> Result<(), PoolError> {
+        match tokio::time::timeout(CANCEL_WITHIN, self.token.cancel_query(NoTls)).await {
+            Ok(sent) => sent.map_err(driver_error),
+            Err(_) => Err(PoolError::db(format!(
+                "a cancel did not reach the database within {} s",
+                CANCEL_WITHIN.as_secs()
+            ))),
+        }
+    }
+}
+
 impl TxConn {
+    /// What ends a statement of this transaction while something else waits
+    /// for it.
+    pub fn canceller(&self) -> Canceller {
+        Canceller {
+            token: self
+                .client
+                .as_ref()
+                .expect("live until consumed")
+                .cancel_token(),
+        }
+    }
+
     /// The handle this transaction was begun on: its observer, its space.
     pub fn pool(&self) -> &Pool {
         &self.pool

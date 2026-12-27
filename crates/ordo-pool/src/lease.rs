@@ -75,8 +75,8 @@ pub struct KeyColumn {
 
 /// A queue table, described. Its names are the platform's own constants.
 ///
-/// The table has the integers `attempts`, `spared` and `lost` and a text
-/// `claimed_by` beside what is named here.
+/// The table has the integers `attempts`, `spared`, `lost` and `rounds` and a
+/// text `claimed_by` beside what is named here.
 #[derive(Debug, Clone, Copy)]
 pub struct Queue {
     pub table: &'static str,
@@ -128,6 +128,8 @@ pub struct Claim {
     /// How often work on this row began before this claim and was never
     /// settled.
     pub lost: i32,
+    /// How often work on this row ended in [`Settle::Round`].
+    pub rounds: i32,
 }
 
 impl Claim {
@@ -152,6 +154,9 @@ pub enum Settle {
     Retry { wait_secs: u64 },
     /// Due again this many seconds from now, and the attempt does not count.
     Spare { wait_secs: u64 },
+    /// As `Spare`, and it is one more round in which the work did all it could
+    /// and did not finish ([`Claim::rounds`]).
+    Round { wait_secs: u64 },
     /// The row goes, and `insert` runs over it in the same statement. It
     /// reads the row from `"gone"`: `INSERT INTO ... SELECT ... FROM "gone"`.
     Take { insert: String },
@@ -299,7 +304,7 @@ impl Queue {
                \"spared\" = r.\"spared\" + 1, \"claimed_by\" = {by}{mark}, \
                {due} = (SELECT \"now\" FROM \"t\") + {lease_secs} + 1 \
              FROM \"next\" WHERE {on} \
-             RETURNING {answer}, r.\"attempts\", r.\"spared\", r.\"lost\"{payload}",
+             RETURNING {answer}, r.\"attempts\", r.\"spared\", r.\"lost\", r.\"rounds\"{payload}",
             keys = self.key_list(""),
             table = self.table,
             order = order.join(", "),
@@ -331,8 +336,9 @@ pub async fn claim(
                 attempts: count(&r, k)?,
                 spared: count(&r, k + 1)?,
                 lost: count(&r, k + 2)?,
+                rounds: count(&r, k + 3)?,
             };
-            Some((claim, r[k + 3..].to_vec()))
+            Some((claim, r[k + 4..].to_vec()))
         })
         .collect())
 }
@@ -416,7 +422,15 @@ pub async fn retry(
     claim: &Claim,
     wait_secs: u64,
 ) -> Result<Settled, PoolError> {
-    put_back(pool, q, by, claim, claim.spared - 1, wait_secs).await
+    put_back(
+        pool,
+        q,
+        by,
+        claim,
+        (claim.spared - 1, claim.rounds),
+        wait_secs,
+    )
+    .await
 }
 
 /// Give the row back, due `wait_secs` from now. The attempt does not count.
@@ -427,7 +441,19 @@ pub async fn spare(
     claim: &Claim,
     wait_secs: u64,
 ) -> Result<Settled, PoolError> {
-    put_back(pool, q, by, claim, claim.spared, wait_secs).await
+    put_back(pool, q, by, claim, (claim.spared, claim.rounds), wait_secs).await
+}
+
+/// [`spare`], and count a round ([`Settle::Round`]).
+pub async fn round(
+    pool: &Pool,
+    q: &Queue,
+    by: &BootId,
+    claim: &Claim,
+    wait_secs: u64,
+) -> Result<Settled, PoolError> {
+    let counts = (claim.spared, claim.rounds.saturating_add(1));
+    put_back(pool, q, by, claim, counts, wait_secs).await
 }
 
 async fn put_back(
@@ -435,13 +461,13 @@ async fn put_back(
     q: &Queue,
     by: &BootId,
     claim: &Claim,
-    spared: i32,
+    (spared, rounds): (i32, i32),
     wait_secs: u64,
 ) -> Result<Settled, PoolError> {
     let rows = pool
         .rows(&format!(
             "UPDATE \"{}\" SET {}, \"spared\" = {spared}, \"lost\" = {}, \
-               \"{}\" = {DB_NOW} + {wait_secs} \
+               \"rounds\" = {rounds}, \"{}\" = {DB_NOW} + {wait_secs} \
              WHERE {} RETURNING 1",
             q.table,
             q.unclaimed(),
@@ -945,6 +971,7 @@ impl Lease {
                 Settle::Finish => finish(pool, q, by, claim).await,
                 Settle::Retry { wait_secs } => retry(pool, q, by, claim, *wait_secs).await,
                 Settle::Spare { wait_secs } => spare(pool, q, by, claim, *wait_secs).await,
+                Settle::Round { wait_secs } => round(pool, q, by, claim, *wait_secs).await,
                 Settle::Take { insert } => take(pool, q, by, claim, insert).await,
             }
         })

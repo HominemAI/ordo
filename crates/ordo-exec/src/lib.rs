@@ -557,23 +557,73 @@ pub struct BlockingTx {
     /// every peer read a guard makes as the calling space
     /// ([`peer_reads::Fetch::from_space`]). Never from the request.
     calling_space: String,
-    /// Set when the write this runs for was dropped ([`StopOnDrop`]): the
-    /// next statement is refused, so the thread ends and its transaction
-    /// rolls back.
-    dropped: Arc<std::sync::atomic::AtomicBool>,
+    /// Closed when the write this runs for was dropped or is over its time
+    /// ([`Stop`]): the next statement is refused, and a call to a peer is
+    /// left, so the thread ends and its transaction rolls back.
+    stopped: tokio::sync::watch::Receiver<()>,
 }
 
 /// Held by the async side of a write while its body runs on a blocking
 /// thread. Dropping the write (a caller that left, a routine run whose claim
 /// was lost) cannot stop that thread. It could never commit, since the commit
 /// is the async side's, but it would keep its row locks and its connection to
-/// the end of the body. This stops it at its next statement. The statement
-/// it is in still ends by itself, or at the statement timeout.
-struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+/// the end of the body. This stops it at its next statement, and in a call to
+/// a peer at once. The statement it is in still ends by itself, or at the
+/// statement timeout, unless it is cancelled ([`give_way`]).
+type Stop = tokio::sync::watch::Sender<()>;
 
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+/// A write's calls to peers, left when the write is stopped. Around each call
+/// and not around the whole read: that has statements of the write's own
+/// transaction in it, and one that is dropped goes on in the database.
+struct UntilStopped<'a> {
+    fetch: &'a dyn peer_reads::PeerFetch,
+    stopped: &'a tokio::sync::watch::Receiver<()>,
+}
+
+#[async_trait::async_trait]
+impl peer_reads::PeerFetch for UntilStopped<'_> {
+    async fn fetch(
+        &self,
+        pool: &Pool,
+        caller: Option<&str>,
+        chain: &[String],
+        fetch: &peer_reads::Fetch,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, peer_reads::PeerReadFail> {
+        let mut stopped = self.stopped.clone();
+        tokio::select! {
+            biased;
+            // Nothing is ever sent: this ends when the sender is gone.
+            _ = stopped.changed() => Err(peer_reads::PeerReadFail::refused(STOPPED)),
+            got = self.fetch.fetch(pool, caller, chain, fetch) => got,
+        }
+    }
+
+    fn batch_keys(&self) -> usize {
+        self.fetch.batch_keys()
+    }
+}
+
+const STOPPED: &str = "the write was stopped before it ended";
+
+/// How long a cancelled body gets to end before it is cancelled again.
+const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// End a write's body that is over its time, and with it its transaction. The
+/// cancel is sent until the body has ended: one can arrive between 2
+/// statements, or not at all. The connection goes with the body and is not
+/// used again, because a late cancel would end someone else's statement.
+async fn give_way<T>(stop: Stop, cancel: &Canceller, mut body: tokio::task::JoinHandle<T>) {
+    drop(stop);
+    loop {
+        if let Err(e) = cancel.cancel().await {
+            eprintln!(
+                "ordo: a write over its time still holds up its tenant's others: it could not \
+                 be cancelled, trying again: {e}"
+            );
+        }
+        if tokio::time::timeout(CANCEL_AGAIN, &mut body).await.is_ok() {
+            return;
+        }
     }
 }
 
@@ -637,10 +687,14 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         let space = space.clone();
         let tx = &self.tx;
         let conflict = &self.conflict;
+        let fetch = UntilStopped {
+            fetch: &*peers.fetch,
+            stopped: &self.stopped,
+        };
         let served = self.handle.block_on(peer_reads::serve(
             q,
             peer_reads::Peers {
-                fetch: &*peers.fetch,
+                fetch: &fetch,
                 chain: &peers.chain,
                 spaces: &peers.spaces,
                 routine: peers.routine,
@@ -678,8 +732,8 @@ impl BlockingTx {
         &self,
         sql: &str,
     ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
-        if self.dropped.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err("the write was dropped before it ended".to_string().into());
+        if self.stopped.has_changed().is_err() {
+            return Err(STOPPED.to_string().into());
         }
         self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
             if e.is_retryable() {
@@ -1201,8 +1255,8 @@ impl Executor {
             .with_mirrors(&mirrors)
             .with_splits(&splits)
             .with_picks(&picks);
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = StopOnDrop(dropped.clone());
+        let (stop, stopped): (Stop, _) = tokio::sync::watch::channel(());
+        let cancel = tx.canceller();
         let mut body = tokio::task::spawn_blocking(move || {
             let db = BlockingTx {
                 tx,
@@ -1212,7 +1266,7 @@ impl Executor {
                 row_capture: std::sync::Mutex::new(capture),
                 peers: peers.map(|p| (p, peer_pool)),
                 calling_space,
-                dropped,
+                stopped,
             };
             let out = work(&db, &mut scratch);
             let capture = db.row_capture.into_inner().expect("seal capture");
@@ -1223,15 +1277,10 @@ impl Executor {
         // try beside the others may take longer.
         let most = self.pool.limits().write_alone_max;
         let ended = match (&gate, alone) {
-            (Some(held), Alone::InTenant) => match tokio::time::timeout(most, &mut body).await {
+            (Some(_), Alone::InTenant) => match tokio::time::timeout(most, &mut body).await {
                 Ok(ended) => ended,
                 Err(_) => {
-                    drop(stop);
-                    // Without the cancel the statement ends by itself, later.
-                    let _ = held.end_statement(&self.pool).await;
-                    if let Ok((_, tx, ..)) = body.await {
-                        let _ = tx.rollback().await;
-                    }
+                    give_way(stop, &cancel, body).await;
                     return Err(ExecFail::Pool(PoolError::Serialization(
                         format!(
                             "it held up its tenant's other writes for {} s, the most \

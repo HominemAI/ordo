@@ -1177,7 +1177,8 @@ fn erase_refusal(e: EraseRefusal) -> ExecError {
         // about it, and an operator must be able to tell a custody fault
         // from an unknown panic.
         EraseRefusal::Custody(_) => ExecError::new(ErrorCode::SealedOpenFailed, message),
-        EraseRefusal::Store(e) => ExecError::of_fault(e.class(), ErrorCode::Internal, message),
+        // Told as every write is: one to send again says so.
+        EraseRefusal::Store(e) => ordo_exec::pool_refusal(&e),
         _ => ExecError::internal(message),
     }
 }

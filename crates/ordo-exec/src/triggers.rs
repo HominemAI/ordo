@@ -573,18 +573,28 @@ pub fn backoff_secs(attempts: i32, max: u64) -> u64 {
 }
 
 /// How often a failed run is tried, and how long it waits in between
-/// (`ORDO_TRIGGERS_MAX_ATTEMPTS`, `ORDO_TRIGGERS_BACKOFF_MAX_SECS`).
+/// (`ORDO_TRIGGERS_MAX_ATTEMPTS`, `ORDO_TRIGGERS_BACKOFF_MAX_SECS`), and how
+/// many rounds one gets that loses every try to other writes
+/// ([`MAX_ROUNDS_ENV`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retries {
     pub max_attempts: i32,
     pub backoff_max_secs: u64,
+    pub max_rounds: i32,
 }
+
+/// How many rounds a run may lose before it is dead-lettered.
+pub const MAX_ROUNDS_ENV: &str = "ORDO_TRIGGERS_MAX_ROUNDS";
+/// 20 rounds are about a quarter of an hour of waits with the default
+/// backoff, and the rounds themselves: longer than a burst of writes.
+pub const MAX_ROUNDS: i32 = 20;
 
 impl Default for Retries {
     fn default() -> Retries {
         Retries {
             max_attempts: MAX_ATTEMPTS,
             backoff_max_secs: BACKOFF_MAX_SECS,
+            max_rounds: MAX_ROUNDS,
         }
     }
 }
@@ -696,6 +706,40 @@ pub fn settle_failed(claim: &Claim, reason: &str, retries: &Retries) -> Settle {
     dead_letter(attempt, reason)
 }
 
+/// How a run settles that lost every try of its write to other writes, or was
+/// over its hold on the tenant: another round after a wait that is twice as
+/// long each time, with no attempt counted, or the dead letters when
+/// [`Retries::max_rounds`] are spent (owner, 2026-12-27). The count is on the
+/// row, so every replica adds to the same one.
+pub fn settle_round(claim: &Claim, why: &str, retries: &Retries) -> Settle {
+    let round = claim.rounds.saturating_add(1);
+    if round < retries.max_rounds {
+        return Settle::Round {
+            wait_secs: backoff_secs(claim.rounds, retries.backoff_max_secs),
+        };
+    }
+    let reason = format!(
+        "it could not finish beside the other writes of its tenant in {round} round(s), the most \
+         {MAX_ROUNDS_ENV} allows. It finishes if its writes take less time, or with more of {}, \
+         {} or {MAX_ROUNDS_ENV}. The last round: {why}",
+        crate::WRITE_ALONE_MAX_ENV,
+        crate::WRITE_RETRIES_ENV,
+    );
+    dead_letter(claim.attempt(), &reason)
+}
+
+/// How many queued runs have lost a round, in every tenant whose runs are
+/// queued in `pool`.
+pub async fn runs_losing(pool: &Pool) -> Result<u64, PoolError> {
+    let rows = pool
+        .rows("SELECT count(*) FROM \"$triggerruns\" WHERE \"rounds\" > 0")
+        .await?;
+    let n = rows
+        .first()
+        .and_then(|r| r.first()?.as_deref()?.parse().ok());
+    Ok(n.unwrap_or(0))
+}
+
 /// Move the run to the dead letters, saying how many attempts it had.
 pub fn dead_letter(attempts: i32, reason: &str) -> Settle {
     Settle::Take {
@@ -729,8 +773,9 @@ pub enum RunStanding {
         entry: crate::commandlog::EntryPlace,
         reverted: Option<crate::commandlog::EntryPlace>,
     },
-    /// It is waiting, or a replica has it. `attempts` have begun.
-    Queued { attempts: i32 },
+    /// It is waiting, or a replica has it. `attempts` have begun, and it lost
+    /// `rounds` to other writes ([`settle_round`]).
+    Queued { attempts: i32, rounds: i32 },
     /// It gave up, and wrote nothing.
     DeadLettered(DeadLetter),
     /// Neither the log nor the queue holds it. It changed nothing, was
@@ -814,13 +859,17 @@ async fn queued_or_dead(
     );
     let queued = runs_pool
         .rows(&format!(
-            "SELECT \"attempts\" FROM \"$triggerruns\" WHERE {key}"
+            // As JSON, because a table an older version made has fewer columns.
+            "SELECT \"attempts\" - coalesce((to_jsonb(r)->>'spared')::int, 0), \
+             coalesce((to_jsonb(r)->>'rounds')::int, 0) \
+             FROM \"$triggerruns\" AS r WHERE {key}"
         ))
         .await?;
     if let Some(row) = queued.first() {
-        let attempts = row.first().and_then(|c| c.as_deref());
+        let count = |n: usize| row.get(n)?.as_deref()?.parse().ok();
         return Ok(Some(RunStanding::Queued {
-            attempts: attempts.and_then(|a| a.parse().ok()).unwrap_or(0),
+            attempts: count(0).unwrap_or(0),
+            rounds: count(1).unwrap_or(0),
         }));
     }
     let dead = dead_letters_where(runs_pool, space, &key).await?;

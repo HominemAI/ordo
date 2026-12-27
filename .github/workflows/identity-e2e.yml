@@ -165,11 +165,6 @@ jobs:
         if: env.REACHED == 'true'
         run: bash scripts/ci-pg-fast-commits.sh
 
-      - name: Probe Firefox's software passkey (temporary)
-        if: env.REACHED == 'true'
-        working-directory: crates/ordo-identity-service/e2e
-        run: npm ci && npx playwright install --with-deps firefox && timeout 300 node probe.mjs; exit 1
-
       - name: Build ordo-identity-service
         if: env.REACHED == 'true'
         run: cargo build -p ordo-identity-service

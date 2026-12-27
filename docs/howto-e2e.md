@@ -593,6 +593,21 @@ assets and reminders, editorial approval, and invitations. Test credentials
 are kept only under the ignored stack directory. The bootstrap origin is
 separate so Playwright cannot mistake early startup for a ready test stack.
 
+### Routine runs on 2 replicas
+
+`e2e/tests/api/routine-runs.spec.ts` guards change-triggered routine runs.
+Its fixture is `stampPageEdits` in `site.ordo`, which adds 1 to a page edit
+each time it runs for it: 1 is right, 2 is a change run twice, 0 a change
+lost. Each test boots its own stack with its own trigger timings, and makes a
+tenant, because routines do not run in `system`.
+
+- Alone, with no browser: `npx playwright test -c playwright.runs.config.ts`.
+  `E2E_NO_BROWSER=1` is how the stack skips the passkey owner.
+- The whole suite runs the same file in its `api` project.
+- A push to `bleeding` that reaches the marketing suite runs it in its own job,
+  `marketing-site routine runs e2e`.
+- Repeat it on CI: `gh workflow run examples-e2e.yml --ref <branch> -f runs_repeat=5`.
+
 ### Marketing lifecycle profile
 
 The marketing suite also runs the real console against its real host, with a

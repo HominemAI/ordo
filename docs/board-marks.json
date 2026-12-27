@@ -2996,8 +2996,8 @@
   "at": "2026-10-04T03:37:00+00:00"
  },
  "tenant-schema-updates:2": {
-  "mark": "done",
-  "at": "2026-10-04T03:37:00+00:00"
+  "mark": "questions",
+  "at": "2026-12-27T07:37:01+00:00"
  },
  "tenant-setup-without-waiting-3-choices:1": {
   "mark": "done",

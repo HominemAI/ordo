@@ -16,8 +16,7 @@
 //! own reader.
 
 use crate::chain::{
-    decode_group, encode_group, hash_bytes, read_header, ChainHash, DecodeError, TamperAt,
-    TamperKind,
+    decode, encode_group, hash_bytes, read_header, ChainHash, DecodeError, TamperAt, TamperKind,
 };
 use crate::command::{Actor, CommandGroup, CorrelationId, SpaceId, UnknownActor};
 
@@ -165,16 +164,19 @@ fn group_name(correlation: &CorrelationId) -> String {
 
 /// Read a stored group, keeping one this Ordo cannot decode.
 ///
-/// Every layout starts with the correlation id and the actor. Bytes that do
-/// not even hold those are not a group of any version (a security-stream
-/// body moved into this table is one case), and stay an error.
+/// Kept, as a form a newer Ordo wrote: a group that read well up to a tag no
+/// version up to this one has, in a place where tags are added (a value, a
+/// command kind, a restore source, a backfill kind, a trailer). Everything
+/// else that fails stays an error, because a known tag never changes its
+/// shape. An actor form with a tag of its own does not fail at all.
 ///
 /// Reading does not check integrity. Bytes that fail to decode are "newer"
 /// only once [`verify_stored_from`] has hashed them.
 pub fn read_group(bytes: &[u8]) -> Result<StoredGroup, DecodeError> {
-    let cause = match decode_group(bytes) {
+    let cause = match decode(bytes) {
         Ok(g) => return Ok(StoredGroup::Known(Box::new(g))),
-        Err(e) => e,
+        Err(refused) if refused.newer => refused.error,
+        Err(refused) => return Err(refused.error),
     };
     let (correlation, actor) = read_header(bytes)?;
     Ok(StoredGroup::Opaque(OpaqueGroup {

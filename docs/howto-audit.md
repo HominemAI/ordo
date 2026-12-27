@@ -193,6 +193,7 @@ UNREAD    3 entries from a newer Ordo, the first at index 104 (the actor `gadget
 | 4 | Every hash holds, and some entries are from a newer Ordo and were not read |
 
 - 3 wins over 4. A run that finds both exits 3.
+- With a key, the run starts from the newest checkpoint and still counts the unread entries before it. A signature says an entry was there, not that this Ordo read it.
 - 4 covers the command log, the security stream, `--deployment`, `--identity` and `--objects`.
 - Someone who can rewrite the database can make an entry look newer and recompute the hashes after it. A signed checkpoint past that entry catches it. Entries after the last checkpoint have no such proof.
 
@@ -202,10 +203,15 @@ What the rest of Ordo does with such an entry:
 |---|---|
 | Undo | Refused for that group |
 | Prune | Stops at an entry it cannot decode, and keeps it and all after it |
+| Stored files | Collected up to the time of the last entry before it. With none stored before it, not collected |
 | Triggered routines | Deliver up to the entry, then wait there. They go on after the upgrade |
 | Export | Writes the entry with its stored bytes as `body` |
 | Checkpoint, proof | Go on. They cover the bytes, not the meaning |
 | Security events list | Shows a row of kind `unread` |
+
+A wait shows in 2 places: `waits_on_newer_entry` on `triggers.drain` and
+`commandlog.prune` in `/health/deep`, and the gauge
+`ordo_newer_entry_waits{worker}`. It is not counted as a failure.
 
 ### What a run without the security key does *not* tell you
 

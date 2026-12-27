@@ -140,7 +140,7 @@ use ordo_commandlog::{
 };
 
 use crate::cadence::LogPolicy;
-use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, APPEND_LOCK_NS};
+use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, PgStore, APPEND_LOCK_NS};
 use crate::sealed;
 use crate::undo::{self, Agreement, Anchor, Db, VerifyFailure};
 use crate::{sql_lit, OpClass, Pool, PoolError, TxConn};
@@ -690,43 +690,45 @@ async fn horizon_position_in(
 ///
 /// `None` when the position is past the head — nothing is retained above
 /// the horizon, so the horizon itself is the answer.
+///
+/// An entry a newer Ordo wrote has a time this one cannot read, so the entry
+/// before it answers. That time is no later on a log in time order, so the
+/// sweep collects less and never more. A floor is never past the first such
+/// entry, so one step back is enough. With nothing stored before it there is
+/// no time to go by, and this is refused.
 pub async fn group_time_at(
     pool: &Pool,
     space: &SpaceId,
     idx: u64,
 ) -> Result<Option<u64>, PoolError> {
-    let rows = pool
-        .rows(&format!(
-            "SELECT \"body\" FROM \"$commandlog\" WHERE \"space\" = {} AND \"idx\" = {idx}",
-            sql_lit(&space.0)
-        ))
-        .await?;
-    let Some(body) = rows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|c| c.as_ref())
-        .and_then(|c| bytea_of(Some(c)))
-    else {
-        return Ok(None);
-    };
-    // A body that will not decode is not skipped past, for
-    // `horizon_position_in`'s reason: it is exactly what `verify` exists
-    // to name, and a sweep computing a cutoff over an entry nobody can
-    // read would be deciding to delete bytes on the strength of a
-    // corrupted record. One a newer Ordo wrote is refused the same way,
-    // with its own error: the sweep deletes nothing until it can be read.
-    let StoredGroup::Known(group) = read_group(&body)
-        .map_err(|_| PoolError::db(format!("chain entry {idx} will not decode")))
-        .and_then(|stored| match stored {
-            StoredGroup::Opaque(o) => Err(PoolError::NewerForm(o.newer_form())),
-            known => Ok(known),
-        })?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(
-        group.commands.iter().map(|c| c.at.0).max().unwrap_or(0),
-    ))
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let mut unread = None;
+    for (at, row) in store
+        .try_rows(space, idx.saturating_sub(1), 2)
+        .await?
+        .iter()
+        .rev()
+    {
+        if *at > idx || (unread.is_none() && *at < idx) {
+            continue;
+        }
+        // A body that will not decode is not skipped past, for
+        // `horizon_position_in`'s reason: it is exactly what `verify`
+        // exists to name, and a sweep computing a cutoff over an entry
+        // nobody can read would be deciding to delete bytes on the strength
+        // of a corrupted record.
+        match read_group(&row.body)
+            .map_err(|_| PoolError::db(format!("chain entry {at} will not decode")))?
+        {
+            StoredGroup::Known(group) => {
+                return Ok(Some(
+                    group.commands.iter().map(|c| c.at.0).max().unwrap_or(0),
+                ))
+            }
+            StoredGroup::Opaque(o) => unread = Some(o.newer_form()),
+        }
+    }
+    unread.map_or(Ok(None), |newer| Err(PoolError::NewerForm(newer)))
 }
 
 /// The lowest restore marker a cut at `cut` would delete while an orphaned

@@ -119,7 +119,9 @@ impl Finding {
 
 /// The word a part with no failure leads with, its finding, and the lines
 /// that say what was not read. `VERIFIED` only when every entry was.
-fn read_or_not(unread: &Unread) -> (&'static str, Finding, String) {
+///
+/// `covered` of them lie before the checkpoint the run started from.
+fn read_or_not(unread: &Unread, covered: usize) -> (&'static str, Finding, String) {
     let Some((index, first)) = &unread.first else {
         return ("VERIFIED", Finding::Verified, String::new());
     };
@@ -127,9 +129,18 @@ fn read_or_not(unread: &Unread) -> (&'static str, Finding, String) {
         UnknownForm::Actor(a) => format!("the actor `{a}`"),
         UnknownForm::Encoding(e) => e.to_string(),
     };
+    let hashes = if covered == 0 {
+        "Their hashes hold.".to_string()
+    } else {
+        format!(
+            "{covered} of them {} before the checkpoint this run started from: its signature \
+             covers\n          them, and --from-genesis recomputes their hashes.",
+            if covered == 1 { "is" } else { "are" }
+        )
+    };
     let lines = format!(
         "UNREAD    {} entr{} from a newer Ordo, the first at index {index} ({form})\n\
-         \x20         Their hashes hold. What they say was not read and is not vouched for.\n\
+         \x20         {hashes} What they say was not read and is not vouched for.\n\
          \x20         Upgrade this Ordo to the version that wrote them, or a later one, and \
          verify again.\n\
          \x20         If no newer Ordo has written here, treat this as a finding.\n",
@@ -771,9 +782,25 @@ async fn verify(flags: Flags) -> Outcome {
     // the security stream is the artifact you are meant to be able to
     // believe *after* the domain record is in doubt.
     let mut found = Finding::Verified;
-    match undo::verify(db, &space, anchor, anchor_hash).await {
-        Ok(v) => {
-            let (word, part, lines) = read_or_not(&v.unread);
+    let covered = match &anchor {
+        Anchor::Genesis => 0,
+        Anchor::Checkpoint { upto, .. } => *upto,
+    };
+    // Counted before the walk moves on from them: the next checkpoint must
+    // not turn "not read" into "all clear".
+    let verified = match undo::unread_before(db, &space, covered).await {
+        Ok(before) => undo::verify(db, &space, anchor, anchor_hash)
+            .await
+            .map(|v| (before, v)),
+        Err(e) => Err(undo::VerifyFailure::Store(e)),
+    };
+    match verified {
+        Ok((before, v)) => {
+            let covered = before.count;
+            let mut unread = before;
+            unread.count += v.unread.count;
+            unread.first = unread.first.or(v.unread.first.clone());
+            let (word, part, lines) = read_or_not(&unread, covered);
             found = found.max(part);
             match v.head {
                 Some((idx, hash)) => out.push_str(&format!(
@@ -919,7 +946,7 @@ async fn security_report(
             Ok((out, Finding::Failed))
         }
         (None, Some((idx, hash))) => {
-            let (word, part, lines) = read_or_not(&audit.unread);
+            let (word, part, lines) = read_or_not(&audit.unread, 0);
             out.push_str(&format!(
                 "{word:<8}  {} entr{} · head index {idx} = {hash}\n",
                 audit.checked,
@@ -1046,7 +1073,7 @@ async fn verify_objects(flags: Flags, space: SpaceId) -> Outcome {
                     u.entity, u.field, u.row_id, u.correlation.0, u.reason,
                 ));
             }
-            let (word, found, lines) = read_or_not(&v.unread);
+            let (word, found, lines) = read_or_not(&v.unread, 0);
             out.push_str(&format!(
                 "{word} every recorded digest against the object that is there\n"
             ));

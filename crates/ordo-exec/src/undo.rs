@@ -1124,10 +1124,43 @@ pub async fn choose_anchor(
     ))
 }
 
+/// The entries stored before `upto` in a form this Ordo does not know.
+///
+/// For a caller of [`verify`] that reports its answer to a person. A walk
+/// from a checkpoint starts after these, and a signature over them says
+/// they were there, not that anyone here read them. They are counted from
+/// the bytes and not from a figure kept beside the checkpoint: the Ordo that
+/// signed may have been the newer one, which read them all.
+///
+/// Hashes are not checked here, and bytes that are no group are left to a
+/// verification from genesis, as every entry before an anchor is.
+pub async fn unread_before(db: Db<'_>, space: &SpaceId, upto: usize) -> Result<Unread, PoolError> {
+    let mut unread = Unread::default();
+    let mut next = 0usize;
+    while next < upto {
+        let batch = window(db, space, next, VERIFY_BATCH.min(upto - next))
+            .await
+            .map_err(|idx| {
+                PoolError::db(format!("index {idx} of `{space}`'s chain will not read"))
+            })?;
+        let Some(last) = batch.last().map(|e| e.idx) else {
+            break;
+        };
+        for e in batch.iter().take_while(|e| e.idx < upto) {
+            if let Some(form) = read_group(&e.row.body).ok().and_then(|g| g.newer_form()) {
+                unread.add(e.idx, form);
+            }
+        }
+        next = last + 1;
+    }
+    Ok(unread)
+}
+
 /// Recompute a space's chain from `anchor`, naming the first bad index.
 ///
 /// Hashes are taken over the stored bytes, so an entry in a newer Ordo's
 /// form is checked like any other. It is counted in [`Verified::unread`].
+/// One before the anchor is not looked at here: see [`unread_before`].
 pub async fn verify(
     db: Db<'_>,
     space: &SpaceId,

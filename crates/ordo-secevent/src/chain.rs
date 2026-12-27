@@ -436,20 +436,15 @@ impl std::fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 impl DecodeError {
-    /// The command log's name for this cause, which is what [`NewerForm`]
-    /// carries. `None` for [`DecodeError::WrongDomain`]: such a body is not
-    /// a security-stream entry of any version.
+    /// The command log's name for a cause a newer form can have, which is
+    /// what [`NewerForm`] carries.
     fn newer_cause(&self) -> Option<ordo_commandlog::DecodeError> {
         use ordo_commandlog::DecodeError as Cause;
-        Some(match self {
-            DecodeError::WrongDomain => return None,
-            DecodeError::Truncated => Cause::Truncated,
-            DecodeError::TrailingBytes => Cause::TrailingBytes,
-            DecodeError::BadLength => Cause::BadLength,
-            DecodeError::BadUtf8 => Cause::BadUtf8,
-            DecodeError::BadTag(t) => Cause::BadTag(*t),
-            DecodeError::BadActor(s) => Cause::BadActor(s.clone()),
-        })
+        match self {
+            DecodeError::TrailingBytes => Some(Cause::TrailingBytes),
+            DecodeError::BadTag(t) => Some(Cause::BadTag(*t)),
+            _ => None,
+        }
     }
 }
 
@@ -525,20 +520,22 @@ impl StreamEntry {
     }
 }
 
-/// Read a stored entry, keeping one this Ordo cannot decode. A body without
-/// [`DOMAIN`] stays an error. Reading does not check integrity; that is
-/// [`verify_stored_stream_from`].
+/// Read a stored entry, keeping one a newer Ordo wrote: it read well up to a
+/// tag no version up to this one has. Everything else that fails stays an
+/// error, a body without [`DOMAIN`] included. Reading does not check
+/// integrity; that is [`verify_stored_stream_from`].
 pub fn read_entry(bytes: &[u8]) -> Result<StoredEntry, DecodeError> {
-    match decode_entry(bytes) {
-        Ok(e) => Ok(StoredEntry::Known(Box::new(e))),
-        Err(e) => match e.newer_cause() {
-            // A body shorter than the domain is no entry either.
-            Some(cause) if bytes.starts_with(DOMAIN) => Ok(StoredEntry::Opaque(OpaqueEntry {
-                bytes: bytes.to_vec(),
-                cause,
-            })),
-            _ => Err(e),
-        },
+    let mut r = Reader::new(bytes);
+    let error = match read_whole(&mut r) {
+        Ok(e) => return Ok(StoredEntry::Known(Box::new(e))),
+        Err(e) => e,
+    };
+    match error.newer_cause() {
+        Some(cause) if r.unknown_tag => Ok(StoredEntry::Opaque(OpaqueEntry {
+            bytes: bytes.to_vec(),
+            cause,
+        })),
+        _ => Err(error),
     }
 }
 
@@ -561,14 +558,17 @@ pub fn verify_stored_stream_from(
 
 /// The exact inverse of [`encode_entry`].
 pub fn decode_entry(bytes: &[u8]) -> Result<StreamEntry, DecodeError> {
-    let mut r = Reader { b: bytes, at: 0 };
+    read_whole(&mut Reader::new(bytes))
+}
+
+fn read_whole(r: &mut Reader<'_>) -> Result<StreamEntry, DecodeError> {
     if r.take(DOMAIN.len())? != DOMAIN.as_slice() {
         return Err(DecodeError::WrongDomain);
     }
-    let scope = decode_scope(&mut r)?;
-    let subject = decode_subject(&mut r)?;
+    let scope = decode_scope(r)?;
+    let subject = decode_subject(r)?;
     let op = r.str()?;
-    let kind = decode_kind(&mut r)?;
+    let kind = decode_kind(r)?;
     let first_at = Timestamp(r.u64()?);
     let last_at = Timestamp(r.u64()?);
     let count = r.u64()?;
@@ -593,7 +593,7 @@ pub fn decode_entry(bytes: &[u8]) -> Result<StreamEntry, DecodeError> {
         }
         match tag {
             TRAILER_ABOUT => about = Some(SpaceId(r.str()?)),
-            _ => return Err(DecodeError::TrailingBytes),
+            _ => return Err(r.unknown(DecodeError::TrailingBytes)),
         }
         last_tag = tag;
     }
@@ -614,7 +614,7 @@ fn decode_scope(r: &mut Reader<'_>) -> Result<Scope, DecodeError> {
     match r.byte()? {
         0 => Ok(Scope::Deployment),
         1 => Ok(Scope::Space(SpaceId(r.str()?))),
-        other => Err(DecodeError::BadTag(other)),
+        other => Err(r.unknown(DecodeError::BadTag(other))),
     }
 }
 
@@ -627,7 +627,8 @@ fn decode_subject(r: &mut Reader<'_>) -> Result<Subject, DecodeError> {
             let actor =
                 Actor::read(&rendered).map_err(|_| DecodeError::BadActor(rendered.clone()))?;
             let tag = r.byte()?;
-            let kind = subject_kind_from_tag(tag).ok_or(DecodeError::BadTag(tag))?;
+            let kind =
+                subject_kind_from_tag(tag).ok_or_else(|| r.unknown(DecodeError::BadTag(tag)))?;
             let token = if subject_tag != 1 {
                 Some(TokenFacts {
                     kind: r.str()?,
@@ -644,7 +645,7 @@ fn decode_subject(r: &mut Reader<'_>) -> Result<Subject, DecodeError> {
             };
             Ok(Subject::Attributed { actor, kind, token })
         }
-        other => Err(DecodeError::BadTag(other)),
+        other => Err(r.unknown(DecodeError::BadTag(other))),
     }
 }
 
@@ -655,7 +656,10 @@ fn decode_kind(r: &mut Reader<'_>) -> Result<EventKind, DecodeError> {
             let mut set = BTreeSet::new();
             for _ in 0..n {
                 let t = r.byte()?;
-                set.insert(RecordedDecision::from_tag(t).ok_or(DecodeError::BadTag(t))?);
+                set.insert(
+                    RecordedDecision::from_tag(t)
+                        .ok_or_else(|| r.unknown(DecodeError::BadTag(t)))?,
+                );
             }
             EventKind::Denied(set)
         }
@@ -742,16 +746,33 @@ fn decode_kind(r: &mut Reader<'_>) -> Result<EventKind, DecodeError> {
             let reason = r.str()?;
             EventKind::EgressBlocked { host, reason }
         }
-        other => return Err(DecodeError::BadTag(other)),
+        other => return Err(r.unknown(DecodeError::BadTag(other))),
     })
 }
 
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
+    unknown_tag: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(b: &'a [u8]) -> Reader<'a> {
+        Reader {
+            b,
+            at: 0,
+            unknown_tag: false,
+        }
+    }
+
+    /// `error`, for a tag a later version may have added. Such an entry is
+    /// a newer form; one that fails any other way is corruption, because a
+    /// known tag never changes its shape.
+    fn unknown(&mut self, error: DecodeError) -> DecodeError {
+        self.unknown_tag = true;
+        error
+    }
+
     fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
         let end = self.at.checked_add(n).ok_or(DecodeError::BadLength)?;
         let out = self.b.get(self.at..end).ok_or(DecodeError::Truncated)?;

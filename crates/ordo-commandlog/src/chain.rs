@@ -532,19 +532,40 @@ impl std::error::Error for DecodeError {}
 /// The two strings every group starts with: the correlation id, and the
 /// attribution as written.
 pub(crate) fn read_header(bytes: &[u8]) -> Result<(CorrelationId, String), DecodeError> {
-    let mut r = Reader { b: bytes, at: 0 };
-    r.header()
+    Reader::new(bytes).header()
 }
 
 /// The exact inverse of [`encode_group`].
 pub fn decode_group(bytes: &[u8]) -> Result<CommandGroup, DecodeError> {
-    let mut r = Reader { b: bytes, at: 0 };
+    decode(bytes).map_err(|refused| refused.error)
+}
+
+/// Why a group did not decode, and whether a newer Ordo could have written
+/// it.
+pub(crate) struct Refused {
+    pub error: DecodeError,
+    /// The decoder stopped at a tag in a place where tags are added, and no
+    /// version up to this one has that tag. Everything before it was read.
+    /// Nothing else is a newer form, because a known tag never changes its
+    /// shape: a short body, a bad length or a bad string is corruption.
+    pub newer: bool,
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<CommandGroup, Refused> {
+    let mut r = Reader::new(bytes);
+    read_whole(&mut r).map_err(|error| Refused {
+        error,
+        newer: r.unknown_tag,
+    })
+}
+
+fn read_whole(r: &mut Reader<'_>) -> Result<CommandGroup, DecodeError> {
     let (correlation, actor) = r.header()?;
     let actor = Actor::read(&actor)?;
     let count = r.usize_len()?;
     let mut commands = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        commands.push(decode_command(&mut r)?);
+        commands.push(decode_command(r)?);
     }
     // The optional trailers. Absent (the shape every group written before
     // either flag existed takes) means neither flag; an explicit `0x00` is
@@ -570,9 +591,9 @@ pub fn decode_group(bytes: &[u8]) -> Result<CommandGroup, DecodeError> {
         match tag {
             TRAILER_OWNER_ADMINISTRATION => owner_administration = true,
             TRAILER_RESTORED_UNVERIFIED => restored_unverified = true,
-            TRAILER_RESTORE => restore = Some(decode_restore(&mut r)?),
-            TRAILER_BACKFILL => backfill = Some(decode_backfill(&mut r)?),
-            _ => return Err(DecodeError::TrailingBytes),
+            TRAILER_RESTORE => restore = Some(decode_restore(r)?),
+            TRAILER_BACKFILL => backfill = Some(decode_backfill(r)?),
+            _ => return Err(r.unknown(DecodeError::TrailingBytes)),
         }
         last_tag = tag;
     }
@@ -593,7 +614,7 @@ fn decode_backfill(r: &mut Reader<'_>) -> Result<BackfillRecord, DecodeError> {
     let kind = match r.byte()? {
         0 => BackfillAudit::Summarised,
         1 => BackfillAudit::Images,
-        other => return Err(DecodeError::BadTag(other)),
+        other => return Err(r.unknown(DecodeError::BadTag(other))),
     };
     Ok(BackfillRecord {
         kind,
@@ -626,7 +647,7 @@ fn decode_restore(r: &mut Reader<'_>) -> Result<RestoreMarker, DecodeError> {
         1 => RestoreSource::Bundle {
             manifest_sha256: r.hash32()?,
         },
-        other => return Err(DecodeError::BadTag(other)),
+        other => return Err(r.unknown(DecodeError::BadTag(other))),
     };
     let operator = r.str()?;
     Ok(RestoreMarker {
@@ -647,7 +668,7 @@ fn decode_command(r: &mut Reader<'_>) -> Result<Command, DecodeError> {
         0 => CommandKind::Create,
         1 => CommandKind::Converge,
         2 => CommandKind::Delete,
-        other => return Err(DecodeError::BadTag(other)),
+        other => return Err(r.unknown(DecodeError::BadTag(other))),
     };
     let before = decode_opt_image(r)?;
     let after = decode_opt_image(r)?;
@@ -702,16 +723,31 @@ fn decode_value(r: &mut Reader<'_>) -> Result<Value, DecodeError> {
                 _ => Err(DecodeError::BadDecimal(s)),
             }
         }
-        other => Err(DecodeError::BadTag(other)),
+        other => Err(r.unknown(DecodeError::BadTag(other))),
     }
 }
 
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
+    unknown_tag: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(b: &'a [u8]) -> Reader<'a> {
+        Reader {
+            b,
+            at: 0,
+            unknown_tag: false,
+        }
+    }
+
+    /// `error`, for a tag a later version may have added; see [`Refused`].
+    fn unknown(&mut self, error: DecodeError) -> DecodeError {
+        self.unknown_tag = true;
+        error
+    }
+
     fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
         let end = self.at.checked_add(n).ok_or(DecodeError::BadLength)?;
         let out = self.b.get(self.at..end).ok_or(DecodeError::Truncated)?;

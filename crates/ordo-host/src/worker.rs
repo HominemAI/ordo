@@ -17,7 +17,7 @@ use ordo_exec::triggers::{self, Run};
 use ordo_exec::Pool;
 
 use crate::deploy::Deployment;
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, NEWER_ENTRY_WAITS};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -129,9 +129,39 @@ pub struct WorkerCtx {
     pub(crate) timing: Timing,
 }
 
+/// What [`WorkerCtx::newer_entry_waits`] last recorded for `worker`.
+pub(crate) fn newer_entry_waits(metrics: &Metrics, worker: &str) -> u64 {
+    metrics
+        .gauge_snapshot()
+        .into_iter()
+        .find(|(name, labels, _)| {
+            name == NEWER_ENTRY_WAITS && labels.iter().any(|(_, v)| v == worker)
+        })
+        .map_or(0, |(_, _, n)| n)
+}
+
 impl WorkerCtx {
     pub fn now(&self) -> u64 {
         (self.now)()
+    }
+
+    /// Record how many of `worker`'s parts wait at a log entry a newer Ordo
+    /// wrote, and log `why` when that number changes. A wait is not a
+    /// failure: ten of those stop the whole worker, and here the rest of its
+    /// work goes on.
+    pub(crate) fn newer_entry_waits(&self, worker: &str, n: u64, why: &str) {
+        let before = newer_entry_waits(&self.metrics, worker);
+        if n > 0 || before > 0 {
+            self.metrics
+                .gauge(NEWER_ENTRY_WAITS, &[("worker", worker)], n);
+        }
+        if n != before {
+            if n > 0 {
+                eprintln!("worker {worker}: {n} waiting: {why}");
+            } else {
+                eprintln!("worker {worker}: no longer waits at an entry from a newer Ordo");
+            }
+        }
     }
 }
 

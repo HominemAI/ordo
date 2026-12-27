@@ -258,6 +258,9 @@ struct Pace {
     caught_up: bool,
     interval: u64,
     next_at: u64,
+    /// The listeners that wait at an entry a newer Ordo wrote, with why.
+    /// Kept between visits: the tenant is not visited while its head stays.
+    waiting: Vec<String>,
 }
 
 /// A routine's cursor under its previous trigger, and the listener that now
@@ -283,6 +286,9 @@ pub struct DrainPass {
     pub retired: Vec<(String, String)>,
     /// Tenants whose database could not be reached, with why.
     pub misses: Vec<String>,
+    /// Every listener that waits at an entry a newer Ordo wrote, in every
+    /// tenant served, visited on this pass or not.
+    pub waiting: Vec<String>,
     /// Paused tenants, not visited: their cursors hold where they are
     /// (`plan-tenant-pause.md` §5).
     pub held: Vec<String>,
@@ -388,7 +394,11 @@ impl Tenants {
             .registered
             .lock()
             .expect("registered set is not poisoned") = registered;
-        let pace = prev.pace.lock().expect("pace is not poisoned").clone();
+        let mut pace = prev.pace.lock().expect("pace is not poisoned").clone();
+        // Which listeners wait is found again for this version's own.
+        for p in pace.values_mut().filter(|p| !p.waiting.is_empty()) {
+            p.caught_up = false;
+        }
         *self.pace.lock().expect("pace is not poisoned") = pace;
         let stale = prev.stale.lock().expect("stale is not poisoned").clone();
         *self.stale.lock().expect("stale is not poisoned") = stale;
@@ -418,7 +428,8 @@ impl Tenants {
         now: u64,
     ) -> Result<DrainPass, PoolError> {
         let mut pass = DrainPass::default();
-        for tenant in self.list_created(control).await {
+        let tenants = self.list_created(control).await;
+        for tenant in &tenants {
             let space = tenant.id.clone();
             // A paused tenant is not drained: its listeners hold their
             // position, and nothing is accumulated that the runner would
@@ -450,7 +461,7 @@ impl Tenants {
             }
             let mine = self.listeners_for(&space, listeners);
             let listeners = &mine[..];
-            self.register_on_reach(control, &pool, &tenant, listeners, now)
+            self.register_on_reach(control, &pool, tenant, listeners, now)
                 .await?;
             let id = LogSpace(space.clone());
             let store = ordo_exec::commandlog::PgStore::new(
@@ -463,6 +474,7 @@ impl Tenants {
                 continue;
             }
             let mut more = false;
+            let mut waiting = Vec::new();
             for l in listeners {
                 let drained =
                     triggers::drain_listener_to(&pool, &store, control, &id, l, limit, now).await;
@@ -471,8 +483,7 @@ impl Tenants {
                     // This listener waits at an entry a newer Ordo wrote. The
                     // other listeners and tenants go on.
                     Err(e @ PoolError::NewerForm(_)) => {
-                        pass.misses
-                            .push(format!("{space}: listener `{}` stopped: {e}", l.key()));
+                        waiting.push(format!("{space}: listener `{}`: {e}", l.key()));
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -486,8 +497,15 @@ impl Tenants {
                     pass.retired.push((space.clone(), old));
                 }
             }
-            self.moved(&space, head, !more, now);
+            self.moved(&space, head, !more, waiting, now);
         }
+        let pace = self.pace.lock().expect("pace is not poisoned");
+        pass.waiting = tenants
+            .iter()
+            .filter_map(|t| pace.get(&t.id))
+            .flat_map(|p| p.waiting.iter().cloned())
+            .collect();
+        drop(pace);
         Ok(pass)
     }
 
@@ -519,12 +537,14 @@ impl Tenants {
         space: &str,
         head: Option<ordo_commandlog::ChainHash>,
         caught_up: bool,
+        waiting: Vec<String>,
         now: u64,
     ) {
         let mut all = self.pace.lock().expect("pace is not poisoned");
         let p = all.entry(space.to_string()).or_default();
         p.head = head;
         p.caught_up = caught_up;
+        p.waiting = waiting;
         p.interval = 1;
         // A listener with more to read is visited again on the next pass,
         // which the supervisor runs at once.
@@ -711,8 +731,8 @@ impl Tenants {
         let id = LogSpace(space.to_string());
         let position = if at_head {
             ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current())
-                .try_len(&id)
-                .await? as u64
+                .try_end(&id)
+                .await?
         } else {
             0
         };

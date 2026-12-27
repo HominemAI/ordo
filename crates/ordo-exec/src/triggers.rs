@@ -815,7 +815,19 @@ pub async fn drain_listener_to(
     let Some(from) = registered_cursor(log_pool, space, listener).await? else {
         return Ok(0);
     };
-    let rows = store.try_rows(space, from, limit).await?;
+    let mut from = from;
+    let mut rows = store.try_rows(space, from, limit).await?;
+    // Until 2026-12-26 a cursor counted the rows still stored. When one lies
+    // before the first stored entry it can only be such a count, because an
+    // index cursor holds the prune's floor. It is that many rows past the
+    // first. (0 means the first entry either way.)
+    if from > 0 && rows.first().is_some_and(|(first, _)| *first > from) {
+        let base = prune::verifiable_from(log_pool, space).await?;
+        if from < base {
+            from += base;
+            rows = store.try_rows(space, from, limit).await?;
+        }
+    }
     let mut groups = Vec::with_capacity(rows.len());
     let mut next = from;
     let mut stopped = None;

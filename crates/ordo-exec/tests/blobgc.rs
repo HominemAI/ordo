@@ -592,8 +592,14 @@ async fn a_consumer_holding_the_floor_pins_the_cutoff_in_milliseconds() {
 /// Append one single-command group per entry of `times`, each stamped at
 /// that many seconds.
 async fn append_stamped(e: &Env, times: &[u64]) {
+    append_stamped_from(e, 0, times).await;
+}
+
+/// [`append_stamped`], numbering the groups from `first`.
+async fn append_stamped_from(e: &Env, first: usize, times: &[u64]) {
     let log = ordo_commandlog::SpaceId(SPACE.into());
     for (i, at) in times.iter().enumerate() {
+        let i = first + i;
         let row = format!("doc_floor_{i}");
         let tx = e.pool.begin().await.expect("tx");
         tx.append_group(&ordo_commandlog::CommandGroup {
@@ -980,4 +986,41 @@ async fn an_erase_still_deletes_from_a_platform_sealed_bucket() {
     assert_eq!(done.deleted, 1);
     assert!(done.left.is_empty());
     assert!(!t.in_bucket_store(&a).await);
+}
+
+/// **A floor at an entry a newer Ordo wrote takes the time of the entry
+/// before it.** The sweep goes on and collects no more than it would have.
+/// With nothing stored before it, there is no time to go by.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_uses_the_last_readable_time_before_a_newer_entry() {
+    const T: u64 = 1_700_000_000;
+    const DAY: u64 = 86_400;
+    let e = env("ordo_blobgc_newer_floor").await;
+    append_stamped(&e, &[T, T + 1, T + 2]).await;
+    e.pool
+        .rows(&ordo_conformance::newer_entry_sql("$commandlog", SPACE, 2))
+        .await
+        .unwrap();
+    append_stamped_from(&e, 3, &[T + 3]).await;
+
+    let report = e
+        .sweep((T + 100 * DAY) * 1_000, Duration::from_secs(90 * DAY))
+        .await;
+    assert!(
+        matches!(report.holder, FloorHolder::NewerForm { index: 2 }),
+        "{}",
+        report.holder
+    );
+    assert_eq!(report.cutoff, (T + 1) * 1_000);
+
+    let log = ordo_commandlog::SpaceId(SPACE.into());
+    e.pool
+        .rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 2")
+        .await
+        .unwrap();
+    let refused = ordo_exec::prune::group_time_at(&e.pool, &log, 2).await;
+    assert!(
+        matches!(refused, Err(ordo_exec::PoolError::NewerForm(_))),
+        "{refused:?}"
+    );
 }

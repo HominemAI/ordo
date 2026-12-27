@@ -84,6 +84,7 @@ use ordo_crypto::{KeyProvider, SpaceId};
 use ordo_schema::Schema;
 
 use crate::cadence::LogPolicy;
+use crate::commandlog::PgStore;
 use crate::commandlog::{space_lock_key, APPEND_LOCK_NS};
 use crate::prune::{Consumer, ConsumerKind};
 use crate::{sql_lit, OpClass, Pool, PoolError};
@@ -239,6 +240,9 @@ pub struct EraseDisclosure {
     pub space: String,
     /// Groups in the chain right now.
     pub log_groups: u64,
+    /// The index the chain's next group would take: what a consumer's
+    /// position is compared with.
+    pub head: u64,
     /// Of those, how many are still inside the undo horizon — the window
     /// in which the platform guarantees the owner a fine-grained revert.
     /// Deleting spends that guarantee.
@@ -306,7 +310,11 @@ pub async fn disclose(
     now: u64,
 ) -> Result<EraseDisclosure, PoolError> {
     let sid = ordo_commandlog::SpaceId(space.0.clone());
-    let head = chain_len(pool, space).await?;
+    // The head as an index, which is what cursors and the horizon are. The
+    // number of groups is another figure once a prefix was pruned.
+    let head = PgStore::new(pool.clone(), tokio::runtime::Handle::current())
+        .try_end(&sid)
+        .await?;
     let cutoff = now.saturating_sub(policy.undo_horizon.as_secs());
     let horizon = crate::prune::horizon_position(pool, &sid, cutoff).await?;
 
@@ -337,7 +345,8 @@ pub async fn disclose(
 
     Ok(EraseDisclosure {
         space: space.0.clone(),
-        log_groups: head,
+        log_groups: chain_len(pool, space).await?,
+        head,
         // `horizon_position` is where the horizon *starts*: everything at
         // or after it is still revertable. The chain's head is one past
         // the last entry, so the count is the difference.
@@ -423,7 +432,7 @@ pub async fn erase_space(
     if !disclosure.pinned.is_empty() {
         return Err(EraseRefusal::ConsumerPinned {
             consumers: disclosure.pinned.clone(),
-            head: disclosure.log_groups,
+            head: disclosure.head,
         });
     }
 

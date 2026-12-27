@@ -80,11 +80,6 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>, UnknownForm)> {
             raw(1, "user:usr_1", STEP_UP, &[0x02]),
             cause(Cause::TrailingBytes),
         ),
-        (
-            "a delegation of another shape",
-            raw(1, "agent:e on behalf of space:s", STEP_UP, &[]),
-            cause(Cause::BadActor("agent:e on behalf of space:s".into())),
-        ),
     ]
 }
 
@@ -175,4 +170,39 @@ fn a_body_without_the_domain_is_not_a_newer_form() {
         assert_eq!(verify(&around(body)), Err((1, TamperKind::Unreadable)));
     }
     assert_eq!(decode_entry(&[0; 40]), Err(DecodeError::WrongDomain));
+}
+
+/// As in the command log: only a tag this Ordo does not have is a newer
+/// form.
+#[test]
+fn garbage_with_a_good_hash_is_unreadable_and_never_newer() {
+    let good = raw(1, "user:usr_1", STEP_UP, &[]);
+    let zeros = [DOMAIN.as_slice(), &[0; 16]].concat();
+    // `authenticator-linked` with an option byte that is neither 0 nor 1.
+    let mut option = vec![9];
+    put(&mut option, "passkey");
+    option.push(7);
+    let mut bad_text = vec![2];
+    bad_text.extend_from_slice(&1u64.to_be_bytes());
+    bad_text.push(0xFF);
+    for (what, body) in [
+        ("16 zero bytes", vec![0; 16]),
+        ("the domain and 16 zero bytes", zeros),
+        ("an empty actor", raw(1, "", STEP_UP, &[])),
+        (
+            "a known actor tag of another shape",
+            raw(1, "agent:e on behalf of space:s", STEP_UP, &[]),
+        ),
+        ("a body cut short", good[..good.len() - 1].to_vec()),
+        ("bad text", raw(1, "user:usr_1", &bad_text, &[])),
+        ("an option byte", raw(1, "user:usr_1", &option, &[])),
+        ("a zero trailer", raw(1, "user:usr_1", STEP_UP, &[0])),
+    ] {
+        assert!(read_entry(&body).is_err(), "{what}");
+        assert_eq!(
+            verify(&around(body)),
+            Err((1, TamperKind::Unreadable)),
+            "{what}"
+        );
+    }
 }

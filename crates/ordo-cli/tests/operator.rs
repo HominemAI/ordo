@@ -4539,3 +4539,75 @@ async fn a_revert_of_a_newer_group_is_refused() {
     }
     assert_eq!(chain_len(&pool, &space()).await, 2);
 }
+
+/// Signing over an entry does not read it. With a key the walk starts after
+/// the checkpoint, and the answer is still 4.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_over_a_newer_entry_does_not_make_it_read() {
+    const DB: &str = "ordo_op_newer_signed";
+    let pool = fresh_with_stream(DB).await;
+    append(&pool, &group(0)).await;
+    append(
+        &pool,
+        &CommandGroup {
+            actor: Actor::read("gadget:g@1").unwrap(),
+            ..group(1)
+        },
+    )
+    .await;
+    append(&pool, &group(2)).await;
+    let signer = Ed25519Signer::from_seed("chk-op", &[67; 32]);
+    let public = signer.verifier().public_hex();
+    let args = [
+        "--space",
+        "conformance",
+        "--key-id",
+        "chk-op",
+        "--public-key",
+        &public,
+    ];
+    let sign = |at| {
+        let (pool, signer) = (pool.clone(), &signer);
+        async move {
+            undo::sign_checkpoint(
+                &pool,
+                &space(),
+                signer,
+                Timestamp(at),
+                &Witness::new(pool.clone()),
+            )
+            .await
+            .expect("signs over the bytes")
+        }
+    };
+    sign(500).await;
+    // The checkpoint is the head, and then there is a suffix with an unread
+    // entry of its own.
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 4, "{out}");
+    assert!(out.contains("anchor  checkpoint"), "{out}");
+    assert!(out.contains("INTACT 0 groups"), "{out}");
+    assert!(
+        out.contains("1 entry from a newer Ordo, the first at index 1"),
+        "{out}"
+    );
+    assert!(out.contains("1 of them is before the checkpoint"), "{out}");
+
+    append(
+        &pool,
+        &CommandGroup {
+            actor: Actor::read("gadget:g@1").unwrap(),
+            ..group(3)
+        },
+    )
+    .await;
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 4, "{out}");
+    assert!(
+        out.contains("2 entries from a newer Ordo, the first at index 1"),
+        "{out}"
+    );
+    sign(600).await;
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 4, "{out}");
+}

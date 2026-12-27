@@ -110,11 +110,6 @@ fn opaque_fixtures() -> Vec<(&'static str, Vec<u8>, DecodeError)> {
             DecodeError::TrailingBytes,
         ),
         (
-            "a delegation of another shape",
-            raw("agent:ellanor on behalf of space:spc_9", 0, bool_true, &[]),
-            DecodeError::BadActor("agent:ellanor on behalf of space:spc_9".into()),
-        ),
-        (
             "a restore marker's source",
             newer_restore_marker(),
             DecodeError::BadTag(2),
@@ -349,4 +344,57 @@ fn the_newer_form_error_keeps_its_cause_and_names_the_way_out() {
     }
     let undo = RevertError::from(e.clone());
     assert_eq!(undo.source().map(|s| s.to_string()), Some(said));
+}
+
+/// Bytes no version of Ordo writes are not "newer", however good their hash:
+/// a known tag never changes its shape, so only a tag this Ordo does not
+/// have can be a later version's.
+#[test]
+fn garbage_with_a_good_hash_is_unreadable_and_never_newer() {
+    let bool_true = &[1, 1][..];
+    let good = raw("user:usr_x", 0, bool_true, &[]);
+    let text = |bytes: &[u8]| {
+        let mut v = vec![3];
+        v.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        v.extend_from_slice(bytes);
+        v
+    };
+    let mut decimal = text(b"0.0800");
+    decimal[0] = 6;
+    let mut huge = vec![3];
+    huge.extend_from_slice(&u64::MAX.to_be_bytes());
+    // `known`'s `before` option byte, right after its `kind`.
+    let mut option = good.clone();
+    let at = option.len() - (8 + 2 + 4 + 8 + 8 + 1 + 1);
+    assert_eq!(option[at], 0);
+    option[at] = 9;
+    for (what, body) in [
+        ("16 zero bytes", vec![0; 16]),
+        ("nothing", vec![]),
+        ("an empty actor", raw("", 0, bool_true, &[])),
+        (
+            "a known actor tag of another shape",
+            raw("agent:ellanor on behalf of space:spc_9", 0, bool_true, &[]),
+        ),
+        ("a body cut short", good[..good.len() - 1].to_vec()),
+        ("an impossible length", raw("user:usr_x", 0, &huge, &[])),
+        ("bad text", raw("user:usr_x", 0, &text(&[0xFF]), &[])),
+        (
+            "a decimal's other spelling",
+            raw("user:usr_x", 0, &decimal, &[]),
+        ),
+        ("an option byte", option),
+        ("a zero trailer", raw("user:usr_x", 0, bool_true, &[0])),
+        (
+            "a repeated trailer",
+            raw("user:usr_x", 0, bool_true, &[1, 1]),
+        ),
+    ] {
+        assert!(read_group(&body).is_err(), "{what}");
+        assert_eq!(
+            verify(&around(body)),
+            Err((1, TamperKind::Unreadable)),
+            "{what}"
+        );
+    }
 }

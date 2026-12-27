@@ -1260,14 +1260,8 @@ async fn secevents_route(
         .map(|(i, stored)| {
             let entry = match stored {
                 ordo_secevent::StoredEntry::Known(entry) => entry,
-                // Listed, never left out: the owner sees that something is
-                // recorded here and what to run to read it.
                 ordo_secevent::StoredEntry::Opaque(o) => {
-                    return json!({
-                        "index": base + offset + i,
-                        "kind": ordo_secevent::KIND_UNREAD,
-                        "detail": o.newer_form().to_string(),
-                    })
+                    return crate::security_record::unread_row(base + offset + i, o)
                 }
             };
             json!({

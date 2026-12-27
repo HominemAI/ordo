@@ -231,7 +231,12 @@ Option B. Reasons:
 - `ordo-commandlog/src/stored.rs`: `read_group` (known or opaque), `verify_stored_from` (hashes the stored bytes, returns what it could not understand), `NewerForm` (the one typed error). The security stream calls the same walk with its own reader (`read_entry`, `verify_stored_stream_from`).
 - `Actor::read` keeps an unknown actor form. `Actor::parse` stays strict: an existing test pins that it refuses `admin:root`.
 - An opaque group's correlation and actor come from the hashed bytes, not from the plain columns, which nothing hashes.
-- Bytes that do not start with a correlation and an actor (or, in the security stream, with its domain) are no newer form. They stay `Unreadable`. Otherwise a body moved from one table to the other would pass.
+- **Exactly these count as newer.** A known tag never changes its shape, so nothing else can be a lawful later form.
+  - An actor `tag:name` whose tag this Ordo does not have. The tag is lowercase letters, digits, `-` or `_`.
+  - In the command log, an unknown tag for a value, a command kind, a restore source, a backfill kind or a trailer, with everything before it read well.
+  - In the security stream, the same for a scope, a subject, a subject kind, an event kind, a recorded decision or a trailer, after its domain.
+- Everything else is `Unreadable`, exit 3, however good its hash: a short body, an impossible length, bad UTF-8, a decimal's other spelling, an empty actor, a known actor tag of another shape, an option byte that is not 0 or 1, a zero or repeated trailer, a body moved from the other table.
+- So a new form always takes a new tag. Row 4 writes that into the grammar.
 - So option C's impossible-length marker needs its own rule in `read_group` before a release relies on it. Row 4 reserves the marker.
 
 **Row 2, as built.** What each caller does with a newer form:
@@ -242,11 +247,11 @@ Option B. Reasons:
 | Undo | Refused, `RevertError::NewerForm` | Refused, the same |
 | Find a restore marker | Not a marker | Kept as unread. A checkpoint that needs it is `VerifyFailure::UnreadMarker`, exit 3 |
 | Prune | By its age | Stops there. `FloorHolder::NewerForm` says so |
-| Blob sweep | By its age | Refused. Nothing is deleted |
-| Triggered routines | Stop there, cursor kept | The same |
+| Blob sweep | By its age | Uses the time of the entry before it. With none stored, refused |
+| Triggered routines | Stop there, cursor kept, shown in `/health/deep` | The same |
 | Migration's undo count | Counted by its fields | Counted as unread and printed |
 | Export | Actor as written | `body` in hex |
-| Checkpoint, attestation, chain proof | Go on | Go on |
+| Checkpoint, attestation, chain proof | Go on. `verify` still counts what a checkpoint covers | The same |
 | Security events (HTTP and console) | Subject as written | A row of kind `unread` |
 | `verify --identity` | Read | Counted, and a note says a link may show as unexplained |
 | Federation | Reads no log | Reads no log |
@@ -254,11 +259,12 @@ Option B. Reasons:
 - `PoolError::NewerForm` carries the one typed error out of the store.
 - One reader takes a stored row apart (`commandlog.rs`, `stored_row`). It replaced the copies in 3 files.
 - The cost of stopping a routine: after an image rollback, routines in a space that holds a newer entry wait until the upgrade. Skipping would lose events.
-- **Defect found and fixed.** A listener's cursor is a chain index, and the drain read by row count. After a prune removed N entries, the drain skipped up to N live ones. Chain proofs and the export's `idx` had the same slip. All 3 read by index now (`PgStore::try_rows`).
+- **Defect found and fixed.** A listener's cursor is a chain index, and the drain read by row count. After a prune removed N entries, the drain skipped up to N live ones. Chain proofs and the export's `idx` had the same slip. All 3 read by index now (`PgStore::try_rows`). A new cursor starts at the index after the last entry (`PgStore::try_end`), and a deletion compares cursors with that too. `deploying.md`, "Upgrading", says what older cursors do.
+- With a key, `ordo verify` reads the entries before the checkpoint to count unread ones. A figure stored beside the checkpoint would not do: the Ordo that signed may be the newer one, which read them all. The cost is a read of the stored prefix on each such run.
 
 ### Risks
 
-- **Garbage can pass as "newer".** Someone who can write the database can put bytes that start with a correlation and an actor at an entry past the last signed checkpoint, and recompute the hashes from there. `ordo verify` then answers 4 where it answered 3 before.
+- **Forged bytes can pass as "newer".** Someone who can write the database can put a well-formed start and then a tag this Ordo does not have at an entry past the last signed checkpoint, and recompute the hashes from there. `ordo verify` then answers 4 where it answered 3 before.
   - Signed checkpoints, the witness and receivers' attestations bound it. Anything at or below one of those heads cannot be rewritten without exit 3.
   - Exit 4 is not 0, and its text says the entries are unread and not vouched for.
   - Row 3 narrows it. With a stored chain level, an entry above that level is not a lawful newer form.

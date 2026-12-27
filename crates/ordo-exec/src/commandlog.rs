@@ -390,6 +390,27 @@ impl PgStore {
         Ok(entry)
     }
 
+    /// The index the next entry will take: one past the last stored one, `0`
+    /// for an empty chain. **The** position of "the head", for a cursor or a
+    /// comparison with one. [`Self::try_len`] is not it: a prune lowers the
+    /// number of rows and leaves every index as it was.
+    pub async fn try_end(&self, space: &SpaceId) -> Result<u64, PoolError> {
+        let rows = self
+            .pool
+            .rows(&format!(
+                "SELECT coalesce(max(\"idx\") + 1, 0) FROM \"$commandlog\" WHERE \"space\" = {}",
+                sql_lit(&space.0)
+            ))
+            .await?;
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref())
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| PoolError::Db("the chain's end did not read".into()))
+    }
+
+    /// How many entries are stored, which is not a position in the chain:
+    /// see [`Self::try_end`].
     pub async fn try_len(&self, space: &SpaceId) -> Result<usize, PoolError> {
         let rows = self
             .pool

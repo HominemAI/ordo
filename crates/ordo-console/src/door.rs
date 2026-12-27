@@ -34,7 +34,12 @@ pub use ordo_door_client::{
 
 impl From<DoorError> for ConsoleError {
     fn from(e: DoorError) -> ConsoleError {
-        ConsoleError::Door(e)
+        match e.door_code() {
+            // The one refusal a page words for itself: nothing is wrong
+            // and nothing is busy.
+            Some("no_program") => ConsoleError::NoProgram,
+            _ => ConsoleError::Door(e),
+        }
     }
 }
 

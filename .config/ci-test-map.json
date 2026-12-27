@@ -270,6 +270,7 @@
     "crates/ordo-host/src/platform_ops/gates.rs": "all",
     "crates/ordo-host/src/platform_ops/handles.rs": "all",
     "crates/ordo-host/src/platform_ops/manifest.rs": "all",
+    "crates/ordo-host/src/platform_ops/program_gate.rs": "all",
     "crates/ordo-host/src/platform_ops/names.rs": "all",
     "crates/ordo-host/src/platform_ops/specs.rs": "all",
     "crates/ordo-host/src/person_seats.rs": "all",

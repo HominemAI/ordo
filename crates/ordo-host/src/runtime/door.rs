@@ -265,6 +265,12 @@ pub(super) async fn platform_ops_for(
     )
     .with_engine_source(Arc::new(move || live.current().engine.clone()))
     .with_delegations(delegations);
+    if let Some(deployment) = w.serving {
+        ops = ops.with_program_gate(crate::platform_ops::program_gate::ProgramGate {
+            deployment: deployment.clone(),
+            control: w.pool.clone(),
+        });
+    }
 
     ops = with_exit_and_attest(ops, &mut w, pools, &finisher, &now, &stream);
     let ctx = OpsCtx { w: &w, now, stream };

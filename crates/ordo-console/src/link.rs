@@ -769,7 +769,7 @@ impl DoorAs<'_> {
                     window_secs: PRESENCE_SECS,
                 }
             }
-            _ => ConsoleError::Door(e),
+            _ => ConsoleError::from(e),
         })
     }
 

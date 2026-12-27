@@ -106,6 +106,10 @@ pub struct PlatformOps {
     /// wires nothing for it is a bug in the deployment, not a state a
     /// caller reaches on a correct one.
     pub apply: Option<Arc<crate::apply_op::DeploymentOps>>,
+    /// Refuses the reads that need a program before one is applied
+    /// ([`super::program_gate`]). `None` for a door built over a fixture,
+    /// which always holds one.
+    pub program_gate: Option<super::program_gate::ProgramGate>,
     /// The ops between Ordo deployments (`plan-federation-grants.md` §4,
     /// step G4): a granter's grant and recorded uses, and registering this
     /// deployment's grantee key.
@@ -255,6 +259,7 @@ impl PlatformOps {
             identities: None,
             credentials: None,
             apply: None,
+            program_gate: None,
             peer: None,
             clones: None,
             tenants: None,
@@ -347,6 +352,12 @@ impl PlatformOps {
     /// serves no control plane needs no change.
     pub fn with_apply(mut self, apply: Arc<crate::apply_op::DeploymentOps>) -> PlatformOps {
         self.apply = Some(apply);
+        self
+    }
+
+    /// Wire the refusal for a deployment with no program.
+    pub fn with_program_gate(mut self, gate: super::program_gate::ProgramGate) -> PlatformOps {
+        self.program_gate = Some(gate);
         self
     }
 

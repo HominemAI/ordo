@@ -82,6 +82,7 @@ export const REFUSAL_CLASSES = [
   'quota_exceeded',
   'human_check_failed',
   'space_paused',
+  'no_program',
   'function_error',
   'function_timeout',
   'function_oom',

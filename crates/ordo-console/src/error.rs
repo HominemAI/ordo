@@ -123,6 +123,8 @@ pub enum ConsoleError {
         url: String,
         error: crate::door::DoorError,
     },
+    /// The deployment answered `no_program`: nothing has been applied to it.
+    NoProgram,
     /// A call to the supervisor's socket failed or was refused
     /// (`crate::runtime`): it did not answer, refused the call, or a
     /// setting is wrong. `check-config` refusals and rollbacks are
@@ -266,6 +268,7 @@ impl ConsoleError {
             ConsoleError::PersonOnly => "person_only",
             ConsoleError::MovedToIdentityService { .. } => "moved_to_identity_service",
             ConsoleError::NoIdentityService => "no_identity_service",
+            ConsoleError::NoProgram => "no_program",
             ConsoleError::Identity { error, .. } if error.door_code().is_some() => {
                 "identity_refused"
             }
@@ -333,7 +336,7 @@ impl ConsoleError {
                     _ => StatusCode::FORBIDDEN,
                 }
             }
-            ConsoleError::NoIdentityService => StatusCode::CONFLICT,
+            ConsoleError::NoIdentityService | ConsoleError::NoProgram => StatusCode::CONFLICT,
             ConsoleError::Identity { error, .. } if error.retryable() => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -397,6 +400,11 @@ impl fmt::Display for ConsoleError {
                  (one of: {})",
                 owners.len(),
                 owners.join(", ")
+            ),
+            ConsoleError::NoProgram => f.write_str(
+                "No program has been applied to this deployment yet. The deployment owner \
+                 applies one with `ordo apply <dir> --host <h>` (docs/first-deployment.md), \
+                 and then this page reads it",
             ),
             ConsoleError::UnknownDeployment(h) => {
                 write!(f, "this console manages no deployment named `{h}`")

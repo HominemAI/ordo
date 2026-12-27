@@ -54,6 +54,8 @@ const SECRET: &[u8] = b"console-tenants-test-secret";
 // ════════════════════════════ the deployment ═════════════════════════════
 
 struct Door {
+    /// Every op answers this refusal while it is set.
+    refusal: Mutex<Option<(StatusCode, &'static str)>>,
     keys: ConsoleKeyOps,
     tenants: Tenants,
     revocations: Arc<MemorySessionRevocations>,
@@ -137,6 +139,9 @@ async fn op(
         AccessDecision::Allow { principal, .. } => principal,
         _ => return door_error(StatusCode::FORBIDDEN, "access_denied", "not permitted"),
     };
+    if let Some((status, code)) = *d.refusal.lock().unwrap() {
+        return door_error(status, code, "the stand-in's words");
+    }
     let params: serde_json::Map<String, Value> = if body.is_empty() {
         query.into_iter().map(|(k, v)| (k, json!(v))).collect()
     } else {
@@ -249,6 +254,7 @@ async fn serve_door() -> (Arc<Door>, String) {
         revocations,
         owner: Mutex::new(None),
         clock,
+        refusal: Mutex::new(None),
     });
     let app = Router::new()
         .route("/auth/complete", post(complete))
@@ -812,4 +818,35 @@ async fn succession_lists_opens_resolves_and_completes_with_both_touches() {
             "{action}: {audit:?}"
         );
     }
+}
+
+/// The page on a deployment nothing has been applied to names that and the
+/// step that applies a program; a busy deployment is still called busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_with_no_program_is_not_called_busy() {
+    let h = boot("noprogram").await;
+    h.touch_deployment().await;
+    let path = "tenants".to_string();
+
+    *h.door.refusal.lock().unwrap() = Some((StatusCode::CONFLICT, "no_program"));
+    let none = h.get(&path).await;
+    assert_eq!(none.status, StatusCode::CONFLICT, "{}", none.body);
+    assert_eq!(none.body["error"], "no_program", "{}", none.body);
+    let said = none.body["message"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("No program has been applied"),
+        "{}",
+        none.body
+    );
+    assert!(said.contains("ordo apply"), "{}", none.body);
+
+    *h.door.refusal.lock().unwrap() = Some((StatusCode::SERVICE_UNAVAILABLE, "server_busy"));
+    let busy = h.get(&path).await;
+    assert_eq!(
+        busy.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        busy.body
+    );
+    assert_eq!(busy.body["error"], "deployment_busy", "{}", busy.body);
 }

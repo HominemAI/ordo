@@ -150,6 +150,7 @@ mod handles;
 mod kit;
 mod manifest;
 pub mod names;
+pub mod program_gate;
 mod specs;
 
 pub use executor::PlatformExecutor;

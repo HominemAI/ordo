@@ -691,6 +691,14 @@ pub enum ErrorCode {
     /// lands. Ops the app marks `nopause`, and the platform ops listed in
     /// `ordo_host::pause`, keep answering.
     SpacePaused,
+    /// No program has been applied to this deployment, and the op reads
+    /// what the first apply creates. Nothing is wrong with the request and
+    /// nothing is busy: the deployment owner applies a program.
+    ///
+    /// **409**, with the apply family: state the caller repairs, after which
+    /// the identical call lands. Raised by the platform executor
+    /// (`ordo_host::platform_ops`).
+    NoProgram,
     /// **A backend function threw**, or answered something that is not JSON
     /// (`plan-backend-functions.md` §10, `function_error`). The app
     /// developer's code failed; the message is the function's own, scrubbed
@@ -846,6 +854,7 @@ impl ErrorCode {
             ErrorCode::SpaceUnavailable => "space_unavailable",
             ErrorCode::ServerBusy => "server_busy",
             ErrorCode::SpacePaused => "space_paused",
+            ErrorCode::NoProgram => "no_program",
             ErrorCode::FunctionError => "function_error",
             ErrorCode::FunctionTimeout => "function_timeout",
             ErrorCode::FunctionOom => "function_oom",
@@ -930,6 +939,7 @@ impl ErrorCode {
         ErrorCode::SpaceUnavailable,
         ErrorCode::ServerBusy,
         ErrorCode::SpacePaused,
+        ErrorCode::NoProgram,
         ErrorCode::FunctionError,
         ErrorCode::FunctionTimeout,
         ErrorCode::FunctionOom,
@@ -1074,6 +1084,9 @@ impl ErrorCode {
             // 27ar. The pause gate sits below the door, in the platform
             // executor, after the access check has opened.
             | ErrorCode::SpacePaused
+            // Below the door too: only the platform executor asks whether a
+            // program is in force.
+            | ErrorCode::NoProgram
             // The function host's, below the door: only a run knows how it
             // ended.
             | ErrorCode::FunctionError
@@ -1193,6 +1206,7 @@ impl ErrorCode {
             // 27ar. Held still on purpose; see the variant for why not 503
             // and not 403.
             ErrorCode::SpacePaused => StatusCode::LOCKED,
+            ErrorCode::NoProgram => StatusCode::CONFLICT,
             ErrorCode::FunctionError | ErrorCode::FunctionOom => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::FunctionTimeout => StatusCode::GATEWAY_TIMEOUT,
             ErrorCode::FunctionBusy => StatusCode::TOO_MANY_REQUESTS,

@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 const [door, page, state] = process.argv.slice(2);
 for (const name of ['owner', 'cache-owner']) {
   const response = await fetch(`${door}/auth/complete`, {
@@ -14,25 +14,22 @@ for (const name of ['owner', 'cache-owner']) {
   writeFileSync(`${state}/${name}-secret`, secret, { mode: 0o600 });
 }
 
-// A real passkey owner for browser workflows. Only the virtual authenticator's
+// A passkey owner for browser workflows, enrolled in the browser under test
+// (E2E_BROWSER) on the passkey device every suite uses. Only that device's
 // credentials are persisted in the private, throwaway stack directory.
-const { chromium } = await import('@playwright/test');
-const browser = await chromium.launch();
+const playwright = await import('@playwright/test');
+// This runs under plain Node, so the shared TypeScript helper (no imports of
+// its own) is compiled here.
+const ts = (await import('typescript')).default;
+const helper = ts.transpileModule(readFileSync(new URL('../../e2e-shared/passkeys.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const { passkeyDevice } = await import(`data:text/javascript,${encodeURIComponent(helper)}`);
+const browser = await playwright[process.env.E2E_BROWSER || 'chromium'].launch();
 try {
   const context = await browser.newContext();
   const tab = await context.newPage();
-  const cdp = await context.newCDPSession(tab);
-  await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
-    options: {
-      protocol: 'ctap2',
-      transport: 'internal',
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
+  const device = await passkeyDevice(tab);
   await tab.goto(`${page}/studio`);
   await tab.getByText('Create a passkey', { exact: true }).click();
   await tab.getByLabel('Your name (required)').fill('Studio browser owner');
@@ -45,8 +42,7 @@ try {
   const principal = Buffer.from(saved.token.split('.')[0], 'base64url').toString().split('|')[1];
   if (!principal) throw new Error('Browser owner registration returned no principal');
   writeFileSync(`${state}/browser-owner-principal`, principal, { mode: 0o600 });
-  const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
-  writeFileSync(`${state}/browser-owner-credentials.json`, JSON.stringify(credentials), { mode: 0o600 });
+  writeFileSync(`${state}/browser-owner-credentials.json`, JSON.stringify(await device.list()), { mode: 0o600 });
 } finally {
   await browser.close();
 }

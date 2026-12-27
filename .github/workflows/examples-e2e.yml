@@ -209,12 +209,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('examples/marketing-site/e2e/package-lock.json') }}
+          key: playwright-${{ runner.os }}-chromium-firefox-${{ hashFiles('examples/marketing-site/e2e/package-lock.json') }}
 
-      - name: Install Chromium
+      - name: Install Chromium and Firefox
         if: env.REACHED == 'true'
         working-directory: examples/marketing-site/e2e
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox
 
       - name: Start the application S3 fixture
         if: ${{ env.REACHED == 'true' && !inputs.public_only }}
@@ -232,6 +232,20 @@ jobs:
         run: |
           if [ "$PUBLIC_ONLY" = true ]; then
             npx playwright test tests/api/public-never-leaks.spec.ts tests/api/public-cache.spec.ts tests/browser/public-never-leaks.spec.ts
+          else
+            npx playwright test
+          fi
+
+      # A second stack of its own: its owner is enrolled by Firefox.
+      - name: Run the browser use cases in Firefox
+        if: ${{ !cancelled() && env.REACHED == 'true' }}
+        working-directory: examples/marketing-site/e2e
+        env:
+          E2E_BROWSER: firefox
+          PUBLIC_ONLY: ${{ inputs.public_only }}
+        run: |
+          if [ "$PUBLIC_ONLY" = true ]; then
+            npx playwright test tests/browser/public-never-leaks.spec.ts
           else
             npx playwright test
           fi
@@ -273,6 +287,7 @@ jobs:
             examples/marketing-site/e2e/test-results/
             examples/marketing-site/e2e/report/
             examples/marketing-site/e2e/.stack/*.log
+            examples/marketing-site/e2e/.stack-firefox/*.log
 
   changes-teamspace:
     name: changes (teamspace e2e)
@@ -419,12 +434,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('examples/teamspace/e2e/package-lock.json') }}
+          key: playwright-${{ runner.os }}-chromium-firefox-${{ hashFiles('examples/teamspace/e2e/package-lock.json') }}
 
-      - name: Install Chromium
+      - name: Install Chromium and Firefox
         if: env.REACHED == 'true'
         working-directory: examples/teamspace/e2e
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox
 
       # Playwright starts the stack (stack.sh) and stops it at the end.
       - name: Run the use cases

@@ -33,6 +33,7 @@ pub mod sealed;
 pub mod secevent;
 pub mod spacedb;
 pub mod triggers;
+pub mod turn;
 pub mod undo;
 pub mod webhook;
 pub mod witness;
@@ -47,6 +48,8 @@ pub use overlay::PoolOverlay;
 pub use secevent::SecurityLogTx;
 
 use std::sync::Arc;
+
+use turn::Alone;
 
 // ── the read executor ────────────────────────────────────────────────────
 
@@ -816,7 +819,7 @@ impl Executor {
             .expect("write log")
             .open_batch(correlation.clone());
         let out = self
-            .racing(true, |alone| {
+            .racing(Alone::for_request, |alone| {
                 let w = work.clone();
                 self.attempt(
                     log.clone(),
@@ -834,19 +837,21 @@ impl Executor {
 
     /// The one retry loop: `attempt`, again from scratch each time it loses
     /// a race with another write, up to `ORDO_WRITE_RETRIES` more times. It
-    /// is told whether to take its turn alone ([`runs_alone`]), which holds
-    /// up every write in the database, of every tenant, until it commits. A
-    /// request's write may; `may_stop_all` is false for work nobody waits
-    /// for, which is put back instead when it keeps losing.
-    async fn racing<F, Fut, T>(&self, may_stop_all: bool, mut attempt: F) -> Result<T, ExecFail>
+    /// is told which other writes to hold up until it commits, by `alone`
+    /// from the number of the try and how many there are.
+    async fn racing<F, Fut, T>(
+        &self,
+        alone: fn(u32, u32) -> Alone,
+        mut attempt: F,
+    ) -> Result<T, ExecFail>
     where
-        F: FnMut(bool) -> Fut,
+        F: FnMut(Alone) -> Fut,
         Fut: std::future::Future<Output = Result<T, ExecFail>>,
     {
         let attempts = self.pool.write_attempts();
         let mut last = None;
         for n in 1..=attempts {
-            match attempt(may_stop_all && runs_alone(n, attempts)).await {
+            match attempt(alone(n, attempts)).await {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
                     last = Some(e);
                     self.pool.lost_race(&self.space.0, n, attempts).await;
@@ -883,7 +888,7 @@ impl Executor {
         append_to: Option<ordo_commandlog::SpaceId>,
         peers: Option<peer_reads::PeerWrite>,
     ) -> Result<Option<serde_json::Value>, ExecFail> {
-        self.racing(true, |alone| {
+        self.racing(Alone::for_request, |alone| {
             self.write_attempt(
                 fixture.clone(),
                 log.clone(),
@@ -917,7 +922,7 @@ impl Executor {
         agent: Option<String>,
         lease: Option<(String, String)>,
         append_to: Option<ordo_commandlog::SpaceId>,
-        alone: bool,
+        alone: Alone,
         peers: Option<peer_reads::PeerWrite>,
     ) -> Result<Option<serde_json::Value>, ExecFail> {
         self.attempt(log, lease, append_to, alone, peers, move |db, log| {
@@ -985,7 +990,7 @@ impl Executor {
         log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
         lease: Option<(String, String)>,
         append_to: Option<ordo_commandlog::SpaceId>,
-        alone: bool,
+        alone: Alone,
         peers: Option<peer_reads::PeerWrite>,
         work: W,
     ) -> Result<Option<serde_json::Value>, ExecFail>
@@ -1021,11 +1026,17 @@ impl Executor {
         // dual writes, whatever this node has read.
         // **A turn alone** for a write that already lost to other writes:
         // the in-flight writes end first and new ones wait, so this try
-        // cannot be cancelled by them (`overlay::take_turn`).
-        let turn = if alone {
-            overlay::take_turn(&tx).await
-        } else {
-            Ok(())
+        // cannot be cancelled by them (`overlay::take_turn`). A run holds up
+        // its own tenant's only (`turn::hold_tenant`).
+        let (tx, turn) = match (alone, &append_to) {
+            (Alone::InDatabase, _) => {
+                let turn = overlay::take_turn(&tx).await;
+                (tx, turn)
+            }
+            (Alone::InTenant, Some(space)) => turn::hold_tenant(&self.pool, tx, space)
+                .await
+                .map_err(ExecFail::Pool)?,
+            _ => (tx, Ok(())),
         };
         let renames = match turn {
             Ok(()) => overlay::renames_in(&tx).await,
@@ -1601,7 +1612,7 @@ impl Executor {
             log,
             None,
             Some(self.chain_space()),
-            false,
+            Alone::No,
             None,
             move |db, log| {
                 log.act_for(agent);
@@ -1648,7 +1659,7 @@ impl Executor {
             log,
             None,
             Some(self.chain_space()),
-            false,
+            Alone::No,
             None,
             move |db, log| work(db, log),
         )
@@ -1662,11 +1673,18 @@ impl Executor {
     /// lost a race with another write is made again, as an op's is. A lost
     /// race is ordinary for a run and not its failure. Unlike an op's, no try
     /// takes the database for itself: a run's body may be slow, and every
-    /// tenant's writes would wait for it.
+    /// tenant's writes would wait for it. The last try holds up the writes of
+    /// its own tenant ([`Alone::for_run`]), or a slow run beside steady writes
+    /// would never commit.
+    ///
+    /// `turn` is the tenant's turn to write ([`turn::write_turn`]), taken
+    /// before this. It is kept until the commit, over every try. `None` for
+    /// work that did not come from a queue.
     pub async fn platform_write_served<W>(
         &self,
         log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
         peers: Option<peer_reads::PeerWrite>,
+        turn: Option<turn::WriteTurn>,
         work: W,
     ) -> Result<serde_json::Value, ExecFail>
     where
@@ -1678,19 +1696,21 @@ impl Executor {
             + Send
             + 'static,
     {
-        self.racing(false, |alone| {
-            let w = work.clone();
-            self.attempt(
-                log.clone(),
-                None,
-                Some(self.chain_space()),
-                alone,
-                peers.clone(),
-                move |db, log| w(db, log),
-            )
-        })
-        .await
-        .map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
+        let out = self
+            .racing(Alone::for_run, |alone| {
+                let w = work.clone();
+                self.attempt(
+                    log.clone(),
+                    None,
+                    Some(self.chain_space()),
+                    alone,
+                    peers.clone(),
+                    move |db, log| w(db, log),
+                )
+            })
+            .await;
+        drop(turn);
+        out.map(|o| o.unwrap_or_else(|| serde_json::Value::Array(Vec::new())))
     }
 }
 

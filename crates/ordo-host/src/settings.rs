@@ -2096,10 +2096,22 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 300"#,
     ),
     s(
+        "ORDO_TRIGGERS_TURN_WAIT_SECS",
+        "Workers and periods",
+        r#"10 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
         "ORDO_TRIGGERS_RUN_MAX_SECS",
         "Workers and periods",
         r#"`ORDO_FN_WALL_CEILING_SECS` + 60"#,
         r#"30 to 90000"#,
+    ),
+    s(
+        "ORDO_WORKER_QUARANTINE_AFTER",
+        "Workers and periods",
+        r#"10"#,
+        r#"2 to 1000"#,
     ),
     s(
         "ORDO_WORKER_SHUTDOWN_GRACE_SECS",

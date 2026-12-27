@@ -71,6 +71,7 @@ pub const CLAIM_ROWS_ENV: &str = "ORDO_TRIGGERS_CLAIM_ROWS";
 pub const MAX_ATTEMPTS_ENV: &str = "ORDO_TRIGGERS_MAX_ATTEMPTS";
 pub const BACKOFF_MAX_ENV: &str = "ORDO_TRIGGERS_BACKOFF_MAX_SECS";
 pub const BUSY_WAIT_ENV: &str = "ORDO_TRIGGERS_BUSY_WAIT_SECS";
+pub const TURN_WAIT_ENV: &str = "ORDO_TRIGGERS_TURN_WAIT_SECS";
 pub const RUN_MAX_ENV: &str = "ORDO_TRIGGERS_RUN_MAX_SECS";
 pub const QUEUE_POOL_SIZE_ENV: &str = "ORDO_PG_QUEUE_POOL_SIZE";
 /// How long the workers get at shutdown, in seconds: 1 to 3600, 10 when
@@ -98,6 +99,9 @@ pub struct ClaimSettings {
     /// `ORDO_TRIGGERS_BUSY_WAIT_SECS`: how long a run waits after the
     /// deployment was too busy for it.
     pub busy_wait_secs: u64,
+    /// `ORDO_TRIGGERS_TURN_WAIT_SECS`: how long a run waits for its tenant's
+    /// turn to write before it is put back.
+    pub turn_wait_secs: u64,
     /// `ORDO_TRIGGERS_RUN_MAX_SECS`: the longest 1 run may take. Unset, the
     /// longest a function may run plus 60.
     pub run_max_secs: u64,
@@ -114,6 +118,7 @@ impl Default for ClaimSettings {
             claim_rows: 256,
             retries: Retries::default(),
             busy_wait_secs: 1,
+            turn_wait_secs: 10,
             run_max_secs: 960,
             queue_pool_size: 2,
         }
@@ -191,6 +196,7 @@ impl ClaimSettings {
                 backoff_max_secs: whole(BACKOFF_MAX_ENV, d.retries.backoff_max_secs, 1, 86_400)?,
             },
             busy_wait_secs: whole(BUSY_WAIT_ENV, d.busy_wait_secs, 1, 300)?,
+            turn_wait_secs: whole(TURN_WAIT_ENV, d.turn_wait_secs, 1, 300)?,
             run_max_secs,
             queue_pool_size: whole(QUEUE_POOL_SIZE_ENV, d.queue_pool_size, 1, 32)?,
         })
@@ -271,6 +277,13 @@ pub fn workers(
 /// at most half of the free places, and at least every [`LOOK_EVERY`] a round
 /// of claims leaves out the tenants that already had theirs ([`Round`]).
 ///
+/// **A run in its tenant's line does not count as waiting to begin.** It holds
+/// no connection, and it waits for its own tenant's runs, not for room here
+/// ([`Start::write_turn`]). Counted, 1 tenant's line would stop the claims of
+/// every other. Not counted at all, claims would pile that tenant's runs up
+/// here. So a tenant with [`Runs::long_line`] runs in line has no more
+/// claimed until the line is shorter.
+///
 /// A run that ends as busy is put back and spared. One refused at its
 /// tenant's share of the connections, or by a database of the tenant's own,
 /// has that tenant left alone for a busy wait; one refused by the pool
@@ -322,6 +335,9 @@ struct Round {
     /// When the ones left out are looked for next. Not on every claim: that
     /// look reads past the whole backlog of the served.
     next: Instant,
+    /// The tenants whose lines were too long when a look found nothing else.
+    /// Until 1 is shorter, or `next`, another look would find the same.
+    in_line: Vec<String>,
 }
 
 /// How a claim is made: how many it may take, and whose runs it leaves.
@@ -330,6 +346,8 @@ struct Look {
     skip: Vec<String>,
     /// It leaves the tenants already served.
     of_the_rest: bool,
+    /// The tenants it leaves because their lines are long.
+    in_line: Vec<String>,
 }
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -357,6 +375,7 @@ impl TriggersRunner {
                 round: Mutex::new(Round {
                     served: HashSet::new(),
                     next: Instant::now(),
+                    in_line: Vec::new(),
                 }),
                 apart: tokio::sync::Mutex::default(),
                 finished: AtomicU64::new(0),
@@ -462,21 +481,34 @@ impl Runs {
     fn look(&self, ctx: &WorkerCtx) -> Option<Look> {
         let most = self.settings.claim_rows as usize;
         let room = most.saturating_sub(self.leases.waiting(Runs::waits_at_most(ctx)));
+        let lines = self.leases.lines();
+        let is_long = |t: &String| lines.get(t).is_some_and(|n| *n >= self.long_line());
         let round = held(&self.round);
-        let of_the_rest = !round.served.is_empty() && round.next <= Instant::now();
+        let due = round.next <= Instant::now();
+        if !due && !round.in_line.is_empty() && round.in_line.iter().all(is_long) {
+            return None;
+        }
+        let of_the_rest = !round.served.is_empty() && due;
         // A round takes what room there is. Otherwise not for a few at a
         // time: 3 quarters of the most are waiting, so nothing stands idle.
         if room == 0 || (!of_the_rest && room * 4 < most) {
             return None;
         }
+        let in_line: Vec<String> = lines.keys().filter(|t| is_long(t)).cloned().collect();
         let mut skip = self.left_alone();
+        skip.extend(in_line.iter().cloned());
         if of_the_rest {
             skip.extend(round.served.iter().cloned());
         }
         Some(Look {
-            n: room.div_ceil(2),
+            // Fewer while there is a line, or 1 claim would make it long.
+            n: match lines.is_empty() {
+                true => room.div_ceil(2),
+                false => room.div_ceil(2).min(self.long_line()),
+            },
             skip,
             of_the_rest,
+            in_line,
         })
     }
 
@@ -490,8 +522,18 @@ impl Runs {
             // Nobody is left out: the next round starts from the front.
             round.served.clear();
             round.next = Instant::now() + LOOK_EVERY;
+            round.in_line = look.in_line.clone();
+        } else {
+            round.in_line.clear();
         }
-        full || look.of_the_rest
+        full || look.of_the_rest || !look.in_line.is_empty()
+    }
+
+    /// From how many runs in line on a tenant has no more claimed. An eighth
+    /// of what 1 claim may take: enough that a line of short runs does not
+    /// run dry between 2 looks.
+    fn long_line(&self) -> usize {
+        (self.settings.claim_rows as usize).div_ceil(8)
     }
 
     /// A claim could not be made. The database is away or busy, which is no
@@ -600,7 +642,11 @@ impl Runs {
         run: &Run,
         lease: &Lease,
     ) -> Option<Settle> {
-        let start = Start::new(lease.mark(), self.queue.clone());
+        let start = Start::new(
+            lease.mark(),
+            self.queue.clone(),
+            Duration::from_secs(self.settings.turn_wait_secs),
+        );
         let longest = Duration::from_secs(self.settings.run_max_secs);
         // Being cut drops the handler, and a routine's open transaction
         // never commits.
@@ -622,6 +668,11 @@ impl Runs {
             Ok(Ok(Err(why))) => {
                 if why.store_class().is_some_and(|c| c.is_busy()) {
                     return Some(self.spare(ctx, run, &why).await);
+                }
+                if start.passed_over() {
+                    // The tenant's other runs were still writing. It did not
+                    // begin, and the tenant is not busy: they go on.
+                    return Some(self.put_back(ctx, run));
                 }
                 if raced(&why) {
                     // Every try lost to another write of the tenant, and
@@ -651,6 +702,8 @@ impl Runs {
                     .unwrap_or_else(|| "a panic with no message".into());
                 format!("the run panicked: {what}").into()
             }
+            // It waited that long to begin.
+            Err(Cut::TooLong) if !start.begun() => return Some(self.put_back(ctx, run)),
             Err(Cut::TooLong) => format!(
                 "the run was stopped after {} s, the most {RUN_MAX_ENV} allows",
                 longest.as_secs()
@@ -959,6 +1012,7 @@ mod tests {
             (MAX_ATTEMPTS_ENV, "5", "0", "21"),
             (BACKOFF_MAX_ENV, "64", "0", "86401"),
             (BUSY_WAIT_ENV, "1", "0", "301"),
+            (TURN_WAIT_ENV, "10", "0", "301"),
             (RUN_MAX_ENV, "960", "29", "90001"),
             (QUEUE_POOL_SIZE_ENV, "2", "0", "33"),
         ] {
@@ -977,6 +1031,7 @@ mod tests {
                 (MAX_ATTEMPTS_ENV, "20"),
                 (BACKOFF_MAX_ENV, "86400"),
                 (BUSY_WAIT_ENV, "300"),
+                (TURN_WAIT_ENV, "1"),
                 (RUN_MAX_ENV, "901"),
                 (QUEUE_POOL_SIZE_ENV, "32"),
             ],
@@ -992,6 +1047,7 @@ mod tests {
             }
         );
         assert_eq!((set.busy_wait_secs, set.run_max_secs), (300, 901));
+        assert_eq!(set.turn_wait_secs, 1);
         assert_eq!(set.queue_pool(&PoolConfig::from_env()).size, 32);
     }
 

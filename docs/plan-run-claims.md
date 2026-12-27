@@ -216,7 +216,12 @@ These replace what 5.3, 5.6, 5.7 and section 9 say.
 - **A tenant at its share is told apart from a full pool** (`PoolError::SpaceSaturated`). The first skips the tenant. The second pauses the claims, unless the pool is the tenant's own.
 - **A routine's write is tried again when it loses a race** (`40001`), as a request's is. It was tried once, which the serial runner hid.
 - The queue pool waits for a connection for a sixth of the lease, not 2 s, so runs that all end together are not refused their settles.
-- There is no gate and no reserve for requests (section 9, pull request 6). Measured cost, 300 runs of 200 ms and 20 writes a second in 1 tenant: the writes took 3.0 to 4.6 s at the median and 23 to 52 of 100 were refused as busy, on pools of 2, 4 and 8 alike. The runs took 64 s on each: writes that overlap in 1 tenant lose a serialization race and are tried again, so they go about 1 at a time. The pool is not what limits them. Work outside the tenant was not slowed from 4 connections up.
+- There is no gate and no reserve for requests (section 9, pull request 6). Measured cost before the write turn below, 300 runs of 200 ms and 20 writes a second in 1 tenant: the writes took 3.0 to 4.6 s at the median and 23 to 52 of 100 were refused as busy, on pools of 2, 4 and 8 alike. The runs took 64 s on each: writes that overlap in 1 tenant lose a serialization race and are tried again, so they go about 1 at a time. The pool is not what limits them. Work outside the tenant was not slowed from 4 connections up.
+- **The write turn** (owner, 2026-12-26; `ordo_exec::turn`). A tenant's runs write 1 after another on each replica. A run waits for its turn before it takes a connection, and is put back uncounted when it does not come in time. Requests never take it. It is per replica: nothing depends on it to be correct.
+- A run in line does not count as waiting to begin, and a tenant with a long line has no more claimed. So 1 tenant's line stops no other tenant's claims.
+- **A run's last try holds up its own tenant's writes** (`turn::hold_tenant`: the append lock, taken before the snapshot). Measured without it: 5 runs of 200 ms beside 20 page writes a second, and none had committed after 30 s. With it all 5 had after 6.3 s, 1 round of tries each. Over 140 runs, 2 needed a second round: Postgres can still cancel the last try for a read/write dependency. So the bound is 1 round of tries, rarely 2, after its turn comes; it is not absolute. No try of a run holds up another tenant directly.
+- Same load with the turn: page writes 8 to 115 ms at the median, 0.23 to 0.65 s at the 99th percentile, none refused. The 300 runs took 73 s, not 64, because they give way.
+- **Left:** page writes that a run held up start again together. The ones that lose twice take the database-wide turn (`overlay::take_turn`), and that is what slows another tenant's writes: 0.19 to 0.62 s at the 99th percentile.
 
 ## 6. Table changes and the upgrade path
 
@@ -285,6 +290,7 @@ Each gets a row in `docs/settings.md` and an entry in `ordo_host::settings::REGI
 | `ORDO_TRIGGERS_MAX_ATTEMPTS` | Counted attempts before a dead letter. Replaces `MAX_ATTEMPTS = 5` (`triggers.rs:502`) | 5 | 1 | 20 | 2 |
 | `ORDO_TRIGGERS_BACKOFF_MAX_SECS` | Longest wait between attempts. Replaces the 6 in `1 << min(attempts, 6)` (`triggers.rs:505-507`) | 64 | 1 | 86400 | 2 |
 | `ORDO_TRIGGERS_BUSY_WAIT_SECS` | Wait before a busy run is due again, jittered from half to one and a half. Also how long a busy tenant is skipped and claiming pauses | 1 | 1 | 300 | 2 |
+| `ORDO_TRIGGERS_TURN_WAIT_SECS` | How long a run waits for its tenant's turn to write before it is put back, uncounted (5.10) | 10 | 1 | 300 | 2 |
 | `ORDO_TRIGGERS_RUN_MAX_SECS` | Longest 1 run may take on a live replica before it is dropped and settled as failed. Must exceed `ORDO_FN_WALL_CEILING_SECS` | that ceiling plus 60 | 30 | 90000 | 2 |
 | `ORDO_PG_QUEUE_POOL_SIZE` | Connections claim, renew and settle use, apart from the request pool | 2 | 1 | 32 | 2 |
 | `ORDO_WORKER_SHUTDOWN_GRACE_SECS` | How long workers get at shutdown before unfinished runs are released. Replaces the literal 10 (`serving.rs:284`) | 10 | 1 | 3600 | 2 |

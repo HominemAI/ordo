@@ -228,9 +228,10 @@ See `howto-pause.md` for what a pause is.
 - What does limit them is the database. Each run that writes needs a connection, and one tenant's runs and requests together may hold only that tenant's share (`ORDO_PG_SPACE_RESERVE` in `settings.md`).
 - A run that gets no connection in time is put back for about a second and tried again. That is not a failed attempt, and it is never given up on for it. `ordo_trigger_spared_total` counts these, by listener.
 - **Nothing is held back for requests.** They wait for the same connections as the runs.
-- **Writes in one tenant that overlap are tried again until one at a time gets through.** So a tenant's slow runs that write take about as long together as they would one after another, and people's writes in that tenant wait among them. Measured 2026-12-26 with 300 runs of 200 ms each in one tenant and 20 writes a second beside them: half the writes that got through took over 3 s, and a quarter to a half were refused as `server_busy`. Without the runs they took 5 ms.
-- A larger pool or a lower `ORDO_TRIGGERS_CLAIM_ROWS` did not change that. Shorter runs do: write fewer rows a run.
-- Work outside that tenant was not slowed with 4 connections or more. With 2, it waited over a second.
+- **Writes in one tenant that overlap cannot both commit; one starts again.** So a tenant's runs take turns to write on each server. A run waits for its turn without a connection, for `ORDO_TRIGGERS_TURN_WAIT_SECS` at most, 10 s by default. Then it is put back, which is not a failed attempt.
+- A person's write never waits for that turn. It can overlap the 1 run that is writing, and then the run gives way and starts again.
+- **A run that gave way on every try but its last holds up the tenant's other writes on that one**, until it commits. Without this a slow run in a tenant whose pages are written all the time would never end. Rarely the database cancels that try too, and the run is put back for another round. The number of tries is `ORDO_WRITE_RETRIES` plus 1. Pages of that tenant can then wait about as long as 1 run takes, so keep the writes of a run short.
+- Measured 2026-12-26 with 300 runs of 200 ms each in one tenant and 20 writes a second beside them for 10 s: half of those writes took at most 8 to 115 ms, by pool size, 99 of 100 at most 0.23 to 0.65 s, and none was refused. Another tenant's writes in the same database took at most 8 to 79 ms and 0.19 to 0.62 s. Without the runs, half took 6 to 12 ms. The runs took 73 s together.
 - A run may take `ORDO_TRIGGERS_RUN_MAX_SECS` at most. Past it the run is stopped and counts as failed.
 
 ### When a server stops in the middle of a run

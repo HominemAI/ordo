@@ -1548,15 +1548,27 @@ async fn runner_on(
     Arc<ordo_exec::lease::Leases>,
     ordo_host::supervisor::Supervisor,
 ) {
+    let settings = ordo_host::trigger_runs::ClaimSettings {
+        claim_rows,
+        ..Default::default()
+    };
+    runner_with(db, size, settings).await
+}
+
+async fn runner_with(
+    db: &str,
+    size: usize,
+    settings: ordo_host::trigger_runs::ClaimSettings,
+) -> (
+    runtime::Runtime,
+    Arc<ordo_exec::lease::Leases>,
+    ordo_host::supervisor::Supervisor,
+) {
     use ordo_host::supervisor::{Plan, Supervisor};
-    use ordo_host::trigger_runs::{ClaimSettings, TriggersRenew, TriggersRunner};
+    use ordo_host::trigger_runs::{TriggersRenew, TriggersRunner};
     let mut cfg = config(db);
     cfg.pg.size = size;
     let rt = runtime::assemble(cfg).await.expect("assembles");
-    let settings = ClaimSettings {
-        claim_rows,
-        ..ClaimSettings::default()
-    };
     let leases = ordo_exec::lease::Leases::new(
         ordo_exec::triggers::RUNS,
         ordo_exec::lease::BootId::mint(),
@@ -1591,9 +1603,13 @@ async fn runner_on(
 }
 
 async fn enqueue_counts(pool: &Pool, n: usize) {
+    enqueue_counts_in(pool, SPACE, n).await
+}
+
+async fn enqueue_counts_in(pool: &Pool, space: &str, n: usize) {
     pool.rows(&format!(
         "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
-         SELECT '{SPACE}', 'r' || i, 'routine:count', 'clock-' || i \
+         SELECT '{space}', 'r' || i, 'routine:count', 'clock-' || i \
          FROM generate_series(1, {n}) AS i"
     ))
     .await
@@ -1654,6 +1670,59 @@ async fn a_thousand_runs_on_a_small_pool_all_finish_and_none_is_given_up_on() {
     stop(Arc::new(sup)).await;
 }
 
+/// A run's write holds its connection for 200 ms. A page's does not.
+const SLOW_COUNTS: &str = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
+     BEGIN IF NEW.\"n\" = 0 THEN PERFORM pg_sleep(0.2); END IF; RETURN NEW; END $$; \
+     CREATE TRIGGER slow BEFORE INSERT ON \"counters\" \
+     FOR EACH ROW EXECUTE FUNCTION slow()";
+
+/// What became of the writes 1 tenant sent.
+struct Writes {
+    took: Vec<Duration>,
+    sent: usize,
+    /// By the first words of the refusal.
+    refused: std::collections::BTreeMap<String, usize>,
+}
+
+impl Writes {
+    fn of(made: Vec<(Duration, Option<String>)>) -> Writes {
+        let mut w = Writes {
+            took: Vec::new(),
+            sent: made.len(),
+            refused: Default::default(),
+        };
+        for (elapsed, refusal) in made {
+            match refusal {
+                None => w.took.push(elapsed),
+                Some(why) => {
+                    let word = why.split(':').next().unwrap_or_default().to_string();
+                    *w.refused.entry(word).or_default() += 1
+                }
+            }
+        }
+        w.took.sort();
+        w
+    }
+
+    fn at(&self, percent: usize) -> Duration {
+        let at = self.took.len() * percent / 100;
+        self.took.get(at).copied().unwrap_or(Duration::MAX)
+    }
+}
+
+impl std::fmt::Display for Writes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "p50 {:?} p99 {:?}, of {} refused {:?}",
+            self.at(50),
+            self.at(99),
+            self.sent,
+            self.refused
+        )
+    }
+}
+
 /// What a backlog of slow runs costs the writes people make in the same
 /// tenant, and how fast short runs go. A measurement: it asserts that
 /// everything finishes, and prints the rest.
@@ -1669,20 +1738,10 @@ async fn requests_beside_a_backlog_of_slow_runs() {
         (2, 256, RUNS),
         (4, 256, RUNS),
         (8, 256, RUNS),
-        (2, 16, RUNS),
-        (4, 16, RUNS),
-        (8, 16, RUNS),
     ] {
         let pool = deploy(DB, COUNTS).await;
-        // A routine's row holds its connection for 200 ms.
-        pool.rows(
-            "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN IF NEW.\"n\" = 0 THEN PERFORM pg_sleep(0.2); END IF; RETURN NEW; END $$; \
-             CREATE TRIGGER slow BEFORE INSERT ON \"counters\" \
-             FOR EACH ROW EXECUTE FUNCTION slow()",
-        )
-        .await
-        .unwrap();
+        add_twin(DB);
+        pool.rows(SLOW_COUNTS).await.unwrap();
         let (rt, _, sup) = runner_on(DB, size, claim_rows).await;
         let rt = Arc::new(rt);
         enqueue_counts(&pool, runs).await;
@@ -1698,68 +1757,26 @@ async fn requests_beside_a_backlog_of_slow_runs() {
             }
         });
         // 1 write every 50 ms for 10 s, each on its own as requests are.
-        // Beside each, 1 statement charged to no tenant's share: what
-        // another tenant's work on the same pool meets.
+        // Beside each, the same write in another tenant of the database.
         let mut writes = tokio::task::JoinSet::new();
         let mut others = tokio::task::JoinSet::new();
         for _ in 0..200 {
-            let shared = rt.pool.clone();
-            others.spawn(async move {
-                let sent = std::time::Instant::now();
-                let ok = shared.rows("SELECT 1").await.is_ok();
-                (sent.elapsed(), ok)
-            });
-            let rt = rt.clone();
-            writes.spawn(async move {
-                let sent = std::time::Instant::now();
-                let bound = match rt.spaces.resolve(SPACE).await {
-                    Ok(bound) => bound,
-                    Err(e) => return (sent.elapsed(), Some(e.to_string())),
-                };
-                let f = bound.view.fixture.clone();
-                let wrote = bound
-                    .view
-                    .exec
-                    .write_chained(
-                        f,
-                        bound.log.clone(),
-                        "addCounter($n: 1, $d: 1)".into(),
-                        "mem_1".into(),
-                        None,
-                    )
-                    .await;
-                (sent.elapsed(), wrote.err().map(|e| e.to_string()))
-            });
+            for (space, into) in [(SPACE, &mut writes), (TWIN, &mut others)] {
+                let rt = rt.clone();
+                into.spawn(async move {
+                    let sent = std::time::Instant::now();
+                    let wrote = write_in(&rt, space).await;
+                    (sent.elapsed(), wrote.err())
+                });
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let mut took = Vec::new();
-        let mut refused = std::collections::BTreeMap::<String, usize>::new();
-        while let Some(done) = writes.join_next().await {
-            let (elapsed, wrote) = done.unwrap();
-            match wrote {
-                None => took.push(elapsed),
-                Some(why) => {
-                    let word = why.split(':').next().unwrap_or_default().to_string();
-                    *refused.entry(word).or_default() += 1
-                }
-            }
-        }
-        took.sort();
-        let mut beside: Vec<_> = others.join_all().await;
-        let beside_refused = beside.iter().filter(|(_, ok)| !ok).count();
-        beside.retain(|(_, ok)| *ok);
-        beside.sort();
-        let at = |q: usize| took.get(took.len() * q / 100).copied().unwrap_or_default();
+        let own = Writes::of(writes.join_all().await);
+        let other = Writes::of(others.join_all().await);
         let done = tokio::time::timeout(Duration::from_secs(150), emptied).await;
         println!(
-            "MEASURED pool {size} claim_rows {claim_rows} runs {runs}: writes p50 {:?} p95 {:?} \
-             max {:?}, of 200 refused {refused:?}; outside the tenant p50 {:?} p95 {:?}, {beside_refused} \
-             refused; runs done in {:?}, {} spared",
-            at(50),
-            at(95),
-            took.last().copied().unwrap_or_default(),
-            beside.get(beside.len() / 2).map(|b| b.0),
-            beside.get(beside.len() * 95 / 100).map(|b| b.0),
+            "MEASURED pool {size} runs {runs}: the tenant's writes {own}; another tenant's {other}; \
+             runs done in {:?}, {} spared",
             done.as_ref().map(|d| *d.as_ref().unwrap()),
             spared(&rt),
         );
@@ -1823,8 +1840,8 @@ async fn write_in(rt: &runtime::Runtime, space: &str) -> Result<(), String> {
 }
 
 /// A run whose write loses 5 tries to other writes of its tenant. On no try
-/// does it hold up a write of another tenant in the same database, nor one
-/// of its own.
+/// does it hold up a write of another tenant in the same database, and one of
+/// its own only on the last.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_keeps_losing_never_stops_another_tenant_s_writes() {
     const DB: &str = "ordo_rt_routine_loses";
@@ -1839,18 +1856,17 @@ async fn a_run_that_keeps_losing_never_stops_another_tenant_s_writes() {
     let wrote = bound
         .view
         .exec
-        .platform_write_served(bound.log.clone(), None, move |db, log| {
+        .platform_write_served(bound.log.clone(), None, None, move |db, log| {
             let out = f.run_write_on(db, log, "addCounter($n: 0, $d: 1)", Some("mem_1"))?;
-            if made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 5 {
-                tokio::runtime::Handle::current().block_on(async {
-                    for space in [TWIN, SPACE] {
-                        tokio::time::timeout(Duration::from_secs(20), write_in(&beside, space))
-                            .await
-                            .unwrap_or_else(|_| panic!("a write of {space} was held up"))
-                            .unwrap();
-                    }
-                });
-            }
+            let last = made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 5;
+            tokio::runtime::Handle::current().block_on(async {
+                for space in if last { &[TWIN][..] } else { &[TWIN, SPACE] } {
+                    tokio::time::timeout(Duration::from_secs(20), write_in(&beside, space))
+                        .await
+                        .unwrap_or_else(|_| panic!("a write of {space} was held up"))
+                        .unwrap();
+                }
+            });
             Ok(out)
         })
         .await;
@@ -1913,6 +1929,136 @@ async fn a_run_cut_during_its_commit_may_have_committed_and_runs_again() {
     .await;
     assert!(again, "census: {}", sup.health());
     assert_eq!(column(&pool, count).await, ["2"]);
+    drop(rt);
+    stop(Arc::new(sup)).await;
+}
+
+/// How many runs of `space` are queued.
+async fn queued_in(pool: &Pool, space: &str) -> usize {
+    let count = format!("SELECT count(*) FROM \"$triggerruns\" WHERE \"space\" = '{space}'");
+    column(pool, &count).await[0].parse().unwrap()
+}
+
+/// A run waits for its tenant's turn to write for as long as the setting
+/// says. Then it is put back with no attempt counted. A person's write in
+/// the tenant never waits for the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_turn_does_not_come_is_put_back_and_a_request_never_waits_for_it() {
+    const DB: &str = "ordo_rt_routine_turn";
+    let pool = deploy(DB, COUNTS).await;
+    let turn = ordo_exec::turn::write_turn(&pool, SPACE, Duration::from_secs(1))
+        .await
+        .expect("nobody has it");
+    enqueue_counts(&pool, 1).await;
+    let settings = ordo_host::trigger_runs::ClaimSettings {
+        turn_wait_secs: 1,
+        ..Default::default()
+    };
+    let (rt, leases, sup) = runner_with(DB, 4, settings).await;
+    let passed_over = wait_until(Duration::from_secs(40), || async { spared(&rt) >= 6 }).await;
+    assert!(passed_over, "census: {}", sup.health());
+    write_in(&rt, SPACE).await.expect("a request goes on");
+    assert_eq!(leases.waiting(Duration::from_secs(60)), 0);
+    assert_eq!(queued_in(&pool, SPACE).await, 1);
+    drop(turn);
+    let ran = wait_until(Duration::from_secs(25), || async {
+        queued_in(&pool, SPACE).await == 0
+    })
+    .await;
+    assert!(ran, "census: {}", sup.health());
+    let made = "SELECT count(*) FROM \"counters\" WHERE \"n\" = 0";
+    assert_eq!(column(&pool, made).await, ["1"]);
+    let dead = "SELECT count(*) FROM \"$deadletters\"";
+    assert_eq!(column(&pool, dead).await, ["0"]);
+    stop(Arc::new(sup)).await;
+}
+
+/// 1 tenant's runs stand in line. Another tenant's in the same database go
+/// on, and the line does not fill this replica with claims.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_s_line_holds_up_no_other_tenant_and_stays_short() {
+    const DB: &str = "ordo_rt_routine_lines";
+    let pool = deploy(DB, COUNTS).await;
+    add_twin(DB);
+    let turn = ordo_exec::turn::write_turn(&pool, SPACE, Duration::from_secs(1))
+        .await
+        .expect("nobody has it");
+    enqueue_counts(&pool, 400).await;
+    enqueue_counts_in(&pool, TWIN, 100).await;
+    let (rt, leases, sup) = runner_on(DB, 4, 64).await;
+    let mut longest = 0;
+    let went_on = wait_until(Duration::from_secs(25), || {
+        longest = longest.max(leases.lines().get(SPACE).copied().unwrap_or_default());
+        async { queued_in(&pool, TWIN).await == 0 }
+    })
+    .await;
+    assert!(went_on, "census: {}", sup.health());
+    assert_eq!(queued_in(&pool, SPACE).await, 400);
+    assert!((1..=64).contains(&longest), "{longest} in line of 400");
+    drop((turn, rt));
+    stop(Arc::new(sup)).await;
+}
+
+/// Slow runs of a tenant whose pages are written 20 times a second, without
+/// a pause. Each run's write overlaps several of those, so it loses to them
+/// on every try but its last, which holds the tenant's other writes until it
+/// commits. So a run ends with that try, however steady the pages are.
+/// Postgres may still cancel it for what it read beside others (1 in 70 when
+/// measured), and then it has another round. Allowed here: 1 more for each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_run_beside_steady_writes_is_not_put_back_without_end() {
+    const DB: &str = "ordo_rt_routine_steady";
+    const RUNS: usize = 5;
+    let pool = deploy(DB, COUNTS).await;
+    add_twin(DB);
+    pool.rows(SLOW_COUNTS).await.unwrap();
+    // Long enough that the last in line is not put back on a slow machine.
+    let settings = ordo_host::trigger_runs::ClaimSettings {
+        turn_wait_secs: 60,
+        ..Default::default()
+    };
+    let (rt, _, sup) = runner_with(DB, 8, settings).await;
+    let rt = Arc::new(rt);
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let steady = |space: &'static str| {
+        let (rt, over) = (rt.clone(), over.clone());
+        tokio::spawn(async move {
+            let mut writes = tokio::task::JoinSet::new();
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                let rt = rt.clone();
+                writes.spawn(async move {
+                    let sent = std::time::Instant::now();
+                    let wrote = write_in(&rt, space).await;
+                    (sent.elapsed(), wrote.err())
+                });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Writes::of(writes.join_all().await)
+        })
+    };
+    let (own, other) = (steady(SPACE), steady(TWIN));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    enqueue_counts(&pool, RUNS).await;
+    let started = std::time::Instant::now();
+    let ended = wait_until(Duration::from_secs(30), || async {
+        queued_in(&pool, SPACE).await == 0
+    })
+    .await;
+    let took = started.elapsed();
+    let left = queued_in(&pool, SPACE).await;
+    over.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (own, other) = (own.await.unwrap(), other.await.unwrap());
+    println!(
+        "MEASURED steady: {left} of {RUNS} runs left after {took:?}, {} spared; the tenant's \
+         writes {own}; another tenant's {other}",
+        spared(&rt)
+    );
+    assert!(ended, "{left} of {RUNS} left; census: {}", sup.health());
+    let made = "SELECT count(*) FROM \"counters\" WHERE \"n\" = 0";
+    assert_eq!(column(&pool, made).await, [RUNS.to_string()]);
+    assert!(spared(&rt) <= RUNS as u64, "{} put back", spared(&rt));
+    assert!(own.refused.is_empty() && other.refused.is_empty());
+    assert!(own.at(99) < Duration::from_secs(5), "{own}");
     drop(rt);
     stop(Arc::new(sup)).await;
 }

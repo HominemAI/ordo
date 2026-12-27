@@ -266,16 +266,56 @@ pub struct Start {
     mark: Mark,
     queue: Pool,
     refused: Arc<AtomicBool>,
+    /// How long the run may wait for its tenant's turn to write.
+    turn_wait: std::time::Duration,
+    passed_over: Arc<AtomicBool>,
 }
 
 impl Start {
-    /// For the run under `mark`, writing through `queue`.
-    pub fn new(mark: Mark, queue: Pool) -> Start {
+    /// For the run under `mark`, writing through `queue`. It waits for its
+    /// tenant's turn to write for at most `turn_wait`.
+    pub fn new(mark: Mark, queue: Pool, turn_wait: std::time::Duration) -> Start {
         Start {
             mark,
             queue,
             refused: Arc::default(),
+            turn_wait,
+            passed_over: Arc::default(),
         }
+    }
+
+    /// Wait for the tenant's turn to write, with no connection in hand.
+    /// Taken before the body, and before [`Start::begin`]. An error means it
+    /// did not come in time: the run is put back and no attempt is counted.
+    pub async fn write_turn(
+        &self,
+        exec: &ordo_exec::Executor,
+    ) -> Result<ordo_exec::turn::WriteTurn, ordo_fault::Fail> {
+        // Also when this is dropped while it waits.
+        struct InLine<'a>(&'a Mark);
+        impl Drop for InLine<'_> {
+            fn drop(&mut self) {
+                self.0.in_line(false);
+            }
+        }
+        self.mark.in_line(true);
+        let _in_line = InLine(&self.mark);
+        match ordo_exec::turn::write_turn(&exec.pool, &exec.space.0, self.turn_wait).await {
+            Some(turn) => Ok(turn),
+            None => {
+                self.passed_over.store(true, Ordering::SeqCst);
+                Err(format!(
+                    "the tenant's turn to write did not come within {} s",
+                    self.turn_wait.as_secs()
+                )
+                .into())
+            }
+        }
+    }
+
+    /// The tenant's turn did not come in time.
+    pub fn passed_over(&self) -> bool {
+        self.passed_over.load(Ordering::SeqCst)
     }
 
     /// Count the attempt. An error means the body must not execute. Calls

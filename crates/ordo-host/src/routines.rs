@@ -1425,6 +1425,13 @@ impl RoutineRunner {
         let notify = routine.notify.clone();
         let told = Arc::new(Mutex::new(Vec::<String>::new()));
         let telling = told.clone();
+        // Not needed by the runs above, which write nothing in the tenant.
+        // What the body only reads (an `each` list, a peer's rows) is in the
+        // same transaction as what it writes, so it is inside the turn too.
+        let turn = match start {
+            Some(start) => Some(start.write_turn(&bound.view.exec).await?),
+            None => None,
+        };
         let start = start.cloned();
         let work = move |db: &dyn ordo_conformance::write::WriteDb,
                          log: &mut ordo_conformance::WriteLog| {
@@ -1494,7 +1501,7 @@ impl RoutineRunner {
         match bound
             .view
             .exec
-            .platform_write_served(bound.log.clone(), peers, work)
+            .platform_write_served(bound.log.clone(), peers, turn, work)
             .await
         {
             Ok(_) => {

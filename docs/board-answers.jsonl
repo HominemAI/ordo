@@ -2141,3 +2141,6 @@
 {"seq": 2143, "item": "runs-proof-that-a-run-was", "ask": 2, "at": "2026-12-26", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 2144, "item": "a-routine-run-claimed-by-a", "ask": 1, "at": "2026-12-27T05:01:35Z", "status": "open", "text": "yes", "source": "page", "read": true}
 {"seq": 2145, "item": "a-routine-run-claimed-by-a", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2146, "item": "a-routine-run-claimed-by-a", "ask": 1, "at": "2026-12-27T07:39:17Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2147, "item": "a-routine-run-claimed-by-a", "ask": 0, "at": "2026-12-27T07:39:42Z", "status": "decided", "text": "Yes", "source": "page", "read": true}
+{"seq": 2148, "item": "a-routine-run-claimed-by-a", "ask": 1, "at": "2026-12-26", "status": "decided", "text": "Yes", "source": "record", "read": true}

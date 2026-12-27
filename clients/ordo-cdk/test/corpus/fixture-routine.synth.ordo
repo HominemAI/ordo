@@ -1,0 +1,39 @@
+domain notes
+
+peer billing {
+  std.invoices.list
+}
+
+entity reminders {
+  due: datetime
+  fired: datetime?
+  tenant: text?
+}
+
+routine remind in notes {
+  trigger every 30s
+  notify admin "A reminder is due"
+  run($now: datetime):
+    set reminders(due <= $now) { fired: $now }
+}
+
+routine sync {
+  trigger every day 06:30Z
+  notify owner "Billing \"sync\" ran"
+  run($now: datetime):
+    reminders(fired == null)[id, tenant]
+    each -> peer billing at tenant
+      set reminders { id: id, fired: $now }
+}
+
+routine weekly {
+  trigger every 2w
+  run:
+    del reminders(fired is not null)
+}
+
+routine onChange {
+  trigger when notes.reminders.created debounce 90s coalesce
+  run:
+    del reminders(due is null)
+}

@@ -226,10 +226,8 @@ pub fn keyword(k: Keyword) -> Spelling {
         // `.public()` / `.publicAll()` (`public*`) on an entity, `.public()`
         // on an op (`plan-syntax-additions.md` §1).
         Keyword::Public => Offered(".public"),
-        Keyword::Filled => A(OutOfScope(
-            "`filled` parses on a parameter (`$today: date filled`) and the builder \
-             does not offer it yet",
-        )),
+        // `$today: date filled`: `t.date().filled()` on a parameter.
+        Keyword::Filled => Offered(".filled"),
         Keyword::Cond => Offered("cond"),
     }
 }

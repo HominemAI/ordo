@@ -978,8 +978,8 @@ Making a key is an ordinary op. 2 layers decide who has it.
 
 | Who | Decides | Through |
 |---|---|---|
-| The app developer | whether making a key is exposed to a tenant. It can differ by tenant. A paid plan or a feature set are examples | exposure, found missing in code (finding a) |
-| The tenant | which of its roles and people have it, where it is exposed | its own profile and per-member overrides, as for any op |
+| The app developer | whether making a key is exposed to a tenant. It can differ by tenant. A paid plan or a feature set are examples. Also the default roles | exposure, found missing in code (finding a) and built in K7; `ORDO_ACCESS_TEMPLATE` for the default roles |
+| The tenant | which of its roles and people have it, where it is exposed. The owner only, until the app developer or the tenant says otherwise | its own profile and per-member overrides, as for any op |
 
 - No new syntax.
 - No line on the grant block naming roles. That proposal is withdrawn.
@@ -1011,18 +1011,19 @@ Making a key is an ordinary op. 2 layers decide who has it.
   `crates/ordo-host/src/platform_ops/gates.rs:168`). So a tenant cannot
   today hand `std.space.issueKey` to its editors.
 - **The smallest addition** has 2 parts, both in K7:
-  1. **Exposure of 1 op to 1 tenant.** 1 table in the control database
+  1. **Exposure of 1 of Ordo's own tenant ops to 1 tenant.** 1 table in the control database
      beside `$touchexposure`: the op, the tenant or every tenant, on or
      off, who, when and why. 1 deployment owner's op writes it, 1 reads it.
      The door reads it at every rebuild, as it reads `DoorTouches`.
      Nothing is exposed by default. It lives in `ordo-host` (host), beside
      `tenant_touches.rs`, with its op names in `ordo-signin` (service).
-  2. **A short closed list of platform ops a profile may list**: the
-     tenant's key ops. `listable` admits one when it is exposed to that
-     tenant. The engine takes its roles from the tenant's profile. The
+  2. **A profile may list one of Ordo's own tenant ops when it is exposed
+     to that tenant.** The key ops are the first. `listable` admits one
+     when it is exposed to that tenant. The engine takes its roles from the tenant's profile. The
      manager's limit (`ProfileOps::limit`, `profile_ops.rs:355`) holds
      unchanged: a manager hands out only what a manager has.
-- Whether part 1 serves any op or the key ops only is Open 1.
+- Part 1 serves any of Ordo's own tenant ops, not the key ops alone
+  (ruled, "Decided for keys inside a tenant", 1).
 
 **b. How does the access engine treat a member that is not a person? By
 its membership only. It never reads the kind.**
@@ -1068,8 +1069,8 @@ its membership only. It never reads the kind.**
   - `AccessEngine::check`, the profile, groups and overrides. One system
     governs people and service accounts.
   - The step-up gate (`access.rs:1279`). A caller with no reauth is
-    refused an op that asks one. What a service account's call does there
-    is Open 2.
+    refused an op that asks one, by default, and a setting lets a
+    tenant's key through (ruled, "Decided for keys inside a tenant", 2).
   - The people-only rules: the last owner, the member count, release,
     account removal, sign-in. A service account never counts as a person.
   - `PrincipalKind` and the identity service's directory. A service
@@ -1118,6 +1119,8 @@ call for a person takes today.
 | `std.space.issueKey($grant, $label, $for?, $readOnly?, $ops?, $expires?, $metadata?)` | makes a key in this tenant. With no `$for` it is personal and acts as the caller. `$for` names a service account. Answers the key once. Reauth by default; a documented setting turns it off |
 | `std.space.keys` | the tenant's keys, each with its kind and its subject. Never a secret or a hash |
 | `std.space.rotateKey($key)`, `std.space.revokeKey($key)` | as the deployment's ops. Reauth by default; a documented setting turns it off |
+| `std.space.revokeKeys` | ends every key made in this tenant. The tenant's owner has it always, exposed or not. Reauth by default; a documented setting turns it off |
+| `std.deployment.revokeKey($key)`, `std.deployment.revokeKeys($space)` | the app's side: 1 key of a tenant, or all of them. The first is built (K1) and takes any key id. The second is new. The app's backend calls them with nobody present |
 | `std.space.addServiceAccount($name, $role)`, `serviceAccounts`, `removeServiceAccount($member)` | K11. A role is set and changed with the ops members already have |
 
 All call the K1 store (`GrantKeys`), which the deployment's ops call. They
@@ -1287,46 +1290,52 @@ Ruled the same day, on questions put after this list:
   role, marked as a service account.
 - Making a key in a tenant is an ordinary op. The app developer exposes it;
   the tenant's profile assigns it.
+- The 5 choices the plan found: "Decided for keys inside a tenant" below.
 - The signed key path is smoothed (K12), with no web address required.
 - The docs lead with the signed key, show the pasted secret prominently,
   and the deployment owner can make a key from the CLI.
 - The console key stays.
 
-### Open
+### Decided for keys inside a tenant (ruled 2026-12-27)
 
-Each is 1 question. None is decided here.
+The plan put 5 choices to the owner. All 5 are ruled. Nothing is open.
 
-1. Should exposing 1 op to 1 tenant be one mechanism for any op a tenant's
-   profile can list, with the key ops its first use, or a record for the
-   key ops only?
-   **Recommend: one mechanism for any listable op.** The code has no way
-   today to expose or hide 1 op for 1 tenant (finding a), so something is
-   added either way. The owner withdrew a separate per-tenant switch for
-   keys, and a general exposure is the same table with no key in its name.
-2. Should a call by a key made inside a tenant be refused an op that asks
-   a reauth, as a caller let in is today, or pass it?
-   **Recommend: refused by name, with the setting that takes the reauth
-   off.** That is what the code does for every caller with no person
-   present (`LET_IN_PASSES_REAUTH` is false,
-   `crates/ordo-host/src/peer_door.rs:126`; the step-up gate,
-   `crates/ordo-identity/src/access.rs:1279`). A service account is then
-   never asked, and never passes an op its tenant guards with a reauth.
-   The other reading of "no reauth" is that its calls pass.
-3. Where making a key is exposed and the tenant has set nothing, which
-   roles have it?
-   **Recommend: the owner only.** It is the secure default, and the tenant
-   widens it in its own profile in 1 command. The app developer can ship
-   another default in `ORDO_ACCESS_TEMPLATE`.
-4. When the app developer stops exposing key making to a tenant, do the
-   keys already made there keep working?
-   **Recommend: yes, until they end or are revoked.** Hiding the op stops
-   new keys. Listing and revoking stay reachable to the tenant, and the
-   deployment owner can revoke any key. Stopping them at once would break
-   a tenant's running programs on a billing change.
-5. May a service account hold the owner role?
-   **Recommend: no; manager at most.** The owner's capabilities are
-   export, deleting the tenant and custody changes, and the last-owner
-   rule counts people only (finding b).
+1. **Exposure is general.** The app developer can expose any of Ordo's own
+   tenant ops to 1 tenant's profile. It is built as one exposure, and not
+   for key ops alone: *"Yes"*.
+   - The key ops are its first use, in K7.
+   - K7 wires the key ops into a profile. Another of Ordo's own tenant ops
+     is wired when it is first exposed, with the same 2 changes.
+   - The ruling was not asked about the ops kept to a tenant's owner
+     (`platform_ops::owner_only`: deleting, export, custody). They stay as
+     they are until that is asked.
+2. **A tenant's key that calls an op asking for a reauth is refused by
+   default**, naming the op, with a setting to let it through: *"ok"*.
+   - The refusal names the op and the setting.
+   - Proposed setting: `ORDO_TENANT_KEYS_PASS_REAUTH`, off by default.
+   - This holds for a personal key and a service key. A service account is
+     never asked.
+3. **Default roles when key making is first exposed:** *"Whatever the dev
+   decides are the defaults - if not defined through whatever means, just
+   the owner should be the default."*
+   - The app developer's default is an entry in `ORDO_ACCESS_TEMPLATE`,
+     the means that exists.
+   - With no entry, the tenant's owner only.
+   - The tenant then changes it in its own profile.
+4. **Keys already made keep working when exposure is withdrawn:** *"yes,
+   but a revocation mechanism needs to be added."*
+   - Hiding the op stops new keys. It ends none.
+   - K7 carries revoking a tenant's keys, 1 key and all of them.
+   - The tenant's owner can call it. So can the app: the deployment owner,
+     or the app's own backend with nobody present.
+   - The tenant's owner reaches it whether or not key making is exposed.
+   - K1 has revoke for a deployment owner's key only.
+5. **A service account as owner:** *"not by default"*. A setting allows it.
+   - By default a service account is a manager at most, and the refusal
+     names the setting.
+   - Proposed setting: `ORDO_SERVICE_ACCOUNT_OWNER`, off by default.
+   - The last-owner rule counts people only, with the setting on too
+     (finding b).
 
 The questions as they were put, with the recommendations of that
 morning. Where a ruling differs, the table above holds:
@@ -1534,11 +1543,11 @@ list, and any change to an existing type or check said plainly.
 | K4 | M, 1 to 2 CI rounds | **CLI and the e2e script.** The use case runs in CI. | `ordo-cli` (tool); `examples/note-viewer/e2e` | the CLI's one door client (`crates/ordo-cli/src/deployment/door.rs`), `dispatch.rs`; the federation e2e stack and workflow; `examples/notes-v3`'s `grant note_viewer as itself` | `crates/ordo-cli/src/deployment/grant_keys.rs`, so the deployment owner makes a key from the CLI; one Node script with `fetch`; a how-to page that leads with the signed key, shows the pasted secret prominently as the easy path, and gives the CLI command | `PEER_PATHS` in `scripts/ci-affected.mjs` gains the new paths |
 | K5 | M | **Rotation, expiry, and the plan's warning.** | `ordo-peer` (service), `ordo-host` (host), `ordo-cli` (tool) | the overlap idea of `deployments::set_grantee_key`; the plan's "stops granting" lines (`grantee_grants::plan`) | `std.deployment.rotateKey`; `retire_at`; a plan line naming live keys under a grant a change removes | `grantee_grants::plan` reads `$grantkeys` to name keys |
 | K6 | M | **Per-key quota and usage.** | `ordo-api` (service), `ordo-host` (host), `ordo-metrics` (service), `ordo-cli` (tool) | `PgQuotas::check`, its refresh and its refusal; `ordo quota` | a `subject` column on `$quotas`; the counter by grant | **changes `PgQuotas`**: its key becomes `(space, subject, quantity)`. **Changes `QuotaGate::check`** (`crates/ordo-api/src/spec.rs`): it takes `(space, op)` today and must be given the caller |
-| K7 | M, 1 to 2 CI rounds | **Making a key in a tenant: the op, exposed and assigned.** The record of a personal key. Nothing is admitted at the door yet. Tests: not exposed, the op is refused by name to the owner too; exposed to 1 tenant, another tenant is still refused; the tenant gives it to editors and an editor makes a key; a manager cannot hand it out without having it; a key wider than its type is refused. | `ordo-peer` (service), `ordo-signin` (service), `ordo-host` (host), `ordo-cli` (tool) | the K1 store, `Narrowing`, minting and hashing; the tenant's profile, groups and overrides (`profile_ops.rs`), `ProfileOps::limit`; the reauth gate and `Situation::ApiKeys`; the pattern of `$touchexposure` and `DoorTouches::read` | `space` and `subject` columns on `$grantkeys`; `std.space.issueKey`, `keys`, `revokeKey` as thin calls into the store; the exposure table, the deployment owner's op that writes it and the one that reads it; a CLI command for both | **`listable`** (`profile_ops.rs:326`) admits the tenant's key ops when exposed. **The engine's platform op loop** (`crates/ordo-host/src/engine.rs:777`) takes their roles from the tenant's profile, and none where not exposed. Open 1, 3 and 4 are answered first |
+| K7 | L, 2 sessions with a review between, 3 to 4 CI rounds | **Making a key in a tenant: the op, exposed and assigned, and revoking.** Session 1: the general exposure and a profile that can list an exposed op of Ordo's own. Session 2: the key ops and revoking. Nothing is admitted at the door yet. Tests: not exposed, the op is refused by name to the owner too; exposed to 1 tenant, another tenant is still refused; first exposed, only the owner has it; with a template entry, the roles it names have it; the tenant gives it to editors and an editor makes a key; a manager cannot hand it out without having it; a key wider than its type is refused; exposure withdrawn, no new key is made and the keys made still list; the tenant's owner revokes 1 key and all keys with exposure withdrawn; the deployment owner revokes 1 key and all keys of a tenant. | `ordo-peer` (service), `ordo-signin` (service), `ordo-host` (host), `ordo-cli` (tool) | the K1 store and its `revoke`, `Narrowing`, minting and hashing; the tenant's profile, groups and overrides (`profile_ops.rs`), `ProfileOps::limit`; `ORDO_ACCESS_TEMPLATE` for the default roles; the reauth gate and `Situation::ApiKeys`; the pattern of `$touchexposure` and `DoorTouches::read`; `std.deployment.revokeKey` | `space` and `subject` columns on `$grantkeys`; `std.space.issueKey`, `keys`, `revokeKey`, `revokeKeys` and `std.deployment.revokeKeys($space)` as thin calls into the store; one store call that ends every key of a tenant; the exposure table for any of Ordo's own tenant ops, the deployment owner's op that writes it and the one that reads it; a CLI command for each | **`listable`** (`profile_ops.rs:326`) admits one of Ordo's own tenant ops when it is exposed to that tenant. **The engine's platform op loop** (`crates/ordo-host/src/engine.rs:777`) takes an exposed op's roles from the tenant's profile, then the template, then the owner; and none where not exposed, except the owner's revoke. **`AccessTemplate::parse`** (`crates/ordo-signin/src/access_template.rs:95`) lets an entry name an exposable op |
 | K8 | M | *Optional.* **A caller with no calling space** (seam 3's clean fix). It serves a deployment owner's key and a program with a signed key. A key made inside a tenant never uses this list. | `ordo-peer` (service), `ordo-host` (host), console | the list's op, record and reload | none | `$spacegrantees`' key, `LetIn::admits`, `setGrantee`'s check and the Grantees screen let `from` be absent |
 | K9 | M | **The console's Keys screen.** | `clients/ordo-console-web`, `ordo-console` (host) | the console server's one client to the door; the Grantees and Shares screens' list and confirm patterns; the reauth relay | `Keys.tsx`, `keys.ts`, the server's routes | none. The agent invokes `modern-web-guidance:modern-web-guidance` first |
-| K10 | M, 1 to 2 CI rounds | **The door admits a personal key as its maker.** First end to end inside a tenant. After K2 and K7. Tests: the key calls an op its type and its maker both reach; it is refused an op its maker cannot call, by the engine's reason; it is refused an op outside its type, by name; it is refused in another tenant with the one answer; it stops on the next call when its maker is suspended or leaves; `$caller` is its maker; the record names the person and the key. | `ordo-host` (host) | the K2 key proof and live keys in memory; `PeerDoor::decide`'s on-behalf branch; `PeerDecision::OnBehalf` and the engine call after it (`crates/ordo-host/src/access.rs:756`); `AccessEngine::check`; `refused_after_allow` | the subject in what the key proof answers; the tenant check on a key with a `space`; `std.space.rotateKey` once K5 is in | `decide` reads the tie and the tenant from the key's row for a key with a subject. `OnBehalf`'s field `person` is renamed for what it is, a member. Open 2 is answered first |
-| K11 | L, 2 to 3 sessions with a review between | **Service accounts and service keys.** After K10. Tests: a service account is added with a role and is marked in every list and record; it is not counted as a person (the last owner, the member count, release); a service key acts as it and is held to its role, its groups and its overrides; an override takes 1 op away and the next call is refused; suspending it stops its keys; removing it ends them; it is refused sign-in. | `ordo-write` (language), `ordo-signin` (service), `ordo-peer` (service), `ordo-host` (host), `ordo-cli` (tool), `clients/ordo-console-web` | `ordo_write::membership` and `MemberOps` for the row, the role and suspension; the profile and overrides unchanged; K7's ops and K10's door path unchanged; the members reload | `kind: service` on a members row; `std.space.addServiceAccount`, `serviceAccounts`, `removeServiceAccount`; `$for` on `std.space.issueKey`; the mark in `std.space.members`, `std.space.profile`, the security record, the command log and the People screen | the members `kind` gains a third value. The door loads it as a membership with no change (`crates/ordo-host/src/engine.rs:431`). Each of the about 30 queries on `"kind" = 'principal'` is read once and left as it is where it means a person. Export and import carry the new kind. What sets the pace is that reading, and Open 5. The console agent invokes `modern-web-guidance:modern-web-guidance` first |
+| K10 | M, 1 to 2 CI rounds | **The door admits a personal key as its maker.** First end to end inside a tenant. After K2 and K7. Tests: an op that asks a reauth is refused naming the op and the setting, and passes with the setting on; the key calls an op its type and its maker both reach; it is refused an op its maker cannot call, by the engine's reason; it is refused an op outside its type, by name; it is refused in another tenant with the one answer; it stops on the next call when its maker is suspended or leaves; `$caller` is its maker; the record names the person and the key. | `ordo-host` (host) | the K2 key proof and live keys in memory; `PeerDoor::decide`'s on-behalf branch; `PeerDecision::OnBehalf` and the engine call after it (`crates/ordo-host/src/access.rs:756`); `AccessEngine::check`; `refused_after_allow` | the subject in what the key proof answers; the tenant check on a key with a `space`; `std.space.rotateKey` once K5 is in | `decide` reads the tie and the tenant from the key's row for a key with a subject. `OnBehalf`'s field `person` is renamed for what it is, a member. An op that asks a reauth is refused by name, naming the op and `ORDO_TENANT_KEYS_PASS_REAUTH`; with the setting on, it passes (1 new setting, documented in `docs/settings.md`) |
+| K11 | L, 2 to 3 sessions with a review between | **Service accounts and service keys.** After K10. Tests: a service account is added with a role and is marked in every list and record; it is not counted as a person (the last owner, the member count, release); a service key acts as it and is held to its role, its groups and its overrides; an override takes 1 op away and the next call is refused; suspending it stops its keys; removing it ends them; it is refused sign-in. | `ordo-write` (language), `ordo-signin` (service), `ordo-peer` (service), `ordo-host` (host), `ordo-cli` (tool), `clients/ordo-console-web` | `ordo_write::membership` and `MemberOps` for the row, the role and suspension; the profile and overrides unchanged; K7's ops and K10's door path unchanged; the members reload | `kind: service` on a members row; `std.space.addServiceAccount`, `serviceAccounts`, `removeServiceAccount`; `$for` on `std.space.issueKey`; the mark in `std.space.members`, `std.space.profile`, the security record, the command log and the People screen | the members `kind` gains a third value. The door loads it as a membership with no change (`crates/ordo-host/src/engine.rs:431`). Each of the about 30 queries on `"kind" = 'principal'` is read once and left as it is where it means a person. Export and import carry the new kind. A service account is refused the owner role by default, naming `ORDO_SERVICE_ACCOUNT_OWNER`; with it on, the role is taken and the last-owner rule still counts people only. What sets the pace is that reading. The console agent invokes `modern-web-guidance:modern-web-guidance` first |
 | K12 | S | **The signed key path, smoothed.** Independent of K2 to K11. Tests: a program registers with a handle and a key and no web address; a deployment still needs its console's address; a signed statement with the standard label `JWT` is taken, and Ordo's own still is; the program is not in the list of deployments; a registration with no address is refused every sign-in page and return URL. | `ordo-identity-service` (host), `ordo-identity` (service), `ordo-cli` (tool), docs | registration, `client_credentials`, the replay table, `ORDO_GRANTEE_<NAME>_CLIENT`, the peer door unchanged; the 2 tests of PR 251 | a kind of registration for a program with a key; the recipe page, with a script in 1 language that signs with a stock library | **registration's check** (`crates/ordo-identity-service/src/deployments.rs:315`) lets a program with a key and no sign-in have 0 client origins. **The assertion check** (`crates/ordo-identity-service/src/exchange.rs:300`) accepts 2 labels. `deployments::list` leaves programs out, and a second listing names them. The custody (KMS) work does not apply |
 
 - **K2 is the first increment that gives the use case end to end**, in the
@@ -1546,9 +1555,11 @@ list, and any change to an existing type or check said plainly.
   CI with a script that is not Ordo.
 - K1 to K4 are the queued build: about 3 sessions and 5 to 7 CI rounds.
   K1 is merged (PR 251). What sets the pace is the federation e2e run.
-- **Inside a tenant, in order: K7, K10, K11.** About 4 to 5 sessions and 5
-  to 8 CI rounds. K10 is the first that works end to end for a tenant's
-  member. What sets the pace is the owner's answers to Open 1 to 5 (§7).
+- **Inside a tenant, in order: K7, K10, K11.** About 5 to 6 sessions and 7
+  to 10 CI rounds. K10 is the first that works end to end for a tenant's
+  member. The 5 choices are ruled (§7), so nothing waits on the owner.
+  What sets the pace is the review between K7's 2 sessions and the
+  reading of the people-only queries in K11.
 - K1a, K5, K6, K8, K9 and K12 follow in any order. K6 is the one increment
   that is not a clean addition, and it says so.
 - **Reauth, in every increment:** issuing, rotating and revoking ask a
@@ -1589,7 +1600,13 @@ list, and any change to an existing type or check said plainly.
     prominently as the easy path, and the deployment owner makes a key
     from the CLI (K4).
 11. **The console key stays.** Nothing in this plan removes it.
-12. **Found in code:** no way to expose 1 op to 1 tenant; a profile cannot
+12. **The 5 choices the plan found are ruled.** Exposure is general. A
+    tenant's key is refused an op that asks a reauth, with a setting. The
+    default role is the owner unless the app developer says otherwise.
+    Keys made keep working when exposure is withdrawn, and K7 carries
+    revoking 1 and all. A service account is not an owner by default. K7
+    grew from M to L.
+13. **Found in code:** no way to expose 1 op to 1 tenant; a profile cannot
     list a platform op; the engine never reads a member's kind; letting a
     caller in and a seat are different things (§7, findings a, b and c).
 

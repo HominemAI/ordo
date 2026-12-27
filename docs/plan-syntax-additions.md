@@ -532,7 +532,8 @@ std.deployment.rotateKey($key: id)                              # K5
 std.deployment.revokeKey($key: id)                              # built (K1)
 std.space.setGrantee($grantee: text, $from: text, $on: bool)    # exists: a tenant lets a deployment owner's key in
 std.space.issueKey($grant, $label, $for?, $readOnly?, $ops?, $expires?, $metadata?)   # K7: a key made inside a tenant
-std.space.keys, std.space.rotateKey($key), std.space.revokeKey($key)                 # K7, K10
+std.space.keys, std.space.rotateKey($key), std.space.revokeKey($key), std.space.revokeKeys   # K7, K10
+std.deployment.revokeKeys($space)                                                    # K7: the app ends a tenant's keys
 std.space.addServiceAccount($name, $role), serviceAccounts, removeServiceAccount     # K11
 ```
 
@@ -587,8 +588,9 @@ The full list, with the runtime ones and what is still open, is in
    kinds stay: a personal key acts as its maker, a service key acts as a
    service account. Increments K7, K10 and K11.
 
-Nothing open touches the language. The 5 open questions are about the
-runtime (`design-public-path.md` §7, "Open").
+Nothing open touches the language. The 5 runtime choices the plan found
+were ruled the same day (`design-public-path.md` §7, "Decided for keys
+inside a tenant").
 
 ### Interactions
 

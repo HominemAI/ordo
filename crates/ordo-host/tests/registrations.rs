@@ -3,7 +3,7 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::route::{PoolResolver, Resolving, SinglePool, Target, Targets};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::registrations::{describe_ttl, sweep, sweep_guests, ttl_from_env};

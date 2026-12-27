@@ -134,10 +134,10 @@ impl ExecFail {
     /// The write protocol's failure, as the executor's: a database failure
     /// is the pool's own error again, taken back by type from the fault's
     /// cause ([`pool_cause`]); a refusal keeps its `class: message`.
-    pub fn of_write(e: &ordo_conformance::write::WriteFail) -> ExecFail {
+    pub fn of_write(e: &ordo_write::write::WriteFail) -> ExecFail {
         match e {
-            ordo_conformance::write::WriteFail::Store(f) => ExecFail::Pool(pool_of(f)),
-            ordo_conformance::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
+            ordo_write::write::WriteFail::Store(f) => ExecFail::Pool(pool_of(f)),
+            ordo_write::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
         }
     }
 
@@ -563,11 +563,8 @@ impl Drop for StopOnDrop {
     }
 }
 
-impl ordo_conformance::write::WriteDb for BlockingTx {
-    fn rows(
-        &self,
-        sql: &str,
-    ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
+impl ordo_write::write::WriteDb for BlockingTx {
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, ordo_write::write::WriteFail> {
         let rewritten = self.row_capture.lock().expect("seal capture").rewrite(sql);
         if let Some((entity, with_returning)) = rewritten {
             // The statement answered no rows before its `RETURNING`; the
@@ -595,7 +592,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         &self,
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
-    ) -> Result<(), ordo_conformance::write::WriteFail> {
+    ) -> Result<(), ordo_write::write::WriteFail> {
         self.serve_peers_at(q, space, &[]).map(|_| ())
     }
 
@@ -608,7 +605,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
         q: &mut ordo_sema::ir::Query,
         space: &ordo_plan::Space,
         at: &[peer_reads::RowSpace],
-    ) -> Result<Vec<peer_reads::RefusedTenant>, ordo_conformance::write::WriteFail> {
+    ) -> Result<Vec<peer_reads::RefusedTenant>, ordo_write::write::WriteFail> {
         if !peer_reads::reads_a_door(q) {
             return Ok(Vec::new());
         }
@@ -660,10 +657,7 @@ impl ordo_conformance::write::WriteDb for BlockingTx {
 impl BlockingTx {
     /// One statement in the write's transaction. A failure is the pool's
     /// typed error, kept whole as the fault's cause ([`store_fault`]).
-    fn run(
-        &self,
-        sql: &str,
-    ) -> Result<Vec<Vec<Option<String>>>, ordo_conformance::write::WriteFail> {
+    fn run(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, ordo_write::write::WriteFail> {
         if self.dropped.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("the write was dropped before it ended".to_string().into());
         }
@@ -687,8 +681,8 @@ impl Executor {
     /// transaction that commits on success and aborts on any refusal.
     pub async fn write_as(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
     ) -> Result<serde_json::Value, ExecFail> {
@@ -710,8 +704,8 @@ impl Executor {
     /// [`Pool::retrying`] for why the whole group is the retry boundary.
     pub async fn write_leased(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         lease: Option<(String, String)>,
@@ -731,8 +725,8 @@ impl Executor {
     /// in cannot be two different values.
     pub async fn write_chained(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         lease: Option<(String, String)>,
@@ -747,8 +741,8 @@ impl Executor {
     /// user:<caller>`). `agent: None` is exactly `write_chained`.
     pub async fn write_chained_as(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
@@ -767,8 +761,8 @@ impl Executor {
     #[allow(clippy::too_many_arguments)]
     pub async fn write_chained_served(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
@@ -797,7 +791,7 @@ impl Executor {
     /// different is `work`: instead of one op call it runs N, against one
     /// `WriteLog` with a **batch open**, so every call extends the pending
     /// group rather than replacing it and the chain gets one entry for the
-    /// batch (`ordo_conformance::WriteLog::open_batch`,
+    /// batch (`ordo_write::WriteLog::open_batch`,
     /// `docs/plan-import.md` §3).
     ///
     /// `work` is `Fn + Clone` rather than `FnOnce` because the retry
@@ -811,7 +805,7 @@ impl Executor {
     /// tenant wrote.
     pub async fn import_batch<W>(
         &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         lease: Option<(String, String)>,
         correlation: String,
         work: W,
@@ -819,8 +813,8 @@ impl Executor {
     where
         W: Fn(
                 &BlockingTx,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
             + Clone
             + Send
             + 'static,
@@ -874,8 +868,8 @@ impl Executor {
     #[allow(clippy::too_many_arguments)]
     async fn write_retrying(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
@@ -921,8 +915,8 @@ impl Executor {
     #[allow(clippy::too_many_arguments)]
     async fn write_attempt(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         agent: Option<String>,
@@ -993,7 +987,7 @@ impl Executor {
     /// one transaction", and the second would be the one that drifts.
     async fn attempt<W>(
         &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         lease: Option<(String, String)>,
         append_to: Option<ordo_commandlog::SpaceId>,
         alone: bool,
@@ -1003,8 +997,8 @@ impl Executor {
     where
         W: FnOnce(
                 &BlockingTx,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
             + Send
             + 'static,
     {
@@ -1217,7 +1211,7 @@ impl Executor {
                 // step turned it into a refusal of its own, and it is
                 // typed again from the flag.
                 return Err(match e {
-                    ordo_conformance::write::WriteFail::Store(f)
+                    ordo_write::write::WriteFail::Store(f)
                         if pool_cause(f).is_some_and(PoolError::is_retryable) =>
                     {
                         ExecFail::of_write(e)
@@ -1599,14 +1593,14 @@ impl Executor {
     /// committed and nothing is appended.
     pub async fn attach_write<V>(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         value: V,
         caller: String,
         agent: Option<String>,
     ) -> Result<serde_json::Value, ExecFail>
     where
-        V: ordo_conformance::write::PlatformValue + Send + 'static,
+        V: ordo_write::write::PlatformValue + Send + 'static,
     {
         // Appended to this executor's own chain, always. Its one caller is
         // the blob door, and an upload is revertible only because the revert
@@ -1647,14 +1641,14 @@ impl Executor {
     /// [`Executor::attach_write`] does.
     pub async fn platform_write<W>(
         &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         work: W,
     ) -> Result<serde_json::Value, ExecFail>
     where
         W: FnOnce(
-                &dyn ordo_conformance::write::WriteDb,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+                &dyn ordo_write::write::WriteDb,
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
             + Send
             + 'static,
     {
@@ -1668,15 +1662,15 @@ impl Executor {
     /// name.
     pub async fn platform_write_served<W>(
         &self,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         peers: Option<peer_reads::PeerWrite>,
         work: W,
     ) -> Result<serde_json::Value, ExecFail>
     where
         W: FnOnce(
-                &dyn ordo_conformance::write::WriteDb,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<serde_json::Value, ordo_conformance::write::WriteFail>
+                &dyn ordo_write::write::WriteDb,
+                &mut ordo_write::WriteLog,
+            ) -> Result<serde_json::Value, ordo_write::write::WriteFail>
             + Send
             + 'static,
     {
@@ -1724,8 +1718,8 @@ impl LoggedExecutor {
 
     pub async fn write_as(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
     ) -> Result<serde_json::Value, ExecFail> {
@@ -1736,8 +1730,8 @@ impl LoggedExecutor {
 
     pub async fn write_leased(
         &self,
-        fixture: std::sync::Arc<ordo_conformance::Fixture>,
-        log: std::sync::Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+        fixture: std::sync::Arc<ordo_write::Fixture>,
+        log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         call: String,
         caller: String,
         lease: Option<(String, String)>,

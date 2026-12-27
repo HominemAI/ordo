@@ -18,7 +18,7 @@
 //! These tests are compile-only: nothing here needs a row, and the point is
 //! that the refusal happens before a statement is ever built.
 
-use ordo_conformance::Fixture;
+use ordo_conformance::{Fixture, RunOnPsql};
 
 fn refusal(src: &str) -> String {
     let f = Fixture::load().expect("the market fixture compiles");

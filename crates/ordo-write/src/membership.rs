@@ -79,7 +79,7 @@ use serde_json::{json, Value};
 
 use crate::refuse;
 use crate::write::{q_ident, sql_str, SpaceAudit, WriteDb, WriteFail, WriteLog, NOT_FOUND};
-use crate::{Fixture, Pg};
+use crate::Fixture;
 
 /// The date a group row records as `joined`.
 ///
@@ -133,32 +133,6 @@ struct Touched {
 }
 
 impl Fixture {
-    /// Run a membership command against the psql harness and append its
-    /// group.
-    ///
-    /// The same non-atomic caveat [`Fixture::run_write_as`] carries, for the
-    /// same reason: each `psql` invocation is its own process, so the group is
-    /// appended once the statements have already been applied. The
-    /// transactional path is [`Fixture::group_command_on`] against an open
-    /// transaction, where the append rides the commit.
-    pub fn group_command_as(
-        &self,
-        pg: &Pg,
-        log: &mut WriteLog,
-        cmd: GroupCommand<'_>,
-        actor: Option<&str>,
-    ) -> Result<Value, String> {
-        // The harness reads its answers as text, the class first.
-        let out = self
-            .group_command_on(pg, log, cmd, actor)
-            .map_err(|e| e.to_string());
-        match &out {
-            Ok(_) => log.commit_pending()?,
-            Err(_) => log.drop_pending(),
-        }
-        out
-    }
-
     /// The membership protocol itself, against any [`WriteDb`].
     ///
     /// Every statement goes out through [`SpaceAudit`], which is not

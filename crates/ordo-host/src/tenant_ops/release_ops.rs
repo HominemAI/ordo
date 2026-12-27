@@ -60,12 +60,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
-use ordo_conformance::write::{ReleaseStep, WriteDb, WriteFail};
-use ordo_conformance::Fixture;
 use ordo_exec::{sql_lit, PoolError, TxConn};
 use ordo_identity::grants::GrantRegistry;
 use ordo_identity::principal::{PrincipalId, SpaceId, Timestamp};
 use ordo_syntax::{ReassignTarget, ReleaseEffect, ReleaseMode};
+use ordo_write::write::{ReleaseStep, WriteDb, WriteFail};
+use ordo_write::Fixture;
 use serde_json::{json, Value};
 
 use crate::member_ops::MemberOps;
@@ -272,11 +272,7 @@ struct Attempt {
 impl Attempt {
     /// Decide the leave against the locked seat and, when nothing stands in
     /// the way, write it through the protocol.
-    fn run(
-        self,
-        db: &dyn WriteDb,
-        log: &mut ordo_conformance::WriteLog,
-    ) -> Result<Value, WriteFail> {
+    fn run(self, db: &dyn WriteDb, log: &mut ordo_write::WriteLog) -> Result<Value, WriteFail> {
         let Attempt {
             f,
             slot,
@@ -746,7 +742,7 @@ impl ReleaseOps {
                     left_name: self.left_name.clone(),
                     own,
                 };
-                move |db: &dyn WriteDb, log: &mut ordo_conformance::WriteLog| attempt.run(db, log)
+                move |db: &dyn WriteDb, log: &mut ordo_write::WriteLog| attempt.run(db, log)
             };
             let result = bound
                 .view
@@ -938,7 +934,7 @@ fn refusal_of(m: &str, constraint: bool) -> ExecError {
             ),
         );
     }
-    if m == ordo_conformance::write::NOT_FOUND {
+    if m == ordo_write::write::NOT_FOUND {
         return ExecError::new(ErrorCode::NotFound, "this tenant has no such member");
     }
     unavailable(m)

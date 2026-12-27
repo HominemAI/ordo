@@ -29,7 +29,7 @@
 //! # The batch is the unit of everything
 //!
 //! One batch is one transaction, one idempotency lease, one command group
-//! and one chain append. `ordo_conformance::WriteLog::open_batch` is what
+//! and one chain append. `ordo_write::WriteLog::open_batch` is what
 //! makes the group one rather than N: while a batch is open every call
 //! extends the pending group instead of replacing it.
 //!
@@ -59,11 +59,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use ordo_conformance::write::WriteDb;
-use ordo_conformance::{Fixture, WriteLog};
 use ordo_crypto::SpaceId;
 use ordo_schema::{Field, FieldTy, Schema};
 use ordo_syntax::decl::ScalarTy;
+use ordo_write::write::WriteDb;
+use ordo_write::{Fixture, WriteLog};
 use serde_json::Value;
 
 use crate::registry::Artifact;
@@ -1871,8 +1871,8 @@ async fn restore_profile(
     plan: ProfilePlan,
     mapping: &HashMap<(String, String), String>,
 ) -> Result<u64, ImportError> {
-    use ordo_conformance::access_profile::{ProfileCommand, MEMBERACCESS_DDL, OPACCESS_DDL};
-    use ordo_conformance::membership::GroupCommand;
+    use ordo_write::access_profile::{ProfileCommand, MEMBERACCESS_DDL, OPACCESS_DDL};
+    use ordo_write::membership::GroupCommand;
 
     let rows = plan.rows();
     let plan = Arc::new(plan);

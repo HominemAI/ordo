@@ -7,7 +7,7 @@
 //! property worth keeping rather than an accident. It holds the units of
 //! history, the frozen canonical encoding, the chain arithmetic, revert
 //! planning and checkpoint signing — all of it pure, none of it I/O. Two
-//! crates depend on it today (`ordo-conformance`, `ordo-playground`) and
+//! crates depend on it today (`ordo-write`, `ordo-playground`) and
 //! neither has a database driver; the SDK-side reference verifier the
 //! design owes third parties would be a third such consumer, and it must be
 //! able to check a chain with no server anywhere.

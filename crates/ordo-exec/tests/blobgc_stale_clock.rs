@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_blob::{FsStore, SingleStore};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::custody::SpaceId as CryptoSpace;
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::{Pool, PoolConfig};

@@ -31,7 +31,7 @@ mod gc_support;
 use gc_support::ANA;
 use ordo_commandlog::store::Store;
 use ordo_commandlog::SpaceId;
-use ordo_conformance::{Fixture, Pg, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog, FIXTURE, SEED};
 use serde_json::json;
 
 /// A cluster of its own, so nothing here moves a number another suite

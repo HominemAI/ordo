@@ -32,7 +32,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps, CALLERS_OF};
 use ordo_host::{FixtureExecutor, DEFAULT_SPACE};

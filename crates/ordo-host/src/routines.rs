@@ -1132,12 +1132,12 @@ fn id_list(ids: &[String]) -> String {
 /// rows that name an active member with that level. It reads inside the
 /// run's own transaction, so it sees what the run wrote.
 fn holders(
-    db: &dyn ordo_conformance::write::WriteDb,
+    db: &dyn ordo_write::write::WriteDb,
     schema: &ordo_schema::Schema,
     entity: &str,
     ids: &[String],
     level: &str,
-) -> Result<Vec<String>, ordo_conformance::write::WriteFail> {
+) -> Result<Vec<String>, ordo_write::write::WriteFail> {
     let Some(home) = ordo_schema::routine::acl_home(schema, entity) else {
         return Ok(Vec::new());
     };
@@ -1546,8 +1546,7 @@ impl RoutineRunner {
         // from another execution's.
         let wrote = Arc::new(Mutex::new(None::<ordo_commandlog::CommandId>));
         let writing = wrote.clone();
-        let work = move |db: &dyn ordo_conformance::write::WriteDb,
-                         log: &mut ordo_conformance::WriteLog| {
+        let work = move |db: &dyn ordo_write::write::WriteDb, log: &mut ordo_write::WriteLog| {
             if let Some(once) = once {
                 log.open_batch(once.0);
             }
@@ -1580,7 +1579,7 @@ impl RoutineRunner {
                     out.get("rows").and_then(|n| n.as_u64());
             }
             let Some(group) = log.pending() else {
-                return Err(ordo_conformance::write::WriteFail::from(NOTHING_CHANGED));
+                return Err(ordo_write::write::WriteFail::from(NOTHING_CHANGED));
             };
             if let Some(n) = &routine.notify {
                 let mut written: Vec<(String, Vec<String>)> = Vec::new();

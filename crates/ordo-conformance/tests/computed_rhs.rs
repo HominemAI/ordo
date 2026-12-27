@@ -33,7 +33,7 @@
 mod gc_support;
 
 use gc_support::{class_of, db, ANA};
-use ordo_conformance::{Fixture, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, RunOnPsql, WriteLog, FIXTURE, SEED};
 
 /// DL §3's own `check` example — the seat counter — plus the field families
 /// a computed value has to reach: money, text, a closed value set, a unique

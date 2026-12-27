@@ -1,13 +1,15 @@
-//! The write protocol, executed by the harness (Stage 5).
+//! The write protocol (Stage 5): what one op call does to the rows.
 //!
-//! This is the conformance stand-in for the F5 executor, with the same
-//! honesty rule as the read side: everything here IS the semantics — mode
-//! derivation, guard preconditions, rev bumps, typed-id minting, and the
-//! command-group append — but the plumbing is psql round-trips. Three gaps
-//! are the executor's to close, not ours to fake (AA-004): precondition
-//! checks and the mutation batch are not one snapshot (no SELECT FOR
-//! UPDATE); the log append is in-memory, not the durable chain; and
-//! tree/sealed writes are refused rather than staged.
+//! Everything here is the semantics: mode derivation, guard preconditions,
+//! rev bumps, typed-id minting, images and the command group. Every
+//! statement goes out through [`WriteDb`], and the caller's connection
+//! decides what holds them together:
+//!
+//! - `ordo-exec` runs it over one open transaction, so preconditions, row
+//!   locks and mutations share a snapshot, and appends the staged group to
+//!   the durable chain in the same commit. A deployment runs this.
+//! - `ordo-conformance` runs it over `psql`, one process per statement, so
+//!   nothing holds a write together there (AA-004).
 //!
 //! The protocol per statement:
 //!
@@ -53,8 +55,7 @@ use serde_json::{json, Value};
 
 use crate::refuse;
 pub use crate::write_fail::WriteFail;
-use crate::{Fixture, Pg};
-use ordo_fault::StoreFault;
+use crate::Fixture;
 
 /// The platform's tree depth cap (§tree, settled: "enforces a depth cap").
 /// Deep enough for any hierarchy a human designs, shallow enough that a
@@ -103,7 +104,7 @@ fn not_found() -> String {
 }
 
 /// The write path's only contact with the database: one text-protocol
-/// query. Implemented by the psql harness ([`Pg`]) and — the point of the
+/// query. Implemented by the psql harness (`ordo_conformance::Pg`) and — the point of the
 /// seam — by an open transaction on a pooled connection, which is how the
 /// whole protocol (preconditions, locks, mutations) runs under ONE
 /// snapshot instead of a sequence of independent statements (AA-004).
@@ -159,15 +160,6 @@ pub trait WriteDb {
     }
 }
 
-/// The psql harness has no typed client error: its failure is the
-/// harness's text, unclassed (broken), and the words a test reads.
-impl WriteDb for Pg {
-    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, WriteFail> {
-        self.query(sql)
-            .map_err(|e| WriteFail::Store(StoreFault::unavailable(e)))
-    }
-}
-
 /// A value the **platform** produced, already bound to the one row it may
 /// be written to, with no source expression behind it.
 ///
@@ -190,7 +182,7 @@ impl WriteDb for Pg {
 ///
 /// The one implementor lives in `ordo-host`, three crates above this one,
 /// and a concrete type cannot travel downwards. Nor can this crate reach
-/// up: `ordo-wasm` compiles `ordo-conformance` for
+/// up: `ordo-wasm` compiles this crate for
 /// `wasm32-unknown-unknown`, and `ordo-blob` pulls tokio with `fs` and
 /// `net`, so the dependency that would let the concrete token be named here
 /// is one the browser build cannot have.
@@ -744,44 +736,6 @@ enum Rhs {
 }
 
 impl Fixture {
-    /// Execute a write op as a caller: `run_write_as(pg, log,
-    /// `"renameTask($task: \"task_1\", $title: \"x\")"`, Some("mem_1"))`.
-    ///
-    /// Success returns a summary (`[{"created": id}]`, `[{"updated": n}]`…)
-    /// and appends one command group to the log. Failure returns the error
-    /// class first, like every other harness entry point.
-    pub fn run_write_as(
-        &self,
-        pg: &Pg,
-        log: &mut WriteLog,
-        call: &str,
-        caller: Option<&str>,
-    ) -> Result<Value, String> {
-        // NOT atomic, and deliberately not pretending to be: each `psql`
-        // call is its own process, so a `BEGIN` here would end the instant
-        // that process exited — a transaction in name only, and a `FOR
-        // UPDATE` lock released before the next statement ever ran.
-        //
-        // Atomicity lives on the executor path (`run_write_on` against an
-        // open transaction from `ordo_exec::Pool::begin`), which is where
-        // AA-004 was actually closed and where the conformance suite
-        // proves it. This entry point exists so the harness can drive the
-        // protocol without a runtime; a multi-statement op that fails
-        // partway through it leaves earlier statements applied.
-        // The harness reads its answers as text, the class first.
-        let out = self
-            .run_write_on(pg, log, call, caller)
-            .map_err(|e| e.to_string());
-        // This path is not transactional (see above), so the effect is
-        // already applied by the time we get here and the group belongs in
-        // the chain immediately.
-        match &out {
-            Ok(_) => log.commit_pending()?,
-            Err(_) => log.drop_pending(),
-        }
-        out
-    }
-
     /// The protocol itself, against any [`WriteDb`]. When that db is an
     /// open transaction, preconditions, row locks, and mutations share one
     /// snapshot and commit or abort as a unit.

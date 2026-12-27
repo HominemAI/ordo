@@ -27,7 +27,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures::StreamExt;
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::delegable::DelegablePolicy;
 use ordo_host::delegation::PgDelegationRegistry;
 use ordo_host::grants::PgGrantRegistry;

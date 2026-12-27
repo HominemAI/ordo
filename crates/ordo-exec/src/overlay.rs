@@ -2132,7 +2132,7 @@ mod tests {
     use super::*;
 
     fn schema(fields: &str) -> ordo_schema::Schema {
-        ordo_conformance::Fixture::from_source(
+        ordo_write::Fixture::from_source(
             &format!("entity note {{\n{fields}}}\n\nop allNotes unbounded =\n  note[body]\n"),
             "",
         )
@@ -2188,7 +2188,7 @@ mod tests {
             split: None,
         }];
         let entity = |name: &str| {
-            ordo_conformance::Fixture::from_source(
+            ordo_write::Fixture::from_source(
                 &format!(
                     "entity {name} {{\n  title: text\n}}\n\nop all unbounded =\n  {name}[title]\n"
                 ),
@@ -2223,7 +2223,7 @@ mod tests {
             ),
         }];
         let schema = |src: &str| {
-            ordo_conformance::Fixture::from_source(src, "")
+            ordo_write::Fixture::from_source(src, "")
                 .expect("compiles")
                 .schema
         };
@@ -2269,7 +2269,7 @@ mod tests {
             ),
         }];
         let schema = |src: &str| {
-            ordo_conformance::Fixture::from_source(src, "")
+            ordo_write::Fixture::from_source(src, "")
                 .expect("compiles")
                 .schema
         };

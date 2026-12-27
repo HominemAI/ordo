@@ -21,7 +21,7 @@
 //! Every case the conformance harness runs elsewhere is checked the same way
 //! on that suite's own data (`Fixture::equality_parity`).
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_schema::ddl::{physical_columns, ColumnRole};
 use ordo_schema::FieldTy;
 use ordo_syntax::decl::{OpBody, ScalarTy};

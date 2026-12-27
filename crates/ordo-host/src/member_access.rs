@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use ordo_api::{AccessChecker, AccessDecision};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Pg, RunOnPsql};
+use ordo_write::Fixture;
 
 #[cfg(doc)]
 use crate::{spaces, IdentityAccess};

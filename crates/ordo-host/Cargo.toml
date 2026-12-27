@@ -24,7 +24,10 @@ futures = "0.3"
 ordo-api = { path = "../ordo-api" }
 ordo-blob = { path = "../ordo-blob" }
 ordo-commandlog = { path = "../ordo-commandlog" }
+# `Pg`, the `psql` handle `FixtureExecutor`, `MemberAccess` and the engine
+# builder the suites call still carry. The write protocol is `ordo-write`.
 ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 # The egress kernel. `ordo-host` may depend on it; the reverse is what
 # `ordo-egress/tests/holds_nothing.rs` forbids, and the asymmetry *is* §7b's
 # fifth pin — this crate holds the `KeyProvider` and the pool, and the crate

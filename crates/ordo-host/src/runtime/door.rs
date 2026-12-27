@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use ordo_conformance::Fixture;
 use ordo_crypto::{KeyProvider, SpaceId};
 use ordo_exec::Pool;
+use ordo_write::Fixture;
 
 use crate::deploy::Deployment;
 use crate::metrics::Metrics;

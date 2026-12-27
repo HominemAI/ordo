@@ -50,11 +50,11 @@ use std::sync::Arc;
 use ordo_api::{
     Hearing, InvalidationBus, InvalidationEvent, MemoryBus, OpKind, Subscribing, Subscription,
 };
-use ordo_conformance::Fixture;
 use ordo_exec::jobs::INVALIDATE_CHANNEL;
 use ordo_exec::PoolConfig;
 use ordo_schema::{GuardBody, Schema};
 use ordo_syntax::GuardAtom;
+use ordo_write::Fixture;
 use tokio::sync::broadcast;
 
 /// entity name → the ops whose results that entity's rows can change.

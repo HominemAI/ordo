@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::triggers::{Listener, Run};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig, TriggerWiring};

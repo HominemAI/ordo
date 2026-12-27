@@ -55,7 +55,7 @@ use ordo_commandlog::{read_group, Actor, CommandGroup, CommandKind, CorrelationI
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
 use sha2::{Digest, Sha256};
 
-use ordo_conformance::write::WriteDb;
+use ordo_write::write::WriteDb;
 
 use ordo_pool::clock::DB_NOW;
 use ordo_pool::lease::{Claim, KeyColumn, Lease, Leases, Queue, Settle};
@@ -1324,7 +1324,7 @@ pub fn reachable(
     entity: &str,
     ids: &[String],
     wanted: &[String],
-) -> Result<ordo_sema::TriggerRows, ordo_conformance::write::WriteFail> {
+) -> Result<ordo_sema::TriggerRows, ordo_write::write::WriteFail> {
     let mut rows = ordo_sema::TriggerRows::default();
     if ids.is_empty() {
         // Every wanted entity resolves to nothing, which lowers to `false`.
@@ -1439,7 +1439,7 @@ pub fn bound_for(
     woken: &Woken,
     ctx: &TriggerContext,
     wanted: &[String],
-) -> Result<ordo_sema::Provenance, ordo_conformance::write::WriteFail> {
+) -> Result<ordo_sema::Provenance, ordo_write::write::WriteFail> {
     match woken {
         Woken::Clock => Ok(ordo_sema::Provenance::Clock),
         Woken::Listener { entity } => Ok(ordo_sema::Provenance::Listener(reachable(

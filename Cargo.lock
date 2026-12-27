@@ -1381,6 +1381,7 @@ dependencies = [
  "ordo-sema",
  "ordo-syntax",
  "ordo-verify-proof",
+ "ordo-write",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -1406,8 +1407,8 @@ dependencies = [
  "ordo-schema",
  "ordo-sema",
  "ordo-syntax",
+ "ordo-write",
  "serde_json",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -1474,6 +1475,7 @@ dependencies = [
  "ordo-schema",
  "ordo-sema",
  "ordo-syntax",
+ "ordo-write",
  "serde_json",
  "tokio",
 ]
@@ -1539,6 +1541,7 @@ dependencies = [
  "ordo-secevent",
  "ordo-sema",
  "ordo-syntax",
+ "ordo-write",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -1563,6 +1566,7 @@ dependencies = [
  "ordo-secevent",
  "ordo-sema",
  "ordo-syntax",
+ "ordo-write",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -1638,6 +1642,7 @@ dependencies = [
  "ordo-signin",
  "ordo-syntax",
  "ordo-verify-proof",
+ "ordo-write",
  "rustls",
  "serde_json",
  "sha2 0.10.9",
@@ -1773,6 +1778,7 @@ dependencies = [
  "ordo-schema",
  "ordo-sema",
  "ordo-syntax",
+ "ordo-write",
  "serde",
  "serde_json",
  "tokio",
@@ -1903,6 +1909,21 @@ version = "0.5.1"
 dependencies = [
  "ordo-commandlog",
  "serde_json",
+]
+
+[[package]]
+name = "ordo-write"
+version = "0.5.1"
+dependencies = [
+ "ordo-commandlog",
+ "ordo-crypto",
+ "ordo-fault",
+ "ordo-plan",
+ "ordo-schema",
+ "ordo-sema",
+ "ordo-syntax",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

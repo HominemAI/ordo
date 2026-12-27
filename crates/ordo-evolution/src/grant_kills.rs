@@ -110,7 +110,7 @@ pub async fn record_at_switch(
         .await
         .map_err(StoreFault::from)?
         .ok_or_else(|| StoreFault::unavailable(format!("version `{to}` is not stored")))?;
-    let fixture = ordo_conformance::Fixture::from_source(&artifact.source, "").map_err(|e| {
+    let fixture = ordo_write::Fixture::from_source(&artifact.source, "").map_err(|e| {
         StoreFault::unavailable(format!("version `{to}` does not compile here: {e}"))
     })?;
     let mut current = BTreeMap::new();

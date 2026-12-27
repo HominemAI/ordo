@@ -6,6 +6,8 @@
 //! wrong plan or the planner printed the right one badly. Reading the plan is
 //! also the cheapest defence against a case that passes for the wrong reason.
 
+use ordo_conformance::RunOnPsql;
+
 fn main() {
     let f = ordo_conformance::Fixture::load().expect("fixture compiles");
     for (id, src) in [

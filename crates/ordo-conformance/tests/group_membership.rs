@@ -29,7 +29,7 @@
 
 use ordo_commandlog::store::Store;
 use ordo_commandlog::{Actor, SpaceId};
-use ordo_conformance::{Fixture, GrantPath, GroupCommand, Pg, WriteLog};
+use ordo_conformance::{Fixture, GrantPath, GroupCommand, Pg, RunOnPsql, WriteLog};
 use serde_json::{json, Value};
 
 /// mem_o, the space owner — the actor every membership command below is
@@ -434,7 +434,7 @@ fn the_refusals_are_named_and_leave_no_trace() {
     ] {
         let e = add(&f, &pg, &mut log, group, member).expect_err(why);
         assert_eq!(class_of(&e), "not_found", "{why}: {e}");
-        assert_eq!(e, ordo_conformance::write::NOT_FOUND, "{why}");
+        assert_eq!(e, ordo_write::write::NOT_FOUND, "{why}");
     }
 
     // One row per (group, member) — so that a removal removes all of it.

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ordo_conformance::{Fixture, Pg, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog, FIXTURE, SEED};
 use ordo_exec::metrics::AppendObserver;
 use ordo_exec::{ExecFail, Executor, Pool, PoolConfig, PoolError, PoolLimits};
 

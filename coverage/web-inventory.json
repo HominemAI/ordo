@@ -64,13 +64,8 @@
     "crates/ordo-commandlog/src/stored.rs",
     "crates/ordo-commandlog/src/tests.rs",
     "crates/ordo-commandlog/src/value.rs",
-    "crates/ordo-conformance/src/access_profile.rs",
     "crates/ordo-conformance/src/golden.rs",
     "crates/ordo-conformance/src/lib.rs",
-    "crates/ordo-conformance/src/membership.rs",
-    "crates/ordo-conformance/src/routine.rs",
-    "crates/ordo-conformance/src/write.rs",
-    "crates/ordo-conformance/src/write_fail.rs",
     "crates/ordo-console/src/codes.rs",
     "crates/ordo-console/src/config.rs",
     "crates/ordo-console/src/door.rs",
@@ -594,7 +589,13 @@
     "crates/ordo-verify-proof/src/lib.rs",
     "crates/ordo-verify-proof/src/main.rs",
     "crates/ordo-verify-proof/src/proof.rs",
-    "crates/ordo-wasm/src/lib.rs"
+    "crates/ordo-wasm/src/lib.rs",
+    "crates/ordo-write/src/access_profile.rs",
+    "crates/ordo-write/src/lib.rs",
+    "crates/ordo-write/src/membership.rs",
+    "crates/ordo-write/src/routine.rs",
+    "crates/ordo-write/src/write.rs",
+    "crates/ordo-write/src/write_fail.rs"
   ],
   "entries": [
     {

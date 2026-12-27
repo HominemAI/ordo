@@ -26,7 +26,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 use ordo_host::delegable::DelegablePolicy;
 use ordo_host::delegation::PgDelegationRegistry;
 use ordo_host::grants::PgGrantRegistry;

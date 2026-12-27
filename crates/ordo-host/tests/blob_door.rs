@@ -62,7 +62,7 @@ use ordo_api::blob::{BlobLimits, BlobPort, BlobState};
 use ordo_api::{router_with_blobs, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_blob::{BlobPipeline, BlobPolicy, BlobStore, FsStore, Upload};
 use ordo_commandlog::store::Store;
-use ordo_conformance::{Fixture, Pg, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog, FIXTURE, SEED};
 use ordo_crypto::custody::SpaceId as CryptoSpace;
 use ordo_host::blob::PlatformBlobs;
 use ordo_host::deploy::Deployment;

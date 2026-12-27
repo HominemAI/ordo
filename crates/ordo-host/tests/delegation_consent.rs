@@ -17,7 +17,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::auth::AuthState;
 use ordo_host::consent::{Ceremony, RequestRow, Settings};
 use ordo_host::delegable::DelegablePolicy;

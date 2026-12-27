@@ -196,7 +196,7 @@ pub fn empty_with_platform_ops(
 /// [`Deployment::pinned_serving`] with this build's catalogue.
 pub fn pinned_with_platform_ops(
     version: impl Into<String>,
-    fixture: Arc<ordo_conformance::Fixture>,
+    fixture: Arc<ordo_write::Fixture>,
     exec: ordo_exec::Executor,
     platform: Vec<ordo_api::OpSpec>,
 ) -> Result<Arc<Deployment>, LoadRefusal> {

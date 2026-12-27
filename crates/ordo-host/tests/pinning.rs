@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_identity::{
     AccessEngine, CapabilityGrant, Decision, DenyReason, GrantId, OpPin, PinDrift, PrincipalId,
     SpaceId, Timestamp, TokenClaims,

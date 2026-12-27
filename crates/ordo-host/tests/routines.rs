@@ -1623,8 +1623,7 @@ async fn a_run_executed_twice_commits_once_and_both_executions_finish() {
     // What a routine's entry was before: a minted correlation.
     let bound = rt.spaces.resolve(SPACE).await.expect("resolves");
     let f = bound.view.fixture.clone();
-    let old = move |db: &dyn ordo_conformance::write::WriteDb,
-                    log: &mut ordo_conformance::WriteLog| {
+    let old = move |db: &dyn ordo_write::write::WriteDb, log: &mut ordo_conformance::WriteLog| {
         log.act_as_routine(Some("tick@old".into()));
         f.run_write_on(
             db,

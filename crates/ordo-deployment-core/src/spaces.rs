@@ -104,11 +104,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ordo_conformance::WriteLog;
 use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::undo::{self, Continuity, Db};
 use ordo_exec::witness::Witness;
 use ordo_exec::Pool;
+use ordo_write::WriteLog;
 
 use crate::deploy::{Deployment, Loaded, SpaceView};
 

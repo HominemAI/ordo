@@ -200,7 +200,8 @@
       "tenant_forward",
       "tenant_pause",
       "two_instances",
-      "usage"
+      "usage",
+      "no_program"
     ],
     "crates/ordo-host/src/fn_runs.rs": [
       "functions",

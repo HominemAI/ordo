@@ -39,7 +39,12 @@ fn pg_cfg(db: &str) -> PoolConfig {
 async fn database(db: &str) -> Pool {
     let _ = ordo_conformance::Pg::named(db);
     let pool = Pool::connect(pg_cfg(db)).await.expect("pool");
-    for t in ["$triggerruns", "$triggerbatches", "$deadletters"] {
+    for t in [
+        "$triggerruns",
+        "$triggerbatches",
+        "$triggerdrains",
+        "$deadletters",
+    ] {
         // Not a DELETE: a test that failed can leave its row trigger behind.
         pool.rows(&format!("TRUNCATE \"{t}\"")).await.unwrap();
     }

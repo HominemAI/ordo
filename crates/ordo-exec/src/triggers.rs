@@ -897,10 +897,9 @@ pub async fn retire_listener(
 /// into the batch, then advance the cursor.
 ///
 /// **The order matters and is the guarantee.** The cursor advances only
-/// after the batch upsert has committed, so a crash mid-drain replays the
-/// window and re-accumulates — at-least-once, exactly as promised, and
-/// harmless because row ids are a set. Advancing first would have been
-/// at-most-once wearing the same code.
+/// after the batch upsert has committed, so a crash mid-drain reads the
+/// window again. Advancing first would lose it. What was already batched is
+/// not batched again ([`open_window`]).
 ///
 /// Ordering is **per space only**, which is §7's promise and also the only
 /// one the chain can keep: `$commandlog` is a per-space total order and
@@ -922,8 +921,10 @@ pub async fn drain_listener(
 /// The cursor and the chain are read on `log_pool`, the tenant's database,
 /// because the cursor is what pins that database's pruning floor. The batch
 /// is written on `runs_pool`, where the runs are claimed. The order is the
-/// same guarantee: the batch commits first, the cursor advances after, so a
-/// crash between them replays the window.
+/// same guarantee: the batch commits first, the cursor advances after. The
+/// 2 are in 2 databases, so the batch's side keeps its own position
+/// ([`open_window`]): a crash between them, or a second replica that read
+/// the same cursor, adds nothing twice.
 ///
 /// A listener with no cursor reads nothing. Its cursor was retired, by a
 /// person or by a newer version that took over its routine (audit
@@ -948,8 +949,19 @@ pub async fn drain_listener_to(
         return Ok(0);
     }
     let read = entries.len();
-    let tx = runs_pool.begin().await?;
-    for entry in &entries {
+    let window: Vec<&CorrelationId> = entries.iter().map(|e| &e.group.correlation).collect();
+    let next = from + read as u64;
+    let (tx, seen) = open_window(
+        store,
+        runs_pool,
+        space,
+        &listener.key(),
+        from,
+        next,
+        &window,
+    )
+    .await?;
+    for entry in entries.iter().skip(seen) {
         for event in events_of(&entry.group) {
             if listener.matches(&event) {
                 accumulate(&tx, listener, &event, now).await?;
@@ -957,8 +969,131 @@ pub async fn drain_listener_to(
         }
     }
     tx.commit().await?;
-    prune::advance_consumer(log_pool, space, &listener.key(), from + read as u64, now).await?;
+    prune::advance_consumer(log_pool, space, &listener.key(), next, now).await?;
     Ok(read)
+}
+
+/// How far a listener's batches have read a tenant's log.
+struct Drained {
+    /// The cursor position after its last window.
+    position: u64,
+    /// The correlation of that window's last entry, which names the entry
+    /// whatever has become of the positions before it.
+    last: CorrelationId,
+}
+
+/// Begin the transaction that batches one window of the log, and answer how
+/// many of the window's entries, from its start, are batched already.
+///
+/// The listener's drained position is moved to `next` in that transaction,
+/// from the value this drain read and from no other. So of 2 drains that
+/// read one cursor, the second finds the position moved and starts after it.
+/// A drain that died before it moved the cursor left the position moved too,
+/// and the next one skips what it batched. In both cases the batch may have
+/// fired by now, so the batch row itself cannot say.
+///
+/// The cursor and not this position says where to read. A tenant that was
+/// restored or made again has an older cursor and a chain without the entry
+/// named here, and then nothing in the window is batched.
+async fn open_window(
+    store: &crate::commandlog::PgStore,
+    runs_pool: &Pool,
+    space: &SpaceId,
+    listener: &str,
+    from: u64,
+    next: u64,
+    window: &[&CorrelationId],
+) -> Result<(TxConn, usize), PoolError> {
+    let Some(end) = window.last() else {
+        return Ok((runs_pool.begin().await?, 0));
+    };
+    let row = format!(
+        "\"space\" = {} AND \"listener\" = {}",
+        sql_lit(&space.0),
+        sql_lit(listener)
+    );
+    loop {
+        let held = runs_pool
+            .rows(&format!(
+                "SELECT \"position\", \"last\" FROM \"$triggerdrains\" WHERE {row}"
+            ))
+            .await?;
+        let held = held.first().map(|r| drained_of(r)).transpose()?;
+        let seen = match &held {
+            None => 0,
+            Some(d) => already_batched(store, space, d, from, window).await?,
+        };
+        let tx = runs_pool.begin().await?;
+        if seen == window.len() {
+            return Ok((tx, seen));
+        }
+        let moved = match &held {
+            None => format!(
+                "INSERT INTO \"$triggerdrains\" (\"space\", \"listener\", \"position\", \"last\") \
+                 VALUES ({}, {}, {next}, {}) \
+                 ON CONFLICT (\"space\", \"listener\") DO NOTHING RETURNING 1",
+                sql_lit(&space.0),
+                sql_lit(listener),
+                sql_lit(&end.0)
+            ),
+            Some(d) => format!(
+                "UPDATE \"$triggerdrains\" SET \"position\" = {next}, \"last\" = {} \
+                 WHERE {row} AND \"position\" = {} AND \"last\" = {} RETURNING 1",
+                sql_lit(&end.0),
+                d.position,
+                sql_lit(&d.last.0)
+            ),
+        };
+        if !tx.rows(&moved).await?.is_empty() {
+            return Ok((tx, seen));
+        }
+        // Another drain moved it since it was read, and committed. Look
+        // again: each turn here is a window some drain finished.
+        tx.rollback().await?;
+    }
+}
+
+fn drained_of(r: &[Option<String>]) -> Result<Drained, PoolError> {
+    let position = r.first().cloned().flatten().and_then(|p| p.parse().ok());
+    let last = r.get(1).cloned().flatten();
+    match (position, last) {
+        (Some(position), Some(last)) => Ok(Drained {
+            position,
+            last: CorrelationId(last),
+        }),
+        _ => Err(PoolError::Db("a drained position is unreadable".into())),
+    }
+}
+
+/// How many of `window`'s entries, from its start, are at or before the last
+/// one batched.
+async fn already_batched(
+    store: &crate::commandlog::PgStore,
+    space: &SpaceId,
+    drained: &Drained,
+    from: u64,
+    window: &[&CorrelationId],
+) -> Result<usize, PoolError> {
+    if let Some(i) = window.iter().position(|c| **c == drained.last) {
+        return Ok(i + 1);
+    }
+    // The ordinary case: this window starts where the last one ended.
+    if drained.position == from {
+        return Ok(0);
+    }
+    // The last one batched is after this window, before it, or in a chain
+    // this tenant no longer has.
+    let Some(last) = store.try_place_of(space, &drained.last).await? else {
+        return Ok(0);
+    };
+    let end = match window.last() {
+        Some(c) => store.try_place_of(space, c).await?,
+        None => None,
+    };
+    Ok(match end {
+        Some(end) if last.index > end.index => window.len(),
+        _ => 0,
+    })
 }
 
 // ── the clock ────────────────────────────────────────────────────────────

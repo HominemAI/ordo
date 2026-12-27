@@ -27,12 +27,11 @@ const DRAIN_LIMIT: usize = 256;
 ///
 /// **No leadership, and the module doc is why.** Two replicas draining the
 /// same listener both read forward from the same cursor and both accumulate
-/// the same events into `$triggerbatches`. `drain_listener` already argued
-/// that for the crash case — *"a crash mid-drain replays the window and
-/// re-accumulates — at-least-once, exactly as promised, and harmless
-/// because row ids are a set"* — and two replicas are the same situation as
-/// one replica crashing. Adding leadership here would buy nothing and would
-/// make a leader's death a delivery stall.
+/// the same events. The second finds the listener's drained position moved
+/// and adds nothing (`ordo_exec::triggers::drain_listener_to`), which is
+/// also what covers a replica that crashed before it moved the cursor.
+/// Adding leadership here would buy nothing and would make a leader's death
+/// a delivery stall.
 pub struct TriggersDrain {
     /// The listeners and tenants in force now, read on every pass so a
     /// version switch changes them with no restart. A wiring with no

@@ -1825,7 +1825,12 @@ async fn a_key_an_older_version_gave_to_2_runs_runs_both() {
     let rt = runtime::assemble(config(DB)).await.expect("assembles");
     let sup = rt.start_workers().await.expect("starts");
     for _ in 0..2 {
-        enqueue(&pool, "tick", "b-tick:shop.orders.created-1766700000:tick@v").await;
+        enqueue(
+            &pool,
+            "tick",
+            "b-tick:shop.orders.created-1766700000:tick@v",
+        )
+        .await;
         assert!(drained(&pool).await);
     }
     assert_eq!(

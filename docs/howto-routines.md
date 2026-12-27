@@ -181,7 +181,8 @@ Once, and only once:
 - A schedule fires once for the deployment, however many servers run.
 - The notices are queued after the commit. A run that rolled back tells nobody.
 - Write a body that marks its rows, as `fired` above, so the next run no longer matches them.
-- A crash between the commit and the queue loses that run's mail. It is never sent twice: a second execution of the run is refused, and queues nothing.
+- A crash between the commit and the queue loses that run's mail. It is not queued twice: a second execution of the run is refused, and queues nothing.
+- A queued notice is delivered at least once. A crash after the relay took it can send it again (`howto-sign-in.md` §9).
 
 `invalid_routine` refuses:
 
@@ -214,8 +215,22 @@ See `howto-pause.md` for what a pause is.
 
 ## Failures and retries
 
-- **A run commits once.** A run can execute more than once, and its writes land once. The command log refuses the second one.
-- That covers the rows of the tenant the run is in, in both kinds of body. A run that found nothing to change left nothing to refuse, so a repeat of it reads the rows again.
+**What happens once:**
+
+- **A run's writes.** A run can execute more than once, and its writes land once. The command log refuses the second one. That covers the rows of the tenant the run is in, in both kinds of body.
+- **A change's run.** A change is put in 1 run of each routine it wakes. 2 servers that read the log at the same moment, or a server that stops halfway, do not make a second run of it.
+
+**What can still happen twice.** Write a body that gives the same result when run twice where one of these matters:
+
+- **The body itself.** A run whose write did not land executes again. So does a run that found nothing to change: it left no entry, and a repeat reads the rows again.
+- **Mail.** A notice is queued once and delivered at least once.
+- **Anything outside the tenant's rows.** A call to another service is not undone when the write is refused.
+- **Around a rollout.** While servers of a version from before 2026-12-26 run beside new ones, 1 change can make 2 runs, and a run an old server executes can write twice.
+- **When a routine's trigger changes**, a server that stops while it hands the log over can wake the routine again for the last changes it read.
+- **After a tenant is restored.** The changes after the restored point are read again.
+
+**Retries:**
+
 - A failing run retries after 2s, 4s, 8s and 16s.
 - After 5 attempts it is dead-lettered.
 - The server keeps serving.

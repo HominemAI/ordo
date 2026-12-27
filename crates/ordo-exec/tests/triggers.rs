@@ -47,6 +47,7 @@ async fn pool(db: &str) -> Pool {
     prune::ensure_tables(&pool).await.unwrap();
     for t in [
         "$triggerbatches",
+        "$triggerdrains",
         "$triggerruns",
         "$deadletters",
         "$schedules",
@@ -305,6 +306,208 @@ async fn a_batch_opened_in_the_second_of_a_queued_one_still_runs() {
 async fn a_batch_opened_in_the_second_of_a_finished_one_has_its_own_key() {
     let ran = two_changes_in_one_second("ordo_trig_second_finished", true).await;
     each_change_ran_under_a_key_of_its_own(&ran);
+}
+
+// ── a change is batched once ─────────────────────────────────────────────
+
+async fn append_tasks(store: &PgStore, tasks: std::ops::RangeInclusive<u32>, chain: &str) {
+    for n in tasks {
+        let g = group(
+            "tasks",
+            &[(&format!("task_{n}"), CommandKind::Converge)],
+            Actor::User("mem_1".into()),
+            &format!("{chain}_{n}"),
+        );
+        store.try_append(&g).await.unwrap();
+    }
+}
+
+/// Fire what is due, and answer the row ids of every run queued so far.
+async fn fire(pool: &Pool, l: &Listener) -> Vec<Vec<String>> {
+    let tx = pool.begin().await.unwrap();
+    triggers::fire_due(&tx, std::slice::from_ref(l), 100)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut ran: Vec<Vec<String>> = pool
+        .rows("SELECT \"payload\" FROM \"$triggerruns\"")
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let payload = r[0].clone().unwrap();
+            let ids = payload.split('\u{1f}').nth(1).unwrap();
+            ids.split(',').map(String::from).collect()
+        })
+        .collect();
+    ran.sort();
+    ran
+}
+
+/// The cursor as a replica left it that stopped after its batch committed.
+async fn put_cursor_back(pool: &Pool, l: &Listener, to: u64) {
+    pool.rows(&format!(
+        "UPDATE \"$logconsumers\" SET \"position\" = {to} WHERE \"consumer\" = '{}'",
+        l.key()
+    ))
+    .await
+    .unwrap();
+}
+
+/// Replica B reads the cursor and is held up. Replica A reads the same
+/// cursor, batches 2 changes, and the batch fires. B goes on: it adds only
+/// the change A had not read, so each change is in 1 run.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_drains_around_a_fired_batch_make_one_run() {
+    let pool = pool("ordo_trig_two_drains").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    append_tasks(&store, 1..=2, "cg").await;
+
+    // B's way to the batches is 1 connection, and this test holds it.
+    let narrow = Pool::connect(PoolConfig {
+        size: 1,
+        acquire_timeout: Duration::from_secs(30),
+        ..pool.config().clone()
+    })
+    .await
+    .unwrap();
+    let gate = narrow.begin().await.unwrap();
+    let b = tokio::spawn({
+        let (log, l) = (pool.clone(), l.clone());
+        async move {
+            let store = PgStore::new(log.clone(), tokio::runtime::Handle::current());
+            triggers::drain_listener_to(&log, &store, &narrow, &space(), &l, 256, 100).await
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let read = triggers::drain_listener(&pool, &store, &space(), &l, 256, 100).await;
+    assert_eq!(read.unwrap(), 2);
+    assert_eq!(fire(&pool, &l).await, [["task_1", "task_2"]]);
+
+    gate.commit().await.unwrap();
+    assert_eq!(b.await.unwrap().unwrap(), 2, "B had read both");
+    assert_eq!(
+        fire(&pool, &l).await,
+        [["task_1", "task_2"]],
+        "1 change made 2 runs"
+    );
+    // Neither drain loses what comes after.
+    append_tasks(&store, 3..=3, "cg").await;
+    triggers::drain_listener(&pool, &store, &space(), &l, 256, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        fire(&pool, &l).await,
+        [vec!["task_1", "task_2"], vec!["task_3"]]
+    );
+}
+
+/// 8 replicas drain 1 listener at once, over and over, while its batches
+/// fire. Every change is in exactly 1 run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_drains_at_once_batch_every_change_once() {
+    let pool = pool("ordo_trig_many_drains").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    append_tasks(&store, 1..=60, "cg").await;
+    let replicas: Vec<_> = (0..8)
+        .map(|n| {
+            let (pool, l) = (pool.clone(), l.clone());
+            tokio::spawn(async move {
+                let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+                // Windows of different sizes, so they overlap in part.
+                while triggers::drain_listener(&pool, &store, &space(), &l, 3 + n, 100)
+                    .await
+                    .unwrap()
+                    > 0
+                {
+                    let tx = pool.begin().await.unwrap();
+                    triggers::fire_due(&tx, std::slice::from_ref(&l), 100)
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for r in replicas {
+        r.await.unwrap();
+    }
+    let mut ran = fire(&pool, &l).await.concat();
+    ran.sort();
+    let mut all: Vec<String> = (1..=60).map(|n| format!("task_{n}")).collect();
+    all.sort();
+    assert_eq!(ran, all);
+}
+
+/// A replica stops after its batch committed and before it moved the
+/// cursor. The batch fires. The next drain reads the same entries again,
+/// adds none of them, and moves the cursor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_before_the_cursor_advances_makes_no_second_run() {
+    let pool = pool("ordo_trig_crash").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    let sp = space();
+    let drain = |limit| triggers::drain_listener(&pool, &store, &sp, &l, limit, 100);
+    append_tasks(&store, 1..=4, "cg").await;
+    drain(256).await.unwrap();
+    let once = [["task_1", "task_2", "task_3", "task_4"]];
+    assert_eq!(fire(&pool, &l).await, once);
+
+    put_cursor_back(&pool, &l, 0).await;
+    // A window that ends before the drained position, then one that meets it.
+    drain(2).await.unwrap();
+    assert_eq!(triggers::cursor(&pool, &space(), &l).await.unwrap(), 2);
+    append_tasks(&store, 5..=5, "cg").await;
+    drain(256).await.unwrap();
+    assert_eq!(triggers::cursor(&pool, &space(), &l).await.unwrap(), 5);
+    assert_eq!(
+        fire(&pool, &l).await,
+        [once[0].to_vec(), vec!["task_5"]],
+        "a change ran twice, or was lost"
+    );
+}
+
+/// A tenant's database is restored to an earlier point: its cursor and its
+/// chain go back, and the drained position beside the batches does not. The
+/// changes made since the restore are at positions it has passed, and run.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_after_a_restore_are_batched() {
+    let pool = pool("ordo_trig_restored").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    append_tasks(&store, 1..=4, "cg").await;
+    let sp = space();
+    let drain = || triggers::drain_listener(&pool, &store, &sp, &l, 256, 100);
+    drain().await.unwrap();
+    fire(&pool, &l).await;
+
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" >= 1")
+        .await
+        .unwrap();
+    put_cursor_back(&pool, &l, 1).await;
+    append_tasks(&store, 8..=9, "again").await;
+    drain().await.unwrap();
+    assert!(
+        fire(&pool, &l)
+            .await
+            .contains(&vec!["task_8".into(), "task_9".into()]),
+        "a change made after the restore never ran"
+    );
 }
 
 /// §7: "`coalesce` caps pending runs at one".

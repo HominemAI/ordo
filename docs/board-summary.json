@@ -1,6 +1,6 @@
 {
  "date": "2026-12-26",
- "text": "2026-12-26, paused for a restart. Merged: PR 231 (ask 15); its e2e runs on bleeding are dispatched, not yet counted. Every branch is pushed. To resume: [[cdk-catch-up]] (finish the fx rename, then PR 233 and pull request 2), [[backend-functions-started-by-a-schedule]] (open the draft), [[notes-e2e-groups-broken-unseen]] (count the run, open the pull request), [[firefox-in-every-browser-test]] (ruled: try Playwright's credentials API). New: [[function-code-store-deadlock]].",
+ "text": "2026-12-26. 2 pull requests are green and wait on your go: PR 234 (notes e2e fix, [[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]]); PR 236 follows 233. The Firefox passkey try is back: Playwright's API is a stand-in, not Firefox's passkey code, 2 asks on [[firefox-in-every-browser-test]]. 2 more asks: [[a-routine-run-claimed-by-a]] and [[backend-functions-started-by-a-schedule]] (draft PR 235, its remaining parts building).",
  "tiles": [
   [
    "4,060",
@@ -55,28 +55,28 @@
  ],
  "look": [
   {
-   "id": "cdk-catch-up",
-   "why": "rename unfinished"
-  },
-  {
-   "id": "backend-functions-started-by-a-schedule",
-   "why": "increment 5 built, no pull request"
-  },
-  {
    "id": "notes-e2e-groups-broken-unseen",
-   "why": "fix on a branch"
+   "why": "PR 234 waits on your go"
+  },
+  {
+   "id": "cdk-catch-up",
+   "why": "PR 233 waits on your go"
   },
   {
    "id": "firefox-in-every-browser-test",
-   "why": "credentials API spike, not started"
+   "why": "2 asks: the stand-in, and Firefox's own passkey"
+  },
+  {
+   "id": "a-routine-run-claimed-by-a",
+   "why": "1 ask: fix before triggers merge"
+  },
+  {
+   "id": "backend-functions-started-by-a-schedule",
+   "why": "1 ask: runs side by side"
   },
   {
    "id": "function-code-store-deadlock",
    "why": "seen once, not fixed"
-  },
-  {
-   "id": "spec-does-a-routine-reading-a",
-   "why": "wording not started"
   },
   {
    "id": "workers-a-busy-database-counts-toward",

@@ -1,6 +1,7 @@
 //! Boot reconcile, the census, key custody, and the refusals a failed
 //! database connection gives.
 
+use crate::settings_needed as needed;
 use std::sync::Arc;
 
 use ordo_crypto::{KeyProvider, SpaceId};
@@ -369,7 +370,7 @@ fn open_custody(
 pub(super) fn custody_from_env(
 ) -> Result<(CustodyChoice, Vec<crate::tightened::Tightened>), BootRefusal> {
     let provider = required(
-        "ORDO_KEY_PROVIDER",
+        needed::KEY_PROVIDER,
         "custody is selected explicitly, never inferred from which other variables are set",
     )?;
     let dev_unsafe = ordo_crypto::master::dev_unsafe_from_env();
@@ -400,11 +401,11 @@ pub(super) fn custody_from_env(
         }
         "sealed-master" => {
             let path = std::path::PathBuf::from(required(
-                "ORDO_MASTER_KEY_FILE",
+                needed::MASTER_KEY_FILE,
                 "`sealed-master` needs the file `ordo keys seal-master` wrote",
             )?);
             let passphrase = std::path::PathBuf::from(required(
-                "ORDO_MASTER_KEY_PASSPHRASE_FILE",
+                needed::MASTER_KEY_PASSPHRASE_FILE,
                 "the sealed file and its passphrase are separable on purpose; \
                  neither alone opens anything",
             )?);

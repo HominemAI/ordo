@@ -1,6 +1,7 @@
 //! The deployment's configuration: the types `RuntimeConfig` holds, the
 //! environment readers behind them, and `RuntimeConfig::from_env`.
 
+use crate::settings_needed as needed;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -641,7 +642,7 @@ fn outside_connections(
             });
         }
         let public_url = required(
-            "ORDO_PUBLIC_URL",
+            needed::PUBLIC_URL,
             "an outside provider returns the browser to <ORDO_PUBLIC_URL>/auth/callback/<name>",
         )?;
         if !public_url.starts_with("https://") {
@@ -652,7 +653,7 @@ fn outside_connections(
         }
         let Some(return_urls) = returns.clone() else {
             return Err(BootRefusal::Missing {
-                var: "ORDO_AUTH_RETURN_URLS",
+                setting: needed::AUTH_RETURN_URLS,
                 why: "an outside provider's sign-in ends by sending the browser back to the \
                       app, and only to an address listed here"
                     .into(),
@@ -723,7 +724,7 @@ fn contact_from_env(methods: &[String]) -> Result<Contact, BootRefusal> {
     // nobody. Refused by name.
     let email = if methods.iter().any(|m| m == crate::email_code::METHOD) {
         required(
-            crate::mail::KIND_ENV,
+            needed::MAIL_KIND,
             "the `email` method sends its codes through the deployment's mail setting \
              (smtp, resend or sendgrid)",
         )?;
@@ -853,7 +854,7 @@ fn tenant_providers_from_env(
             }
         })? {
             let public_url = required(
-                "ORDO_PUBLIC_URL",
+                needed::PUBLIC_URL,
                 "a tenant's provider returns the browser to \
              <ORDO_PUBLIC_URL>/auth/callback/t/<tenant>/<name>",
             )?;
@@ -865,7 +866,7 @@ fn tenant_providers_from_env(
             }
             if returns.is_none() {
                 return Err(BootRefusal::Missing {
-                    var: "ORDO_AUTH_RETURN_URLS",
+                    setting: needed::AUTH_RETURN_URLS,
                     why: "a tenant's provider ends its sign-in by sending the browser back to the \
                       app, and only to an address listed here"
                         .into(),
@@ -926,7 +927,7 @@ pub fn provider_roots(
 fn relying_party_from_env(wildcards: bool) -> Result<ordo_identity::RelyingParty, BootRefusal> {
     use ordo_identity::UserVerification;
     let apex = required(
-        "ORDO_APEX_DOMAIN",
+        needed::APEX_DOMAIN,
         "passkey needs a relying-party id; changing it later strands every enrolled passkey",
     )?;
     let list = |var: &'static str| -> Vec<String> {
@@ -938,7 +939,7 @@ fn relying_party_from_env(wildcards: bool) -> Result<ordo_identity::RelyingParty
             .collect()
     };
     let raw = required(
-        "ORDO_AUTH_ORIGINS",
+        needed::AUTH_ORIGINS,
         "passkey needs the origins that may run a ceremony, for example https://app.example.com",
     )?;
     let origins: Vec<String> = raw
@@ -998,11 +999,11 @@ fn relying_party_from_env(wildcards: bool) -> Result<ordo_identity::RelyingParty
     Ok(rp)
 }
 
-pub(super) fn required(var: &'static str, why: &str) -> Result<String, BootRefusal> {
-    match std::env::var(var) {
+pub(super) fn required(setting: needed::Needed, why: &str) -> Result<String, BootRefusal> {
+    match std::env::var(setting.name()) {
         Ok(v) if !v.trim().is_empty() => Ok(v),
         _ => Err(BootRefusal::Missing {
-            var,
+            setting,
             why: why.to_string(),
         }),
     }
@@ -1051,7 +1052,7 @@ impl RuntimeConfig {
 
         // ── the space ──
         let space = SpaceId(required(
-            "ORDO_SPACE",
+            needed::SPACE,
             "a deployment whose tenant is named `conformance` is not a deployment",
         )?);
 
@@ -1220,12 +1221,12 @@ fn pg_connection_from_env() -> Result<PgConnection, BootRefusal> {
     // and a test database's name. Inheriting any of them in a server is
     // how a deployment ends up pointed at nothing.
     let host = required(
-        "ORDO_PG_HOST",
+        needed::PG_HOST,
         "the pool would otherwise default to a socket directory on a laptop",
     )?;
-    let user = required("ORDO_PG_USER", "a server has no default database user")?;
+    let user = required(needed::PG_USER, "a server has no default database user")?;
     let db = required(
-        "ORDO_PG_DB",
+        needed::PG_DB,
         "`ordo_conformance` is a test database's name, not a default",
     )?;
     let port = ordo_exec::settings::PORT.read()? as u16;
@@ -1380,7 +1381,7 @@ fn door_secrets_from_env() -> Result<([u8; 32], PageKey), BootRefusal> {
     // ── the door's two secrets ──
     let token_secret = ordo_identity::TokenKey::secret_from_env().map_err(|e| match e {
         ordo_identity::TokenKeyError::Missing => BootRefusal::Missing {
-            var: "ORDO_TOKEN_KEY",
+            setting: needed::TOKEN_KEY,
             why: "a defaulted token key means every deployment built from this source \
                           can mint tokens every other one accepts; set it, or set \
                           ORDO_TOKEN_KEY_FILE to a file that holds it"
@@ -1401,7 +1402,7 @@ fn door_secrets_from_env() -> Result<([u8; 32], PageKey), BootRefusal> {
     })?;
     let page_key = PageKey::from_env().map_err(|e| match e {
         ordo_api::PageKeyError::Missing => BootRefusal::Missing {
-            var: "ORDO_PAGE_KEY",
+            setting: needed::PAGE_KEY,
             why: "a shared page key makes a cursor minted in one deployment valid in \
                       another; set it, or set ORDO_PAGE_KEY_FILE to a file that holds it"
                 .into(),

@@ -199,6 +199,13 @@ pub fn derive_from_secret(secret: &[u8]) -> [u8; 32] {
     crate::hmac_sha256(b"ordo.master.v1", secret)
 }
 
+/// What to set when the passphrase file cannot be used. The example is the
+/// one `ordo-host`'s `settings_needed` declares; a test there compares them.
+const PASSPHRASE_REMEDY: &str = "Set ORDO_MASTER_KEY_PASSPHRASE_FILE (or --passphrase-file) to \
+     the file that holds the passphrase. Example: \
+     ORDO_MASTER_KEY_PASSPHRASE_FILE=docker/secrets/master-passphrase \
+     (scripts/make-secrets.sh one makes the file)";
+
 /// A passphrase file, with its trailing newline removed.
 ///
 /// Trailing newline stripped because every editor and every `echo` adds one,
@@ -210,14 +217,17 @@ fn read_passphrase_file(path: &Path) -> Result<String, KeyError> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         KeyError::caused_by(
             FaultClass::Broken,
-            format!("passphrase file {}: {e}", path.display()),
+            format!(
+                "passphrase file {}: {e}. {PASSPHRASE_REMEDY}",
+                path.display()
+            ),
             e,
         )
     })?;
     let pass = raw.trim_end_matches(['\n', '\r']).to_string();
     if pass.is_empty() {
         return Err(KeyError::refused(format!(
-            "passphrase file {} is empty",
+            "passphrase file {} is empty. {PASSPHRASE_REMEDY}",
             path.display()
         )));
     }

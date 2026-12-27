@@ -38,6 +38,7 @@ use ordo_sema::Registry;
 use ordo_syntax::parse_program;
 
 pub mod branches;
+pub mod commands;
 pub mod deploy_wait;
 pub mod dev;
 pub mod dev_db;

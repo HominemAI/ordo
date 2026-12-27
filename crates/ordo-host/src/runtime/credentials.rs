@@ -1,6 +1,7 @@
 //! Tenant credentials, legacy and bucket routing, and the platform ops a
 //! deployment registers.
 
+use crate::settings_needed as needed;
 use std::sync::Arc;
 
 use super::config::{required, BlobRouting, BootRefusal, RuntimeConfig};
@@ -62,7 +63,7 @@ pub fn credentials_from_env() -> Result<Option<Arc<ordo_exec::creds::Dir>>, Boot
     match spec {
         "dir" => {
             let dir = required(
-                "ORDO_TENANT_CREDENTIALS_DIR",
+                needed::TENANT_CREDENTIALS_DIR,
                 "the `dir` provider reads one mounted directory; there is no default \
                  mount point to fall back to",
             )?;

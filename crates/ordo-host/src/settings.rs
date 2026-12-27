@@ -3055,4 +3055,34 @@ mod tests {
             "ORDO_WORKER_<NAME>_TICK_MS"
         );
     }
+
+    /// Each example a refusal prints is in its setting's doc row, and each
+    /// such setting is registered.
+    #[test]
+    fn every_needed_example_is_in_the_settings_doc() {
+        let text = std::fs::read_to_string(repo().join("docs/settings.md")).expect("settings.md");
+        for needed in crate::settings_needed::ALL {
+            let (name, example) = (needed.name(), needed.example());
+            assert!(
+                REGISTRY.iter().any(|s| s.name == registered_as(name)),
+                "{name} is not registered"
+            );
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with("| ") && l.contains(name) && l.contains(example)),
+                "{name}: its row in docs/settings.md does not hold `Example: {example}`"
+            );
+        }
+        // The one refusal built below this crate says the same.
+        let passphrase = crate::settings_needed::MASTER_KEY_PASSPHRASE_FILE;
+        let refused = ordo_crypto::master::MasterKeySource::SealedFile {
+            path: repo().join("Cargo.toml"),
+            passphrase: repo().join("no-such-passphrase-file"),
+        }
+        .open()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(refused.contains(passphrase.example()), "{refused}");
+    }
 }

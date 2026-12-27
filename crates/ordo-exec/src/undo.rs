@@ -1922,13 +1922,10 @@ async fn record_space_restored(
         ordo_secevent::Relationship::Member,
     );
     let entries = recorder.drain_all(at);
-    let mut n = 0;
-    for e in &entries {
-        if let Err(err) = tx.append_security_entry(e).await {
-            return format!("NOT RECORDED ({err}) — the marker is in the chain");
-        }
-        n += 1;
+    if let Err(err) = tx.append_security_entries(&entries).await {
+        return format!("NOT RECORDED ({err}) — the marker is in the chain");
     }
+    let n = entries.len();
     format!("recorded ({n} entry)")
 }
 

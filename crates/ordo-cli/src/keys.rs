@@ -337,13 +337,10 @@ async fn record_custody(
         Ok(t) => t,
         Err(e) => return format!("NOT RECORDED ({e}) — the ceremony still happened"),
     };
-    let mut n = 0;
-    for e in &entries {
-        if let Err(err) = tx.append_security_entry(e).await {
-            return format!("NOT RECORDED ({err}) — the ceremony still happened");
-        }
-        n += 1;
+    if let Err(err) = tx.append_security_entries(&entries).await {
+        return format!("NOT RECORDED ({err}) — the ceremony still happened");
     }
+    let n = entries.len();
     match tx.commit().await {
         Ok(()) => format!("recorded ({n} entry)"),
         Err(e) => format!("NOT RECORDED ({e}) — the ceremony still happened"),

@@ -1206,7 +1206,7 @@ The rule, in one function, used by every reader that picks a checkpoint:
   same point is what `--again` says); build the group with
   `Actor::System("restore")`, a minted correlation, `commands: vec![]`,
   `restore: Some(marker)`; `tx.append_group`; then
-  `tx.append_security_entry` for a `CustodyAction { action: "space_restored" }`
+  `tx.append_security_entries` for a `CustodyAction { action: "space_restored" }`
   observed through a `Recorder` exactly as `keys.rs::record_provisioned`
   does (`:217-258`), with the group's correlation adopted via
   `ordo_secevent::correlation::adopt`; commit. `gap` is

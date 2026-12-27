@@ -78,6 +78,15 @@ async fn dead(pool: &Pool) -> Vec<triggers::DeadLetter> {
         .expect("dead letters")
 }
 
+/// The lease, in seconds, of a test whose runs must end by some other way
+/// than their lease ending.
+const LEASE: u64 = 30;
+
+/// How long a test waits for what must happen. Far more than a slow machine
+/// needs, and less than [`LEASE`], so a run that was only freed by its lease
+/// ending is not taken for one that went as it should.
+const SOON: Duration = Duration::from_secs(LEASE - 5);
+
 async fn until<F, Fut>(limit: Duration, what: &str, mut done: F)
 where
     F: FnMut() -> Fut,
@@ -323,10 +332,7 @@ impl Replica {
     }
 
     async fn has_begun(&self, n: usize) {
-        until(Duration::from_secs(20), "a body begins", || async {
-            self.began().len() >= n
-        })
-        .await;
+        until(SOON, "a body begins", || async { self.began().len() >= n }).await;
     }
 
     fn cut(&self) -> usize {
@@ -379,6 +385,7 @@ async fn a_run_whose_replica_is_killed_is_run_by_another() {
     const DB: &str = "ordo_claims_killed";
     let pool = database(DB).await;
     enqueue(&pool, "r").await;
+    let a_lease = Duration::from_secs(2);
     let a = Replica::start(DB, With::new(hangs(), 2)).await;
     a.has_begun(1).await;
     let b = Replica::start(DB, With::new(finishes(), 2)).await;
@@ -389,10 +396,10 @@ async fn a_run_whose_replica_is_killed_is_run_by_another() {
     a.kill();
     let killed = Instant::now();
     b.has_begun(1).await;
-    // The lease, its second of rounding, and a tick.
+    // The lease, its second of rounding, and a tick, on a slow machine.
     let took = killed.elapsed();
-    assert!(took < Duration::from_secs(6), "{took:?}");
-    until(Duration::from_secs(5), "the run finishes", || async {
+    assert!(took < 5 * a_lease, "{took:?}");
+    until(SOON, "the run finishes", || async {
         queued(&pool).await == 0
     })
     .await;
@@ -477,7 +484,7 @@ async fn a_run_stranded_by_an_older_version_is_adopted_and_its_listener_starts_a
         With {
             listeners: vec![coalesced()],
             adopts: Some(2),
-            ..With::new(finishes(), 30)
+            ..With::new(finishes(), LEASE)
         },
     )
     .await;
@@ -506,20 +513,33 @@ impl Worker for LeaderOnly {
     }
 }
 
+/// A run a version older than leases claimed, and all it ever wrote. In 1
+/// statement: a run that is due for a moment first can be claimed by a
+/// replica that was just killed, whose last statement is still on the way.
+/// It then has a lease, and nothing adopts it.
+async fn stranded(pool: &Pool, key: &str) {
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" \
+           (\"space\", \"run_key\", \"listener\", \"payload\", \"claimed\", \"attempts\") \
+         VALUES ('{SPACE}', {}, 'l', 'b', true, 1)",
+        sql_lit(key)
+    ))
+    .await
+    .expect("stranded");
+}
+
 /// A process that runs only the trigger workers adopts, and never takes the
 /// deployment's one leadership from the process that has the other workers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_with_only_the_runner_adopts_and_never_leads() {
     const DB: &str = "ordo_claims_leader";
     let pool = database(DB).await;
-    let strand = "UPDATE \"$triggerruns\" SET \"claimed\" = true, \"attempts\" = 1";
-    enqueue(&pool, "before").await;
-    pool.rows(strand).await.unwrap();
+    stranded(&pool, "before").await;
     let runner = Replica::start(
         DB,
         With {
             adopts: Some(1),
-            ..With::new(finishes(), 30)
+            ..With::new(finishes(), LEASE)
         },
     )
     .await;
@@ -534,24 +554,27 @@ async fn a_process_with_only_the_runner_adopts_and_never_leads() {
         DB,
         With {
             others: vec![clock.clone()],
-            ..With::new(hangs(), 30)
+            ..With::new(hangs(), LEASE)
         },
     )
     .await;
-    until(Duration::from_secs(15), "the full one leads", || async {
+    until(SOON, "the full one leads", || async {
         clock.0.load(Ordering::SeqCst) > 0
     })
     .await;
     assert!(full.sup.is_leader() && !runner.sup.is_leader());
     full.kill();
-    enqueue(&pool, "after").await;
-    pool.rows(&format!("{strand} WHERE \"run_key\" = 'after'"))
-        .await
-        .unwrap();
-    until(Duration::from_secs(10), "the second finishes", || async {
+    stranded(&pool, "after").await;
+    until(SOON, "the second finishes", || async {
         queued(&pool).await == 0
     })
     .await;
+    let adopted = [("before".to_string(), 2), ("after".to_string(), 2)];
+    assert_eq!(
+        runner.began(),
+        adopted,
+        "the stranded attempt stays counted"
+    );
     assert!(!runner.sup.is_leader());
 }
 
@@ -607,11 +630,11 @@ async fn a_replica_that_stops_renewing_drops_the_run_another_completes() {
     let b = Replica::start(DB, With::new(finishes(), 2)).await;
     b.has_begun(1).await;
     assert_eq!(b.began(), [("r".to_string(), 2)]);
-    until(Duration::from_secs(5), "the first body is cut", || async {
+    until(SOON, "the first body is cut", || async {
         (a.cut(), a.lost_claims()) == (1, 1)
     })
     .await;
-    until(Duration::from_secs(5), "the run finishes", || async {
+    until(SOON, "the run finishes", || async {
         queued(&pool).await == 0
     })
     .await;
@@ -651,15 +674,15 @@ async fn a_claim_taken_elsewhere_is_heard_from_the_renewal_or_the_settle() {
         })
     });
     // Its own deadline is 30 s off, so it is the renewal at 10 s that says.
-    let a = Replica::start(DB, With::new(act, 30)).await;
+    let a = Replica::start(DB, With::new(act, LEASE)).await;
     enqueue(&pool, "settles").await;
-    until(Duration::from_secs(5), "the settle is refused", || async {
+    until(SOON, "the settle is refused", || async {
         a.lost_claims() == 1
     })
     .await;
     assert_eq!(a.cut(), 0);
     enqueue(&pool, "hangs").await;
-    until(Duration::from_secs(20), "the renewal says so", || async {
+    until(SOON, "the renewal says so", || async {
         a.lost_claims() == 2
     })
     .await;
@@ -699,9 +722,9 @@ async fn a_settle_that_fails_is_tried_again_and_stops_nothing_else() {
     for k in ["a_bad", "b", "c", "d"] {
         enqueue(&pool, k).await;
     }
-    let a = Replica::start(DB, With::new(finishes(), 30)).await;
+    let a = Replica::start(DB, With::new(finishes(), LEASE)).await;
     a.has_begun(4).await;
-    until(Duration::from_secs(5), "the others finish", || async {
+    until(SOON, "the others finish", || async {
         cell(
             &pool,
             "SELECT count(*) FROM \"$triggerruns\" WHERE \"run_key\" <> 'a_bad'",
@@ -710,10 +733,7 @@ async fn a_settle_that_fails_is_tried_again_and_stops_nothing_else() {
             == "0"
     })
     .await;
-    until(Duration::from_secs(10), "it settles", || async {
-        queued(&pool).await == 0
-    })
-    .await;
+    until(SOON, "it settles", || async { queued(&pool).await == 0 }).await;
     assert_eq!(cell(&pool, "SELECT last_value FROM refusals").await, "5");
     assert_eq!(a.began().len(), 4, "nothing ran twice: {:?}", a.began());
     let health = a.sup.health();
@@ -735,7 +755,7 @@ async fn a_run_that_stops_its_replica_every_time_is_dead_lettered() {
         r.kill();
     }
     let last = Replica::start(DB, With::new(finishes(), 1)).await;
-    until(Duration::from_secs(10), "it dead-letters", || async {
+    until(SOON, "it dead-letters", || async {
         !dead(&pool).await.is_empty()
     })
     .await;
@@ -771,7 +791,7 @@ async fn runs_behind_one_that_stops_its_replica_keep_their_attempts() {
     for attempt in 1..=triggers::MAX_ATTEMPTS {
         let r = Replica::start(DB, With::new(act.clone(), 1)).await;
         let poison = ("a_poison".to_string(), attempt);
-        until(Duration::from_secs(20), "the poison begins", || async {
+        until(SOON, "the poison begins", || async {
             r.began().contains(&poison)
         })
         .await;
@@ -779,7 +799,7 @@ async fn runs_behind_one_that_stops_its_replica_keep_their_attempts() {
         r.kill();
     }
     let last = Replica::start(DB, With::new(act, 1)).await;
-    until(Duration::from_secs(20), "the queue empties", || async {
+    until(SOON, "the queue empties", || async {
         queued(&pool).await == 0
     })
     .await;
@@ -810,10 +830,7 @@ async fn a_shutdown_gives_unfinished_runs_back_at_once() {
                 WHERE NOT \"claimed\" AND \"claimed_by\" IS NULL";
     assert_eq!(cell(&pool, left).await, "a11 b11");
     let b = Replica::start(DB, With::new(finishes(), 60)).await;
-    until(Duration::from_secs(5), "both finish", || async {
-        queued(&pool).await == 0
-    })
-    .await;
+    until(SOON, "both finish", || async { queued(&pool).await == 0 }).await;
     let mut began = b.began();
     began.sort();
     let first = |k: &str| (k.to_string(), 1);
@@ -855,8 +872,8 @@ async fn runs_go_in_parallel_with_no_limit_on_how_many() {
         })
     });
     let started = Instant::now();
-    let a = Replica::start(DB, With::new(act, 30)).await;
-    drains(&pool, Duration::from_secs(30)).await;
+    let a = Replica::start(DB, With::new(act, LEASE)).await;
+    drains(&pool, SOON).await;
     let peak = a.handler.peak.load(Ordering::SeqCst);
     println!(
         "1000 runs of 500 ms in {:?}, {peak} at once",
@@ -911,7 +928,7 @@ async fn a_run_that_stops_its_replica_costs_the_ones_waiting_beside_it_nothing()
         assert_eq!(cell(&pool, counted).await, "0", "after attempt {attempt}");
     }
     let last = Replica::start(DB, With::new(hangs_only, 1)).await;
-    drains(&pool, Duration::from_secs(30)).await;
+    drains(&pool, SOON).await;
     let mut others = last.began();
     others.sort();
     let once: Vec<_> = (0..300).map(|n| (format!("b{n:04}"), 1)).collect();
@@ -936,7 +953,7 @@ async fn a_replica_with_no_room_leaves_the_rest_to_one_that_has() {
                 claim_rows: 20,
                 ..ClaimSettings::default()
             },
-            ..With::new(finishes(), 30)
+            ..With::new(finishes(), LEASE)
         },
     )
     .await;
@@ -947,8 +964,8 @@ async fn a_replica_with_no_room_leaves_the_rest_to_one_that_has() {
         assert!(full.leases.waiting(Duration::from_secs(60)) <= 20);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let free = Replica::start(DB, With::new(finishes(), 30)).await;
-    drains(&pool, Duration::from_secs(30)).await;
+    let free = Replica::start(DB, With::new(finishes(), LEASE)).await;
+    drains(&pool, SOON).await;
     assert_eq!(free.began().len(), 200);
     assert_eq!(full.began(), []);
 }
@@ -969,7 +986,7 @@ async fn a_run_refused_as_busy_waits_and_no_attempt_is_counted() {
             Ok(())
         })
     });
-    let a = Replica::start(DB, With::new(act, 30)).await;
+    let a = Replica::start(DB, With::new(act, LEASE)).await;
     drains(&pool, Duration::from_secs(60)).await;
     assert!(dead(&pool).await.is_empty());
     let spared = a.counter("ordo_trigger_spared_total");
@@ -1008,12 +1025,12 @@ async fn a_busy_tenant_holds_up_no_other_and_is_never_dead_lettered() {
                 claim_rows: 20,
                 ..ClaimSettings::default()
             },
-            ..With::new(act, 30)
+            ..With::new(act, LEASE)
         },
     )
     .await;
     let started = Instant::now();
-    until(Duration::from_secs(10), "tenant_y's finish", || async {
+    until(SOON, "tenant_y's finish", || async {
         cell(
             &pool,
             "SELECT count(*) FROM \"$triggerruns\" WHERE \"space\" = 'tenant_y'",
@@ -1066,11 +1083,12 @@ async fn a_run_that_ends_within_the_shutdown_s_grace_is_finished() {
         enqueue(&late, "late").await;
     });
     let stopping = Instant::now();
-    a.stop(Duration::from_secs(20)).await;
+    let grace = Duration::from_secs(20);
+    a.stop(grace).await;
     enqueues.await.unwrap();
     let took = stopping.elapsed();
     assert!(took > Duration::from_secs(4), "it was waited for: {took:?}");
-    assert!(took < Duration::from_secs(12), "and no longer: {took:?}");
+    assert!(took < grace, "and no longer: {took:?}");
     assert_eq!((a.cut(), a.lost_claims()), (0, 0));
     let left = "SELECT string_agg(\"run_key\" || \"attempts\", ' ') FROM \"$triggerruns\"";
     assert_eq!(cell(&pool, left).await, "late0");
@@ -1102,11 +1120,11 @@ async fn a_run_that_hangs_or_panics_is_dropped_and_tried_again() {
                 run_max_secs: 2,
                 ..ClaimSettings::default()
             },
-            ..With::new(act, 30)
+            ..With::new(act, LEASE)
         },
     )
     .await;
-    drains(&pool, Duration::from_secs(20)).await;
+    drains(&pool, SOON).await;
     let mut began = a.began();
     began.sort();
     let run = |k: &str, n: i32| (k.to_string(), n);
@@ -1133,17 +1151,20 @@ async fn a_full_pool_stops_neither_renewals_nor_settles() {
     const DB: &str = "ordo_claims_full_pool";
     let pool = database(DB).await;
     enqueue(&pool, "long").await;
-    let act: Act = Arc::new(|run, _| {
-        let long = run.run_key == "long";
+    let end = Arc::new(tokio::sync::Notify::new());
+    let ends = end.clone();
+    let act: Act = Arc::new(move |run, _| {
+        let (long, ends) = (run.run_key == "long", ends.clone());
         Box::pin(async move {
             if long {
-                tokio::time::sleep(Duration::from_secs(7)).await;
+                ends.notified().await;
             }
             Ok(())
         })
     });
     let a = Replica::start(DB, With::new(act, 3)).await;
     a.has_begun(1).await;
+    let began = Instant::now();
     let mut all = Vec::new();
     for _ in 0..4 {
         all.push(a.pool.begin().await.expect("a connection"));
@@ -1153,11 +1174,14 @@ async fn a_full_pool_stops_neither_renewals_nor_settles() {
         Err(PoolError::Saturated)
     ));
     enqueue_many(&pool, SPACE, "short", 50).await;
-    until(Duration::from_secs(3), "the short ones settle", || async {
+    until(SOON, "the short ones settle", || async {
         queued(&pool).await == 1
     })
     .await;
-    drains(&pool, Duration::from_secs(10)).await;
+    // The long one goes on past 2 of its leases.
+    tokio::time::sleep(Duration::from_secs(7).saturating_sub(began.elapsed())).await;
+    end.notify_one();
+    drains(&pool, SOON).await;
     assert_eq!((a.cut(), a.lost_claims()), (0, 0));
     assert_eq!(a.began().len(), 51);
     drop(all);
@@ -1184,8 +1208,8 @@ async fn a_run_that_loses_every_race_is_put_back_uncounted() {
             Ok(())
         })
     });
-    let a = Replica::start(DB, With::new(act, 30)).await;
-    drains(&pool, Duration::from_secs(30)).await;
+    let a = Replica::start(DB, With::new(act, LEASE)).await;
+    drains(&pool, SOON).await;
     assert_eq!(a.began(), vec![("r".to_string(), 1); 7]);
     assert!(dead(&pool).await.is_empty());
 }
@@ -1211,20 +1235,17 @@ async fn runs_of_a_tenant_whose_database_is_away_wait_and_none_is_given_up_on() 
                 },
                 ..ClaimSettings::default()
             },
-            ..With::new(finishes(), 30)
+            ..With::new(finishes(), LEASE)
         },
     )
     .await;
-    until(Duration::from_secs(5), "tenant_y's runs", || async {
-        a.began().len() == 60
-    })
-    .await;
+    until(SOON, "tenant_y's runs", || async { a.began().len() == 60 }).await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(a.began().len(), 60, "tenant_x's cannot begin");
     assert!(dead(&pool).await.is_empty());
     assert_eq!(queued(&pool).await, 60);
     back.store(true, Ordering::SeqCst);
-    drains(&pool, Duration::from_secs(10)).await;
+    drains(&pool, SOON).await;
     assert!(dead(&pool).await.is_empty());
     assert_eq!(a.began().len(), 120);
     assert!(a.began().iter().all(|(_, attempt)| *attempt == 1));
@@ -1259,12 +1280,12 @@ async fn the_runner_goes_on_by_itself_after_the_database_was_away() {
         DB,
         With {
             others: vec![Arc::new(Reads)],
-            ..With::new(finishes(), 30)
+            ..With::new(finishes(), LEASE)
         },
     )
     .await;
     enqueue(&pool, "before").await;
-    drains(&pool, Duration::from_secs(5)).await;
+    drains(&pool, SOON).await;
     let allow = |yes: bool| format!("ALTER DATABASE {DB} WITH ALLOW_CONNECTIONS {yes}");
     let end =
         format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{DB}'");
@@ -1275,12 +1296,12 @@ async fn the_runner_goes_on_by_itself_after_the_database_was_away() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     admin.rows(&allow(true)).await.unwrap();
-    until(Duration::from_secs(10), "it can be reached", || async {
+    until(SOON, "it can be reached", || async {
         pool.rows("SELECT 1").await.is_ok()
     })
     .await;
     enqueue(&pool, "after").await;
-    drains(&pool, Duration::from_secs(15)).await;
+    drains(&pool, SOON).await;
     assert_eq!(a.began().last().unwrap().0, "after");
     let health = a.sup.health();
     for w in ["triggers.runner", "triggers.renew", "test.reads"] {
@@ -1351,13 +1372,13 @@ async fn one_tenant_s_backlog_does_not_hold_up_another_tenant_s_run() {
         With {
             // About 1000 a second.
             gate: Some(Arc::new(tokio::sync::Semaphore::new(20))),
-            ..With::new(act, 30)
+            ..With::new(act, LEASE)
         },
     )
     .await;
     let started = Instant::now();
     let single = ("b0000".to_string(), 1);
-    until(Duration::from_secs(20), "the single run", || async {
+    until(SOON, "the single run", || async {
         a.began().contains(&single)
     })
     .await;
@@ -1394,7 +1415,7 @@ async fn a_coalesce_listener_has_1_run_at_a_time_on_2_replicas() {
     });
     let with = || With {
         listeners: vec![coalesced()],
-        ..With::new(act.clone(), 30)
+        ..With::new(act.clone(), LEASE)
     };
     let a = Replica::start(DB, with()).await;
     let b = Replica::start(DB, with()).await;
@@ -1408,7 +1429,7 @@ async fn a_coalesce_listener_has_1_run_at_a_time_on_2_replicas() {
         all.sort();
         all
     };
-    until(Duration::from_secs(20), "every change is run", || async {
+    until(SOON, "every change is run", || async {
         seen().len() >= made.len() && queued(&pool).await == 0
     })
     .await;

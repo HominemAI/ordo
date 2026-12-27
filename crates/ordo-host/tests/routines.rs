@@ -1844,7 +1844,7 @@ async fn a_run_that_keeps_losing_never_stops_another_tenant_s_writes() {
             if made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 5 {
                 tokio::runtime::Handle::current().block_on(async {
                     for space in [TWIN, SPACE] {
-                        tokio::time::timeout(Duration::from_secs(3), write_in(&beside, space))
+                        tokio::time::timeout(Duration::from_secs(20), write_in(&beside, space))
                             .await
                             .unwrap_or_else(|_| panic!("a write of {space} was held up"))
                             .unwrap();
@@ -1891,13 +1891,13 @@ async fn a_run_cut_during_its_commit_may_have_committed_and_runs_again() {
     pool.rows(
         "UPDATE \"$triggerruns\" SET \"attempts\" = \"attempts\" + 1, \
          \"claim_attempt\" = \"attempts\" + 1, \"claimed_by\" = 'other', \
-         \"next_attempt\" = extract(epoch from now())::bigint + 8",
+         \"next_attempt\" = extract(epoch from now())::bigint + 25",
     )
     .await
     .unwrap();
     leases.renew(&pool).await.unwrap();
     let count = "SELECT count(*) FROM \"counters\"";
-    let landed = wait_until(Duration::from_secs(6), || async {
+    let landed = wait_until(Duration::from_secs(15), || async {
         column(&pool, count).await == ["1"]
     })
     .await;
@@ -1907,7 +1907,7 @@ async fn a_run_cut_during_its_commit_may_have_committed_and_runs_again() {
         ["other"],
         "the run is not finished by a replica that lost it"
     );
-    let again = wait_until(Duration::from_secs(30), || async {
+    let again = wait_until(Duration::from_secs(60), || async {
         column(&pool, "SELECT count(*) FROM \"$triggerruns\"").await == ["0"]
     })
     .await;

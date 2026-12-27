@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. Waiting on your go to merge: PR 234 ([[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]]). 3 plans are written with asks: [[command-log-compatibility]] (3), [[opentelemetry-logging-and-observability]] (4), [[a-routine-run-claimed-by-a]] (2, design chosen, pull request 1 building). [[firefox-in-every-browser-test]]: 3 suites pass in both browsers; Firefox's own passkey could not be reached, 1 ask. Draft PR 235 is green ([[backend-functions-started-by-a-schedule]]), its CDK part waits on PR 233.",
+ "text": "2026-12-26. 3 pull requests are green and wait on your go: PR 234 ([[notes-e2e-groups-broken-unseen]]), PR 233 ([[cdk-catch-up]]), PR 232 ([[firefox-in-every-browser-test]]: all 4 suites pass in both browsers; 1 ask). PR 237 fixes the stranded claimed run ([[a-routine-run-claimed-by-a]]): reviewed, 7 fixes made, checks running, 2 asks. Asks also wait on [[command-log-compatibility]] (3) and [[opentelemetry-logging-and-observability]] (4). Draft PR 235 is green; its CDK part waits on PR 233.",
  "tiles": [
   [
    "4,060",
@@ -63,8 +63,12 @@
    "why": "PR 233 waits on your go"
   },
   {
+   "id": "firefox-in-every-browser-test",
+   "why": "PR 232 waits on your go; 1 ask"
+  },
+  {
    "id": "a-routine-run-claimed-by-a",
-   "why": "2 asks; pull request 1 building"
+   "why": "PR 237 checks running; 2 asks"
   },
   {
    "id": "command-log-compatibility",
@@ -73,10 +77,6 @@
   {
    "id": "opentelemetry-logging-and-observability",
    "why": "4 asks"
-  },
-  {
-   "id": "firefox-in-every-browser-test",
-   "why": "1 ask"
   },
   {
    "id": "backend-functions-started-by-a-schedule",

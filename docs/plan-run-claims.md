@@ -220,8 +220,8 @@ These replace what 5.3, 5.6, 5.7 and section 9 say.
 - **The write turn** (owner, 2026-12-26; `ordo_exec::turn`). A tenant's runs write 1 after another on each replica. A run waits for its turn before it takes a connection, and is put back uncounted when it does not come in time. Requests never take it. It is per replica: nothing depends on it to be correct.
 - A run in line does not count as waiting to begin, and a tenant with a long line has no more claimed. So 1 tenant's line stops no other tenant's claims.
 - **A run's last try holds up its own tenant's writes** (`turn::hold_tenant`: the append lock, taken before the snapshot). Measured without it: 5 runs of 200 ms beside 20 page writes a second, and none had committed after 30 s. With it all 5 had after 6.3 s, 1 round of tries each. Over 140 runs, 2 needed a second round: Postgres can still cancel the last try for a read/write dependency. So the bound is 1 round of tries, rarely 2, after its turn comes; it is not absolute. No try of a run holds up another tenant directly.
-- Same load with the turn: page writes 8 to 115 ms at the median, 0.23 to 0.65 s at the 99th percentile, none refused. The 300 runs took 73 s, not 64, because they give way.
-- **Left:** page writes that a run held up start again together. The ones that lose twice take the database-wide turn (`overlay::take_turn`), and that is what slows another tenant's writes: 0.19 to 0.62 s at the 99th percentile.
+- Same load with the turn: page writes 8 to 84 ms at the median, 0.21 to 0.43 s at the 99th percentile, none refused. The 300 runs took 72 s, not 64, because they give way.
+- **Left:** page writes that a run held up start again together. The ones that lose twice take the database-wide turn (`overlay::take_turn`), and that is what slows another tenant's writes: 0.19 to 0.42 s at the 99th percentile.
 
 ## 6. Table changes and the upgrade path
 

@@ -2299,7 +2299,8 @@ async fn a_replica_that_wakes_after_its_lease_ended_commits_nothing() {
     enqueue(&pool, "tick", "clock-9:tick@v").await;
     let first = Leases::new(RUNS, BootId::mint(), Duration::from_secs(1));
     let (run, lease) = claim_runs(&first, &pool, 1, &[]).await.unwrap().remove(0);
-    lease.mark().begin(&pool).await.expect("it begins");
+    let begun = lease.mark().begin(&pool).await.unwrap();
+    assert_eq!(begun, Settled::Done);
     let frozen = tokio::spawn({
         let rt = rt.clone();
         async move { execute(&rt, &run, false).await }

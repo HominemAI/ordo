@@ -10,7 +10,7 @@ that has not been ruled on yet.
 - **Web UI stays TypeScript/React**. Rust ends at the API boundary.
 - **No WASM in v1**, and nothing foreign runs in-process at all: tier-1
   routines are `.ordo` rules (our compiler, our executor); tier-2 intelligence
-  is external service-principals over the API. The host loop invokes routines
+  is external services over the API. The host loop invokes routines
   through a `RoutineExecutor` trait (one implementation today: the rules
   engine), so an in-process sandbox executor (wasmtime) is a future *addition*
   behind the same interface, with no contract, consent, or language changes.

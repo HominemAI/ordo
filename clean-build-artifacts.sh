@@ -17,7 +17,8 @@
 #   ./clean-build-artifacts.sh              # incremental cache only
 #   ./clean-build-artifacts.sh --stale      # ... plus artifacts older than N days
 #   ./clean-build-artifacts.sh --current    # ... plus every copy the current build does not use
-#   ./clean-build-artifacts.sh --deep       # cargo clean: everything, full rebuild
+#   ./clean-build-artifacts.sh --deep       # cargo clean: everything, full rebuild,
+#                                           # and the builders' shared check folder
 #   ./clean-build-artifacts.sh --dry-run    # measure, delete nothing
 #
 #   --days N   how old an artifact must be for --stale (default 3)
@@ -233,6 +234,28 @@ for root in $(roots); do
   [ "$DRY" = 0 ] && echo "  target/ now uses $(human "$after"), freed $(human "$((before - after))")"
   echo
 done
+
+# The builders' shared check folder (owner, 2026-12-27). Builders in agent
+# worktrees type-check into this one folder, outside every worktree, so the
+# loop above never sees it. It is always measured, and removed by `--deep`
+# alone: losing it costs one slow first check, nothing else.
+CHECK_DIR="${ORDO_CHECK_TARGET:-$HOME/.cache/ordo-check-target}"
+if [ -d "$CHECK_DIR" ]; then
+  check_before=$(kib_of_dir "$CHECK_DIR")
+  TOTAL_BEFORE=$((TOTAL_BEFORE + check_before))
+  echo "$CHECK_DIR"
+  echo "  the builders' shared check folder uses $(human "$check_before")"
+  if [ "$MODE" = deep ]; then
+    echo "    removing its contents: the next check compiles the outside crates again"
+    [ "$DRY" = 1 ] || find "$CHECK_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+  else
+    echo "    left alone: only --deep clears it"
+  fi
+  check_after=$(kib_of_dir "$CHECK_DIR")
+  TOTAL_AFTER=$((TOTAL_AFTER + check_after))
+  [ "$DRY" = 0 ] && [ "$MODE" = deep ] && echo "  now uses $(human "$check_after"), freed $(human "$((check_before - check_after))")"
+  echo
+fi
 
 echo "$VISITED worktree(s) visited, $WITH_TARGET with a target/"
 echo "build artifacts used $(human "$TOTAL_BEFORE")"

@@ -1262,6 +1262,9 @@ pub enum DoorRefusal {
     DownloadOff,
     /// A person's own download, with a token that is not the person's own.
     DownloadNotForCaller,
+    /// A live API key sent from a browser, which the deployment does not
+    /// allow.
+    KeyFromBrowser,
 }
 
 /// Who holds a token.
@@ -1273,6 +1276,9 @@ pub enum CallerKind {
     Delegated,
     /// A share grant's holder: a guest of somebody else's data.
     Guest,
+    /// Another Ordo deployment, for a person or as itself, or an API key:
+    /// a grantee of this deployment.
+    Grantee,
 }
 
 /// Why the door holds back a call for want of a verified email address.

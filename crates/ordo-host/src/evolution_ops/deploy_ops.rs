@@ -261,7 +261,13 @@ pub fn specs() -> Vec<OpSpec> {
                     max: Some(MAX_LIMIT.to_string()),
                 }),
             }],
-            &["active", "stored", "activations"],
+            &[
+                "active",
+                "stored",
+                "activations",
+                "deployment",
+                "environment",
+            ],
         ),
         spec(
             ACTIVATE,
@@ -890,10 +896,19 @@ pub async fn execute(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(DEFAULT_LIMIT)
                 .clamp(1, MAX_LIMIT);
-            apply_op::history(&ops.pool, usize::try_from(limit).unwrap_or(20))
+            let mut row = apply_op::history(&ops.pool, usize::try_from(limit).unwrap_or(20))
                 .await
                 .map_err(|e| e.to_exec_error("the deployment's program history could not be read"))?
-                .to_json()
+                .to_json();
+            // Which deployment answered, for a command that names it
+            // before it acts (`ordo rollback`).
+            let on = crate::environments::Environments::on(&ops.pool)
+                .acts_on(&ops.home)
+                .await
+                .map_err(|e| e.to_exec_error("the deployment's environment could not be read"))?;
+            row["deployment"] = json!(on.deployment);
+            row["environment"] = json!(on.environment);
+            row
         }
         ACTIVATE => activate(ops, bound, caller).await?,
         PLAN => plan(ops, peers, bound).await?,

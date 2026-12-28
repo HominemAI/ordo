@@ -890,10 +890,26 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
 
     // #1 already serves; a rollback to it changes nothing. A number that
     // names nothing is refused.
-    let same = deployment::run("rollback", &with_door(&["--version", "#1"]));
+    // Production, the default: the deployment is named back first. A
+    // program with no domain is named by its home space.
+    let unnamed = deployment::run("rollback", &with_door(&["--version", "#1"]));
+    assert_eq!(unnamed.code, 1, "{}", unnamed.report);
+    let name = unnamed
+        .report
+        .strip_prefix("deployment ")
+        .and_then(|r| r.split_once(" (production)"))
+        .map(|(n, _)| n.to_string())
+        .expect("the refusal names the deployment");
+    let same = deployment::run(
+        "rollback",
+        &with_door(&["--version", "#1", "--confirm-deployment", &name]),
+    );
     assert_eq!(same.code, 0, "{}", same.report);
     assert!(same.report.contains("already active"), "{}", same.report);
-    let ghost = deployment::run("rollback", &with_door(&["--version", "#9"]));
+    let ghost = deployment::run(
+        "rollback",
+        &with_door(&["--version", "#9", "--confirm-deployment", &name]),
+    );
     assert_ne!(ghost.code, 0);
     assert!(
         ghost.report.contains("#1 · "),

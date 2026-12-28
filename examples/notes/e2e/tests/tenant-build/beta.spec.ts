@@ -106,7 +106,7 @@ test('a beta tenant serves the branch while the rest serve main', async ({ brows
   testInfo.setTimeout(420_000);
   // After `rehearsal`, production serves 0.3.4. Run alone, v3 is applied here.
   if (!['0.3.0', '0.3.4'].includes(servingVersion() ?? '')) {
-    ensureServing(stack().programV2, '0.2.1');
+    ensureServing(stack().programV2, '0.2.2');
     applyProgram(stack().programV3);
   }
   const from = servingVersion() ?? '';

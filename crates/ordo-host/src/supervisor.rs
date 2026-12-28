@@ -62,6 +62,7 @@ use ordo_exec::jobs::Leadership;
 use ordo_exec::triggers;
 use ordo_exec::{Pool, PoolConfig};
 
+use crate::busy_database::BusyDatabase;
 use crate::deploy::Deployment;
 use crate::metrics::Metrics;
 
@@ -72,7 +73,8 @@ pub use crate::worker::{
 };
 // ── metrics ──────────────────────────────────────────────────────────────
 
-/// `ordo_worker_runs_total{worker,outcome}` — `ok` / `error` / `panic`.
+/// `ordo_worker_runs_total{worker,outcome}`: `ok`, `error`, `panic`, or
+/// `busy` for a pass the database turned away as busy.
 pub const WORKER_RUNS: &str = "ordo_worker_runs_total";
 /// `ordo_worker_restarts_total{worker,reason}` — obligation 7.
 pub const WORKER_RESTARTS: &str = "ordo_worker_restarts_total";
@@ -83,6 +85,9 @@ pub const WORKER_RESTARTS: &str = "ordo_worker_restarts_total";
 /// actual failure. The same distinction `DrainHealth` already draws between
 /// `appended` and `failures`.
 pub const WORKER_UNITS: &str = "ordo_worker_units_total";
+/// `ordo_worker_database_busy_raised_total`: how many times a busy database
+/// was raised ([`BusyDatabase`]).
+pub const DATABASE_BUSY_RAISED: &str = "ordo_worker_database_busy_raised_total";
 /// `ordo_supervisor_leader{}`: 1 while this replica holds leadership, 0
 /// while it does not. Set only by a supervisor that has a leader-only
 /// worker to run, so an absent series is a replica that never competed.
@@ -95,7 +100,8 @@ pub const SUPERVISOR_LEADERSHIP_CHANGES: &str = "ordo_supervisor_leadership_chan
 
 /// How many consecutive failures before a worker stops being restarted, when
 /// `ORDO_WORKER_QUARANTINE_AFTER` does not say. Quarantine is for a bug. A
-/// failure while the database does not answer is never one of them ([`fail`]).
+/// failure while the database does not answer is never one of them ([`fail`]),
+/// and a pass a busy database turned away is not counted ([`turned_away`]).
 ///
 /// An infinite retry against a permanently broken dependency is a log flood
 /// that hides every other fault, which is how an incident gets longer. And
@@ -140,6 +146,8 @@ pub struct WorkerStatus {
     pub runs: AtomicU64,
     pub units: AtomicU64,
     pub failures: AtomicU64,
+    /// Passes a busy database turned away. Not failures.
+    pub busy: AtomicU64,
     /// Consecutive failures, reset once the worker has gone on without one
     /// for longer than the current backoff.
     pub consecutive: AtomicU64,
@@ -168,6 +176,10 @@ impl WorkerStatus {
         let reason = self.reason();
         if !reason.is_empty() {
             o["reason"] = serde_json::Value::String(reason);
+        }
+        let busy = self.busy.load(Ordering::Relaxed);
+        if busy > 0 {
+            o["busy"] = serde_json::json!(busy);
         }
         let last = self.last_success_secs.load(Ordering::Relaxed);
         if last > 0 {
@@ -431,6 +443,7 @@ impl Supervisor {
             cancel: cancel.clone(),
             now: Arc::new(now_secs),
             timing: plan.timing,
+            busy: Arc::new(BusyDatabase::new(plan.timing.busy_raise_after)),
         });
 
         let mut disabled = plan.disabled;
@@ -647,6 +660,12 @@ impl Supervisor {
         serde_json::Value::Object(o)
     }
 
+    /// The `/health/deep` `database.busy` answer: the database has been busy
+    /// for longer than `ORDO_WORKER_BUSY_RAISE_SECS`, or `None`.
+    pub fn busy_database(&self) -> Option<serde_json::Value> {
+        self.ctx.busy.raised()
+    }
+
     /// Names and statuses, for the startup log's census.
     pub fn running(&self) -> Vec<&'static str> {
         self.registered.iter().map(|r| r.status.name).collect()
@@ -739,7 +758,7 @@ impl Supervisor {
         for r in &self.registered {
             match r.worker.on_shutdown(&self.ctx).await {
                 Ok(()) => acts += 1,
-                Err(e) => eprintln!("supervisor: {}'s final act failed: {}", r.status.name, e.0),
+                Err(e) => eprintln!("supervisor: {}'s final act failed: {e}", r.status.name),
             }
         }
         // Explicit, before the pool goes: closing the leadership connection
@@ -930,6 +949,9 @@ async fn worker_loop(
     let name = worker.name();
     // Since when every pass has succeeded.
     let mut well_since: Option<std::time::Instant> = None;
+    // The schedule was claimed and a busy database turned its pass away: the
+    // pass is still owed, and the schedule would not say so for a period.
+    let mut owed = false;
 
     while !cancel.is_cancelled() {
         // Leader-only workers idle rather than exit when this replica is a
@@ -937,6 +959,8 @@ async fn worker_loop(
         // need a restart to notice. The overseer flips the flag; this is
         // where "start" and "stop" take effect, between units.
         if worker.requires_leadership() && !status.leader.load(Ordering::Relaxed) {
+            owed = false;
+            not_busy(&ctx, name);
             cancel.sleep(ctx.timing.leader_tick).await;
             continue;
         }
@@ -947,13 +971,25 @@ async fn worker_loop(
             period,
         } = worker.cadence()
         {
-            match claim(&ctx, sched, period).await {
+            let due = if owed {
+                Ok(true)
+            } else {
+                claim(&ctx, sched, period).await
+            };
+            match due {
                 Ok(false) => {
+                    not_busy(&ctx, name);
                     cancel.sleep(tick).await;
                     continue;
                 }
                 Ok(true) => {}
+                Err(e) if e.is_busy() => {
+                    well_since = None;
+                    turned_away(&ctx, &status, name, &WorkerError::from(e), &cancel, tick).await;
+                    continue;
+                }
                 Err(e) => {
+                    not_busy(&ctx, name);
                     let what = format!(
                         "the schedule could not be claimed (store {}): {e}",
                         e.class()
@@ -974,6 +1010,12 @@ async fn worker_loop(
         let outcome = std::panic::AssertUnwindSafe(worker.run(&ctx))
             .catch_unwind()
             .await;
+
+        let busy = matches!(&outcome, Ok(Err(e)) if e.is_busy());
+        owed = busy;
+        if !busy {
+            not_busy(&ctx, name);
+        }
 
         match outcome {
             Ok(Ok(progress)) => {
@@ -1009,9 +1051,13 @@ async fn worker_loop(
                     cancel.sleep(tick).await;
                 }
             }
+            Ok(Err(e)) if busy => {
+                well_since = None;
+                turned_away(&ctx, &status, name, &e, &cancel, tick).await;
+            }
             Ok(Err(e)) => {
                 well_since = None;
-                fail(&ctx, &status, name, "error", &e.0, &cancel, tick).await
+                fail(&ctx, &status, name, "error", &e.to_string(), &cancel, tick).await
             }
             Err(panic) => {
                 well_since = None;
@@ -1065,6 +1111,42 @@ async fn claim(
     Ok(due)
 }
 
+/// The database was busy and turned `worker`'s pass away. That is no fault
+/// of the worker's: the pass is tried again after a backoff and is not
+/// counted toward quarantine (owner, 2026-12-25). It is not logged each
+/// time either. Past `ORDO_WORKER_BUSY_RAISE_SECS` it is raised once (owner,
+/// 2026-12-27; [`BusyDatabase`]).
+async fn turned_away(
+    ctx: &WorkerCtx,
+    status: &WorkerStatus,
+    name: &'static str,
+    why: &WorkerError,
+    cancel: &Cancel,
+    tick: Duration,
+) {
+    status.runs.fetch_add(1, Ordering::Relaxed);
+    status.busy.fetch_add(1, Ordering::Relaxed);
+    ctx.metrics
+        .incr(WORKER_RUNS, &[("worker", name), ("outcome", "busy")]);
+    let turn = ctx.busy.turned_away(name, &why.to_string(), ctx.now());
+    if let Some(line) = turn.raise {
+        ctx.metrics.incr(DATABASE_BUSY_RAISED, &[]);
+        eprintln!("{line}");
+    }
+    let wait = retry_wait(ctx.timing.backoff(turn.in_a_row), tick);
+    // Not past the moment it is to be raised, so that is not late.
+    cancel
+        .sleep(turn.raise_in.map_or(wait, |d| wait.min(d)))
+        .await;
+}
+
+/// `worker` is not being turned away by a busy database now.
+fn not_busy(ctx: &WorkerCtx, name: &'static str) {
+    if let Some(line) = ctx.busy.answered(name) {
+        eprintln!("{line}");
+    }
+}
+
 async fn fail(
     ctx: &WorkerCtx,
     status: &WorkerStatus,
@@ -1098,9 +1180,10 @@ async fn fail(
             *r = format!("quarantined after {n} consecutive failures: {what}");
         }
         eprintln!(
-            "worker {name}: QUARANTINED after {n} consecutive failures. \
-             Nothing is dropped — delivery is paused, and a paused listener \
-             stops shrinking the log, which is where an operator will see it."
+            "worker {name}: QUARANTINED after {n} consecutive failures, the most \
+             {} allows. It starts again with the next restart. Nothing is dropped: \
+             delivery is paused, and a paused listener stops shrinking the log.",
+            crate::settings_declared::WORKER_QUARANTINE_AFTER.name
         );
         return;
     }

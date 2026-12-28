@@ -107,6 +107,14 @@ describe('retrying server_busy', () => {
     expect(door.calls.map((c) => c.headers['Idempotency-Key'])).toEqual(['key-0', 'key-0']);
   });
 
+  it('mints no idempotency key for an op whose answer holds a secret', async () => {
+    for (const op of ['std.space.shareLink', 'std.deployment.issueKey']) {
+      const door = new MockDoor().reply(ok);
+      await clientOf(door).request({ ...write, op }, {});
+      expect(door.calls[0]!.headers['Idempotency-Key'], op).toBeUndefined();
+    }
+  });
+
   it('waits what Retry-After says, and never more than the ceiling', async () => {
     vi.useFakeTimers();
     const door = new MockDoor().reply(busy('3'), busy('120'), ok);

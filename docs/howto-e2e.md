@@ -380,7 +380,7 @@ login` and approves the link it prints (`tests/developer.ts`). Every
 command after that goes to the door with that session:
 
 - `evolve`: `ordo apply notes-v3 --no-activate`, then `ordo evolve --from
-  0.2.0 --to 0.3.0` prints the plan, its digest and clean pre-checks, and
+  0.2.2 --to 0.3.0` prints the plan, its digest and clean pre-checks, and
   `--run` runs it, with the v2 page open and every note still shown;
 - `evolve-checks`: a person writes 2 notes with one title; 0.3.1
   (`fixtures/notes-v3-1.ordo.fixture`, v3 with `title` unique) is stored,
@@ -608,6 +608,9 @@ tenant, because routines do not run in `system`. The after-a-prune case sets
 - A push to `bleeding` that reaches the marketing suite runs it in its own job,
   `marketing-site routine runs e2e`.
 - Repeat it on CI: `gh workflow run examples-e2e.yml --ref <branch> -f runs_repeat=5`.
+- Both marketing jobs run 2 replicas, and end with `scripts/ci-pg-deadlocks.sh`,
+  which fails the job if the Postgres log holds `deadlock detected`. Any other
+  job that runs 2 or more replicas ends with the same script.
 
 ### Marketing lifecycle profile
 

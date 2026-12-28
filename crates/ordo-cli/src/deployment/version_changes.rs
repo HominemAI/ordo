@@ -8,7 +8,7 @@ use super::versions::VERSIONS_USAGE;
 
 /// Who a revoke made on the database is recorded as, when `--as` is not
 /// given.
-pub(super) const UNATTRIBUTED_OWNER: &str = "deployment-owner:unattributed";
+pub(crate) const UNATTRIBUTED_OWNER: &str = "deployment-owner:unattributed";
 
 /// `ordo versions revoke <version> --reason "..." [--move-to <w>]`: mark a
 /// stored version revoked (`plan-versions.md` §1.11). Locally through

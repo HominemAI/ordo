@@ -63,7 +63,7 @@ test('a rollout moves 3 tenants through a rename under live writes, and a rollba
   testInfo.setTimeout(600_000);
   // After `moves`, production serves 0.3.4. Run alone, v3 is applied.
   if (!['0.3.0', '0.3.4'].includes(servingVersion() ?? '')) {
-    ensureServing(stack().programV2, '0.2.1');
+    ensureServing(stack().programV2, '0.2.2');
     applyProgram(stack().programV3);
   }
   const from = servingVersion() ?? '';
@@ -191,7 +191,7 @@ test('a rollout moves 3 tenants through a rename under live writes, and a rollba
     });
 
     await test.step(`ordo rollback puts the 3 back on ${from}`, () => {
-      const back = ordo(['rollback', '--version', from]);
+      const back = ordo(['rollback', '--version', from, '--confirm-deployment', 'notes']);
       for (const t of tenants) expect(back).toContain(`reverted   ${t} back on ${from} in its soak`);
       expect(back).toContain(`moved back system on ${from}: the aborted rollout pinned it with no soak`);
     });

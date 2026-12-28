@@ -1206,7 +1206,7 @@ The rule, in one function, used by every reader that picks a checkpoint:
   same point is what `--again` says); build the group with
   `Actor::System("restore")`, a minted correlation, `commands: vec![]`,
   `restore: Some(marker)`; `tx.append_group`; then
-  `tx.append_security_entry` for a `CustodyAction { action: "space_restored" }`
+  `tx.append_security_entries` for a `CustodyAction { action: "space_restored" }`
   observed through a `Recorder` exactly as `keys.rs::record_provisioned`
   does (`:217-258`), with the group's correlation adopted via
   `ordo_secevent::correlation::adopt`; commit. `gap` is
@@ -1215,7 +1215,7 @@ The rule, in one function, used by every reader that picks a checkpoint:
   `--space --db --as --source pitr|bundle --at <ms> --digest <hex>
   --pre-restore-head <idx>:<hex> --again`. Output block: `space`,
   `continuity before`, `RECORDED marker at index N · restored from
-  (idx, hash) · source … · operator …`, `gap` when non-zero, `audit`
+  (idx, hash) · source … · deployment owner …`, `gap` when non-zero, `audit`
   (recorded or `NOT RECORDED (..)`), `continuity after`. Exit 0 recorded,
   1 refused, 2 usage. `crates/ordo-cli/src/main.rs`: add `"restore"` to the
   dispatch list (`:131`) and to `usage()`, with the line *"restores are

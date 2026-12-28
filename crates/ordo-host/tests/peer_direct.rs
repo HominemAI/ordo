@@ -343,7 +343,12 @@ async fn a_direct_rollback_to_a_version_with_a_peer_block_needs_no_granter() {
     let out = ordo(
         &ids,
         "rollback",
-        vec!["--version".into(), "1.0.0".into()],
+        vec![
+            "--version".into(),
+            "1.0.0".into(),
+            "--confirm-deployment".into(),
+            "viewer".into(),
+        ],
         &pg.db,
     )
     .await;

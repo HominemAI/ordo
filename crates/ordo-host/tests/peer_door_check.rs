@@ -281,7 +281,7 @@ async fn a_row_turned_off_refuses_on_a_second_replica() {
     // memberships, which `ordo.members` (announced by the change) and the
     // access refresh tick both run: refused there too.
     assert_eq!(g.ada_sets(ACME, X, false).await.0, StatusCode::OK);
-    second.peer.reload_let_in().await;
+    second.peer.reload_held().await;
     let (s, v) = call(&second.app, &from_x, ACME, LIST, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert!(
@@ -292,7 +292,7 @@ async fn a_row_turned_off_refuses_on_a_second_replica() {
 
     // And let in again on the first: admitted on the second once it reads.
     assert_eq!(g.ada_sets(ACME, X, true).await.0, StatusCode::OK);
-    second.peer.reload_let_in().await;
+    second.peer.reload_held().await;
     assert_eq!(
         call(&second.app, &from_x, ACME, LIST, None).await.0,
         StatusCode::OK

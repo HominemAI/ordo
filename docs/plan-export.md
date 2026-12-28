@@ -109,6 +109,7 @@ must be byte-identical across the deploy.
 | `artifact.json` | the deployed artifact document, verbatim — identity travels with the data |
 | `data/<entity>.jsonl` | one JSON object per row, space-scoped, one file per entity in the schema |
 | `commandlog.jsonl` | one group per line in chain order, each carrying `prev` and `hash` |
+| `places.jsonl` | one line per money field: `entity`, `field`, the `places` its amounts are held at, and `changes`, oldest first. A group with `idx` up to a change's `throughIdx` holds amounts at that change's `from` places |
 | `profile.json` | the tenant's access profile: op lines, per-member overrides, groups and group links. Member ids are the source space's |
 
 ### 2.1 Determinism [built]

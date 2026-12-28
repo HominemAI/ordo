@@ -342,6 +342,9 @@ pub fn door(rt: &Runtime) -> axum::Router {
         refuse_without_a_program,
     ))
     .merge(crate::serve::platform_router(rt.platform.clone()));
+    // An API key sent from a browser is refused here, on every route, inside
+    // the CORS layer so the page can read why.
+    let app = crate::grant_key_browsers::apply(app, rt.access.clone());
     // Proxy mode's pacer, inside the CORS layer so a preflight is never
     // slowed. `None` changes nothing.
     let app = crate::proxy::apply(app, rt.pacer.clone());

@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub use ordo_mail::*;
 
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
-use ordo_exec::sync_pg::scrub;
+use ordo_signin::passkeys::scrub_fault;
 
 /// The `mail.send` worker: [`run_pass`] on the supervisor's tick.
 pub struct MailSend {
@@ -43,7 +43,7 @@ impl Worker for MailSend {
                 ctx.now(),
             )
             .await
-            .map_err(|e| WorkerError(scrub(OUTBOX, e)))?;
+            .map_err(|e| scrub_fault(OUTBOX, e))?;
             Ok(Progress {
                 units: (pass.sent + pass.skipped + pass.retrying + pass.dropped) as u64,
                 more: pass.more,

@@ -37,7 +37,8 @@ use std::collections::BTreeSet;
 use ordo_crypto::custody::SpaceId;
 use ordo_exec::route::{target_config, DbCredentials};
 use ordo_exec::spacedb::{self, DbAttachment};
-use ordo_exec::{Pool, PoolConfig, PoolError, TextRow};
+use ordo_exec::{store_fault, Pool, PoolConfig, PoolError, TextRow};
+use ordo_fault::StoreFault;
 
 /// An access engine, and the targets whose members it could not read.
 pub struct Directory {
@@ -126,30 +127,9 @@ impl ReadFault {
     }
 }
 
-/// The setting that bounds how long a space's last good member list is
-/// served while its database cannot be read for a passing reason.
-pub const STALE_GRACE_SETTING: &str = "ORDO_DOOR_STALE_GRACE_SECS";
-/// Its default, in seconds.
-pub const STALE_GRACE_DEFAULT_SECS: u64 = 60;
-/// Its ceiling, in seconds (one day). A removed member keeps access this
-/// long at most, so the ceiling is a safety bound, not a recommendation.
-pub const STALE_GRACE_MAX_SECS: u64 = 86_400;
-
-/// Parse [`STALE_GRACE_SETTING`]: unset or empty is the default; `0` turns
-/// the grace off (deny at once); anything else that is not a whole number of
-/// seconds up to the ceiling is an error naming the setting.
-pub fn stale_grace_from(raw: Option<&str>) -> Result<std::time::Duration, String> {
-    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
-        return Ok(std::time::Duration::from_secs(STALE_GRACE_DEFAULT_SECS));
-    };
-    match raw.parse::<u64>() {
-        Ok(n) if n <= STALE_GRACE_MAX_SECS => Ok(std::time::Duration::from_secs(n)),
-        _ => Err(format!(
-            "`{raw}` is not a number of seconds from 0 to {STALE_GRACE_MAX_SECS}; 0 denies a              space at once when its members cannot be read, unset it for the default, \
-             {STALE_GRACE_DEFAULT_SECS}"
-        )),
-    }
-}
+pub use crate::stale_grace::{
+    stale_grace_from, STALE_GRACE_DEFAULT_SECS, STALE_GRACE_MAX_SECS, STALE_GRACE_SETTING,
+};
 
 /// Reads made before taking the [`Cache`]'s lock, handed to
 /// [`Cache::build`].
@@ -392,7 +372,7 @@ impl Cache {
         control: &Pool,
         credentials: &dyn DbCredentials,
         template: &PoolConfig,
-    ) -> Result<DirectoryRead, String> {
+    ) -> Result<DirectoryRead, StoreFault> {
         let mut dialled = reads.0.len();
         for mut read in reads.0 {
             self.force(&mut read);
@@ -403,10 +383,8 @@ impl Cache {
             }
         }
 
-        spacedb::ensure_table(control)
-            .await
-            .map_err(|e| e.to_string())?;
-        let attached = spacedb::all(control).await.map_err(|e| e.to_string())?;
+        spacedb::ensure_table(control).await.map_err(store_fault)?;
+        let attached = spacedb::all(control).await.map_err(store_fault)?;
         let elsewhere: BTreeSet<String> = attached.iter().map(|(s, _)| s.0.clone()).collect();
 
         // A database nobody has run `ordo apply` against has no `members`
@@ -417,10 +395,7 @@ impl Cache {
         // path this mirrors. Without the check a fresh control database would
         // fail the boot on a missing relation instead of booting into the
         // no-program state `Deployment::empty` exists for.
-        let control_applied = control
-            .table_exists("members")
-            .await
-            .map_err(|e| e.to_string())?;
+        let control_applied = control.table_exists("members").await.map_err(store_fault)?;
 
         // Before the first program, the owners the deployment names stand in
         // for the rows it will write them (`crate::first_program`).
@@ -434,7 +409,7 @@ impl Cache {
             control
                 .rows(crate::MEMBERS_SQL)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(store_fault)?
                 .into_iter()
                 .filter(|r| space_of(r).is_some_and(|s| !elsewhere.contains(s)))
                 .collect()
@@ -446,7 +421,7 @@ impl Cache {
         let mut tenant = if control_applied {
             let mut t = crate::profile_ops::TenantAccess::read(control)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(store_fault)?;
             t.retain(|s| !elsewhere.contains(s));
             t
         } else {

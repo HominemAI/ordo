@@ -76,22 +76,13 @@ pub async fn record(pool: &Pool, r: &Record<'_>) -> Result<(i64, String), Schema
     let entries = recorder.drain_all(ordo_commandlog::Timestamp(now_ms()));
     let event = match pool.begin().await {
         Err(e) => format!("event NOT RECORDED ({e}); the apply still happened"),
-        Ok(tx) => {
-            let mut failed = None;
-            for e in &entries {
-                if let Err(err) = tx.append_security_entry(e).await {
-                    failed = Some(err.to_string());
-                    break;
-                }
-            }
-            match failed {
-                Some(err) => format!("event NOT RECORDED ({err}); the apply still happened"),
-                None => match tx.commit().await {
-                    Ok(()) => "event recorded on the deployment stream".into(),
-                    Err(e) => format!("event NOT RECORDED ({e}); the apply still happened"),
-                },
-            }
-        }
+        Ok(tx) => match tx.append_security_entries(&entries).await {
+            Err(err) => format!("event NOT RECORDED ({err}); the apply still happened"),
+            Ok(_) => match tx.commit().await {
+                Ok(()) => "event recorded on the deployment stream".into(),
+                Err(e) => format!("event NOT RECORDED ({e}); the apply still happened"),
+            },
+        },
     };
     Ok((seq, event))
 }

@@ -407,11 +407,7 @@ pub async fn prune(
         .as_ref()
         .map(|s| ordo_schema::grant_reach::readers_of(s, &first.entity))
         .unwrap_or_default();
-    let deployment = active
-        .as_ref()
-        .and_then(|s| s.domain.clone())
-        .unwrap_or_else(|| ops.home.clone());
-    let production = own.name == crate::environments::DEFAULT_OWN;
+    let on = crate::environments::ActsOn::new(own.name.clone(), active.as_ref(), &ops.home);
 
     let mut databases = Vec::new();
     for (d, o) in &holding {
@@ -438,7 +434,7 @@ pub async fn prune(
         "environment": own.name,
         "confirm": format!(
             "ordo evolve --prune {name} --confirm {name}{}",
-            if production { format!(" --confirm-deployment {deployment}") } else { String::new() }
+            if on.production() { format!(" --confirm-deployment {}", on.deployment) } else { String::new() }
         ),
     });
 
@@ -453,9 +449,9 @@ pub async fn prune(
         });
     }
     // A destructive command in production asks for the deployment's name.
-    if production && confirm_deployment.map(str::trim) != Some(deployment.as_str()) {
+    if !on.confirmed(confirm_deployment) {
         return Err(PruneRefusal::DeploymentUnconfirmed {
-            expected: deployment,
+            expected: on.deployment,
         });
     }
 

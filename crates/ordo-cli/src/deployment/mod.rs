@@ -87,4 +87,5 @@ pub use dispatch::{run, run_with_input};
 pub(crate) use door::{door_only, DOOR_FLAGS};
 pub use flags::Flags;
 pub use outcome::Outcome;
+pub(crate) use version_changes::UNATTRIBUTED_OWNER;
 pub(crate) use version_lines::{labelled, numbered};

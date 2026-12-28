@@ -17,7 +17,7 @@ use ordo_api::{
 };
 use ordo_exec::clock::duration_secs;
 use ordo_peer::grant_keys::{
-    GrantKeyError, GrantKeys, Life, Narrowing, NewKey, ISSUE, KEYS, REVOKE,
+    lines_of, GrantKeyError, GrantKeys, Life, Narrowing, NewKey, ISSUE, KEYS, REVOKE,
 };
 use ordo_signin::console_keys::MAX_NAME;
 use serde_json::{json, Map, Value};
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<OpSpec> {
                 param("label", text(MAX_NAME as u32), false),
                 param("tenant", text(64), false),
                 param("readOnly", ParamTy::Bool, false),
-                // Comma-separated, as `std.space.share` takes its ops.
+                // A grant block's lines, one per line or comma-separated.
                 param("ops", ParamTy::Text { max_len: None }, false),
                 param("expires", text(16), false),
                 param("metadata", ParamTy::Json, false),
@@ -108,23 +108,6 @@ pub struct GrantKeyOps {
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-/// Refuse an `Idempotency-Key` on the issue: the replay cache keeps a
-/// write's whole answer, and this one holds the secret nothing may keep.
-pub fn refuse_replay(op: &str, keyed: bool) -> Result<(), ExecError> {
-    if keyed && op == ISSUE {
-        return Err(ExecError::new(
-            ErrorCode::InvalidParam,
-            format!(
-                "{ISSUE} takes no `Idempotency-Key` header: the answer holds the key's secret, \
-                 and the header would keep a copy of it for a retry. Nothing was issued. Fix: \
-                 send the call without it; if an answer is lost, revoke that key and issue \
-                 another"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 fn given<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
     bound
         .0
@@ -144,16 +127,7 @@ fn asked(bound: &BoundParams) -> Result<NewKey, ExecError> {
     };
     // Given and blank is a list of no ops, which is refused, and never the
     // whole grant.
-    let ops = bound.0.get("ops").and_then(Value::as_str).map(|list| {
-        let mut ops: Vec<String> = list
-            .split(',')
-            .map(|o| o.trim().to_string())
-            .filter(|o| !o.is_empty())
-            .collect();
-        ops.sort();
-        ops.dedup();
-        ops
-    });
+    let ops = bound.0.get("ops").and_then(Value::as_str).map(lines_of);
     let metadata = match bound.0.get("metadata") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(m)) => m.clone(),

@@ -645,6 +645,7 @@ async fn a_recorded_restore_verifies_with_one_discontinuity_at_its_index() {
         out.contains("restore   index 4 · restored from 3 = "),
         "{out}"
     );
+    assert!(out.contains(" · deployment owner "), "{out}");
     assert!(
         out.contains("orphaned  checkpoint upto 6 head ")
             && out.contains("explained by restore at index 4, kept"),

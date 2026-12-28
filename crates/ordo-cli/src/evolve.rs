@@ -358,6 +358,18 @@ fn precheck_lines(p: &serde_json::Value) -> String {
             n["why"].as_str().unwrap_or("?")
         ));
     }
+    let freezes = p["freeze"].as_array().cloned().unwrap_or_default();
+    for f in &freezes {
+        out.push_str(&format!(
+            "freeze     database `{}`: {}: {}\n",
+            f["database"].as_str().unwrap_or("?"),
+            f["change"].as_str().unwrap_or("?"),
+            crate::wire::freeze_text(f)
+        ));
+    }
+    if !freezes.is_empty() {
+        out.push_str(&format!("           {}\n", crate::wire::FREEZE_NOTE));
+    }
     for n in p["notRun"].as_array().into_iter().flatten() {
         out.push_str(&format!("not run    {}\n", n.as_str().unwrap_or("?")));
     }

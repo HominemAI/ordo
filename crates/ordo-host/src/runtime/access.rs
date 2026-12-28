@@ -712,9 +712,10 @@ async fn rebuild_access(
     let started = std::time::Instant::now();
     // The calling spaces each tenant let in are read with the memberships
     // (`plan-federation-service-spaces.md` I3): a row another replica
-    // turned off refuses here from this rebuild on.
+    // turned off refuses here from this rebuild on. With them, the API keys
+    // and the serving grants, which no call reads.
     if let Some(peer) = w.access.peer.get() {
-        peer.reload_let_in().await;
+        peer.reload_held().await;
     }
     let template = w.pool.config();
     let reads = crate::directory::prefetch(w.pool, w.credentials.as_ref(), &template, scope).await;

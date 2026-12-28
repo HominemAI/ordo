@@ -424,6 +424,9 @@ pub enum RecordedDecision {
     /// turned off, an erased space, or no such space, all alike
     /// (`plan-federation-service-spaces.md` I3).
     GranteeNotLetIn,
+    /// A live API key came with a browser's headers, and
+    /// `ORDO_GRANT_KEYS_FROM_BROWSERS` is off.
+    KeyFromBrowser,
 }
 
 impl RecordedDecision {
@@ -469,6 +472,7 @@ impl RecordedDecision {
             RecordedDecision::GranteeNotGranted => "GranteeNotGranted",
             RecordedDecision::PeerLoop => "PeerLoop",
             RecordedDecision::GranteeNotLetIn => "GranteeNotLetIn",
+            RecordedDecision::KeyFromBrowser => "KeyFromBrowser",
         }
     }
 
@@ -523,6 +527,7 @@ impl RecordedDecision {
             RecordedDecision::GranteeNotGranted => 71,
             RecordedDecision::PeerLoop => 72,
             RecordedDecision::GranteeNotLetIn => 73,
+            RecordedDecision::KeyFromBrowser => 74,
         }
     }
 
@@ -568,6 +573,7 @@ impl RecordedDecision {
             71 => RecordedDecision::GranteeNotGranted,
             72 => RecordedDecision::PeerLoop,
             73 => RecordedDecision::GranteeNotLetIn,
+            74 => RecordedDecision::KeyFromBrowser,
             _ => return None,
         })
     }

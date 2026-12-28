@@ -230,14 +230,17 @@ When any change is refused, nothing is sent. An apply that landed half its chang
 
 **Command:**
 ```
-ordo rollback --version '#3' --host ordo.inf.smg.icu --space ordo-system
-ordo rollback --version '#3' --direct --as rollback-reason:incident-12345   # no host will boot
+ordo rollback --version '#3' --confirm-deployment notes --host ordo.inf.smg.icu --space ordo-system
+ordo rollback --version '#3' --confirm-deployment notes --direct --as rollback-reason:incident-12345   # no host will boot
 ```
+
+The command names the deployment it acts on. In production, `--confirm-deployment` types that name (the program's domain), as `ordo evolve --prune` asks. Without it nothing changes, and the refusal gives the name.
 
 Through the door, the actor recorded is the principal your token proved, so `--as` is refused. With `--direct` it names you, and the use is recorded for the next boot's security log.
 
 **Healthy result:**
 ```
+deployment notes (production)
 rolled back to abc123def456…  (was xyz789…)
 nodes      nudged on `ordo.deploy`
 ```
@@ -477,6 +480,8 @@ Point a Kubernetes readiness probe at this endpoint (see
 - Returns `200 OK` with:
   - The deployment's key provider type (e.g., `TestProvider`).
   - Whether the database and key provider are reachable.
+  - `database.busy`: `null`, or since when the database has been busy for the background workers of this server, and which ones. It appears after `ORDO_WORKER_BUSY_RAISE_SECS` (60 s by default), with one line in the service log that starts `database busy:`. A second line says when it is over. `status` is `degraded` meanwhile. `/health/ready` has no such entry, and its own database check is unchanged.
+  - Each worker's own counts under `workers`. `busy` is how many of its passes a busy database turned away. Those are tried again, are not in `failures`, and never quarantine the worker.
   - The current program version and op count.
   - Shape verification status: which ops were verified, which have no result shape (writes, deletes), which could not be posed to the database, and any live-schema drift.
 - If drift is present, the deployment is serving but the database schema does not match what the program asserts. This happens if a deployment was pinned (booted directly without a registry) and later the database drifted, or if a schema change was applied after the program was deployed.
@@ -490,6 +495,8 @@ Point a Kubernetes readiness probe at this endpoint (see
 - `ordo_key_release_total{space, purpose}`: how many times data was unsealed by purpose (for audit).
 - `ordo_shape_verification_failures_total`: times the load gate refused a registry.
 - `ordo_invalidations_total{source}`: staleness signals published.
+- `ordo_worker_runs_total{worker, outcome}`: passes of the background workers. `outcome` is `ok`, `error`, `panic`, or `busy` for a pass a busy database turned away.
+- `ordo_worker_database_busy_raised_total`: how many times a busy database was raised.
 - `ordo_metrics_series_dropped_total`: series refused by cardinality cap (if principals or ops exceed the limit).
 - Histograms: `ordo_chain_append_lock_wait_seconds` (time blocked on the per-space advisory lock), `ordo_chain_append_seconds` (time inside the append critical section), and `ordo_op_duration_seconds{op,outcome}` (per-op service latency), all on a shared bucket ladder.
 
@@ -1317,7 +1324,7 @@ those entries were not read. Upgrade this Ordo and verify again. See
 space   myspace
 anchor  checkpoint upto=1000 at=1757000000 signed by `my-key-id` (signature verified)
 VERIFIED 48 groups · head index 1047 = 9f2c… · 1 restore discontinuity at index 1000
-restore   index 1000 · restored from 999 = 4b1e… · pitr at 1757003600 · operator ops@example.com · pre-restore head 1299 = c07a…
+restore   index 1000 · restored from 999 = 4b1e… · pitr at 1757003600 · deployment owner ops@example.com · pre-restore head 1299 = c07a…
 orphaned  checkpoint upto 1300 head c07a…, explained by restore at index 1000, kept
 ```
 
@@ -1420,7 +1427,7 @@ The command refuses in three cases. Nothing is changed in any of them.
 - The cursor is not a listener. Mirrors and archives have their own way out.
 - The deployment still serves the listener, or its standing is `unknown`. Removing that cursor would reset the at-least-once guarantee for it. If you are sure the rollout is finished, add `--force`.
 
-**The record.** The delete and the record commit in one transaction. The record is a `CustodyAction` in the space's security stream. Its op is `ordo.triggers.deregister` and its action reads `listener_deregistered position=<n> forced=<true|false> listener=<name>`. It carries the time, the space, the listener, the position the cursor held, and `--as`. `--as` is attribution and not authentication. Unset, it is recorded as `operator:unattributed`. `ordo verify` walks the record like any other entry.
+**The record.** The delete and the record commit in one transaction. The record is a `CustodyAction` in the space's security stream. Its op is `ordo.triggers.deregister` and its action reads `listener_deregistered position=<n> forced=<true|false> listener=<name>`. It carries the time, the space, the listener, the position the cursor held, and `--as`. `--as` is attribution and not authentication. Unset, it is recorded as `deployment-owner:unattributed`. `ordo verify` walks the record like any other entry.
 
 After it runs, `ordo prune --space myspace --dry-run` shows the floor moving to the next holder.
 

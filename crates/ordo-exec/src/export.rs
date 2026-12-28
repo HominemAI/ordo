@@ -60,6 +60,13 @@
 //! space's chain, which is the artifact that is *supposed* to carry a
 //! clock.
 //!
+//! # Money places
+//!
+//! A money amount is minor units, so `1050` means nothing without the number
+//! of places. `places.jsonl` holds one line per money field: the places the
+//! rows are held at, and each change of places `$places` recorded, with the
+//! last command-log `idx` of this space that still holds the old units.
+//!
 //! # Sealed fields
 //!
 //! `migration.md` §6 already ruled: data is *"decrypted under the owner's
@@ -1003,6 +1010,10 @@ pub async fn export_space(
     let orphans = write_orphans(pool, req, sink).await?;
     members.extend(orphans.iter().map(|o| o.member.clone()));
 
+    // How many places each money amount has, now and before each rescale.
+    let (places_body, places_fields) = places_jsonl(pool, req).await?;
+    put(sink, &mut members, PLACES_MEMBER, &places_body)?;
+
     sink.open("commandlog.jsonl")?;
     let log_groups = write_commandlog(pool, req.space, sink).await?;
     sink.close()?;
@@ -1039,6 +1050,7 @@ pub async fn export_space(
         &objects,
         profile_counts,
         &orphans,
+        places_fields,
     );
     let manifest_bytes =
         serde_json::to_string_pretty(&manifest).expect("a Value always serialises") + "\n";
@@ -1479,6 +1491,59 @@ async fn profile_json(pool: &Pool, space: &SpaceId) -> Result<ProfileBody, PoolE
     })
 }
 
+/// The bundle member that says how many places each money field has.
+pub const PLACES_MEMBER: &str = "places.jsonl";
+
+/// [`PLACES_MEMBER`]'s body and its line count, in `(entity, field)` order.
+///
+/// `places` is what the newest `$places` row says the field is held at, and
+/// the declared places where no change was ever recorded. A field a version
+/// stopped declaring keeps its line when `$places` names it.
+async fn places_jsonl(pool: &Pool, req: &ExportRequest<'_>) -> Result<(String, u64), PoolError> {
+    use serde_json::{json, Value};
+    let history = crate::places_history::money_places_history(
+        |sql: String| async move { pool.rows(&sql).await },
+        &req.space.0,
+    )
+    .await?;
+    let mut fields: BTreeMap<(String, String), (u8, Vec<Value>)> = BTreeMap::new();
+    for e in &req.schema.entities {
+        for f in e.declared() {
+            if let Some((true, places)) = ordo_schema::diff::declared_places(f) {
+                fields.insert((e.name.clone(), f.name.clone()), (places, Vec::new()));
+            }
+        }
+    }
+    for r in history {
+        let (places, changes) = fields
+            .entry((r.entity, r.field))
+            .or_insert((r.to, Vec::new()));
+        *places = r.to;
+        let mut change = json!({ "from": r.from, "to": r.to, "choice": r.choice });
+        match r.head {
+            // `null`: the space had no group yet, so none holds the old units.
+            Ok(head) => change["throughIdx"] = json!(head),
+            // A row with no chain position: a reader must not guess.
+            Err(()) => change["unplaced"] = json!(true),
+        }
+        changes.push(change);
+    }
+    let count = fields.len() as u64;
+    let body = fields
+        .into_iter()
+        .map(|((entity, field), (places, changes))| {
+            let line = json!({
+                "entity": entity,
+                "field": field,
+                "places": places,
+                "changes": changes,
+            });
+            format!("{line}\n")
+        })
+        .collect();
+    Ok((body, count))
+}
+
 /// The space's chain, one JSON object per group, in chain order.
 ///
 /// This is the *"settled JSONL bundle format, chain hashes included, so the
@@ -1725,6 +1790,7 @@ fn manifest_json(
     objects: &[ExportedObject],
     profile: [u64; 4],
     orphans: &[ExportedOrphan],
+    places_fields: u64,
 ) -> serde_json::Value {
     let entities: Vec<serde_json::Value> = counts
         .iter()
@@ -1785,6 +1851,14 @@ fn manifest_json(
             "groups": log_groups,
             "note": "one group per line in chain order, each carrying `prev` and `hash`, \
                      so the chain verifies without the platform",
+        },
+        "places": {
+            "file": PLACES_MEMBER,
+            "fields": places_fields,
+            "note": "one money field per line: the `places` its amounts in `data/` are \
+                     held at, and each change of places, oldest first. A command-log \
+                     group with `idx` up to a change's `throughIdx` holds the `from` \
+                     places",
         },
         "profile": {
             "file": PROFILE_MEMBER,

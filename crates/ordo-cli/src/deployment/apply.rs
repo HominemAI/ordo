@@ -4,6 +4,7 @@ use super::connect::{connect, pool_config};
 use super::door::door_unless_direct;
 use super::flags::Flags;
 use super::outcome::Outcome;
+use super::version_changes::UNATTRIBUTED_OWNER;
 use super::version_lines::{numbered, provenance_lines};
 use ordo_exec::Pool;
 
@@ -346,7 +347,7 @@ async fn apply_once(flags: &Flags) -> Outcome {
         // Attribution, never authentication — the same rule `revert --as`
         // states. An unset one is recorded as such rather than guessed from
         // a shell variable an audit reader cannot check.
-        "operator:unattributed".to_string()
+        UNATTRIBUTED_OWNER.to_string()
     });
 
     let (mut schema, registry) = match crate::load_sources(&src) {

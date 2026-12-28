@@ -482,7 +482,18 @@ impl PlatformOps {
                 // The row and the record name the principal, as console
                 // keys do.
                 let principal = person(&self.engine(), space, caller).0;
-                ops.execute(name, space, bound, &principal).await
+                let out = ops.execute(name, space, bound, &principal).await?;
+                // Each replica proves keys from memory: the others read them
+                // again now, and at the latest at their next access refresh.
+                if name != crate::grant_keys::KEYS {
+                    if let Err(e) = crate::deploy::announce_members(ops.keys.pool(), space).await {
+                        eprintln!(
+                            "an API key changed, and the announcement to the other replicas \
+                             failed ({e}); they follow at their next access refresh"
+                        );
+                    }
+                }
+                Ok(out)
             }
             name if crate::secrets::OPS.contains(&name) => {
                 let ops = wired(&self.secrets, "the secret ops", "for them")?;

@@ -456,7 +456,11 @@ impl Host {
         params: Value,
     ) -> (u16, Value) {
         static KEY: AtomicU64 = AtomicU64::new(1);
-        let key = format!("upg-{}", KEY.fetch_add(1, Ordering::SeqCst));
+        let mut key = format!("upg-{}", KEY.fetch_add(1, Ordering::SeqCst));
+        // As the clients send it: a share link's answer holds a secret.
+        if name == "std.space.shareLink" {
+            key.clear();
+        }
         self.op_keyed(space, token, method, name, params, &key)
     }
 
@@ -476,7 +480,7 @@ impl Host {
             ("Origin", PAGE),
             ("Accept", "application/json"),
         ];
-        if method != "GET" {
+        if method != "GET" && !key.is_empty() {
             headers.push(("Idempotency-Key", key));
         }
         let (path, body) = if method == "POST" {

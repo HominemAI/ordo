@@ -343,11 +343,16 @@ pub(super) async fn platform_ops_for(
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
     ops = ops.with_space_grantees(Arc::new(grantees));
     // API keys under a grant (`design-public-path.md` §7, K1).
-    let keys = crate::grant_keys::GrantKeys::new(
+    // The door proves a key from memory (K2); one issued or revoked here is
+    // held on this replica at once.
+    let mut keys = crate::grant_keys::GrantKeys::new(
         w.pool.clone(),
         crate::grant_keys::KeySettings::in_force(),
     )
     .with_stream(w.access.recorder.clone());
+    if let Some(peer) = w.access.peer() {
+        keys = keys.with_held(peer.grant_keys());
+    }
     keys.ensure_table()
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;

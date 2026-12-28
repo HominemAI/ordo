@@ -3,7 +3,8 @@
 //!
 //! The grant defines what every key under it may reach. A key may be
 //! narrowed when it is made ([`Narrowing`]): one tenant, read only, some of
-//! the grant's ops. It is never wider than its grant.
+//! the grant's ops, written as the grant block's own lines are. It is never
+//! wider than its grant.
 //!
 //! - **Stored** in `$grantkeys`, in the granter deployment's database.
 //!   [`GrantKeys`] is the one client of the table, with one typed error
@@ -14,16 +15,22 @@
 //! - **Every act is recorded** ([`ISSUED`], [`REVOKED`]) on the
 //!   deployment's stream, never with the secret.
 //!
-//! The door does not admit a key yet: that is increment K2.
+//! - **The door checks a key from memory** ([`HeldKeys`], increment K2).
+//!   Each replica holds the keys, read again with the memberships whenever
+//!   `ordo.members` is announced and on the access refresh tick. The replica
+//!   that issued or revoked a key holds the change at once.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use ordo_api::{ErrorCode, ExecError};
+use ordo_api::{mac::ct_eq, ErrorCode, ExecError};
 use ordo_env::{Number, Unit};
 use ordo_evolution::tenants::{self, State};
 use ordo_exec::{sql_lit, Pool, PoolError, TextRow};
 use ordo_identity::hashed_secret;
+use ordo_schema::grant_reach::{decide, Matcher};
+use ordo_syntax::{GrantLine, GrantPattern};
 use serde_json::{json, Map, Value};
 
 use crate::grantee_grants::{self, Expanded, GRANTABLE_PLATFORM_OPS};
@@ -49,10 +56,29 @@ pub const MAX_PER_GRANT: Number = Number::new("ORDO_GRANT_KEYS_MAX_PER_GRANT", U
     .at_least(1)
     .at_most(1_000);
 
+/// The most lines `$ops` takes. Every replica reads each live key's lines
+/// again when the keys change, and each call tries them all.
+pub const OPS_MAX_LINES: Number = Number::new("ORDO_GRANT_KEY_OPS_MAX_LINES", Unit::Count, 100)
+    .at_least(1)
+    .at_most(1_000);
+/// The most bytes in those lines together.
+pub const OPS_MAX_BYTES: Number = Number::new("ORDO_GRANT_KEY_OPS_MAX_BYTES", Unit::Bytes, 8_192)
+    .at_least(256)
+    .at_most(65_536);
+/// `on` lets a key call an op that asks for a reauth. Off, the door refuses
+/// it, naming the op and this setting: a key has no person to reauth.
+pub const PASS_REAUTH_ENV: &str = "ORDO_GRANT_KEYS_PASS_REAUTH";
+/// `on` admits a key sent from a browser. Off, the door refuses it: every
+/// visitor of a page can read a key the page holds.
+pub const FROM_BROWSERS_ENV: &str = "ORDO_GRANT_KEYS_FROM_BROWSERS";
+
 /// What a key's name begins with, so it is never a deployment's handle.
 pub const NAME_PREFIX: &str = "key-";
 /// What the key a caller presents begins with; then its id, `:`, its secret.
 pub const KEY_PREFIX: &str = "ordo-key-v1:";
+/// The calling space of every key, in a tenant's list of who it let in
+/// (`crate::space_grantees`): a key calls from no space of its own.
+pub const CALLING_SPACE: &str = "key";
 /// What a secret's hash is bound to.
 const HASH_DOMAIN: &str = "ordo.grantkey.v1";
 /// A key id's length: visible, and names the key without its secret.
@@ -79,6 +105,18 @@ const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$grantkeys" (
 const COLUMNS: &str = r#""key_id", "credential", "material", "name", "grant", "label", "tenant",
   "read_only"::text, "ops", "metadata", "created_by", "created_at", "expires_at", "revoked_at",
   "revoked_by""#;
+
+/// Is this bearer an API key? By its form alone: [`HeldKeys::prove`] checks
+/// it.
+pub fn is_key_shape(token: &str) -> bool {
+    token.starts_with(KEY_PREFIX)
+}
+
+/// Is this caller's name a key's? No deployment calls under one
+/// (`peer_door` in the host refuses it).
+pub fn is_key_name(name: &str) -> bool {
+    name.starts_with(NAME_PREFIX)
+}
 
 /// How a caller proves it has the key, and what is stored to check it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,35 +158,140 @@ pub struct Narrowing {
     pub tenant: Option<String>,
     /// Only the grant's reads.
     pub read_only: bool,
-    /// Only these of the grant's ops, sorted.
+    /// Only the grant's ops these lines open. They are a grant block's
+    /// lines, in order: an op name, a `/regex/`, `*`, and `!` before one
+    /// takes ops away. The last line that matches an op decides.
     pub ops: Option<Vec<String>>,
 }
 
-impl Narrowing {
-    /// Refuse a narrowing that names an op `grant` does not give a call as
-    /// itself. A platform op a grant may name acts for a person, so no key
-    /// reaches it.
-    fn within(&self, grant: &Expanded) -> Result<(), GrantKeyError> {
-        let Some(ops) = &self.ops else {
-            return Ok(());
-        };
-        if ops.is_empty() {
-            return Err(GrantKeyError::NoOps);
+/// The lines `$ops` names: one per line of text, or separated by commas. A
+/// comma inside `/…/` belongs to the pattern.
+pub fn lines_of(list: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let (mut pattern, mut escaped) = (false, false);
+    for c in list.chars() {
+        if c == '\n' || (c == ',' && !pattern) {
+            out.push(std::mem::take(&mut line));
+            (pattern, escaped) = (false, false);
+            continue;
         }
-        let outside: Vec<String> = ops
+        if c == '/' && !escaped {
+            pattern = !pattern;
+        }
+        escaped = c == '\\' && !escaped;
+        line.push(c);
+    }
+    out.push(line);
+    out.iter()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// One line, read by the parser a grant block is read by.
+fn parse_line(text: &str) -> Result<GrantLine, GrantKeyError> {
+    let bad = |why: String| GrantKeyError::BadLine {
+        line: text.to_string(),
+        why,
+    };
+    let block = ordo_syntax::parse_program(&format!("grant k {{\n  {text}\n}}\n"))
+        .map_err(|e| bad(e.message))?;
+    match block.grants.as_slice() {
+        [g] if g.lines.len() == 1 => Ok(g.lines[0].clone()),
+        _ => Err(bad("it is not one line of a grant block".into())),
+    }
+}
+
+/// A narrowing's lines, ready to match op names as the grant's own do.
+struct OpLines {
+    matchers: Vec<Matcher>,
+    negated: Vec<bool>,
+}
+
+impl OpLines {
+    fn of(lines: &[GrantLine]) -> Result<OpLines, GrantKeyError> {
+        let matchers = lines
             .iter()
-            .filter(|o| !grant.ops.contains(o) || GRANTABLE_PLATFORM_OPS.contains(&o.as_str()))
-            .cloned()
+            .map(|l| {
+                Matcher::of(&l.pattern).map_err(|e| GrantKeyError::BadLine {
+                    line: l.text(),
+                    why: e.to_string().lines().last().unwrap_or("").trim().into(),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(OpLines {
+            matchers,
+            negated: lines.iter().map(|l| l.negated).collect(),
+        })
+    }
+
+    /// Do these lines open any of `ops`?
+    fn open_any(&self, ops: &[String]) -> bool {
+        !decide(&self.matchers, &self.negated, ops, None).is_empty()
+    }
+}
+
+impl Narrowing {
+    /// This narrowing, checked against `grant` as it is now, its lines as
+    /// they are stored. Refused: a line that names an op the grant does not
+    /// give a call as itself, a pattern that matches none of them, and lines
+    /// that open nothing. A platform op a grant may name acts for a person,
+    /// so no key reaches it.
+    ///
+    /// A pattern may also match ops outside the grant (`*` does), and ops a
+    /// later version adds. That cannot be refused here, so the door opens
+    /// only what the lines and the grant both open ([`HeldKey::opens`]).
+    fn within(&self, grant: &Expanded) -> Result<Narrowing, GrantKeyError> {
+        let Some(given) = &self.ops else {
+            return Ok(self.clone());
+        };
+        let lines = given
+            .iter()
+            .map(|l| parse_line(l))
+            .collect::<Result<Vec<_>, _>>()?;
+        let reach: Vec<String> = as_itself_ops(grant).cloned().collect();
+        let outside: Vec<String> = lines
+            .iter()
+            .filter_map(|l| match &l.pattern {
+                GrantPattern::Op(name) if !reach.contains(name) => Some(name.clone()),
+                _ => None,
+            })
             .collect();
-        if outside.is_empty() {
-            Ok(())
-        } else {
-            Err(GrantKeyError::Wider {
+        if !outside.is_empty() {
+            return Err(GrantKeyError::Wider {
                 grant: grant.name.clone(),
                 ops: outside,
-            })
+            });
         }
+        let read = OpLines::of(&lines)?;
+        if let Some(i) = read
+            .matchers
+            .iter()
+            .position(|m| !reach.iter().any(|o| m.matches(o)))
+        {
+            return Err(GrantKeyError::MatchesNothing {
+                grant: grant.name.clone(),
+                line: lines[i].text(),
+            });
+        }
+        if !read.open_any(&reach) {
+            return Err(GrantKeyError::NoOps);
+        }
+        Ok(Narrowing {
+            ops: Some(lines.iter().map(GrantLine::text).collect()),
+            ..self.clone()
+        })
     }
+}
+
+/// The ops `grant` gives a call as itself: all but the platform ops, which
+/// act for a person.
+pub fn as_itself_ops(grant: &Expanded) -> impl Iterator<Item = &String> {
+    grant
+        .ops
+        .iter()
+        .filter(|o| !GRANTABLE_PLATFORM_OPS.contains(&o.as_str()))
 }
 
 /// When a new key ends.
@@ -286,8 +429,18 @@ pub enum GrantKeyError {
     TooMany { grant: String, max: u64 },
     /// The narrowing names ops the grant does not give.
     Wider { grant: String, ops: Vec<String> },
-    /// The narrowing names no op at all.
+    /// The narrowing opens no op at all.
     NoOps,
+    /// The narrowing has more lines, or more bytes, than it may.
+    OpsTooLong {
+        given: usize,
+        max: u64,
+        setting: &'static Number,
+    },
+    /// A line of the narrowing is not one a grant block takes.
+    BadLine { line: String, why: String },
+    /// A pattern of the narrowing matches none of the grant's ops.
+    MatchesNothing { grant: String, line: String },
     /// The one tenant it is for is not a tenant here.
     NoTenant { tenant: String },
     /// The end it was given is not one.
@@ -343,8 +496,36 @@ impl fmt::Display for GrantKeyError {
             ),
             GrantKeyError::NoOps => write!(
                 f,
-                "`$ops` names no op. Fix: name at least 1 of the grant's ops, or leave `$ops` \
-                 out for all of them"
+                "`$ops` opens no op. Fix: name at least 1 of the grant's ops, or leave `$ops` \
+                 out for all of them. A `!` line takes ops away from the lines above it, so \
+                 begin with `*`"
+            ),
+            GrantKeyError::OpsTooLong {
+                given,
+                max,
+                setting,
+            } => write!(
+                f,
+                "`$ops` has {given} {}, and a key's narrowing takes at most {max}. Fix: use fewer \
+                 or wider patterns, or raise {} (now {max}, at most {})",
+                if setting.unit == Unit::Bytes {
+                    "bytes"
+                } else {
+                    "lines"
+                },
+                setting.name,
+                setting.cap
+            ),
+            GrantKeyError::BadLine { line, why } => write!(
+                f,
+                "`$ops` line `{line}`: {why}. Fix: write it as a line of a `grant` block: an op \
+                 name, a `/regex/` or `*`, with `!` before it to take ops away. One per line, or \
+                 separated by commas"
+            ),
+            GrantKeyError::MatchesNothing { grant, line } => write!(
+                f,
+                "`$ops` line `{line}` matches no op `grant {grant}` gives a call as itself. Fix: \
+                 change the pattern, or leave the line out"
             ),
             GrantKeyError::NoTenant { tenant } => write!(
                 f,
@@ -380,6 +561,13 @@ impl From<PoolError> for GrantKeyError {
     }
 }
 
+impl GrantKeyError {
+    /// Did the store fail in a way that passes by itself?
+    pub fn is_passing(&self) -> bool {
+        matches!(self, GrantKeyError::Store(p) if p.is_passing())
+    }
+}
+
 impl From<GrantKeyError> for ExecError {
     fn from(e: GrantKeyError) -> ExecError {
         let code = match &e {
@@ -401,6 +589,10 @@ pub struct KeySettings {
     pub default_days: u64,
     /// [`MAX_PER_GRANT`].
     pub max_per_grant: u64,
+    /// [`OPS_MAX_LINES`].
+    pub ops_max_lines: u64,
+    /// [`OPS_MAX_BYTES`].
+    pub ops_max_bytes: u64,
 }
 
 impl KeySettings {
@@ -409,7 +601,28 @@ impl KeySettings {
         KeySettings {
             default_days: DEFAULT_DAYS.checked(),
             max_per_grant: MAX_PER_GRANT.checked(),
+            ops_max_lines: OPS_MAX_LINES.checked(),
+            ops_max_bytes: OPS_MAX_BYTES.checked(),
         }
+    }
+
+    /// Refuse a narrowing longer than it may be, before any of it is read.
+    fn fits(&self, ops: Option<&[String]>) -> Result<(), GrantKeyError> {
+        let ops = ops.unwrap_or_default();
+        let bytes: usize = ops.iter().map(String::len).sum();
+        for (given, max, setting) in [
+            (ops.len(), self.ops_max_lines, &OPS_MAX_LINES),
+            (bytes, self.ops_max_bytes, &OPS_MAX_BYTES),
+        ] {
+            if given as u64 > max {
+                return Err(GrantKeyError::OpsTooLong {
+                    given,
+                    max,
+                    setting,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// When a key made at `now` with `life` ends.
@@ -436,6 +649,200 @@ pub struct GrantKeys {
     /// The security stream each act is recorded on. `None` in a test that
     /// wires none.
     stream: Option<Arc<ordo_secevent::Recorder>>,
+    /// The door's keys on this replica, told of each change at once.
+    held: Option<Arc<HeldKeys>>,
+}
+
+/// Every key, oldest first, ended ones included.
+async fn read_all(pool: &Pool) -> Result<Vec<KeyRow>, PoolError> {
+    let rows = pool
+        .rows(&format!(
+            r#"SELECT {COLUMNS} FROM "$grantkeys" ORDER BY "created_at", "key_id""#
+        ))
+        .await?;
+    Ok(rows.iter().filter_map(KeyRow::read).collect())
+}
+
+/// One key as the door holds it, its narrowing ready to match.
+pub struct HeldKey {
+    row: KeyRow,
+    ops: Option<OpLines>,
+    /// Ended when it was read. It opens nothing, so its lines are not read.
+    ended: bool,
+}
+
+impl HeldKey {
+    fn of(row: KeyRow, now: u64) -> Result<HeldKey, GrantKeyError> {
+        let ended = row.state(now) != "live";
+        let ops = match &row.narrowing.ops {
+            _ if ended => None,
+            None => None,
+            Some(lines) => {
+                let lines = lines
+                    .iter()
+                    .map(|l| parse_line(l))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(OpLines::of(&lines)?)
+            }
+        };
+        Ok(HeldKey { row, ops, ended })
+    }
+
+    pub fn row(&self) -> &KeyRow {
+        &self.row
+    }
+
+    /// Does the key's narrowing leave it `op`? The grant is asked beside
+    /// this, never in place of it.
+    pub fn opens(&self, op: &str) -> bool {
+        match &self.ops {
+            _ if self.ended => false,
+            None => true,
+            Some(lines) => lines.open_any(&[op.to_string()]),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Held {
+    by_id: HashMap<String, Arc<HeldKey>>,
+    /// The key a name stands for now: a name is free again once its key has
+    /// ended.
+    by_name: HashMap<String, Arc<HeldKey>>,
+    /// How many keys this replica wrote itself. A read that began before
+    /// one of them is older than it.
+    written: u64,
+}
+
+impl Held {
+    /// Read `row` and hold it. One whose narrowing does not read is not
+    /// held, so it opens nothing.
+    fn put(&mut self, row: KeyRow, now: u64) {
+        let id = row.id.clone();
+        match HeldKey::of(row, now) {
+            Ok(k) => self.hold(Arc::new(k)),
+            Err(e) => {
+                eprintln!("API key {id}: its narrowing does not read, so it is refused ({e})");
+                self.by_id.remove(&id);
+                self.by_name.retain(|_, k| k.row.id != id);
+            }
+        }
+    }
+
+    fn hold(&mut self, key: Arc<HeldKey>) {
+        let id = key.row.id.clone();
+        let newer = match self.by_name.get(&key.row.name) {
+            None => true,
+            Some(was) if was.row.id == id => true,
+            Some(was) => {
+                was.row.revoked_at.is_some()
+                    || (key.row.revoked_at.is_none() && key.row.created_at >= was.row.created_at)
+            }
+        };
+        if newer {
+            self.by_name.insert(key.row.name.clone(), key.clone());
+        }
+        self.by_id.insert(id, key);
+    }
+}
+
+/// The keys held in memory by one replica: what the granter's door proves a
+/// caller's key against, with no database read. One per deployment, shared
+/// by the door and the ops that issue and revoke, as
+/// [`crate::space_grantees::LetIn`] is.
+///
+/// Ended keys are held too, so whoever still sends one is told it is
+/// revoked or expired. Such a row is a few hundred bytes, its patterns are
+/// not read, and only the deployment owner makes one.
+#[derive(Default)]
+pub struct HeldKeys {
+    held: RwLock<Held>,
+    /// One read at a time, from the query to the install, so an older read
+    /// never replaces a newer one.
+    reading: tokio::sync::Mutex<()>,
+}
+
+impl HeldKeys {
+    /// The key `presented` proves, whatever its state. `None` for an unknown
+    /// id and a wrong secret alike. A row with a public key is proved by no
+    /// secret.
+    pub fn prove(&self, presented: &str) -> Option<Arc<HeldKey>> {
+        let (id, secret) = presented.strip_prefix(KEY_PREFIX)?.split_once(':')?;
+        let hash = hash_of(secret);
+        let key = self
+            .held
+            .read()
+            .expect("held keys")
+            .by_id
+            .get(id)
+            .cloned()?;
+        let holds = match &key.row.credential {
+            Credential::SecretHash(stored) => ct_eq(stored.as_bytes(), hash.as_bytes()),
+            Credential::PublicKey(_) => false,
+        };
+        holds.then_some(key)
+    }
+
+    /// The live key named `name`, at `now`.
+    pub fn live_named(&self, name: &str, now: u64) -> Option<Arc<HeldKey>> {
+        let held = self.held.read().expect("held keys");
+        held.by_name
+            .get(name)
+            .filter(|k| k.row.state(now) == "live")
+            .cloned()
+    }
+
+    /// Hold one key as written on this replica.
+    fn put(&self, row: KeyRow, now: u64) {
+        let mut held = self.held.write().expect("held keys");
+        held.written += 1;
+        held.put(row, now);
+    }
+
+    /// Read every key, and hold exactly those. A deployment that never made
+    /// the table holds none. A failed read keeps what is held.
+    pub async fn reload(&self, pool: &Pool, now: u64) -> Result<usize, GrantKeyError> {
+        self.reload_from(|| read_all(pool), now).await
+    }
+
+    /// [`HeldKeys::reload`], with the rows from `read`. Rows read before a
+    /// key was issued or revoked here are older than that write, so they are
+    /// read again and never installed: a revoked key does not come back.
+    async fn reload_from<F>(&self, read: impl Fn() -> F, now: u64) -> Result<usize, GrantKeyError>
+    where
+        F: std::future::Future<Output = Result<Vec<KeyRow>, PoolError>>,
+    {
+        let _one = self.reading.lock().await;
+        loop {
+            let (written, was) = {
+                let held = self.held.read().expect("held keys");
+                (held.written, held.by_id.clone())
+            };
+            let rows = match read().await {
+                Ok(rows) => rows,
+                Err(e) if e.is_missing_table() => Vec::new(),
+                Err(e) => return Err(e.into()),
+            };
+            let mut fresh = Held {
+                written,
+                ..Held::default()
+            };
+            for row in rows {
+                let ended = row.state(now) != "live";
+                match was.get(&row.id) {
+                    // Unchanged: its patterns are not read again.
+                    Some(k) if k.row == row && k.ended == ended => fresh.hold(k.clone()),
+                    _ => fresh.put(row, now),
+                }
+            }
+            let n = fresh.by_id.len();
+            let mut held = self.held.write().expect("held keys");
+            if held.written == written {
+                *held = fresh;
+                return Ok(n);
+            }
+        }
+    }
 }
 
 impl GrantKeys {
@@ -444,6 +851,24 @@ impl GrantKeys {
             pool,
             settings,
             stream: None,
+            held: None,
+        }
+    }
+
+    /// Tell this replica's door of each key issued or revoked, as it is
+    /// written. Other replicas read them again on `ordo.members`.
+    pub fn with_held(mut self, held: Arc<HeldKeys>) -> GrantKeys {
+        self.held = Some(held);
+        self
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    fn hold(&self, row: &KeyRow, now: u64) {
+        if let Some(held) = &self.held {
+            held.put(row.clone(), now);
         }
     }
 
@@ -472,6 +897,7 @@ impl GrantKeys {
         {
             return Err(GrantKeyError::BadName { name: new.name });
         }
+        self.settings.fits(new.narrowing.ops.as_deref())?;
         let grant = grantee_grants::serving(&self.pool)
             .await?
             .into_iter()
@@ -482,8 +908,8 @@ impl GrantKeys {
         if !grant.as_itself {
             return Err(GrantKeyError::NotAsItself { grant: new.grant });
         }
-        new.narrowing.within(&grant)?;
-        if let Some(tenant) = &new.narrowing.tenant {
+        let narrowing = new.narrowing.within(&grant)?;
+        if let Some(tenant) = &narrowing.tenant {
             let there = tenant == home
                 || tenants::lookup(&self.pool, tenant)
                     .await?
@@ -503,7 +929,7 @@ impl GrantKeys {
             name: new.name,
             grant: new.grant,
             label: new.label,
-            narrowing: new.narrowing,
+            narrowing,
             metadata: new.metadata,
             created_by: by.to_string(),
             created_at: now,
@@ -513,6 +939,7 @@ impl GrantKeys {
             id,
         };
         self.insert(&row, now).await?;
+        self.hold(&row, now);
         self.record(ISSUED, &row, by, now);
         Ok(Issued {
             key: format!("{KEY_PREFIX}{}:{secret}", row.id),
@@ -596,13 +1023,7 @@ impl GrantKeys {
 
     /// Every key, oldest first, ended ones included.
     pub async fn list(&self) -> Result<Vec<KeyRow>, GrantKeyError> {
-        let rows = self
-            .pool
-            .rows(&format!(
-                r#"SELECT {COLUMNS} FROM "$grantkeys" ORDER BY "created_at", "key_id""#
-            ))
-            .await?;
-        Ok(rows.iter().filter_map(KeyRow::read).collect())
+        Ok(read_all(&self.pool).await?)
     }
 
     /// End a key now. One already revoked stays as it was, and nothing is
@@ -618,6 +1039,7 @@ impl GrantKeys {
             ))
             .await?;
         if let Some(row) = changed.first().and_then(KeyRow::read) {
+            self.hold(&row, now);
             self.record(REVOKED, &row, by, now);
             return Ok(row);
         }
@@ -713,10 +1135,157 @@ mod tests {
     }
 
     #[test]
+    fn a_narrowing_takes_the_lines_a_grant_block_takes() {
+        let lines = lines_of("*, !/std\\..{1,9}\\/x/ ,addNote\n!addNote\n");
+        assert_eq!(lines, ["*", "!/std\\..{1,9}\\/x/", "addNote", "!addNote"]);
+
+        let kept = |ops: &[&str]| only(ops).within(&grant()).map(|n| n.ops.unwrap());
+        // The order is kept: the last line that matches an op decides.
+        assert_eq!(kept(&["*", "!/std\\..*/"]).unwrap(), ["*", "!/std\\..*/"]);
+        for (bad, says) in [
+            (&["/edit.*/"][..], "matches no op `grant billing` gives"),
+            (&["/(/"][..], "`$ops` line `/(/`"),
+            (&["add Note"][..], "`$ops` line `add Note`"),
+            (&["!addNote"][..], "begin with `*`"),
+            (&["addNote", "!/add.*/"][..], "opens no op"),
+            (&["!dropAll", "*"][..], "itself: dropAll."),
+        ] {
+            let why = kept(bad).unwrap_err().to_string();
+            assert!(why.contains(says), "{bad:?}: {why}");
+        }
+    }
+
+    fn row(id: &str, name: &str, ops: Option<&[&str]>) -> KeyRow {
+        KeyRow {
+            id: id.into(),
+            credential: Credential::SecretHash(hash_of("s3cret")),
+            name: name.into(),
+            grant: "billing".into(),
+            label: String::new(),
+            narrowing: ops.map(only).unwrap_or_default(),
+            metadata: Map::new(),
+            created_by: "dep_owner".into(),
+            created_at: 10,
+            expires_at: Some(100),
+            revoked_at: None,
+            revoked_by: None,
+        }
+    }
+
+    #[test]
+    fn a_held_key_is_proved_by_its_own_secret_and_a_name_stands_for_its_live_key() {
+        let held = HeldKeys::default();
+        held.put(row("k1", "key-a", Some(&["*", "!addNote"])), 50);
+        let key = held.prove("ordo-key-v1:k1:s3cret").expect("its secret");
+        assert!(key.opens("std.notes.list") && !key.opens("addNote"));
+        for wrong in [
+            "ordo-key-v1:k1:other",
+            "ordo-key-v1:k2:s3cret",
+            "ordo-key-v1:k1",
+            "k1:s3cret",
+        ] {
+            assert!(held.prove(wrong).is_none(), "{wrong}");
+        }
+        let named = |now| held.live_named("key-a", now).map(|k| k.row().id.clone());
+        assert_eq!(named(99).as_deref(), Some("k1"));
+        assert_eq!(named(100), None, "expired");
+
+        // Revoked, then its name given to another key.
+        held.put(
+            KeyRow {
+                revoked_at: Some(20),
+                ..row("k1", "key-a", None)
+            },
+            50,
+        );
+        assert_eq!(named(50), None, "revoked");
+        held.put(row("k2", "key-a", None), 50);
+        assert_eq!(named(50).as_deref(), Some("k2"));
+
+        // A public key is proved by no secret, and a narrowing that does not
+        // read opens nothing.
+        held.put(
+            KeyRow {
+                credential: Credential::PublicKey(hash_of("s3cret")),
+                ..row("k3", "key-c", None)
+            },
+            50,
+        );
+        assert!(held.prove("ordo-key-v1:k3:s3cret").is_none());
+        held.put(row("k4", "key-d", Some(&["/(/"])), 50);
+        assert!(held.prove("ordo-key-v1:k4:s3cret").is_none());
+        assert!(held.live_named("key-d", 50).is_none());
+    }
+
+    #[test]
+    fn an_ended_key_opens_nothing_and_its_lines_are_not_read() {
+        let held = HeldKeys::default();
+        // Lines that would not read, on a key already ended.
+        held.put(row("k1", "key-a", Some(&["/(/"])), 100);
+        let key = held.prove("ordo-key-v1:k1:s3cret").expect("still named");
+        assert_eq!(key.row().state(100), "expired");
+        assert!(!key.opens("addNote"));
+    }
+
+    /// The race: a read begins, the key is revoked here, and the read ends
+    /// with the row as it was. A regression admits the revoked key again
+    /// until the next refresh.
+    #[tokio::test]
+    async fn a_read_that_began_before_a_revocation_does_not_bring_the_key_back() {
+        let held = HeldKeys::default();
+        let live = row("k1", "key-a", None);
+        let revoked = KeyRow {
+            revoked_at: Some(20),
+            ..live.clone()
+        };
+        held.put(live.clone(), 50);
+        let reads = std::cell::Cell::new(0);
+        let n = held
+            .reload_from(
+                || {
+                    reads.set(reads.get() + 1);
+                    let rows = if reads.get() == 1 {
+                        held.put(revoked.clone(), 50);
+                        vec![live.clone()]
+                    } else {
+                        vec![revoked.clone()]
+                    };
+                    async move { Ok(rows) }
+                },
+                50,
+            )
+            .await
+            .expect("read");
+        assert_eq!((n, reads.get()), (1, 2), "the older rows are read again");
+        assert!(held.live_named("key-a", 50).is_none());
+        let key = held.prove("ordo-key-v1:k1:s3cret").expect("held");
+        assert_eq!(key.row().state(50), "revoked");
+    }
+
+    #[test]
+    fn a_narrowing_past_its_most_lines_or_bytes_is_refused_naming_the_setting() {
+        let s = KeySettings {
+            default_days: 90,
+            max_per_grant: 20,
+            ops_max_lines: 2,
+            ops_max_bytes: 10,
+        };
+        let ops = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(s.fits(None).is_ok());
+        assert!(s.fits(Some(&ops(&["addNote", "*"]))).is_ok());
+        let why = s.fits(Some(&ops(&["*", "*", "*"]))).unwrap_err();
+        assert!(why.to_string().contains(OPS_MAX_LINES.name), "{why}");
+        let why = s.fits(Some(&ops(&["addNoteLong"]))).unwrap_err();
+        assert!(why.to_string().contains(OPS_MAX_BYTES.name), "{why}");
+    }
+
+    #[test]
     fn a_key_ends_after_the_default_unless_it_or_the_setting_says_no_end() {
         let s = |default_days| KeySettings {
             default_days,
             max_per_grant: 1,
+            ops_max_lines: 100,
+            ops_max_bytes: 8_192,
         };
         assert_eq!(DEFAULT_DAYS.default(), 90);
         let ends = |days, life| s(days).end(life, 1_000).unwrap();

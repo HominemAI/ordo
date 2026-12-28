@@ -264,7 +264,7 @@ pub async fn routed_engine(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     let reads = directory::prefetch(control, credentials, template, directory::Scope::All).await;
     build_directory(
         &mut directory::Cache::default(),
@@ -286,7 +286,7 @@ pub async fn build_directory(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     build_directory_served(
         cache,
         reads,
@@ -310,7 +310,7 @@ pub async fn build_directory_served(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     let read = cache.read(reads, control, credentials, template).await?;
     let mut engine = engine_from_directory_served(
         f,
@@ -528,6 +528,9 @@ fn served_specs<'f>(
                 if let Some(pin) = op_pin(fx, &s.name) {
                     engine.deploy_op_in(version, &s.name, pin);
                 }
+                if s.kind == OpKind::Read {
+                    engine.note_read(Some(version), &s.name);
+                }
             }
             schemas.push((version.clone(), &fx.schema));
         }
@@ -569,6 +572,9 @@ fn grant_program_ops(
         // catalog publishes.
         if let Some(pin) = op_pin(declared_by, &s.name) {
             engine.deploy_op(&s.name, pin);
+        }
+        if !writes {
+            engine.note_read(None, &s.name);
         }
     }
     profile

@@ -97,6 +97,7 @@ built it.
 | `artifact.json`, `schema.sql` | **checked**, not applied. The destination's deployed artifact must already match (§6, `artifact_mismatch`). Applying DDL is `ordo apply` and `ordo evolve`'s job and another agent's file. |
 | `data/<entity>.jsonl` | the rows, read in file order |
 | `commandlog.jsonl` | **not replayed**, and §3 says why |
+| `places.jsonl` | **checked** against the destination's declared places (`places_mismatch`). A bundle without it imports as before |
 | `blobs/…` | the bytes, bound to their rows through the deployment's blob door after every row exists (§10) |
 
 ---
@@ -293,6 +294,7 @@ that looks migrated and is not, which is discovered at cutover.
 | `format_unknown` | `manifest.format` is not `ordo.space-export.v1` |
 | `bundle_incomplete` | a member the manifest names is missing, or its `sha256` does not match |
 | `artifact_mismatch` | the destination's deployed artifact version or domain differs from the bundle's. Rows shaped by one schema loaded against another is the silent wrongness `plan-export.md` §1 is written against |
+| `places_mismatch` | `places.jsonl` holds a money field's amounts at other places than the destination declares |
 | `unknown_field` | the JSONL carries a column the destination schema does not declare |
 | `missing_field` | the destination declares a required field the bundle does not carry |
 | `sealed_ciphertext_unsupported` | `manifest.sealed == "ciphertext"`. The envelopes are sealed under the **source** space's epoch key; the write protocol seals under the destination's. Re-keying one to the other is a custody act nobody has ruled, and guessing it would either fail to open later or land plaintext the caller never authorised |

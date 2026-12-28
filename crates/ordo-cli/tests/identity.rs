@@ -175,9 +175,9 @@ fn append(db: &str, kind: ordo_secevent::EventKind, subject: ordo_secevent::Subj
             ordo_secevent::Relationship::None,
         );
         let tx = pool.begin().await.expect("tx");
-        for e in recorder.drain_all(ordo_commandlog::Timestamp(10)) {
-            tx.append_security_entry(&e).await.expect("appended");
-        }
+        tx.append_security_entries(&recorder.drain_all(ordo_commandlog::Timestamp(10)))
+            .await
+            .expect("appended");
         tx.commit().await.expect("committed");
     });
 }

@@ -6,6 +6,7 @@ use super::flags::Flags;
 use super::outcome::Outcome;
 use super::version_changes::UNATTRIBUTED_OWNER;
 use super::version_lines::{numbered, provenance_inline};
+use ordo_host::environments::{ActsOn, Environments};
 
 /// `ordo rollback` — re-point the registry at a version it already holds.
 ///
@@ -23,6 +24,7 @@ pub(super) async fn rollback(flags: Flags) -> Outcome {
         "--token",
         "--space",
         "--dry-run",
+        "--confirm-deployment",
     ]) {
         return Outcome::usage(e);
     }
@@ -42,15 +44,26 @@ pub(super) async fn rollback(flags: Flags) -> Outcome {
             Ok(h) => h,
             Err(e) => return Outcome::usage(e),
         };
-        if flags.has("--dry-run") {
-            return rollback_dry_run(&host, &flags, &version).await;
-        }
-        if flags.named_value("--as").is_some() {
+        if !flags.has("--dry-run") && flags.named_value("--as").is_some() {
             return Outcome::usage(
                 "`--as` names who acted on the database; over the door it is the token's \
                  principal. Drop `--as`, or use `--direct`\n"
                     .into(),
             );
+        }
+        // Which deployment this is, from the deployment, before anything
+        // is changed on it.
+        let on = match door_acts_on(&host, &flags).await {
+            Ok(on) => on,
+            Err(o) => return o,
+        };
+        if flags.has("--dry-run") {
+            let mut out = rollback_dry_run(&host, &flags, &version).await;
+            out.report = deployment_line(&on) + &out.report;
+            return out;
+        }
+        if let Some(refused) = unconfirmed(&on, &flags) {
+            return refused;
         }
         let row = match crate::wire::door_op(
             &host,
@@ -96,7 +109,7 @@ pub(super) async fn rollback(flags: Flags) -> Outcome {
             ),
         };
         out.push_str(&reverted_lines(to, &reverted));
-        return Outcome::ok(out);
+        return Outcome::ok(deployment_line(&on) + &out);
     }
     let actor = flags
         .named
@@ -107,6 +120,15 @@ pub(super) async fn rollback(flags: Flags) -> Outcome {
         Ok(p) => p,
         Err(o) => return o,
     };
+    // A database with no named version serving is called by its own name.
+    let unnamed = flags.named_value("--db").unwrap_or("default");
+    let on = match Environments::on(&pool).acts_on(unnamed).await {
+        Ok(on) => on,
+        Err(e) => return Outcome::failed(format!("database: {e}\n")),
+    };
+    if let Some(refused) = unconfirmed(&on, &flags) {
+        return refused;
+    }
     // Names work as they do for `ordo versions`: `#3`, or a version name.
     let version = match ordo_host::versions::Versions::on(&pool)
         .resolve(&version)
@@ -122,22 +144,67 @@ pub(super) async fn rollback(flags: Flags) -> Outcome {
     // lock as an apply, and the same refusal for a version whose tables
     // this database does not hold.
     use ordo_host::apply_op::Activation;
-    match ordo_host::apply_op::activate_reverting(&pool, None, None, None, &version, &actor).await {
-        Ok((Activation::Switched { from, to }, reverted)) => Outcome::ok(format!(
-            "rolled back to {to}  (was {})\nnodes      nudged on `{}`\n{}",
-            from.as_deref().unwrap_or("nothing"),
-            ordo_host::versions::DEPLOY_CHANNEL,
-            reverted_lines(&to, &reverted),
+    let mut out =
+        match ordo_host::apply_op::activate_reverting(&pool, None, None, None, &version, &actor)
+            .await
+        {
+            Ok((Activation::Switched { from, to }, reverted)) => Outcome::ok(format!(
+                "rolled back to {to}  (was {})\nnodes      nudged on `{}`\n{}",
+                from.as_deref().unwrap_or("nothing"),
+                ordo_host::versions::DEPLOY_CHANNEL,
+                reverted_lines(&to, &reverted),
+            )),
+            Ok((Activation::AlreadyActive { version }, reverted)) => Outcome::ok(format!(
+                "UNCHANGED  {version} is already active\n{}",
+                reverted_lines(&version, &reverted)
+            )),
+            Ok((Activation::Staged, _)) | Ok((Activation::RolloutStarted { .. }, _)) => {
+                Outcome::failed("REFUSED an activation answered staged\n".into())
+            }
+            Err(e) => Outcome::failed(format!("REFUSED {e}\n")),
+        };
+    out.report = deployment_line(&on) + &out.report;
+    out
+}
+
+/// The deployment at `host`, as it names itself (`std.deployment.versions`).
+async fn door_acts_on(host: &crate::wire::Host, flags: &Flags) -> Result<ActsOn, Outcome> {
+    let row = crate::wire::door_op(
+        host,
+        flags,
+        ordo_host::deploy_ops::VERSIONS,
+        serde_json::json!({ "limit": 1 }),
+        false,
+    )
+    .await?;
+    match (row["deployment"].as_str(), row["environment"].as_str()) {
+        (Some(deployment), Some(environment)) => Ok(ActsOn {
+            deployment: deployment.to_string(),
+            environment: environment.to_string(),
+        }),
+        _ => Err(Outcome::failed(
+            "REFUSED  nothing was rolled back: the host does not say which deployment it is. \
+             Upgrade the host to this CLI's release, or use `--direct`\n"
+                .into(),
         )),
-        Ok((Activation::AlreadyActive { version }, reverted)) => Outcome::ok(format!(
-            "UNCHANGED  {version} is already active\n{}",
-            reverted_lines(&version, &reverted)
-        )),
-        Ok((Activation::Staged, _)) | Ok((Activation::RolloutStarted { .. }, _)) => {
-            Outcome::failed("REFUSED an activation answered staged\n".into())
-        }
-        Err(e) => Outcome::failed(format!("REFUSED {e}\n")),
     }
+}
+
+fn deployment_line(on: &ActsOn) -> String {
+    format!("deployment {} ({})\n", on.deployment, on.environment)
+}
+
+/// The refusal for a production rollback whose deployment was not named.
+fn unconfirmed(on: &ActsOn, flags: &Flags) -> Option<Outcome> {
+    if on.confirmed(flags.named_value("--confirm-deployment")) {
+        return None;
+    }
+    Some(Outcome::failed(format!(
+        "{}REFUSED  nothing was rolled back: this is production. Type the deployment's name \
+         too: `--confirm-deployment {}`\n",
+        deployment_line(on),
+        on.deployment
+    )))
 }
 
 /// One line per tenant a rollback put back in its soak (increment 11b),

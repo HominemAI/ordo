@@ -1834,7 +1834,7 @@ pub static REGISTRY: &[Setting] = &[
     s(
         "ORDO_FN_PER_TENANT",
         "Storage and blobs",
-        r#"10"#,
+        r#"`ORDO_FN_PER_REPLICA`"#,
         r#"1 to 10000"#,
     ),
     s(

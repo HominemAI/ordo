@@ -185,8 +185,8 @@ Pull request 1 keeps the serial loop, and claims 1 run at a time: a claim counts
 - **No semaphore, no count of running work.**
 - **The rule against hoarding.** A claimed row is invisible to a replica that has room. So a pass claims `chunk - waiting` rows, where `waiting` is this replica's claims that have not settled and are younger than `ORDO_PG_ACQUIRE_TIMEOUT_MS`. Every wait on the way to being admitted is bounded by that budget (`admit`, `ordo-pool/src/lib.rs:1692-1736`) or refuses at once (the function engine). A run older than the budget is running. No handler has to say so.
 - What the rule bounds: at most 1 chunk of runs waiting per replica. What it does not bound: running runs. Long runs start at up to 1 chunk per budget per replica, 128 a second at the defaults. Millisecond runs free their place as they settle.
-- A run that ends `Busy` for the whole replica (the pool refused, the function engine's process limit) stops claiming for 1 busy wait.
-- A run that ends `Busy` for its tenant (the tenant's share of the pool, the function engine's tenant limit) puts that tenant on the replica's skip list for 1 busy wait. The claim leaves its rows for others. Without this, 1 tenant at its function limit with a backlog bounces about 1000 rows a second.
+- A run that ends `Busy` for the whole replica (the pool refused) stops claiming for 1 busy wait.
+- A run that ends `Busy` for its tenant (the tenant's share of the pool, the function engine's tenant limit) puts that tenant on the replica's skip list for 1 busy wait. The claim leaves its rows for others. So does a run that waited 1 busy wait for a function slot on a full replica and got none. Without this, 1 tenant at its function limit with a backlog bounces about 1000 rows a second.
 
 ### 5.7 Busy is not an attempt
 
@@ -308,7 +308,7 @@ Each gets a row in `docs/settings.md` and an entry in `ordo_host::settings::REGI
 | `ORDO_TRIGGERS_RUN_MAX_SECS` | Longest 1 run may take on a live replica before it is dropped and settled as failed. Must exceed `ORDO_FN_WALL_CEILING_SECS` | that ceiling plus 60 | 30 | 90000 | 2 |
 | `ORDO_PG_QUEUE_POOL_SIZE` | Connections claim, renew and settle use, apart from the request pool | 2 | 1 | 32 | 2 |
 | `ORDO_WORKER_SHUTDOWN_GRACE_SECS` | How long workers get at shutdown before unfinished runs are released. Replaces the literal 10 (`serving.rs:284`) | 10 | 1 | 3600 | 2 |
-| `ORDO_FN_PER_TENANT` | Function calls at once for 1 tenant on 1 replica. Replaces `per_space: 10` | 10 | 1 | 10000 | 3 |
+| `ORDO_FN_PER_TENANT` | The most function calls at once for 1 tenant on 1 replica. Replaces `per_space: 10` | `ORDO_FN_PER_REPLICA` (owner, 2026-12-27) | 1 | 10000 | 3 |
 | `ORDO_FN_PER_REPLICA` | Function calls at once on 1 replica. Replaces `per_process: 100` | 100 | 1 | 10000 | 3 |
 | `ORDO_ATTEST_LEASE_SECS` | The lease for attestation deliveries | 120 | 30 | 3600 | 4 |
 | `ORDO_ATTEST_CLAIM_ROWS` | Replaces `CLAIM_BATCH = 8` (`attestdrain.rs:74`) | 8 | 1 | 500 | 4 |
@@ -368,7 +368,7 @@ At least once, as today. A run may execute again after a failure, and again afte
 | One tenant's share of a pool | size minus `ORDO_PG_SPACE_RESERVE`. Unset: a quarter, at least 1 | `ordo-pool/src/lib.rs:626-629`, `:1695-1716` | the same, and the tenant is skipped for 1 busy wait |
 | Writes in 1 tenant | 1 at a time at the chain append, `pg_advisory_xact_lock` | `crates/ordo-exec/src/commandlog.rs:32-55`, `:171` | waits, holding its connection |
 | A statement | `ORDO_PG_STATEMENT_TIMEOUT_MS`, 30000 | `docs/settings.md:452` | the run fails, counted |
-| Function calls | 10 a tenant, 100 a replica, constants today | branch `ordo-fn/src/lib.rs:140-159`, `:546-566` | `Busy` at once: spared. Tenant scope skips the tenant |
+| Function calls | `ORDO_FN_PER_REPLICA` (100), and `ORDO_FN_PER_TENANT` when set | `ordo-fn/src/slots.rs` | A full replica: the run waits for a slot up to 1 busy wait, then `Busy`: spared. A tenant at its own cap: `Busy` at once, spared. Either skips the tenant for 1 busy wait |
 | Function memory, CPU, wall | `ORDO_FN_MEMORY_BYTES`, `ORDO_FN_CPU_SECS`, `ORDO_FN_WALL_SECS` and their ceilings | `docs/settings.md:533-538` | the call fails, counted |
 | Rows an `each` routine handles | `ORDO_ROUTINE_EACH_MAX_ROWS`, 500 | `docs/settings.md:607` | the next run reads again |
 | Runs waiting to be admitted | 1 chunk per replica (5.6) | new, the runner | the next claim is smaller |
@@ -470,7 +470,7 @@ Sizes are in agent sessions (AGENTS.md "Sizing work"). A CI round is about 12 mi
 |---|---|---|---|
 | 1 | **Closes the defect.** `ordo_pool::lease` (claim, renew, finish, retry, take, adopt, `Leases`), the columns and 2 indexes on `$triggerruns`, enqueue on the database clock. `triggers.rs` onto it. The runner stays serial and claims 1 run at a time, but: claims are leases, a renew worker runs, each settle is fenced, autocommit and retried on its own, a lost claim drops the run, the claim past the last attempt dead-letters, `on_shutdown` releases. The adoption worker. `ORDO_TRIGGERS_LEASE_SECS`, `ORDO_TRIGGERS_ADOPT_GRACE_SECS`. Tests 1 to 6, 8 to 15. The "Reported fixes" task | L: 2 sessions, a review between | 2 to 3 CI rounds. The kill tests wait on real leases of a few seconds |
 | 2 | **Built.** The parallel runner: the dispatcher, a task per run, the rule against hoarding, `Busy` and `spared` for the pool's refusal, the skip list, the queue pool, the remaining `ORDO_TRIGGERS_*` settings, the shutdown grace. Tests 7, 16 to 22. Fix the stale `ORDO_PG_SPACE_RESERVE` default in the docs | L | A review. A measured run at a few thousand runs a second against the conformance cluster |
-| 3 | Built with function triggers: `run_triggered` answers `Fail`, and a run the engine has no room for is spared. `ORDO_FN_PER_TENANT` and `ORDO_FN_PER_REPLICA` are settings, and the refusal names them. Left: `FnError::Busy` for the whole replica stops the claims | S | that merge; owner decision 2 for the defaults |
+| 3 | Built with function triggers: `run_triggered` answers `Fail`, and a run the engine has no room for is spared. `ORDO_FN_PER_TENANT` and `ORDO_FN_PER_REPLICA` are settings, and the refusal names them. A full replica does not stop the claims: a run waits for a slot, and a freed one goes to the waiting tenant with the fewest calls running | S | that merge; owner decision 2 for the defaults |
 | 4 | Attestation deliveries onto the lease. `ORDO_ATTEST_LEASE_SECS`, `ORDO_ATTEST_CLAIM_ROWS` | S to M | 1 CI round |
 | 5 | Mail onto the lease: `claimed_by`, the database clock, 1 row at a time as now, no renewal. Delete `claim_jobs` and `finish_job` | M | 1 to 2 CI rounds. The `outbox-claimed-not-sent` suite stays green |
 | 6 | **Dropped by the owner, 2026-12-26.** `Pool::background()`, the gate, `ORDO_PG_BACKGROUND_RESERVE`. Runs use it | M | owner decision 1 for the default. Can land before 2 if he answers early |
@@ -484,7 +484,7 @@ Sizes are in agent sessions (AGENTS.md "Sizing work"). A CI round is about 12 mi
 ## 13. The owner's decisions
 
 1. **Should each pool keep connections that only requests can take?** Runs and requests share a pool. The gate in section 9 stops runs queueing ahead of requests either way. A reserve also guarantees requests a connection while runs fill the rest. **Recommend yes: `ORDO_PG_BACKGROUND_RESERVE` defaults to a quarter of the pool, at least 1, the same shape as the tenant share. 0 turns it off.** It is a limit at the database level. It costs background work a quarter of its throughput under a flood.
-2. **The function engine admits 10 calls a tenant and 100 a replica. Both become settings. Keep 10 and 100 as the defaults?** **Recommend yes.** Each call can hold `ORDO_FN_MEMORY_BYTES`, so the number bounds a replica's memory. A run over the limit now waits and is never failed for it, so the limit no longer destroys work. A deployment that wants more raises the setting.
+2. **The function engine admits 10 calls a tenant and 100 a replica. Both become settings. Keep 10 and 100 as the defaults?** **Recommend yes.** Each call can hold `ORDO_FN_MEMORY_BYTES`, so the number bounds a replica's memory. A run over the limit now waits and is never failed for it, so the limit no longer destroys work. A deployment that wants more raises the setting. **Ruled 2026-12-27:** 100 a replica stays, and a tenant has no limit of its own unless one is set. A tenant can be big, and 1 tenant alone was held to 10 of 100.
 
 Not asked, because he ruled it: runs of 1 listener in 1 tenant may now overlap on 1 replica. With 2 replicas they already could. A `coalesce` listener still has 1 run at a time.
 

@@ -4154,6 +4154,64 @@ impl ordo_fn::FnFetch for NoFetch {
     }
 }
 
+/// A replica that runs all the calls it may puts a triggered run back, with
+/// no attempt counted, and runs it once a slot is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggered_run_waits_out_a_full_replica_and_loses_no_attempt() {
+    const DB: &str = "ordo_rt_fn_full_replica";
+    let pool = deploy_with_code(DB, DIGEST_FNS, DIGEST_CODE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    load_functions(&rt).await;
+    // Another tenant's calls hold every slot, with nothing set.
+    let host = rt.functions.host().await.expect("the engine starts");
+    let mut full: Vec<_> = (0..host.config().per_process)
+        .map(|_| host.slot("spc_other").expect("a tenant alone has them all"))
+        .collect();
+    let refused = host.slot(SPACE).expect_err("a page call does not wait");
+    assert!(
+        refused.to_string().contains("ORDO_FN_PER_REPLICA is 100;"),
+        "{refused}"
+    );
+    let sup = rt.start_workers().await.expect("starts");
+    call(&rt, "placeOrder($placed: \"2026-01-02T00:00:00Z\")").await;
+    let put_back = wait_until(Duration::from_secs(30), || async {
+        column(
+            &pool,
+            "SELECT \"run_key\" FROM \"$triggerruns\" \
+             WHERE \"listener\" LIKE 'onOrder%' AND \"spared\" >= 2",
+        )
+        .await
+        .len()
+            == 1
+    })
+    .await;
+    assert!(
+        put_back,
+        "the run was not put back twice; census: {}",
+        sup.health()
+    );
+    assert!(fn_runs(&pool, "onOrder").await.is_empty(), "it has not run");
+    full.pop();
+    let ran = wait_until(Duration::from_secs(30), || async {
+        !fn_runs(&pool, "onOrder").await.is_empty()
+    })
+    .await;
+    assert!(ran, "it never ran; census: {}", sup.health());
+    assert_eq!(fn_runs(&pool, "onOrder").await[0][2], "ok");
+    let attempt = column(
+        &pool,
+        "SELECT \"attempt\" FROM \"$fnruns\" WHERE \"function\" = 'onOrder'",
+    )
+    .await;
+    assert_eq!(
+        attempt,
+        ["1"],
+        "the times it was put back count for nothing"
+    );
+    drop(full);
+    stop(sup).await;
+}
+
 /// A run the engine has no room for, or whose function this node has not
 /// loaded, executed nothing. It answers its store's class, which the worker
 /// puts back with no attempt counted, and leaves no `$fnruns` row.
@@ -4164,7 +4222,7 @@ async fn a_triggered_function_with_no_room_or_not_loaded_is_not_a_failed_run() {
     let rt = runtime::assemble(config(DB)).await.expect("assembles");
     let full = Arc::new(ordo_host::functions::HostFunctions::new(
         ordo_fn::HostConfig {
-            per_space: 0,
+            per_space: Some(0),
             ..ordo_fn::HostConfig::default()
         },
         Default::default(),

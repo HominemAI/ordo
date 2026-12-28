@@ -30,16 +30,16 @@ mod cache;
 pub mod error;
 pub mod ops;
 pub mod seam;
+pub mod slots;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ordo_env::{Number, Unit};
 use serde_json::Value;
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OnceCell;
 use wasmtime::{
     Caller, Config, Engine, Extern, Instance, InstancePre, Linker, Memory, Module, ResourceLimiter,
     Store, Trap, Val,
@@ -54,6 +54,7 @@ pub use seam::{
     FetchError, FnFetch, FnFetchRequest, FnFetchResponse, FnMacAnswer, FnMacRequest, HeaderValue,
     HeldValue, MacHash,
 };
+pub use slots::Slot;
 
 /// The engine module, built by `scripts/build-fn-engine.sh`.
 pub const ENGINE_WASM: &[u8] = include_bytes!("../engine/ordo_fn_js.wasm");
@@ -134,14 +135,20 @@ impl Limits {
     }
 }
 
-/// Function calls at once for 1 tenant on 1 replica. Floor 1: 0 would let
-/// nothing run. Cap 10000: each call holds an engine instance in memory.
-pub const PER_TENANT: Number = Number::new("ORDO_FN_PER_TENANT", Unit::Count, 10)
-    .at_least(1)
-    .at_most(10_000);
+/// The most function calls at once for 1 tenant on 1 replica. Unset, a tenant
+/// may use every slot the replica has (owner, 2026-12-27): the replica's limit
+/// bounds the memory, and [`slots`] shares it out when tenants compete. Floor
+/// 1: 0 would let nothing run.
+pub const PER_TENANT: Number = Number::optional(
+    "ORDO_FN_PER_TENANT",
+    Unit::Count,
+    "the replica's own limit, ORDO_FN_PER_REPLICA",
+)
+.at_least(1)
+.at_most(10_000);
 
-/// Function calls at once on 1 replica, every tenant together. The same
-/// floor and cap, for the same reasons.
+/// Function calls at once on 1 replica, every tenant together. Floor 1, for
+/// the same reason. Cap 10000: each call holds an engine instance in memory.
 pub const PER_REPLICA: Number = Number::new("ORDO_FN_PER_REPLICA", Unit::Count, 100)
     .at_least(1)
     .at_most(10_000);
@@ -149,8 +156,9 @@ pub const PER_REPLICA: Number = Number::new("ORDO_FN_PER_REPLICA", Unit::Count, 
 /// Settings for the host as a whole.
 #[derive(Debug, Clone)]
 pub struct HostConfig {
-    /// Calls running at once for one tenant ([`PER_TENANT`]).
-    pub per_space: usize,
+    /// The most calls running at once for one tenant ([`PER_TENANT`]).
+    /// `None`: as many as the process may run.
+    pub per_space: Option<usize>,
     /// Calls running at once in this process ([`PER_REPLICA`]).
     pub per_process: usize,
     /// Fuel that stands for one millisecond of CPU. Measured on the Boa
@@ -168,7 +176,7 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            per_space: PER_TENANT.default() as usize,
+            per_space: None,
             per_process: PER_REPLICA.default() as usize,
             fuel_per_cpu_ms: 6_000_000,
             ceilings: Limits::ceilings(),
@@ -518,8 +526,7 @@ impl InstanceState for Snap<'_> {
 pub struct FnHost {
     engine: Arc<FnEngine>,
     config: HostConfig,
-    process: Arc<Semaphore>,
-    spaces: Mutex<HashMap<String, Arc<Semaphore>>>,
+    slots: Arc<slots::Slots>,
 }
 
 impl FnHost {
@@ -541,8 +548,7 @@ impl FnHost {
     fn with(engine: Arc<FnEngine>, config: HostConfig) -> FnHost {
         FnHost {
             engine,
-            process: Arc::new(Semaphore::new(config.per_process)),
-            spaces: Mutex::new(HashMap::new()),
+            slots: slots::Slots::new(config.per_process, config.per_space),
             config,
         }
     }
@@ -556,45 +562,35 @@ impl FnHost {
         &self.config
     }
 
-    fn permits(
-        &self,
-        space: &str,
-    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), FnError> {
-        let process = self
-            .process
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| FnError::Busy {
-                scope: BusyScope::Process,
-                limit: self.config.per_process,
-            })?;
-        let sem = {
-            let mut spaces = self.spaces.lock().unwrap_or_else(|p| p.into_inner());
-            spaces
-                .entry(space.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(self.config.per_space)))
-                .clone()
-        };
-        let space = sem.try_acquire_owned().map_err(|_| FnError::Busy {
-            scope: BusyScope::Tenant,
-            limit: self.config.per_space,
-        })?;
-        Ok((process, space))
+    /// A slot for a call that does not wait: a page call. Refused when the
+    /// replica is full, or when `space` is at a cap of its own.
+    pub fn slot(&self, space: &str) -> Result<Slot, FnError> {
+        self.slots.now(space)
     }
 
-    /// Runs one call in a fresh instance. Never panics on the function's
-    /// account: every failure is an [`FnError`] in the outcome.
+    /// A slot for a call that may wait for one: a run its trigger woke. While
+    /// the replica is full it waits for at most `at_most`, and a freed slot
+    /// goes to the waiting tenant that holds the fewest.
+    pub async fn slot_within(&self, space: &str, at_most: Duration) -> Result<Slot, FnError> {
+        self.slots.wait(space, at_most).await
+    }
+
+    /// [`FnHost::call_in`] a slot taken now, or the refusal.
     pub async fn call(&self, call: FnCall) -> FnRun {
+        match self.slot(&call.space) {
+            Ok(slot) => self.call_in(slot, call).await,
+            Err(e) => FnRun {
+                outcome: Err(e),
+                report: RunReport::default(),
+            },
+        }
+    }
+
+    /// Runs one call in a fresh instance, holding `_slot` until it ends.
+    /// Never panics on the function's account: every failure is an
+    /// [`FnError`] in the outcome.
+    pub async fn call_in(&self, _slot: Slot, call: FnCall) -> FnRun {
         let started = Instant::now();
-        let _permits = match self.permits(&call.space) {
-            Ok(p) => p,
-            Err(e) => {
-                return FnRun {
-                    outcome: Err(e),
-                    report: RunReport::default(),
-                }
-            }
-        };
         let limits = call.limits.within(&self.config.ceilings);
         let wall = limits.wall;
         let fuel_per_ms = self.config.fuel_per_cpu_ms.max(1);

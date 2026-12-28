@@ -69,6 +69,7 @@ use ordo_schema::Schema;
 use ordo_syntax::{FunctionDecl, ScalarTy};
 use serde_json::Value;
 
+use crate::settings_declared::TRIGGERS_BUSY_WAIT;
 use crate::spaces::Spaces;
 
 pub use crate::fn_runs::tables::{ensure_tables, FUNCTIONS_DDL};
@@ -484,10 +485,14 @@ pub struct FnSettings {
     pub trigger_wall_secs: u64,
     /// `ORDO_FN_WALL_CEILING_SECS`.
     pub wall_ceiling_secs: u64,
-    /// `ORDO_FN_PER_TENANT`: calls at once for 1 tenant on this replica.
-    pub per_tenant: usize,
+    /// `ORDO_FN_PER_TENANT`: the most calls at once for 1 tenant on this
+    /// replica. `None` when unset: as many as the replica may run.
+    pub per_tenant: Option<usize>,
     /// `ORDO_FN_PER_REPLICA`: calls at once on this replica.
     pub per_replica: usize,
+    /// `ORDO_TRIGGERS_BUSY_WAIT_SECS`: how long a run its trigger woke waits
+    /// for a slot here before it is put back.
+    pub slot_wait: Duration,
 }
 
 /// A function's memory, CPU and wall time, by default and at most (owner,
@@ -534,8 +539,9 @@ impl Default for FnSettings {
             wall_secs: Limits::default().wall.as_secs(),
             trigger_wall_secs: DEFAULT_TRIGGER_WALL_SECS,
             wall_ceiling_secs: ordo_schema::function::MAX_WALL_MS / 1000,
-            per_tenant: ordo_fn::PER_TENANT.default() as usize,
+            per_tenant: None,
             per_replica: ordo_fn::PER_REPLICA.default() as usize,
+            slot_wait: TRIGGERS_BUSY_WAIT.duration(TRIGGERS_BUSY_WAIT.default()),
         }
     }
 }
@@ -671,11 +677,13 @@ impl FnSettings {
             1,
             wall_ceiling_secs,
         )?;
-        let per_tenant = ordo_fn::PER_TENANT.from_raw(get(ordo_fn::PER_TENANT.name).as_deref())?;
+        let per_tenant = ordo_fn::PER_TENANT.given(get(ordo_fn::PER_TENANT.name).as_deref())?;
         let per_replica =
             ordo_fn::PER_REPLICA.from_raw(get(ordo_fn::PER_REPLICA.name).as_deref())?;
+        let slot_wait = TRIGGERS_BUSY_WAIT.from_raw(get(TRIGGERS_BUSY_WAIT.name).as_deref())?;
         Ok(FnSettings {
-            per_tenant: per_tenant as usize,
+            slot_wait: TRIGGERS_BUSY_WAIT.duration(slot_wait),
+            per_tenant: per_tenant.map(|n| n as usize),
             per_replica: per_replica as usize,
             memory_bytes,
             memory_ceiling_bytes,
@@ -691,6 +699,18 @@ impl FnSettings {
             fetches,
             fetches_ceiling,
         })
+    }
+
+    /// What the boot says when `ORDO_FN_PER_TENANT` has no effect: it is over
+    /// the replica's limit, which is met first.
+    pub fn slots_note(&self) -> Option<String> {
+        let (tenant, replica) = (ordo_fn::PER_TENANT.name, ordo_fn::PER_REPLICA.name);
+        let cap = self.per_tenant.filter(|n| *n > self.per_replica)?;
+        Some(format!(
+            "{tenant} is {cap} and {replica} is {}: a tenant is held to {}. Raise {replica} to \
+             give 1 tenant more",
+            self.per_replica, self.per_replica
+        ))
     }
 
     /// A function's limits with this deployment's settings applied: the
@@ -816,17 +836,26 @@ mod settings_tests {
         assert_eq!(var, "ORDO_FN_BLOB_BYTES");
     }
 
-    /// The calls at once are settings, 10 a tenant and 100 a replica unset.
+    /// The calls at once are settings: 100 a replica unset, and a tenant may
+    /// use all of them (owner, 2026-12-27).
     #[test]
     fn the_calls_at_once_are_settings_with_a_floor_and_a_cap() {
         let d = read(&[]).unwrap();
-        assert_eq!((d.per_tenant, d.per_replica), (10, 100));
+        assert_eq!((d.per_tenant, d.per_replica), (None, 100));
+        assert_eq!(d.slots_note(), None);
         let s = read(&[
             ("ORDO_FN_PER_TENANT", "25"),
             ("ORDO_FN_PER_REPLICA", "10000"),
         ])
         .unwrap();
-        assert_eq!((s.per_tenant, s.per_replica), (25, 10_000));
+        assert_eq!((s.per_tenant, s.per_replica), (Some(25), 10_000));
+        assert_eq!(s.slots_note(), None);
+        let over = read(&[("ORDO_FN_PER_TENANT", "200")]).unwrap();
+        let note = over.slots_note().expect("it has no effect, and says so");
+        assert!(
+            note.contains("ORDO_FN_PER_TENANT is 200") && note.contains("held to 100"),
+            "{note}"
+        );
         for name in ["ORDO_FN_PER_TENANT", "ORDO_FN_PER_REPLICA"] {
             for bad in ["0", "10001", "many"] {
                 let (var, why) = read(&[(name, bad)]).unwrap_err();
@@ -1440,6 +1469,13 @@ impl HostFunctions {
         }
     }
 
+    /// The function engine, made now if this is its first use.
+    pub async fn host(&self) -> Result<&FnHost, FnError> {
+        self.host
+            .get_or_try_init(|| FnHost::new(self.config.clone()))
+            .await
+    }
+
     /// Reads `blob` arguments through `port`, the blob door's own. Without
     /// it a function's `ctx.blob` answers `blob_no_store`.
     pub fn with_blobs(mut self, port: Option<Arc<dyn BlobPort>>) -> HostFunctions {
@@ -1706,10 +1742,12 @@ impl HostFunctions {
     /// at its last attempt; the run is a `$fnruns` row on every attempt,
     /// with its blocked outbound calls, as a call's is.
     ///
-    /// `start` is told just before the code runs. A run this node cannot
-    /// take yet, or has no room for (`FnError::Busy`), executed nothing: it
-    /// answers its store class, so the engine puts it back and counts no
-    /// attempt.
+    /// While this replica runs all the calls it may, the run waits for a slot
+    /// ([`FnSettings::slot_wait`]), and a freed one goes to the waiting tenant
+    /// that holds the fewest ([`ordo_fn::slots`]). `start` is told just before
+    /// the code runs. A run this node cannot take yet, or still has no room
+    /// for (`FnError::Busy`), executed nothing: it answers its store class, so
+    /// the engine puts it back and counts no attempt.
     pub async fn run_triggered(
         &self,
         space: &str,
@@ -1759,41 +1797,7 @@ impl HostFunctions {
             "events": run.events,
             "at": at,
         });
-        let host = self
-            .host
-            .get_or_try_init(|| FnHost::new(self.config.clone()))
-            .await
-            .map_err(|e| e.to_string())?;
-        let secrets: Vec<String> = entry.decl.secrets.iter().map(|s| s.name.clone()).collect();
-        let scrub = self.scrub.for_call(space, &secrets).await;
-        if let Some(start) = start {
-            start.begin().await?;
-        }
-        let started_at = now_secs();
-        let out = host
-            .call(FnCall {
-                space: space.to_string(),
-                function: entry.decl.name.name.clone(),
-                version: entry.version.clone(),
-                run_id: run.run_key.clone(),
-                wake,
-                code: entry.code.clone(),
-                input,
-                egress: entry.decl.egress.iter().map(|h| h.name.clone()).collect(),
-                secrets,
-                limits: self.settings.limits_of(&entry),
-                fetch: self.fetch.clone(),
-                scrub,
-                blobs: Arc::new(NoBlobs),
-                blob_args: Vec::new(),
-                uses: ops.gate.uses.clone(),
-                ops: ops.clone(),
-                held: Vec::new(),
-                sealed_fields: Vec::new(),
-            })
-            .await;
-        // Its ops last this one run.
-        ops.gate.end();
+        let host = self.host().await.map_err(|e| e.to_string())?;
         let failed = |e: &FnError, fix: String| {
             format!(
                 "function {name}@{} in {space}: {}: {e}{fix}",
@@ -1801,14 +1805,49 @@ impl HostFunctions {
                 e.code()
             )
         };
-        if let Err(e @ FnError::Busy { .. }) = &out.outcome {
-            // No room for it. It did not run, so it leaves no `$fnruns` row.
-            return Err(StoreFault::of_class(
-                ordo_fault::FaultClass::Busy,
-                failed(e, String::new()),
-            )
-            .into());
+        // No longer than a claim counts as waiting to begin
+        // (`trigger_runs`), so the runs that wait here are bounded.
+        let slot_wait = self
+            .settings
+            .slot_wait
+            .min(self.control.config().acquire_timeout);
+        // No room for it: it did not run, so it leaves no `$fnruns` row.
+        let slot = host.slot_within(space, slot_wait).await.map_err(|e| {
+            StoreFault::of_class(ordo_fault::FaultClass::Busy, failed(&e, String::new()))
+        })?;
+        let secrets: Vec<String> = entry.decl.secrets.iter().map(|s| s.name.clone()).collect();
+        let scrub = self.scrub.for_call(space, &secrets).await;
+        if let Some(start) = start {
+            start.begin().await?;
         }
+        let started_at = now_secs();
+        let out = host
+            .call_in(
+                slot,
+                FnCall {
+                    space: space.to_string(),
+                    function: entry.decl.name.name.clone(),
+                    version: entry.version.clone(),
+                    run_id: run.run_key.clone(),
+                    wake,
+                    code: entry.code.clone(),
+                    input,
+                    egress: entry.decl.egress.iter().map(|h| h.name.clone()).collect(),
+                    secrets,
+                    limits: self.settings.limits_of(&entry),
+                    fetch: self.fetch.clone(),
+                    scrub,
+                    blobs: Arc::new(NoBlobs),
+                    blob_args: Vec::new(),
+                    uses: ops.gate.uses.clone(),
+                    ops: ops.clone(),
+                    held: Vec::new(),
+                    sealed_fields: Vec::new(),
+                },
+            )
+            .await;
+        // Its ops last this one run.
+        ops.gate.end();
         let by = RunBy::Trigger {
             run_key: &run.run_key,
             attempt: run.attempts,
@@ -1876,11 +1915,7 @@ impl FunctionRunner for HostFunctions {
             }
             let run_id = call.idempotency_key.clone().unwrap_or_else(fresh_run_id);
             let started_at = now_secs();
-            let host = self
-                .host
-                .get_or_try_init(|| FnHost::new(self.config.clone()))
-                .await
-                .map_err(exec_error)?;
+            let host = self.host().await.map_err(exec_error)?;
             let secrets: Vec<String> = entry.decl.secrets.iter().map(|s| s.name.clone()).collect();
             let scrub = self.scrub.for_call(&call.space, &secrets).await;
             // The handles in the call's `blob` arguments: the only files
@@ -2018,8 +2053,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
             ))
         })?;
         let host = self
-            .host
-            .get_or_try_init(|| FnHost::new(self.config.clone()))
+            .host()
             .await
             .map_err(|e| FunctionFailure::Unavailable(e.to_string()))?;
         let scrub = self.scrub.for_call(&chunk.space, &chunk.secrets).await;

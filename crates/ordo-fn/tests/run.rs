@@ -413,7 +413,7 @@ async fn an_allocation_past_the_memory_limit_is_function_oom() {
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_over_the_tenant_cap_are_busy() {
     let h = FnHost::new(HostConfig {
-        per_space: 1,
+        per_space: Some(1),
         ..HostConfig::default()
     })
     .await

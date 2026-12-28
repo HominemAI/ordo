@@ -261,6 +261,7 @@
     "crates/ordo-fn/src/lib.rs",
     "crates/ordo-fn/src/ops.rs",
     "crates/ordo-fn/src/seam.rs",
+    "crates/ordo-fn/src/slots.rs",
     "crates/ordo-gen/src/cdk.rs",
     "crates/ordo-gen/src/emit.rs",
     "crates/ordo-gen/src/lib.rs",

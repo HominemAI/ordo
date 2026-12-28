@@ -3253,6 +3253,9 @@ fn prepare_functions(
         crate::functions::FnSettings::from_vars(&env)
             .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     };
+    if let Some(note) = functions_settings.slots_note() {
+        eprintln!("  {note}");
+    }
     // A function reads files through the blob door's own port, as the
     // person calling. No store, no port: `ctx.blob` answers `blob_no_store`.
     let functions_blobs = blobs.as_ref().map(|b| b.port.clone());

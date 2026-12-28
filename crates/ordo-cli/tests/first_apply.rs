@@ -213,9 +213,16 @@ impl Fresh {
 
     /// `ordo apply --direct`, from where the database settings are.
     fn apply_direct(&self, more: &[&str]) -> Outcome {
-        let mut args: Vec<String> = [&self.program, "--as", "ada", "--direct", "--db", &self.db]
-            .map(String::from)
-            .to_vec();
+        let mut args: Vec<String> = [
+            self.program.as_str(),
+            "--as",
+            "ada",
+            "--direct",
+            "--db",
+            self.db.as_str(),
+        ]
+        .map(String::from)
+        .to_vec();
         args.extend(more.iter().map(|a| a.to_string()));
         deployment::run("apply", &args)
     }

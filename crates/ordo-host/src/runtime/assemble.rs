@@ -25,7 +25,9 @@ use super::credentials::{
     tenant_credentials,
 };
 use super::custody::{build_custody, census, connect_refusal, meter_custody, reconcile_at_boot};
-use super::door::{door_for, platform_ops_for, CredentialWiring, MemberWiring, PlatformWiring};
+use super::door::{
+    door_for, platform_ops_for, BootDoor, CredentialWiring, MemberWiring, PlatformWiring,
+};
 use super::now_secs;
 use super::supervisor::start_supervisor;
 // Defined beside the routines that build it; the old path stays.

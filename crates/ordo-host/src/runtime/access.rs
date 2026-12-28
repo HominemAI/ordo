@@ -748,7 +748,8 @@ async fn rebuild_access(
     // served until now own the deployment from this door on, with no restart
     // and whether or not the apply activated anything.
     if w.access.before_members() && built.as_ref().is_ok_and(|d| !d.before_members) {
-        built = match write_named_owners(&w, &cache).await {
+        let written = write_named_owners(&w, &cache).await;
+        built = match written {
             Ok(()) => crate::directory::build_directory_served(
                 &mut cache,
                 crate::directory::Reads::none(),

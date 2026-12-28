@@ -9,11 +9,11 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { f, lit, op, src, synth } from '../../src/index.js';
+import { as_, f, lit, op, src, synth } from '../../src/index.js';
 
 const vacantUnits = op('vacantUnits', {}, (b) =>
   b
-    .source(src('units').pick('name', 'property.name'))
+    .source(src('units').pick('name', as_('propertyName', f.property.name)))
     .matchNone(src('leases').args(f.status.eq(lit('active')))))
   .unbounded();
 

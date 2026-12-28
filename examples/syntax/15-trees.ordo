@@ -40,7 +40,7 @@ op breadcrumb($leaf: id) unbounded =
 
 # Products anywhere below a category.
 op productsUnder($root: id) unbounded =
-  products(category under $root)[name, price, category.name]
+  products(category under $root)[name, price, categoryName: category.name]
   sort name
 
 # Only the top of the hierarchy.

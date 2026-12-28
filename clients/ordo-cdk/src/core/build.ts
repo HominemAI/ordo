@@ -461,6 +461,37 @@ function pickItem(p: PickItem): ProjItemNode {
   return typeof p === 'string' ? { k: 'field', path: p.split('.') } : p;
 }
 
+/** The name a walked path or a call takes as an output. */
+function outputName(e: ExprNode): string | undefined {
+  return e.k === 'path' ? e.segments.at(-1) : e.k === 'call' ? e.name : undefined;
+}
+
+/** `group.displayName` gives `groupDisplayName`. */
+function joinedName(words: readonly string[]): string {
+  return words.map((w, i) => (i === 0 ? w : w.charAt(0).toUpperCase() + w.slice(1))).join('');
+}
+
+/** One output name, one column: a row is read by name (the language refuses the same). */
+function checkProjection(items: readonly ProjItemNode[]): void {
+  const excluded = new Set(items.flatMap((i) => (i.k === 'exclude' ? [i.name] : [])));
+  const seen = new Map<string, readonly string[]>();
+  for (const item of items) {
+    if (item.k !== 'field' && item.k !== 'named') continue;
+    const name = item.k === 'field' ? item.path.at(-1)! : item.out;
+    const path = item.k === 'field' ? item.path : item.value.k === 'path' ? item.value.segments : [];
+    const first = seen.get(name);
+    if (first !== undefined && !excluded.has(name)) {
+      const walked = first.length > path.length ? first : path;
+      const fix =
+        walked.length > 1
+          ? `Rename one: as_('${joinedName(walked)}', path('${walked.join("', '")}'))`
+          : 'Give one of them another name with as_';
+      throw new Error(`two outputs are named \`${name}\`. ${fix}`);
+    }
+    seen.set(name, path);
+  }
+}
+
 /** Anything usable as a source: an entity, an op, or a bare name. */
 export interface Sourceable {
   sourceName(): string;
@@ -517,6 +548,7 @@ export class Src implements Sourceable {
   pick(...items: PickItem[]): Src {
     const next = this.#clone();
     next.#projection = items.map(pickItem);
+    checkProjection(next.#projection);
     return next;
   }
 
@@ -620,8 +652,15 @@ export class Q {
     const ks = (Array.isArray(keys) ? keys : [keys]).map((k) => k.node);
     if (ks.length === 0) throw new Error('`group` needs keys — a keyless aggregation is `reduce`');
     // Object keys keep the aggregates apart; a key's name can still collide.
+    const seen = new Set<string>();
     for (const k of ks) {
-      const name = k.k === 'path' ? k.segments.at(-1) : k.k === 'call' ? k.name : undefined;
+      const name = outputName(k);
+      if (name !== undefined && seen.has(name)) {
+        throw new Error(
+          `two group keys are named \`${name}\`. Rename one in a pick before the group`,
+        );
+      }
+      if (name !== undefined) seen.add(name);
       if (name !== undefined && Object.hasOwn(aggs, name)) {
         throw new Error(`\`${name}\` names both a group key and an aggregate. Rename the aggregate`);
       }

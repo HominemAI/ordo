@@ -237,7 +237,7 @@ fn composition_cycles_are_rejected() {
 
 #[test]
 fn dotting_through_a_ref_adds_one_join() {
-    let q = q("products[name, vendor.name]");
+    let q = q("products[name, vendorName: vendor.name]");
     assert_eq!(q.joins.len(), 1);
     assert_eq!(q.joins[0].table, "vendors");
     assert_eq!(q.joins[0].from_column, "vendor");
@@ -970,4 +970,54 @@ fn an_aggregate_named_as_a_group_key_is_refused() {
 fn two_aggregates_of_different_names_bind() {
     let query = q("products group vendor { n: count, total: sum price }");
     assert_eq!(out_names(&query), ["vendor", "n", "total"]);
+}
+
+#[test]
+fn two_projected_fields_of_one_name_are_refused_with_the_rename() {
+    let m = refused_name("products[name, vendor.name]");
+    assert!(
+        m.contains("two outputs are named `name`: at line 1 column 10 and at line 1 column 16"),
+        "{m}"
+    );
+    assert!(m.contains("`[vendorName: vendor.name]`"), "{m}");
+    // The walked one is renamed, whichever comes first.
+    let m = refused_name("products[vendor.name, name]");
+    assert!(m.contains("`[vendorName: vendor.name]`"), "{m}");
+}
+
+#[test]
+fn a_named_item_or_a_star_that_takes_a_used_name_is_refused() {
+    for src in [
+        "products[name: price, name]",
+        "products[*, name: vendor.name]",
+        "products[price, price]",
+    ] {
+        refused_name(src);
+    }
+    let m = refused_name("products[price, price]");
+    assert!(m.contains("Write it once"), "{m}");
+}
+
+#[test]
+fn an_excluded_name_is_free_and_a_rename_keeps_both() {
+    let query = q("products[name, vendorName: vendor.name]");
+    assert_eq!(out_names(&query), ["name", "vendorName"]);
+}
+
+#[test]
+fn two_group_keys_of_one_name_are_refused_with_the_projection_to_write() {
+    let m = refused_name("products group vendor.name, alt.name { n: count }");
+    assert!(m.contains("two outputs are named `name`"), "{m}");
+    assert!(
+        m.contains("`[altName: alt.name]`, and group by `altName`"),
+        "{m}"
+    );
+    let m = refused_name("products group vendor, vendor { n: count }");
+    assert!(m.contains("Write it once"), "{m}");
+}
+
+#[test]
+fn a_projection_rename_keeps_two_group_keys_apart() {
+    let query = q("products[a: vendor.name, b: alt.name]\ngroup a, b { n: count }");
+    assert_eq!(out_names(&query), ["a", "b", "n"]);
 }

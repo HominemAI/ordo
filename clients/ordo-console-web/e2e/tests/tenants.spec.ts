@@ -11,7 +11,7 @@ import { expect, test } from '@playwright/test';
 import { admin, fits, open } from './support';
 
 test('list tenants, create one, pause and resume', async ({ browser }) => {
-  const { context, page, problems, touches, letTouchAge, id } = await admin(browser, 'Tess');
+  const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Tess');
   await letTouchAge();
 
   // The list.
@@ -26,13 +26,20 @@ test('list tenants, create one, pause and resume', async ({ browser }) => {
   await expect(page.getByRole('alert')).toContainText('1 tenant is held closed');
 
   // Create: it asks for a reauth, which the page takes at the identity
-  // service. The owner is named, as an admin there is no tenant's member.
+  // service. The owner is required, as the door requires one: with none, the
+  // form points at the field and asks nothing of the deployment.
   await page.getByLabel('Name', { exact: true }).fill('New Co');
-  await page.getByLabel('Owner (optional)').fill(id);
+  const owner = page.getByLabel('Owner', { exact: true });
+  await page.getByRole('button', { name: 'Create tenant' }).click();
+  await expect(owner).toBeFocused();
+  expect(await owner.evaluate((e: HTMLInputElement) => e.validity.valueMissing)).toBe(true);
+  expect(touches(), 'nothing was sent').toBe(0);
+  await owner.fill('usr_new');
   await page.getByRole('button', { name: 'Create tenant' }).click();
   await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   await expect(page.getByRole('status')).toContainText('Created New Co.');
-  await expect(table.getByRole('row', { name: /New Co/ })).toContainText('you: owner');
+  // An admin is no member of it, and is still offered its own actions.
+  await expect(table.getByRole('row', { name: /New Co/ })).not.toContainText('you:');
 
   // Pause with a reason, then resume. The touch still covers both.
   await page.getByRole('button', { name: 'Pause Acme' }).click();

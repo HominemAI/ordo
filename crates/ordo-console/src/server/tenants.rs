@@ -24,8 +24,8 @@
 //! Every write needs two touches, as every write at the deployment does:
 //! the console owner's own (step-up at the console) and the deployment
 //! owner's, relayed to the door (`crate::link`). One of each covers the
-//! next 5 minutes. The tenant's own ops answer only where the deployment
-//! owner holds the owner role, which the door decides. A delete also needs
+//! next 5 minutes. The tenant's own ops answer a deployment
+//! person, and a member who holds the owner role there, which the door decides. A delete also needs
 //! the tenant's id typed back.
 
 use super::*;
@@ -68,8 +68,6 @@ const DETACH: &str = "std.space.detachBucket";
 const OPEN_CASES: &str = "std.identity.openCases";
 const SUCCEED: &str = "std.space.succeedOwner";
 const RESOLVE: &str = "std.identity.resolveObjection";
-/// The console key ops, read for the deployment owner's own principal.
-const KEYS: &str = "std.deployment.consoleKeys";
 
 /// The Tenants routes, under `/d/<handle>/api/tenants`.
 pub(super) fn routes() -> Router<Console> {
@@ -189,24 +187,9 @@ struct CreateBody {
     name: String,
     #[serde(default, rename = "idempotencyKey")]
     idempotency_key: Option<String>,
-    /// The principal who will own the tenant. Unset: the deployment owner.
+    /// The principal who will own the tenant. Required, as at the door.
     #[serde(default)]
     owner: Option<String>,
-}
-
-/// The deployment owner's own principal, from this console's key at the
-/// door.
-async fn own_principal(link: &DoorLink) -> Result<String, ConsoleError> {
-    let rows = link.op(KEYS, true, &json!({})).await?;
-    let own = link.status().await?;
-    let key = own.get("key").and_then(Value::as_str).unwrap_or_default();
-    rows.iter()
-        .find(|r| r.get("id").and_then(Value::as_str) == Some(key))
-        .and_then(|r| r.get("principal").and_then(Value::as_str))
-        .map(str::to_string)
-        .ok_or_else(|| {
-            ConsoleError::Internal("the deployment did not name this console key's owner".into())
-        })
 }
 
 /// Create a tenant (`std.space.create`).
@@ -250,24 +233,16 @@ async fn tenants_create(
         }
     };
     let link = who.door(c)?;
-    let owner = match req
-        .owner
-        .map(|o| o.trim().to_string())
-        .filter(|o| !o.is_empty())
-    {
-        Some(o) => o,
-        // A deployment person signed in at the identity service is not an
-        // app principal, so a tenant cannot default to them as its owner:
-        // the form must name one.
-        None if who.is_person() => {
-            return Err(ConsoleError::BadRequest(
-                "name the tenant's owner in `owner`: a deployment person is not one of the \
-                 app's principals"
-                    .into(),
-            ))
-        }
-        None => own_principal(door_link(c)?).await?,
-    };
+    // As the door (`tenant_ops/create.rs`): a tenant is never made with no
+    // owner, and neither a deployment person nor this console stands in.
+    let owner = req.owner.unwrap_or_default().trim().to_string();
+    if owner.is_empty() {
+        return Err(ConsoleError::BadRequest(
+            "`owner` is required: enter the id the app knows the tenant's owner by, such as \
+             usr_... . A tenant is never made without an owner"
+                .into(),
+        ));
+    }
     let rows = link
         .op_present_keyed(CREATE, &json!({"name": name, "owner": owner}), &key)
         .await?;

@@ -55,6 +55,8 @@ test('the console with its own sign-in sets up, links, rotates its key, writes t
     await open('Tenants');
     const name = `Console ${randomUUID()}`;
     await page.getByLabel('Name', { exact: true }).fill(name);
+    // The owner the key acts for, who may delete it.
+    await page.getByLabel('Owner', { exact: true }).fill(readFileSync(`${state}/browser-owner-principal`, 'utf8').trim());
     const creation = page.waitForResponse(r => r.url().endsWith('/api/tenants/create') && r.status() === 200);
     await page.getByRole('button', { name: 'Create tenant' }).click();
     await deploymentOnly(async () => {
@@ -62,7 +64,6 @@ test('the console with its own sign-in sets up, links, rotates its key, writes t
     });
     await expect(page.getByRole('status')).toContainText(`Created ${name}.`);
     const { created } = await (await creation).json();
-    // Made with no owner named: the key acts for the owner, who may delete it.
     await page.getByRole('button', { name: `Delete ${name}`, exact: true }).click();
     const del = page.getByRole('dialog', { name: `Delete ${name}` });
     await expect(del.getByRole('button', { name: 'Delete for good' })).toBeDisabled();

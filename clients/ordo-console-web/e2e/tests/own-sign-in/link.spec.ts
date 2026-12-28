@@ -59,15 +59,15 @@ test('link the deployment by sign-in, rotate the key with a relayed touch, write
   const door = page.getByRole('definition').filter({ hasText: 'ready' });
   await expect(door.first()).toBeVisible();
 
-  // A tenant op through the link: the console's key acts for the owner,
-  // who owns a tenant made with no owner named.
+  // A tenant op through the link: the console's key acts for the owner.
   await open(page, 'Tenants');
   const table = page.getByRole('region', { name: 'Tenants, newest first' });
   await page.getByLabel('Name', { exact: true }).fill('Key Co');
+  await page.getByLabel('Owner', { exact: true }).fill('usr_key');
   await page.getByRole('button', { name: 'Create tenant' }).click();
   await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Created Key Co.');
-  await expect(table.getByRole('row', { name: /Key Co/ })).toContainText('you: owner');
+  await expect(table.getByRole('row', { name: /Key Co/ })).toContainText('Active');
 
   // Unlink. The touch given above may still count; if not, it asks.
   await open(page, 'Connection');

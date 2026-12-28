@@ -19,8 +19,10 @@
 //! usage, and when it was made. Never its members or its shares: the
 //! member count is a number, read from the door's own directory, and no
 //! principal is named. `yourRole` is the role the caller holds in that
-//! tenant, if any, which is what tells the console where the tenant's own
-//! ops (export, delete, a bucket) can be offered.
+//! tenant as a member, if any. `yourDeploymentOps` is the other way in: the
+//! ops the door opens there to a deployment person, who holds no role
+//! (`crate::deployment_access::tenant_ops_of`), each asking a fresh touch.
+//! The console offers a tenant's own ops where either says so.
 //!
 //! # Per node
 //!
@@ -238,6 +240,7 @@ pub fn specs() -> Vec<OpSpec> {
             "usage",
             "quarantined",
             "yourRole",
+            "yourDeploymentOps",
             "version",
             "ordinal",
             "move",
@@ -360,6 +363,15 @@ impl TenantListOps {
             .map(|(s, role, _)| (s.0, role_word(role)))
             .collect();
 
+        // A caller with no membership in the home space came in on a
+        // deployment token, so its name is that token's `sub`. What the door
+        // opens to it in a tenant is the realm table's word, and is no role.
+        let deployment_ops: &[&str] = if roles.contains_key(space) {
+            &[]
+        } else {
+            crate::deployment_access::tenant_ops_of(caller)
+        };
+
         let rows = fleet
             .tenants
             .iter()
@@ -393,6 +405,7 @@ impl TenantListOps {
                     "usage": usage.get(&t.id).cloned().unwrap_or(Value::Null),
                     "quarantined": quarantined.get(&t.id),
                     "yourRole": roles.get(&t.id).copied().flatten(),
+                    "yourDeploymentOps": if serving { deployment_ops } else { &[] },
                     "version": pins.get(&t.id),
                     "ordinal": pins.get(&t.id).and_then(|v| ordinals.get(v)),
                     "move": moves.get(&t.id).map(|m| json!({

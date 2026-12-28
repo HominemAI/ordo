@@ -25,9 +25,9 @@ test('see a tenant links, revoke one, read the security log', async ({ browser }
   await expect(record.getByRole('row')).toHaveCount(2);
   await expect(record.getByRole('row').nth(1)).toContainText('applied');
 
-  // Links in a tenant the owner owns: a reauth first.
+  // Links in a tenant the admin is no member of: a reauth first.
   await page.getByRole('button', { name: 'Links and shares' }).click();
-  await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: owner' });
+  await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: deployment person' });
   await page.getByRole('button', { name: 'Show links and shares' }).click();
   await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   const links = page.getByRole('region', { name: /Share links in spc_mine/ });
@@ -49,7 +49,7 @@ test('see a tenant links, revoke one, read the security log', async ({ browser }
   // The tenant's own record now carries the revocation.
   await page.getByRole('button', { name: 'Security log' }).click();
   await page.getByLabel('Record', { exact: true }).selectOption({ label: 'One tenant' });
-  await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: owner' });
+  await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: deployment person' });
   await page.getByRole('button', { name: 'Show' }).click();
   const theirs = page.getByRole('region', { name: "The tenant's security record" });
   await expect(theirs.getByRole('row', { name: /enrolment/ })).toBeVisible();

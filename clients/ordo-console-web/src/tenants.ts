@@ -38,8 +38,14 @@ export interface Tenant {
   usage: Usage | null;
   /** Why the deployment holds it closed, on the node that answered. */
   quarantined: string | null;
-  /** The role the deployment owner holds in it, if any. */
+  /** The role the caller holds in it as a member, if any. */
   yourRole: string | null;
+  /**
+   * The ops the door opens to the caller there as a deployment person, with
+   * a fresh reauth. No role. Empty for a member's session, and in a tenant
+   * that serves nobody. Absent from an older host.
+   */
+  yourDeploymentOps?: string[];
   /** The version it is pinned to, and that version's order number. Absent from an older host. */
   version?: string | null;
   ordinal?: number | null;
@@ -73,6 +79,13 @@ export interface TenantList {
 
 /** The closed list a pause is recorded with (ordo-host `PAUSE_NOTES`). */
 export const PAUSE_NOTES = ['owner', 'billing', 'abuse', 'legal', 'maintenance', 'other'] as const;
+
+/** May the caller run `op` in the tenant: by a role there, or as a deployment person? */
+export const mayRun = (t: Tenant | undefined, op: string, roles: string[]) =>
+  !!t && ((t.yourRole !== null && roles.includes(t.yourRole)) || (t.yourDeploymentOps ?? []).includes(op));
+
+/** Who the caller is in the tenant, in words. */
+export const standing = (t: Tenant) => t.yourRole ?? (t.yourDeploymentOps?.length ? 'deployment person' : 'no role');
 
 export const listTenants = (): Promise<TenantList> => get<TenantList>('tenants');
 

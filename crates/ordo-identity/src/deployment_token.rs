@@ -83,6 +83,16 @@ impl Kind {
         }
     }
 
+    /// The kind whose `sub` this is. A verified token's `sub` always carries
+    /// its kind's prefix (`verify` refuses any other), so this reads back
+    /// the kind of a holder named by `sub` alone. It proves nothing about a
+    /// string that did not come from a verified token.
+    pub fn of_sub(sub: &str) -> Option<Kind> {
+        [Kind::Person, Kind::Machine, Kind::Breakglass]
+            .into_iter()
+            .find(|k| sub.starts_with(k.sub_prefix()))
+    }
+
     /// The `sub` this kind carries starts with this.
     fn sub_prefix(self) -> &'static str {
         match self {

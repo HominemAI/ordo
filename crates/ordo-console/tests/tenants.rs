@@ -47,7 +47,17 @@ async fn the_list_shows_status_usage_and_the_tenants_held_closed() {
     assert_eq!(rows.len(), 4);
     let mine = find(&rows, MINE);
     assert_eq!(mine["status"], "active");
-    assert_eq!(mine["yourRole"], "owner");
+    // The person signed in is a deployment person: no role in any tenant,
+    // and the door's word on what they may call there.
+    for id in [MINE, THEIRS] {
+        let t = find(&rows, id);
+        assert!(t["yourRole"].is_null(), "{t}");
+        assert!(t["yourDeploymentOps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(tenants_door::EXPORT)));
+    }
+    assert_eq!(find(&rows, STUCK)["yourDeploymentOps"], json!([]));
     assert_eq!(mine["usage"]["writes"], 42);
     assert_eq!(find(&rows, STUCK)["status"], "provisioning");
     // `/health/ready` names a tenant held closed, and the list says why.
@@ -68,13 +78,18 @@ async fn create_pause_resume_and_reap_need_a_fresh_touch_and_leave_audit_rows() 
     assert_eq!(refused.body["error"], "step_up_required");
     h.touch();
 
-    // A deployment admin is no app member, so the owner is named.
+    // The owner is required, as at the door, and the refusal says what to
+    // enter.
     let unowned = h.post("tenants/create", json!({"name": "New Co"})).await;
     assert_eq!(unowned.status, StatusCode::BAD_REQUEST, "{}", unowned.body);
     assert!(unowned.body["message"]
         .as_str()
         .unwrap()
-        .contains("`owner`"));
+        .contains("`owner` is required: enter the id"));
+    let blank = h
+        .post("tenants/create", json!({"name": "New Co", "owner": "  "}))
+        .await;
+    assert_eq!(blank.status, StatusCode::BAD_REQUEST, "{}", blank.body);
     let made = h
         .post(
             "tenants/create",

@@ -69,7 +69,7 @@ test('an admin joins, manages a disposable tenant, restarts the host and recover
     await open(page, 'Tenants');
     const name = `Console ${randomUUID()}`;
     await page.getByLabel('Name', { exact: true }).fill(name);
-    await page.getByLabel('Owner (optional)').fill(readFileSync(`${state}/browser-owner-principal`, 'utf8').trim());
+    await page.getByLabel('Owner', { exact: true }).fill(readFileSync(`${state}/browser-owner-principal`, 'utf8').trim());
     const creation = page.waitForResponse(r => r.url().endsWith('/api/tenants/create') && r.status() === 200);
     await page.getByRole('button', { name: 'Create tenant' }).click();
     await expect(page.getByRole('status')).toContainText(`Created ${name}.`);
@@ -106,16 +106,17 @@ test('an admin joins, manages a disposable tenant, restarts the host and recover
     const quotaRow = page.getByRole('region', { name: 'Quotas' }).getByRole('row').filter({ hasText: name });
     await expect(quotaRow).toContainText('100,000');
     await expect(quotaRow).toContainText('a day');
-    // The page offers Delete to a tenant's own owner only, so the admin
-    // deletes it by the console's API, with the id typed back.
-    const remove = (confirm: string) => page.request.post(`${consoleState.url}/d/main/api/tenants/delete`, {
-      headers: { Origin: consoleState.url, authorization }, data: { tenant, confirm },
-    });
-    expect((await remove('not-the-id')).ok()).toBe(false);
-    await expect.poll(async () => (await remove(tenant)).status(), { timeout: 30_000 }).toBe(200);
+    // The admin is no member of it, and the door opens its own ops to a
+    // deployment person: the page offers them, and names no role.
     await open(page, 'Tenants');
-    await page.reload();
-    await expect(page.getByRole('region', { name: 'Tenants, newest first' })).toBeVisible();
+    await expect(row).not.toContainText('you:');
+    await expect(row.getByRole('button', { name: `Export ${name}`, exact: true })).toBeVisible();
+    await page.getByRole('button', { name: `Delete ${name}`, exact: true }).click();
+    const del = page.getByRole('dialog', { name: `Delete ${name}` });
+    await expect(del.getByRole('button', { name: 'Delete for good' })).toBeDisabled();
+    await del.getByLabel(/Type the tenant's id/).fill(tenant);
+    await del.getByRole('button', { name: 'Delete for good' }).click();
+    await expect(page.getByRole('status')).toContainText(`Deleted ${name}.`);
     await expect(row.filter({ hasText: 'Active' })).toHaveCount(0);
     // Restart an actual supervised host and verify acknowledged data survives.
     const appHeaders = await owner(request);

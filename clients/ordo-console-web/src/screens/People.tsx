@@ -20,7 +20,7 @@ import {
   type PeopleOf,
   type Via,
 } from '../people';
-import { listTenants, type Tenant } from '../tenants';
+import { listTenants, mayRun, standing, type Tenant } from '../tenants';
 import { Access, AdmissionPanel, Invitations, Recovery, type Lent } from './PeopleAdmin';
 import { useDeploymentTouch } from './useDeploymentTouch';
 import './people.css';
@@ -48,14 +48,15 @@ function day(secs: number): string {
 }
 
 /**
- * The people of one tenant where the deployment owner holds a role
+ * The people of one tenant, for a deployment person or a member who holds
+ * an owner or manager role there
  * (docs/plan-console.md 4.5): members and their roles, groups and who is in
  * each, the grants given to apps, what one member can call and who can call
  * one op. Invite, change a role, suspend, remove; make and delete groups and
  * change who is in one; who may call each op; invitations; who may join;
  * a member's recovery and the tenant's recovery settings. Everything here
- * asks for the owner's touch at the deployment; the deployment decides what
- * the owner's role there may see and do.
+ * asks for a touch at the deployment; the deployment decides what the
+ * caller may see and do.
  */
 export function People(props: { onSignedOut: () => void }) {
   const [tenants, setTenants] = useState<Tenant[] | null>(null);
@@ -95,7 +96,7 @@ export function People(props: { onSignedOut: () => void }) {
         if (e instanceof DOMException && e.name === 'AbortError') return;
         if (e instanceof ConsoleCallError && e.extra.doorError === 'access_denied') {
           setError(
-            'The deployment refused: your role in this tenant may not do that, or the touch is more than 5 minutes old. Try again to touch once more.',
+            'The deployment refused: you may not do that in this tenant, or the touch is more than 5 minutes old. Try again to touch once more.',
           );
           return;
         }
@@ -108,10 +109,10 @@ export function People(props: { onSignedOut: () => void }) {
   );
 
   useEffect(() => {
-    // Once, on open: the tenants where the owner holds a role that may read people.
+    // Once, on open: the tenants whose people the caller may read.
     void act(async () => {
       const r = await listTenants();
-      const mine = r.tenants.filter((t) => t.yourRole === 'owner' || t.yourRole === 'manager');
+      const mine = r.tenants.filter((t) => mayRun(t, 'std.space.members', ['owner', 'manager']));
       setTenants(mine);
       if (mine[0]) setTenant(mine[0].id);
     });
@@ -179,12 +180,12 @@ export function People(props: { onSignedOut: () => void }) {
     <section className="card">
       <h1>People</h1>
       <p className="muted">
-        Who is in a tenant where you hold a role, and what each person may do. Reading and changing both ask for your
-        passkey at the deployment; one touch covers the next 5 minutes. What you see is what your role there may see.
+        Who is in a tenant, and what each person may do. Reading and changing both ask for your
+        passkey at the deployment; one touch covers the next 5 minutes. What you see is what the deployment opens to you there.
       </p>
 
       {tenants !== null && tenants.length === 0 && (
-        <p>You hold no owner or manager role in any tenant, so there are no people for you to see here.</p>
+        <p>No tenant is open to you here: there is none in service, or you hold no owner or manager role in one.</p>
       )}
       {tenants !== null && tenants.length > 0 && (
         <form className="people-pick" onSubmit={show}>
@@ -193,7 +194,7 @@ export function People(props: { onSignedOut: () => void }) {
             <select id="people-tenant" value={tenant} onChange={(e) => setTenant(e.target.value)}>
               {tenants.map((t) => (
                 <option key={t.id} value={t.id}>
-                  {t.name} (you: {t.yourRole})
+                  {t.name} (you: {standing(t)})
                 </option>
               ))}
             </select>

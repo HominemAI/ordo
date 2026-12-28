@@ -30,6 +30,3 @@ export const listGrantees = (tenant: string) =>
 
 export const setGrantee = (tenant: string, row: { grantee: string; from: string; on: boolean }) =>
   post<{ row: GranteeRow & { outcome: string } }>('grantees/set', { tenant, ...row });
-
-/** Only an owner of a tenant turns a row on or off (`setGrantee` is owner-only). */
-export const mayChange = (yourRole: string | null) => yourRole === 'owner';

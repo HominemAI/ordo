@@ -1488,7 +1488,8 @@ fn create_input(bound: &BoundParams) -> Result<CreateInput<'_>, ExecError> {
         return Err(ExecError::new(
             ErrorCode::TenantRefused,
             "`owner` names the principal who will hold this tenant, and a space with no \
-             owner is the one state nothing can repair from inside",
+             owner is the one state nothing can repair from inside. Enter the id the app \
+             knows that person by",
         ));
     }
     Ok(CreateInput { name, owner })

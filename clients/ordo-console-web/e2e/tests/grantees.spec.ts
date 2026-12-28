@@ -13,10 +13,10 @@ test('see who a tenant let in, turn a row off and on', async ({ browser }) => {
   const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Gia');
   await letTouchAge();
 
-  // The list, in a tenant the owner owns: a reauth first.
+  // The list, in a tenant the admin is no member of: a reauth first.
   await open(page, 'Grantees');
   await expect(page.getByRole('heading', { name: 'Grantees', level: 1 })).toBeVisible();
-  await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: owner' });
+  await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: deployment person' });
   await page.getByRole('button', { name: 'Show grantees' }).click();
   await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   const list = page.getByRole('region', { name: /Grantees let in to spc_mine/ });

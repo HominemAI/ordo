@@ -1,27 +1,16 @@
 /**
  * The Usage screen in Chromium (docs/plan-console.md 4.9 and 4.11, step 7):
- * usage for the whole deployment and for one tenant, a quota changed with
- * the owner's touch at the deployment relayed by the console, and the slow
- * ops table sorted. The door's answers are stand-ins over memory
+ * usage for the whole deployment and for one tenant, a quota changed
+ * after a reauth at the identity service, and the slow ops table sorted. The door's answers are stand-ins over memory
  * (crates/ordo-console/tests/support/usage_door.rs).
  */
 
 import { expect, test } from '@playwright/test';
-import { fits, person, recoverCode, savedAndContinue, shownCodes, linkAsNamedOwner, open } from './support';
+import { admin, fits, open } from './support';
 
 test('view usage, edit a quota, sort the slow ops', async ({ browser }) => {
-  const { context, page, device, problems } = await person(browser);
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Have an invite code?' }).click();
-  await page.getByLabel('Code').fill(recoverCode());
-  await page.getByRole('button', { name: 'Continue with a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Your new passkey is ready' })).toBeVisible();
-  await shownCodes(page);
-  await savedAndContinue(page);
-
-  // Link this console to the deployment with a passkey there.
-  await open(page, 'Connection');
-  await linkAsNamedOwner(page, device);
+  const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Uma');
+  await letTouchAge();
 
   // The whole deployment: 6 periods of 10, 5 and 1 requests.
   await open(page, 'Usage');
@@ -39,7 +28,7 @@ test('view usage, edit a quota, sort the slow ops', async ({ browser }) => {
   await page.getByLabel('Range').selectOption({ label: 'Last 7 days' });
   await expect(page.getByRole('img', { name: /6 periods/ })).toBeVisible();
 
-  // A quota: edit Acme's, which asks for the owner's touch at the deployment.
+  // A quota: edit Acme's, which asks for a reauth.
   const quotas = page.getByRole('region', { name: 'Quotas' });
   await expect(quotas.getByRole('row', { name: /Acme/ })).toContainText('100');
   await page.getByRole('button', { name: 'Edit the requests quota of Acme' }).click();
@@ -47,9 +36,7 @@ test('view usage, edit a quota, sort the slow ops', async ({ browser }) => {
   await edit.getByLabel('Limit').fill('250');
   await edit.getByLabel('Per').selectOption({ label: 'A day' });
   await edit.getByRole('button', { name: 'Save quota' }).click();
-  const prompt = page.getByRole('dialog', { name: 'Touch your passkey for the deployment' });
-  await expect(prompt).toBeVisible();
-  await prompt.getByRole('button', { name: 'Use my passkey' }).click();
+  await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   await expect(page.getByRole('status')).toContainText('Saved: Acme, requests up to 250 in a day.');
   const acme = quotas.getByRole('row', { name: /Acme/ });
   await expect(acme).toContainText('250');
@@ -83,13 +70,7 @@ test('view usage, edit a quota, sort the slow ops', async ({ browser }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 
-  // Unlink, so a later spec links the door with its own passkey.
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await open(page, 'Connection');
-  await page.getByRole('button', { name: 'Unlink' }).click();
-  await page.getByRole('button', { name: 'Yes, unlink' }).click();
-  await expect(page.getByRole('status')).toContainText('Unlinked.');
-
+  expect(touches(), 'the one reauth covered every change').toBe(1);
   expect(problems).toEqual([]);
   await context.close();
 });

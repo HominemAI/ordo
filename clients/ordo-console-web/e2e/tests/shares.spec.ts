@@ -1,28 +1,17 @@
 /**
  * The Shares and security screen in Chromium (docs/plan-console.md 4.7 and
  * 4.8, step 9): a tenant's links with their state, opens, devices and lock,
- * a link revoked with the owner's touch at the deployment relayed by the
- * console, and the security log from the deployment, the tenant and the
+ * a link revoked after a reauth at the identity service, and the security log from the deployment, the tenant and the
  * console. The door's answers are stand-ins over memory
  * (crates/ordo-console/tests/support/shares_door.rs).
  */
 
 import { expect, test } from '@playwright/test';
-import { fits, person, recoverCode, savedAndContinue, shownCodes, linkAsNamedOwner, open } from './support';
+import { admin, fits, open } from './support';
 
 test('see a tenant links, revoke one, read the security log', async ({ browser }) => {
-  const { context, page, device, problems } = await person(browser);
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Have an invite code?' }).click();
-  await page.getByLabel('Code').fill(recoverCode());
-  await page.getByRole('button', { name: 'Continue with a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Your new passkey is ready' })).toBeVisible();
-  await shownCodes(page);
-  await savedAndContinue(page);
-
-  // Link this console to the deployment with a passkey there.
-  await open(page, 'Connection');
-  await linkAsNamedOwner(page, device);
+  const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Sho');
+  await letTouchAge();
 
   // The deployment's own record shows on open, newest first.
   await open(page, 'Shares');
@@ -36,13 +25,11 @@ test('see a tenant links, revoke one, read the security log', async ({ browser }
   await expect(record.getByRole('row')).toHaveCount(2);
   await expect(record.getByRole('row').nth(1)).toContainText('applied');
 
-  // Links in a tenant the owner owns: a touch at the deployment first.
+  // Links in a tenant the owner owns: a reauth first.
   await page.getByRole('button', { name: 'Links and shares' }).click();
   await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: owner' });
   await page.getByRole('button', { name: 'Show links and shares' }).click();
-  const prompt = page.getByRole('dialog', { name: 'Touch your passkey for the deployment' });
-  await expect(prompt).toBeVisible();
-  await prompt.getByRole('button', { name: 'Use my passkey' }).click();
+  await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   const links = page.getByRole('region', { name: /Share links in spc_mine/ });
   const live = links.getByRole('row', { name: /Board for Ana/ });
   await expect(live).toContainText('Live');
@@ -78,13 +65,7 @@ test('see a tenant links, revoke one, read the security log', async ({ browser }
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 
-  // Unlink, so a later spec links the door with its own passkey.
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await open(page, 'Connection');
-  await page.getByRole('button', { name: 'Unlink' }).click();
-  await page.getByRole('button', { name: 'Yes, unlink' }).click();
-  await expect(page.getByRole('status')).toContainText('Unlinked.');
-
+  expect(touches(), 'the one reauth covered every change').toBe(1);
   expect(problems).toEqual([]);
   await context.close();
 });

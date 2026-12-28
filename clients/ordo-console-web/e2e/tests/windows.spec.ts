@@ -3,26 +3,13 @@
  * (owner rulings 2026-11-04, docs/plan-versions.md 4, increment 2b): add a
  * one-off window and a repeating one, see the door's refusal as given, edit,
  * skip a range and remove the skip, delete with the in-page confirm; then
- * revoke a stored version with a reason and lift the mark. The door's ops
+ * revoke a stored version with a reason and lift the mark, on one reauth. The door's ops
  * are `ordo-host`'s own over the stack's database
  * (crates/ordo-console/examples/e2e_door.rs).
  */
 
 import { expect, test, type Page } from '@playwright/test';
-import { fits, linkAsNamedOwner, person, recoverCode, savedAndContinue, shownCodes, open } from './support';
-
-/** Take the touch at the deployment when it asks for one. */
-async function touchIfAsked(page: Page): Promise<void> {
-  const prompt = page.getByRole('dialog', { name: 'Touch your passkey for the deployment' });
-  const use = prompt.getByRole('button', { name: 'Use my passkey' });
-  try {
-    await use.waitFor({ state: 'visible', timeout: 3000 });
-  } catch {
-    return;
-  }
-  await use.click();
-  await expect(prompt).toBeHidden();
-}
+import { admin, fits, open } from './support';
 
 /** A `datetime-local` value `days` from now at `hour`, local time. */
 function local(days: number, hour: number): string {
@@ -33,16 +20,8 @@ function local(days: number, hour: number): string {
 }
 
 test('add, refuse, edit, skip and delete maintenance windows; revoke a version and lift it', async ({ browser }) => {
-  const { context, page, device, problems } = await person(browser);
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Have an invite code?' }).click();
-  await page.getByLabel('Code').fill(recoverCode());
-  await page.getByRole('button', { name: 'Continue with a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Your new passkey is ready' })).toBeVisible();
-  await shownCodes(page);
-  await savedAndContinue(page);
-  await open(page, 'Connection');
-  await linkAsNamedOwner(page, device);
+  const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Wren');
+  await letTouchAge();
 
   await open(page, 'Maintenance');
   await expect(page.getByRole('heading', { name: 'Maintenance windows', level: 1 })).toBeVisible();
@@ -53,7 +32,6 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   await page.getByLabel('Ends (your local time)').fill(local(1, 3));
   await page.getByLabel('Message').fill('Upgrade <b>not bold</b>');
   await page.getByRole('button', { name: 'Add window' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Added window');
   const upcoming = page.getByRole('list', { name: 'Upcoming windows' });
   await expect(upcoming.getByText('Upgrade <b>not bold</b>')).toBeVisible();
@@ -63,7 +41,6 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   await page.getByLabel('Ends (your local time)').fill(local(2, 4));
   await page.getByLabel('Message').fill('Backwards');
   await page.getByRole('button', { name: 'Add window' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('alert')).toContainText('ends after it starts');
 
   // A repeating window, then edited.
@@ -72,7 +49,6 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   await page.getByLabel('Length (minutes)').fill('60');
   await page.getByLabel('Message').fill('Weekly');
   await page.getByRole('button', { name: 'Add window' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Added window');
   const windows = page.getByRole('list', { name: 'Windows', exact: true });
   await expect(windows.locator(':scope > li')).toHaveCount(2);
@@ -81,7 +57,6 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   await expect(page.getByRole('heading', { name: 'Edit window' })).toBeVisible();
   await page.getByLabel('Message').fill('Weekly, later');
   await page.getByRole('button', { name: 'Save window' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Saved window');
   await expect(weekly.getByText('Weekly, later')).toBeVisible();
 
@@ -91,11 +66,9 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   await weekly.getByLabel('To', { exact: true }).fill(local(8, 0));
   await weekly.getByLabel('Reason (optional)').fill('Holiday');
   await page.getByRole('button', { name: 'Skip these times' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Skipping window');
   await expect(upcoming.getByText('skipped').first()).toBeVisible();
   await weekly.getByRole('button', { name: 'Remove skip' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Removed skip');
 
   // Times in UTC on request.
@@ -106,7 +79,6 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   for (let left = 2; left > 0; left--) {
     await windows.getByRole('button', { name: 'Delete' }).first().click();
     await page.getByRole('group', { name: /Confirm delete window/ }).getByRole('button', { name: 'Delete window' }).click();
-    await touchIfAsked(page);
     await expect(page.getByRole('status')).toContainText('Deleted window');
   }
   await expect(page.getByText('No window is set.')).toBeVisible();
@@ -129,14 +101,12 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   await expect(moveTo.locator('option:checked')).toHaveText('The active version');
   await second.getByLabel('Reason').fill('bad build');
   await second.getByRole('button', { name: 'Revoke' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Revoked');
   await expect(second.getByText('revoked', { exact: true })).toBeVisible();
   await expect(second).toContainText('bad build');
   await second.getByRole('button', { name: 'Lift the revoke' }).click();
   await second.getByLabel('Reason').fill('fixed');
   await second.getByRole('button', { name: 'Lift the revoke' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Lifted the revoke');
   await expect(second.getByText('revoked', { exact: true })).toHaveCount(0);
 
@@ -149,14 +119,7 @@ test('add, refuse, edit, skip and delete maintenance windows; revoke a version a
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 
-  // Unlink, so a later spec links the door with its own passkey.
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await open(page, 'Connection');
-  await page.getByRole('button', { name: 'Unlink' }).click();
-  await page.getByRole('button', { name: 'Yes, unlink' }).click();
-  await touchIfAsked(page);
-  await expect(page.getByRole('status')).toContainText('Unlinked.');
-
+  expect(touches(), 'the one reauth covered every change').toBe(1);
   expect(problems).toEqual([]);
   await context.close();
 });

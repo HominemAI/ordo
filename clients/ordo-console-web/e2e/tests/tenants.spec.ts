@@ -1,29 +1,18 @@
 /**
  * The Tenants screen in Chromium (docs/plan-console.md 4.4, step 5): the
  * list with status, usage and a tenant held closed, create, pause and
- * resume, each change with the owner's touch at the deployment relayed by
- * the console; and owner succession: the open cases with their objections,
- * a succession opened from a typed id, an objection resolved, a matured case
- * completed. The door's tenant ops are a stand-in over memory
+ * resume, on one reauth at the identity service; and owner succession: the
+ * open cases with their objections, a succession opened from a typed id, an
+ * objection resolved, a matured case completed. The door's tenant ops are a stand-in over memory
  * (crates/ordo-console/tests/support/tenants_door.rs).
  */
 
 import { expect, test } from '@playwright/test';
-import { fits, person, recoverCode, savedAndContinue, shownCodes, linkAsNamedOwner, open } from './support';
+import { admin, fits, open } from './support';
 
 test('list tenants, create one, pause and resume', async ({ browser }) => {
-  const { context, page, device, problems } = await person(browser);
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Have an invite code?' }).click();
-  await page.getByLabel('Code').fill(recoverCode());
-  await page.getByRole('button', { name: 'Continue with a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Your new passkey is ready' })).toBeVisible();
-  await shownCodes(page);
-  await savedAndContinue(page);
-
-  // Link this console to the deployment with a passkey there.
-  await open(page, 'Connection');
-  await linkAsNamedOwner(page, device);
+  const { context, page, problems, touches, letTouchAge, id } = await admin(browser, 'Tess');
+  await letTouchAge();
 
   // The list.
   await open(page, 'Tenants');
@@ -36,12 +25,12 @@ test('list tenants, create one, pause and resume', async ({ browser }) => {
   await expect(table.getByRole('row', { name: /Held Ltd/ })).toContainText('Held closed: the chain moved backwards');
   await expect(page.getByRole('alert')).toContainText('1 tenant is held closed');
 
-  // Create: the deployment asks for the owner's touch there.
+  // Create: it asks for a reauth, which the page takes at the identity
+  // service. The owner is named, as an admin there is no tenant's member.
   await page.getByLabel('Name', { exact: true }).fill('New Co');
+  await page.getByLabel('Owner (optional)').fill(id);
   await page.getByRole('button', { name: 'Create tenant' }).click();
-  const prompt = page.getByRole('dialog', { name: 'Touch your passkey for the deployment' });
-  await expect(prompt).toBeVisible();
-  await prompt.getByRole('button', { name: 'Use my passkey' }).click();
+  await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   await expect(page.getByRole('status')).toContainText('Created New Co.');
   await expect(table.getByRole('row', { name: /New Co/ })).toContainText('you: owner');
 
@@ -116,14 +105,7 @@ test('list tenants, create one, pause and resume', async ({ browser }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 
-  // Unlink, so the next spec links the door with its own passkey. The
-  // touch given above still counts.
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await open(page, 'Connection');
-  await page.getByRole('button', { name: 'Unlink' }).click();
-  await page.getByRole('button', { name: 'Yes, unlink' }).click();
-  await expect(page.getByRole('status')).toContainText('Unlinked.');
-
+  expect(touches(), 'the one reauth covered every change').toBe(1);
   expect(problems).toEqual([]);
   await context.close();
 });

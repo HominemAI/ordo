@@ -1,27 +1,97 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig, devices } from '@playwright/test';
 
-// The throwaway console stack (stack.sh) is Playwright's web server. Locally a
-// stack already running on the same port is reused.
+// People sign in at the real identity service in every project but the
+// `own-sign-in` group. The throwaway stack (stack.sh) is Playwright's web
+// server. Locally a stack already running on the same port is reused.
 //
-// Chromium runs every project. Firefox runs the sign-in flows on a fresh
-// stack of its own, since the first-run setup happens once:
-// `E2E_BROWSER=firefox npx playwright test`. Every console screen needs a
-// passkey (examples/e2e-shared/passkeys.ts).
-// - `browser`: the sign-in flows on a desktop window.
-// - `runtime`: the supervisor's screens on a desktop window, after `browser`
-//   (it comes in with `ordo console recover`). The stack's deployment is the
-//   fake host, so a change, a refusal and a crash take seconds.
-// - `phone`: the same flows as a Pixel 7. Each step checks the page does not
-//   scroll sideways.
+// Chromium runs every project. Firefox runs the sign-in flows, on fresh
+// stacks: `E2E_BROWSER=firefox npx playwright test`. Every console screen
+// needs a passkey (examples/e2e-shared/passkeys.ts).
 //
-// The console holds one deployment and at most two owners, so the flows run
-// in order in one worker. `runtime` and `phone` run after `browser`: they need
-// the owner the first-run flow made, and come in with `ordo console recover`.
-const consoleUrl = `http://localhost:${process.env['E2E_CONSOLE_PORT'] ?? '4680'}`;
+// The projects run in order in one worker, because they share one deployment:
+// `phone` shows the revisions `runtime` made, `windows` and `versions` use
+// the versions `deploys` stored. Each signs in a new admin of its own.
 const ci = !!process.env['CI'];
 const firefox = process.env['E2E_BROWSER'] === 'firefox';
-// The console on the identity service (stack-identity.sh).
+const consoleUrl = `http://localhost:${process.env['E2E_CONSOLE_PORT'] ?? '4680'}`;
+// The console with a short touch window at the door (stack-identity.sh).
 const identityConsoleUrl = `http://localhost:${process.env['E2E_ID_CONSOLE_PORT'] ?? '4683'}`;
+const chrome = devices['Desktop Chrome'];
+
+const server = (command: string, url: string, env: Record<string, string> = {}) => ({
+  command,
+  env,
+  url: `${url}/health/ready`,
+  reuseExistingServer: !ci,
+  timeout: 180_000,
+  stdout: 'pipe' as const,
+  stderr: 'pipe' as const,
+  gracefulShutdown: { signal: 'SIGTERM' as const, timeout: 10_000 },
+});
+
+// ── The console's own sign-in and its key ──────────────────────────────────
+// What only a console with no identity service does: the setup code, its own
+// passkeys and recovery codes, Owners, and the key linked to the deployment.
+// Everything of it is here, in tests/own-sign-in and in stack.sh's `own`
+// branch; it all goes when the console key is removed.
+const ownPort = Number(process.env['E2E_OWN_CONSOLE_PORT'] ?? '4720');
+const ownUrl = `http://localhost:${ownPort}`;
+const ownState = process.env['E2E_OWN_STATE'] ?? fileURLToPath(new URL('.stack-own', import.meta.url));
+const ownServer = server('bash stack.sh', ownUrl, {
+  E2E_SIGN_IN: 'own',
+  E2E_STATE: ownState,
+  E2E_CONSOLE_PORT: String(ownPort),
+  E2E_HOST_PORT: String(ownPort + 1),
+  E2E_DOOR_PORT: String(ownPort + 2),
+  E2E_PG_PORT: process.env['E2E_OWN_PG_PORT'] ?? '55456',
+  E2E_PG_DB: 'ordo_console_own_e2e',
+});
+const ownProjects = firefox
+  ? [{ name: 'own-sign-in', testMatch: /own-sign-in\/first-run\.spec\.ts/, use: { ...devices['Desktop Firefox'], baseURL: ownUrl } }]
+  : [
+      { name: 'own-sign-in', testMatch: /own-sign-in\/(first-run|link)\.spec\.ts/, use: { ...chrome, baseURL: ownUrl } },
+      {
+        name: 'own-sign-in-phone',
+        testMatch: /own-sign-in\/narrow\.spec\.ts/,
+        dependencies: ['own-sign-in'],
+        use: { ...devices['Pixel 7'], baseURL: ownUrl },
+      },
+    ];
+
+/** The projects on the main stack, each after the one before it. */
+const chain = [
+  // Sign-in at the identity service, reload, sign out and in, a recovery code.
+  'signin',
+  // The supervisor's screens. The stack's deployment is the fake host, so a
+  // change, a refusal and a crash take seconds.
+  'runtime',
+  // The same console as a Pixel 7: no page scrolls sideways.
+  'phone',
+  // The Deploys screen: preview, apply, roll the app back.
+  'deploys',
+  // The Tenants screen (step 5).
+  'tenants',
+  // The Sign-in and Every setting screens (step 6).
+  'settings',
+  // The Usage screen (step 7).
+  'usage',
+  // The People screen (step 8).
+  'people',
+  // The Shares and security screen (step 9).
+  'shares',
+  // The Grantees screen (federation I8).
+  'grantees',
+  // The Maintenance windows screen and the Deploys screen's revoke (versions 2b).
+  'windows',
+  // The Rollouts, Moves and Tenant builds screens (versions increments 7, 10, 11a and 16).
+  'versions',
+].map((name, i, all) => ({
+  name,
+  testMatch: new RegExp(`tests/${name}\\.spec\\.ts`),
+  dependencies: i > 0 ? [all[i - 1]!] : [],
+  use: name === 'phone' ? { ...devices['Pixel 7'] } : { ...chrome },
+}));
 
 export default defineConfig({
   testDir: 'tests',
@@ -43,62 +113,20 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
   },
-  projects: firefox ? [{ name: 'firefox', testMatch: /console\.spec\.ts/, use: { ...devices['Desktop Firefox'] } }] : [
-    { name: 'browser', testMatch: /console\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
-    { name: 'runtime', testMatch: /runtime\.spec\.ts/, dependencies: ['browser'], use: { ...devices['Desktop Chrome'] } },
-    { name: 'phone', testMatch: /phone\.spec\.ts/, dependencies: ['runtime'], use: { ...devices['Pixel 7'] } },
-    // `door`: the link to the deployment (sign-in, the relayed touch, rotation,
-    // unlink), against the stack's door, after `phone`.
-    { name: 'door', testMatch: /door\.spec\.ts/, dependencies: ['phone'], use: { ...devices['Desktop Chrome'] } },
-    // `tenants`: the Tenants screen (step 5), after `door`. It links the
-    // stack's door afresh with its own passkey.
-    { name: 'tenants', testMatch: /tenants\.spec\.ts/, dependencies: ['door'], use: { ...devices['Desktop Chrome'] } },
-    // `settings`: the Sign-in and Every setting screens (step 6), after
-    // `tenants`, whose link to the stack's door it reads through.
-    { name: 'settings', testMatch: /settings\.spec\.ts/, dependencies: ['tenants'], use: { ...devices['Desktop Chrome'] } },
-    // `usage`: the Usage screen (step 7), after `settings`, so two specs
-    // never hold the stack's one door link at once. It links the
-    // stack's door afresh with its own passkey.
-    { name: 'usage', testMatch: /usage\.spec\.ts/, dependencies: ['settings'], use: { ...devices['Desktop Chrome'] } },
-    // `people`: the People screen (step 8), after `usage`, so two specs never
-    // hold the stack's one door link at once. It links the door afresh.
-    { name: 'people', testMatch: /people\.spec\.ts/, dependencies: ['usage'], use: { ...devices['Desktop Chrome'] } },
-    // `shares`: the Shares and security screen (step 9), after `people`, so two specs
-    // never hold the one door link at once. It links the stack's door afresh with its own passkey.
-    { name: 'shares', testMatch: /shares\.spec\.ts/, dependencies: ['people'], use: { ...devices['Desktop Chrome'] } },
-    // `grantees`: the Grantees screen (federation I8), after `shares`, so two
-    // specs never hold the one door link at once. It links the door afresh.
-    { name: 'grantees', testMatch: /grantees\.spec\.ts/, dependencies: ['shares'], use: { ...devices['Desktop Chrome'] } },
-    // `windows`: the Maintenance windows screen and the Deploys screen's
-    // revoke (versions 2b), after `grantees`, so two specs never hold the one
-    // door link at once. It links the stack's door afresh.
-    { name: 'windows', testMatch: /windows\.spec\.ts/, dependencies: ['grantees'], use: { ...devices['Desktop Chrome'] } },
-    // `versions`: the Rollouts, Moves and Tenant builds screens (versions
-    // increments 7, 10, 11a and 16), after `windows`, against the versions
-    // door.spec stored. It links the stack's door afresh.
-    { name: 'versions', testMatch: /versions\.spec\.ts/, dependencies: ['windows'], use: { ...devices['Desktop Chrome'] } },
-    // `identity`: the console on the identity service (identity plan, step
-    // 6), against its own stack (stack-identity.sh, the second web server).
-    { name: 'identity', testMatch: /identity\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
+  projects: [
+    ...(firefox
+      ? [{ name: 'firefox', testMatch: /tests\/(signin|identity)\.spec\.ts/, use: { ...devices['Desktop Firefox'] } }]
+      : [
+          ...chain,
+          // The console against a door with an 8 second touch window
+          // (stack-identity.sh): a reauth, an admin invited and ended.
+          { name: 'identity', testMatch: /tests\/identity\.spec\.ts/, use: { ...chrome } },
+        ]),
+    ...ownProjects,
   ],
   webServer: [
-    {
-      command: 'bash stack.sh',
-      url: `${consoleUrl}/health/ready`,
-      reuseExistingServer: !ci,
-      timeout: 180_000,
-      stdout: 'pipe',
-      stderr: 'pipe',
-      gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
-    },
-    {
-      command: 'bash stack-identity.sh',
-      url: `${identityConsoleUrl}/health/ready`,
-      reuseExistingServer: !ci,
-      timeout: 180_000,
-      stdout: 'pipe',
-      stderr: 'pipe',
-      gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
-    },
+    server('bash stack.sh', consoleUrl),
+    server('bash stack-identity.sh', identityConsoleUrl),
+    ownServer,
   ],
 });

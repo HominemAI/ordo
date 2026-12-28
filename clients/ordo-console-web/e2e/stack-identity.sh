@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The throwaway console stack on the identity service, for the console's
-# end-to-end tests of identity mode (docs/plan-identity-service.md 5.4).
+# A second, smaller console stack on the identity service: a door with an 8
+# second touch window and a console in door-only mode, for the flow that
+# waits a reauth out (docs/plan-identity-service.md 5.4). The other flows
+# run on stack.sh.
 #
 #     bash clients/ordo-console-web/e2e/stack-identity.sh
 #
@@ -49,7 +51,7 @@ for p in "$port" "$door_port" "$id_port"; do
 done
 
 rm -rf "$state"
-mkdir -p "$state/console-data" "$state/id-data"
+mkdir -p "$state/console-data"
 pids=''
 own_pg=0
 
@@ -97,23 +99,10 @@ id_url="host=$pg_host port=$pg_port user=$pg_user dbname=ordo_console_id_e2e_ide
   { cat "$state/page-build.log" >&2; echo "stack-identity: the page did not build" >&2; exit 1; }
 
 # ── 2. The identity service ───────────────────────────────────────────────
-(
-  for v in $(compgen -e | grep '^ORDO_' || true); do unset "$v"; done
-  export ORDO_IDENTITY_DATABASE_URL="$id_url"
-  export ORDO_IDENTITY_ORIGIN="$id_origin"
-  export ORDO_IDENTITY_LISTEN="127.0.0.1:$id_port"
-  export ORDO_IDENTITY_DATA_DIR="$state/id-data"
-  export ORDO_IDENTITY_CLIENT_ORIGINS="$origin"
-  export ORDO_IDENTITY_DEPLOYMENT=main
-  exec "$id_bin"
-) >"$state/identity.log" 2>&1 &
-pids="$pids $!"
-tries=0
-until curl -fsS "$id_origin/health/ready" >/dev/null 2>&1; do
-  tries=$((tries + 1))
-  [ "$tries" -lt 600 ] || { cat "$state/identity.log" >&2; echo "stack-identity: the identity service did not answer" >&2; exit 1; }
-  sleep 0.2
-done
+# shellcheck source=identity-service.sh
+. "$here/identity-service.sh"
+start_identity "$id_bin" "$id_url" "$id_port" "$origin" "$state"
+pids="$pids $identity_pid"
 
 # ── 3. The door ───────────────────────────────────────────────────────────
 E2E_DOOR_ADDR="127.0.0.1:$door_port" E2E_DOOR_ORIGIN="$origin" E2E_DOOR_TOUCH_SECS=8 \

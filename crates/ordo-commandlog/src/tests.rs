@@ -449,6 +449,10 @@ fn actor_attribution_formats_canonically() {
         "routine:spend-watch"
     );
     assert_eq!(
+        Actor::Function("nightlyDigest@1.2.0".into()).to_string(),
+        "function:nightlyDigest@1.2.0"
+    );
+    assert_eq!(
         Actor::AgentOnBehalfOf {
             agent: "ellanor".into(),
             user: "usr_x".into()
@@ -934,6 +938,7 @@ fn every_actor_form_round_trips() {
             agent: "ellanor".into(),
             user: "usr_1".into(),
         },
+        Actor::Function("nightlyDigest@1.2.0".into()),
         Actor::Source("camera-hub".into()),
         Actor::System("retention".into()),
     ] {
@@ -941,7 +946,7 @@ fn every_actor_form_round_trips() {
     }
 }
 
-/// Attribution that is not one of the five forms is refused, not guessed.
+/// Attribution that is not one of the six forms is refused, not guessed.
 /// An entry nobody can attribute is worse than a loud decode failure.
 #[test]
 fn unattributable_actor_is_refused() {

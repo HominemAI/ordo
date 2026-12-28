@@ -16,19 +16,25 @@
  *   uses: [oneNote],
  *   limit: { wall: '30s', memory: '64 mb' },
  * });
- * synth(domain('notes'), llmKey, hookKey, notes, oneNote, suggestTitle);
+ * const nightlyDigest = fn('nightlyDigest', {
+ *   in: 'notes',
+ *   trigger: daily('07:00Z'),
+ *   code: 'fn/digest.js',
+ * });
+ * synth(domain('notes'), llmKey, hookKey, notes, oneNote, suggestTitle, nightlyDigest);
  * ```
  *
  * The checks below are the parser's (`function_decl`, `secret_decl` and
  * `secret_host` in `ordo-syntax`), plus the schema's checks of an `egress`
  * host's form and of a zero limit, which need nothing but the line itself.
  * What needs the whole program (a secret named but not declared, an op in
- * `uses` that does not exist, a limit over the deployment's ceiling) is
- * left to `ordo check`.
+ * `uses` that does not exist, a `trigger` that could never fire, a limit
+ * over the deployment's ceiling) is left to `ordo check`.
  */
 
 import { paramNode, type Op, type TypeSpec } from './build.js';
 import type { FunctionLimitsNode, FunctionNode, SecretNode } from './ir.js';
+import type { RoutineTrigger } from './routine.js';
 
 /**
  * The builder's name, in one place: `fn(...)` (owner, 2026-12-26). The
@@ -204,11 +210,10 @@ export interface FunctionLimits {
   readonly memory?: string;
 }
 
-export interface FunctionOptions {
+/** The clauses every function may have, whatever wakes it. */
+export interface FunctionClauses {
   /** `function name in domain`. */
   readonly in?: string;
-  /** The `call(...)` parameters, typed like an op's. A `blob` is allowed here. */
-  readonly call: Readonly<Record<string, TypeSpec>>;
   /** `code "fn/x.js"`: the bundled module, relative to the program's root. */
   readonly code: string;
   /** `egress`: exact hosts, `*.example.com` or `*`. */
@@ -222,6 +227,29 @@ export interface FunctionOptions {
   readonly nopause?: boolean;
 }
 
+/** A function the page calls. */
+export interface CalledFunctionOptions extends FunctionClauses {
+  /** The `call(...)` parameters, typed like an op's. A `blob` is allowed here. */
+  readonly call: Readonly<Record<string, TypeSpec>>;
+  readonly trigger?: never;
+  readonly unguarded?: never;
+}
+
+/** A function a schedule or a change wakes. The page cannot call it. */
+export interface TriggeredFunctionOptions extends FunctionClauses {
+  /** `every('5m')`, `daily('07:00Z')` or `when('notes.notes.created')`, as on a routine. */
+  readonly trigger: RoutineTrigger;
+  /**
+   * `unguarded`: on a change run, its ops reach every row, and not only the
+   * changed rows and the rows one ref away.
+   */
+  readonly unguarded?: boolean;
+  readonly call?: never;
+}
+
+/** One wake-up per function: `call` or `trigger`, never both. */
+export type FunctionOptions = CalledFunctionOptions | TriggeredFunctionOptions;
+
 function names(fn: string, what: string, items: readonly (string | { name: string })[]): string[] {
   return items.map((i) => {
     const n = typeof i === 'string' ? i : i.name;
@@ -231,19 +259,33 @@ function names(fn: string, what: string, items: readonly (string | { name: strin
 }
 
 /**
- * `function name [in domain] { call(...) -> json  code "..." … }`. It answers
- * `json` and is called by a signed-in member, the only forms built. A
- * schedule (`trigger`) and a `webhook` are not in the language yet.
+ * `function name [in domain] { call(...) -> json  code "..." … }`, or
+ * `trigger …` in place of `call`. A call answers `json` and is made by a
+ * signed-in member, the only forms built. A `webhook` is not in the language
+ * yet.
  */
 export function fn(name: string, options: FunctionOptions): FunctionNode {
   if (!IDENT.test(name)) throw new Error(`${FUNCTION_BUILDER}: \`${name}\` is not a function name`);
   if (options.in !== undefined && !IDENT.test(options.in)) {
     throw new Error(`function \`${name}\`: \`in ${options.in}\` does not name a domain`);
   }
-  if (options.call === undefined) {
+  if (options.call !== undefined && options.trigger !== undefined) {
     throw new Error(
-      `function \`${name}\` has no \`call(...) -> json\` clause: increment 1 functions are ` +
-        'called from the page',
+      `function \`${name}\` has both \`call(...)\` and \`trigger\`: a function has one ` +
+        'wake-up. Keep `call` for the page, or `trigger` for a schedule or a change',
+    );
+  }
+  if (options.call === undefined && options.trigger === undefined) {
+    throw new Error(
+      `function \`${name}\` has no wake-up: write \`call(...) -> json\` for the page, or ` +
+        '`trigger every 5m` or `trigger when <domain>.<entity>.<kind>`',
+    );
+  }
+  if (options.unguarded && options.trigger === undefined) {
+    throw new Error(
+      `function \`${name}\` is \`unguarded\` and called from the page: it runs as the person ` +
+        "calling, and no word lifts their guards. `unguarded` goes with `trigger when ...`, " +
+        'where it lifts the bound to the changed rows',
     );
   }
   if (typeof options.code !== 'string') {
@@ -251,7 +293,8 @@ export function fn(name: string, options: FunctionOptions): FunctionNode {
       `function \`${name}\` has no \`code "fn/....js"\` clause naming its bundled file`,
     );
   }
-  const params = Object.entries(options.call).map(([n, s]) => paramNode(n, s, { blob: true }));
+  const call: Readonly<Record<string, TypeSpec>> = options.call ?? {};
+  const params = Object.entries(call).map(([n, s]) => paramNode(n, s, { blob: true }));
   const egress: string[] = [];
   for (const h of options.egress ?? []) {
     const host = egressHost(name, h);
@@ -273,6 +316,7 @@ export function fn(name: string, options: FunctionOptions): FunctionNode {
     kind: 'function',
     name,
     domain: options.in ?? null,
+    trigger: options.trigger ?? null,
     params,
     code: options.code,
     egress,
@@ -280,5 +324,6 @@ export function fn(name: string, options: FunctionOptions): FunctionNode {
     uses,
     limits,
     nopause: options.nopause === true,
+    unguarded: options.unguarded === true,
   };
 }

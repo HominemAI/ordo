@@ -261,16 +261,36 @@ fn check_notify(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
 }
 
 fn check_trigger(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
-    let RoutineTrigger::Change { pattern, .. } = &r.trigger else {
+    check_trigger_clause(
+        schema,
+        "invalid_routine",
+        &format!("routine `{}`", r.name.name),
+        &r.trigger,
+        r.trigger_span,
+    )
+}
+
+/// **A trigger clause that could fire**, for whatever it wakes: a routine,
+/// or a function (`plan-backend-functions.md` increment 5). `what` names
+/// the declaration (`routine `sweep``), `code` is its class. A change
+/// pattern must name this program's domain and one of its entities, and
+/// not an external one.
+pub fn check_trigger_clause(
+    schema: &Schema,
+    code: &'static str,
+    what: &str,
+    trigger: &RoutineTrigger,
+    span: ordo_syntax::Span,
+) -> Result<(), SchemaError> {
+    let RoutineTrigger::Change { pattern, .. } = trigger else {
         return Ok(());
     };
-    let name = &r.name.name;
     if let (Pos::Named(d), None) = (&pattern.domain, &schema.domain) {
         return Err(refuse(
-            "invalid_routine",
-            r.trigger_span,
+            code,
+            span,
             format!(
-                "routine `{name}` listens on domain `{d}`, and this program declares no \
+                "{what} listens on domain `{d}`, and this program declares no \
                  domain, so it would never fire. Write `*` in the first position"
             ),
         ));
@@ -280,10 +300,10 @@ fn check_trigger(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
             // A pattern on another domain's name never matches a row of this
             // program: refused, so it cannot compile and silently never fire.
             return Err(refuse(
-                "invalid_routine",
-                r.trigger_span,
+                code,
+                span,
                 format!(
-                    "routine `{name}` listens on domain `{d}`, and this program is domain \
+                    "{what} listens on domain `{d}`, and this program is domain \
                      `{prog}`, so it would never fire"
                 ),
             ));
@@ -291,26 +311,26 @@ fn check_trigger(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
     }
     match &pattern.entity {
         Pos::Any => Err(refuse(
-            "invalid_routine",
-            r.trigger_span,
+            code,
+            span,
             format!(
-                "routine `{name}`: name the entity the change lands on \
+                "{what}: name the entity the change lands on \
                  (`when <domain>.<entity>.<kind>`). A wildcard entity is not built yet"
             ),
         )),
         Pos::Named(e) if schema.entity(e).is_none() => Err(refuse(
-            "invalid_routine",
-            r.trigger_span,
-            format!("routine `{name}` listens on `{e}`, which this program does not declare"),
+            code,
+            span,
+            format!("{what} listens on `{e}`, which this program does not declare"),
         )),
         // Another system writes an external's table, and nothing tells Ordo
         // when (ruled 2026-11-15, `external-entities`). A routine on it would
         // never wake.
         Pos::Named(e) if schema.is_external(e) => Err(refuse(
             "external_live",
-            r.trigger_span,
+            span,
             format!(
-                "routine `{name}` listens on `{e}`, an external entity. Another system writes \
+                "{what} listens on `{e}`, an external entity. Another system writes \
                  its table, so no change reaches Ordo's log. Run it on a schedule instead: \
                  `trigger every 5m`"
             ),
@@ -345,15 +365,88 @@ fn check_params(r: &RoutineDecl) -> Result<(), SchemaError> {
 }
 
 fn check_body(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
-    let name = &r.name.name;
-    let declared: Vec<&str> = r.params.iter().map(|p| p.name.name.as_str()).collect();
-    let bounded = matches!(r.trigger, RoutineTrigger::Change { .. }) && !r.flags.unguarded;
-    if let Some(pl) = &r.each {
+    check_woken_body(
+        schema,
+        &WokenBody {
+            code: "invalid_routine",
+            what: format!("routine `{}`", r.name.name),
+            runs_as: format!("routine:{}", r.name.name),
+            params: &r.params,
+            params_note: "which its `run` header does not declare. A routine takes `$now: \
+                          datetime` and `$today: date`",
+            read: r.each.as_ref(),
+            writes: &r.body,
+            bounded: matches!(r.trigger, RoutineTrigger::Change { .. }) && !r.flags.unguarded,
+            unguarded_at: "on the `run` header",
+        },
+    )
+}
+
+/// **An op a triggered function calls** (`plan-backend-functions.md` §7),
+/// held to what a routine's body is: the op runs with no person, and under
+/// a change it reaches only the changed rows. `what` names the function and
+/// the op, `runs_as` who the run is.
+pub fn check_used_op(
+    schema: &Schema,
+    op: &OpDecl,
+    what: String,
+    runs_as: String,
+    bounded: bool,
+) -> Result<(), SchemaError> {
+    let (read, writes) = match &op.body {
+        OpBody::Read(pl) => (Some(pl), &[][..]),
+        OpBody::Write(stmts) => (None, stmts.as_slice()),
+    };
+    check_woken_body(
+        schema,
+        &WokenBody {
+            code: "invalid_function",
+            what,
+            runs_as,
+            params: &op.params,
+            params_note: "which the op does not declare",
+            read,
+            writes,
+            bounded,
+            unguarded_at: "in the function",
+        },
+    )
+}
+
+/// A body a trigger wakes, with no person: a routine's, or an op's that a
+/// triggered function calls.
+struct WokenBody<'a> {
+    /// The class of a refusal that has no class of its own.
+    code: &'static str,
+    /// What the refusals name: ``routine `sweep` ``.
+    what: String,
+    /// Who the run is, for the `$caller` refusal.
+    runs_as: String,
+    params: &'a [ordo_syntax::decl::ParamDecl],
+    /// Why an undeclared `$name` is refused.
+    params_note: &'static str,
+    read: Option<&'a Pipeline>,
+    writes: &'a [WriteStmt],
+    /// Woken by a change, and not `unguarded` (R-G20).
+    bounded: bool,
+    /// Where `unguarded` is written.
+    unguarded_at: &'static str,
+}
+
+fn check_woken_body(schema: &Schema, b: &WokenBody<'_>) -> Result<(), SchemaError> {
+    let WokenBody {
+        code,
+        what,
+        bounded,
+        unguarded_at,
+        ..
+    } = b;
+    if let Some(pl) = b.read {
         let mut params = Vec::new();
         pipeline_params(pl, &mut params);
-        check_params_used(r, &declared, params)?;
+        check_params_used(b, params)?;
     }
-    for stmt in &r.body {
+    for stmt in b.writes {
         let (entity, span) = match stmt {
             WriteStmt::Set { entity, span, .. } | WriteStmt::Del { entity, span, .. } => {
                 (entity, *span)
@@ -361,10 +454,10 @@ fn check_body(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
         };
         let Some(e) = schema.entity(&entity.name) else {
             return Err(refuse(
-                "invalid_routine",
+                code,
                 entity.span,
                 format!(
-                    "routine `{name}` writes `{}`, which this program does not declare",
+                    "{what} writes `{}`, which this program does not declare",
                     entity.name
                 ),
             ));
@@ -374,7 +467,7 @@ fn check_body(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
                 "external_read_only",
                 entity.span,
                 format!(
-                    "routine `{name}` writes `{}`, an external entity, and an external is \
+                    "{what} writes `{}`, an external entity, and an external is \
                      read-only: its table belongs to another system",
                     entity.name
                 ),
@@ -386,10 +479,10 @@ fn check_body(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
                 for (f, v) in fields {
                     if f.name != "id" && f.name != "rev" && e.field(&f.name).is_none() {
                         return Err(refuse(
-                            "invalid_routine",
+                            code,
                             f.span,
                             format!(
-                                "routine `{name}` sets `{}.{}`, which is not a field",
+                                "{what} sets `{}.{}`, which is not a field",
                                 entity.name, f.name
                             ),
                         ));
@@ -398,16 +491,16 @@ fn check_body(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
                 }
                 if let Some(c) = cond {
                     cond_params(c, &mut params);
-                } else if bounded && !fields.iter().any(|(f, _)| f.name == "id") {
+                } else if *bounded && !fields.iter().any(|(f, _)| f.name == "id") {
                     return Err(refuse(
                         "routine_out_of_bound",
                         span,
                         format!(
-                            "routine `{name}` is woken by a change, so it may write only rows \
+                            "{what} is woken by a change, so it may write only rows \
                              reachable from the changed rows, and `set {} {{ … }}` with no \
                              condition and no `id` creates or addresses by key a row they do \
                              not lead to. Write a condition (`set {}(…) {{ … }}`) or address \
-                             the row by `id`, or write `unguarded` on the `run` header to range \
+                             the row by `id`, or write `unguarded` {unguarded_at} to range \
                              wider on purpose",
                             entity.name, entity.name
                         ),
@@ -416,34 +509,41 @@ fn check_body(schema: &Schema, r: &RoutineDecl) -> Result<(), SchemaError> {
             }
             WriteStmt::Del { cond, .. } => cond_params(cond, &mut params),
         }
-        check_params_used(r, &declared, params)?;
+        check_params_used(b, params)?;
     }
     Ok(())
 }
 
-/// Every `$name` a routine's body uses must be one its `run` header
-/// declares, and none may be `$caller`.
-fn check_params_used(r: &RoutineDecl, declared: &[&str], params: Found) -> Result<(), SchemaError> {
-    let name = &r.name.name;
+/// Every `$name` a woken body uses must be one it declares, and none may be
+/// `$caller`.
+fn check_params_used(b: &WokenBody<'_>, params: Found) -> Result<(), SchemaError> {
+    let WokenBody {
+        code,
+        what,
+        runs_as,
+        params_note,
+        ..
+    } = b;
     for (p, sp) in params {
         if p == "caller" {
             return Err(refuse(
-                "invalid_routine",
+                code,
                 sp,
                 format!(
-                    "routine `{name}` reads `$caller`, and a routine has no caller: it runs \
-                     as `routine:{name}`"
+                    "{what} reads `$caller`, and {} has no caller: it runs as `{runs_as}`",
+                    if *code == "invalid_routine" {
+                        "a routine"
+                    } else {
+                        "a triggered function"
+                    }
                 ),
             ));
         }
-        if !declared.contains(&p.as_str()) {
+        if !b.params.iter().any(|d| d.name.name == p) {
             return Err(refuse(
-                "invalid_routine",
+                code,
                 sp,
-                format!(
-                    "routine `{name}` uses `${p}`, which its `run` header does not declare. \
-                     A routine takes `$now: datetime` and `$today: date`"
-                ),
+                format!("{what} uses `${p}`, {params_note}"),
             ));
         }
     }
@@ -565,13 +665,25 @@ fn source_params(s: &Source, out: &mut Found) {
 /// its writes, and every entity its `each` pipeline lists as a source. A
 /// change run resolves the reachable rows of exactly these.
 pub fn touched_entities(schema: &Schema, r: &RoutineDecl) -> Vec<String> {
+    touched_by(schema, r.each.as_ref(), &r.body)
+}
+
+/// [`touched_entities`], for an op a triggered function calls.
+pub fn touched_by_op(schema: &Schema, op: &OpDecl) -> Vec<String> {
+    match &op.body {
+        OpBody::Read(pl) => touched_by(schema, Some(pl), &[]),
+        OpBody::Write(stmts) => touched_by(schema, None, stmts),
+    }
+}
+
+fn touched_by(schema: &Schema, read: Option<&Pipeline>, writes: &[WriteStmt]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |n: &str| {
         if schema.entity(n).is_some() && !out.iter().any(|o| o == n) {
             out.push(n.to_string());
         }
     };
-    for stmt in &r.body {
+    for stmt in writes {
         match stmt {
             WriteStmt::Set { entity, .. } | WriteStmt::Del { entity, .. } => add(&entity.name),
         }
@@ -594,7 +706,7 @@ pub fn touched_entities(schema: &Schema, r: &RoutineDecl) -> Vec<String> {
             }
         }
     }
-    if let Some(pl) = &r.each {
+    if let Some(pl) = read {
         let mut names = Vec::new();
         sources(pl, &mut names);
         for n in names {

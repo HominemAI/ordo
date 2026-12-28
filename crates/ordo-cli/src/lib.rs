@@ -239,14 +239,6 @@ pub fn uncompiled_ops(src: &Sources) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-/// What `ordo check` warns about, one line each, in source order. A warning
-/// never fails the check: the program means what it says, and the line
-/// asks the author to say it more plainly.
-///
-/// Today there is one: a field or parameter typed bare `money`. It is
-/// `money(0)`, whole units, so a program written before places existed
-/// keeps its meaning, and new code is asked to state its places (ruled
-/// 2026-10-05, `money-types` ask 1).
 /// The notes `ordo plan` prints beside the artifact, one line each. Today:
 /// an external entity with no `access read`, which every member of every
 /// space reads whole (ruled 2026-11-15, `external-entities`). The same lines
@@ -258,6 +250,17 @@ pub fn plan_notes(src: &Sources) -> Vec<String> {
     }
 }
 
+/// What `ordo check` warns about, one line each. A warning never fails the
+/// check: the program means what it says, and the line asks the author to
+/// look again.
+///
+/// - A field or parameter typed bare `money`. It is `money(0)`, whole
+///   units, so a program written before places existed keeps its meaning,
+///   and new code is asked to state its places (ruled 2026-10-05,
+///   `money-types` ask 1).
+/// - A guard or a sort no index serves ([`index_warnings`]).
+/// - A routine or function whose own writes wake it again (ruled
+///   2026-12-26, [`ordo_plan::rewake`]).
 pub fn check_warnings(src: &Sources) -> Vec<String> {
     let mut out: Vec<String> = ordo_syntax::bare_money_sites(src.text())
         .into_iter()
@@ -271,6 +274,11 @@ pub fn check_warnings(src: &Sources) -> Vec<String> {
         .collect();
     if let Ok((schema, registry)) = load_sources(src) {
         out.extend(index_warnings(&schema, &registry));
+        out.extend(
+            ordo_plan::rewake::self_waking(&schema, &registry)
+                .into_iter()
+                .map(|w| format!("warning: {}: {}", src.at(w.span), w.message)),
+        );
     }
     out
 }
@@ -800,14 +808,17 @@ pub fn describe_function(f: &ordo_syntax::FunctionDecl) -> String {
         .iter()
         .map(|p| format!("${}: {}", p.name.name, p.ty.spelled()))
         .collect();
-    let mut s = format!(
-        "{}({}) -> {} by {}  code {}",
-        f.name.name,
-        params.join(", "),
-        f.returns.name,
-        f.by.name,
-        f.code
-    );
+    let mut s = match &f.trigger {
+        Some((t, _)) => format!("{} (trigger {})  code {}", f.name.name, t.render(), f.code),
+        None => format!(
+            "{}({}) -> {} by {}  code {}",
+            f.name.name,
+            params.join(", "),
+            f.returns.name,
+            f.by.name,
+            f.code
+        ),
+    };
     if !f.egress.is_empty() {
         let hosts: Vec<&str> = f.egress.iter().map(|h| h.name.as_str()).collect();
         s.push_str(&format!("  egress {}", hosts.join(", ")));
@@ -822,6 +833,9 @@ pub fn describe_function(f: &ordo_syntax::FunctionDecl) -> String {
     }
     if f.nopause {
         s.push_str("  (nopause)");
+    }
+    if f.unguarded {
+        s.push_str("  (unguarded)");
     }
     s
 }

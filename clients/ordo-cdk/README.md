@@ -332,9 +332,20 @@ const suggestTitle = fn('suggestTitle', {
   limit: { wall: '30s', cpu: '2s', memory: '64 mb' },
   nopause: true,
 });
-synth(domain('notes'), llmKey, notes, oneNote, suggestTitle);
+const nightlyDigest = fn('nightlyDigest', {
+  in: 'notes',
+  trigger: daily('07:00Z'),
+  code: 'fn/digest.js',
+});
+synth(domain('notes'), llmKey, notes, oneNote, suggestTitle, nightlyDigest);
 ```
 
+- A function has one wake-up: `call` or `trigger`. `trigger` takes what a
+  routine's does: `every('5m')`, `daily('07:00Z')` or
+  `when('notes.notes.created', { debounce: '90s', coalesce: true })`.
+- `unguarded: true` goes with `trigger` only. On a change run it lets the
+  function's ops reach every row, and not only the changed rows and the rows
+  one ref away.
 - `call` takes parameters as an op does, and a `blob` too. An op still
   refuses a `blob` parameter.
 - It answers `json` and is called by a signed-in member. Those are the only
@@ -345,11 +356,12 @@ synth(domain('notes'), llmKey, notes, oneNote, suggestTitle);
   space, then `kb`, `mb` or `gb`.
 - The refusals are the parser's and the schema's line checks, worded the
   same: a URL, a port or a bad wildcard on a secret, a bad or repeated
-  `egress` host, a bad unit, a zero limit, a missing `call` or `code`.
+  `egress` host, a bad unit, a zero limit, no wake-up or 2, `unguarded` on a
+  function the page calls, a missing `code`.
 - What needs the whole program is left to `ordo check`: a secret that is not
   declared, an op in `uses` that does not exist, a limit over the
   deployment's ceiling.
-- `trigger` and `webhook` are not in the language yet, so they are not here.
+- `webhook` is not in the language yet, so it is not here.
 
 `t.text(64)` prints `text(64)`, on a field or a parameter. The bound is a
 positive whole number. On an external field the parser drops the bound, so

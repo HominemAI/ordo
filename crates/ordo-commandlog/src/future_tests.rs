@@ -117,11 +117,11 @@ fn opaque_fixtures() -> Vec<(&'static str, Vec<u8>, DecodeError)> {
     ]
 }
 
-/// The form open pull request 235 adds: a function its trigger woke.
-const FUNCTION: &str = "function:nightlyDigest@1.2.0";
+/// An actor form no Ordo writes yet.
+const LATER: &str = "later:nightlyDigest@1.2.0";
 
-fn function_actor() -> Vec<u8> {
-    raw(FUNCTION, 0, &[1, 1], &[])
+fn later_actor() -> Vec<u8> {
+    raw(LATER, 0, &[1, 1], &[])
 }
 
 fn chain(bodies: Vec<Vec<u8>>) -> Vec<StoredRow> {
@@ -167,14 +167,14 @@ fn the_fixture_builder_writes_the_real_layout() {
 }
 
 #[test]
-fn a_function_actor_from_the_future_verifies_round_trips_and_refuses_undo() {
-    let body = function_actor();
+fn an_actor_from_the_future_verifies_round_trips_and_refuses_undo() {
+    let body = later_actor();
     let newer = verify(&around(body.clone())).expect("intact");
     assert_eq!(newer.len(), 1);
     assert_eq!(newer[0].0, 1);
 
     let group = decode_group(&body).expect("decodes, with its actor kept");
-    assert_eq!(group.actor.to_string(), FUNCTION);
+    assert_eq!(group.actor.to_string(), LATER);
     assert_eq!(encode_group(&group), body);
 
     let refused = invert_group(&group, &Actor::User("usr_y".into()), NOW);
@@ -228,7 +228,7 @@ fn a_changed_byte_in_a_future_group_is_tampering() {
     let bodies = opaque_fixtures()
         .into_iter()
         .map(|(_, b, _)| b)
-        .chain([function_actor()]);
+        .chain([later_actor()]);
     for body in bodies {
         for at in 0..body.len() {
             let mut rows = around(body.clone());
@@ -301,7 +301,7 @@ fn a_second_spelling_with_a_good_hash_is_not_canonical() {
 
 #[test]
 fn a_stored_actor_with_an_unknown_tag_is_kept_and_a_malformed_one_is_not() {
-    for s in [FUNCTION, "x-1:a:b"] {
+    for s in [LATER, "x-1:a:b"] {
         let Ok(Actor::Unknown(a)) = Actor::read(s) else {
             panic!("`{s}` must be kept");
         };

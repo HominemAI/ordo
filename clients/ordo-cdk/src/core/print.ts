@@ -50,6 +50,7 @@ import type {
   OpNode,
   ParamNode,
   RoutineNode,
+  RoutineTriggerNode,
   PipelineNode,
   ProjItemNode,
   ReassignTargetNode,
@@ -496,13 +497,15 @@ function printEmission(w: WriteStmtNode): string {
   return printWrite(w);
 }
 
+/** The `trigger` clause, a routine's or a function's. */
+function printTrigger(t: RoutineTriggerNode): string {
+  if (t.k === 'clock') return `trigger ${t.schedule}`;
+  return `trigger when ${t.pattern}${t.modifiers ? ` ${t.modifiers}` : ''}`;
+}
+
 function printRoutine(r: RoutineNode): string {
   const head = r.domain ? `routine ${r.name} in ${r.domain} {` : `routine ${r.name} {`;
-  const trigger =
-    r.trigger.k === 'clock'
-      ? `  trigger ${r.trigger.schedule}`
-      : `  trigger when ${r.trigger.pattern}` +
-        (r.trigger.modifiers ? ` ${r.trigger.modifiers}` : '');
+  const trigger = `  ${printTrigger(r.trigger)}`;
   const run = `  run${printParams(r.params)}${printFlags(r.flags)}:`;
   // `notify` sits between the trigger and `run`, the one place it parses.
   const top = r.notify
@@ -644,7 +647,8 @@ function printSecret(s: SecretNode): string {
  * this printer's.
  */
 function printFunction(f: FunctionNode): string {
-  const lines: string[] = [`call${printParams(f.params) || '()'} -> json`, `code ${strLit(f.code)}`];
+  const wake = f.trigger ? printTrigger(f.trigger) : `call${printParams(f.params) || '()'} -> json`;
+  const lines: string[] = [wake, `code ${strLit(f.code)}`];
   if (f.egress.length > 0) lines.push(`egress ${f.egress.map(printHost).join(', ')}`);
   if (f.secrets.length > 0) lines.push(`secrets ${f.secrets.join(', ')}`);
   if (f.uses.length > 0) lines.push(`uses ${f.uses.join(', ')}`);
@@ -656,6 +660,7 @@ function printFunction(f: FunctionNode): string {
   ].filter((x) => x !== null);
   if (limits.length > 0) lines.push(`limit ${limits.join(', ')}`);
   if (f.nopause) lines.push('nopause');
+  if (f.unguarded) lines.push('unguarded');
   const head = `function ${f.name}${f.domain === null ? '' : ` in ${f.domain}`} {`;
   return [head, ...lines.map((x) => `  ${x}`), '}'].join('\n');
 }

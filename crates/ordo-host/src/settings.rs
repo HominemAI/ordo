@@ -1820,10 +1820,28 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to ORDO_FN_WALL_CEILING_SECS"#,
     ),
     s(
+        "ORDO_FN_TRIGGER_WALL_SECS",
+        "Storage and blobs",
+        r#"900"#,
+        r#"1 to ORDO_FN_WALL_CEILING_SECS"#,
+    ),
+    s(
         "ORDO_FN_WALL_CEILING_SECS",
         "Storage and blobs",
         r#"900"#,
         r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_FN_PER_TENANT",
+        "Storage and blobs",
+        r#"`ORDO_FN_PER_REPLICA`"#,
+        r#"1 to 10000"#,
+    ),
+    s(
+        "ORDO_FN_PER_REPLICA",
+        "Storage and blobs",
+        r#"100"#,
+        r#"1 to 10000"#,
     ),
     s(
         "ORDO_IDENTITY_REFRESH_SECS",

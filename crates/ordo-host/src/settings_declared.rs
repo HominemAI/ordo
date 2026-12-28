@@ -327,6 +327,8 @@ pub static NUMBERS: &[Number] = &[
     ERASED_FINISH,
     ROUTINE_EACH_MAX_ROWS,
     FN_RUN_RETENTION,
+    ordo_fn::PER_TENANT,
+    ordo_fn::PER_REPLICA,
     TRIGGERS_ADOPT_GRACE,
     TRIGGERS_RUN_MAX,
     PG_QUEUE_POOL_SIZE,

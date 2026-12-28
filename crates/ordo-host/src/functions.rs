@@ -35,6 +35,12 @@
 //! `agent:function:<name>@<version> on behalf of user:<id>`: the existing
 //! delegation form, so a chain written now reads in any earlier Ordo.
 //!
+//! **Ops from a triggered function** (increment 5). No person is calling, so
+//! there is no delegation. [`WokenOps`] runs each op by a routine's rules,
+//! through the routine's own path ([`crate::woken::run_used_op`]): guards
+//! pass, and a change run reaches only the rows of the change unless the
+//! function is `unguarded`. Each write lands as `function:<name>@<version>`.
+//!
 //! **Files in** (increment 2). A `$file: blob` argument is a handle from
 //! the blob door. [`CallerBlobs`] reads it through the blob door's own
 //! port ([`BlobPort`]) as that same person: the row guard runs, and a file
@@ -57,59 +63,19 @@ use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_fault::{StoreFault, Words};
 use ordo_fn::{
     BlobError, FnBlob, FnBlobs, FnCall, FnError, FnFetch, FnHost, FnOpAnswer, FnOps, HostConfig,
-    Limits, NoBlobs, NoOps, OpError, Scrub, BLOB_BYTES_ENV,
+    Limits, NoBlobs, NoOps, OpError, Scrub, Wake, BLOB_BYTES_ENV,
 };
 use ordo_schema::Schema;
 use ordo_syntax::{FunctionDecl, ScalarTy};
 use serde_json::Value;
 
+use crate::settings_declared::TRIGGERS_BUSY_WAIT;
 use crate::spaces::Spaces;
 
-/// The code store, and one row per call (§10). Both in the control
-/// database. `IF NOT EXISTS`, as every table the host makes itself.
-pub const FUNCTIONS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$fncode\" ( \
-  \"hash\" text PRIMARY KEY, \
-  \"code\" text NOT NULL, \
-  \"size\" bigint NOT NULL, \
-  \"stored_at\" bigint NOT NULL \
-); \
-CREATE TABLE IF NOT EXISTS \"$fnruns\" ( \
-  \"seq\" bigserial PRIMARY KEY, \
-  \"function\" text NOT NULL, \
-  \"version\" text NOT NULL, \
-  \"space\" text NOT NULL, \
-  \"wake\" text NOT NULL, \
-  \"principal\" text NOT NULL, \
-  \"started_at\" bigint NOT NULL, \
-  \"wall_ms\" bigint NOT NULL, \
-  \"cpu_ms\" bigint NOT NULL, \
-  \"peak_memory\" bigint NOT NULL, \
-  \"fetches\" bigint NOT NULL, \
-  \"hosts\" text NOT NULL, \
-  \"bytes_out\" bigint NOT NULL, \
-  \"bytes_in\" bigint NOT NULL, \
-  \"outcome\" text NOT NULL, \
-  \"message\" text NOT NULL, \
-  \"logs\" text NOT NULL \
-); \
-CREATE INDEX IF NOT EXISTS \"$fnruns_space\" ON \"$fnruns\" (\"space\", \"seq\"); \
-CREATE INDEX IF NOT EXISTS \"$fnruns_started\" ON \"$fnruns\" (\"started_at\"); \
-ALTER TABLE \"$fnruns\" \
-  ADD COLUMN IF NOT EXISTS \"blocked\" text NOT NULL DEFAULT '[]', \
-  ADD COLUMN IF NOT EXISTS \"blocked_more\" bigint NOT NULL DEFAULT 0, \
-  ADD COLUMN IF NOT EXISTS \"run_key\" text, \
-  ADD COLUMN IF NOT EXISTS \"attempt\" integer";
+pub use crate::fn_runs::tables::{ensure_tables, FUNCTIONS_DDL};
 
 /// The largest code file `ordo apply` stores (§9).
 pub const MAX_CODE_BYTES: usize = 20 * 1024 * 1024;
-
-/// Make the function tables, or bring older ones up to date. Under the
-/// platform tables' guard ([`Pool::ensure_ddl`]): applies run at once, each
-/// in its own process, and on tables already made this takes no table lock.
-pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
-    pool.ensure_ddl(FUNCTIONS_DDL).await
-}
 
 /// Stores one code file by its hash. Idempotent: the same bytes under the
 /// same hash are already there. A database failure keeps its class and
@@ -514,8 +480,19 @@ pub struct FnSettings {
     pub cpu_ceiling_secs: u64,
     /// `ORDO_FN_WALL_SECS`: wall time a function gets without a `limit`.
     pub wall_secs: u64,
+    /// `ORDO_FN_TRIGGER_WALL_SECS`: the same, for a function a schedule or
+    /// a change wakes (`plan-backend-functions.md` §9).
+    pub trigger_wall_secs: u64,
     /// `ORDO_FN_WALL_CEILING_SECS`.
     pub wall_ceiling_secs: u64,
+    /// `ORDO_FN_PER_TENANT`: the most calls at once for 1 tenant on this
+    /// replica. `None` when unset: as many as the replica may run.
+    pub per_tenant: Option<usize>,
+    /// `ORDO_FN_PER_REPLICA`: calls at once on this replica.
+    pub per_replica: usize,
+    /// `ORDO_TRIGGERS_BUSY_WAIT_SECS`: how long a run its trigger woke waits
+    /// for a slot here before it is put back.
+    pub slot_wait: Duration,
 }
 
 /// A function's memory, CPU and wall time, by default and at most (owner,
@@ -527,6 +504,7 @@ pub const MEMORY_CEILING_ENV: &str = "ORDO_FN_MEMORY_CEILING_BYTES";
 pub const CPU_ENV: &str = "ORDO_FN_CPU_SECS";
 pub const CPU_CEILING_ENV: &str = "ORDO_FN_CPU_CEILING_SECS";
 pub const WALL_ENV: &str = "ORDO_FN_WALL_SECS";
+pub const TRIGGER_WALL_ENV: &str = "ORDO_FN_TRIGGER_WALL_SECS";
 pub const WALL_CEILING_ENV: &str = "ORDO_FN_WALL_CEILING_SECS";
 
 /// Outbound calls one function call may make (owner, 2026-12-24: a number
@@ -559,10 +537,18 @@ impl Default for FnSettings {
             cpu_secs: Limits::default().cpu.as_secs(),
             cpu_ceiling_secs: ordo_schema::function::MAX_CPU_MS / 1000,
             wall_secs: Limits::default().wall.as_secs(),
+            trigger_wall_secs: DEFAULT_TRIGGER_WALL_SECS,
             wall_ceiling_secs: ordo_schema::function::MAX_WALL_MS / 1000,
+            per_tenant: None,
+            per_replica: ordo_fn::PER_REPLICA.default() as usize,
+            slot_wait: TRIGGERS_BUSY_WAIT.duration(TRIGGERS_BUSY_WAIT.default()),
         }
     }
 }
+
+/// The default of [`TRIGGER_WALL_ENV`]: 15 minutes. No one waits on the
+/// answer.
+pub const DEFAULT_TRIGGER_WALL_SECS: u64 = 900;
 
 /// The largest `ORDO_FN_FETCH_BODY_BYTES`: the body is held in memory whole.
 pub const MAX_FETCH_BODY_BYTES: u64 = 256 * 1024 * 1024;
@@ -685,12 +671,26 @@ impl FnSettings {
             1,
             wall_ceiling_secs,
         )?;
+        let trigger_wall_secs = whole(
+            TRIGGER_WALL_ENV,
+            d.trigger_wall_secs.min(wall_ceiling_secs),
+            1,
+            wall_ceiling_secs,
+        )?;
+        let per_tenant = ordo_fn::PER_TENANT.given(get(ordo_fn::PER_TENANT.name).as_deref())?;
+        let per_replica =
+            ordo_fn::PER_REPLICA.from_raw(get(ordo_fn::PER_REPLICA.name).as_deref())?;
+        let slot_wait = TRIGGERS_BUSY_WAIT.from_raw(get(TRIGGERS_BUSY_WAIT.name).as_deref())?;
         Ok(FnSettings {
+            slot_wait: TRIGGERS_BUSY_WAIT.duration(slot_wait),
+            per_tenant: per_tenant.map(|n| n as usize),
+            per_replica: per_replica as usize,
             memory_bytes,
             memory_ceiling_bytes,
             cpu_secs,
             cpu_ceiling_secs,
             wall_secs,
+            trigger_wall_secs,
             wall_ceiling_secs,
             body_bytes: body as usize,
             blob_bytes: blob,
@@ -699,6 +699,18 @@ impl FnSettings {
             fetches,
             fetches_ceiling,
         })
+    }
+
+    /// What the boot says when `ORDO_FN_PER_TENANT` has no effect: it is over
+    /// the replica's limit, which is met first.
+    pub fn slots_note(&self) -> Option<String> {
+        let (tenant, replica) = (ordo_fn::PER_TENANT.name, ordo_fn::PER_REPLICA.name);
+        let cap = self.per_tenant.filter(|n| *n > self.per_replica)?;
+        Some(format!(
+            "{tenant} is {cap} and {replica} is {}: a tenant is held to {}. Raise {replica} to \
+             give 1 tenant more",
+            self.per_replica, self.per_replica
+        ))
     }
 
     /// A function's limits with this deployment's settings applied: the
@@ -730,12 +742,17 @@ impl FnSettings {
     }
 
     /// One function's limits: its own `limit` where it has one, else this
-    /// deployment's defaults, then [`FnSettings::apply`].
+    /// deployment's defaults, then [`FnSettings::apply`]. The wall time
+    /// default follows what wakes it.
     pub fn limits_of(&self, entry: &FnEntry) -> Limits {
+        let wall = match &entry.decl.trigger {
+            Some(_) => self.trigger_wall_secs,
+            None => self.wall_secs,
+        };
         let mut l = Limits {
             memory_bytes: self.memory_bytes as usize,
             cpu: Duration::from_secs(self.cpu_secs),
-            wall: Duration::from_secs(self.wall_secs),
+            wall: Duration::from_secs(wall),
             ..Limits::default()
         };
         if let Some(ms) = entry.decl.limits.wall_ms {
@@ -748,6 +765,23 @@ impl FnSettings {
             l.memory_bytes = b as usize;
         }
         self.apply(l)
+    }
+
+    /// What gives a triggered function that ran out of wall time more of it,
+    /// for its dead letter: the function's own `limit wall`, or the setting
+    /// its default came from, and the ceiling over both.
+    fn wall_fix(&self, entry: &FnEntry) -> String {
+        let own = match entry.decl.limits.wall_ms {
+            Some(_) => "Raise its `limit wall`".to_string(),
+            None => format!(
+                "Give it a `limit wall`, or raise {TRIGGER_WALL_ENV} ({})",
+                self.trigger_wall_secs
+            ),
+        };
+        format!(
+            ". {own}. Neither goes over {WALL_CEILING_ENV} ({})",
+            self.wall_ceiling_secs
+        )
     }
 
     /// The egress kernel's limits for functions, with this request cap.
@@ -800,6 +834,35 @@ mod settings_tests {
         assert!(why.contains("number of bytes"), "{why}");
         let (var, _) = read(&[("ORDO_FN_BLOB_BYTES", "99999999999")]).unwrap_err();
         assert_eq!(var, "ORDO_FN_BLOB_BYTES");
+    }
+
+    /// The calls at once are settings: 100 a replica unset, and a tenant may
+    /// use all of them (owner, 2026-12-27).
+    #[test]
+    fn the_calls_at_once_are_settings_with_a_floor_and_a_cap() {
+        let d = read(&[]).unwrap();
+        assert_eq!((d.per_tenant, d.per_replica), (None, 100));
+        assert_eq!(d.slots_note(), None);
+        let s = read(&[
+            ("ORDO_FN_PER_TENANT", "25"),
+            ("ORDO_FN_PER_REPLICA", "10000"),
+        ])
+        .unwrap();
+        assert_eq!((s.per_tenant, s.per_replica), (Some(25), 10_000));
+        assert_eq!(s.slots_note(), None);
+        let over = read(&[("ORDO_FN_PER_TENANT", "200")]).unwrap();
+        let note = over.slots_note().expect("it has no effect, and says so");
+        assert!(
+            note.contains("ORDO_FN_PER_TENANT is 200") && note.contains("held to 100"),
+            "{note}"
+        );
+        for name in ["ORDO_FN_PER_TENANT", "ORDO_FN_PER_REPLICA"] {
+            for bad in ["0", "10001", "many"] {
+                let (var, why) = read(&[(name, bad)]).unwrap_err();
+                assert_eq!(var, name);
+                assert!(why.contains("from 1 to 10000"), "{why}");
+            }
+        }
     }
 
     /// Owner, 2026-12-24: the outbound-call count and its ceiling are
@@ -886,6 +949,66 @@ mod settings_tests {
         let (got, why) = read(&[(WALL_ENV, "100"), (WALL_CEILING_ENV, "90")]).unwrap_err();
         assert_eq!(got, WALL_ENV);
         assert!(why.contains("from 1 to 90"), "{why}");
+    }
+
+    /// A function a schedule or a change wakes gets 15 minutes by default
+    /// (plan §9), under its own setting; its `limit wall` still wins, and
+    /// the ceiling holds both.
+    #[test]
+    fn a_triggered_function_has_its_own_wall_time_default() {
+        use super::{FnEntry, TRIGGER_WALL_ENV, WALL_CEILING_ENV, WALL_ENV};
+        let entry = |clauses: &str| {
+            let src = format!("function f {{\n  {clauses}\n  code \"fn/f.js\"\n}}\n");
+            let decl = ordo_syntax::parse_program(&src)
+                .unwrap()
+                .functions
+                .remove(0);
+            FnEntry {
+                spec: super::door_spec(&decl, "v1", "h"),
+                decl,
+                version: "v1".into(),
+                code_hash: "h".into(),
+                code: std::sync::Arc::from(&b"x"[..]),
+            }
+        };
+        let page = entry("call() -> json");
+        let every = entry("trigger every 5m");
+        let when = entry("trigger when shop.orders.created");
+        let limited = entry("trigger every 5m\n  limit wall 30s");
+        let wall =
+            |s: &FnSettings, e: &FnEntry| s.limits_of(e).within(&s.ceilings()).wall.as_secs();
+
+        let d = read(&[]).unwrap();
+        assert_eq!((wall(&d, &page), d.trigger_wall_secs), (60, 900));
+        assert_eq!((wall(&d, &every), wall(&d, &when)), (900, 900));
+        assert_eq!(wall(&d, &limited), 30, "its own `limit wall` wins");
+        // Each setting moves its own kind of start.
+        let s = read(&[(TRIGGER_WALL_ENV, "120"), (WALL_ENV, "20")]).unwrap();
+        assert_eq!((wall(&s, &page), wall(&s, &every)), (20, 120));
+        assert_eq!(wall(&s, &limited), 30);
+        // A lower ceiling holds the default under it; a raised one is the cap.
+        let low = read(&[(WALL_CEILING_ENV, "300")]).unwrap();
+        assert_eq!(wall(&low, &every), 300);
+        let high = read(&[(TRIGGER_WALL_ENV, "3600"), (WALL_CEILING_ENV, "3600")]).unwrap();
+        assert_eq!(wall(&high, &every), 3600);
+        // Floor 1, cap the ceiling; a refusal names the setting and range.
+        assert_eq!(
+            read(&[(TRIGGER_WALL_ENV, "1")]).unwrap().trigger_wall_secs,
+            1
+        );
+        for v in ["0", "901", "soon"] {
+            let (var, why) = read(&[(TRIGGER_WALL_ENV, v)]).unwrap_err();
+            assert_eq!(var, TRIGGER_WALL_ENV, "{v}");
+            assert!(why.contains("from 1 to 900"), "{why}");
+        }
+        // A run out of time names what gives it more.
+        let fix = d.wall_fix(&every);
+        assert!(
+            fix.contains("ORDO_FN_TRIGGER_WALL_SECS (900)")
+                && fix.contains("ORDO_FN_WALL_CEILING_SECS (900)"),
+            "{fix}"
+        );
+        assert!(d.wall_fix(&limited).contains("Raise its `limit wall`"));
     }
 
     /// Owner, 2026-12-24: the deployment's ceiling is the bound. A `limit`
@@ -1076,24 +1199,88 @@ impl FnBlobs for CallerBlobs {
     }
 }
 
-/// The one-call delegation a function's `ctx.op` runs through: the person
-/// calling, bounded by the function's `uses`, alive until the call ends.
-/// See the module notes for every check, in order.
-pub struct CallerOps {
-    door: Option<CallerDoor>,
+/// What every op call from a function passes, whoever the run is for: the
+/// call it was made for is still running, `uses` lists the op, and the
+/// tenant is not paused.
+struct OpGate {
     uses: Vec<String>,
-    /// Who the chain names as acting: `function:<name>@<version>`, and
-    /// `via <agent>` when the caller was itself a delegated token.
-    acting: String,
     spaces: Arc<Spaces>,
     space: String,
     live: AtomicBool,
 }
 
+impl OpGate {
+    fn new(entry: &FnEntry, spaces: &Arc<Spaces>, space: &str) -> OpGate {
+        OpGate {
+            uses: entry.decl.uses.iter().map(|u| u.name.clone()).collect(),
+            spaces: spaces.clone(),
+            space: space.to_string(),
+            live: AtomicBool::new(true),
+        }
+    }
+
+    fn end(&self) {
+        self.live.store(false, Ordering::SeqCst);
+    }
+
+    fn admit(&self, op: &str) -> Result<(), OpError> {
+        if !self.live.load(Ordering::SeqCst) {
+            return Err(OpError::Ended);
+        }
+        if !self.uses.iter().any(|u| u == op) {
+            return Err(OpError::NotUsed { op: op.to_string() });
+        }
+        Ok(())
+    }
+
+    fn paused(&self, op: &str) -> Result<(), OpError> {
+        crate::pause::gate(&self.spaces, op, &self.space).map_err(|e| OpError::Refused {
+            op: op.to_string(),
+            code: e.code.as_str().to_string(),
+            message: e.message,
+            retry: false,
+        })
+    }
+}
+
+fn no_such_op(op: &str) -> OpError {
+    OpError::Refused {
+        op: op.to_string(),
+        code: ErrorCode::UnknownOp.as_str().to_string(),
+        message: "the serving program has no such op".into(),
+        retry: false,
+    }
+}
+
+/// An op's rows, with the names of its sealed fields: the function gets a
+/// handle for each.
+fn op_answer(spec: &OpSpec, rows: Vec<Value>) -> FnOpAnswer {
+    FnOpAnswer {
+        rows,
+        sealed: spec
+            .output_fields
+            .iter()
+            .filter(|f| f.sealed)
+            .map(|f| f.name.clone())
+            .collect(),
+    }
+}
+
+/// The one-call delegation a function's `ctx.op` runs through: the person
+/// calling, bounded by the function's `uses`, alive until the call ends.
+/// See the module notes for every check, in order.
+pub struct CallerOps {
+    door: Option<CallerDoor>,
+    gate: OpGate,
+    /// Who the chain names as acting: `function:<name>@<version>`, and
+    /// `via <agent>` when the caller was itself a delegated token.
+    acting: String,
+}
+
 impl CallerOps {
     /// End the delegation. Every later op call is [`OpError::Ended`].
     pub fn end(&self) {
-        self.live.store(false, Ordering::SeqCst);
+        self.gate.end();
     }
 
     /// Who the chain names as acting for the person.
@@ -1123,23 +1310,13 @@ impl FnOps for CallerOps {
         op: &str,
         args: serde_json::Map<String, Value>,
     ) -> Result<FnOpAnswer, OpError> {
-        if !self.live.load(Ordering::SeqCst) {
-            return Err(OpError::Ended);
-        }
-        if !self.uses.iter().any(|u| u == op) {
-            return Err(OpError::NotUsed { op: op.to_string() });
-        }
+        self.gate.admit(op)?;
         // A call with no token to bind cannot act for anyone.
         let Some(door) = &self.door else {
             return Err(OpError::Denied { op: op.to_string() });
         };
         let Some(spec) = door.spec(op) else {
-            return Err(OpError::Refused {
-                op: op.to_string(),
-                code: ErrorCode::UnknownOp.as_str().to_string(),
-                message: "the serving program has no such op".into(),
-                retry: false,
-            });
+            return Err(no_such_op(op));
         };
         // SH-20, as for every caller acting for a person: a delete is
         // closed unless the app developer named it.
@@ -1149,27 +1326,90 @@ impl FnOps for CallerOps {
                 setting: crate::delegable::ENV,
             });
         }
-        if let Err(e) = crate::pause::gate(&self.spaces, op, &self.space) {
-            return Err(OpError::Refused {
-                op: op.to_string(),
-                code: e.code.as_str().to_string(),
-                message: e.message,
-                retry: false,
-            });
-        }
+        self.gate.paused(op)?;
         let rows = door
             .run(&spec, &args, &self.acting)
             .await
             .map_err(|e| op_error(op, e))?;
-        Ok(FnOpAnswer {
-            rows,
-            sealed: spec
-                .output_fields
-                .iter()
-                .filter(|f| f.sealed)
-                .map(|f| f.name.clone())
-                .collect(),
-        })
+        Ok(op_answer(&spec, rows))
+    }
+}
+
+/// The ops of a run its trigger woke: no person, a routine's rules, alive
+/// until the run ends.
+///
+/// A delete is not closed to it as to a delegated caller: no person's
+/// authority is lent, and a routine deletes too. What it may do is its
+/// `uses`, and under a change the rows [`crate::woken::RowBound`] reaches.
+struct WokenOps {
+    gate: OpGate,
+    /// `nopause` on the function, as on a routine: its ops run in a paused
+    /// tenant too.
+    nopause: bool,
+    /// The version the function belongs to. Its ops are that version's.
+    version: String,
+    /// `<name>@<version>`: who the chain names.
+    actor: String,
+    bound_by: crate::woken::RowBound,
+    /// The run's own instant, in seconds.
+    at: u64,
+}
+
+#[async_trait::async_trait]
+impl FnOps for WokenOps {
+    async fn call(
+        &self,
+        op: &str,
+        args: serde_json::Map<String, Value>,
+    ) -> Result<FnOpAnswer, OpError> {
+        self.gate.admit(op)?;
+        if !self.nopause {
+            self.gate.paused(op)?;
+        }
+        let refused = |e: ExecError| OpError::Refused {
+            op: op.to_string(),
+            retry: matches!(e.code, ErrorCode::ServerBusy | ErrorCode::SpaceUnavailable),
+            code: e.code.as_str().to_string(),
+            message: e.message,
+        };
+        let bound = self
+            .gate
+            .spaces
+            .resolve(&self.gate.space)
+            .await
+            .map_err(|e| refused(crate::executor::space_refusal(e)))?;
+        // The tenant moved to another version while the function ran. The
+        // chain would name a version that did not write, so the run ends
+        // and its retry runs whole under the new one.
+        if bound.live.version != self.version {
+            return Err(refused(ExecError::new(
+                ErrorCode::SpaceUnavailable,
+                format!(
+                    "the tenant moved to version {} while this function of version {} ran",
+                    bound.live.version, self.version
+                ),
+            )));
+        }
+        let spec = bound.live.specs.get(op).ok_or_else(|| no_such_op(op))?;
+        let params = ordo_api::bind::bind_params(&spec, &args).map_err(|e| op_error(op, e))?;
+        let call = crate::FixtureExecutor::call_source(&spec, &params).map_err(refused)?;
+        let rows = crate::woken::run_used_op(
+            &self.gate.spaces,
+            &bound,
+            op,
+            call,
+            ordo_commandlog::Actor::Function(self.actor.clone()),
+            self.bound_by.clone(),
+            self.at,
+        )
+        .await
+        .map_err(|e| {
+            op_error(
+                op,
+                ordo_api::ApiError::from_exec(&spec, crate::executor::exec_failure(e)),
+            )
+        })?;
+        Ok(op_answer(&spec, rows))
     }
 }
 
@@ -1229,6 +1469,13 @@ impl HostFunctions {
         }
     }
 
+    /// The function engine, made now if this is its first use.
+    pub async fn host(&self) -> Result<&FnHost, FnError> {
+        self.host
+            .get_or_try_init(|| FnHost::new(self.config.clone()))
+            .await
+    }
+
     /// Reads `blob` arguments through `port`, the blob door's own. Without
     /// it a function's `ctx.blob` answers `blob_no_store`.
     pub fn with_blobs(mut self, port: Option<Arc<dyn BlobPort>>) -> HostFunctions {
@@ -1251,11 +1498,11 @@ impl HostFunctions {
         &self,
         entry: &FnEntry,
         space: &str,
-        principal: &str,
+        by: RunBy<'_>,
         started_at: u64,
         run: &ordo_fn::FnRun,
     ) {
-        if let Err(e) = record_run(&self.control, entry, space, principal, started_at, run).await {
+        if let Err(e) = record_run(&self.control, entry, space, by, started_at, run).await {
             eprintln!(
                 "ordo: $fnruns write failed for {}: {e}",
                 entry.decl.name.name
@@ -1473,22 +1720,164 @@ impl HostFunctions {
         }
         Some(Arc::new(CallerOps {
             door: call.door.clone(),
-            uses: entry.decl.uses.iter().map(|u| u.name.clone()).collect(),
+            gate: OpGate::new(&entry, &self.spaces, &call.space),
             acting,
-            spaces: self.spaces.clone(),
-            space: call.space.clone(),
-            live: AtomicBool::new(true),
         }))
     }
 }
 
+impl HostFunctions {
+    /// **One run its trigger woke** (increment 5), in `space`, under the
+    /// function `name` of the version that serves the tenant. The trigger
+    /// engine has already gated it ([`crate::routines::RoutineRunner`]):
+    /// the tenant exists, its version declares the function, and a pause
+    /// skipped it unless the function is `nopause`.
+    ///
+    /// It runs as `function:<name>@<version>`, with no person: no file is
+    /// read, and an op in its `uses` runs by a routine's rules
+    /// ([`WokenOps`]). `ctx.runId` is the run's key, the same on
+    /// every attempt. The input is the trigger: what woke it, the changed
+    /// row ids and events for a change, the attempt and the time. A
+    /// failure is answered, so the engine retries it and dead-letters it
+    /// at its last attempt; the run is a `$fnruns` row on every attempt,
+    /// with its blocked outbound calls, as a call's is.
+    ///
+    /// While this replica runs all the calls it may, the run waits for a slot
+    /// ([`FnSettings::slot_wait`]), and a freed one goes to the waiting tenant
+    /// that holds the fewest ([`ordo_fn::slots`]). `start` is told just before
+    /// the code runs. A run this node cannot take yet, or still has no room
+    /// for (`FnError::Busy`), executed nothing: it answers its store class, so
+    /// the engine puts it back and counts no attempt.
+    pub async fn run_triggered(
+        &self,
+        space: &str,
+        name: &str,
+        run: &ordo_exec::triggers::Run,
+        at: u64,
+        start: Option<&crate::worker::Start>,
+    ) -> Result<(), ordo_fault::Fail> {
+        let not_yet = |why: String| ordo_fault::Fail::from(StoreFault::unavailable(why));
+        let table = self.table_for(Some(space)).map_err(|_| {
+            not_yet(format!(
+                "tenant {space} is not served on this node right now"
+            ))
+        })?;
+        let entry = table
+            .by_name
+            .get(name)
+            .filter(|e| e.decl.trigger.is_some())
+            .cloned()
+            .ok_or_else(|| {
+                // The tenant's version declares it, so its code is still to
+                // be read here.
+                not_yet(format!(
+                    "function `{name}` is not loaded yet for tenant {space} on this node"
+                ))
+            })?;
+        let Some((trigger, _)) = &entry.decl.trigger else {
+            return Err(format!("function `{name}` has no trigger").into());
+        };
+        let wake = match trigger {
+            ordo_syntax::RoutineTrigger::Clock(_) => Wake::Schedule,
+            ordo_syntax::RoutineTrigger::Change { .. } => Wake::Change,
+        };
+        let ops = Arc::new(WokenOps {
+            gate: OpGate::new(&entry, &self.spaces, space),
+            nopause: entry.decl.nopause,
+            version: entry.version.clone(),
+            actor: format!("{name}@{}", entry.version),
+            bound_by: crate::woken::RowBound::of(trigger, entry.decl.unguarded, &run.ids),
+            at,
+        });
+        let input = serde_json::json!({
+            "trigger": trigger.render(),
+            "runKey": run.run_key,
+            "attempt": run.attempts,
+            "ids": run.ids,
+            "events": run.events,
+            "at": at,
+        });
+        let host = self.host().await.map_err(|e| e.to_string())?;
+        let failed = |e: &FnError, fix: String| {
+            format!(
+                "function {name}@{} in {space}: {}: {e}{fix}",
+                entry.version,
+                e.code()
+            )
+        };
+        // No longer than a claim counts as waiting to begin
+        // (`trigger_runs`), so the runs that wait here are bounded.
+        let slot_wait = self
+            .settings
+            .slot_wait
+            .min(self.control.config().acquire_timeout);
+        // No room for it: it did not run, so it leaves no `$fnruns` row.
+        let slot = host.slot_within(space, slot_wait).await.map_err(|e| {
+            StoreFault::of_class(ordo_fault::FaultClass::Busy, failed(&e, String::new()))
+        })?;
+        let secrets: Vec<String> = entry.decl.secrets.iter().map(|s| s.name.clone()).collect();
+        let scrub = self.scrub.for_call(space, &secrets).await;
+        if let Some(start) = start {
+            start.begin().await?;
+        }
+        let started_at = now_secs();
+        let out = host
+            .call_in(
+                slot,
+                FnCall {
+                    space: space.to_string(),
+                    function: entry.decl.name.name.clone(),
+                    version: entry.version.clone(),
+                    run_id: run.run_key.clone(),
+                    wake,
+                    code: entry.code.clone(),
+                    input,
+                    egress: entry.decl.egress.iter().map(|h| h.name.clone()).collect(),
+                    secrets,
+                    limits: self.settings.limits_of(&entry),
+                    fetch: self.fetch.clone(),
+                    scrub,
+                    blobs: Arc::new(NoBlobs),
+                    blob_args: Vec::new(),
+                    uses: ops.gate.uses.clone(),
+                    ops: ops.clone(),
+                    held: Vec::new(),
+                    sealed_fields: Vec::new(),
+                },
+            )
+            .await;
+        // Its ops last this one run.
+        ops.gate.end();
+        let by = RunBy::Trigger {
+            run_key: &run.run_key,
+            attempt: run.attempts,
+        };
+        self.keep_run(&entry, space, by, started_at, &out).await;
+        out.outcome.map(|_| ()).map_err(|e| {
+            let fix = match &e {
+                FnError::Timeout {
+                    limit: ordo_fn::Limit::Wall,
+                    ..
+                } => self.settings.wall_fix(&entry),
+                _ => String::new(),
+            };
+            failed(&e, fix).into()
+        })
+    }
+}
+
 impl FunctionRunner for HostFunctions {
+    // A triggered function has no door: its trigger wakes it, never a page.
     fn spec(&self, name: &str) -> Option<OpSpec> {
-        self.entry_in(None, name).map(|e| e.spec)
+        self.entry_in(None, name)
+            .filter(|e| e.decl.trigger.is_none())
+            .map(|e| e.spec)
     }
 
     fn spec_in(&self, space: Option<&str>, name: &str) -> Option<OpSpec> {
-        self.entry_in(space, name).map(|e| e.spec)
+        self.entry_in(space, name)
+            .filter(|e| e.decl.trigger.is_none())
+            .map(|e| e.spec)
     }
 
     fn body_limit(&self) -> usize {
@@ -1508,12 +1897,17 @@ impl FunctionRunner for HostFunctions {
                     "this tenant is not served on this node right now; try again",
                 )
             })?;
-            let entry = table.by_name.get(&call.name).cloned().ok_or_else(|| {
-                ExecError::new(
-                    ErrorCode::AccessDenied,
-                    format!("no function `{}` in this tenant's program", call.name),
-                )
-            })?;
+            let entry = table
+                .by_name
+                .get(&call.name)
+                .filter(|e| e.decl.trigger.is_none())
+                .cloned()
+                .ok_or_else(|| {
+                    ExecError::new(
+                        ErrorCode::AccessDenied,
+                        format!("no function `{}` in this tenant's program", call.name),
+                    )
+                })?;
             // §9: a paused tenant refuses with its pause answer, unless the
             // function says `nopause`. Below the door, as for an op.
             if !entry.decl.nopause {
@@ -1521,11 +1915,7 @@ impl FunctionRunner for HostFunctions {
             }
             let run_id = call.idempotency_key.clone().unwrap_or_else(fresh_run_id);
             let started_at = now_secs();
-            let host = self
-                .host
-                .get_or_try_init(|| FnHost::new(self.config.clone()))
-                .await
-                .map_err(exec_error)?;
+            let host = self.host().await.map_err(exec_error)?;
             let secrets: Vec<String> = entry.decl.secrets.iter().map(|s| s.name.clone()).collect();
             let scrub = self.scrub.for_call(&call.space, &secrets).await;
             // The handles in the call's `blob` arguments: the only files
@@ -1566,6 +1956,7 @@ impl FunctionRunner for HostFunctions {
                     function: entry.decl.name.name.clone(),
                     version: entry.version.clone(),
                     run_id,
+                    wake: Wake::Call,
                     code: entry.code.clone(),
                     input: Value::Object(call.args.clone()),
                     egress: entry.decl.egress.iter().map(|h| h.name.clone()).collect(),
@@ -1592,8 +1983,14 @@ impl FunctionRunner for HostFunctions {
             // The run record is operational: a failure to write it is
             // reported in the log and never turns a finished call into a
             // failed one.
-            self.keep_run(&entry, &call.space, &principal, started_at, &run)
-                .await;
+            self.keep_run(
+                &entry,
+                &call.space,
+                RunBy::OnBehalfOf(&principal),
+                started_at,
+                &run,
+            )
+            .await;
             run.outcome.map_err(exec_error)
         })
     }
@@ -1656,8 +2053,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
             ))
         })?;
         let host = self
-            .host
-            .get_or_try_init(|| FnHost::new(self.config.clone()))
+            .host()
             .await
             .map_err(|e| FunctionFailure::Unavailable(e.to_string()))?;
         let scrub = self.scrub.for_call(&chunk.space, &chunk.secrets).await;
@@ -1668,6 +2064,7 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 function: entry.decl.name.name.clone(),
                 version: entry.version.clone(),
                 run_id: fresh_run_id(),
+                wake: Wake::Call,
                 code: entry.code.clone(),
                 input: chunk.input,
                 egress: chunk.hosts,
@@ -1683,8 +2080,14 @@ impl crate::backfill::BackfillFunctions for HostFunctions {
                 sealed_fields: chunk.sealed_fields,
             })
             .await;
-        self.keep_run(&entry, &chunk.space, "system:backfill", started_at, &run)
-            .await;
+        self.keep_run(
+            &entry,
+            &chunk.space,
+            RunBy::OnBehalfOf("system:backfill"),
+            started_at,
+            &run,
+        )
+        .await;
         run.outcome.map_err(backfill_failure)
     }
 }
@@ -1771,15 +2174,35 @@ pub fn exec_error(e: FnError) -> ExecError {
     ExecError::new(code, e.to_string()).with_words(words)
 }
 
+/// Who a run was for, as `$fnruns` records it in `wake` and `principal`.
+#[derive(Debug, Clone, Copy)]
+pub enum RunBy<'a> {
+    /// A call: from the page, or a backfill. Recorded as `wake` `call`,
+    /// `function:<name>@<version> on behalf of <principal>`.
+    OnBehalfOf(&'a str),
+    /// A run its `trigger` woke (increment 5). Recorded as `wake`
+    /// `trigger`, `function:<name>@<version>`: no person started it. The
+    /// run's key and attempt are kept beside it.
+    Trigger { run_key: &'a str, attempt: i32 },
+}
+
 /// One `$fnruns` row. Never the input, the answer or a body.
 pub async fn record_run(
     pool: &Pool,
     entry: &FnEntry,
     space: &str,
-    principal: &str,
+    by: RunBy<'_>,
     started_at: u64,
     run: &ordo_fn::FnRun,
 ) -> Result<(), PoolError> {
+    let acting = format!("function:{}@{}", entry.decl.name.name, entry.version);
+    let null = || "NULL".to_string();
+    let (wake, principal, run_key, attempt) = match by {
+        RunBy::OnBehalfOf(p) => ("call", format!("{acting} on behalf of {p}"), null(), null()),
+        RunBy::Trigger { run_key, attempt } => {
+            ("trigger", acting, sql_lit(run_key), attempt.to_string())
+        }
+    };
     let r = &run.report;
     let message = match &run.outcome {
         Ok(_) => String::new(),
@@ -1812,15 +2235,14 @@ pub async fn record_run(
         "INSERT INTO \"$fnruns\" (\"function\", \"version\", \"space\", \"wake\", \"principal\", \
            \"started_at\", \"wall_ms\", \"cpu_ms\", \"peak_memory\", \"fetches\", \"hosts\", \
            \"bytes_out\", \"bytes_in\", \"outcome\", \"message\", \"logs\", \"blocked\", \
-           \"blocked_more\") \
-         VALUES ({}, {}, {}, 'call', {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+           \"blocked_more\", \"run_key\", \"attempt\") \
+         VALUES ({}, {}, {}, {}, {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
+           {run_key}, {attempt})",
         sql_lit(&entry.decl.name.name),
         sql_lit(&entry.version),
         sql_lit(space),
-        sql_lit(&format!(
-            "function:{}@{} on behalf of {principal}",
-            entry.decl.name.name, entry.version
-        )),
+        sql_lit(wake),
+        sql_lit(&principal),
         r.wall.as_millis(),
         r.cpu_ms,
         r.peak_memory,

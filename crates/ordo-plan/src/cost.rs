@@ -599,7 +599,67 @@ pub fn check_registration(schema: &Schema, registry: &Registry) -> Result<(), Se
     // bound what a statement is allowed to mean. Same gate, because a
     // write op that cannot be insert-complete must not deploy either.
     crate::writes::check_writes(schema, registry)?;
-    check_routines(schema, registry)
+    check_routines(schema, registry)?;
+    check_functions(schema, registry)
+}
+
+/// **The ops a triggered function calls**, held to a routine's rules
+/// (`plan-backend-functions.md` §7): no person runs them. Each is checked
+/// as a routine's body is ([`ordo_schema::routine::check_used_op`]), and a
+/// read is bound as it will run, so one that still needs `$caller`, through
+/// the guards of an op it composes, is refused here and not on every run.
+pub fn check_functions(schema: &Schema, registry: &Registry) -> Result<(), SemaError> {
+    for f in schema.functions.iter().filter(|f| f.trigger.is_some()) {
+        for u in &f.uses {
+            // A name that is no op is the schema's refusal.
+            let Some(op) = registry.get(&u.name) else {
+                continue;
+            };
+            let what = format!("function `{}`, op `{}`,", f.name.name, u.name);
+            ordo_schema::routine::check_used_op(
+                schema,
+                op,
+                what.clone(),
+                format!("function:{}", f.name.name),
+                ordo_schema::function::bounded(f),
+            )
+            .map_err(|e| SemaError {
+                code: e.code,
+                message: e.message,
+                // The line to change is the function's.
+                span: u.span,
+            })?;
+            if op.read_pipeline().is_none() {
+                continue;
+            }
+            let q = ordo_sema::bind_woken_op(
+                schema,
+                registry,
+                op,
+                None,
+                ordo_sema::Provenance::Clock,
+                ordo_sema::Clock::CORPUS,
+            )?;
+            let plan = crate::plan(&q, &crate::Space::Slot).map_err(|e| SemaError {
+                code: e.code,
+                message: e.message,
+                span: u.span,
+            })?;
+            if plan.params.iter().any(|p| p == "caller") {
+                return Err(SemaError {
+                    code: "invalid_function",
+                    message: format!(
+                        "{what} calls an op whose guards need `$caller`, and a triggered \
+                         function has no caller: it runs as `function:{}`. Use an op that \
+                         reads the entities itself",
+                        f.name.name
+                    ),
+                    span: u.span,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A routine's body is a write group, and it passes the gate a write op

@@ -36,6 +36,7 @@ pub mod each;
 pub mod edition;
 pub mod interface;
 pub mod public;
+pub mod rewake;
 pub mod whole;
 pub mod writes;
 use ordo_schema::SchemaError;

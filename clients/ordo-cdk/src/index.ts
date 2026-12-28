@@ -22,7 +22,13 @@ export type { GuardRhs } from './core/guard.js';
 export { MEMBER, rel, release } from './core/release.js';
 export { auth } from './core/auth.js';
 export { fn, secret } from './core/function.js';
-export type { FunctionLimits, FunctionOptions } from './core/function.js';
+export type {
+  CalledFunctionOptions,
+  FunctionClauses,
+  FunctionLimits,
+  FunctionOptions,
+  TriggeredFunctionOptions,
+} from './core/function.js';
 export type {
   AuthDuration,
   AuthPreset,

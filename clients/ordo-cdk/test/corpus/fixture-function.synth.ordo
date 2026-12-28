@@ -41,3 +41,32 @@ function ping {
   code "fn/ping.js"
   limit memory 1 gb
 }
+
+function nightlyDigest in notes {
+  trigger every day 07:00Z
+  code "fn/digest.js"
+  egress api.anthropic.com
+  secrets llmKey
+  uses oneNote
+}
+
+function sweep {
+  trigger every 15m
+  code "fn/sweep.js"
+  limit wall 5m
+  nopause
+}
+
+function onNote in notes {
+  trigger when notes.notes.created
+  code "fn/on-note.js"
+  uses retitleNote
+}
+
+function onNoteWide in notes {
+  trigger when notes.notes.written debounce 90s coalesce
+  code "fn/on-note-wide.js"
+  uses retitleNote
+  nopause
+  unguarded
+}

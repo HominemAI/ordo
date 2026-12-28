@@ -142,7 +142,7 @@ impl Limits {
 pub const PER_TENANT: Number = Number::optional(
     "ORDO_FN_PER_TENANT",
     Unit::Count,
-    "the replica's own limit, ORDO_FN_PER_REPLICA",
+    "the default, as many as ORDO_FN_PER_REPLICA",
 )
 .at_least(1)
 .at_most(10_000);

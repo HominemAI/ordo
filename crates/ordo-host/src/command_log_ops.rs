@@ -519,7 +519,7 @@ impl CommandLogOps {
             // A function's run writes 1 entry for each op it called, each
             // under a correlation of its own, so its record is `$fnruns`.
             RunStanding::NotFound { log_from } => {
-                match crate::fn_runs::of_run_key(&self.control, &tenant.0, run)
+                match crate::fn_runs::tables::of_run_key(&self.control, &tenant.0, run)
                     .await
                     .map_err(crate::op_store_unavailable)?
                 {

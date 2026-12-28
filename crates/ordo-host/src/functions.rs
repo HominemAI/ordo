@@ -71,51 +71,10 @@ use serde_json::Value;
 
 use crate::spaces::Spaces;
 
-/// The code store, and one row per call (§10). Both in the control
-/// database. `IF NOT EXISTS`, as every table the host makes itself.
-pub const FUNCTIONS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$fncode\" ( \
-  \"hash\" text PRIMARY KEY, \
-  \"code\" text NOT NULL, \
-  \"size\" bigint NOT NULL, \
-  \"stored_at\" bigint NOT NULL \
-); \
-CREATE TABLE IF NOT EXISTS \"$fnruns\" ( \
-  \"seq\" bigserial PRIMARY KEY, \
-  \"function\" text NOT NULL, \
-  \"version\" text NOT NULL, \
-  \"space\" text NOT NULL, \
-  \"wake\" text NOT NULL, \
-  \"principal\" text NOT NULL, \
-  \"started_at\" bigint NOT NULL, \
-  \"wall_ms\" bigint NOT NULL, \
-  \"cpu_ms\" bigint NOT NULL, \
-  \"peak_memory\" bigint NOT NULL, \
-  \"fetches\" bigint NOT NULL, \
-  \"hosts\" text NOT NULL, \
-  \"bytes_out\" bigint NOT NULL, \
-  \"bytes_in\" bigint NOT NULL, \
-  \"outcome\" text NOT NULL, \
-  \"message\" text NOT NULL, \
-  \"logs\" text NOT NULL \
-); \
-CREATE INDEX IF NOT EXISTS \"$fnruns_space\" ON \"$fnruns\" (\"space\", \"seq\"); \
-CREATE INDEX IF NOT EXISTS \"$fnruns_started\" ON \"$fnruns\" (\"started_at\"); \
-ALTER TABLE \"$fnruns\" \
-  ADD COLUMN IF NOT EXISTS \"blocked\" text NOT NULL DEFAULT '[]', \
-  ADD COLUMN IF NOT EXISTS \"blocked_more\" bigint NOT NULL DEFAULT 0, \
-  ADD COLUMN IF NOT EXISTS \"run_key\" text, \
-  ADD COLUMN IF NOT EXISTS \"attempt\" integer";
+pub use crate::fn_runs::tables::{ensure_tables, FUNCTIONS_DDL};
 
 /// The largest code file `ordo apply` stores (§9).
 pub const MAX_CODE_BYTES: usize = 20 * 1024 * 1024;
-
-/// Make the function tables, or bring older ones up to date. Under the
-/// platform tables' guard ([`Pool::ensure_ddl`]): applies run at once, each
-/// in its own process, and on tables already made this takes no table lock.
-pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
-    pool.ensure_ddl(FUNCTIONS_DDL).await
-}
 
 /// Stores one code file by its hash. Idempotent: the same bytes under the
 /// same hash are already there. A database failure keeps its class and

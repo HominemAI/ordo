@@ -24,12 +24,13 @@ use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
 };
-use ordo_exec::{sql_lit, Pool, PoolError};
+use ordo_exec::{sql_lit, Pool};
 use serde_json::{json, Value};
 
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
 pub(crate) mod op_names;
+pub(crate) mod tables;
 pub use op_names::{RUN, RUNS};
 
 /// Runs one page answers when `limit` is not given.
@@ -226,37 +227,6 @@ fn word<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-/// The last attempt of the run a `trigger` woke in `tenant` under
-/// `run_key`: its `$fnruns` number, function, version and outcome. `None`
-/// when no function ran under that key, or its row was swept.
-pub async fn of_run_key(
-    control: &Pool,
-    tenant: &str,
-    run_key: &str,
-) -> Result<Option<Value>, PoolError> {
-    if !control.table_exists("$fnruns").await? {
-        return Ok(None);
-    }
-    crate::functions::ensure_tables(control).await?;
-    let rows = control
-        .rows(&format!(
-            "SELECT \"seq\", \"function\", \"version\", \"outcome\" FROM \"$fnruns\" \
-             WHERE \"space\" = {} AND \"run_key\" = {} ORDER BY \"seq\" DESC LIMIT 1",
-            sql_lit(tenant),
-            sql_lit(run_key)
-        ))
-        .await?;
-    Ok(rows.first().map(|r| {
-        let cell = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
-        json!({
-            "seq": cell(0).parse::<u64>().unwrap_or(0),
-            "function": cell(1),
-            "version": cell(2),
-            "outcome": cell(3),
-        })
-    }))
 }
 
 /// What the two ops need.

@@ -16,7 +16,11 @@ class Feed {
   #controller!: ReadableStreamDefaultController<Uint8Array>;
   #done = false;
 
-  constructor(signal?: AbortSignal | null) {
+  constructor(
+    /** The op this feed answers, as the call named it. */
+    readonly op: string,
+    signal?: AbortSignal | null,
+  ) {
     const enc = new TextEncoder();
     this.stream = new ReadableStream<Uint8Array>({
       start: (c) => {
@@ -97,7 +101,7 @@ class LiveDoor {
       if (refusal.retryAfter !== undefined) headers['Retry-After'] = refusal.retryAfter;
       return new Response(JSON.stringify(refusal.json), { status: refusal.status, headers });
     }
-    const feed = new Feed(init?.signal);
+    const feed = new Feed(decodeURIComponent(new URL(String(input)).pathname.split('/').pop()!), init?.signal);
     this.feeds.push(feed);
     for (const w of this.#waiting.splice(0)) w();
     const headers: Record<string, string> = { 'Content-Type': 'text/event-stream' };
@@ -105,10 +109,24 @@ class LiveDoor {
     return new Response(feed.stream, { status: 200, headers });
   };
 
-  /** The nth feed, once the manager has opened it. */
+  /**
+   * The nth feed to reach the door, whichever op it is for. Ops declared or
+   * reconnected together arrive in any order: each names its stored hash
+   * with WebCrypto first, which finishes in no fixed order. Use {@link of}
+   * when it matters which op a frame goes to.
+   */
   async nth(n: number): Promise<Feed> {
     while (this.feeds.length <= n) await new Promise<void>((r) => this.#waiting.push(r));
     return this.feeds[n]!;
+  }
+
+  /** The nth feed opened for `op`, once the manager has opened it. */
+  async of(op: OpSpec, n = 0): Promise<Feed> {
+    for (;;) {
+      const feed = this.feeds.filter((f) => f.op === op.op)[n];
+      if (feed) return feed;
+      await new Promise<void>((r) => this.#waiting.push(r));
+    }
   }
 
   /** What `renewToken` answers, in turn; none set means the client cannot renew. */
@@ -990,8 +1008,8 @@ describe('a filtered live read keeps its membership', () => {
 
     // The new manager's feeds answer now, with the result after the edit.
     open();
-    (await newDoor.nth(0)).push(load([task(1, 'no tag'), task(2)], 4));
-    (await newDoor.nth(1)).push(load([], 4));
+    (await newDoor.of(tasks)).push(load([task(1, 'no tag'), task(2)], 4));
+    (await newDoor.of(tagged)).push(load([], 4));
     const settled = await t.until((s) => s.state?.complete === true && s.rows.length === 0);
     expect(settled.rows).toEqual([]);
     expect(await r.holdings(key)).toEqual([]);
@@ -1180,7 +1198,7 @@ describe('reconnect(): reopening every feed in place (plan-sdk-device.md 5)', ()
 
     // The tag comes off task 1 while the feeds are being reopened.
     const done = manager.reconnect();
-    const [allAgain, workAgain] = [await door.nth(2), await door.nth(3)];
+    const [allAgain, workAgain] = [await door.of(tasks, 1), await door.of(tagged, 1)];
     allAgain.push(load([task(1, 'no tag'), task(2)], 4));
     workAgain.push(load([], 4));
     await done;
@@ -1279,8 +1297,8 @@ describe('idle(): a sync nobody uses (plan-sdk-device.md 6)', () => {
     const manager = quiet(door, r);
     manager.sync(tasks);
     const key = manager.sync(mine);
-    (await door.nth(0)).push(load([task(1)], 5, true, 'h-all'));
-    const feed = await door.nth(1);
+    (await door.of(tasks)).push(load([task(1)], 5, true, 'h-all'));
+    const feed = await door.of(mine);
     feed.push(load([task(2)], 5, true, 'h-mine'));
     await when(manager, (v) => v.complete);
 
@@ -1360,8 +1378,8 @@ describe('idle(): a sync nobody uses (plan-sdk-device.md 6)', () => {
     const manager = quiet(door, await replica());
     manager.sync(tasks);
     const behind = manager.sync(mine);
-    (await door.nth(0)).push(load([task(1)], 9));
-    (await door.nth(1)).push(load([task(2)], 4));
+    (await door.of(tasks)).push(load([task(1)], 9));
+    (await door.of(mine)).push(load([task(2)], 4));
     await when(manager, (v) => v.complete);
     expect(manager.view.position).toBe(4);
     await manager.idle(behind);

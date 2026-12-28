@@ -2263,3 +2263,7 @@
 {"seq": 2266, "item": "backend-functions-started-by-a-schedule", "ask": 7, "at": "2026-12-28T06:09:28Z", "status": "open", "text": "Yes...", "source": "page", "read": true}
 {"seq": 2267, "item": "api-keys-a-key-under-a", "ask": 21, "at": "2026-12-27", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2268, "item": "backend-functions-started-by-a-schedule", "ask": 7, "at": "2026-12-27", "status": "decided", "text": "Yes...", "source": "record", "read": true}
+{"seq": 2269, "item": "ordo-login-does-not-work-without", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "the console setup should be able to create and generate a key", "source": "record", "read": true}
+{"seq": 2270, "item": "ordo-login-does-not-work-without", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "a deployment owner being able to interact with the deployment is important. you run against an ordo host the deployment doesnt exist before an apply.", "source": "record", "read": true}
+{"seq": 2271, "item": "ordo-login-does-not-work-without", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "a host is not started alone - it is spawned up by the console which can interact with the host", "source": "record", "read": true}
+{"seq": 2272, "item": "ordo-login-does-not-work-without", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "ok butapplies happen against the ordo host", "source": "record", "read": true}

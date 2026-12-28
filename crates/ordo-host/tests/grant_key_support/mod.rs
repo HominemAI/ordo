@@ -1,6 +1,6 @@
 //! The harness of the API key suites (`grant_keys.rs`, `peer_keys.rs`): a
 //! deployment serving 3 grants, its own space and one tenant, the key ops,
-//! and the door that proves a key.
+//! the tenant's grantee list, and the door that proves a key.
 
 #![allow(dead_code)]
 
@@ -36,6 +36,9 @@ pub const OWNER: &str = "dep_owner";
 /// A manager of the deployment's own space: not the owner.
 pub const MANAGER: &str = "dep_manager";
 pub const HOME: &str = "home";
+/// The conformance tenant's owner, and a manager there.
+pub const TENANT_OWNER: &str = "mem_o";
+pub const TENANT_MANAGER: &str = "mem_1";
 
 pub const GRANTS: &str = r#"
 entity journal {
@@ -82,7 +85,13 @@ pub struct Harness {
     pub clock: Arc<AtomicU64>,
     /// The settings `peer` reads: none to begin with.
     pub vars: Vars,
+    /// The version each space is pinned to, for a harness serving 2: none to
+    /// begin with, so the active version serves all.
+    pub pins: Pins,
 }
+
+/// A space's version, by its id.
+pub type Pins = Arc<Mutex<HashMap<String, String>>>;
 
 /// A door that proves keys, as each replica holds one.
 pub fn peer_door(pool: &ordo_exec::Pool, clock: &Arc<AtomicU64>, vars: &Vars) -> Arc<PeerDoor> {
@@ -112,9 +121,26 @@ pub async fn harness_asking(
     settings: KeySettings,
     asks: &[&str],
 ) -> Harness {
-    let f = Arc::new(
-        Fixture::from_source(&format!("{FIXTURE}\n{GRANTS}"), SEED).expect("the program compiles"),
-    );
+    harness_serving(db, policy, settings, asks, "", None).await
+}
+
+/// [`harness_asking`], with `more` added to the program, and `older` added
+/// to a version 0.9.0 served beside it for a space [`Harness::pins`] pins.
+pub async fn harness_serving(
+    db: &str,
+    policy: PresencePolicy,
+    settings: KeySettings,
+    asks: &[&str],
+    more: &str,
+    older: Option<&str>,
+) -> Harness {
+    let compiled = |more: &str| {
+        Arc::new(
+            Fixture::from_source(&format!("{FIXTURE}\n{GRANTS}\n{more}"), SEED)
+                .expect("the program compiles"),
+        )
+    };
+    let f = compiled(more);
     let pg = Pg::named(db);
     f.reset(&pg).expect("seeded");
     // The deployment's own space holds keys, as a provisioned one does.
@@ -176,11 +202,34 @@ pub async fn harness_asking(
             Some(who.into()),
         ]);
     }
-    let mut engine =
-        ordo_host::engine_from_members_with(&f, &rows, &policy, &PausePolicy::deployment_only())
-            .expect("engine");
+    let served = ordo_host::Served {
+        active: older.map(|_| "1.0.0".to_string()),
+        others: older
+            .map(|o| ("0.9.0".to_string(), compiled(o)))
+            .into_iter()
+            .collect(),
+    };
+    let mut engine = ordo_host::engine_from_directory_served(
+        &f,
+        &served,
+        &rows,
+        &Default::default(),
+        &policy,
+        &PausePolicy::deployment_only(),
+        &ordo_host::delegable::DelegablePolicy::closed(),
+        &ordo_host::access_template::AccessTemplate::none(),
+    )
+    .expect("engine");
     for op in asks {
         engine.require_step_up(op);
+    }
+    let pins = Pins::default();
+    if older.is_some() {
+        let pins = pins.clone();
+        engine.set_tenant_versions(Arc::new(move |s| {
+            let pinned = pins.lock().unwrap().get(&s.0).cloned();
+            Some(pinned.unwrap_or_else(|| "1.0.0".into()))
+        }));
     }
     let engine = Arc::new(engine);
     let access = Arc::new(SwappableAccess::new(ordo_host::IdentityAccess::sharing(
@@ -214,17 +263,25 @@ pub async fn harness_asking(
         .with_held(peer.grant_keys());
     keys.ensure_table().await.expect("$grantkeys");
     keys.ensure_table().await.expect("made once");
+    // The tenant's list of who it let in, as the runtime wires it.
+    let grantees = ordo_host::space_grantees::SpaceGrantees::new(pool.clone())
+        .with_stream(stream.clone())
+        .with_let_in(peer.let_in());
+    grantees.ensure_table().await.expect("$spacegrantees");
     // As a replica reads what it holds at boot.
     peer.reload_held().await;
+    let peer_ops = ordo_host::peer_ops::PeerOps::new(pool.clone(), HOME, Arc::new(|| NOW));
+    let _ = peer_ops.door.set(peer.clone());
     let ops_clock = clock.clone();
     let ops = Arc::new(
-        PlatformOps::new(engine, registry, Arc::new(|| NOW)).with_grant_keys(Arc::new(
-            GrantKeyOps {
+        PlatformOps::new(engine, registry, Arc::new(|| NOW))
+            .with_grant_keys(Arc::new(GrantKeyOps {
                 keys,
                 home: HOME.into(),
                 now: Arc::new(move || ops_clock.load(Ordering::SeqCst)),
-            },
-        )),
+            }))
+            .with_space_grantees(Arc::new(grantees))
+            .with_peer(peer_ops),
     );
     let state = ApiState {
         registry: deployment.handle(),
@@ -256,7 +313,21 @@ pub async fn harness_asking(
         peer,
         clock,
         vars,
+        pins,
     }
+}
+
+/// The tenant's owner lets the key named `name` in, or turns it off, as a
+/// signed-in person with no reauth.
+pub async fn lets_in(h: &Harness, name: &str, on: bool) {
+    let row = serde_json::json!({
+        "grantee": name,
+        "from": ordo_host::grant_keys::CALLING_SPACE,
+        "on": on,
+    });
+    let op = ordo_host::space_grantees::SET_GRANTEE;
+    let (s, v) = write(h, &h.tenant, TENANT_OWNER, false, op, row).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 /// `version` serving with `grants`, as an apply leaves it.

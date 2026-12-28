@@ -232,6 +232,15 @@ impl OpLines {
 }
 
 impl Narrowing {
+    /// Does it leave `space` in the key's reach? A tenant must let the key in
+    /// besides (`crate::space_grantees`).
+    pub fn reaches(&self, space: &str) -> bool {
+        match &self.tenant {
+            Some(tenant) => tenant == space,
+            None => true,
+        }
+    }
+
     /// This narrowing, checked against `grant` as it is now, its lines as
     /// they are stored. Refused: a line that names an op the grant does not
     /// give a call as itself, a pattern that matches none of them, and lines

@@ -776,7 +776,7 @@ fn describe_marker(d: &undo::Discontinuity) -> String {
         None => "pre-restore head unattested".to_string(),
     };
     format!(
-        "index {} · restored from {} = {} · {source} · operator {} · {before}",
+        "index {} · restored from {} = {} · {source} · deployment owner {} · {before}",
         d.idx, m.restored_from.0, m.restored_from.1, m.operator
     )
 }

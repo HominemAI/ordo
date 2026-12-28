@@ -12,7 +12,7 @@
 #       through `ordo evolve --from <v1> --to <v2> --run --host <h>` first
 #   ordo deploys
 #       what is stored, what is serving, every re-point in order
-#   ordo rollback --version <hash> --host <h>
+#   ordo rollback --version <hash> --confirm-deployment <domain> --host <h>
 #       re-point at a stored version
 #
 # Read next: docs/howto-operating.md, docs/plan-evolution-plans.md,

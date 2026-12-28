@@ -1512,6 +1512,8 @@ pub struct PreviewChange {
     /// The refusal classes raised against it. A probe that found rows says
     /// so here by class and question; the rows' values are never carried.
     pub refused: Vec<String>,
+    /// A class B change's freeze estimate on this database.
+    pub freeze: Option<sa::Freeze>,
 }
 
 /// A preview of an apply: `std.deployment.plan`.
@@ -1569,6 +1571,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
             change: a.change.to_string(),
             class: format!("{:?}", a.change.class()),
             refused: a.refused.clone(),
+            freeze: sa::Freeze::of(a),
         })
         .collect();
     let safe_changes = sa::safe_changes_enabled();
@@ -1648,6 +1651,7 @@ impl Preview {
                 "change": c.change,
                 "class": c.class,
                 "refused": c.refused,
+                "freeze": c.freeze.as_ref().map(sa::Freeze::to_json),
             })).collect::<Vec<_>>(),
             "ops": self.ops.to_json(),
         })

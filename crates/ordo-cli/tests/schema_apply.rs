@@ -1073,20 +1073,61 @@ fn rollback_takes_an_order_number_and_revoke_times_print_in_utc() {
     let pg = empty(db);
     let v1 = program(db, "v1", V1);
     let v2 = program(db, "v2", V2);
-    assert_eq!(apply(&v1, db).code, 0);
+    // An apply with no `--as` is recorded as the deployment owner's.
+    all_at_once(db);
+    let unattributed = deployment::run("apply", &[v1.clone(), "--db".into(), db.into()]);
+    assert_eq!(unattributed.code, 0, "{}", unattributed.report);
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT actor FROM \"$activations\" ORDER BY seq DESC LIMIT 1"
+        ),
+        "deployment-owner:unattributed"
+    );
     let first = one(
         &pg,
         "SELECT version FROM \"$activations\" ORDER BY seq DESC LIMIT 1",
     );
     assert_eq!(apply(&v2, db).code, 0);
 
-    // The database path, as when no host can boot: `--direct` records the
-    // deployment owner when `--as` is not given.
-    let back = deployment::run(
+    // Production, with the deployment not typed back: refused, naming it,
+    // and nothing is activated.
+    let unnamed = deployment::run(
         "rollback",
         &["--version".into(), "#1".into(), "--db".into(), db.into()],
     );
+    assert_eq!(unnamed.code, 1, "{}", unnamed.report);
+    assert!(
+        unnamed
+            .report
+            .contains(&format!("`--confirm-deployment {db}`")),
+        "{}",
+        unnamed.report
+    );
+    assert_ne!(
+        one(
+            &pg,
+            "SELECT version FROM \"$activations\" ORDER BY seq DESC LIMIT 1"
+        ),
+        first
+    );
+    let confirmed = |version: &str| -> Vec<String> {
+        ["--version", version, "--db", db, "--confirm-deployment", db]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
+
+    // The database path, as when no host can boot: `--direct` records the
+    // deployment owner when `--as` is not given.
+    let back = deployment::run("rollback", &confirmed("#1"));
     assert_eq!(back.code, 0, "{}", back.report);
+    assert!(
+        back.report
+            .starts_with(&format!("deployment {db} (production)\n")),
+        "{}",
+        back.report
+    );
     assert!(back.report.contains(&first), "{}", back.report);
     assert_eq!(
         one(
@@ -1096,10 +1137,7 @@ fn rollback_takes_an_order_number_and_revoke_times_print_in_utc() {
         "deployment-owner:unattributed"
     );
 
-    let unknown = deployment::run(
-        "rollback",
-        &["--version".into(), "#9".into(), "--db".into(), db.into()],
-    );
+    let unknown = deployment::run("rollback", &confirmed("#9"));
     assert_ne!(unknown.code, 0);
     assert!(unknown.report.contains("REFUSED"), "{}", unknown.report);
 

@@ -191,7 +191,7 @@ test('a rollout moves 3 tenants through a rename under live writes, and a rollba
     });
 
     await test.step(`ordo rollback puts the 3 back on ${from}`, () => {
-      const back = ordo(['rollback', '--version', from]);
+      const back = ordo(['rollback', '--version', from, '--confirm-deployment', 'notes']);
       for (const t of tenants) expect(back).toContain(`reverted   ${t} back on ${from} in its soak`);
       expect(back).toContain(`moved back system on ${from}: the aborted rollout pinned it with no soak`);
     });

@@ -106,6 +106,10 @@ pub async fn harness_with(db: &str, policy: PresencePolicy, settings: KeySetting
     );
     let pg = Pg::named(db);
     f.reset(&pg).expect("seeded");
+    // The deployment's own space holds keys, as a provisioned one does.
+    f.keys
+        .create_space(&ordo_crypto::SpaceId(HOME.into()))
+        .expect("the own space's keys");
     let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
         db: db.to_string(),
         size: 3,

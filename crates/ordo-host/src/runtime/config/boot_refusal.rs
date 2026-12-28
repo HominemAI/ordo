@@ -30,7 +30,9 @@ pub enum BootRefusal {
     /// configuration row.
     SystemSpace(crate::provision::ProvisionRefusal),
     Load(LoadRefusal),
-    Engine(String),
+    /// The access engine could not be built. The store's fault keeps its
+    /// class, which the refresh worker reads.
+    Engine(ordo_fault::StoreFault),
     /// §0.3's second `TestProvider` check. Not reachable while
     /// `verify_candidate` asserts the same thing — which is the point of
     /// two independent mechanisms.
@@ -66,6 +68,17 @@ impl std::fmt::Display for BootRefusal {
 }
 
 impl std::error::Error for BootRefusal {}
+
+impl BootRefusal {
+    /// This refusal as a store's fault, for a caller that is not booting:
+    /// the class is kept where the store is what failed.
+    pub fn into_fault(self) -> ordo_fault::StoreFault {
+        match self {
+            BootRefusal::Engine(f) => f.within("access engine"),
+            other => ordo_fault::StoreFault::unavailable(other.to_string()),
+        }
+    }
+}
 
 impl From<ordo_env::BadSetting> for BootRefusal {
     fn from(e: ordo_env::BadSetting) -> BootRefusal {

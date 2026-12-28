@@ -1431,7 +1431,24 @@ impl std::fmt::Display for CheckpointFailure {
     }
 }
 
-impl std::error::Error for CheckpointFailure {}
+impl std::error::Error for CheckpointFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CheckpointFailure::Store(e) | CheckpointFailure::Unwitnessed(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// The store's class when the store is what failed; anything else is broken.
+impl ordo_fault::Faulty for CheckpointFailure {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        match self {
+            CheckpointFailure::Store(e) | CheckpointFailure::Unwitnessed(e) => e.class(),
+            _ => ordo_fault::FaultClass::Broken,
+        }
+    }
+}
 
 /// Sign a checkpoint at the current head.
 ///

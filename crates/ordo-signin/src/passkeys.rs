@@ -85,7 +85,7 @@ pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
 /// (`PoolError::is_busy`), and the client error as the cause when it names
 /// no statement (a full pool). What every identity store built on a pool
 /// fails with.
-pub(crate) fn scrub_fault(table: &str, e: PoolError) -> ordo_identity::StoreFault {
+pub fn scrub_fault(table: &str, e: PoolError) -> ordo_identity::StoreFault {
     if e.is_busy() {
         let words = e.to_string();
         return ordo_identity::StoreFault::caused_by(e.class(), words, e);

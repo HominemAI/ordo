@@ -663,14 +663,15 @@ async fn without_the_identity_service_the_old_sign_in_stays_with_a_banner() {
         String::from_utf8(b.to_vec()).expect("utf-8")
     };
     assert!(
-        html.starts_with("<p class=\"note\" role=\"note\" aria-label=\"Sign-in notice\" id=\"ordo-console-notice\">"),
+        html.contains("<p class=\"note\" role=\"note\" aria-label=\"Sign-in notice\" id=\"ordo-console-notice\">"),
         "{html}"
     );
     assert!(
         html.contains("ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true"),
         "{html}"
     );
-    assert!(html.ends_with(PAGE_INDEX), "{html}");
+    // The notice goes in just before the page's own content.
+    assert!(html.ends_with("</p><div id=\"root\"></div>"), "{html}");
     let s = h.get("/d/main/api/status", None).await.body;
     assert_eq!(s["notice"], IDENTITY_OFF_BANNER, "{s}");
     assert_eq!(s["hasOwner"], false, "{s}");

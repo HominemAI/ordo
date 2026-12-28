@@ -75,10 +75,11 @@ A1 — new entity `readings`
 ordo-host 0.1.0  addr=127.0.0.1:4000  space=dev
   program     dev-boot  ops=8  gate: 4 of 8 registered ops shape-verified against an empty shadow
   auth        none (ORDO_AUTH_METHODS is not set)
-  token       Bearer …   local only — signed by a key that dies with this process
+  app token   Bearer …
+              for the app's own ops; local only: its key dies with this process
 ```
 
-Then, in a second terminal, the page. Paste the token `ordo dev` printed:
+Then, in a second terminal, the page. Paste the app token `ordo dev` printed:
 
 ```
 ORDO_TOKEN='<the token>' ORDO_SPACE=dev python3 examples/first-app/web/serve.py

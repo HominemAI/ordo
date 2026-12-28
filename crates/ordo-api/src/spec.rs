@@ -1075,12 +1075,16 @@ pub trait AccessChecker: Send + Sync {
     /// A token whose signature fails keeps the uniform denial.
     fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<PeerRefused>;
 
-    /// Asked only after [`Self::check`] denied: did this door refuse a
-    /// deployment token because no identity service is configured? The
-    /// answer is the message naming the settings, in place of the uniform
-    /// denial. It says one thing about the deployment and nothing about
-    /// the token, the space or the op.
-    fn no_identity_service(&self, token: &str) -> Option<String>;
+    /// Asked only after [`Self::check`] denied: does the caller need a
+    /// deployment person's token this door can check, in a way worth
+    /// saying? Two answers, each in place of the uniform denial:
+    ///
+    /// - A deployment token, and no identity service is configured: the
+    ///   message names the settings. It says one thing about the deployment
+    ///   and nothing about the token, the space or the op.
+    /// - Under `ordo dev` only, an app token on an op that is the
+    ///   deployment's own: the message names the other token it printed.
+    fn needs_deployment_token(&self, token: &str, space: &str, op: &str) -> Option<String>;
 
     /// Asked only after [`Self::check`] allowed the call: the deployments
     /// another deployment's call has passed through, oldest first, the
@@ -1171,7 +1175,7 @@ pub mod access_fakes {
         fn peer_refused(&self, _token: &str, _space: &str, _op: &str) -> Option<PeerRefused> {
             None
         }
-        fn no_identity_service(&self, _token: &str) -> Option<String> {
+        fn needs_deployment_token(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
             None
         }
         fn peer_chain(&self, _token: &str) -> Vec<String> {
@@ -1233,8 +1237,8 @@ pub mod access_fakes {
         fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<PeerRefused> {
             PermissiveAccess::peer_refused(self, token, space, op)
         }
-        fn no_identity_service(&self, token: &str) -> Option<String> {
-            PermissiveAccess::no_identity_service(self, token)
+        fn needs_deployment_token(&self, token: &str, space: &str, op: &str) -> Option<String> {
+            PermissiveAccess::needs_deployment_token(self, token, space, op)
         }
         fn peer_chain(&self, token: &str) -> Vec<String> {
             PermissiveAccess::peer_chain(self, token)

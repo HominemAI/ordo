@@ -201,7 +201,7 @@ pub struct Runtime {
 ///   before `drain_listener` has a cursor does not make the first drain
 ///   walk the whole log.
 pub async fn assemble(cfg: RuntimeConfig) -> Result<Runtime, BootRefusal> {
-    assemble_program(cfg, ProgramSource::Registry).await
+    assemble_program(cfg, ProgramSource::Registry, None).await
 }
 
 /// `ordo dev`'s entry point (`plan-dev-loop.md` D3) — the same assembly,
@@ -216,7 +216,28 @@ pub async fn assemble_embedded(
     cfg: RuntimeConfig,
     fixture: ordo_write::Fixture,
 ) -> Result<Runtime, BootRefusal> {
-    assemble_program(cfg, ProgramSource::Embedded(Box::new(fixture))).await
+    assemble_program(cfg, ProgramSource::Embedded(Box::new(fixture)), None).await
+}
+
+/// [`assemble_embedded`], for a host that takes `issuer`'s token as a
+/// deployment person's: what `ordo dev` boots (owner, 2026-12-28).
+///
+/// The issuer is an argument and never a setting. No `ORDO_*` variable, no
+/// [`RuntimeConfig`] field and no stored row puts a host in this mode, so a
+/// host this process did not start cannot be in it. The door is the same
+/// one: the token is verified, bounded to its grant and recorded like any
+/// machine key's.
+pub async fn assemble_dev(
+    cfg: RuntimeConfig,
+    fixture: ordo_write::Fixture,
+    issuer: &crate::identity_keys::ProcessIssuer,
+) -> Result<Runtime, BootRefusal> {
+    assemble_program(
+        cfg,
+        ProgramSource::Embedded(Box::new(fixture)),
+        Some(issuer),
+    )
+    .await
 }
 
 /// Where the boot's program comes from — the one fork [`assemble`] and
@@ -243,6 +264,7 @@ enum ProgramSource {
 async fn assemble_program(
     mut cfg: RuntimeConfig,
     program: ProgramSource,
+    dev_issuer: Option<&crate::identity_keys::ProcessIssuer>,
 ) -> Result<Runtime, BootRefusal> {
     install_policies(&cfg);
     let metrics = Arc::new(Metrics::new());
@@ -306,7 +328,7 @@ async fn assemble_program(
     let secdrain = start_security_drain(&mut cfg, &boot).await?;
     let AccessEngine { live, access } =
         build_access(&cfg, &boot, &delegations, &revocations, &auth).await?;
-    let peer_door = wire_identity_service(&boot, &access, &auth).await?;
+    let peer_door = wire_identity_service(&boot, &access, &auth, dev_issuer).await?;
     let pg_bus = connect_bus(&boot, &live).await?;
     // A grantee's live read of `std.peer.grant` on this node reads again
     // whenever the door's grants change (step G10), on every path that
@@ -1866,6 +1888,7 @@ async fn wire_identity_service(
     boot: &Boot<'_>,
     access: &Arc<SwappableAccess>,
     auth: &Option<Signin>,
+    dev_issuer: Option<&crate::identity_keys::ProcessIssuer>,
 ) -> Result<Arc<crate::peer_door::PeerDoor>, BootRefusal> {
     let pool = boot.pool;
     // Step 3 of `plan-identity-service.md`: the identity service's keys,
@@ -1878,10 +1901,15 @@ async fn wire_identity_service(
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     {
         None => {
-            eprintln!(
-                "  {} is unset: the door accepts no deployment token",
-                crate::identity_keys::URL_ENV
-            );
+            match dev_issuer {
+                Some(issuer) => {
+                    access.wire_identity_keys(Arc::new(issuer.keys(Arc::new(now_secs))))
+                }
+                None => eprintln!(
+                    "  {} is unset: the door accepts no deployment token",
+                    crate::identity_keys::URL_ENV
+                ),
+            }
             // API keys need no identity service, and the same door proves
             // them.
             let peer = Arc::new(crate::peer_door::PeerDoor::new(

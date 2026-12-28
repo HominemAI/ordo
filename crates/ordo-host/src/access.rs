@@ -1238,11 +1238,22 @@ impl AccessChecker for IdentityAccess {
     /// A deployment token at a door with no identity service to check it
     /// with ([`crate::identity_keys`]): the refusal names the settings. A
     /// token from another deployment is the door for those's to answer.
-    fn no_identity_service(&self, token: &str) -> Option<String> {
-        (self.deployment.get().is_none()
-            && ordo_identity::deployment_token::is_deployment_shape(token)
-            && !peer_door::decides(token))
-        .then(|| {
+    ///
+    /// Under `ordo dev`, whose door trusts a key of its own process, an app
+    /// token on the deployment's own op is told which token does it.
+    fn needs_deployment_token(&self, token: &str, space: &str, op: &str) -> Option<String> {
+        let deployment_shape = ordo_identity::deployment_token::is_deployment_shape(token);
+        let keys = self.deployment.get();
+        if keys.is_some_and(|k| k.of_this_process())
+            && !deployment_shape
+            && self.closed_to_app_tokens(space, op)
+        {
+            return Some(format!(
+                "`{op}` is the deployment's own, and this is an app token. Use the \
+                 `deployment token` that `ordo dev` printed at startup"
+            ));
+        }
+        (keys.is_none() && deployment_shape && !peer_door::decides(token)).then(|| {
             format!(
                 "{}. To turn it on, {}",
                 ordo_env::NO_IDENTITY_SERVICE,

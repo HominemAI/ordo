@@ -1039,12 +1039,18 @@ async fn run_async(root: PathBuf, opts: DevOptions) -> Result<(), String> {
     let cfg = dev_runtime_config(&root, pool_cfg.clone())?;
     let addr = cfg.addr;
     let t = Instant::now();
-    let host_rt = ordo_host::runtime::assemble_embedded(cfg, fixture)
+    let issuer = ordo_host::identity_keys::ProcessIssuer::new();
+    let host_rt = ordo_host::runtime::assemble_dev(cfg, fixture, &issuer)
         .await
         .map_err(|e| format!("boot: {e}"))?;
     println!("  boot        gate + swap in {}ms", t.elapsed().as_millis());
     host_rt.print_startup();
     print_dev_token(addr, &host_rt.token_secret());
+    // With an identity service named, the door trusts that one and the
+    // developer signs in there.
+    if let Ok(None) = ordo_host::identity_keys::IdentitySettings::from_env() {
+        print_deployment_token(addr, &issuer);
+    }
 
     let serving = DevServing {
         pool: host_rt.pool.clone(),
@@ -1150,11 +1156,27 @@ fn print_dev_token(addr: std::net::SocketAddr, token_secret: &[u8; 32]) {
             session: None,
         },
     );
-    println!("  token       Bearer {token}");
-    println!("              local only — signed by a key that dies with this process");
+    println!("  app token   Bearer {token}");
+    println!("              for the app's own ops; local only: its key dies with this process");
     println!(
         "  try it      curl -H \"authorization: Bearer {token}\" -H \"x-ordo-space: dev\" \
          http://{addr}/op/<yourOp>"
+    );
+}
+
+/// The token that acts on the deployment itself, beside the app's (owner,
+/// 2026-12-28): `ordo secret set`, `ordo apply --host` and the rest stay one
+/// command. It is a machine key's, so no reauth is asked. This host alone
+/// takes it ([`ordo_host::identity_keys::ProcessIssuer`]).
+fn print_deployment_token(
+    addr: std::net::SocketAddr,
+    issuer: &ordo_host::identity_keys::ProcessIssuer,
+) {
+    let token = issuer.token(ordo_host::runtime::now_secs());
+    println!("  deployment token  {token}");
+    println!("              for the deployment's own commands; only this `ordo dev` takes it");
+    println!(
+        "  try it      ordo secret set <name> --host http://{addr} --space dev --token {token}"
     );
 }
 
@@ -1172,6 +1194,62 @@ entity widgets {
 op listWidgets unbounded =
   widgets[name]
 "#;
+
+    /// `POST /op/<op>` in the `dev` space, once the door is up.
+    async fn post(
+        addr: std::net::SocketAddr,
+        token: &str,
+        op: &str,
+        params: &str,
+    ) -> (u16, String) {
+        use futures::StreamExt;
+        let endpoint = ordo_blob::http::Endpoint {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            tls: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut response = loop {
+            let attempt = ordo_blob::http::send(
+                &endpoint,
+                ordo_blob::http::Request {
+                    method: "POST",
+                    path: format!("/op/{op}"),
+                    headers: vec![
+                        ("authorization".into(), format!("Bearer {token}")),
+                        ("x-ordo-space".into(), "dev".into()),
+                        ("content-type".into(), "application/json".into()),
+                        ("idempotency-key".into(), format!("{op}-{}", token.len())),
+                    ],
+                    body: Some((
+                        params.len() as u64,
+                        ordo_blob::once(params.as_bytes().to_vec()),
+                    )),
+                },
+            )
+            .await;
+            match attempt {
+                Ok(r) => break r,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(e) => panic!("the door never came up on {addr}: {e}"),
+            }
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = response.body.next().await {
+            body.extend_from_slice(&chunk.expect("body chunk"));
+        }
+        (response.status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// One `ordo` command, as the binary runs it.
+    async fn ordo(args: &[&str], cmd: &'static str, input: &'static [u8]) -> crate::Outcome {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        tokio::task::spawn_blocking(move || crate::deployment::run_with_input(cmd, &args, input))
+            .await
+            .expect("the command ran")
+    }
 
     fn free_addr() -> std::net::SocketAddr {
         std::net::TcpListener::bind("127.0.0.1:0")
@@ -1197,7 +1275,7 @@ op listWidgets unbounded =
     /// `oneshot` call proves the router; this proves the wire the
     /// quickstart's `curl` line actually uses.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_printed_token_calls_a_real_op_over_real_http() {
+    async fn the_printed_tokens_each_do_their_own_part_over_real_http() {
         let db = "ordo_cli_dev_wall_test";
         let pg = ordo_conformance::Pg::named(db);
         pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
@@ -1238,15 +1316,16 @@ op listWidgets unbounded =
         .expect("seed a row");
 
         let fixture = ordo_write::Fixture::from_source(SRC, "").expect("fixture compiles");
-        let mut cfg = dev_runtime_config(&root, pg_cfg).expect("dev_runtime_config");
+        let mut cfg = dev_runtime_config(&root, pg_cfg.clone()).expect("dev_runtime_config");
         // `ORDO_DEV_ADDR`'s default (4000) is not this test's to claim —
         // an allocated loopback port, the same way `dev_db`'s own cluster
         // picks one.
         cfg.addr = free_addr();
         let addr = cfg.addr;
         let secret = cfg.token_secret;
+        let issuer = ordo_host::identity_keys::ProcessIssuer::new();
 
-        let host_rt = ordo_host::runtime::assemble_embedded(cfg, fixture)
+        let host_rt = ordo_host::runtime::assemble_dev(cfg, fixture, &issuer)
             .await
             .expect("assemble_embedded boots — the same gate a server's assemble() runs");
         tokio::spawn(ordo_host::runtime::serve(host_rt));
@@ -1319,33 +1398,117 @@ op listWidgets unbounded =
         );
 
         // It is an app owner's token. What belongs to the deployment is
-        // closed to it here as on any door (`docs/deploying.md` 1b).
+        // closed to it, and the answer names the token that does it.
+        let deployment = issuer.token(ordo_host::runtime::now_secs());
         for (op, params) in [
             ("std.deployment.setSecret", r#"{"name":"k","value":"v"}"#),
             ("std.deployment.apply", "{}"),
             ("std.space.create", r#"{"name":"t","owner":"mem_dev"}"#),
         ] {
-            let refused = ordo_blob::http::send(
-                &endpoint,
-                ordo_blob::http::Request {
-                    method: "POST",
-                    path: format!("/op/{op}"),
-                    headers: vec![
-                        ("authorization".into(), format!("Bearer {token}")),
-                        ("x-ordo-space".into(), "dev".into()),
-                        ("content-type".into(), "application/json".into()),
-                        ("idempotency-key".into(), op.into()),
-                    ],
-                    body: Some((
-                        params.len() as u64,
-                        ordo_blob::once(params.as_bytes().to_vec()),
-                    )),
-                },
-            )
-            .await
-            .expect("the door answers");
-            assert_eq!(refused.status, 403, "{op}");
+            let (status, body) = post(addr, &token, op, params).await;
+            assert_eq!(status, 403, "{op}: {body}");
+            assert!(body.contains("deployment token"), "{op}: {body}");
         }
+
+        // The deployment token sets a secret in one command, no reauth.
+        let host = format!("http://{addr}");
+        let set = ordo(
+            &[
+                "set",
+                "openaiKey",
+                "--host",
+                &host,
+                "--space",
+                "dev",
+                "--token",
+                &deployment,
+            ],
+            "secret",
+            b"sk-dev",
+        )
+        .await;
+        assert_eq!(set.code, 0, "{}", set.report);
+        // And applies a program.
+        std::fs::write(
+            root.join("app.ordo"),
+            SRC.replace("  name: text\n", "  name: text\n  note: text = \"\"\n"),
+        )
+        .expect("program");
+        let dir = root.display().to_string();
+        let applied = ordo(
+            &[
+                &dir,
+                "--host",
+                &host,
+                "--space",
+                "dev",
+                "--token",
+                &deployment,
+            ],
+            "apply",
+            b"",
+        )
+        .await;
+        assert_eq!(applied.code, 0, "{}", applied.report);
+
+        // A host this process's issuer was not given refuses the same token,
+        // on the same database and with the same settings: one that trusts
+        // nobody, and one with an issuer of its own.
+        for other in [None, Some(ordo_host::identity_keys::ProcessIssuer::new())] {
+            let mut cfg = dev_runtime_config(&root, pg_cfg.clone()).expect("dev_runtime_config");
+            cfg.addr = free_addr();
+            cfg.token_secret = secret;
+            let addr = cfg.addr;
+            let fixture = ordo_write::Fixture::from_source(SRC, "").expect("fixture");
+            let rt = match &other {
+                None => ordo_host::runtime::assemble_embedded(cfg, fixture).await,
+                Some(own) => ordo_host::runtime::assemble_dev(cfg, fixture, own).await,
+            }
+            .expect("a second host boots");
+            tokio::spawn(ordo_host::runtime::serve(rt));
+            let (status, body) = post(
+                addr,
+                &deployment,
+                "std.deployment.setSecret",
+                r#"{"name":"k","value":"v"}"#,
+            )
+            .await;
+            assert_eq!(status, 403, "{body}");
+            if let Some(own) = other {
+                let theirs = own.token(ordo_host::runtime::now_secs());
+                let (status, body) = post(
+                    addr,
+                    &theirs,
+                    "std.deployment.setSecret",
+                    r#"{"name":"k","value":"v"}"#,
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+            }
+        }
+
+        // The key is in no file under the project, and its public half is not
+        // kept as an identity service's would be.
+        let mut dirs = vec![root.clone()];
+        let mut read = 0;
+        while let Some(d) = dirs.pop() {
+            for entry in std::fs::read_dir(&d).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    read += 1;
+                    let bytes = std::fs::read(&path).expect("read");
+                    assert!(!issuer.secret_appears_in(&bytes), "{}", path.display());
+                }
+            }
+        }
+        assert!(read > 0, "the project's own file is there");
+        let kept = pool
+            .rows("SELECT to_regclass('\"$identitykeys\"')::text")
+            .await
+            .expect("regclass");
+        assert_eq!(kept[0][0], None, "nothing stored the key");
 
         let _ = std::fs::remove_dir_all(&root);
     }

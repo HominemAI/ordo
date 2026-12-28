@@ -48,15 +48,16 @@ const RECORDED_ELSEWHERE: &[(&str, &str)] = &[
     // after `check` denied it, and `check` records that denial as
     // `PeerTokenRefused`, `GranteeNotGranted` or `PeerLoop`.
     ("ordo-api/src/router.rs", "state.access.peer_refused("),
-    // A deployment token at a door with no identity service: asked only
+    // A deployment token at a door with no identity service, or an app token
+    // on the deployment's own op under `ordo dev`: asked only
     // after `check` denied it, and `check` records that denial.
     (
         "ordo-api/src/router.rs",
-        "state.access.no_identity_service(token)",
+        "state.access.needs_deployment_token(token, space, op)",
     ),
     (
         "ordo-host/src/serve.rs",
-        "state.access.no_identity_service(&token)",
+        "state.access.needs_deployment_token(&token, space, op)",
     ),
     // `GET /live` with a token nobody signed: `token_known` records it.
     ("ordo-api/src/router.rs", "state.access.token_known(token)"),

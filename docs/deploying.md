@@ -517,12 +517,17 @@ delta the production path refuses, which is the narrow reading, not
 placeholder rendering is not implemented for it, so a project seeding a
 `sealed indexed` field needs its own answer for now.
 
-**The deployment's own ops.** The printed token is an app owner's. The
-app's ops, `std.space.*` and live reads answer it. What belongs to the
-deployment (`std.deployment.*`, so `ordo secret set` and `ordo apply --host`)
-refuses it, as on any door. To use those locally, run the identity service
-(`howto-identity.md`) and set `ORDO_IDENTITY_URL`, `ORDO_IDENTITY_ORIGIN` and
-`ORDO_IDENTITY_DEPLOYMENT` before `ordo dev`.
+**The 2 tokens.** `ordo dev` prints one for each side.
+
+- `app token`: an app owner's. It calls the app's ops and `std.space.*`.
+- `deployment token`: for the deployment's own commands, such as
+  `ordo secret set <name> --host http://127.0.0.1:4000 --space dev --token <deployment token>`
+  and `ordo apply --host`. It is a machine key's token, so no reauth is asked.
+- The key that signs it is made in memory at each start and written nowhere.
+  Only that `ordo dev` takes the token. No setting puts another host in this
+  mode.
+- With `ORDO_IDENTITY_URL` set, `ordo dev` uses that identity service and
+  prints no deployment token.
 
 **A page on another origin, and passkeys.** When they are set, `ordo dev`
 reads `ORDO_CORS_ORIGINS` and the sign-in settings a server reads:

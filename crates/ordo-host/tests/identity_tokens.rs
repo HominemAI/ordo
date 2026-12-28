@@ -619,7 +619,9 @@ async fn a_door_with_no_identity_service_refuses_every_deployment_token() {
     assert!(matches!(d.check(&t, HOME, COST), AccessDecision::Deny));
     assert!(!d.presence_required(&t, HOME, APPLY));
     assert!(!d.token_known(&t), "no live stream either");
-    let why = d.no_identity_service(&t).expect("the settings are named");
+    let why = d
+        .needs_deployment_token(&t, HOME, APPLY)
+        .expect("the settings are named");
     for setting in [
         "ORDO_IDENTITY_DATABASE_URL",
         "ORDO_IDENTITY_DATABASE_URL_FILE",
@@ -628,7 +630,7 @@ async fn a_door_with_no_identity_service_refuses_every_deployment_token() {
         assert!(why.contains(setting), "{setting}: {why}");
     }
     // An app token is not told: it was never the identity service's.
-    assert_eq!(d.no_identity_service("v1.app"), None);
+    assert_eq!(d.needs_deployment_token("v1.app", HOME, APPLY), None);
 }
 
 #[tokio::test]

@@ -234,9 +234,14 @@ reserveAccessors(VALUE_METHODS);
  */
 export const f = makeFields();
 
-/** The escape when a field name collides with a method name. */
+/**
+ * The escape when a field name collides with a method name.
+ * `path('a.b')` is `path('a', 'b')`. With 2 or more segments each is
+ * taken whole, so a `json` key may hold a dot: `path('prefs', 'a.b')`.
+ */
 export function path(...segments: string[]): Value {
-  return makePath(segments.flatMap((s) => s.split('.')));
+  const [first, ...rest] = segments;
+  return makePath(rest.length === 0 && first !== undefined ? first.split('.') : segments);
 }
 
 /**

@@ -139,11 +139,14 @@ wrote it thought of; a walk that matches every AST enum exhaustively cannot
 skip one silently. A node kind with no builder spelling either fails the
 build or is reported by name.
 
-**Score: 49 of 49 corpus programs round-trip, with no builder misses.** The
-corpus is both conformance fixtures (`market`, `wide`), the `auth` block, the
-fixtures in `crates/ordo-gen/tests/fixtures` (`external`, `grant`,
-`function`, `modifiers`, `routine`) and every fenced block of
-`docs/syntax-examples.md` that `parse_program` accepts.
+**Score: 51 of 51 corpus programs round-trip, with no builder misses.** The
+corpus is both conformance fixtures (`market`, `wide`), the `auth` block, a
+`release member locked` program, the fixtures in
+`crates/ordo-gen/tests/fixtures` (`external`, `grant`, `function`,
+`modifiers`, `routine`, `language`) and every fenced block of
+`docs/syntax-examples.md` that `parse_program` accepts. `language` holds the
+types, guards, pipeline steps, aggregates, expression functions and flags
+that no other program writes.
 
 **"Canonical".** The plan says `synth` emits canonical `.ordo` *via
 `ordo fmt`*. There is no `ordo fmt` (Track A1 is unbuilt), so the property
@@ -173,12 +176,14 @@ grammar moves.
   pattern string, `<domain>.<entity>.<kind>`, and the parser checks them
   against its closed set.
 
-**Out of scope for this increment.** This is a real debt, tracked in
-`docs/roadmap-checklist.md` 14f.
+**Not part of a `.ordo` file.**
 
-- **`whole`.** It is a special form, not a pipeline step, and it does not
-  compose. A builder for it would be a second skeleton, not vocabulary added
-  to this one, and the corpus excludes `whole` blocks by name.
+- **`whole`.** It is a standalone read, and no declaration can hold it. The
+  builder emits files, so the corpus excludes `whole` blocks by name.
+
+**One form the builder cannot say.** A `group` or `reduce` block with 2
+aggregates of the same output name parses. The builder keys aggregates by
+that name, so it cannot build one.
 
 **Covered: the small marks.** `edition(2)` prints the `edition` line.
 `.index()` marks one open field; `.indexed()` is the blind index of a sealed
@@ -414,6 +419,8 @@ regenerated fails `cargo test`.
   only ever on a second path segment: the top-level `f` carries no
   operators, so `f.eq` really is a field. Where a nested field name collides,
   `path('total', 'eq')` is the escape.
+- **`path('a.b')` with 1 argument splits at the dot.** With 2 or more, each
+  is one segment: `path('prefs', 'a.b')` prints `prefs["a.b"]`.
 - **Ref-following in `f`'s types is capped at the schema graph's own edges**
   and does not chase a tree self-edge forever. Anything the descriptor does
   not describe still resolves, and the compiler is the authority either way.

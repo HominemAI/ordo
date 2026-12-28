@@ -29,8 +29,9 @@
  *   because the parser flattens `a and b and c` into one node and would
  *   otherwise read a printed nesting as the flat form — a different tree.
  * - **Arithmetic follows conventional precedence** (`* /` over `+ -`), left
- *   associative, so a right operand of equal precedence under `-` or `/`
- *   needs parentheses and one under `+` or `*` does not.
+ *   associative, so a right operand of equal precedence needs parentheses
+ *   under every operator. `a * (b / c)` without them reads as `(a * b) / c`,
+ *   which rounds differently.
  */
 
 import type {
@@ -58,6 +59,7 @@ import type {
   ReleaseNode,
   ScalarType,
   SecretNode,
+  SortKeyNode,
   SourceNode,
   StepNode,
   WriteStmtNode,
@@ -136,9 +138,7 @@ export function printExpr(e: ExprNode): string {
     case 'bin': {
       const p = precedence(e.op);
       const l = e.l.k === 'bin' && precedence(e.l.op) < p ? `(${printExpr(e.l)})` : printExpr(e.l);
-      const rNeedsParens =
-        e.r.k === 'bin' &&
-        (precedence(e.r.op) < p || (precedence(e.r.op) === p && (e.op === '-' || e.op === '/')));
+      const rNeedsParens = e.r.k === 'bin' && precedence(e.r.op) <= p;
       const r = rNeedsParens ? `(${printExpr(e.r)})` : printExpr(e.r);
       return `${l} ${e.op} ${r}`;
     }
@@ -358,12 +358,22 @@ function printAgg(a: AggNode): string {
   return `${a.out}: ${a.func}`;
 }
 
+/**
+ * A leading `-` is the descending mark, so an ascending key that begins with
+ * one is parenthesized.
+ */
+function printSortKey(k: SortKeyNode): string {
+  const e = printExpr(k.expr);
+  if (k.desc) return `-${e}`;
+  return e.startsWith('-') ? `(${e})` : e;
+}
+
 function printStep(s: StepNode): string {
   switch (s.k) {
     case 'filter':
       return `| ${printCond(s.cond)}`;
     case 'sort':
-      return `sort ${s.keys.map((k) => (k.desc ? '-' : '') + printExpr(k.expr)).join(', ')}`;
+      return `sort ${s.keys.map(printSortKey).join(', ')}`;
     case 'take': {
       const keys = s.keys.length > 0 ? `[${s.keys.map(printExpr).join(', ')}]` : '';
       const n = s.n.k === 'lit' ? s.n.n : `$${s.n.name}`;

@@ -476,9 +476,14 @@ fn lang_file() -> String {
          * re-types this same object against one `interface.json`, so an author \n \
          * with a descriptor gets completion and ref-following.\n \
          */\nexport const f = makeFields();\n\n\
-         /** The escape when a field name collides with a method name. */\n\
+         /**\n \
+         * The escape when a field name collides with a method name.\n \
+         * `path('a.b')` is `path('a', 'b')`. With 2 or more segments each is\n \
+         * taken whole, so a `json` key may hold a dot: `path('prefs', 'a.b')`.\n \
+         */\n\
          export function path(...segments: string[]): Value {\n  \
-         return makePath(segments.flatMap((s) => s.split('.')));\n}\n\n",
+         const [first, ...rest] = segments;\n  \
+         return makePath(rest.length === 0 && first !== undefined ? first.split('.') : segments);\n}\n\n",
     );
 
     // ── literals ──

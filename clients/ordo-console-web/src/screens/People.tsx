@@ -21,8 +21,8 @@ import {
   type Via,
 } from '../people';
 import { listTenants, mayRun, standing, type Tenant } from '../tenants';
+import { withTouch } from '../touch';
 import { Access, AdmissionPanel, Invitations, Recovery, type Lent } from './PeopleAdmin';
-import { useDeploymentTouch } from './useDeploymentTouch';
 import './people.css';
 
 /** The one action a dialog is open for. */
@@ -79,7 +79,6 @@ export function People(props: { onSignedOut: () => void }) {
   const [newRole, setNewRole] = useState('viewer');
   const [groupName2, setGroupName2] = useState('');
   const actionDialog = useRef<HTMLDialogElement>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const act = useCallback(
     async (f: () => Promise<void>) => {
@@ -126,7 +125,7 @@ export function People(props: { onSignedOut: () => void }) {
   }, [open]);
 
   const load = async (id: string) => {
-    const r = await atDeployment(() => listPeople(id));
+    const r = await withTouch(() => listPeople(id));
     setPeople(r);
     setGroupPick((g) => g || r.groups[0]?.group || '');
     setMemberPick((m) => m || r.members[0]?.member || '');
@@ -144,7 +143,7 @@ export function People(props: { onSignedOut: () => void }) {
 
   const change = (f: () => Promise<unknown>, said: string) =>
     act(async () => {
-      await atDeployment(f);
+      await withTouch(f);
       setOpen(null);
       setDone(said);
       await load(tenant);
@@ -153,7 +152,7 @@ export function People(props: { onSignedOut: () => void }) {
   const sendInvite = (e: FormEvent) => {
     e.preventDefault();
     void act(async () => {
-      const r = await atDeployment(() => invite(tenant, inviteRole, inviteExpires, inviteLabel.trim()));
+      const r = await withTouch(() => invite(tenant, inviteRole, inviteExpires, inviteLabel.trim()));
       setTicket(r.invited.ticket);
       setInviteLabel('');
       setDone(`Invitation made${r.invited.role ? ` for the role ${r.invited.role}` : ''}. It ends ${day(r.invited.expiresAt)}.`);
@@ -171,7 +170,7 @@ export function People(props: { onSignedOut: () => void }) {
     people,
     busy,
     act,
-    atDeployment,
+    atDeployment: withTouch,
     said: setDone,
     reload: () => load(tenant),
   };
@@ -250,7 +249,7 @@ export function People(props: { onSignedOut: () => void }) {
                             aria-label={`What ${who(m)} can call`}
                             onClick={() =>
                               void act(async () => {
-                                const r = await atDeployment(() => callableBy(tenant, m.member));
+                                const r = await withTouch(() => callableBy(tenant, m.member));
                                 setCan({ m, ops: r.ops });
                               })
                             }
@@ -384,7 +383,7 @@ export function People(props: { onSignedOut: () => void }) {
                       aria-label={`Who is in ${g.name}`}
                       onClick={() =>
                         void act(async () => {
-                          setInGroup(await atDeployment(() => groupMembers(tenant, g.group)));
+                          setInGroup(await withTouch(() => groupMembers(tenant, g.group)));
                         })
                       }
                     >
@@ -420,9 +419,9 @@ export function People(props: { onSignedOut: () => void }) {
                           onClick={() =>
                             void act(async () => {
                               const g = inGroup.group;
-                              await atDeployment(() => removeFromGroup(tenant, g, m.member));
+                              await withTouch(() => removeFromGroup(tenant, g, m.member));
                               setDone(`Took ${who(m)} out of ${groupName(g)}.`);
-                              setInGroup(await atDeployment(() => groupMembers(tenant, g)));
+                              setInGroup(await withTouch(() => groupMembers(tenant, g)));
                               await load(tenant);
                             })
                           }
@@ -483,7 +482,7 @@ export function People(props: { onSignedOut: () => void }) {
                 const name = groupName2.trim();
                 if (!name) return;
                 void act(async () => {
-                  await atDeployment(() => createGroup(tenant, name));
+                  await withTouch(() => createGroup(tenant, name));
                   setGroupName2('');
                   setDone(`Made the group ${name}.`);
                   await load(tenant);
@@ -545,7 +544,7 @@ export function People(props: { onSignedOut: () => void }) {
                 const o = op.trim();
                 if (!o) return;
                 void act(async () => {
-                  setCallers(await atDeployment(() => callersOf(tenant, o)));
+                  setCallers(await withTouch(() => callersOf(tenant, o)));
                 });
               }}
             >
@@ -690,7 +689,6 @@ export function People(props: { onSignedOut: () => void }) {
           </form>
         )}
       </dialog>
-      {prompt}
     </section>
   );
 }

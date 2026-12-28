@@ -105,7 +105,7 @@ start_identity "$id_bin" "$id_url" "$id_port" "$origin" "$state"
 pids="$pids $identity_pid"
 
 # ── 3. The door ───────────────────────────────────────────────────────────
-E2E_DOOR_ADDR="127.0.0.1:$door_port" E2E_DOOR_ORIGIN="$origin" E2E_DOOR_TOUCH_SECS=8 \
+E2E_DOOR_ADDR="127.0.0.1:$door_port" E2E_DOOR_TOUCH_SECS=8 \
   ORDO_IDENTITY_URL="http://127.0.0.1:$id_port" ORDO_IDENTITY_ORIGIN="$id_origin" ORDO_IDENTITY_DEPLOYMENT=main \
   ORDO_PG_HOST="$pg_host" ORDO_PG_PORT="$pg_port" ORDO_PG_USER="$pg_user" ORDO_PG_DB=ordo_console_id_e2e_app \
   "$door_bin" >"$state/door.log" 2>&1 &

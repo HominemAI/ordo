@@ -278,37 +278,6 @@ button:disabled {
   background: var(--bg);
 }
 
-/* The server's notice above the app (crates/ordo-console/src/page.rs). Its
-   setting names are long single words, so they may break anywhere rather
-   than push the page sideways on a phone. */
-#ordo-console-notice {
-  overflow-wrap: anywhere;
-  margin: 8px var(--gutter);
-}
-
-hr {
-  border: none;
-  border-top: 1px solid var(--line);
-  margin: 20px 0 8px;
-}
-
-.ways {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.codes {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
-  gap: 6px 24px;
-  margin: 12px 0;
-  padding: 12px 12px 12px 36px;
-  background: var(--bg);
-  border-radius: 8px;
-  font-size: 1rem;
-}
-
 .check {
   display: flex;
   align-items: center;

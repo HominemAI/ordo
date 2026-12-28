@@ -4,34 +4,26 @@
 # The real supervisor runs the identity service, a third host and the console,
 # as the one image does. People sign in at the service, under /identity on the
 # console's origin, and the console calls the host with their token.
-#
-# E2E_SIGN_IN=own runs only a console with no identity service, linked to host
-# A by its key, for tests/browser/own-sign-in.spec.ts. That branch goes when
-# the console key is removed.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 state=${E2E_STATE:-"$here/.stack"}
 console_bin=${ORDO_CONSOLE_BIN:-"$repo/target/debug/ordo-console"}
 identity_bin=${E2E_IDENTITY_BIN:-"$repo/target/debug/ordo-identity-service"}
-case "${E2E_SIGN_IN:-identity}" in
-  identity) name=console port=${E2E_REAL_CONSOLE_PORT:-5392} ;;
-  own) name=own-console port=${E2E_OWN_CONSOLE_PORT:-5396} ;;
-  *) echo "E2E_SIGN_IN takes identity or own" >&2; exit 1 ;;
-esac
+port=${E2E_REAL_CONSOLE_PORT:-5392}
 identity_port=${E2E_REAL_IDENTITY_PORT:-5395}
 for bin in "$console_bin" "$identity_bin"; do
   [ -x "$bin" ] || { echo "Missing $bin" >&2; exit 1; }
 done
-mkdir -p "$state/$name-data"
+mkdir -p "$state/console-data"
 # The console has its own database, never the deployment's database.
-node - "$state" "$port" "$name" <<'JS'
+node - "$state" "$port" <<'JS'
 const fs = require('node:fs');
-const [state, port, name] = process.argv.slice(2);
+const [state, port] = process.argv.slice(2);
 const runtimePort = process.env.E2E_RUNTIME_PORT || "5393";
 const s = JSON.parse(fs.readFileSync(`${state}/stack.json`, 'utf8'));
 const pg = s.pg;
-const db = `${pg.db}_${name.replace('-', '_')}`;
+const db = `${pg.db}_console`;
 const identityDb = `${pg.db}_identity`;
 const url = new URL('postgresql://localhost');
 url.username = pg.user;
@@ -42,35 +34,18 @@ url.pathname = `/${db}`;
 if (pg.host.startsWith('/')) url.searchParams.set('host', pg.host);
 const databaseUrl = url.toString();
 url.pathname = `/${identityDb}`;
-fs.writeFileSync(`${state}/${name}.json`, JSON.stringify({ url: `http://localhost:${port}`, data: `${state}/${name}-data`, databaseUrl, identityDatabaseUrl: url.toString(), identityDb, identityData: `${state}/identity-data`, runtimeDoor: `http://localhost:${runtimePort}`, db, psql: s.psql, pg, door: s.door }), {mode: 0o600});
+fs.writeFileSync(`${state}/console.json`, JSON.stringify({ url: `http://localhost:${port}`, data: `${state}/console-data`, databaseUrl, identityDatabaseUrl: url.toString(), identityDb, identityData: `${state}/identity-data`, runtimeDoor: `http://localhost:${runtimePort}`, db, psql: s.psql, pg }), {mode: 0o600});
 JS
 # Read specific fields; never echo the connection secret.
-value() { node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))[process.argv[2]]))' "$state/$name.json" "$1"; }
+value() { node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))[process.argv[2]]))' "$state/console.json" "$1"; }
 psql=$(value psql)
-pg_host=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).pg.host' "$state/$name.json")
-pg_port=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).pg.port' "$state/$name.json")
-pg_user=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).pg.user' "$state/$name.json")
+pg_host=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).pg.host' "$state/console.json")
+pg_port=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).pg.port' "$state/console.json")
+pg_user=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).pg.user' "$state/console.json")
 console_db=$(value db)
 [[ "$console_db" =~ ^[a-z][a-z0-9_]*$ ]] || exit 1
 PGPASSWORD=${ORDO_PG_PASSWORD:-} "$psql" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "create database \"$console_db\""
-(cd "$repo/clients/ordo-console-web" && npm run build -- --outDir "$state/$name-page") >"$state/$name-build.log" 2>&1
-console_settings() {
-  export ORDO_CONSOLE_DATABASE_URL="$(value databaseUrl)"
-  export ORDO_CONSOLE_ORIGIN="$(value url)"
-  export ORDO_CONSOLE_LISTEN="127.0.0.1:$port"
-  export ORDO_CONSOLE_DATA_DIR="$state/$name-data"
-  export ORDO_CONSOLE_PAGE_DIR="$state/$name-page"
-  export ORDO_CONSOLE_DEPLOYMENT=main
-  export ORDO_CONSOLE_DOOR_URL="$1"
-  export ORDO_CONSOLE_DOOR_SPACE=system
-}
-if [ "$name" = own-console ]; then
-  for v in $(compgen -e | grep '^ORDO_' || true); do unset "$v"; done
-  console_settings "$(value door)"
-  # The coverage report expects a profile from every process listed here.
-  [ -z "${LLVM_PROFILE_FILE:-}" ] || printf '%s\n' "$$" >> "$state/host-pids"
-  exec "$console_bin"
-fi
+(cd "$repo/clients/ordo-console-web" && npm run build -- --outDir "$state/console-page") >"$state/console-build.log" 2>&1
 identity_db=$(value identityDb)
 [[ "$identity_db" =~ ^[a-z][a-z0-9_]*$ ]] || exit 1
 PGPASSWORD=${ORDO_PG_PASSWORD:-} "$psql" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "create database \"$identity_db\""
@@ -81,7 +56,14 @@ while IFS= read -r -d '' assignment; do export "$assignment"; done < <(
 # The console calls the host the supervisor runs: the one wired to the
 # identity service. Hosts A and B keep ORDO_DEPLOYMENT_OWNERS for the other
 # journeys; a host with the identity service ignores it.
-console_settings "$(value runtimeDoor)"
+export ORDO_CONSOLE_DATABASE_URL="$(value databaseUrl)"
+export ORDO_CONSOLE_ORIGIN="$(value url)"
+export ORDO_CONSOLE_LISTEN="127.0.0.1:$port"
+export ORDO_CONSOLE_DATA_DIR="$state/console-data"
+export ORDO_CONSOLE_PAGE_DIR="$state/console-page"
+export ORDO_CONSOLE_DEPLOYMENT=main
+export ORDO_CONSOLE_DOOR_URL="$(value runtimeDoor)"
+export ORDO_CONSOLE_DOOR_SPACE=system
 unset ORDO_CONSOLE_SUPERVISOR_SOCKET ORDO_IDENTITY_URL ORDO_DEPLOYMENT_OWNERS
 mkdir -p "$state/identity-data"
 export ORDO_IDENTITY_DATABASE_URL="$(value identityDatabaseUrl)"

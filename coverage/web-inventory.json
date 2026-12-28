@@ -91,18 +91,15 @@
     "crates/ordo-commandlog/src/value.rs",
     "crates/ordo-conformance/src/golden.rs",
     "crates/ordo-conformance/src/lib.rs",
-    "crates/ordo-console/src/codes.rs",
     "crates/ordo-console/src/config.rs",
     "crates/ordo-console/src/door.rs",
+    "crates/ordo-console/src/door_as.rs",
     "crates/ordo-console/src/error.rs",
     "crates/ordo-console/src/harden.rs",
     "crates/ordo-console/src/identity.rs",
     "crates/ordo-console/src/lib.rs",
-    "crates/ordo-console/src/link.rs",
     "crates/ordo-console/src/main.rs",
     "crates/ordo-console/src/page.rs",
-    "crates/ordo-console/src/passkeys.rs",
-    "crates/ordo-console/src/recover.rs",
     "crates/ordo-console/src/runtime/mod.rs",
     "crates/ordo-console/src/runtime/remote.rs",
     "crates/ordo-console/src/runtime/spec.rs",
@@ -277,7 +274,6 @@
     "crates/ordo-host/src/auth/authenticators.rs",
     "crates/ordo-host/src/auth/ceremony_json.rs",
     "crates/ordo-host/src/auth/claim.rs",
-    "crates/ordo-host/src/auth/console.rs",
     "crates/ordo-host/src/auth/contact.rs",
     "crates/ordo-host/src/auth/decline.rs",
     "crates/ordo-host/src/auth/delegate.rs",
@@ -389,8 +385,6 @@
     "crates/ordo-host/src/signin_ops/admission_ops.rs",
     "crates/ordo-host/src/signin_ops/consent.rs",
     "crates/ordo-host/src/signin_ops/consent/op_names.rs",
-    "crates/ordo-host/src/signin_ops/console_key_ops.rs",
-    "crates/ordo-host/src/signin_ops/console_key_ops/never_exempt.rs",
     "crates/ordo-host/src/signin_ops/credential_ops.rs",
     "crates/ordo-host/src/signin_ops/identity_ops.rs",
     "crates/ordo-host/src/signin_ops/invite_ops.rs",
@@ -431,7 +425,6 @@
     "crates/ordo-identity-service/src/error.rs",
     "crates/ordo-identity-service/src/exchange.rs",
     "crates/ordo-identity-service/src/flows.rs",
-    "crates/ordo-identity-service/src/import.rs",
     "crates/ordo-identity-service/src/invites.rs",
     "crates/ordo-identity-service/src/keys.rs",
     "crates/ordo-identity-service/src/lib.rs",
@@ -571,7 +564,6 @@
     "crates/ordo-signin/src/access_template.rs",
     "crates/ordo-signin/src/admission.rs",
     "crates/ordo-signin/src/ceremonies.rs",
-    "crates/ordo-signin/src/console_keys.rs",
     "crates/ordo-signin/src/contact_email.rs",
     "crates/ordo-signin/src/credentials.rs",
     "crates/ordo-signin/src/email_code.rs",
@@ -605,6 +597,7 @@
     "crates/ordo-signin/src/tenant_origins.rs",
     "crates/ordo-signin/src/tenant_providers.rs",
     "crates/ordo-signin/src/tickets.rs",
+    "crates/ordo-signin/src/unused_tables.rs",
     "crates/ordo-supervisor/src/bin/fake_child.rs",
     "crates/ordo-supervisor/src/child.rs",
     "crates/ordo-supervisor/src/children.rs",
@@ -754,190 +747,6 @@
       "path": "\"/fn/{name}\"",
       "handler": "any(fn_dispatch)",
       "id": "crates/ordo-api/src/router.rs:route-candidate:\"/fn/{name}\", any(fn_dispatch)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/owners\", get(owners_route)",
-      "path": "\"/d/{handle}/api/owners\"",
-      "handler": "get(owners_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/owners\", get(owners_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/setup/begin\", post(setup_begin_route)",
-      "path": "\"/d/{handle}/api/setup/begin\"",
-      "handler": "post(setup_begin_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/setup/begin\", post(setup_begin_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/setup/finish\", post(setup_finish_route)",
-      "path": "\"/d/{handle}/api/setup/finish\"",
-      "handler": "post(setup_finish_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/setup/finish\", post(setup_finish_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/signin/begin\", post(signin_begin_route)",
-      "path": "\"/d/{handle}/api/signin/begin\"",
-      "handler": "post(signin_begin_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/signin/begin\", post(signin_begin_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/signin/finish\", post(signin_finish_route)",
-      "path": "\"/d/{handle}/api/signin/finish\"",
-      "handler": "post(signin_finish_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/signin/finish\", post(signin_finish_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/stepup/begin\", post(stepup_begin_route)",
-      "path": "\"/d/{handle}/api/stepup/begin\"",
-      "handler": "post(stepup_begin_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/stepup/begin\", post(stepup_begin_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/stepup/finish\", post(stepup_finish_route)",
-      "path": "\"/d/{handle}/api/stepup/finish\"",
-      "handler": "post(stepup_finish_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/stepup/finish\", post(stepup_finish_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/recovery\", post(recovery_route)",
-      "path": "\"/d/{handle}/api/recovery\"",
-      "handler": "post(recovery_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/recovery\", post(recovery_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/passkeys/begin\", post(passkeys_begin_route)",
-      "path": "\"/d/{handle}/api/passkeys/begin\"",
-      "handler": "post(passkeys_begin_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/passkeys/begin\", post(passkeys_begin_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/passkeys/finish\", post(passkeys_finish_route),",
-      "path": "\"/d/{handle}/api/passkeys/finish\"",
-      "handler": "post(passkeys_finish_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/passkeys/finish\", post(passkeys_finish_route),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/recovery-codes\", post(recovery_renew_route)",
-      "path": "\"/d/{handle}/api/recovery-codes\"",
-      "handler": "post(recovery_renew_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/recovery-codes\", post(recovery_renew_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/owners/invite\", post(invite_route)",
-      "path": "\"/d/{handle}/api/owners/invite\"",
-      "handler": "post(invite_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/owners/invite\", post(invite_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/owners/remove\", post(remove_route)",
-      "path": "\"/d/{handle}/api/owners/remove\"",
-      "handler": "post(remove_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/owners/remove\", post(remove_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/signout\", post(signout_route)",
-      "path": "\"/d/{handle}/api/signout\"",
-      "handler": "post(signout_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/signout\", post(signout_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/link/begin\", post(link_begin_route)",
-      "path": "\"/d/{handle}/api/door/link/begin\"",
-      "handler": "post(link_begin_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/link/begin\", post(link_begin_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/link/finish\", post(link_finish_route)",
-      "path": "\"/d/{handle}/api/door/link/finish\"",
-      "handler": "post(link_finish_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/link/finish\", post(link_finish_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/stepup/begin\", post(door_stepup_begin_route),",
-      "path": "\"/d/{handle}/api/door/stepup/begin\"",
-      "handler": "post(door_stepup_begin_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/stepup/begin\", post(door_stepup_begin_route),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/stepup/finish\", post(door_stepup_finish_route),",
-      "path": "\"/d/{handle}/api/door/stepup/finish\"",
-      "handler": "post(door_stepup_finish_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/stepup/finish\", post(door_stepup_finish_route),"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/rotate\", post(door_rotate_route)",
-      "path": "\"/d/{handle}/api/door/rotate\"",
-      "handler": "post(door_rotate_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/rotate\", post(door_rotate_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/unlink\", post(door_unlink_route)",
-      "path": "\"/d/{handle}/api/door/unlink\"",
-      "handler": "post(door_unlink_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/unlink\", post(door_unlink_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/keys\", get(door_keys_route)",
-      "path": "\"/d/{handle}/api/door/keys\"",
-      "handler": "get(door_keys_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/keys\", get(door_keys_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/keys/revoke\", post(door_revoke_route)",
-      "path": "\"/d/{handle}/api/door/keys/revoke\"",
-      "handler": "post(door_revoke_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/keys/revoke\", post(door_revoke_route)"
-    },
-    {
-      "kind": "route-candidate",
-      "file": "crates/ordo-console/src/server.rs",
-      "expression": "\"/d/{handle}/api/door/forget\", post(door_forget_route)",
-      "path": "\"/d/{handle}/api/door/forget\"",
-      "handler": "post(door_forget_route)",
-      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/forget\", post(door_forget_route)"
     },
     {
       "kind": "route-candidate",
@@ -4145,27 +3954,6 @@
       "expression": "std.space.admission",
       "symbol": "ADMISSION",
       "id": "crates/ordo-signin/src/admission.rs:operation-candidate:std.space.admission"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-signin/src/console_keys.rs",
-      "expression": "std.deployment.addConsoleKey",
-      "symbol": "ADD",
-      "id": "crates/ordo-signin/src/console_keys.rs:operation-candidate:std.deployment.addConsoleKey"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-signin/src/console_keys.rs",
-      "expression": "std.deployment.consoleKeys",
-      "symbol": "LIST",
-      "id": "crates/ordo-signin/src/console_keys.rs:operation-candidate:std.deployment.consoleKeys"
-    },
-    {
-      "kind": "operation-candidate",
-      "file": "crates/ordo-signin/src/console_keys.rs",
-      "expression": "std.deployment.revokeConsoleKey",
-      "symbol": "REVOKE",
-      "id": "crates/ordo-signin/src/console_keys.rs:operation-candidate:std.deployment.revokeConsoleKey"
     },
     {
       "kind": "operation-candidate",

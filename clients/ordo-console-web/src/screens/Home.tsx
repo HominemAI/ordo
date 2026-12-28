@@ -1,11 +1,9 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { base, handle, type Session } from '../api';
-import { identityMode } from '../identity';
 import { Deployment } from './Deployment';
 import { Deploys } from './Deploys';
 import { Health } from './Health';
 import { Admins } from './Admins';
-import { Owners } from './Owners';
 import { People } from './People';
 import { Runtime } from './Runtime';
 import { Settings } from './Settings';
@@ -48,7 +46,6 @@ const SCREENS = [
   { path: 'shares', name: 'Shares', group: 'deployment' },
   { path: 'grantees', name: 'Grantees', group: 'deployment' },
   { path: 'usage', name: 'Usage', group: 'deployment' },
-  { path: 'owners', name: 'Owners', group: 'deployment', cluster: true },
   { path: 'admins', name: 'Deployment people', group: 'deployment', cluster: true },
 ] as const satisfies readonly { path: string; name: string; group: GroupId; cluster?: true }[];
 
@@ -98,9 +95,7 @@ export function Home(props: { session: Session; onSignedOut: () => void; onSignO
   };
 
   const group = groupOf(screen);
-  // With the identity service the console keeps no owners of its own; the
-  // deployment's people live there. Without it, there are none.
-  const shown = SCREENS.filter((s) => s.group === group && (identityMode() ? s.path !== 'owners' : s.path !== 'admins'));
+  const shown = SCREENS.filter((s) => s.group === group);
 
   return (
     <>
@@ -161,8 +156,7 @@ export function Home(props: { session: Session; onSignedOut: () => void; onSignO
         {screen === 'usage' && <Usage onSignedOut={props.onSignedOut} />}
         {screen === 'shares' && <Shares onSignedOut={props.onSignedOut} />}
         {screen === 'grantees' && <Grantees onSignedOut={props.onSignedOut} />}
-        {screen === 'owners' && !identityMode() && <Owners session={props.session} onSignedOut={props.onSignedOut} />}
-        {screen === 'admins' && identityMode() && <Admins session={props.session} onSignedOut={props.onSignedOut} />}
+        {screen === 'admins' && <Admins session={props.session} onSignedOut={props.onSignedOut} />}
       </main>
     </>
   );

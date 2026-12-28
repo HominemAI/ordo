@@ -1,8 +1,7 @@
 /**
  * Sign-in at the identity service (docs/plan-identity-service.md 5.4).
  *
- * When the console names an identity service (`status.identity`), people
- * sign in there, not here:
+ * People sign in at the service the console's status names, not here:
  *
  * 1. With no token, the page sends the browser to the service's sign-in
  *    page, which sends it back here once signed in.
@@ -29,8 +28,8 @@ import { assertWith } from './webauthn';
 export interface IdentityInfo {
   origin: string;
   audience: string;
-  /** The passkeys' RP ID, from the console's status. Absent on an old console. */
-  rpId?: string;
+  /** The passkeys' RP ID. */
+  rpId: string;
 }
 
 interface Issued {
@@ -46,13 +45,8 @@ let held: Issued | null = null;
 let pending: Promise<string> | null = null;
 
 /** Called once the console's status names the service. */
-export function setIdentity(info: IdentityInfo | null | undefined): void {
-  service = info ?? null;
-}
-
-/** Whether people sign in at the identity service. */
-export function identityMode(): boolean {
-  return service !== null;
+export function setIdentity(info: IdentityInfo): void {
+  service = info;
 }
 
 /** Drop the token held, so the next call asks the service for a new one. */
@@ -148,18 +142,6 @@ function hostUnder(host: string, rpId: string): boolean {
   return h === rp || h.endsWith(`.${rp}`);
 }
 
-/**
- * Whether this page may run the passkey ceremony itself. A status with no
- * `rpId` (an older console) is judged by the service's own host, the
- * service's default RP ID: this page can run it only when it shares that
- * host.
- */
-function ceremonyHere(info: IdentityInfo): boolean {
-  const host = window.location.hostname;
-  if (info.rpId) return hostUnder(host, info.rpId);
-  return hostUnder(host, new URL(info.origin).hostname);
-}
-
 /** How long the page waits to be taken away before it says the redirect failed. */
 const REDIRECT_WAIT_MS = 5000;
 
@@ -172,7 +154,7 @@ const REDIRECT_WAIT_MS = 5000;
 export async function touch(): Promise<void> {
   if (!service) throw new ConsoleCallError('not_signed_in', 'No identity service is set.', 0, false);
   const info = service;
-  if (!ceremonyHere(info)) {
+  if (!hostUnder(window.location.hostname, info.rpId)) {
     window.location.assign(signInUrl(info, '&touch=1'));
     // The page is leaving. If it is still here, the browser did not go.
     await new Promise((resolve) => setTimeout(resolve, REDIRECT_WAIT_MS));

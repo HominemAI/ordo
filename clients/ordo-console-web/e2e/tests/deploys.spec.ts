@@ -33,9 +33,8 @@ test('health from the door, then preview, apply, apply again and roll back the a
   const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Dee');
   await letTouchAge();
 
-  // Health from the door, with no key to link.
+  // Health from the door.
   await expect(page.getByRole('heading', { name: "The deployment's door" })).toBeVisible();
-  await expect(page.getByText('The console is not linked to the deployment yet.')).toHaveCount(0);
   const door = page.getByRole('definition').filter({ hasText: 'ready' });
   await expect(door.first()).toBeVisible();
 

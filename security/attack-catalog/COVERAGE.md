@@ -167,9 +167,9 @@ belong to the guessing-limits rows.
 | `FID-CONSOLE-003` | POST /d/main/api/setup/begin | held | http | console test (`crates/ordo-console/tests/catalog_attacks.rs` `FID_CONSOLE_003`) |
 | `FID-CONSOLE-004` | GET /assets/* and /d/main/api/* | held | http | console test (`crates/ordo-console/tests/catalog_attacks.rs` `FID_CONSOLE_004`) |
 | `FID-CONSOLE-005` | GET /d/main/ (console page) | held | http | console test (`crates/ordo-console/tests/catalog_attacks.rs` `FID_CONSOLE_005`) |
-| `FID-CONSOLE-006` | POST /d/main/api/recovery | held | needs-code | existing: `crates/ordo-console/tests/console.rs` `a_recovery_code_works_once_and_forces_a_new_passkey_and_set`; brute force is not asserted: not covered |
-| `FID-CONSOLE-007` | POST /d/main/api/signin/finish | held | needs-code | existing: `console.rs` `an_owner_signs_in_with_a_passkey`; a foreign passkey is not asserted: not covered |
-| `FID-CONSOLE-008` | console session gate (Need levels) | held | needs-code | not covered: no test calls runtime/apply or door/rotate with a must_enrol session |
+| `FID-CONSOLE-006` | POST /d/main/api/recovery | held | needs-code | surface removed 2026-12-28: the console has no recovery codes. The identity service holds them; see `crates/ordo-identity-service/tests/flows.rs` |
+| `FID-CONSOLE-007` | POST /d/main/api/signin/finish | held | needs-code | surface removed 2026-12-28: the console has no sign-in of its own. People sign in at the identity service; see `crates/ordo-identity-service/tests/flows.rs` |
+| `FID-CONSOLE-008` | console session gate (Need levels) | held | needs-code | surface removed 2026-12-28: a console session is the identity service's token, and no `must_enrol` session exists |
 | `FID-CONSOLE-009` | GET/POST /d/{handle}/api/* | held | needs-code | not covered: cross-deployment handle confusion; `crates/ordo-console/tests/tenants.rs` is the nearest |
 | `FID-EMAIL-001` | POST /auth/email/complete | unclear | http | matrix row (`catalog.rs`) expects today's answer: a first contact address is added without a touch (`replaced:false`). Unclear finding F1; see the board |
 | `FID-EMAIL-002` | POST /auth/email/complete | held | http | matrix row (`catalog.rs`): `403 presence_required`, and the address is unchanged |

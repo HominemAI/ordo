@@ -3,8 +3,8 @@ import { ConsoleCallError, explain, SIGNED_OUT } from '../api';
 import { listGrantees, setGrantee, type GranteeRow, type TenantGrantees } from '../grantees';
 import { when } from '../shares';
 import { listTenants, mayRun, standing, type Tenant } from '../tenants';
+import { withTouch } from '../touch';
 import { ANY_ROLE, TenantPicker } from './Shares';
-import { useDeploymentTouch } from './useDeploymentTouch';
 import './shares.css';
 
 /** The row a turn-off dialog is open for. */
@@ -29,7 +29,6 @@ export function Grantees(props: { onSignedOut: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const act = useCallback(
     async (f: () => Promise<void>) => {
@@ -71,7 +70,7 @@ export function Grantees(props: { onSignedOut: () => void }) {
   // Among members only an owner turns a row on or off.
   const mayChange = mayRun(shown, 'std.space.setGrantee', ['owner']);
 
-  const load = (id: string) => atDeployment(() => listGrantees(id)).then(setData);
+  const load = (id: string) => withTouch(() => listGrantees(id)).then(setData);
 
   const show = (e: FormEvent) => {
     e.preventDefault();
@@ -83,7 +82,7 @@ export function Grantees(props: { onSignedOut: () => void }) {
     if (!data) return;
     const t = data.tenant;
     void act(async () => {
-      await atDeployment(() => setGrantee(t, { grantee: row.grantee, from: row.from, on }));
+      await withTouch(() => setGrantee(t, { grantee: row.grantee, from: row.from, on }));
       setDone(
         on
           ? `${row.grantee} from ${row.from} is let in again.`
@@ -215,7 +214,6 @@ export function Grantees(props: { onSignedOut: () => void }) {
           </button>
         </div>
       </dialog>
-      {prompt}
     </>
   );
 }

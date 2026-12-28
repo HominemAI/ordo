@@ -16,7 +16,7 @@ import {
   type SlowOps,
   type UsageReading,
 } from '../usage';
-import { useDeploymentTouch } from './useDeploymentTouch';
+import { withTouch } from '../touch';
 import './usage.css';
 
 const RANGES = [
@@ -114,7 +114,6 @@ export function Usage(props: { onSignedOut: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const editDialog = useRef<HTMLDialogElement>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const act = useCallback(
     async (f: () => Promise<void>) => {
@@ -184,7 +183,7 @@ export function Usage(props: { onSignedOut: () => void }) {
     }
     setDone(null);
     void act(async () => {
-      const r = await atDeployment(() =>
+      const r = await withTouch(() =>
         setQuota({ space: editing.space, quantity: editing.quantity, limit, grace, periodSecs: editing.periodSecs }),
       );
       setEditing(null);
@@ -546,7 +545,6 @@ export function Usage(props: { onSignedOut: () => void }) {
           </form>
         )}
       </dialog>
-      {prompt}
     </section>
   );
 }

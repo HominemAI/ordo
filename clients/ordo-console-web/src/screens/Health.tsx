@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { ConsoleCallError, explain, get, ready, SIGNED_OUT, type DoorOnly, type Ready, type Runtime } from '../api';
-import type { Link } from '../deployment';
 import { LogLines, StatusFacts } from './runtimeParts';
 
 /** Health from the deployment's door (docs/plan-console.md 4.1). */
@@ -15,7 +14,6 @@ interface DoorHealth {
     message?: string;
   };
   deploy: { nodes?: unknown[]; error?: string; message?: string };
-  link: Link;
 }
 
 function DoorPart(props: { label: string; part: { status?: string; error?: string; message?: string } }) {
@@ -58,7 +56,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
         if (d instanceof ConsoleCallError) {
           if (SIGNED_OUT.has(d.code)) throw d;
           setDoor(null);
-          setDoorNote(d.code === 'not_linked' ? 'The console is not linked to the deployment yet.' : explain(d));
+          setDoorNote(explain(d));
         } else {
           setDoor(d as DoorHealth);
           setDoorNote(null);
@@ -127,30 +125,20 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
       )}
       {door && (
         <>
-          {/* With the identity service there is no link: the console calls the door as you. */}
-          {!door.link.linked && door.link.via !== 'identity-service' ? (
-            <p>
-              The console is not linked to the deployment yet.{' '}
-              <button type="button" className="link" onClick={props.onDeployment}>
-                Link it
-              </button>
-            </p>
-          ) : (
-            <dl className="facts" aria-label="The deployment's door">
-              <DoorPart label="Ready" part={door.ready} />
-              <DoorPart label="Deep check" part={door.deep} />
-              {door.deep.boot && (
-                <>
-                  <dt>Started by</dt>
-                  <dd>
-                    revision {door.deep.boot.revision ?? 'none'}, applied by {door.deep.boot.applied_by ?? 'nobody'}
-                  </dd>
-                </>
-              )}
-              <dt>Nodes</dt>
-              <dd>{door.deploy.error ? <span className="error">{door.deploy.message}</span> : (door.deploy.nodes?.length ?? 0)}</dd>
-            </dl>
-          )}
+          <dl className="facts" aria-label="The deployment's door">
+            <DoorPart label="Ready" part={door.ready} />
+            <DoorPart label="Deep check" part={door.deep} />
+            {door.deep.boot && (
+              <>
+                <dt>Started by</dt>
+                <dd>
+                  revision {door.deep.boot.revision ?? 'none'}, applied by {door.deep.boot.applied_by ?? 'nobody'}
+                </dd>
+              </>
+            )}
+            <dt>Nodes</dt>
+            <dd>{door.deploy.error ? <span className="error">{door.deploy.message}</span> : (door.deploy.nodes?.length ?? 0)}</dd>
+          </dl>
           {door.deep.warnings && door.deep.warnings.length > 0 && (
             <div className="note" role="status" aria-label="Warnings from the deployment">
               <h3>Warnings</h3>
@@ -162,14 +150,6 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
                 ))}
               </ul>
             </div>
-          )}
-          {door.link.rotateDue && (
-            <p className="note" role="status">
-              The console's key is due for rotation.{' '}
-              <button type="button" className="link" onClick={props.onDeployment}>
-                Rotate it
-              </button>
-            </p>
           )}
         </>
       )}

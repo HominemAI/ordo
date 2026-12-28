@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ConsoleCallError, explain, SIGNED_OUT } from '../api';
-import { needsDeploymentTouch, touchDeployment } from '../deployment';
 import {
   attachBucket,
   completeSuccession,
@@ -69,8 +68,7 @@ type Open =
  * Every tenant of the deployment (docs/plan-console.md 4.4): status, members,
  * usage, and the tenants it holds closed. Create, pause, resume, and remove one
  * stuck being set up. Where the deployment owner owns the tenant, export,
- * delete and its file bucket. Every change asks for the owner's touch at the
- * deployment, relayed by the console.
+ * delete and its file bucket. Every change asks for a reauth.
  */
 export function Tenants(props: { onSignedOut: () => void }) {
   const [list, setList] = useState<Tenant[] | null>(null);
@@ -92,8 +90,6 @@ export function Tenants(props: { onSignedOut: () => void }) {
   const [reason, setReason] = useState<string>(RESOLVE_REASONS.resume[0]);
   const [endGrants, setEndGrants] = useState(true);
   const actionDialog = useRef<HTMLDialogElement>(null);
-  const touchDialog = useRef<HTMLDialogElement>(null);
-  const pending = useRef<{ resolve: () => void; reject: (e: unknown) => void } | null>(null);
 
   const load = useCallback(async () => {
     const [r, c] = await Promise.all([listTenants(), listCases()]);
@@ -135,46 +131,9 @@ export function Tenants(props: { onSignedOut: () => void }) {
     if (!open && d.open) d.close();
   }, [open]);
 
-  /** Ask for the touch at the deployment; settle when it is done or dismissed. */
-  const askTouch = () =>
-    new Promise<void>((resolve, reject) => {
-      pending.current = { resolve, reject };
-      touchDialog.current?.showModal();
-    });
-
-  const cancelTouch = () => {
-    touchDialog.current?.close();
-    pending.current?.reject(new DOMException('The touch was cancelled.', 'AbortError'));
-    pending.current = null;
-  };
-
-  const touchNow = async () => {
-    const p = pending.current;
-    pending.current = null;
-    try {
-      await touchDeployment();
-      touchDialog.current?.close();
-      p?.resolve();
-    } catch (e) {
-      touchDialog.current?.close();
-      p?.reject(e);
-    }
-  };
-
-  /** A change at the deployment: the console owner's touch, then the deployment owner's, as asked. */
-  const atDeployment = async <T,>(f: () => Promise<T>): Promise<T> => {
-    try {
-      return await withTouch(f);
-    } catch (e) {
-      if (!needsDeploymentTouch(e)) throw e;
-    }
-    await askTouch();
-    return withTouch(f);
-  };
-
   const change = (f: () => Promise<unknown>, said: string) =>
     act(async () => {
-      await atDeployment(f);
+      await withTouch(f);
       setOpen(null);
       setDone(said);
       await load();
@@ -185,7 +144,7 @@ export function Tenants(props: { onSignedOut: () => void }) {
     const n = name.trim();
     const key = crypto.randomUUID();
     void act(async () => {
-      const r = await atDeployment(() => createTenant(n, owner.trim(), key));
+      const r = await withTouch(() => createTenant(n, owner.trim(), key));
       setName('');
       setOwner('');
       setDone(`Created ${r.created.name}. Its id is ${r.created.space}.`);
@@ -199,7 +158,7 @@ export function Tenants(props: { onSignedOut: () => void }) {
     const departed = succ.departed.split(/[\s,]+/).filter(Boolean);
     if (!tenant.trim() || !principal.trim() || departed.length === 0 || !evidence) return;
     void act(async () => {
-      const r = await atDeployment(() =>
+      const r = await withTouch(() =>
         openSuccession(tenant.trim(), principal.trim(), departed, evidence, reference.trim()),
       );
       setSucc({ tenant: '', principal: '', departed: '', evidence: '', reference: '' });
@@ -218,7 +177,7 @@ export function Tenants(props: { onSignedOut: () => void }) {
       <h1>Tenants</h1>
       <p className="muted">
         Every tenant of the deployment: its status, members and usage. You see how many members a tenant has, never who
-        they are. Every change here asks for your passkey at the deployment.
+        they are. Every change here asks for your passkey.
       </p>
       {list === null && !error && <p className="muted">Loading…</p>}
       {held.length > 0 && (
@@ -343,7 +302,7 @@ export function Tenants(props: { onSignedOut: () => void }) {
                           aria-label={`Export ${t.name}`}
                           onClick={() =>
                             void act(async () => {
-                              const r = await atDeployment(() => exportTenant(t.id));
+                              const r = await withTouch(() => exportTenant(t.id));
                               setDone(`Exported ${t.name} to ${r.exported.bundle} on the deployment.`);
                             })
                           }
@@ -665,7 +624,7 @@ export function Tenants(props: { onSignedOut: () => void }) {
               e.preventDefault();
               const c = open.c;
               void act(async () => {
-                const r = await atDeployment(() => completeSuccession(c.tenant, c.case, endGrants));
+                const r = await withTouch(() => completeSuccession(c.tenant, c.case, endGrants));
                 const s = r.succeeded;
                 setOpen(null);
                 const ended = s.endsGrants
@@ -911,22 +870,6 @@ export function Tenants(props: { onSignedOut: () => void }) {
             </div>
           </form>
         )}
-      </dialog>
-
-      <dialog ref={touchDialog} aria-labelledby="tenant-touch-title" onCancel={cancelTouch}>
-        <h2 id="tenant-touch-title">Touch your passkey for the deployment</h2>
-        <p>
-          This change is made at the deployment, which asks for your own passkey there. One touch covers changes for
-          the next 5 minutes.
-        </p>
-        <div className="actions">
-          <button type="button" className="primary" onClick={() => void touchNow()}>
-            Use my passkey
-          </button>
-          <button type="button" className="link" onClick={cancelTouch}>
-            Cancel
-          </button>
-        </div>
       </dialog>
     </section>
   );

@@ -17,7 +17,7 @@ export interface Stack {
   readonly ordo: string;
   /** The supervised fake host's own address. */
   readonly host: string;
-  /** The deployment's door the console links to (examples/e2e_door.rs). */
+  /** The deployment's door the console calls (examples/e2e_door.rs). */
   readonly door: string;
   /** The identity service people sign in at, and what its host command needs. */
   readonly identity: string;
@@ -152,7 +152,6 @@ const GROUP_OF: Record<string, string> = {
   Shares: 'Deployment',
   Grantees: 'Deployment',
   Usage: 'Deployment',
-  Owners: 'Deployment',
   'Deployment people': 'Deployment',
 };
 

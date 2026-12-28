@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConsoleCallError, explain, SIGNED_OUT } from '../api';
-import { link, usable, type Link } from '../deployment';
 import { listTenants, type Tenant } from '../tenants';
 import {
   deleteSkip,
@@ -17,7 +16,7 @@ import {
   type Target,
   type Window,
 } from '../windows';
-import { useDeploymentTouch } from './useDeploymentTouch';
+import { withTouch } from '../touch';
 import './windows.css';
 
 /** How many times each list shows. */
@@ -94,7 +93,6 @@ function targetWords(t: Target, tenants: string[]): string {
  * change asks for the owner's touch at the deployment.
  */
 export function Windows(props: { onSignedOut: () => void }) {
-  const [state, setState] = useState<Link | null>(null);
   const [list, setList] = useState<Listing | null>(null);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [tenantsError, setTenantsError] = useState<string | null>(null);
@@ -107,12 +105,8 @@ export function Windows(props: { onSignedOut: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const formHeading = useRef<HTMLHeadingElement>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const load = useCallback(async () => {
-    const s = await link();
-    setState(s);
-    if (!usable(s)) return;
     setList(await listWindows());
     try {
       setTenants((await listTenants()).tenants.filter((t) => t.status !== 'reaped'));
@@ -164,7 +158,7 @@ export function Windows(props: { onSignedOut: () => void }) {
   const save = () =>
     act(async () => {
       const lengthMins = Number(draft.lengthMins);
-      const w = await atDeployment(() =>
+      const w = await withTouch(() =>
         setWindow({
           ...(draft.id ? { id: draft.id } : {}),
           target: draft.target,
@@ -183,7 +177,7 @@ export function Windows(props: { onSignedOut: () => void }) {
 
   const remove = (id: string) =>
     act(async () => {
-      await atDeployment(() => deleteWindow(id));
+      await withTouch(() => deleteWindow(id));
       setDeleting(null);
       if (draft.id === id) setDraft(EMPTY);
       setDone(`Deleted window ${id}.`);
@@ -192,7 +186,7 @@ export function Windows(props: { onSignedOut: () => void }) {
 
   const addSkip = (window: string) =>
     act(async () => {
-      const s = await atDeployment(() =>
+      const s = await withTouch(() =>
         skipWindow(window, localToUtc(skip.starts), localToUtc(skip.ends), skip.reason.trim()),
       );
       setSkipping(null);
@@ -203,7 +197,7 @@ export function Windows(props: { onSignedOut: () => void }) {
 
   const removeSkip = (id: string) =>
     act(async () => {
-      await atDeployment(() => deleteSkip(id));
+      await withTouch(() => deleteSkip(id));
       setDone(`Removed skip ${id}.`);
       await load();
     });
@@ -252,11 +246,8 @@ export function Windows(props: { onSignedOut: () => void }) {
         A window is a block of time you set. It does nothing by itself. The list runs from 12 months back to 12 months
         ahead.
       </p>
-      {state === null && !error && <p className="muted">Loading…</p>}
+      {list === null && !error && <p className="muted">Loading…</p>}
 
-      {state && !usable(state) && (
-        <p className="note">The console is not linked to the deployment yet. Link it on the Connection page first.</p>
-      )}
 
       <div role="status">{done && <p className="ok">{done}</p>}</div>
       {error && (
@@ -265,7 +256,7 @@ export function Windows(props: { onSignedOut: () => void }) {
         </p>
       )}
 
-      {state && usable(state) && list && (
+      {list && (
         <>
           <div className="check">
             <input type="checkbox" id="times-utc" checked={utc} onChange={(e) => setUtc(e.target.checked)} />
@@ -610,7 +601,6 @@ export function Windows(props: { onSignedOut: () => void }) {
           </form>
         </>
       )}
-      {prompt}
     </section>
   );
 }

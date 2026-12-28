@@ -7,9 +7,8 @@
 #     E2E_SKIP_BUILD=1 bash clients/ordo-console-web/e2e/run.sh
 #
 # Arguments go to `playwright test`. Playwright starts the throwaway stack
-# (stack.sh), the one with a short touch window (stack-identity.sh) and the
-# one with the console's own sign-in (stack.sh, E2E_SIGN_IN=own), and stops
-# them after the last test.
+# (stack.sh) and the one with a short touch window (stack-identity.sh), and
+# stops them after the last test.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)

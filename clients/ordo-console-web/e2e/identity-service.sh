@@ -1,10 +1,11 @@
 # shellcheck shell=bash
-# Start the real `ordo-identity-service` for a console stack. Sourced by
-# stack.sh and stack-identity.sh, so both start it the same way.
+# Start the real `ordo-identity-service` for a stack. Sourced by stack.sh,
+# stack-identity.sh and examples/teamspace/e2e/stack.sh, so each starts it
+# the same way.
 #
-#     start_identity <binary> <database url> <port> <console origin> <state dir>
+#     start_identity <binary> <database url> <port> <client origin> <state dir>
 #
-# The relying party is `localhost`, the console is listed as a client, and
+# The relying party is `localhost`, the client origin is listed as a client, and
 # the data folder is <state dir>/id-data, where the first start writes the
 # first invite. Returns once /health/ready answers. Sets `identity_pid`, for
 # the caller to stop. Every ORDO_* variable of the caller is cleared first.

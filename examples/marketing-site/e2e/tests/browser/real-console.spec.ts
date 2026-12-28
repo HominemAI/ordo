@@ -9,7 +9,7 @@ import { passkeyDevice } from '../../../../e2e-shared/passkeys.js';
  * The real console, identity service and host, run by the real supervisor
  * (console-stack.sh): browser -> console -> host -> the tenants' database.
  * People sign in at the identity service, and the console calls the host with
- * their token. No console key is made.
+ * their token.
  */
 const stack = () => JSON.parse(readFileSync(`${state}/console.json`, 'utf8'));
 const credentials = `${state}/console-admin-credentials.json`;

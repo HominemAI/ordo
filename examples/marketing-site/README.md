@@ -229,14 +229,10 @@ calls the third host with their token. Its Runtime page restarts only that host.
 campaign data after that restart. Joining, reauth and
 recovery use actual WebAuthn ceremonies and recovery codes.
 
-A second console on 5396 has no identity service. It keeps its own sign-in and
-links to host A with a console key, for `tests/browser/own-sign-in.spec.ts`
-alone. That spec goes when the console key is removed.
-
 CI builds `ordo-console`, `ordo-supervisor` and `ordo-identity-service` alongside the host and CLI, and
 installs `clients/ordo-console-web` before running the suite. Ports can be
-changed with `E2E_REAL_CONSOLE_PORT`, `E2E_RUNTIME_PORT`, `E2E_SUPERVISOR_PORT`,
-`E2E_REAL_IDENTITY_PORT` and `E2E_OWN_CONSOLE_PORT`. The consoles and the identity
+changed with `E2E_REAL_CONSOLE_PORT`, `E2E_RUNTIME_PORT`, `E2E_SUPERVISOR_PORT`
+and `E2E_REAL_IDENTITY_PORT`. The console and the identity
 service each have a disposable database.
 
 Additional journeys cover tenant pause/resume/deletion, live origin changes,

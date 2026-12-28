@@ -21,7 +21,6 @@
     "crates/ordo-host/src/share_ops/op_names.rs": "all",
     "crates/ordo-host/src/signin_ops/admission_ops.rs": "all",
     "crates/ordo-host/src/signin_ops/consent/op_names.rs": "all",
-    "crates/ordo-host/src/signin_ops/console_key_ops/never_exempt.rs": "all",
     "crates/ordo-host/src/signin_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/apply_op.rs": "all",
@@ -32,7 +31,6 @@
     "crates/ordo-host/src/auth/authenticators.rs": "all",
     "crates/ordo-host/src/auth/ceremony_json.rs": "all",
     "crates/ordo-host/src/auth/claim.rs": "all",
-    "crates/ordo-host/src/auth/console.rs": "all",
     "crates/ordo-host/src/auth/contact.rs": [
       "authz_matrix",
       "contact_email",
@@ -389,7 +387,6 @@
     "crates/ordo-host/src/worker.rs": "all",
     "crates/ordo-host/src/woken.rs": "all",
     "crates/ordo-host/src/workers.rs": "all",
-    "crates/ordo-host/src/signin_ops/console_key_ops.rs": "all",
     "crates/ordo-host/src/signin_ops/self_serve_ops.rs": "all",
     "crates/ordo-host/src/signin_ops/tenant_provider_ops.rs": "all"
   }

@@ -42,9 +42,9 @@ use ordo_exec::triggers::{self, ClockRoutine, Listener, Run};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_syntax::{RoutineDecl, RoutineTrigger};
 
-use crate::spaces::Spaces;
+use crate::spaces::{SpaceRefusal, Spaces};
 use crate::woken::{settle, woken_peers, RowBound, NOTHING_CHANGED};
-use crate::worker::{BoxFut, RunHandler, WorkerCtx};
+use crate::worker::{BoxFut, RunHandler, Start, WorkerCtx, TRIGGER_REPEATS_REFUSED};
 
 /// The skip record. One row per run that was not executed, keyed like the
 /// run, so a redelivered run records once.
@@ -237,17 +237,13 @@ pub type Declared = HashMap<String, HashSet<String>>;
 
 /// The setting for [`Tenants`]' idle ceiling: the longest gap, in seconds,
 /// between two drain visits to a tenant whose chain has not moved.
-pub const IDLE_MAX_ENV: &str = "ORDO_TRIGGERS_IDLE_MAX_SECS";
+pub const IDLE_MAX_ENV: &str = crate::settings_declared::TRIGGERS_IDLE_MAX.name;
 /// Its default.
-pub const DEFAULT_IDLE_MAX_SECS: u64 = 10;
+pub const DEFAULT_IDLE_MAX_SECS: u64 = crate::settings_declared::TRIGGERS_IDLE_MAX.default();
 
-/// [`IDLE_MAX_ENV`], or the default when it is unset, zero or not a number.
+/// [`IDLE_MAX_ENV`], checked at boot.
 pub fn idle_max_from_env() -> u64 {
-    std::env::var(IDLE_MAX_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(DEFAULT_IDLE_MAX_SECS)
+    crate::settings_declared::TRIGGERS_IDLE_MAX.checked()
 }
 
 /// The op name on the record of a cursor the drain retired.
@@ -266,6 +262,9 @@ struct Pace {
     caught_up: bool,
     interval: u64,
     next_at: u64,
+    /// The listeners that wait at an entry a newer Ordo wrote, with why.
+    /// Kept between visits: the tenant is not visited while its head stays.
+    waiting: Vec<String>,
 }
 
 /// A routine's cursor under its previous trigger, and the listener that now
@@ -291,6 +290,9 @@ pub struct DrainPass {
     pub retired: Vec<(String, String)>,
     /// Tenants whose database could not be reached, with why.
     pub misses: Vec<String>,
+    /// Every listener that waits at an entry a newer Ordo wrote, in every
+    /// tenant served, visited on this pass or not.
+    pub waiting: Vec<String>,
     /// Paused tenants, not visited: their cursors hold where they are
     /// (`plan-tenant-pause.md` §5).
     pub held: Vec<String>,
@@ -396,7 +398,11 @@ impl Tenants {
             .registered
             .lock()
             .expect("registered set is not poisoned") = registered;
-        let pace = prev.pace.lock().expect("pace is not poisoned").clone();
+        let mut pace = prev.pace.lock().expect("pace is not poisoned").clone();
+        // Which listeners wait is found again for this version's own.
+        for p in pace.values_mut().filter(|p| !p.waiting.is_empty()) {
+            p.caught_up = false;
+        }
         *self.pace.lock().expect("pace is not poisoned") = pace;
         let stale = prev.stale.lock().expect("stale is not poisoned").clone();
         *self.stale.lock().expect("stale is not poisoned") = stale;
@@ -426,7 +432,8 @@ impl Tenants {
         now: u64,
     ) -> Result<DrainPass, PoolError> {
         let mut pass = DrainPass::default();
-        for tenant in self.list_created(control).await {
+        let tenants = self.list_created(control).await;
+        for tenant in &tenants {
             let space = tenant.id.clone();
             // A paused tenant is not drained: its listeners hold their
             // position, and nothing is accumulated that the runner would
@@ -458,7 +465,7 @@ impl Tenants {
             }
             let mine = self.listeners_for(&space, listeners);
             let listeners = &mine[..];
-            self.register_on_reach(control, &pool, &tenant, listeners, now)
+            self.register_on_reach(control, &pool, tenant, listeners, now)
                 .await?;
             let id = LogSpace(space.clone());
             let store = ordo_exec::commandlog::PgStore::new(
@@ -471,9 +478,20 @@ impl Tenants {
                 continue;
             }
             let mut more = false;
+            let mut waiting = Vec::new();
             for l in listeners {
-                let read =
-                    triggers::drain_listener_to(&pool, &store, control, &id, l, limit, now).await?;
+                let drained =
+                    triggers::drain_listener_to(&pool, &store, control, &id, l, limit, now).await;
+                let read = match drained {
+                    Ok(read) => read,
+                    // This listener waits at an entry a newer Ordo wrote. The
+                    // other listeners and tenants go on.
+                    Err(e @ PoolError::NewerForm(_)) => {
+                        waiting.push(format!("{space}: listener `{}`: {e}", l.key()));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 pass.units += read as u64;
                 more |= read == limit;
             }
@@ -483,8 +501,15 @@ impl Tenants {
                     pass.retired.push((space.clone(), old));
                 }
             }
-            self.moved(&space, head, !more, now);
+            self.moved(&space, head, !more, waiting, now);
         }
+        let pace = self.pace.lock().expect("pace is not poisoned");
+        pass.waiting = tenants
+            .iter()
+            .filter_map(|t| pace.get(&t.id))
+            .flat_map(|p| p.waiting.iter().cloned())
+            .collect();
+        drop(pace);
         Ok(pass)
     }
 
@@ -516,12 +541,14 @@ impl Tenants {
         space: &str,
         head: Option<ordo_commandlog::ChainHash>,
         caught_up: bool,
+        waiting: Vec<String>,
         now: u64,
     ) {
         let mut all = self.pace.lock().expect("pace is not poisoned");
         let p = all.entry(space.to_string()).or_default();
         p.head = head;
         p.caught_up = caught_up;
+        p.waiting = waiting;
         p.interval = 1;
         // A listener with more to read is visited again on the next pass,
         // which the supervisor runs at once.
@@ -708,8 +735,8 @@ impl Tenants {
         let id = LogSpace(space.to_string());
         let position = if at_head {
             ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current())
-                .try_len(&id)
-                .await? as u64
+                .try_end(&id)
+                .await?
         } else {
             0
         };
@@ -924,7 +951,7 @@ pub fn wiring_served(
         clock,
         handler: Some(Arc::new(RoutineRunner {
             spaces,
-            each_max: ordo_plan::each::each_max_rows_from_env(),
+            each_max: crate::settings_declared::ROUTINE_EACH_MAX_ROWS.checked() as usize,
             mail,
             functions: functions.clone(),
         })),
@@ -998,6 +1025,15 @@ impl LiveRoutines {
     /// Every tenant held paused on this replica, by id.
     pub fn paused_spaces(&self) -> Vec<String> {
         self.spaces.paused_spaces()
+    }
+
+    /// Whether `space` is served through `pool`'s own connections, and not
+    /// by a database of its own. A tenant that cannot be asked about is not.
+    pub async fn shares(&self, pool: &Pool, space: &str) -> bool {
+        match self.spaces.pool_of(space).await {
+            Ok(own) => own.same_connections(pool),
+            Err(_) => false,
+        }
     }
 
     /// The wiring in force now.
@@ -1135,7 +1171,7 @@ pub fn describe_one(r: &RoutineDecl) -> String {
         notes.push(format!(
             "each row of {}, at most {} a run",
             sources.join(" "),
-            ordo_plan::each::each_max_rows_from_env()
+            crate::settings_declared::ROUTINE_EACH_MAX_ROWS.checked() as usize
         ));
     }
     if r.flags.unguarded {
@@ -1174,12 +1210,12 @@ fn id_list(ids: &[String]) -> String {
 /// rows that name an active member with that level. It reads inside the
 /// run's own transaction, so it sees what the run wrote.
 fn holders(
-    db: &dyn ordo_conformance::write::WriteDb,
+    db: &dyn ordo_write::write::WriteDb,
     schema: &ordo_schema::Schema,
     entity: &str,
     ids: &[String],
     level: &str,
-) -> Result<Vec<String>, ordo_conformance::write::WriteFail> {
+) -> Result<Vec<String>, ordo_write::write::WriteFail> {
     let Some(home) = ordo_schema::routine::acl_home(schema, entity) else {
         return Ok(Vec::new());
     };
@@ -1307,6 +1343,67 @@ pub async fn sink_notices(
 
 // ── the run handler ──────────────────────────────────────────────────────
 
+/// How an execution of a run ended, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ran {
+    /// It wrote, found nothing to change, or was skipped and recorded.
+    Ended,
+    /// An earlier execution of the same run had committed. This one wrote
+    /// nothing and told nobody.
+    AlreadyCommitted,
+}
+
+/// Whose write of a run is in the chain, asked of an execution that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Logged {
+    /// Nobody's, or the read failed. The failure stands.
+    No,
+    /// This execution's own: its commit landed and the answer was lost.
+    ByThis,
+    /// Another execution's.
+    ByAnother,
+}
+
+/// Whose group of the run is in the chain. `wrote` is the id of the first
+/// command this execution built.
+///
+/// The append says so by type. An execution that overlapped the other one,
+/// or came after it, can also fail before its append: it loses a row to it
+/// (a serialization conflict), or a row it would create exists by now. So
+/// any other failure asks the chain. A read that fails answers no, and the
+/// failure stands. So does one of a run whose key may be another run's too
+/// ([`Run::correlation`] is `None`).
+async fn logged_by(
+    exec: &ordo_exec::Executor,
+    e: &ordo_exec::ExecFail,
+    correlation: Option<&ordo_commandlog::CorrelationId>,
+    wrote: Option<&ordo_commandlog::CommandId>,
+) -> Logged {
+    let Some(correlation) = correlation else {
+        return Logged::No;
+    };
+    if matches!(e, ordo_exec::ExecFail::AlreadyLogged(_)) {
+        return Logged::ByAnother;
+    }
+    match entry_of(&exec.pool, &exec.space.0, correlation).await {
+        Ok(Some(entry)) if wrote.is_some() && entry.first.as_ref() == wrote => Logged::ByThis,
+        Ok(Some(_)) => Logged::ByAnother,
+        Ok(None) | Err(_) => Logged::No,
+    }
+}
+
+/// The entry of `correlation` in `space`'s chain, on `pool`, the tenant's
+/// own database.
+async fn entry_of(
+    pool: &Pool,
+    space: &str,
+    correlation: &ordo_commandlog::CorrelationId,
+) -> Result<Option<ordo_exec::commandlog::EntryPlace>, PoolError> {
+    ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current())
+        .try_place_of(&LogSpace(space.to_string()), correlation)
+        .await
+}
+
 /// Runs a routine's body in the run's tenant.
 pub struct RoutineRunner {
     pub spaces: Arc<Spaces>,
@@ -1378,41 +1475,87 @@ pub async fn tell(
 }
 
 impl RoutineRunner {
+    /// Whether an execution of `run` has committed, read from its tenant's
+    /// chain. No for a run whose key may be another run's too, and for one
+    /// whose tenant was deleted, which has no chain.
+    async fn has_committed(&self, run: &Run) -> Result<bool, ordo_fault::Fail> {
+        let Some(correlation) = run.correlation() else {
+            return Ok(false);
+        };
+        let keys = self.spaces.deployment().current().exec.keys.clone();
+        if crate::custody_gone(keys.as_ref(), &run.space.0) {
+            return Ok(false);
+        }
+        let pool = self
+            .spaces
+            .pool_of(&run.space.0)
+            .await
+            .map_err(|e| format!("tenant {}: {e}", run.space.0))?;
+        let entry = entry_of(&pool, &run.space.0, &correlation)
+            .await
+            .map_err(|e| ordo_exec::store_fault_in(&format!("tenant {}", run.space.0), e))?;
+        Ok(entry.is_some())
+    }
+
+    /// Record that `run` was not executed, unless an earlier execution of
+    /// it committed: its settle was lost, and it did its work.
+    async fn skip(
+        &self,
+        run: &Run,
+        pool: &Pool,
+        routine: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<Ran, ordo_fault::Fail> {
+        if self.has_committed(run).await? {
+            eprintln!(
+                "routine {routine}: run {} in {} is finished and not skipped: an earlier \
+                 execution of it had committed",
+                run.run_key, run.space.0
+            );
+            return Ok(Ran::AlreadyCommitted);
+        }
+        record_skip(pool, run, routine, reason, now)
+            .await
+            .map_err(ordo_exec::store_fault)?;
+        Ok(Ran::Ended)
+    }
+
     /// **The pause gate** every run passes, a routine's or a function's: in
     /// a paused tenant the run is recorded in `$routineskips` and not run,
-    /// unless `nopause`. Answers whether it was skipped.
+    /// unless `nopause`. Answers how it ended when it was skipped.
     async fn skip_paused(
         &self,
-        pool: &Pool,
         run: &Run,
+        pool: &Pool,
         name: &str,
         nopause: bool,
         now: u64,
-    ) -> Result<bool, ordo_fault::Fail> {
+    ) -> Result<Option<Ran>, ordo_fault::Fail> {
         if nopause || self.spaces.paused_record(&run.space.0).is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         eprintln!(
             "routine {name}: skipped in tenant {}: the tenant is paused (run {})",
             run.space.0, run.run_key
         );
-        record_skip(pool, run, name, SKIP_PAUSED, now)
-            .await
-            .map_err(ordo_exec::store_fault)?;
-        Ok(true)
+        self.skip(run, pool, name, SKIP_PAUSED, now).await.map(Some)
     }
 
     /// One run of a routine in its tenant: what the supervisor's worker
     /// does with each run it takes ([`RunHandler::handle`]). `active` is
     /// the version the door serves; `pool` is the deployment's database,
-    /// where skips are recorded and notices queued.
+    /// where skips are recorded and notices queued. `start` is told when the
+    /// write has its connection and the body is next: a run still waiting for
+    /// one has not begun.
     pub async fn run(
         &self,
         run: &Run,
         pool: &Pool,
         active: &str,
         clock: &(dyn Fn() -> u64 + Send + Sync),
-    ) -> Result<(), ordo_fault::Fail> {
+        start: Option<&Start>,
+    ) -> Result<Ran, ordo_fault::Fail> {
         // **The tenant's own version** (`plan-versions.md` §1.10): the
         // run executes under the version its tenant is pinned to, and
         // runs a routine only that version declares the same way. The
@@ -1430,13 +1573,23 @@ impl RoutineRunner {
             record_skip(pool, run, &run.listener, SKIP_DELETED, clock())
                 .await
                 .map_err(ordo_exec::store_fault)?;
-            return Ok(());
+            return Ok(Ran::Ended);
         }
-        let bound = self
-            .spaces
-            .resolve(&run.space.0)
-            .await
-            .map_err(|e| format!("tenant {}: {e}", run.space.0))?;
+        let bound = self.spaces.resolve(&run.space.0).await.map_err(|e| {
+            let why = format!("tenant {}: {e}", run.space.0);
+            // Its database could not be reached, or was busy. That keeps its
+            // class, so the run waits and is not failed for it.
+            if matches!(
+                e,
+                SpaceRefusal::Unroutable { .. }
+                    | SpaceRefusal::Unserved { .. }
+                    | SpaceRefusal::Waking { .. }
+            ) {
+                ordo_fault::Fail::Store(ordo_fault::StoreFault::caused_by(e.class(), why, e))
+            } else {
+                why.into()
+            }
+        })?;
         let live = bound.live.clone();
         let schema = &live.fixture.schema;
         let domain = schema.domain.clone().unwrap_or_default();
@@ -1461,38 +1614,38 @@ impl RoutineRunner {
         };
         if let Some(f) = function {
             let name = f.name.name.clone();
-            if self.skip_paused(pool, run, &name, f.nopause, now).await? {
-                return Ok(());
+            if let Some(ran) = self.skip_paused(run, pool, &name, f.nopause, now).await? {
+                return Ok(ran);
             }
+            // Not yet, and not the run's failure: it waits and is spared.
             let Some(functions) = self.functions.get() else {
-                return Err(format!(
+                return Err(ordo_fault::StoreFault::unavailable(format!(
                     "function {name} in {}: this node runs no functions yet",
                     run.space.0
-                )
+                ))
                 .into());
             };
-            return functions
-                .run_triggered(&run.space.0, &name, run, now)
-                .await
-                .map_err(Into::into);
+            functions
+                .run_triggered(&run.space.0, &name, run, now, start)
+                .await?;
+            return Ok(Ran::Ended);
         }
         let Some(routine) = found else {
             eprintln!(
                 "routine run {} in {}: the tenant's version {} declares no routine for \
-                 `{}`; recorded and not run",
+                 `{}`; not run",
                 run.run_key, run.space.0, live.version, run.listener
             );
-            record_skip(pool, run, &run.listener, SKIP_UNDECLARED, now)
-                .await
-                .map_err(ordo_exec::store_fault)?;
-            return Ok(());
+            return self
+                .skip(run, pool, &run.listener, SKIP_UNDECLARED, now)
+                .await;
         };
         let name = routine.name.name.clone();
-        if self
-            .skip_paused(pool, run, &name, routine.flags.nopause, now)
+        if let Some(ran) = self
+            .skip_paused(run, pool, &name, routine.flags.nopause, now)
             .await?
         {
-            return Ok(());
+            return Ok(ran);
         }
         let fixture = bound.view.fixture.clone();
         let actor = format!("{name}@{}", live.version);
@@ -1510,14 +1663,42 @@ impl RoutineRunner {
         let notify = routine.notify.clone();
         let told = Arc::new(Mutex::new(Vec::<String>::new()));
         let telling = told.clone();
-        let work = move |db: &dyn ordo_conformance::write::WriteDb,
-                         log: &mut ordo_conformance::WriteLog| {
+        // Not needed by the runs above, which write nothing in the tenant.
+        // What the body only reads (an `each` list, a peer's rows) is in the
+        // same transaction as what it writes, so it is inside the turn too.
+        let turn = match start {
+            Some(start) => Some(start.write_turn(&bound.view.exec).await?),
+            None => None,
+        };
+        // One group for the run, under the run's own correlation: the chain
+        // refuses it a second time. A key that may name 2 runs has none, and
+        // its group gets a minted one.
+        let correlation = run.correlation();
+        let once = correlation.clone();
+        // The first command this execution builds, which tells its own entry
+        // from another execution's.
+        let wrote = Arc::new(Mutex::new(None::<ordo_commandlog::CommandId>));
+        let writing = wrote.clone();
+        let start = start.cloned();
+        let work = move |db: &dyn ordo_write::write::WriteDb, log: &mut ordo_write::WriteLog| {
+            // The transaction is open: this run has what it waited for.
+            if let Some(start) = &start {
+                start.begin_blocking()?;
+            }
+            // Each try has a log of its own.
+            if let Some(once) = &once {
+                log.open_batch(once.0.clone());
+            }
             let rows = bound_by.rows(
                 db,
                 &fixture.schema,
                 &ordo_schema::routine::touched_entities(&fixture.schema, &routine),
             )?;
             let out = fixture.run_routine_on(db, log, &routine, &actor, &rows, now, each_max)?;
+            *writing.lock().expect("wrote is not poisoned") = log
+                .pending()
+                .and_then(|g| g.commands.first())
+                .map(|c| c.id.clone());
             // Rows that named no tenant at a peer they read per row
             // (`peer <name> at <field>`), or one that refused the call
             // (owner, 2026-12-24), were skipped; the log says so.
@@ -1530,12 +1711,11 @@ impl RoutineRunner {
             );
             // An `each` run that stopped at the limit says so, once it
             // has committed.
-            if out.get("more").and_then(|m| m.as_bool()) == Some(true) {
-                *seen.lock().expect("more is not poisoned") =
-                    out.get("rows").and_then(|n| n.as_u64());
-            }
+            let more = out.get("more").and_then(|m| m.as_bool()) == Some(true);
+            *seen.lock().expect("more is not poisoned") =
+                out.get("rows").and_then(|n| n.as_u64()).filter(|_| more);
             let Some(group) = log.pending() else {
-                return Err(ordo_conformance::write::WriteFail::from(NOTHING_CHANGED));
+                return Err(ordo_write::write::WriteFail::from(NOTHING_CHANGED));
             };
             if let Some(n) = &routine.notify {
                 let mut written: Vec<(String, Vec<String>)> = Vec::new();
@@ -1561,12 +1741,30 @@ impl RoutineRunner {
             }
             Ok(out)
         };
-        let done = bound
+        let mut ran = bound
             .view
             .exec
-            .platform_write_served(bound.log.clone(), woken_peers(&self.spaces), work)
+            .platform_write_served(bound.log.clone(), woken_peers(&self.spaces), turn, work)
             .await;
-        match settle(&self.spaces, &run.space.0, done).await {
+        let logged = match &ran {
+            Ok(_) => Logged::No,
+            Err(ordo_exec::ExecFail::Compile(m)) if m == NOTHING_CHANGED => Logged::No,
+            Err(e) => {
+                let wrote = wrote.lock().expect("wrote is not poisoned").clone();
+                logged_by(&bound.view.exec, e, correlation.as_ref(), wrote.as_ref()).await
+            }
+        };
+        if logged == Logged::ByThis {
+            if let Err(e) = &ran {
+                eprintln!(
+                    "routine {name}: run {} in {} committed, and the answer to its commit was \
+                     lost: {e}",
+                    run.run_key, run.space.0
+                );
+            }
+            ran = Ok(serde_json::Value::Null);
+        }
+        match settle(&self.spaces, &run.space.0, ran).await {
             Ok(true) => {
                 // After the commit, so a run that rolled back tells
                 // nobody. A committed run is not run again (its run is
@@ -1579,6 +1777,17 @@ impl RoutineRunner {
                 }
             }
             Ok(false) => {}
+            Err(_) if logged == Logged::ByAnother => {
+                eprintln!(
+                    "routine {name}: a second execution of run {} in {} (attempt {}) was refused: \
+                     its write is already in the command log as {}. The run is finished",
+                    run.run_key,
+                    run.space.0,
+                    run.attempts,
+                    correlation.map(|c| c.0).unwrap_or_default()
+                );
+                return Ok(Ran::AlreadyCommitted);
+            }
             Err(e) => {
                 let context = format!("routine {name} in {}", run.space.0);
                 return Err(match e {
@@ -1592,7 +1801,7 @@ impl RoutineRunner {
                 "routine {name}: handled {n} rows in tenant {} and more matched; the \
                  limit is {each_max} a run ({}). The next run reads again",
                 run.space.0,
-                ordo_plan::each::EACH_MAX_ROWS_ENV
+                crate::settings_declared::ROUTINE_EACH_MAX_ROWS.name
             );
         }
         let (n, refused) = std::mem::take(&mut *skipped.lock().expect("skipped is not poisoned"));
@@ -1636,8 +1845,17 @@ impl RoutineRunner {
                 eprintln!("routine {name}: the refused rows were not recorded: {e}");
             }
         }
-        Ok(())
+        Ok(Ran::Ended)
     }
+}
+
+/// Count an execution that was refused as a repeat.
+fn ended(run: &Run, ctx: &WorkerCtx, ran: Ran) -> Result<(), ordo_fault::Fail> {
+    if ran == Ran::AlreadyCommitted {
+        ctx.metrics
+            .incr(TRIGGER_REPEATS_REFUSED, &[("listener", &run.listener)]);
+    }
+    Ok(())
 }
 
 impl RunHandler for RoutineRunner {
@@ -1648,7 +1866,30 @@ impl RunHandler for RoutineRunner {
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
             let active = ctx.deployment.current().version.clone();
-            self.run(run, &ctx.pool, &active, &|| ctx.now()).await
+            let ran = self
+                .run(run, &ctx.pool, &active, &|| ctx.now(), None)
+                .await?;
+            ended(run, ctx, ran)
         })
+    }
+
+    /// The attempt is counted once the run's write has its connection.
+    fn carry_out<'a>(
+        &'a self,
+        run: &'a Run,
+        ctx: &'a WorkerCtx,
+        start: &'a Start,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
+        Box::pin(async move {
+            let active = ctx.deployment.current().version.clone();
+            let ran = self
+                .run(run, &ctx.pool, &active, &|| ctx.now(), Some(start))
+                .await?;
+            ended(run, ctx, ran)
+        })
+    }
+
+    fn committed<'a>(&'a self, run: &'a Run) -> BoxFut<'a, Result<bool, ordo_fault::Fail>> {
+        Box::pin(self.has_committed(run))
     }
 }

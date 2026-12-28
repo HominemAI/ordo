@@ -9,6 +9,7 @@ use ordo_api::{
     ParamTy, ReplayLease,
 };
 use ordo_conformance::Pg;
+use ordo_fault::Words;
 
 #[cfg(doc)]
 use crate::deploy;
@@ -287,7 +288,7 @@ impl FixtureExecutor {
 ///
 /// A **database** failure never comes here. It reaches the door as the
 /// pool's typed error, whether a read or a write met it
-/// (`ordo_conformance::write::WriteFail::Store` carries it through the
+/// (`ordo_write::write::WriteFail::Store` carries it through the
 /// protocol), and [`exec_failure`] answers it by its variant through
 /// `ordo_exec::pool_refusal` (AGENTS.md rule 9; owner 2026-12-05,
 /// `rule-9-the-database-error-loses`).
@@ -303,7 +304,7 @@ impl FixtureExecutor {
 ///
 /// # The hazard this seam still carries
 ///
-/// It is a **string** seam. `ordo-conformance`'s write protocol returns
+/// It is a **string** seam. `ordo-write`'s write protocol returns
 /// `Result<_, String>` and encodes its class in a prefix by convention;
 /// nothing in the type system requires a new refusal to carry one, or to
 /// spell it the way the inventory spells it. A typo (`tree_cyle:`) or a
@@ -312,7 +313,7 @@ impl FixtureExecutor {
 /// The protocol's error type is `WriteFail` now, so a store error can no
 /// longer be mistaken for a refusal; a refusal's class is still its prefix.
 /// Typing each refusal's class too needs the wire inventory below
-/// `ordo-api`, where the protocol (`ordo-conformance`, the language layer)
+/// `ordo-api`, where the protocol (`ordo-write`, the language layer)
 /// can name it. Two things stand in for it meanwhile:
 ///
 /// 1. this function no longer enumerates classes by hand — it asks the
@@ -361,11 +362,21 @@ pub fn exec_failure(e: ordo_exec::ExecFail) -> ExecError {
     match e {
         ordo_exec::ExecFail::Peer { code, message } => {
             match ordo_api::ErrorCode::from_class(code).filter(|c| c.executor_raisable()) {
-                Some(c) => ExecError::new(c, message.trim()),
+                Some(c) => ExecError::new(c, message.trim()).with_words(Words::Own),
                 None => ExecError::internal(format!("{code}: {message}")),
             }
         }
-        other => classify(other.to_string()),
+        other => {
+            let e = classify(other.to_string());
+            // Not a database failure, by its type, and a refusal the caller
+            // acts on: its words are Ordo's and the app's. A server fault
+            // stays unmarked, because its text may quote a tier below.
+            if e.code.status().is_client_error() {
+                e.with_words(Words::Own)
+            } else {
+                e
+            }
+        }
     }
 }
 
@@ -659,6 +670,39 @@ mod tests {
         assert_eq!((typed.code, &typed.message), (e.code, &e.message));
         let text = classify(ordo_exec::SATURATED_MESSAGE.to_string());
         assert_eq!(typed.message, text.message);
+    }
+
+    /// What a caller reads for a failure, through the edge's one door.
+    fn answered(e: ExecError) -> String {
+        let e = ordo_api::ApiError::new(e.code, e.message).with_words(e.words);
+        e.envelope()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The type decides what a caller reads, not the text: a refusal that
+    /// quotes `ERROR: ` is shown, and a database error that reads like
+    /// nothing in particular is not.
+    #[test]
+    fn a_refusal_is_shown_and_a_database_error_is_not_whatever_they_say() {
+        use ordo_exec::{ExecFail, PoolError};
+        let own = "`line` is one of `ERROR: `, `INFO: `";
+        let refused = ExecFail::Compile(format!("invalid_param: {own}"));
+        assert_eq!(answered(exec_failure(refused)), own);
+        let odd = "could not extend file base/16384: no space left on device";
+        let driver = std::io::Error::other("the driver's");
+        let lock = PoolError::LockTimeout(ordo_exec::DbDetail::caused_by(odd, driver));
+        for e in [PoolError::db(odd), lock] {
+            let got = answered(exec_failure(ExecFail::Pool(e)));
+            assert_eq!(got, ordo_api::error::DATABASE_WORDS_HIDDEN);
+        }
+        let threw = ordo_fn::FnError::Threw {
+            message: "ERROR: no such city".into(),
+            stack: String::new(),
+        };
+        let got = answered(crate::functions::exec_error(threw));
+        assert!(got.contains("ERROR: no such city"), "{got}");
     }
 
     /// A tenant held closed while its data is brought to the current version

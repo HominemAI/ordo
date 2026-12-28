@@ -12,11 +12,11 @@
 
 mod support;
 use serde_json::json;
+use support::deployment;
 use support::fake_door::{refusal, row, serve};
-use support::operator;
 
-fn run(args: &[String]) -> operator::Outcome {
-    operator::run("tenant-builds", args)
+fn run(args: &[String]) -> deployment::Outcome {
+    deployment::run("tenant-builds", args)
 }
 
 #[test]

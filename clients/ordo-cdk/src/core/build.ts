@@ -22,6 +22,7 @@ import type {
   CondNode,
   Declaration,
   DomainNode,
+  EditionNode,
   EntityNode,
   ExprNode,
   ExternalFieldNode,
@@ -66,19 +67,39 @@ export class TypeSpec {
   readonly kind: FieldKindNode;
   optionalFlag = false;
   uniqueFlag = false;
+  indexFlag = false;
   sealedFlag = false;
   indexedFlag = false;
   publicFlag = false;
   refinableFlag = false;
   inlineFlag = false;
   privateFlag = false;
+  filledFlag = false;
   normalizeName: string | null = null;
   prevNames: string[] | null = null;
   defaultValue: ExprNode | null = null;
   maxValue: ExprNode | null = null;
+  /** `text(64)`: the length bound in characters, from `t.text(64)`. */
+  readonly textMax: number | null;
 
-  constructor(kind: FieldKindNode) {
+  /**
+   * `textMax` is the bound `t.text(n)` passes. The parser takes a positive
+   * integer literal that fits a u32 (`scalar_ty`), and only on `text`.
+   */
+  constructor(kind: FieldKindNode, textMax?: number) {
     this.kind = kind;
+    if (textMax !== undefined) {
+      if (kind.k !== 'scalar' || kind.ty.name !== 'text') {
+        throw new Error('only `text(<n>)` declares a length bound');
+      }
+      if (!Number.isInteger(textMax) || textMax <= 0 || textMax > 4294967295) {
+        throw new Error(
+          '`text(<n>)` bounds the length in characters, so `<n>` is a positive integer ' +
+            `literal, found \`${String(textMax)}\``,
+        );
+      }
+    }
+    this.textMax = textMax ?? null;
   }
 
   /** `?` — the field admits null, or the parameter is not required. */
@@ -89,6 +110,16 @@ export class TypeSpec {
 
   unique(): this {
     this.uniqueFlag = true;
+    return this;
+  }
+
+  /**
+   * `index` — a plain single-column index on an open field, the one-field
+   * form of the entity clause `index (a, b)`. A sealed field's index is the
+   * blind index, `indexed`.
+   */
+  index(): this {
+    this.indexFlag = true;
     return this;
   }
 
@@ -188,6 +219,16 @@ export class TypeSpec {
   }
 
   /**
+   * `$today: date filled` — a parameter the generated client fills when
+   * the caller leaves it out. It is not a default: the value is never in the
+   * artifact, and the door still requires it. A parameter marker only.
+   */
+  filled(): this {
+    this.filledFlag = true;
+    return this;
+  }
+
+  /**
    * `$n: int <= 200`. Upper bound only — the language has no `>=` and no
    * range form, so neither does this.
    */
@@ -215,6 +256,7 @@ export class TypeSpec {
       refuse('external_owned', 'owned', 'the other system owns the rows');
     }
     if (this.uniqueFlag) refuse('external_unsupported', 'unique', 'the other system owns it');
+    if (this.indexFlag) refuse('external_unsupported', 'index', 'the other system owns it');
     if (this.kind.k === 'ref' && this.kind.tree) {
       refuse('external_unsupported', 'tree', 'the other system owns it');
     }
@@ -239,6 +281,7 @@ export class TypeSpec {
       [this.inlineFlag, 'inline'],
       [this.privateFlag, 'private'],
       [this.maxValue !== null, 'max'],
+      [this.filledFlag, 'filled'],
     ] as const) {
       if (flag) refuse('external_unsupported', word, 'an external field takes no such word');
     }
@@ -310,12 +353,19 @@ function fieldNode(name: string, s: TypeSpec): FieldNode {
         'limit is `check`, which is a row invariant the schema can prove',
     );
   }
+  if (s.filledFlag) {
+    throw new Error(
+      `\`${name}\`: \`filled\` marks a parameter the generated client fills, not a field`,
+    );
+  }
   return {
     name,
     kind: s.kind,
     optional: s.optionalFlag,
+    ...(s.textMax !== null ? { textMax: s.textMax } : {}),
     default: s.defaultValue,
     unique: s.uniqueFlag,
+    index: s.indexFlag,
     sealed: s.sealedFlag,
     indexed: s.indexedFlag,
     public: s.publicFlag,
@@ -327,12 +377,21 @@ function fieldNode(name: string, s: TypeSpec): FieldNode {
   };
 }
 
-export function paramNode(name: string, s: TypeSpec): ParamNode {
+/**
+ * One parameter, for an op or a routine. A backend function's `call` takes
+ * a `blob` too, so it passes `{ blob: true }`; nothing else does.
+ */
+export function paramNode(
+  name: string,
+  s: TypeSpec,
+  allow: { readonly blob?: boolean } = {},
+): ParamNode {
   if (s.kind.k !== 'scalar') {
     throw new Error(`\`$${name}\`: a parameter takes a scalar type, never a ref`);
   }
   for (const [flag, word] of [
     [s.uniqueFlag, 'unique'],
+    [s.indexFlag, 'index'],
     [s.sealedFlag, 'sealed'],
     [s.indexedFlag, 'indexed'],
     [s.publicFlag, 'public'],
@@ -349,13 +408,28 @@ export function paramNode(name: string, s: TypeSpec): ParamNode {
   // builder that emitted one would emit a program that does not deploy.
   // Refusing here means the author is told at the line they wrote rather
   // than by a registration gate reading generated source.
-  if (ty.name === 'blob') {
+  if (ty.name === 'blob' && allow.blob !== true) {
     throw new Error(
       `\`$${name}\`: bytes are not a JSON wire value, so \`blob\` is not a parameter ` +
         'type — upload through the blob door, which mints the handle',
     );
   }
-  return { name, ty, max: s.maxValue, default: s.defaultValue };
+  // The parser's refusal, word for word (`param_decl`).
+  if (s.filledFlag && s.defaultValue !== null) {
+    throw new Error(
+      `\`$${name}\` is \`filled\` and has a default — \`filled\` says the generated client ` +
+        'produces the value when the caller does not, so a default would never be ' +
+        'taken; drop one of them',
+    );
+  }
+  return {
+    name,
+    ty,
+    max: s.maxValue,
+    ...(s.textMax !== null ? { textMax: s.textMax } : {}),
+    ...(s.filledFlag ? { filled: true } : {}),
+    default: s.defaultValue,
+  };
 }
 
 // ── sources ──────────────────────────────────────────────────────────────
@@ -709,6 +783,20 @@ export function domain(name: string, version?: string): DomainNode {
   return { kind: 'domain', name, version: version ?? null };
 }
 
+/**
+ * `edition 2`: the language edition the source is written in
+ * (`plan-versions.md` §2.6). A source with no edition line is edition 1.
+ */
+export function edition(n: number): EditionNode {
+  if (!Number.isInteger(n) || n < 1 || n > 4294967295) {
+    throw new Error(
+      `expected an edition number after \`edition\`, found \`${String(n)}\`; write ` +
+        '`edition 1`, `edition 2`, ... (a source with no edition line is edition 1)',
+    );
+  }
+  return { kind: 'edition', number: n };
+}
+
 export interface EntityOptions {
   /** `entity projects (key: proj)` — the typed-id prefix override. */
   readonly key?: string;
@@ -730,6 +818,7 @@ export class Entity implements Sourceable {
   uniqueKeys: string[][] = [];
   indexes: string[][] = [];
   checks: CondNode[] = [];
+  stdSealedFlag = false;
 
   constructor(name: string, fields: Record<string, TypeSpec>, options?: EntityOptions) {
     this.name = name;
@@ -790,6 +879,16 @@ export class Entity implements Sourceable {
     return this;
   }
 
+  /**
+   * `std sealed`: the one line that opts this entity's derived std ops into
+   * the sealed fields. Without it they derive over the open fields only, so
+   * granting the std family cannot disclose a sealed value.
+   */
+  stdSealed(): this {
+    this.stdSealedFlag = true;
+    return this;
+  }
+
   /** Entity line `public`: every field of this entity is public. */
   public(): this {
     this.publicMark = 'public';
@@ -828,6 +927,7 @@ export class Entity implements Sourceable {
       uniqueKeys: this.uniqueKeys,
       indexes: this.indexes,
       checks: this.checks,
+      stdSealed: this.stdSealedFlag,
     };
   }
 }
@@ -1271,6 +1371,7 @@ export function synth(...decls: Synthesizable[]): string {
   checkExternalRefs(nodes);
   checkPeers(nodes);
   checkGrants(nodes);
+  checkEdition(nodes);
   const out = nodes.map(printDeclaration);
   return out.join('\n\n') + '\n';
 }
@@ -1299,6 +1400,13 @@ function checkPeers(nodes: Declaration[]): void {
         );
       }
     }
+  }
+}
+
+/** One `edition` line at most, as the parser requires (`duplicate_edition`). */
+function checkEdition(nodes: Declaration[]): void {
+  if (nodes.filter((n) => n.kind === 'edition').length > 1) {
+    throw new Error('duplicate_edition: a program has one `edition` line; this is a second');
   }
 }
 

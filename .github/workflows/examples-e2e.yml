@@ -30,6 +30,10 @@ on:
       public_only:
         type: boolean
         default: false
+      runs_repeat:
+        description: Also run the routine-run tests alone, each this many times
+        type: string
+        default: ''
   # Called by nightly.yml, one suite after another (owner ruling 2026-11-02).
   workflow_call:
     inputs:
@@ -69,6 +73,7 @@ jobs:
       e2e: ${{ steps.affected.outputs.e2e }}
       e2e_note: ${{ steps.affected.outputs.e2e_note }}
       reached: ${{ steps.affected.outputs.marketing_site_e2e }}
+      runs_reached: ${{ steps.affected.outputs.marketing_runs_e2e }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -209,12 +214,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('examples/marketing-site/e2e/package-lock.json') }}
+          key: playwright-${{ runner.os }}-chromium-firefox-${{ hashFiles('examples/marketing-site/e2e/package-lock.json') }}
 
-      - name: Install Chromium
+      - name: Install Chromium and Firefox
         if: env.REACHED == 'true'
         working-directory: examples/marketing-site/e2e
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox
 
       - name: Start the application S3 fixture
         if: ${{ env.REACHED == 'true' && !inputs.public_only }}
@@ -232,6 +237,20 @@ jobs:
         run: |
           if [ "$PUBLIC_ONLY" = true ]; then
             npx playwright test tests/api/public-never-leaks.spec.ts tests/api/public-cache.spec.ts tests/browser/public-never-leaks.spec.ts
+          else
+            npx playwright test
+          fi
+
+      # A second stack of its own: its owner is enrolled by Firefox.
+      - name: Run the browser use cases in Firefox
+        if: ${{ !cancelled() && env.REACHED == 'true' }}
+        working-directory: examples/marketing-site/e2e
+        env:
+          E2E_BROWSER: firefox
+          PUBLIC_ONLY: ${{ inputs.public_only }}
+        run: |
+          if [ "$PUBLIC_ONLY" = true ]; then
+            npx playwright test tests/browser/public-never-leaks.spec.ts
           else
             npx playwright test
           fi
@@ -261,6 +280,11 @@ jobs:
             coverage-out/toolchain-marketing-${{ inputs.public_only && 'public' || 'site' }}.txt
           if-no-files-found: error
 
+      # 2 replicas on one database: a deadlock Ordo retried fails the job.
+      - name: No deadlock in the Postgres log
+        if: ${{ always() && env.REACHED == 'true' }}
+        run: bash scripts/ci-pg-deadlocks.sh "${{ job.services.postgres.id }}"
+
       - name: Upload journey outcomes, traces and stack logs
         if: ${{ always() && env.REACHED == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -273,6 +297,116 @@ jobs:
             examples/marketing-site/e2e/test-results/
             examples/marketing-site/e2e/report/
             examples/marketing-site/e2e/.stack/*.log
+            examples/marketing-site/e2e/.stack-firefox/*.log
+
+  # The routine-run tests alone (e2e/tests/api/routine-runs.spec.ts), on a
+  # push to `bleeding` that reaches the marketing suite, an addition to the
+  # 2026-12-02 ruling: they guard defects seen only with 2 replicas. The
+  # `marketing` job above runs the same file whenever the whole suite runs.
+  marketing-runs:
+    name: marketing-site routine runs e2e
+    needs: changes-marketing
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
+    timeout-minutes: ${{ vars.ORDO_RUNNERS == 'k8s' && 40 || 75 }}
+
+    services:
+      postgres:
+        image: ${{ (needs.changes-marketing.outputs.runs_reached == 'true' || inputs.runs_repeat) && 'postgres:17' || '' }}
+        env:
+          POSTGRES_USER: ordo
+          POSTGRES_PASSWORD: ordo
+          POSTGRES_DB: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ordo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      REACHED: ${{ (needs.changes-marketing.outputs.runs_reached == 'true' || inputs.runs_repeat) && 'true' || 'false' }}
+      CI: '1'
+      ORDO_PG_HOST: localhost
+      ORDO_PG_PORT: '5432'
+      ORDO_PG_USER: ordo
+      ORDO_PG_PASSWORD: ordo
+      ORDO_PSQL: psql
+
+    steps:
+      - name: Not reached by this change
+        if: env.REACHED != 'true'
+        run: echo "Only a push to bleeding that reaches the marketing suite, or runs_repeat, runs this. Nothing ran." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.REACHED == 'true'
+      - name: Free disk space below the threshold (hosted runners)
+        if: ${{ env.REACHED == 'true' && vars.ORDO_RUNNERS != 'k8s' }}
+        uses: ./.github/actions/free-disk
+        with:
+          min-free-gb: ${{ env.ORDO_MIN_FREE_GB }}
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: env.REACHED == 'true'
+
+      # The suite's cache, which the whole-suite job saves.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.REACHED == 'true'
+        with:
+          shared-key: e2e-marketing-site
+          save-if: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.REACHED == 'true'
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            examples/marketing-site/e2e/package-lock.json
+            examples/marketing-site/web/package-lock.json
+
+      - name: Install psql
+        if: env.REACHED == 'true'
+        run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+
+      - name: Postgres without durable commits (CI only)
+        if: env.REACHED == 'true'
+        run: bash scripts/ci-pg-fast-commits.sh
+
+      - name: Build ordo-host and ordo
+        if: env.REACHED == 'true'
+        run: cargo build -p ordo-host -p ordo-cli
+
+      - name: Install the page and the tests
+        if: env.REACHED == 'true'
+        run: |
+          (cd examples/marketing-site/web && npm ci)
+          (cd examples/marketing-site/e2e && npm ci && npm run typecheck)
+
+      # No browser: these tests are requests and database reads.
+      - name: Run the routine-run tests
+        if: env.REACHED == 'true'
+        working-directory: examples/marketing-site/e2e
+        env:
+          REPEAT: ${{ inputs.runs_repeat || '1' }}
+        run: npx playwright test -c playwright.runs.config.ts --repeat-each="$REPEAT"
+
+      # 2 replicas on one database: a deadlock Ordo retried fails the job.
+      - name: No deadlock in the Postgres log
+        if: ${{ always() && env.REACHED == 'true' }}
+        run: bash scripts/ci-pg-deadlocks.sh "${{ job.services.postgres.id }}"
+
+      - name: Upload outcomes and stack logs
+        if: ${{ always() && env.REACHED == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: marketing-site-runs-e2e-report
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+          path: |
+            examples/marketing-site/e2e/test-results/
+            examples/marketing-site/e2e/report/
+            examples/marketing-site/e2e/.stack-deploy/*.log
 
   changes-teamspace:
     name: changes (teamspace e2e)
@@ -419,12 +553,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('examples/teamspace/e2e/package-lock.json') }}
+          key: playwright-${{ runner.os }}-chromium-firefox-${{ hashFiles('examples/teamspace/e2e/package-lock.json') }}
 
-      - name: Install Chromium
+      - name: Install Chromium and Firefox
         if: env.REACHED == 'true'
         working-directory: examples/teamspace/e2e
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox
 
       # Playwright starts the stack (stack.sh) and stops it at the end.
       - name: Run the use cases

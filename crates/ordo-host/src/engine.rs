@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use ordo_api::{OpKind, OpSpec};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::Pg;
+use ordo_write::Fixture;
 
 #[cfg(doc)]
 use crate::provision;
@@ -263,7 +264,7 @@ pub async fn routed_engine(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     let reads = directory::prefetch(control, credentials, template, directory::Scope::All).await;
     build_directory(
         &mut directory::Cache::default(),
@@ -285,7 +286,7 @@ pub async fn build_directory(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     build_directory_served(
         cache,
         reads,
@@ -309,9 +310,9 @@ pub async fn build_directory_served(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     let read = cache.read(reads, control, credentials, template).await?;
-    let engine = engine_from_directory_served(
+    let mut engine = engine_from_directory_served(
         f,
         served,
         &read.rows,
@@ -321,11 +322,15 @@ pub async fn build_directory_served(
         &delegable::current(),
         &access_template::current(),
     )?;
+    if let Some(home) = &read.before_members {
+        crate::first_program::cut_profile(&mut engine, home);
+    }
     Ok(directory::Directory {
         engine,
         unread: read.unread,
         unread_spaces: read.unread_spaces,
         kept_stale: read.kept_stale,
+        before_members: read.before_members.is_some(),
         dialled: read.dialled,
         databases: read.databases,
     })
@@ -523,6 +528,9 @@ fn served_specs<'f>(
                 if let Some(pin) = op_pin(fx, &s.name) {
                     engine.deploy_op_in(version, &s.name, pin);
                 }
+                if s.kind == OpKind::Read {
+                    engine.note_read(Some(version), &s.name);
+                }
             }
             schemas.push((version.clone(), &fx.schema));
         }
@@ -564,6 +572,9 @@ fn grant_program_ops(
         // catalog publishes.
         if let Some(pin) = op_pin(declared_by, &s.name) {
             engine.deploy_op(&s.name, pin);
+        }
+        if !writes {
+            engine.note_read(None, &s.name);
         }
     }
     profile

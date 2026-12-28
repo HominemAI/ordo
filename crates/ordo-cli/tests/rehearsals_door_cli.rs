@@ -14,15 +14,15 @@
 
 mod support;
 use serde_json::json;
+use support::deployment;
 use support::fake_door::{refusal, row, serve, FakeDoor};
-use support::operator;
 
-fn rehearsals(door: &FakeDoor, rest: &[&str]) -> operator::Outcome {
-    operator::run("rehearsals", &door.args(rest))
+fn rehearsals(door: &FakeDoor, rest: &[&str]) -> deployment::Outcome {
+    deployment::run("rehearsals", &door.args(rest))
 }
 
-fn clones(door: &FakeDoor, rest: &[&str]) -> operator::Outcome {
-    operator::run("clones", &door.args(rest))
+fn clones(door: &FakeDoor, rest: &[&str]) -> deployment::Outcome {
+    deployment::run("clones", &door.args(rest))
 }
 
 #[test]

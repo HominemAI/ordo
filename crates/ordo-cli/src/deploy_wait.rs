@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::operator::Flags;
+use crate::deployment::Flags;
 
 /// The setting that bounds the wait.
 pub const WAIT_SETTING: &str = "ORDO_APPLY_WAIT_SECS";

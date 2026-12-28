@@ -6,7 +6,7 @@
 //! query that stops round-tripping fails loudly; the unsupported remainder
 //! is printed, never silently skipped.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_playground::decompile::decompile;
 use serde_json::Value;
 

@@ -12,12 +12,12 @@
 //! compared field by field would pass for a build where the two renderers
 //! had drifted, which is the only way this can go wrong.
 //!
-//! And the refusals carry the same classes, which is the half an operator
+//! And the refusals carry the same classes, which is the half a deployment owner
 //! meets on a bad day.
 //!
 //! # Why the CLI runs on the test's own thread
 //!
-//! `operator::run` builds a tokio runtime and `block_on`s it, because a
+//! `deployment::run` builds a tokio runtime and `block_on`s it, because a
 //! command with an exit code is what cron consumes. So these are plain
 //! `#[test]`s: the server gets a runtime of its own, kept alive for the
 //! length of the test, and the CLI is invoked from outside it exactly as a
@@ -27,8 +27,8 @@
 
 mod support;
 use ordo_conformance::Pg;
+use support::deployment;
 use support::door::{door, runtime, serve, token, DEP_MANAGER, DEP_OWNER, HOME};
-use support::operator;
 
 const V1: &str = r#"
 entity b {
@@ -63,7 +63,7 @@ op listA unbounded =
   a[name, n, tag]
 "#;
 
-/// Write a program where an operator would keep one.
+/// Write a program where a deployment owner would keep one.
 fn program(tag: &str, text: &str) -> String {
     let dir = std::env::temp_dir().join(format!("ordo-wire-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -80,8 +80,8 @@ fn empty(db: &str) -> Pg {
     pg
 }
 
-fn over_the_wire(path: &str, addr: std::net::SocketAddr, tok: &str) -> operator::Outcome {
-    operator::run(
+fn over_the_wire(path: &str, addr: std::net::SocketAddr, tok: &str) -> deployment::Outcome {
+    deployment::run(
         "apply",
         &[
             path.into(),
@@ -101,8 +101,8 @@ fn over_the_wire(path: &str, addr: std::net::SocketAddr, tok: &str) -> operator:
     )
 }
 
-fn against_the_database(path: &str, db: &str, actor: &str) -> operator::Outcome {
-    operator::run(
+fn against_the_database(path: &str, db: &str, actor: &str) -> deployment::Outcome {
+    deployment::run(
         "apply",
         &[
             path.into(),
@@ -184,7 +184,7 @@ fn a_refusal_over_the_wire_carries_the_direct_paths_class() {
     assert_eq!(direct.code, 1, "{}", direct.report);
 
     // The direct path renders the refusal with the remedy that names the
-    // operator's own path and database; over the wire the class and the
+    // deployment owner's own path and database; over the wire the class and the
     // message are the door's envelope. Both name the same thing.
     assert!(
         direct.report.contains("not activated") && direct.report.contains("B2"),
@@ -264,7 +264,7 @@ fn a_manager_is_refused_over_the_wire_by_name() {
 #[test]
 fn as_is_refused_together_with_host() {
     let path = program("as", V1);
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &[
             path,
@@ -293,7 +293,7 @@ fn a_missing_token_says_where_one_comes_from() {
     let path = program("notoken", V1);
     // The port is deliberately one nothing listens on: if this reached the
     // network the test would fail differently, which is the point.
-    let out = operator::run(
+    let out = deployment::run(
         "apply",
         &[
             path,
@@ -440,7 +440,7 @@ fn a_code_change_alone_is_a_new_version_over_the_wire() {
     );
     // `--bump` reads the number from the door's refusal, raises it in the
     // file, and applies again.
-    let second = operator::run(
+    let second = deployment::run(
         "apply",
         &[
             path.clone(),
@@ -503,7 +503,7 @@ fn a_label_and_a_commit_travel_and_versions_answer_over_the_wire() {
     };
 
     let mut args = with_door(&[&path, "--label", "over the wire", "--no-wait"]);
-    let first = operator::run("apply", &args);
+    let first = deployment::run("apply", &args);
     assert_eq!(first.code, 0, "{}", first.report);
     assert!(
         first.report.contains("label      over the wire\n"),
@@ -516,10 +516,10 @@ fn a_label_and_a_commit_travel_and_versions_answer_over_the_wire() {
     // a second version to compare with.
     std::fs::write(&path, V2).expect("write");
     args.retain(|a| a != "--label" && a != "over the wire");
-    let second = operator::run("apply", &args);
+    let second = deployment::run("apply", &args);
     assert!(second.report.contains("not_activated"), "{}", second.report);
 
-    let label = operator::run("versions", &with_door(&["label", "#2", "staged"]));
+    let label = deployment::run("versions", &with_door(&["label", "#2", "staged"]));
     assert_eq!(label.code, 0, "{}", label.report);
     assert!(
         label.report.starts_with("labelled   #2 · "),
@@ -529,17 +529,17 @@ fn a_label_and_a_commit_travel_and_versions_answer_over_the_wire() {
     assert!(label.report.contains("\"staged\""), "{}", label.report);
 
     let long = "x".repeat(81);
-    let refused = operator::run("versions", &with_door(&["label", "#2", &long]));
+    let refused = deployment::run("versions", &with_door(&["label", "#2", &long]));
     assert_ne!(refused.code, 0);
     assert!(refused.report.contains("at most 80"), "{}", refused.report);
 
-    let over = operator::run("versions", &with_door(&["diff", "#1", "#2"]));
+    let over = deployment::run("versions", &with_door(&["diff", "#1", "#2"]));
     assert_eq!(over.code, 0, "{}", over.report);
     assert!(over.report.contains("  B2  "), "{}", over.report);
 
-    let source = operator::run("versions", &with_door(&["diff", "#1", "#2", "--source"]));
+    let source = deployment::run("versions", &with_door(&["diff", "#1", "#2", "--source"]));
     assert!(!source.report.contains("SCHEMA"), "{}", source.report);
-    let missing = operator::run("versions", &with_door(&["diff", "#1", "#9"]));
+    let missing = deployment::run("versions", &with_door(&["diff", "#1", "#9"]));
     assert_ne!(missing.code, 0);
     assert!(
         missing.report.contains("not_found") && missing.report.contains("#2 · "),
@@ -551,7 +551,7 @@ fn a_label_and_a_commit_travel_and_versions_answer_over_the_wire() {
     let manager = token(DEP_MANAGER);
     let mut m = vec!["label".to_string(), "#1".into(), "nope".into()];
     m.extend(door(addr, &manager));
-    let denied = operator::run("versions", &m);
+    let denied = deployment::run("versions", &m);
     assert_ne!(denied.code, 0, "{}", denied.report);
 }
 
@@ -572,15 +572,15 @@ fn a_version_is_removed_over_the_wire_and_the_active_one_is_refused() {
         v.extend(door(addr, &owner));
         v
     };
-    let first = operator::run("apply", &with_door(&[&path, "--no-wait"]));
+    let first = deployment::run("apply", &with_door(&[&path, "--no-wait"]));
     assert_eq!(first.code, 0, "{}", first.report);
     std::fs::write(&path, V2).expect("write");
-    operator::run("apply", &with_door(&[&path, "--no-wait"]));
+    deployment::run("apply", &with_door(&[&path, "--no-wait"]));
 
-    let bare = operator::run("versions", &with_door(&["remove", "#2"]));
+    let bare = deployment::run("versions", &with_door(&["remove", "#2"]));
     assert_ne!(bare.code, 0);
     assert!(bare.report.contains("--reason"), "{}", bare.report);
-    let active = operator::run(
+    let active = deployment::run(
         "versions",
         &with_door(&["remove", "#1", "--reason", "tidy"]),
     );
@@ -598,10 +598,10 @@ fn a_version_is_removed_over_the_wire_and_the_active_one_is_refused() {
         "x".into(),
     ];
     m.extend(door(addr, &manager));
-    assert_ne!(operator::run("versions", &m).code, 0);
+    assert_ne!(deployment::run("versions", &m).code, 0);
 
     // #2 was stored and never served: no backup can be at it.
-    let gone = operator::run(
+    let gone = deployment::run(
         "versions",
         &with_door(&["remove", "#2", "--reason", "never used"]),
     );
@@ -611,10 +611,10 @@ fn a_version_is_removed_over_the_wire_and_the_active_one_is_refused() {
         "{}",
         gone.report
     );
-    let list = operator::run("versions", &with_door(&["list"]));
+    let list = deployment::run("versions", &with_door(&["list"]));
     assert!(!list.report.contains("#2 · "), "{}", list.report);
 
-    let set = operator::run(
+    let set = deployment::run(
         "versions",
         &with_door(&[
             "set",
@@ -626,7 +626,7 @@ fn a_version_is_removed_over_the_wire_and_the_active_one_is_refused() {
     );
     assert_eq!(set.code, 0, "{}", set.report);
     assert!(set.report.contains("restore window 30d"), "{}", set.report);
-    let bad = operator::run(
+    let bad = deployment::run(
         "versions",
         &with_door(&["set", "restore-window", "soon", "--reason", "x"]),
     );
@@ -651,7 +651,7 @@ fn the_versions_numbers_are_set_over_the_wire_and_a_bad_one_is_named() {
         v.extend(door(addr, &owner));
         v
     };
-    let first = operator::run("apply", &with_door(&[&path, "--no-wait"]));
+    let first = deployment::run("apply", &with_door(&[&path, "--no-wait"]));
     assert_eq!(first.code, 0, "{}", first.report);
 
     for (setting, value, shown) in [
@@ -662,7 +662,7 @@ fn the_versions_numbers_are_set_over_the_wire_and_a_bad_one_is_named() {
         ("windows.list_months", "1", "list months 1  "),
         ("soak.length", "1h", "soak length 1h"),
     ] {
-        let set = operator::run(
+        let set = deployment::run(
             "versions",
             &with_door(&["set", setting, value, "--reason", "the test"]),
         );
@@ -675,7 +675,7 @@ fn the_versions_numbers_are_set_over_the_wire_and_a_bad_one_is_named() {
         ("windows.list_months", "0", "windows.list_months"),
         ("soak.length", "soon", "soak.length"),
     ] {
-        let refused = operator::run(
+        let refused = deployment::run(
             "versions",
             &with_door(&["set", setting, bad, "--reason", "x"]),
         );
@@ -686,14 +686,14 @@ fn the_versions_numbers_are_set_over_the_wire_and_a_bad_one_is_named() {
             refused.report
         );
     }
-    let all = operator::run("versions", &with_door(&["settings"]));
+    let all = deployment::run("versions", &with_door(&["settings"]));
     assert!(
         all.report.contains("max loaded 12") && all.report.contains("list months 1  "),
         "{}",
         all.report
     );
     // The list spans 1 month back to 1 month ahead.
-    let list = operator::run("windows", &with_door(&["list"]));
+    let list = deployment::run("windows", &with_door(&["list"]));
     assert_eq!(list.code, 0, "{}", list.report);
     let head = list.report.lines().next().unwrap_or_default().to_string();
     let span: Vec<i64> = head
@@ -720,38 +720,38 @@ fn revokes_and_windows_answer_the_same_over_the_wire() {
         v.extend(door(addr, &owner));
         v
     };
-    let first = operator::run("apply", &with_door(&[&path, "--no-wait"]));
+    let first = deployment::run("apply", &with_door(&[&path, "--no-wait"]));
     assert_eq!(first.code, 0, "{}", first.report);
     std::fs::write(&path, V2).expect("write");
-    let second = operator::run("apply", &with_door(&[&path, "--no-wait"]));
+    let second = deployment::run("apply", &with_door(&[&path, "--no-wait"]));
     assert!(second.report.contains("not_activated"), "{}", second.report);
 
     // #1 serves. Revoking it needs `--move-to`, and #2 cannot be loaded
     // over this database, so the move is refused by the load gate.
-    let bare = operator::run("versions", &with_door(&["revoke", "#1", "--reason", "x"]));
+    let bare = deployment::run("versions", &with_door(&["revoke", "#1", "--reason", "x"]));
     assert_ne!(bare.code, 0);
     assert!(bare.report.contains("--move-to"), "{}", bare.report);
-    let gated = operator::run(
+    let gated = deployment::run(
         "versions",
         &with_door(&["revoke", "#1", "--reason", "x", "--move-to", "#2"]),
     );
     assert!(gated.report.contains("not_activated"), "{}", gated.report);
 
     // #2 is only marked. Over the door, lifted, then again on the database.
-    let over = operator::run(
+    let over = deployment::run(
         "versions",
         &with_door(&["revoke", "#2", "--reason", "drops a column"]),
     );
     assert_eq!(over.code, 0, "{}", over.report);
-    let report_over = operator::run("versions", &with_door(&["revoked"]));
+    let report_over = deployment::run("versions", &with_door(&["revoked"]));
     assert_eq!(report_over.code, 0, "{}", report_over.report);
     assert!(report_over.report.contains("drops a column"));
-    let lifted = operator::run(
+    let lifted = deployment::run(
         "versions",
         &with_door(&["unrevoke", "#2", "--reason", "ok"]),
     );
     assert_eq!(lifted.code, 0, "{}", lifted.report);
-    let lifted_again = operator::run(
+    let lifted_again = deployment::run(
         "versions",
         &with_door(&["unrevoke", "#2", "--reason", "ok"]),
     );
@@ -760,12 +760,12 @@ fn revokes_and_windows_answer_the_same_over_the_wire() {
         "{}",
         lifted_again.report
     );
-    let again = operator::run(
+    let again = deployment::run(
         "versions",
         &with_door(&["revoke", "#2", "--reason", "drops a column"]),
     );
     assert_eq!(over.report, again.report, "the same words each time");
-    let list = operator::run("versions", &with_door(&["list"]));
+    let list = deployment::run("versions", &with_door(&["list"]));
     assert!(
         list.report.contains("REVOKED \"drops a column\""),
         "{}",
@@ -781,7 +781,7 @@ fn revokes_and_windows_answer_the_same_over_the_wire() {
         "x".into(),
     ];
     m.extend(door(addr, &manager));
-    assert_ne!(operator::run("versions", &m).code, 0);
+    assert_ne!(deployment::run("versions", &m).code, 0);
 
     // Windows: a tenant to name, then the same window both ways.
     rt.block_on(async {
@@ -812,9 +812,9 @@ fn revokes_and_windows_answer_the_same_over_the_wire() {
         "--message",
         "weekly upkeep",
     ];
-    let over = operator::run("windows", &with_door(&set));
+    let over = deployment::run("windows", &with_door(&set));
     assert_eq!(over.code, 0, "{}", over.report);
-    let again = operator::run("windows", &with_door(&set));
+    let again = deployment::run("windows", &with_door(&set));
     assert_eq!(over.report, again.report, "the same words each time");
     let skip = [
         "skip",
@@ -826,22 +826,22 @@ fn revokes_and_windows_answer_the_same_over_the_wire() {
         "--ends",
         "2026-12-31T00:00Z",
     ];
-    let over = operator::run("windows", &with_door(&skip));
+    let over = deployment::run("windows", &with_door(&skip));
     assert_eq!(over.code, 0, "{}", over.report);
-    let over = operator::run("windows", &with_door(&["list"]));
+    let over = deployment::run("windows", &with_door(&["list"]));
     assert_eq!(over.code, 0, "{}", over.report);
     assert!(over.report.contains("skipped by freeze"), "{}", over.report);
     // spc_w is left out of the window.
-    let w = operator::run("windows", &with_door(&["list", "spc_w"]));
+    let w = deployment::run("windows", &with_door(&["list", "spc_w"]));
     assert!(w.report.contains("TIMES (0)"), "{}", w.report);
-    let ghost = operator::run("windows", &with_door(&["list", "spc_ghost"]));
+    let ghost = deployment::run("windows", &with_door(&["list", "spc_ghost"]));
     assert_ne!(ghost.code, 0);
     assert!(ghost.report.contains("spc_ghost"), "{}", ghost.report);
-    let gone = operator::run("windows", &with_door(&["unskip", "freeze"]));
+    let gone = deployment::run("windows", &with_door(&["unskip", "freeze"]));
     assert_eq!(gone.code, 0, "{}", gone.report);
-    let gone = operator::run("windows", &with_door(&["delete", "weekly"]));
+    let gone = deployment::run("windows", &with_door(&["delete", "weekly"]));
     assert_eq!(gone.code, 0, "{}", gone.report);
-    let missing = operator::run("windows", &with_door(&["delete", "weekly"]));
+    let missing = deployment::run("windows", &with_door(&["delete", "weekly"]));
     assert!(
         missing.report.contains("ordo windows list"),
         "{}",
@@ -865,14 +865,14 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
         v.extend(door(addr, &owner));
         v
     };
-    let first = operator::run("apply", &with_door(&[&path, "--no-wait"]));
+    let first = deployment::run("apply", &with_door(&[&path, "--no-wait"]));
     assert_eq!(first.code, 0, "{}", first.report);
 
-    let list = operator::run("versions", &with_door(&["list"]));
+    let list = deployment::run("versions", &with_door(&["list"]));
     assert_eq!(list.code, 0, "{}", list.report);
     assert!(list.report.starts_with("VERSIONS (1,"), "{}", list.report);
     assert!(list.report.contains("<- active"), "{}", list.report);
-    let show = operator::run("versions", &with_door(&["show", "#1"]));
+    let show = deployment::run("versions", &with_door(&["show", "#1"]));
     assert_eq!(show.code, 0, "{}", show.report);
     assert!(
         show.report.starts_with("version    #1 · "),
@@ -880,7 +880,7 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
         show.report
     );
     assert!(show.report.contains("ACTIVATIONS (1,"), "{}", show.report);
-    let none = operator::run("versions", &with_door(&["show", "#9"]));
+    let none = deployment::run("versions", &with_door(&["show", "#9"]));
     assert_ne!(none.code, 0);
     assert!(
         none.report.contains("no version is stored"),
@@ -890,10 +890,26 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
 
     // #1 already serves; a rollback to it changes nothing. A number that
     // names nothing is refused.
-    let same = operator::run("rollback", &with_door(&["--version", "#1"]));
+    // Production, the default: the deployment is named back first. A
+    // program with no domain is named by its home space.
+    let unnamed = deployment::run("rollback", &with_door(&["--version", "#1"]));
+    assert_eq!(unnamed.code, 1, "{}", unnamed.report);
+    let name = unnamed
+        .report
+        .strip_prefix("deployment ")
+        .and_then(|r| r.split_once(" (production)"))
+        .map(|(n, _)| n.to_string())
+        .expect("the refusal names the deployment");
+    let same = deployment::run(
+        "rollback",
+        &with_door(&["--version", "#1", "--confirm-deployment", &name]),
+    );
     assert_eq!(same.code, 0, "{}", same.report);
     assert!(same.report.contains("already active"), "{}", same.report);
-    let ghost = operator::run("rollback", &with_door(&["--version", "#9"]));
+    let ghost = deployment::run(
+        "rollback",
+        &with_door(&["--version", "#9", "--confirm-deployment", &name]),
+    );
     assert_ne!(ghost.code, 0);
     assert!(
         ghost.report.contains("#1 · "),
@@ -902,7 +918,7 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
     );
 
     // The deployment says what applying this program would do.
-    let plan = operator::run("plan", &with_door(&[&path]));
+    let plan = deployment::run("plan", &with_door(&[&path]));
     assert_eq!(plan.code, 0, "{}", plan.report);
     assert!(plan.report.contains("matches"), "{}", plan.report);
 
@@ -939,7 +955,7 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
             .await
             .expect("$quotas");
     });
-    let fleet = operator::run("fleet", &with_door(&[]));
+    let fleet = deployment::run("fleet", &with_door(&[]));
     assert_eq!(fleet.code, 0, "{}", fleet.report);
     let line = fleet
         .report
@@ -972,7 +988,7 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
         ]);
         v
     };
-    let set = operator::run(
+    let set = deployment::run(
         "quota",
         &quota(&[
             "set",
@@ -994,7 +1010,7 @@ fn versions_rollback_plan_fleet_and_quota_answer_over_the_wire() {
         "{}",
         set.report
     );
-    let shown = operator::run("quota", &quota(&["show", "--space", "spc_fleet"]));
+    let shown = deployment::run("quota", &quota(&["show", "--space", "spc_fleet"]));
     assert_eq!(shown.code, 0, "{}", shown.report);
     assert!(shown.report.contains("requests"), "{}", shown.report);
     assert!(shown.report.contains("limit 100"), "{}", shown.report);
@@ -1014,17 +1030,17 @@ fn a_door_command_with_no_host_is_refused_naming_the_flag() {
         ("plan", vec!["p.ordo", "--against", "somedb"]),
     ] {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let out = operator::run(cmd, &args);
+        let out = deployment::run(cmd, &args);
         assert_eq!(out.code, 2, "{cmd}: {}", out.report);
         assert!(out.report.contains("--host"), "{cmd}: {}", out.report);
         let mut with_db = args.clone();
         with_db.extend(["--db".to_string(), "somedb".to_string()]);
-        let out = operator::run(cmd, &with_db);
+        let out = deployment::run(cmd, &with_db);
         assert_eq!(out.code, 2, "{cmd} --db: {}", out.report);
         assert!(out.report.contains("--host"), "{cmd} --db: {}", out.report);
         let mut with_direct = args.clone();
         with_direct.push("--direct".to_string());
-        let out = operator::run(cmd, &with_direct);
+        let out = deployment::run(cmd, &with_direct);
         assert_eq!(out.code, 2, "{cmd} --direct: {}", out.report);
         assert!(
             out.report.contains("no direct path") && out.report.contains("--host"),
@@ -1044,7 +1060,7 @@ fn apply_and_rollback_name_both_flags_when_given_neither() {
         } else {
             vec!["--version".into(), "#1".into()]
         };
-        let out = operator::run(cmd, &args);
+        let out = deployment::run(cmd, &args);
         assert_eq!(out.code, 2, "{cmd}: {}", out.report);
         assert!(out.report.contains("--host"), "{cmd}: {}", out.report);
         assert!(out.report.contains("--direct"), "{cmd}: {}", out.report);
@@ -1054,7 +1070,7 @@ fn apply_and_rollback_name_both_flags_when_given_neither() {
             "--host".to_string(),
             "http://127.0.0.1:1".to_string(),
         ]);
-        let out = operator::run(cmd, &both);
+        let out = deployment::run(cmd, &both);
         assert_eq!(out.code, 2, "{cmd}: {}", out.report);
         assert!(out.report.contains("name one"), "{cmd}: {}", out.report);
     }

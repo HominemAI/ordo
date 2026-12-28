@@ -753,9 +753,13 @@ export default {
   make the code safe to run twice.
 - A run gets 15 minutes of wall time unless the function's `limit wall` or
   `ORDO_FN_TRIGGER_WALL_SECS` says otherwise. Its other limits are a page
-  call's. A replica runs
-  its routines and triggered functions one after another, so a slow function
-  delays the runs behind it.
+  call's.
+- Runs go in parallel, beside page calls. A tenant that already has as many
+  function calls running on the replica as it may have leaves the run waiting.
+  A run that waited loses no attempt.
+- 2 executions of 1 run can overlap: a replica that is cut off may still be
+  running the code when another replica takes the run over. The key covers
+  that too, so send `runKey` with every call that must happen once.
 - In a paused tenant the run is skipped and written to `$routineskips`.
   Write `nopause` to run it anyway.
 - The page cannot call it: `POST /fn/nightlyDigest` answers as for a

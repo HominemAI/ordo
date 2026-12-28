@@ -1,5 +1,6 @@
 //! Who may call a platform op: owner-only, default roles, manager reach, and the name test.
 
+use super::families::{declared, Who};
 use super::person_scoped;
 
 /// Which platform ops are **owner-only**.
@@ -11,7 +12,13 @@ use super::person_scoped;
 /// pushes deployments to hand out owner); the exit ops are the owner's
 /// alone, because ending a space and disclosing all of it are not
 /// administration.
+///
+/// A declared family says so on each op's row ([`super::families`]); the
+/// list below is the families not declared there.
 pub fn owner_only(name: &str) -> bool {
+    if let Some((_, op)) = declared(name) {
+        return op.who != Who::Manager;
+    }
     name == crate::exit_ops::EXPORT
         || name == crate::exit_ops::IMPORT
         || name == crate::exit_ops::DELETE
@@ -78,76 +85,9 @@ pub fn owner_only(name: &str) -> bool {
         // E3. Who is in a space, and at what level, is the owner's to
         // decide. See `crate::member_ops` for why a manager may not.
         || crate::member_ops::OPS.contains(&name)
-        // E4. How open a space is, is the owner's to decide, and to read.
-        || name == crate::admission::SET_ADMISSION
-        || name == crate::admission::ADMISSION
-        // Which other sites' pages may read the tenant's answers is the
-        // owner's to decide, and to read (`design-public-path.md` §8).
-        || crate::tenant_origins::OPS.contains(&name)
-        // Which calling spaces of other deployments the tenant lets in is
-        // its owner's to decide (owner, 2026-12-15,
-        // `federation-service-calls-past-own-space` ask 1). The list is the
-        // owner's and the managers' to read, as `callersOf` is.
-        || name == crate::space_grantees::SET_GRANTEE
-        // E6. Making a person, and taking a credential from a person, are
-        // the owner's.
-        || crate::credential_ops::OPS.contains(&name)
-        // Recovery R5. Restoring a person's way in, and making a tenant's
-        // owner, are the deployment owner's, and answer in its own space.
-        || crate::identity_ops::OPS.contains(&name)
-        // P2. Whether a sign-in gives a person a tenant, and how many
-        // sign-ups an hour, is the deployment's and answers in its own space.
-        || crate::self_serve::OPS.contains(&name)
-        // Observed op cost (`plan-tiers.md`, ruled 2026-10-23) is the
-        // deployment owner's to read, and answers in its own space.
-        || crate::observed_cost::OPS.contains(&name)
         // G14. Which consoles may sign in as the deployment owner is the
         // owner's, and the ops answer only in the deployment's own space.
         || crate::console_keys::OPS.contains(&name)
-        // Backend functions. The app secrets are the deployment owner's, and
-        // the ops answer only in the deployment's own space.
-        || crate::secrets::OPS.contains(&name)
-        // Backend functions. Every function run, and its log, is the
-        // deployment owner's to read, in the deployment's own space.
-        || crate::fn_runs::OPS.contains(&name)
-        // G4. The list of every tenant is the deployment owner's, and the
-        // op answers only in the deployment's own space.
-        || crate::fleet::OPS.contains(&name)
-        // G7. Every setting the deployment took, and from where, is the
-        // deployment owner's, in the deployment's own space.
-        || crate::settings::OPS.contains(&name)
-        // G9. How much a tenant may use is the deployment owner's to read and
-        // set, and the ops answer only in the deployment's own space.
-        || crate::quotas::OPS.contains(&name)
-        // G8. The deployment's own security record names suspects across
-        // every tenant: the deployment owner's, in its own space.
-        || crate::security_record::OPS.contains(&name)
-        // §7A. Whether a new guest may be made is the deployment's.
-        || crate::auth::guest::OPS.contains(&name)
-        // Whether a person must have a verified email address is the app
-        // developer's, and the op answers only in the deployment's space.
-        || crate::contact_email::OPS.contains(&name)
-        // How long sessions last: the app developer's layer answers in the
-        // deployment's own space; a tenant's own values are its owner's,
-        // unless the app developer's access template says otherwise.
-        || name == crate::session_policy::SET_APP
-        || name == crate::session_policy::SET_TENANT
-        // L1. A tenant's own choice of how long its links live is the tenant
-        // owner's. Minting, revoking and listing are the manager's and the
-        // owner's, like `share`.
-        || name == crate::share_links::SET_LINK_LIFETIME
-        // A tenant's link password limits are its owner's. The app
-        // developer's answer only in the deployment's own space.
-        || name == crate::share_links::SET_PASSWORD_LIMITS
-        || name == crate::share_links::SET_APP_PASSWORD_LIMITS
-        // The password slowdown: the app developer's answers only in the
-        // deployment's own space; a tenant's own values are its owner's,
-        // unless the app developer's access template says otherwise.
-        || crate::guess_limits::OPS.contains(&name)
-        // Which touches tenants may choose is the deployment owner's, in its
-        // own space; a tenant's own choice is its owner's (owner,
-        // 2026-11-05). Reading a tenant's touches is the manager's too.
-        || crate::tenant_touches::owner_only(name)
         // 27ar. Pausing a tenant is a deployment operation (owner,
         // 2026-10-05), and the two answer only in its own space.
         || crate::pause::deployment_scoped(name)
@@ -176,17 +116,12 @@ pub fn default_roles(name: &str) -> &'static [ordo_identity::principal::Role] {
     }
 }
 
-/// Recovery ops a tenant's **manager** may reach at the door, besides its
-/// owners: a tenant's recovery of a member and the approval of one. Whether a
-/// manager may in fact is the app developer's setting
-/// (`ORDO_RECOVERY_MANAGERS`, off unless set) and the tenant's own, and the
-/// op checks both, so the door grant alone opens nothing.
+/// Ops a tenant's **manager** may reach at the door besides its owners,
+/// where the app developer and the tenant allow it: a tenant's recovery of a
+/// member, the approval of one, and an objection to a case
+/// ([`Who::OwnerOrAllowedManager`]).
 pub fn manager_reachable(name: &str) -> bool {
-    name == crate::identity_ops::RECOVER_MEMBER
-        || name == crate::identity_ops::APPROVE_MEMBER_RECOVERY
-        // A manager objects to a case about the tenant's owner (owner,
-        // 2026-10-24). The op refuses anyone but an active manager.
-        || name == crate::identity_ops::OBJECT_TO_CASE
+    declared(name).is_some_and(|(_, op)| op.who == Who::OwnerOrAllowedManager)
 }
 
 pub use super::all_names::is_platform_op;

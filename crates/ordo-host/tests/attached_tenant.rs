@@ -136,7 +136,7 @@ use axum::body::Body;
 use axum::http::{Method, Request};
 use futures::StreamExt;
 use ordo_api::InvalidationBus;
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::creds::Dir;
 use ordo_exec::route::{AttachedPools, PoolResolver};
 use ordo_exec::spacedb::{DbAttachment, DbCustody};

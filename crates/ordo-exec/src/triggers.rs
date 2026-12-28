@@ -49,11 +49,16 @@
 //! already the only way a non-evictable kind leaves the calculation.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use ordo_commandlog::{Actor, ChainedGroup, CommandGroup, CommandKind, SpaceId};
+use ordo_commandlog::{read_group, Actor, CommandGroup, CommandKind, CorrelationId, SpaceId};
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
+use sha2::{Digest, Sha256};
 
-use ordo_conformance::write::WriteDb;
+use ordo_write::write::WriteDb;
+
+use ordo_pool::clock::DB_NOW;
+use ordo_pool::lease::{Claim, KeyColumn, Lease, Leases, Queue, Settle};
 
 use crate::{prune, sql_lit, Pool, PoolError, SecurityLogTx, TxConn};
 
@@ -262,10 +267,13 @@ pub struct Batch {
 /// publishes work and effect in the same instant. There is no outbox and no
 /// delivery bookkeeping because there is no window for one to cover.
 ///
-/// The batch id is derived from `(space, listener, first_at)` of the batch
-/// it opened — deterministic, so a retried transaction that re-opens the
-/// same batch produces the same run key and §7's "redelivery is a no-op"
-/// holds through a retry as well as through a redelivery.
+/// **The batch id is unique**: `b-<listener>-<opened at>-<uuid>`, drawn as
+/// the batch opens and kept while it is open. The time alone is not enough.
+/// 2 batches opened in the same second had one id and so one run key, and
+/// [`fire_due`] dropped the second while the first run was queued. It is not
+/// derived from the first event either: a replayed window can open with the
+/// same event and carry newer ones. A transaction that is retried rolled its
+/// batch back, so nothing needs the id to come out the same.
 pub async fn accumulate(
     tx: &TxConn,
     listener: &Listener,
@@ -273,11 +281,11 @@ pub async fn accumulate(
     now: u64,
 ) -> Result<(), PoolError> {
     let key = listener.key();
-    let batch = format!("b-{}-{}", key, now);
+    let batch = format!("b-{key}-{now}-");
     tx.rows(&format!(
         "INSERT INTO \"$triggerbatches\" \
            (\"space\", \"listener\", \"batch\", \"first_at\", \"last_at\", \"ids\", \"events\") \
-         VALUES ({space}, {lk}, {b}, {now}, {now}, {ids}, {evs}) \
+         VALUES ({space}, {lk}, {b} || gen_random_uuid(), {now}, {now}, {ids}, {evs}) \
          ON CONFLICT (\"space\", \"listener\") DO UPDATE SET \
            \"last_at\" = {now}, \
            \"ids\" = CASE WHEN position({id_probe} in \"$triggerbatches\".\"ids\") > 0 \
@@ -413,7 +421,7 @@ pub async fn fire_due_holding(
             tx.rows(&format!(
                 "INSERT INTO \"$triggerruns\" \
                    (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\") \
-                 VALUES ({}, {}, {}, {}, {now}) \
+                 VALUES ({}, {}, {}, {}, {DB_NOW}) \
                  ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
                 sql_lit(&b.space.0),
                 sql_lit(&run_key),
@@ -465,7 +473,7 @@ fn encode_payload(b: &Batch) -> String {
     )
 }
 
-// ── runs: claim, finish, retry, dead-letter ──────────────────────────────
+// ── runs: claim, settle, dead-letter ──────────────────────────────
 
 /// One unit of routine work, claimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,13 +481,71 @@ pub struct Run {
     pub space: SpaceId,
     pub run_key: String,
     pub listener: String,
+    /// Which attempt this is, from 1. Claims that never began, and ones that
+    /// were spared, are not among them.
     pub attempts: i32,
     pub batch: String,
     pub ids: Vec<String>,
     pub events: Vec<String>,
 }
 
+/// **The correlation of the one command group a run may commit**: `run-`
+/// and 32 hex digits, the start of the SHA-256 of the tenant's id, a newline
+/// and the run key.
+///
+/// The chain holds a correlation once in a tenant, so a run executed twice
+/// commits once. Every attempt has the same key and so the same correlation.
+/// The tenant is in it because a clock run has one key in every tenant, and
+/// a correlation names one group of the deployment.
+///
+/// A digest and not the key, because a key holds `:` and `@` and passes 64
+/// bytes, and `ordo_secevent::correlation::adopt` replaces such an id: the
+/// key release of a revert (`rev-run-...`) would no longer name the revert.
+///
+/// `None` for a key that may name more than 1 run ([`names_one_run`]). Such
+/// a run is logged under a minted correlation, as every run once was: the
+/// chain must not refuse the second run's own changes.
+pub fn run_correlation(space: &SpaceId, run_key: &str) -> Option<CorrelationId> {
+    if !names_one_run(run_key) {
+        return None;
+    }
+    let digest = Sha256::digest(format!("{}\n{run_key}", space.0));
+    Some(CorrelationId(format!(
+        "run-{}",
+        &ordo_crypto::hex(&digest)[..32]
+    )))
+}
+
+/// Whether `run_key` can never be another run's too.
+///
+/// A clock run's cannot: a schedule fires at most once a second. A batch's
+/// cannot when its id ends in the uuid [`accumulate`] draws. A replica of
+/// the version before opens batches whose id ends in the second, and 2 of
+/// those can share one key while a rollout goes on.
+fn names_one_run(run_key: &str) -> bool {
+    if run_key.starts_with("clock-") {
+        return true;
+    }
+    let Some((batch, _routine)) = run_key.rsplit_once(':') else {
+        return false;
+    };
+    let id = batch.as_bytes();
+    let Some(at) = id.len().checked_sub(37) else {
+        return false;
+    };
+    id[at] == b'-'
+        && id[at + 1..].iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 impl Run {
+    /// [`run_correlation`] of this run.
+    pub fn correlation(&self) -> Option<CorrelationId> {
+        run_correlation(&self.space, &self.run_key)
+    }
+
     /// The `$trigger` this run hands its body.
     pub fn context(&self, at: u64) -> TriggerContext {
         TriggerContext {
@@ -492,53 +558,102 @@ impl Run {
     }
 }
 
-/// How many attempts a run gets before it dead-letters.
-///
-/// Engine-pinned. §7 says "failures retry with backoff, then dead-letter as
-/// an operator alert" and gives no number, and no document in the corpus
-/// does. A number is required for the sentence to be implementable at all,
-/// so it is named here where an operator can find it rather than buried at a
-/// call site.
+/// How many counted attempts a run gets before it dead-letters, when nothing
+/// sets it. §7 says "failures retry with backoff, then dead-letter" and
+/// gives no number.
 pub const MAX_ATTEMPTS: i32 = 5;
 
-/// Exponential, capped. Attempt 1 waits a second, attempt 5 waits sixteen.
-pub fn backoff_secs(attempts: i32) -> u64 {
-    1u64 << attempts.clamp(0, 6)
+/// The longest wait between attempts, in seconds, when nothing sets it.
+pub const BACKOFF_MAX_SECS: u64 = 64;
+
+/// Exponential, capped at `max` seconds. Attempt 1 waits 2 seconds, attempt
+/// 4 waits 16.
+pub fn backoff_secs(attempts: i32, max: u64) -> u64 {
+    (1u64 << attempts.clamp(0, 62)).min(max)
 }
 
-/// Claim up to `n` runs that are due for an attempt.
+/// How often a failed run is tried, and how long it waits in between
+/// (`ORDO_TRIGGERS_MAX_ATTEMPTS`, `ORDO_TRIGGERS_BACKOFF_MAX_SECS`), and how
+/// many rounds one gets that loses every try to other writes
+/// ([`MAX_ROUNDS_ENV`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retries {
+    pub max_attempts: i32,
+    pub backoff_max_secs: u64,
+    pub max_rounds: i32,
+}
+
+/// How many rounds a run may lose before it is dead-lettered.
+pub const MAX_ROUNDS_ENV: &str = "ORDO_TRIGGERS_MAX_ROUNDS";
+/// 20 rounds are about a quarter of an hour of waits with the default
+/// backoff, and the rounds themselves: longer than a burst of writes.
+pub const MAX_ROUNDS: i32 = 20;
+
+impl Default for Retries {
+    fn default() -> Retries {
+        Retries {
+            max_attempts: MAX_ATTEMPTS,
+            backoff_max_secs: BACKOFF_MAX_SECS,
+            max_rounds: MAX_ROUNDS,
+        }
+    }
+}
+
+/// `$triggerruns` as a queue of leases. Replicas of the version before
+/// claimed its rows with a flag.
+pub const RUNS: Queue = Queue {
+    table: "$triggerruns",
+    key: &[
+        KeyColumn {
+            name: "space",
+            ty: "text",
+        },
+        KeyColumn {
+            name: "run_key",
+            ty: "text",
+        },
+    ],
+    due: "next_attempt",
+    tenant: "space",
+    then_by: &["run_key"],
+    payload: &["listener", "payload"],
+    old_claims: true,
+};
+
+/// Claim up to `n` runs that are due for an attempt, none of a tenant in
+/// `skip`, each with the lease that keeps it (`ordo_pool::lease`). A replica that stops leaves its runs
+/// to come due again when their leases end.
 ///
-/// `FOR UPDATE SKIP LOCKED` for the reason `claim_jobs` gives: replicas
-/// compete without a broker, and a row another worker holds is skipped
-/// rather than waited on.
-pub async fn claim_runs(tx: &TxConn, now: u64, n: i64) -> Result<Vec<Run>, PoolError> {
-    let rows = tx
-        .rows(&format!(
-            // A MATERIALIZED CTE so at most `n` are claimed whatever the
-            // plan (`jobs::claim_jobs`).
-            "WITH \"next\" AS MATERIALIZED ( \
-               SELECT \"space\", \"run_key\" FROM \"$triggerruns\" \
-               WHERE NOT \"claimed\" AND \"next_attempt\" <= {now} \
-               ORDER BY \"next_attempt\", \"run_key\" LIMIT {n} FOR UPDATE SKIP LOCKED) \
-             UPDATE \"$triggerruns\" AS r SET \"claimed\" = true, \"attempts\" = r.\"attempts\" + 1 \
-             FROM \"next\" WHERE r.\"space\" = \"next\".\"space\" AND r.\"run_key\" = \"next\".\"run_key\" \
-             RETURNING r.\"space\", r.\"run_key\", r.\"listener\", r.\"payload\", r.\"attempts\""
-        ))
-        .await?;
-    Ok(rows.iter().filter_map(|r| run_of(r)).collect())
+/// A run past its last attempt is claimed too. [`past_last_attempt`] says so,
+/// and it is dead-lettered without being run.
+pub async fn claim_runs(
+    leases: &Arc<Leases>,
+    pool: &Pool,
+    n: i64,
+    skip: &[String],
+) -> Result<Vec<(Run, Lease)>, PoolError> {
+    Ok(leases
+        .claim(pool, n, skip)
+        .await?
+        .into_iter()
+        .filter_map(|(lease, payload)| Some((run_of(lease.claim(), &payload)?, lease)))
+        .collect())
 }
 
-fn run_of(r: &[Option<String>]) -> Option<Run> {
-    let payload = r.get(3)?.clone()?;
+fn run_of(claim: &Claim, r: &[Option<String>]) -> Option<Run> {
+    let payload = r.get(1)?.clone()?;
     let mut parts = payload.split(SEP);
     let batch = parts.next()?.to_string();
     let ids = parts.next().unwrap_or_default();
     let events = parts.next().unwrap_or_default();
+    let [space, run_key] = claim.key.as_slice() else {
+        return None;
+    };
     Some(Run {
-        space: SpaceId(r.first()?.clone()?),
-        run_key: r.get(1)?.clone()?,
-        listener: r.get(2)?.clone()?,
-        attempts: r.get(4)?.clone()?.parse().ok()?,
+        space: SpaceId(space.clone()),
+        run_key: run_key.clone(),
+        listener: r.first()?.clone()?,
+        attempts: claim.attempt(),
         batch,
         ids: split_csv(ids),
         events: split_csv(events),
@@ -552,29 +667,25 @@ fn split_csv(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// A run that succeeded. The record goes away, which is what frees a
-/// `coalesce`d listener to queue its next batch.
-pub async fn finish_run(tx: &TxConn, run: &Run) -> Result<(), PoolError> {
-    tx.rows(&format!(
-        "DELETE FROM \"$triggerruns\" WHERE \"space\" = {} AND \"run_key\" = {}",
-        sql_lit(&run.space.0),
-        sql_lit(&run.run_key),
-    ))
-    .await
-    .map(|_| ())
+/// Why this run gets no other attempt, when it does not: the reason its
+/// dead letter carries. The last attempt began and was never settled, so a
+/// run that stops its replica every time still ends in the dead letters
+/// ([`dead_letter`]).
+pub fn past_last_attempt(claim: &Claim, retries: &Retries) -> Option<String> {
+    let (made, max) = (claim.counted(), retries.max_attempts);
+    match made.cmp(&max) {
+        std::cmp::Ordering::Less => None,
+        std::cmp::Ordering::Equal => Some(format!(
+            "the replica running attempt {made} stopped; no attempt is left"
+        )),
+        // The limit was lowered since.
+        std::cmp::Ordering::Greater => Some(format!(
+            "{made} attempts were made and the limit is {max}; no attempt is left"
+        )),
+    }
 }
 
-/// What happened to a failed run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Failed {
-    /// Released for another attempt at the returned instant.
-    Retrying { at: u64 },
-    /// Out of attempts. The run is in `$deadletters` and an operator has to
-    /// look at it.
-    DeadLettered,
-}
-
-/// A run that failed: back off, or dead-letter.
+/// How a failed run settles: back off, or dead-letter.
 ///
 /// §7: "failures retry with backoff, then **dead-letter as an operator
 /// alert**". Dead-lettering is deliberately not a silent drop and not an
@@ -582,36 +693,64 @@ pub enum Failed {
 /// forever while doing nothing, and a drop is at-least-once quietly becoming
 /// zero-times. The dead letter keeps the payload, so the batch's ids survive
 /// for whoever replays it.
-pub async fn fail_run(tx: &TxConn, run: &Run, reason: &str, now: u64) -> Result<Failed, PoolError> {
-    if run.attempts >= MAX_ATTEMPTS {
-        tx.rows(&format!(
+///
+/// A run that succeeded settles as [`Settle::Finish`]. Its row goes away,
+/// which is what frees a `coalesce`d listener to queue its next batch.
+pub fn settle_failed(claim: &Claim, reason: &str, retries: &Retries) -> Settle {
+    let attempt = claim.attempt();
+    if attempt < retries.max_attempts {
+        return Settle::Retry {
+            wait_secs: backoff_secs(attempt, retries.backoff_max_secs),
+        };
+    }
+    dead_letter(attempt, reason)
+}
+
+/// How a run settles that lost every try of its write to other writes, or was
+/// over its hold on the tenant: another round after a wait that is twice as
+/// long each time, with no attempt counted, or the dead letters when
+/// [`Retries::max_rounds`] are spent (owner, 2026-12-27). The count is on the
+/// row, so every replica adds to the same one.
+pub fn settle_round(claim: &Claim, why: &str, retries: &Retries) -> Settle {
+    let round = claim.rounds.saturating_add(1);
+    if round < retries.max_rounds {
+        return Settle::Round {
+            wait_secs: backoff_secs(claim.rounds, retries.backoff_max_secs),
+        };
+    }
+    let reason = format!(
+        "it could not finish beside the other writes of its tenant in {round} round(s), the most \
+         {MAX_ROUNDS_ENV} allows. It finishes if its writes take less time, or with more of {}, \
+         {} or {MAX_ROUNDS_ENV}. The last round: {why}",
+        crate::WRITE_ALONE_MAX_ENV,
+        crate::WRITE_RETRIES_ENV,
+    );
+    dead_letter(claim.attempt(), &reason)
+}
+
+/// How many queued runs have lost a round, in every tenant whose runs are
+/// queued in `pool`.
+pub async fn runs_losing(pool: &Pool) -> Result<u64, PoolError> {
+    let rows = pool
+        .rows("SELECT count(*) FROM \"$triggerruns\" WHERE \"rounds\" > 0")
+        .await?;
+    let n = rows
+        .first()
+        .and_then(|r| r.first()?.as_deref()?.parse().ok());
+    Ok(n.unwrap_or(0))
+}
+
+/// Move the run to the dead letters, saying how many attempts it had.
+pub fn dead_letter(attempts: i32, reason: &str) -> Settle {
+    Settle::Take {
+        insert: format!(
             "INSERT INTO \"$deadletters\" \
                (\"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", \"at\", \"reason\") \
-             SELECT \"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", {now}, {reason} \
-             FROM \"$triggerruns\" WHERE \"space\" = {space} AND \"run_key\" = {rk} \
-             ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
-            reason = sql_lit(reason),
-            space = sql_lit(&run.space.0),
-            rk = sql_lit(&run.run_key),
-        ))
-        .await?;
-        tx.rows(&format!(
-            "DELETE FROM \"$triggerruns\" WHERE \"space\" = {} AND \"run_key\" = {}",
-            sql_lit(&run.space.0),
-            sql_lit(&run.run_key),
-        ))
-        .await?;
-        return Ok(Failed::DeadLettered);
+             SELECT \"space\", \"run_key\", \"listener\", \"payload\", {attempts}, {DB_NOW}, {} \
+             FROM \"gone\" ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
+            sql_lit(reason)
+        ),
     }
-    let at = now + backoff_secs(run.attempts);
-    tx.rows(&format!(
-        "UPDATE \"$triggerruns\" SET \"claimed\" = false, \"next_attempt\" = {at} \
-         WHERE \"space\" = {} AND \"run_key\" = {}",
-        sql_lit(&run.space.0),
-        sql_lit(&run.run_key),
-    ))
-    .await?;
-    Ok(Failed::Retrying { at })
 }
 
 /// One dead-lettered run, as an operator sees it.
@@ -625,14 +764,134 @@ pub struct DeadLetter {
     pub reason: String,
 }
 
+/// What became of one run, by its key ([`run_standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunStanding {
+    /// Its write is in the tenant's command log. `reverted` is the entry
+    /// that took it back, when one did and no later one put it back.
+    Committed {
+        entry: crate::commandlog::EntryPlace,
+        reverted: Option<crate::commandlog::EntryPlace>,
+    },
+    /// It is waiting, or a replica has it. `attempts` have begun, and it lost
+    /// `rounds` to other writes ([`settle_round`]).
+    Queued { attempts: i32, rounds: i32 },
+    /// It gave up, and wrote nothing.
+    DeadLettered(DeadLetter),
+    /// Neither the log nor the queue holds it. It changed nothing, was
+    /// skipped, never existed, or was written by a version whose entries
+    /// carry no run key. Entries before index `log_from` were pruned, and
+    /// its own may have been one of them when that is not 0.
+    NotFound { log_from: u64 },
+    /// Its key may be another run's too ([`run_correlation`] is `None`), so
+    /// the log cannot be asked about this one.
+    KeyMayBeShared,
+}
+
+/// **Did this run commit?** Read from the tenant's command log by the run's
+/// correlation ([`run_correlation`]), 1 indexed read, and only when it is not
+/// there from the queue and the dead letters.
+///
+/// The log is asked first because it is the proof: a run whose write
+/// committed can still be queued, its settle lost. It is asked again after
+/// the queue, because a run can commit and leave the queue between the 2
+/// reads. `log_pool` is the tenant's database and `runs_pool` the one its
+/// runs are queued in.
+pub async fn run_standing(
+    log_pool: &Pool,
+    runs_pool: &Pool,
+    space: &SpaceId,
+    run_key: &str,
+) -> Result<RunStanding, PoolError> {
+    let store =
+        crate::commandlog::PgStore::new(log_pool.clone(), tokio::runtime::Handle::current());
+    let Some(correlation) = run_correlation(space, run_key) else {
+        return Ok(RunStanding::KeyMayBeShared);
+    };
+    if let Some(done) = committed_as(&store, space, &correlation).await? {
+        return Ok(done);
+    }
+    let waiting = queued_or_dead(runs_pool, space, run_key).await?;
+    if let Some(done) = committed_as(&store, space, &correlation).await? {
+        return Ok(done);
+    }
+    Ok(match waiting {
+        Some(standing) => standing,
+        None => RunStanding::NotFound {
+            log_from: prune::verifiable_from(log_pool, space).await?,
+        },
+    })
+}
+
+/// [`RunStanding::Committed`] when the log holds `correlation`. A revert's
+/// correlation is made from the one it reverts, and a revert of that is a
+/// redo, so the last of them says whether the run's write stands.
+async fn committed_as(
+    store: &crate::commandlog::PgStore,
+    space: &SpaceId,
+    correlation: &CorrelationId,
+) -> Result<Option<RunStanding>, PoolError> {
+    let Some(entry) = store.try_place_of(space, correlation).await? else {
+        return Ok(None);
+    };
+    let mut reverted = None;
+    let mut next = ordo_commandlog::revert_correlation(correlation);
+    while let Some(place) = store.try_place_of(space, &next).await? {
+        reverted = match reverted {
+            None => Some(place),
+            Some(_) => None,
+        };
+        next = ordo_commandlog::revert_correlation(&next);
+    }
+    Ok(Some(RunStanding::Committed { entry, reverted }))
+}
+
+/// The run in the queue, else in the dead letters.
+async fn queued_or_dead(
+    runs_pool: &Pool,
+    space: &SpaceId,
+    run_key: &str,
+) -> Result<Option<RunStanding>, PoolError> {
+    let key = format!(
+        "\"space\" = {} AND \"run_key\" = {}",
+        sql_lit(&space.0),
+        sql_lit(run_key)
+    );
+    let queued = runs_pool
+        .rows(&format!(
+            // As JSON, because a table an older version made has fewer columns.
+            "SELECT \"attempts\" - coalesce((to_jsonb(r)->>'spared')::int, 0), \
+             coalesce((to_jsonb(r)->>'rounds')::int, 0) \
+             FROM \"$triggerruns\" AS r WHERE {key}"
+        ))
+        .await?;
+    if let Some(row) = queued.first() {
+        let count = |n: usize| row.get(n)?.as_deref()?.parse().ok();
+        return Ok(Some(RunStanding::Queued {
+            attempts: count(0).unwrap_or(0),
+            rounds: count(1).unwrap_or(0),
+        }));
+    }
+    let dead = dead_letters_where(runs_pool, space, &key).await?;
+    Ok(dead.into_iter().next().map(RunStanding::DeadLettered))
+}
+
 /// The operator surface. §7 calls a dead letter "an operator alert", and an
 /// alert nobody can enumerate is a log line.
 pub async fn dead_letters(pool: &Pool, space: &SpaceId) -> Result<Vec<DeadLetter>, PoolError> {
+    dead_letters_where(pool, space, &format!("\"space\" = {}", sql_lit(&space.0))).await
+}
+
+/// The dead letters of `space` that `condition` picks.
+async fn dead_letters_where(
+    pool: &Pool,
+    space: &SpaceId,
+    condition: &str,
+) -> Result<Vec<DeadLetter>, PoolError> {
     let rows = pool
         .rows(&format!(
             "SELECT \"run_key\", \"listener\", \"attempts\", \"at\", \"reason\" \
-             FROM \"$deadletters\" WHERE \"space\" = {} ORDER BY \"at\", \"run_key\"",
-            sql_lit(&space.0)
+             FROM \"$deadletters\" WHERE {condition} ORDER BY \"at\", \"run_key\""
         ))
         .await?;
     Ok(rows
@@ -750,11 +1009,9 @@ pub async fn retire_listener(
         },
         ordo_secevent::Relationship::Member,
     );
-    for e in &recorder.drain_all(at) {
-        tx.append_security_entry(e)
-            .await
-            .map_err(|e| format!("the record could not be written: {e}"))?;
-    }
+    tx.append_security_entries(&recorder.drain_all(at))
+        .await
+        .map_err(|e| format!("the record could not be written: {e}"))?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(Some(position))
 }
@@ -763,10 +1020,9 @@ pub async fn retire_listener(
 /// into the batch, then advance the cursor.
 ///
 /// **The order matters and is the guarantee.** The cursor advances only
-/// after the batch upsert has committed, so a crash mid-drain replays the
-/// window and re-accumulates — at-least-once, exactly as promised, and
-/// harmless because row ids are a set. Advancing first would have been
-/// at-most-once wearing the same code.
+/// after the batch upsert has committed, so a crash mid-drain reads the
+/// window again. Advancing first would lose it. What was already batched is
+/// not batched again ([`open_window`]).
 ///
 /// Ordering is **per space only**, which is §7's promise and also the only
 /// one the chain can keep: `$commandlog` is a per-space total order and
@@ -788,12 +1044,19 @@ pub async fn drain_listener(
 /// The cursor and the chain are read on `log_pool`, the tenant's database,
 /// because the cursor is what pins that database's pruning floor. The batch
 /// is written on `runs_pool`, where the runs are claimed. The order is the
-/// same guarantee: the batch commits first, the cursor advances after, so a
-/// crash between them replays the window.
+/// same guarantee: the batch commits first, the cursor advances after. The
+/// 2 are in 2 databases, so the batch's side keeps its own position
+/// ([`open_window`]): a crash between them, or a second replica that read
+/// the same cursor, adds nothing twice.
 ///
 /// A listener with no cursor reads nothing. Its cursor was retired, by a
 /// person or by a newer version that took over its routine (audit
 /// 2026-10-08 finding 7), and reading from 0 would replay the whole chain.
+///
+/// An entry a newer Ordo wrote stops the drain at that entry. What came
+/// before it is delivered, the cursor moves up to it, and the drain answers
+/// [`PoolError::NewerForm`]. Nothing is skipped, so an Ordo that reads the
+/// entry goes on from it.
 pub async fn drain_listener_to(
     log_pool: &Pool,
     store: &crate::commandlog::PgStore,
@@ -806,25 +1069,183 @@ pub async fn drain_listener_to(
     let Some(from) = registered_cursor(log_pool, space, listener).await? else {
         return Ok(0);
     };
-    let entries: Vec<ChainedGroup> = store
-        .try_entries(space, from as usize, limit)
-        .await
-        .map_err(|e| PoolError::db(e.to_string()))?;
-    if entries.is_empty() {
-        return Ok(0);
+    let mut from = from;
+    let mut rows = store.try_rows(space, from, limit).await?;
+    // Until 2026-12-26 a cursor counted the rows still stored. When one lies
+    // before the first stored entry it can only be such a count, because an
+    // index cursor holds the prune's floor. It is that many rows past the
+    // first. (0 means the first entry either way.)
+    if from > 0 && rows.first().is_some_and(|(first, _)| *first > from) {
+        let base = prune::verifiable_from(log_pool, space).await?;
+        if from < base {
+            from += base;
+            rows = store.try_rows(space, from, limit).await?;
+        }
     }
-    let read = entries.len();
-    let tx = runs_pool.begin().await?;
-    for entry in &entries {
-        for event in events_of(&entry.group) {
+    let mut groups = Vec::with_capacity(rows.len());
+    let mut next = from;
+    let mut stopped = None;
+    for (idx, row) in &rows {
+        let stored = read_group(&row.body)
+            .map_err(|e| PoolError::db(format!("chain entry {idx} will not decode: {e}")))?;
+        match stored.understood() {
+            Ok(group) => groups.push(group.clone()),
+            Err(newer) => {
+                stopped = Some(PoolError::NewerForm(newer));
+                break;
+            }
+        }
+        next = idx + 1;
+    }
+    if groups.is_empty() {
+        return stopped.map_or(Ok(0), Err);
+    }
+    let read = groups.len();
+    let window: Vec<&CorrelationId> = groups.iter().map(|g| &g.correlation).collect();
+    let (tx, seen) = open_window(
+        store,
+        runs_pool,
+        space,
+        &listener.key(),
+        from,
+        next,
+        &window,
+    )
+    .await?;
+    for group in groups.iter().skip(seen) {
+        for event in events_of(group) {
             if listener.matches(&event) {
                 accumulate(&tx, listener, &event, now).await?;
             }
         }
     }
     tx.commit().await?;
-    prune::advance_consumer(log_pool, space, &listener.key(), from + read as u64, now).await?;
-    Ok(read)
+    prune::advance_consumer(log_pool, space, &listener.key(), next, now).await?;
+    stopped.map_or(Ok(read), Err)
+}
+
+/// How far a listener's batches have read a tenant's log.
+struct Drained {
+    /// The chain index after its last window's last entry: what the cursor
+    /// is moved to, and never a count of rows.
+    position: u64,
+    /// The correlation of that window's last entry, which names the entry
+    /// whatever has become of the positions before it.
+    last: CorrelationId,
+}
+
+/// Begin the transaction that batches one window of the log, and answer how
+/// many of the window's entries, from its start, are batched already.
+///
+/// The listener's drained position is moved to `next` in that transaction,
+/// from the value this drain read and from no other. So of 2 drains that
+/// read one cursor, the second finds the position moved and starts after it.
+/// A drain that died before it moved the cursor left the position moved too,
+/// and the next one skips what it batched. In both cases the batch may have
+/// fired by now, so the batch row itself cannot say.
+///
+/// The cursor and not this position says where to read. A tenant that was
+/// restored or made again has an older cursor and a chain without the entry
+/// named here, and then nothing in the window is batched.
+async fn open_window(
+    store: &crate::commandlog::PgStore,
+    runs_pool: &Pool,
+    space: &SpaceId,
+    listener: &str,
+    from: u64,
+    next: u64,
+    window: &[&CorrelationId],
+) -> Result<(TxConn, usize), PoolError> {
+    let Some(end) = window.last() else {
+        return Ok((runs_pool.begin().await?, 0));
+    };
+    let row = format!(
+        "\"space\" = {} AND \"listener\" = {}",
+        sql_lit(&space.0),
+        sql_lit(listener)
+    );
+    loop {
+        let held = runs_pool
+            .rows(&format!(
+                "SELECT \"position\", \"last\" FROM \"$triggerdrains\" WHERE {row}"
+            ))
+            .await?;
+        let held = held.first().map(|r| drained_of(r)).transpose()?;
+        let seen = match &held {
+            None => 0,
+            Some(d) => already_batched(store, space, d, from, window).await?,
+        };
+        let tx = runs_pool.begin().await?;
+        if seen == window.len() {
+            return Ok((tx, seen));
+        }
+        let moved = match &held {
+            None => format!(
+                "INSERT INTO \"$triggerdrains\" (\"space\", \"listener\", \"position\", \"last\") \
+                 VALUES ({}, {}, {next}, {}) \
+                 ON CONFLICT (\"space\", \"listener\") DO NOTHING RETURNING 1",
+                sql_lit(&space.0),
+                sql_lit(listener),
+                sql_lit(&end.0)
+            ),
+            Some(d) => format!(
+                "UPDATE \"$triggerdrains\" SET \"position\" = {next}, \"last\" = {} \
+                 WHERE {row} AND \"position\" = {} AND \"last\" = {} RETURNING 1",
+                sql_lit(&end.0),
+                d.position,
+                sql_lit(&d.last.0)
+            ),
+        };
+        if !tx.rows(&moved).await?.is_empty() {
+            return Ok((tx, seen));
+        }
+        // Another drain moved it since it was read, and committed. Look
+        // again: each turn here is a window some drain finished.
+        tx.rollback().await?;
+    }
+}
+
+fn drained_of(r: &[Option<String>]) -> Result<Drained, PoolError> {
+    let position = r.first().cloned().flatten().and_then(|p| p.parse().ok());
+    let last = r.get(1).cloned().flatten();
+    match (position, last) {
+        (Some(position), Some(last)) => Ok(Drained {
+            position,
+            last: CorrelationId(last),
+        }),
+        _ => Err(PoolError::Db("a drained position is unreadable".into())),
+    }
+}
+
+/// How many of `window`'s entries, from its start, are at or before the last
+/// one batched.
+async fn already_batched(
+    store: &crate::commandlog::PgStore,
+    space: &SpaceId,
+    drained: &Drained,
+    from: u64,
+    window: &[&CorrelationId],
+) -> Result<usize, PoolError> {
+    if let Some(i) = window.iter().position(|c| **c == drained.last) {
+        return Ok(i + 1);
+    }
+    // The ordinary case: this window starts where the last one ended.
+    if drained.position == from {
+        return Ok(0);
+    }
+    // The last one batched is after this window, before it, or in a chain
+    // this tenant no longer has.
+    let Some(last) = store.try_place_of(space, &drained.last).await? else {
+        return Ok(0);
+    };
+    let end = match window.last() {
+        Some(c) => store.try_place_of(space, c).await?,
+        None => None,
+    };
+    Ok(match end {
+        Some(end) if last.index > end.index => window.len(),
+        _ => 0,
+    })
 }
 
 // ── the clock ────────────────────────────────────────────────────────────
@@ -929,7 +1350,7 @@ pub async fn fire_clock_in(
                 tx.rows(&format!(
                     "INSERT INTO \"$triggerruns\" \
                        (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\") \
-                     VALUES ({}, {}, {}, {}, {now}) \
+                     VALUES ({}, {}, {}, {}, {DB_NOW}) \
                      ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
                     sql_lit(&space.0),
                     sql_lit(&run_key),
@@ -981,7 +1402,7 @@ pub fn reachable(
     entity: &str,
     ids: &[String],
     wanted: &[String],
-) -> Result<ordo_sema::TriggerRows, ordo_conformance::write::WriteFail> {
+) -> Result<ordo_sema::TriggerRows, ordo_write::write::WriteFail> {
     let mut rows = ordo_sema::TriggerRows::default();
     if ids.is_empty() {
         // Every wanted entity resolves to nothing, which lowers to `false`.
@@ -1096,7 +1517,7 @@ pub fn bound_for(
     woken: &Woken,
     ctx: &TriggerContext,
     wanted: &[String],
-) -> Result<ordo_sema::Provenance, ordo_conformance::write::WriteFail> {
+) -> Result<ordo_sema::Provenance, ordo_write::write::WriteFail> {
     match woken {
         Woken::Clock => Ok(ordo_sema::Provenance::Clock),
         Woken::Listener { entity } => Ok(ordo_sema::Provenance::Listener(reachable(
@@ -1189,6 +1610,40 @@ mod tests {
         );
         assert!(k.contains(&EventKind::Fed));
         assert!(k.contains(&EventKind::Ingested));
+    }
+
+    /// The security stream takes a run's correlation, and its revert's, as
+    /// given. 1 key in 2 tenants is 2 correlations.
+    #[test]
+    fn a_run_s_correlation_is_one_the_security_stream_keeps() {
+        let uuid = "0b8f8a3e-6a0e-4c5e-9d0b-0123456789ab";
+        let listener = "tally:market.orders.created".repeat(9);
+        let key = format!("b-{listener}-100-{uuid}:tally@1");
+        let (a, b) = (SpaceId("a".into()), SpaceId("b".into()));
+        let of = |s: &SpaceId, k: &str| run_correlation(s, k).expect("a unique key");
+        let c = of(&a, &key);
+        assert_eq!(c, of(&a, &key));
+        assert_ne!(c, of(&b, &key));
+        assert_ne!(c, of(&a, "clock-100:tally@1"));
+        let revert = ordo_commandlog::revert_correlation(&c);
+        for id in [c, revert] {
+            assert_eq!(ordo_secevent::correlation::adopt(&id.0), id);
+        }
+    }
+
+    /// The keys a version before made can name 2 runs, so they name none.
+    #[test]
+    fn a_key_that_can_be_shared_has_no_correlation() {
+        let a = SpaceId("a".into());
+        for key in [
+            "b-tally:market.orders.created-1766700000:tally@1",
+            "b-tally:x-1766700000-0b8f8a3e:tally@1",
+            "0b8f8a3e-6a0e-4c5e-9d0b-0123456789ab:tally@1",
+            "early",
+            "",
+        ] {
+            assert_eq!(run_correlation(&a, key), None, "{key}");
+        }
     }
 
     #[test]
@@ -1306,9 +1761,11 @@ mod tests {
 
     #[test]
     fn backoff_grows_and_stops_growing() {
-        assert_eq!(backoff_secs(1), 2);
-        assert_eq!(backoff_secs(4), 16);
-        assert_eq!(backoff_secs(99), backoff_secs(6));
+        assert_eq!(backoff_secs(1, 64), 2);
+        assert_eq!(backoff_secs(4, 64), 16);
+        assert_eq!(backoff_secs(99, 64), backoff_secs(6, 64));
+        assert_eq!(backoff_secs(20, 86_400), 86_400);
+        assert_eq!(backoff_secs(3, 1), 1);
     }
 
     #[test]

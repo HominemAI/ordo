@@ -75,7 +75,8 @@
 //   and examples by reach, and of the e2e suites only the notes evolution
 //   path (upgrade, v2, evolve, v3), when the push reaches the notes e2e
 //   (`e2e=evolution`), and the federation e2e when the push touches peers
-//   (PEER_PATHS, 2026-12-07).
+//   (PEER_PATHS, 2026-12-07), and the marketing site's routine-run tests
+//   (`marketing_runs_e2e`) when the push reaches that suite.
 // - A pull request into `main`, nightly, a manual run: everything, perf and
 //   every e2e suite (`e2e=full`).
 // - `ci: full` in any commit of a push or pull request: everything.
@@ -195,7 +196,7 @@ export const pushIgnores = (files) => files.length > 0 && files.every((f) => IGN
 const E2E_FLAGS = ['notesE2e', 'consoleE2e', 'identityE2e', 'federationE2e', 'marketingSiteE2e', 'teamspaceE2e'];
 export const E2E_NOTE = {
   none: 'No e2e on a pull request into bleeding (owner ruling 2026-12-02), and none of the whole-app ordo-host tests (e2e_tier in .config/ci-test-map.json). The push to bleeding runs the notes evolution path and the whole-app tests it reaches; the pull request to main and the nightly run every e2e suite.',
-  evolution: 'A push to bleeding runs the notes evolution path (upgrade, v2, evolve, v3) when the push reaches it (owner ruling 2026-12-02), and the federation e2e when the push touches peers (owner, 2026-12-07). Every e2e suite runs on the pull request to main and nightly.',
+  evolution: 'A push to bleeding runs the notes evolution path (upgrade, v2, evolve, v3) when the push reaches it (owner ruling 2026-12-02), and the federation e2e when the push touches peers (owner, 2026-12-07), and the marketing site\'s routine-run tests when it reaches that suite. Every e2e suite runs on the pull request to main and nightly.',
   full: '',
 };
 
@@ -487,8 +488,13 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
       // The federation e2e runs notes v2 beside note_viewer.
       if (app === 'notes-v2' || app === 'notes-v3' || app === 'note-viewer') flags.federationE2e = true;
       if (app === 'teamspace' || app === 'e2e-common') flags.teamspaceE2e = true;
-      // The developer's sign-in, shared by both suites.
-      if (app === 'e2e-shared') flags.notesE2e = flags.federationE2e = true;
+      // The developer's sign-in and the passkey device, shared by the suites.
+      if (app === 'e2e-shared') {
+        flags.notesE2e = flags.federationE2e = flags.consoleE2e = true;
+        flags.identityE2e = flags.marketingSiteE2e = true;
+      }
+      // The identity service's passkeys in a stock Firefox (identity-e2e.yml).
+      if (app === 'e2e-webdriver') flags.identityE2e = true;
       reader(f);
       continue;
     }
@@ -649,6 +655,9 @@ export function outputs(r) {
   const b = (x) => (x ? 'true' : 'false');
   // The tier keeps the e2e suites it allows and turns the rest off.
   const tier = r.e2e ?? 'full';
+  // The marketing site's routine-run tests alone, on a push that reaches the
+  // suite. On the `full` tier they run inside the suite itself.
+  const routineRuns = tier === 'evolution' && r.marketingSiteE2e;
   if (tier !== 'full') {
     r = { ...r };
     // A push keeps the notes evolution path, and the federation e2e when
@@ -682,6 +691,7 @@ export function outputs(r) {
     identity_e2e: b(r.identityE2e),
     federation_e2e: b(r.federationE2e),
     marketing_site_e2e: b(r.marketingSiteE2e),
+    marketing_runs_e2e: b(routineRuns),
     teamspace_e2e: b(r.teamspaceE2e),
     e2e: tier,
     e2e_note: E2E_NOTE[tier],
@@ -883,7 +893,7 @@ function decide(argv, env) {
  * node at once failed timing tests that pass alone.
  */
 export function deferToPullRequest(out) {
-  const off = ['perf', 'rest', 'host', 's3', 'upgrade', 'audit', 'notes_e2e', 'authz', 'console_e2e', 'identity_e2e', 'federation_e2e', 'marketing_site_e2e', 'teamspace_e2e'];
+  const off = ['perf', 'rest', 'host', 's3', 'upgrade', 'audit', 'notes_e2e', 'authz', 'console_e2e', 'identity_e2e', 'federation_e2e', 'marketing_site_e2e', 'marketing_runs_e2e', 'teamspace_e2e'];
   const d = { ...out, reason: `a pull request to main is open and runs everything (${out.reason})` };
   for (const k of off) d[k] = 'false';
   d.clients = '';

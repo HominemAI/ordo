@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::apply_op;
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps};
@@ -28,7 +28,7 @@ pub fn token(principal: &str) -> String {
             expires: IStamp(NOW + 3_600),
             client: None,
             // Present, so step-up is satisfied. Every platform op requires
-            // it; see `wire.rs`'s module doc on where an operator's token
+            // it; see `wire.rs`'s module doc on where a deployment owner's token
             // comes from.
             user_presence_at: Some(IStamp(NOW)),
             capability: None,

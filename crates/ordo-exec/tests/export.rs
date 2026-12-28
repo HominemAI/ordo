@@ -519,6 +519,51 @@ async fn a_flipped_byte_in_any_member_is_caught_by_the_manifest() {
     }
 }
 
+// ── money places ─────────────────────────────────────────────────────────
+
+/// `places.jsonl` says how many places each money field has, and each
+/// change `$places` recorded. A regression looks like amounts from before
+/// and after a rescale reading as the same kind of number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_records_each_money_fields_places_and_its_rescales() {
+    let pg = scratch("ordo_exp_places");
+    let keys = keys();
+    let art = artifact_of("v1", BEFORE);
+    deploy(&pg, &art);
+    let pool = pool_for("ordo_exp_places").await;
+    pool.ensure_platform_tables().await.expect("platform");
+    pg.exec(ordo_exec::migrate::PLACES_DDL)
+        .expect("the places table");
+    pg.exec(&ordo_exec::migrate::places_insert(
+        "orders", "total", 2, 0, true, "rescale", "v1", 0,
+    ))
+    .expect("one rescale");
+
+    let schema = schema_of(BEFORE);
+    let space = SpaceId(SPACE.into());
+    let mut bundle = MemoryBundle::new();
+    export_space(
+        &pool,
+        &request(&space, &schema, &art, &keys, SealedMode::Open),
+        &mut bundle,
+    )
+    .await
+    .expect("export");
+
+    assert_eq!(
+        lines(&bundle, "places.jsonl"),
+        [serde_json::json!({
+            "entity": "orders",
+            "field": "total",
+            "places": 0,
+            // No group had been written when it was applied.
+            "changes": [{ "from": 2, "to": 0, "choice": "rescale", "throughIdx": null }],
+        })]
+    );
+    assert_eq!(manifest(&bundle)["places"]["file"], "places.jsonl");
+    assert_eq!(manifest(&bundle)["places"]["fields"], 1);
+}
+
 // ── scoping, typing, and the members ─────────────────────────────────────
 
 /// The bundle holds this space's rows and no other space's, the members
@@ -565,6 +610,8 @@ async fn the_bundle_is_space_scoped_typed_and_complete() {
             "data/orders.jsonl",
             "data/vendors.jsonl",
             "manifest.json",
+            // The places of each money field's amounts.
+            "places.jsonl",
             // The tenant's own access profile, empty here: a space that never
             // changed its profile exports an empty one rather than none.
             "profile.json",
@@ -1509,4 +1556,133 @@ async fn an_export_reads_the_spaces_own_store() {
     );
 
     std::fs::remove_dir_all(&root).ok();
+}
+
+/// Everything a body holds is on its line: the 3 trailers besides owner
+/// administration, and, for a group a newer Ordo wrote, the bytes. After a
+/// prune `idx` is still the chain's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exported_log_carries_every_trailer_and_a_newer_ordos_bytes() {
+    use ordo_commandlog::{
+        Actor, BackfillAudit, BackfillRecord, ChainHash, CommandGroup, CorrelationId,
+        RestoreMarker, RestoreSource, Timestamp,
+    };
+    let pg = scratch("ordo_exp_trailers");
+    let keys = keys();
+    let art = artifact_of("v1", BEFORE);
+    deploy(&pg, &art);
+    let pool = pool_for("ordo_exp_trailers").await;
+    pool.ensure_platform_tables().await.expect("platform");
+    seed(&pg, &keys, SPACE);
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let sid = ordo_commandlog::SpaceId(SPACE.into());
+    let bare = |n: usize, component: &str| CommandGroup {
+        correlation: CorrelationId(format!("cg_{n}")),
+        actor: Actor::System(component.into()),
+        commands: vec![],
+        owner_administration: false,
+        backfill: None,
+        restored_unverified: false,
+        restore: None,
+    };
+    let command = |n: usize| ordo_commandlog::Command {
+        id: ordo_commandlog::CommandId(format!("cmd_{n}")),
+        space: sid.clone(),
+        entity: "vendors".into(),
+        row_id: format!("vend_{n}"),
+        kind: ordo_commandlog::CommandKind::Create,
+        before: None,
+        after: Some(ordo_commandlog::Image::new()),
+        at: Timestamp(5),
+    };
+    for g in [
+        CommandGroup {
+            commands: vec![command(0)],
+            ..bare(0, "retention")
+        },
+        CommandGroup {
+            commands: vec![command(1)],
+            restored_unverified: true,
+            actor: Actor::User("usr_1".into()),
+            ..bare(1, "")
+        },
+        CommandGroup {
+            restore: Some(RestoreMarker {
+                space: sid.clone(),
+                restored_from: (1, ChainHash([7; 32])),
+                pre_restore_head: Some((9, ChainHash([8; 32]))),
+                source: RestoreSource::Pitr { at: Timestamp(77) },
+                operator: "ops@example.test".into(),
+            }),
+            ..bare(2, "restore")
+        },
+        CommandGroup {
+            backfill: Some(BackfillRecord {
+                space: sid.clone(),
+                kind: BackfillAudit::Summarised,
+                step: "st_1".into(),
+                entity: "vendors".into(),
+                field: "tier".into(),
+                mapping: "1".into(),
+                rows: 12,
+                content: [9; 32],
+            }),
+            ..bare(3, "backfill")
+        },
+        CommandGroup {
+            commands: vec![command(4)],
+            ..bare(4, "retention")
+        },
+    ] {
+        store.try_append(&g).await.expect("append");
+    }
+    pool.rows(&ordo_conformance::newer_entry_sql("$commandlog", SPACE, 4))
+        .await
+        .unwrap();
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" = 0")
+        .await
+        .unwrap();
+
+    let schema = schema_of(BEFORE);
+    let space = SpaceId(SPACE.into());
+    let mut bundle = MemoryBundle::new();
+    export_space(
+        &pool,
+        &request(&space, &schema, &art, &keys, SealedMode::Open),
+        &mut bundle,
+    )
+    .await
+    .expect("a newer entry does not stop an export");
+    let log = lines(&bundle, "commandlog.jsonl");
+    let idx: Vec<_> = log.iter().map(|g| g["idx"].as_u64().unwrap()).collect();
+    assert_eq!(idx, [1, 2, 3, 4], "the chain's index, not a line number");
+
+    assert_eq!(log[0]["restoredUnverified"], true);
+    assert!(log[1].get("restoredUnverified").is_none());
+    assert_eq!(
+        log[1]["restore"],
+        serde_json::json!({
+            "space": SPACE,
+            "restoredFrom": { "idx": 1, "hash": ChainHash([7; 32]).to_string() },
+            "preRestoreHead": { "idx": 9, "hash": ChainHash([8; 32]).to_string() },
+            "source": { "pitr": 77 },
+            "recordedBy": "ops@example.test",
+        })
+    );
+    assert_eq!(log[2]["backfill"]["rows"], 12);
+    assert_eq!(log[2]["backfill"]["field"], "tier");
+    assert_eq!(log[2]["backfill"]["content"], "09".repeat(32));
+
+    let newer = &log[3];
+    assert!(newer.get("commands").is_none(), "{newer}");
+    assert_eq!(newer["correlation"], "cg_4");
+    let hex = newer["body"].as_str().expect("the stored bytes");
+    let body: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let row = &store.try_rows(&sid, 4, 1).await.unwrap()[0].1;
+    assert_eq!(body, row.body);
+    assert_eq!(newer["hash"], row.hash.to_string());
 }

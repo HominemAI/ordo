@@ -17,15 +17,17 @@ use crate::serve::PlatformState;
 use super::access::SwappableAccess;
 use super::blob::{blob_needed, SharedSigner};
 use super::config::{
-    parsed, store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting,
-    BootRefusal, RuntimeConfig,
+    store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting, BootRefusal,
+    RuntimeConfig,
 };
 use super::credentials::{
     bucket_credentials_for_routing, buckets_wired, platform_specs, report_deployment_owners,
     tenant_credentials,
 };
 use super::custody::{build_custody, census, connect_refusal, meter_custody, reconcile_at_boot};
-use super::door::{door_for, platform_ops_for, CredentialWiring, MemberWiring, PlatformWiring};
+use super::door::{
+    door_for, platform_ops_for, BootDoor, CredentialWiring, MemberWiring, PlatformWiring,
+};
 use super::now_secs;
 use super::supervisor::start_supervisor;
 // Defined beside the routines that build it; the old path stays.
@@ -218,7 +220,7 @@ pub async fn assemble(cfg: RuntimeConfig) -> Result<Runtime, BootRefusal> {
 /// from the registry's — which DDL it gates against, and why.
 pub async fn assemble_embedded(
     cfg: RuntimeConfig,
-    fixture: ordo_conformance::Fixture,
+    fixture: ordo_write::Fixture,
 ) -> Result<Runtime, BootRefusal> {
     assemble_program(cfg, ProgramSource::Embedded(Box::new(fixture))).await
 }
@@ -234,7 +236,7 @@ enum ProgramSource {
     /// `ordo dev`, a single-program self-host, the deployment tests: a
     /// fixture that did not come from the registry, gated exactly the same
     /// way (`Verified::from_gate`'s own doc names this caller).
-    Embedded(Box<ordo_conformance::Fixture>),
+    Embedded(Box<ordo_write::Fixture>),
 }
 
 /// The assembly itself, as a list of stages.
@@ -316,12 +318,10 @@ async fn assemble_program(
     // A grantee's live read of `std.peer.grant` on this node reads again
     // whenever the door's grants change (step G10), on every path that
     // changes them (`PeerDoor::on_grants_changed`).
-    if let Some(door) = &peer_door {
-        let bus = pg_bus.clone();
-        door.on_grants_changed(Arc::new(move || {
-            bus.signal_local(crate::peer_ops::GRANT);
-        }));
-    }
+    let grant_bus = pg_bus.clone();
+    peer_door.on_grants_changed(Arc::new(move || {
+        grant_bus.signal_local(crate::peer_ops::GRANT);
+    }));
     // Kept as the concrete bus as well: a tenant created after boot lives in
     // a database this bus was not listening to, and the two places that
     // learn of one (the members notification and the access refresh tick)
@@ -432,6 +432,7 @@ async fn assemble_program(
         members: Some(
             member_wiring(&boot, &cfg.auth, cfg.token_secret, &access, &revocations).await?,
         ),
+        named_owners: crate::first_program::NamedOwners::of(&space.0, &cfg.deployment_owners),
     })
     .await?;
 
@@ -544,7 +545,12 @@ async fn assemble_program(
         stores,
         triggers,
         routines,
-        checkpoint_policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+        checkpoint_policy: ordo_exec::cadence::LogPolicy::for_pruning().map_err(|e| {
+            BootRefusal::Invalid {
+                var: e.name,
+                detail: e.detail,
+            }
+        })?,
         checkpoint_signer: signer_for_workers,
         replica,
         usage_flush,
@@ -1144,7 +1150,7 @@ fn check_blob_need(cfg: &RuntimeConfig, deployment: &Arc<Deployment>) -> Result<
     if let Some(field) = blob_needed(&deployment.current().fixture.schema) {
         if cfg.blob.is_none() {
             return Err(BootRefusal::Missing {
-                var: "ORDO_BLOB_STORE",
+                setting: crate::settings_needed::BLOB_STORE,
                 why: format!(
                     "this program declares `{field}` as a stored blob, so the door has a \
                      file route with nowhere to put the bytes (s3 | fs:<path>)"
@@ -1870,7 +1876,12 @@ async fn build_access(
     } = *boot;
     // 9/10 — the access engine from the POOL, never the `psql` fork.
     let live = deployment.current();
-    let (door, unread) = door_for(
+    let named = crate::first_program::NamedOwners::of(&cfg.space.0, &cfg.deployment_owners);
+    let BootDoor {
+        door,
+        unread,
+        before_members,
+    } = door_for(
         &live.fixture,
         pool,
         &cfg.token_secret,
@@ -1879,9 +1890,13 @@ async fn build_access(
         delegations.clone(),
         revocations.clone(),
         credentials,
+        named.clone(),
     )
     .await?;
     let access = Arc::new(SwappableAccess::new(door));
+    access
+        .wire_named_owners(named, boot.keys.clone(), before_members)
+        .await;
     access.wire_second_step(second_levels.clone());
     {
         // Shares and grants pin, and are judged by, the tenant's own
@@ -1930,20 +1945,35 @@ async fn wire_identity_service(
     boot: &Boot<'_>,
     access: &Arc<SwappableAccess>,
     auth: &Option<Signin>,
-) -> Result<Option<Arc<crate::peer_door::PeerDoor>>, BootRefusal> {
+) -> Result<Arc<crate::peer_door::PeerDoor>, BootRefusal> {
     let pool = boot.pool;
     // Step 3 of `plan-identity-service.md`: the identity service's keys,
     // from `$identitykeys` first so a restart with the service down still
     // verifies, then fetched. Unset, the door accepts no deployment token.
     // The door for other deployments, kept for the ops that answer them.
-    let mut peer_door: Option<Arc<crate::peer_door::PeerDoor>> = None;
+    let peer_door: Arc<crate::peer_door::PeerDoor>;
+    let var: crate::peer_settings::Settings = Arc::new(|k: &str| std::env::var(k).ok());
     match crate::identity_keys::IdentitySettings::from_env()
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     {
-        None => eprintln!(
-            "  {} is unset: the door accepts no deployment token",
-            crate::identity_keys::URL_ENV
-        ),
+        None => {
+            eprintln!(
+                "  {} is unset: the door accepts no deployment token",
+                crate::identity_keys::URL_ENV
+            );
+            // API keys need no identity service, and the same door proves
+            // them.
+            let peer = Arc::new(crate::peer_door::PeerDoor::new(
+                None::<Arc<crate::identity_keys::IdentityKeys>>,
+                None,
+                Some(pool.clone()),
+                var.clone(),
+                Arc::new(now_secs),
+            ));
+            peer.reload_held().await;
+            peer_door = peer.clone();
+            access.wire_peer(peer);
+        }
         Some(settings) => {
             let store = crate::identity_keys::IdentityKeyStore::pg(pool.clone());
             store
@@ -1972,17 +2002,18 @@ async fn wire_identity_service(
                 keys.clone(),
                 auth.as_ref().map(|(a, _)| a.clone()),
                 Some(pool.clone()),
-                Arc::new(|k: &str| std::env::var(k).ok()),
+                var.clone(),
                 Arc::new(now_secs),
             );
             if let Err(why) = peer.settings() {
                 eprintln!("  {why}");
             }
             let peer = Arc::new(peer);
-            // The calling spaces each tenant let in (I3), before the door
-            // serves; read again with every access rebuild.
-            peer.reload_let_in().await;
-            peer_door = Some(peer.clone());
+            // The calling spaces each tenant let in (I3), the API keys and
+            // the serving grants, before the door serves; read again with
+            // every access rebuild.
+            peer.reload_held().await;
+            peer_door = peer.clone();
             access.wire_peer(peer);
             access.wire_identity_keys(keys);
             if let Some(note) =
@@ -1991,6 +2022,14 @@ async fn wire_identity_service(
                 eprintln!("  {note}");
             }
         }
+    }
+    // A deployment tied to a grant before API keys took the names that begin
+    // `key-` would find its every call refused.
+    if let Some(detail) = peer_door.grant_tied_to_a_key_name() {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_GRANTEE_<NAME>_CLIENT",
+            detail,
+        });
     }
     Ok(peer_door)
 }
@@ -2478,7 +2517,7 @@ fn split_platform_ops(
 /// there is a client.
 async fn wire_peer_ops(
     platform_ops: &crate::platform_ops::PlatformOps,
-    peer_door: &Option<Arc<crate::peer_door::PeerDoor>>,
+    peer_door: &Arc<crate::peer_door::PeerDoor>,
     boot: &Boot<'_>,
     space: &SpaceId,
 ) -> Option<Arc<crate::peer_watch::PeerWatch>> {
@@ -2490,9 +2529,7 @@ async fn wire_peer_ops(
     // with a key derived from this deployment's custody. The deploy ops
     // are handed it from the platform ops (`PlatformOps::peers`).
     if let Some(peer_ops) = &platform_ops.peer {
-        if let Some(door) = &peer_door {
-            let _ = peer_ops.door.set(door.clone());
-        }
+        let _ = peer_ops.door.set(peer_door.clone());
         // The one construction, which `ordo apply --direct` calls too
         // (owner, 2026-11-30, ask 28).
         match crate::peer_client::for_deployment(
@@ -3105,16 +3142,7 @@ fn track_node(
         catchup.steps_with(apply.clone());
     }
     // What this node serves, in `$nodes`, so `ordo apply` can wait for it.
-    let beat_secs: u64 = parsed(
-        crate::node_status::BEAT_SETTING,
-        crate::node_status::DEFAULT_BEAT_SECS,
-    )?;
-    if beat_secs == 0 {
-        return Err(BootRefusal::Invalid {
-            var: crate::node_status::BEAT_SETTING,
-            detail: "a zero-second beat never sleeps between writes".into(),
-        });
-    }
+    let beat_secs = crate::settings_declared::NODE_BEAT.read()?;
     let node_status = crate::node_status::NodeStatus::new(
         pool.clone(),
         replica.clone(),
@@ -3429,10 +3457,25 @@ impl Runtime {
                 live.manifests.len(),
                 r.summary()
             ),
-            None => println!(
-                "  program     (none) — no version is active; run `ordo apply` and \
-                 this node will swap it in"
-            ),
+            None => {
+                // Without the identity service only a named owner may apply
+                // the first program through the door.
+                let door_takes_it = !self.deployment_owners.is_empty()
+                    || matches!(
+                        crate::identity_keys::IdentitySettings::from_env(),
+                        Ok(Some(_))
+                    );
+                let run = if door_takes_it {
+                    "Run `ordo apply <dir> --host <this deployment>`"
+                } else {
+                    "Name its owner in ORDO_DEPLOYMENT_OWNERS, restart and run `ordo apply <dir> \
+                     --host <this deployment>`, or run `ordo apply <dir> --as <you> --direct`,"
+                };
+                println!(
+                    "  program     (none): no program is applied, so the door refuses to serve \
+                     the app (503). {run} and this node will swap it in"
+                );
+            }
         }
         println!("  door        identity tokens; delegations: registry present");
         match &self.auth_label {

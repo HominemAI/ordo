@@ -380,7 +380,7 @@ login` and approves the link it prints (`tests/developer.ts`). Every
 command after that goes to the door with that session:
 
 - `evolve`: `ordo apply notes-v3 --no-activate`, then `ordo evolve --from
-  0.2.0 --to 0.3.0` prints the plan, its digest and clean pre-checks, and
+  0.2.2 --to 0.3.0` prints the plan, its digest and clean pre-checks, and
   `--run` runs it, with the v2 page open and every note still shown;
 - `evolve-checks`: a person writes 2 notes with one title; 0.3.1
   (`fixtures/notes-v3-1.ordo.fixture`, v3 with `title` unique) is stored,
@@ -561,8 +561,14 @@ but the pages, for poking at the doors with curl. The artifact
 
 `examples/marketing-site/e2e` runs the real public site against a throwaway
 database. Install the web and e2e packages with `npm ci`, then run
-`npx playwright test` from the e2e directory. It has `api` and `browser`
-projects. See the example README for ports, PostgreSQL and binary overrides.
+`npm test` from the e2e directory. That is 2 runs, each on its own stack:
+`api` and `browser` (Chromium), then `firefox` with `E2E_BROWSER=firefox`.
+The stack's passkey owner is enrolled by the browser under test, and the real
+console takes its first owner once, so the browsers cannot share a stack. See
+the example README for ports, PostgreSQL and binary overrides.
+
+Passkeys come from `examples/e2e-shared/passkeys.ts`: Chromium's DevTools test
+authenticator, and in Firefox Playwright's stand-in for `navigator.credentials`.
 
 The stack applies `site.ordo`, creates an owner through guest sign-in,
 restarts with that owner and runs `dev/seed`. Its private product sentinel
@@ -586,6 +592,25 @@ restart. The browser tests use real passkey sign-in, live enquiries, campaign
 assets and reminders, editorial approval, and invitations. Test credentials
 are kept only under the ignored stack directory. The bootstrap origin is
 separate so Playwright cannot mistake early startup for a ready test stack.
+
+### Routine runs on 2 replicas
+
+`e2e/tests/api/routine-runs.spec.ts` guards change-triggered routine runs.
+Its fixture is `stampPageEdits` in `site.ordo`, which adds 1 to a page edit
+each time it runs for it: 1 is right, 2 is a change run twice, 0 a change
+lost. Each test boots its own stack with its own trigger timings, and makes a
+tenant, because routines do not run in `system`. The after-a-prune case sets
+`ORDO_LOG_UNDO_HORIZON_SECS` to 60 and waits that long.
+
+- Alone, with no browser: `npx playwright test -c playwright.runs.config.ts`.
+  `E2E_NO_BROWSER=1` is how the stack skips the passkey owner.
+- The whole suite runs the same file in its `api` project.
+- A push to `bleeding` that reaches the marketing suite runs it in its own job,
+  `marketing-site routine runs e2e`.
+- Repeat it on CI: `gh workflow run examples-e2e.yml --ref <branch> -f runs_repeat=5`.
+- Both marketing jobs run 2 replicas, and end with `scripts/ci-pg-deadlocks.sh`,
+  which fails the job if the Postgres log holds `deadlock detected`. Any other
+  job that runs 2 or more replicas ends with the same script.
 
 ### Marketing lifecycle profile
 

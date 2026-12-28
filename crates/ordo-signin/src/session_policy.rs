@@ -49,8 +49,6 @@ pub const SET_APP: &str = "std.deployment.setSessionPolicy";
 pub const SET_TENANT: &str = "std.space.setSessionPolicy";
 /// `std.space.sessionPolicy`: what is in force in a tenant, and why.
 pub const READ_TENANT: &str = "std.space.sessionPolicy";
-/// Every op of this module.
-pub const OPS: [&str; 3] = [SET_APP, SET_TENANT, READ_TENANT];
 /// The ops the app developer's access template may name: a tenant's setter
 /// and its read. Everything else about them is the platform's.
 /// A tenant's link password limits are governed the same way

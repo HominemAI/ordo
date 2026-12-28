@@ -13,16 +13,38 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_crypto::{KeyProvider, SpaceId};
+use ordo_exec::lease::{Mark, Settled};
 use ordo_exec::triggers::{self, Run};
-use ordo_exec::Pool;
+use ordo_exec::{Pool, PoolError};
+use ordo_fault::{FaultClass, Faulty, StoreFault};
 
+use crate::busy_database::BusyDatabase;
 use crate::deploy::Deployment;
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, NEWER_ENTRY_WAITS};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// `ordo_trigger_deadletters_total{listener}`.
 pub const TRIGGER_DEADLETTERS: &str = "ordo_trigger_deadletters_total";
+/// `ordo_trigger_lost_claims_total{listener}`: runs this replica had
+/// claimed and no longer has.
+pub const TRIGGER_LOST_CLAIMS: &str = "ordo_trigger_lost_claims_total";
+/// `ordo_trigger_spared_total{listener}`: runs put back because the
+/// deployment was busy, with no attempt counted.
+pub const TRIGGER_SPARED: &str = "ordo_trigger_spared_total";
+/// `ordo_trigger_rounds_lost_total{listener}`: runs put back, or given up on,
+/// because they lost every try to other writes of their tenant or were over
+/// `ORDO_WRITE_ALONE_MAX_SECS`. Not in `ordo_trigger_spared_total`.
+pub const TRIGGER_ROUNDS_LOST: &str = "ordo_trigger_rounds_lost_total";
+/// `ordo_trigger_runs_losing{worker}`: how many queued runs of the deployment
+/// have lost such a round.
+pub const TRIGGER_RUNS_LOSING: &str = "ordo_trigger_runs_losing";
+/// `ordo_trigger_claims_failing{worker}`: how many claims of due runs failed
+/// in a row. 0 once one works.
+pub const TRIGGER_CLAIMS_FAILING: &str = "ordo_trigger_claims_failing";
+/// `ordo_trigger_repeats_refused_total{listener}`: executions of a run whose
+/// write was already in the command log. They wrote nothing.
+pub const TRIGGER_REPEATS_REFUSED: &str = "ordo_trigger_repeats_refused_total";
 
 // ── the contract ─────────────────────────────────────────────────────────
 
@@ -62,15 +84,65 @@ pub enum Cadence {
     Continuous,
 }
 
-/// A worker failed. One shape: the supervisor's policy is the same either
-/// way (count, back off, quarantine), and a taxonomy nothing branches on is
-/// a taxonomy that drifts.
+/// A worker's pass failed: the fault of the store under it, with its class
+/// and its cause (AGENTS.md rule 9).
+///
+/// The supervisor reads the class and nothing else. Busy
+/// ([`WorkerError::is_busy`]) is the database turning the pass away: it is
+/// tried again and never counted (owner, 2026-12-25). Anything else is
+/// counted toward quarantine.
+///
+/// There is no `From<String>`: an owned string is almost always an error
+/// flattened on the way, which lost its class. Keep the error, or make a
+/// [`StoreFault`] with its class.
 #[derive(Debug)]
-pub struct WorkerError(pub String);
+pub struct WorkerError(StoreFault);
 
-impl<E: std::fmt::Display> From<E> for WorkerError {
-    fn from(e: E) -> WorkerError {
-        WorkerError(e.to_string())
+impl WorkerError {
+    /// An error that knows its class, with itself kept as the cause.
+    pub fn of(e: impl Faulty + std::error::Error + Send + Sync + 'static) -> WorkerError {
+        let (class, words, text) = (e.fault_class(), e.words(), e.to_string());
+        WorkerError(StoreFault::caused_by(class, text, e).saying(words))
+    }
+
+    pub fn class(&self) -> FaultClass {
+        self.0.class()
+    }
+
+    /// Was the database busy, and nothing broken?
+    pub fn is_busy(&self) -> bool {
+        self.0.is_busy()
+    }
+}
+
+impl From<StoreFault> for WorkerError {
+    fn from(f: StoreFault) -> WorkerError {
+        WorkerError(f)
+    }
+}
+
+impl From<PoolError> for WorkerError {
+    fn from(e: PoolError) -> WorkerError {
+        WorkerError(ordo_exec::store_fault(e))
+    }
+}
+
+/// A sentence a worker wrote itself. It has no class, so it is broken.
+impl From<&str> for WorkerError {
+    fn from(why: &str) -> WorkerError {
+        WorkerError(StoreFault::from(why))
+    }
+}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for WorkerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.0)
     }
 }
 
@@ -91,6 +163,12 @@ pub struct Timing {
     pub leader_tick: Duration,
     /// How often the orphaned-cursor census is re-read.
     pub census_every: Duration,
+    /// Failures in a row before a worker is quarantined
+    /// (`ORDO_WORKER_QUARANTINE_AFTER`).
+    pub quarantine_after: u64,
+    /// How long the database may turn a worker away as busy before it is
+    /// raised (`ORDO_WORKER_BUSY_RAISE_SECS`).
+    pub busy_raise_after: Duration,
 }
 
 impl Default for Timing {
@@ -99,6 +177,10 @@ impl Default for Timing {
             backoff_unit: Duration::from_secs(1),
             leader_tick: Duration::from_secs(5),
             census_every: Duration::from_secs(60),
+            quarantine_after: crate::supervisor::QUARANTINE_AFTER,
+            busy_raise_after: Duration::from_secs(
+                crate::settings_declared::WORKER_BUSY_RAISE.default(),
+            ),
         }
     }
 }
@@ -106,7 +188,9 @@ impl Default for Timing {
 impl Timing {
     pub(crate) fn backoff(&self, attempts: u64) -> Duration {
         self.backoff_unit
-            .saturating_mul(triggers::backoff_secs(attempts as i32) as u32)
+            .saturating_mul(
+                triggers::backoff_secs(attempts as i32, triggers::BACKOFF_MAX_SECS) as u32,
+            )
     }
 }
 
@@ -115,6 +199,10 @@ impl Timing {
 /// It holds the `Arc<Deployment>` rather than a snapshot, so a worker reads
 /// the **live** program — the same reason `PlatformState` holds the
 /// deployment rather than the registry.
+///
+/// `Clone` for work that outlives the pass that started it: every field is a
+/// handle.
+#[derive(Clone)]
 pub struct WorkerCtx {
     pub pool: Pool,
     pub keys: Arc<dyn KeyProvider>,
@@ -124,11 +212,45 @@ pub struct WorkerCtx {
     pub cancel: Cancel,
     pub(crate) now: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) timing: Timing,
+    pub(crate) busy: Arc<BusyDatabase>,
+}
+
+/// What [`WorkerCtx::newer_entry_waits`] last recorded for `worker`.
+pub(crate) fn newer_entry_waits(metrics: &Metrics, worker: &str) -> u64 {
+    gauge_of(metrics, NEWER_ENTRY_WAITS, worker)
+}
+
+/// What `worker`'s gauge `name` says now.
+pub(crate) fn gauge_of(metrics: &Metrics, name: &str, worker: &str) -> u64 {
+    metrics
+        .gauge_snapshot()
+        .into_iter()
+        .find(|(n, labels, _)| n == name && labels.iter().any(|(_, v)| v == worker))
+        .map_or(0, |(_, _, n)| n)
 }
 
 impl WorkerCtx {
     pub fn now(&self) -> u64 {
         (self.now)()
+    }
+
+    /// Record how many of `worker`'s parts wait at a log entry a newer Ordo
+    /// wrote, and log `why` when that number changes. A wait is not a
+    /// failure: ten of those stop the whole worker, and here the rest of its
+    /// work goes on.
+    pub(crate) fn newer_entry_waits(&self, worker: &str, n: u64, why: &str) {
+        let before = newer_entry_waits(&self.metrics, worker);
+        if n > 0 || before > 0 {
+            self.metrics
+                .gauge(NEWER_ENTRY_WAITS, &[("worker", worker)], n);
+        }
+        if n != before {
+            if n > 0 {
+                eprintln!("worker {worker}: {n} waiting: {why}");
+            } else {
+                eprintln!("worker {worker}: no longer waits at an entry from a newer Ordo");
+            }
+        }
     }
 }
 
@@ -168,6 +290,7 @@ pub trait Worker: Send + Sync + 'static {
 pub struct Cancel {
     flag: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
+    stop_by: Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
 
 impl Cancel {
@@ -177,6 +300,16 @@ impl Cancel {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
+    }
+    /// [`Cancel::cancel`], saying when the shutdown's grace ends.
+    pub fn cancel_by(&self, stop_by: tokio::time::Instant) {
+        let _ = self.stop_by.set(stop_by);
+        self.cancel();
+    }
+    /// When the shutdown's grace ends: what a final act that waits for work
+    /// in flight waits until. `None` when nothing gave one.
+    pub fn stop_by(&self) -> Option<tokio::time::Instant> {
+        self.stop_by.get().copied()
     }
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
@@ -202,11 +335,151 @@ impl Cancel {
 /// bound R-G20 requires. The handler is the one thing missing.
 ///
 /// A run that failed answers why as a [`ordo_fault::Fail`]: refused in
-/// words, or its store's fault with the class kept (AGENTS.md rule 9).
+/// words, or its store's fault with the class kept (AGENTS.md rule 9). A
+/// busy fault is not the run's failure, and neither is any store fault before
+/// [`Start::begin`]: the run is put back and no attempt is counted.
 pub trait RunHandler: Send + Sync + 'static {
     fn handle<'a>(
         &'a self,
         run: &'a Run,
         ctx: &'a WorkerCtx,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>>;
+
+    /// Whether an earlier attempt of `run` committed its writes. Asked
+    /// before a run is dead-lettered: a run that did its work is finished,
+    /// whatever became of the replica that did it. An error means it is not
+    /// known. A handler that keeps no such record answers no.
+    fn committed<'a>(&'a self, _run: &'a Run) -> BoxFut<'a, Result<bool, ordo_fault::Fail>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// What the runner calls: [`RunHandler::handle`], with the attempt
+    /// counted first. That is right for any handler, and is why there is a
+    /// default. A handler whose runs wait for something before they execute
+    /// (a connection) has its own, and calls [`Start::begin`] once it has it,
+    /// before the body does anything. A run that was still waiting when its
+    /// replica stopped has then lost no attempt.
+    fn carry_out<'a>(
+        &'a self,
+        run: &'a Run,
+        ctx: &'a WorkerCtx,
+        start: &'a Start,
+    ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
+        Box::pin(async move {
+            start.begin().await?;
+            self.handle(run, ctx).await
+        })
+    }
+}
+
+/// The moment a run begins. An attempt is counted there and nowhere before
+/// (`ordo_pool::lease`).
+#[derive(Clone)]
+pub struct Start {
+    mark: Mark,
+    queue: Pool,
+    refused: Arc<AtomicBool>,
+    /// How long the run may wait for its tenant's turn to write.
+    turn_wait: std::time::Duration,
+    passed_over: Arc<AtomicBool>,
+    /// Told once the attempt is counted.
+    began: Arc<tokio::sync::Notify>,
+    /// The process is stopping: nothing begins any more.
+    cancel: Cancel,
+}
+
+impl Start {
+    /// For the run under `mark`, writing through `queue`. It waits for its
+    /// tenant's turn to write for at most `turn_wait`. After `cancel` it does
+    /// not begin.
+    pub fn new(mark: Mark, queue: Pool, turn_wait: std::time::Duration, cancel: Cancel) -> Start {
+        Start {
+            mark,
+            queue,
+            refused: Arc::default(),
+            turn_wait,
+            passed_over: Arc::default(),
+            began: Arc::default(),
+            cancel,
+        }
+    }
+
+    /// Wait for the tenant's turn to write, with no connection in hand.
+    /// Taken before the body, and before [`Start::begin`]. An error means it
+    /// did not come in time: the run is put back and no attempt is counted.
+    pub async fn write_turn(
+        &self,
+        exec: &ordo_exec::Executor,
+    ) -> Result<ordo_exec::turn::WriteTurn, ordo_fault::Fail> {
+        // Also when this is dropped while it waits.
+        struct InLine<'a>(&'a Mark);
+        impl Drop for InLine<'_> {
+            fn drop(&mut self) {
+                self.0.in_line(false);
+            }
+        }
+        self.mark.in_line(true);
+        let _in_line = InLine(&self.mark);
+        let turn = tokio::select! {
+            turn = ordo_exec::turn::write_turn(&exec.pool, &exec.space.0, self.turn_wait) => turn,
+            _ = self.cancel.sleep(self.turn_wait) => None,
+        };
+        match turn {
+            Some(turn) if !self.cancel.is_cancelled() => Ok(turn),
+            _ => {
+                self.passed_over.store(true, Ordering::SeqCst);
+                Err(format!(
+                    "the tenant's turn to write did not come within {} s",
+                    self.turn_wait.as_secs()
+                )
+                .into())
+            }
+        }
+    }
+
+    /// The tenant's turn did not come in time.
+    pub fn passed_over(&self) -> bool {
+        self.passed_over.load(Ordering::SeqCst)
+    }
+
+    /// Count the attempt. An error means the body must not execute. Calls
+    /// after the first that succeeded do nothing.
+    pub async fn begin(&self) -> Result<(), ordo_fault::Fail> {
+        if self.cancel.is_cancelled() && !self.begun() {
+            self.refused.store(true, Ordering::SeqCst);
+            return Err("the server is stopping".into());
+        }
+        let refusal = match self.mark.begin(&self.queue).await {
+            Ok(Settled::Done) => {
+                self.began.notify_one();
+                return Ok(());
+            }
+            Ok(Settled::Lost) => "the run is no longer this replica's".into(),
+            Err(e) => ordo_exec::store_fault_in("marking the run as begun", e).into(),
+        };
+        self.refused.store(true, Ordering::SeqCst);
+        Err(refusal)
+    }
+
+    /// [`Start::begin`], from the blocking thread a write's body runs on.
+    pub fn begin_blocking(&self) -> Result<(), ordo_fault::Fail> {
+        tokio::runtime::Handle::current().block_on(self.begin())
+    }
+
+    /// Ends once the attempt was counted.
+    pub async fn has_begun(&self) {
+        if !self.begun() {
+            self.began.notified().await;
+        }
+    }
+
+    /// The attempt was counted.
+    pub fn begun(&self) -> bool {
+        self.mark.begun()
+    }
+
+    /// The attempt could not be counted, so the body did not execute.
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst)
+    }
 }

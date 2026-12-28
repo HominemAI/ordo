@@ -59,7 +59,7 @@ use ordo_host::schema_apply::{self as sa, Choices, Plan, Probe, Program};
 use ordo_schema::diff::{Change, Class};
 use ordo_schema::Schema;
 
-use crate::operator::{connect, Flags, Outcome};
+use crate::deployment::{connect, Flags, Outcome};
 
 /// `ordo plan <program> --host <h>`: what an apply of the program would do
 /// to the deployment, worked out by the deployment and not done
@@ -454,6 +454,15 @@ async fn undo_disclosure(pool: &Pool, r: &mut String, entity: &str, fields: &[St
         ),
         Ok(loss) => {
             let total: i64 = loss.iter().map(|l| l.groups).sum();
+            let unread: i64 = loss.iter().map(|l| l.unread).sum();
+            if unread > 0 {
+                r.push_str(&format!(
+                    "      undo     {unread} retained group(s) were written by a newer Ordo and \
+                     could not be\n\
+                     \x20              read, so the count below may be low. Run that version of \
+                     Ordo or a later one\n"
+                ));
+            }
             r.push_str(&format!(
                 "      undo     {total} retained group(s) inside the undo horizon become\n\
                  \x20              UNREVERTABLE the instant this drops — `undo.rs` refuses any\n\

@@ -17,6 +17,7 @@
 //! Databases are prefixed `ordo_authdur_`. Needs the conformance cluster
 //! (`scripts/conformance-pg.sh start`).
 
+use ordo_conformance::RunOnPsql;
 use std::sync::Arc;
 
 use ordo_identity::directory::{Directory, DirectoryStore, Provisioning};

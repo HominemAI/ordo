@@ -11,8 +11,7 @@
 //! [`crate::sealed`]'s reason, unchanged: two crates create this table and
 //! neither can see the other. `ordo-conformance` builds its database
 //! through `psql` and has no driver; `ordo-exec` owns the pool and creates
-//! the platform tables at boot, and it *depends on* `ordo-conformance`
-//! rather than the reverse. `ordo-crypto` is the lowest crate both can see
+//! the platform tables at boot. `ordo-crypto` is the lowest crate both can see
 //! and it already owns the handle, so it owns the handle's storage shape
 //! too. It stays driver-free: everything here is a `String`.
 //!

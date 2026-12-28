@@ -16,33 +16,48 @@
 //! constructs they need are refused by name in `ordo-sema`. `cases_covered`
 //! is the honest count and the tests print it.
 //!
-//! # Execution is `psql`, not an executor
+//! # Execution is `psql`, not the pool
 //!
-//! Statements reach Postgres through the `psql` binary, not through a driver
-//! in this process. There is still no Postgres dependency in the workspace
-//! and `ordo-exec` (F5) is still unbuilt — this harness proves the compiler
-//! emits SQL a real server accepts and answers correctly, and proves nothing
-//! whatsoever about a runtime executor.
+//! This crate is the harness and nothing else: [`Pg`] and the [`RunOnPsql`]
+//! methods it adds to a [`Fixture`]. The compiled program and the write
+//! protocol it runs are `ordo-write`'s, the same code a deployment serves
+//! with; only the connection differs.
+//!
+//! Statements reach Postgres through the `psql` binary, one process per
+//! statement, so a case here proves the compiler emits SQL a real server
+//! accepts and answers correctly. It proves nothing about one transaction
+//! holding a whole write: that is the executor's path (`ordo-exec`), and
+//! its own suites cover it.
 
 use std::process::Command;
 
+use ordo_fault::StoreFault;
 use ordo_plan::{plan, Plan};
-use ordo_schema::{ddl_for, Schema};
-use ordo_sema::{bind, Registry};
 use ordo_syntax::decl::ScalarTy;
-use ordo_syntax::parse_program;
+use ordo_write::write::{WriteDb, WriteFail};
 use serde_json::{json, Map, Value};
 
-pub mod access_profile;
 pub mod golden;
-pub mod membership;
-pub mod routine;
-pub mod write;
-mod write_fail;
 pub use golden::assert_golden;
-pub use membership::{GrantPath, GroupCommand};
-use write::sql_str;
-pub use write::WriteLog;
+/// What every suite holds, so a test file has one import.
+pub use ordo_write::{fixture_space, Fixture, GrantPath, GroupCommand, WriteLog, FIXTURE_SPACE};
+
+/// The statement that turns the stored entry at `idx` into one only a newer
+/// Ordo could have written: a trailer kind no version has, with the entry's
+/// own hash recomputed. `table` is `$commandlog` or `$secevents`. The entry
+/// must be the newest, or the next one no longer links.
+pub fn newer_entry_sql(table: &str, space: &str, idx: u64) -> String {
+    let chain = if table == "$secevents" {
+        "scope"
+    } else {
+        "space"
+    };
+    let body = "\"body\" || '\\x05'::bytea";
+    format!(
+        "UPDATE \"{table}\" SET \"body\" = {body}, \"hash\" = sha256(\"prev\" || {body}) \
+         WHERE \"{chain}\" = '{space}' AND \"idx\" = {idx}"
+    )
+}
 
 pub const FIXTURE: &str = include_str!("../fixtures/market.ordo");
 pub const SEED: &str = include_str!("../fixtures/seed.sql");
@@ -361,184 +376,131 @@ impl Pg {
     }
 }
 
-/// The compiled fixture: schema graph, DDL, and op registry.
-pub struct Fixture {
-    pub schema: Schema,
-    pub registry: Registry,
-    pub ddl: String,
-    /// Key custody, INJECTED rather than constructed at call sites. This
-    /// is the seam F0's done-when asks for: swapping a real provider in is
-    /// a field assignment, and nothing downstream can reach a key without
-    /// going through it.
-    pub keys: std::sync::Arc<dyn ordo_crypto::KeyProvider>,
-    /// The space every statement this fixture plans is confined to, and the
-    /// space its custody derives keys under. There is no default anywhere
-    /// below this: `plan` takes a space, the seed stamps one, and the
-    /// write path scopes by one.
-    space: ordo_crypto::SpaceId,
-    seed: &'static str,
-    /// **An import restoring a bundle** (`Fixture::run_restore_on`): no
-    /// acl bootstrap row is minted for the caller, because the bundle
-    /// carries every access row. False everywhere else.
-    restoring: bool,
-}
-
-/// The space the fixture's custody lives in by default.
-pub fn fixture_space() -> ordo_crypto::SpaceId {
-    ordo_crypto::SpaceId(FIXTURE_SPACE.into())
-}
-
-/// The conformance corpus's space. The fixture's DATA is single-space —
-/// the corpus's wants are stated for one tenant — but the schema is not,
-/// and `tests/spaces.rs` seeds a twin to prove it.
-pub const FIXTURE_SPACE: &str = "conformance";
-
-impl Fixture {
-    /// This fixture with a different schema and everything else shared.
-    ///
-    /// Exists for the door's rule-6 view (`write.rs`), which runs one call
-    /// against a schema whose acl link entities carry no guards. The registry
-    /// and the DDL are unchanged on purpose: the ops are the same ops and the
-    /// tables are the same tables — only what a guard consults differs, and
-    /// only for that call.
-    pub(crate) fn with_schema(&self, schema: ordo_schema::Schema) -> Fixture {
-        Fixture {
-            schema,
-            registry: self.registry.clone(),
-            ddl: self.ddl.clone(),
-            keys: self.keys.clone(),
-            space: self.space.clone(),
-            seed: self.seed,
-            restoring: self.restoring,
-        }
+/// The psql harness has no typed client error: its failure is the
+/// harness's text, unclassed (broken), and the words a test reads.
+impl WriteDb for Pg {
+    fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, WriteFail> {
+        self.query(sql)
+            .map_err(|e| WriteFail::Store(StoreFault::unavailable(e)))
     }
+}
 
-    pub fn load() -> Result<Fixture, String> {
-        Fixture::compile_source(FIXTURE, SEED)
+/// Running a [`Fixture`] against `psql`: rebuild and seed a database, run a
+/// case, run a write. Bring it into scope to call these on a fixture.
+///
+/// A trait because `Fixture` is `ordo-write`'s type, and only its own crate
+/// may add inherent methods to it. `Fixture` is the one implementor.
+pub trait RunOnPsql {
+    /// The market fixture and its seed.
+    fn load() -> Result<Fixture, String>;
+
+    /// The `wide` fixture and its seed.
+    fn load_wide() -> Result<Fixture, String>;
+
+    /// Drop and rebuild the database from the fixture's own generated DDL,
+    /// then seed it. Recreated per run, per §2.4 stage 3.
+    fn reset_once(&self, pg: &Pg) -> Result<(), String>;
+
+    /// Once-guard for the wide fixture (its own database).
+    fn reset_once_wide(&self, pg: &Pg) -> Result<(), String>;
+
+    /// Unconditional rebuild — used by fixtures other than the default one,
+    /// which have their own database and their own once-guard.
+    fn reset(&self, pg: &Pg) -> Result<(), String>;
+
+    /// Seed this fixture's space into an already-built schema.
+    fn seed_into(&self, pg: &Pg) -> Result<(), String>;
+
+    /// Run raw SQL and canonicalise by inspection rather than by declared
+    /// type — the corpus's stage-two queries are hand-written and carry no
+    /// Ordo output shape to decode against.
+    fn run_sql(&self, pg: &Pg, sql: &str) -> Result<Value, String>;
+
+    /// The guards suite's caller dimension (GC §1): run a case `as:` a
+    /// principal — `Some(member_id)` binds `$caller`; `None` is anonymous
+    /// and every guard evaluates false (G15).
+    fn run_case_as(
+        &self,
+        pg: &Pg,
+        source: &str,
+        params: &[(&str, &str)],
+        caller: Option<&str>,
+    ) -> Result<Value, String>;
+
+    /// A `whole entity($id)` read: one nested JSON document, or Null when
+    /// the anchor does not exist.
+    fn run_whole(&self, pg: &Pg, source: &str) -> Result<Value, String>;
+
+    /// `whole`, read as a caller. The anchor's read guard is inlined, so a
+    /// whole-document read discloses exactly what an ordinary read of that
+    /// row would — no more, and never the whole graph to anyone.
+    fn run_whole_as(&self, pg: &Pg, source: &str, caller: Option<&str>) -> Result<Value, String>;
+
+    /// A case that DECLARES local ops: `op x = …` blocks, optionally
+    /// followed (after a blank line) by the pipeline to run. An ops-only
+    /// case runs its last op, with the harness params forwarded.
+    fn run_case_with_ops(
+        &self,
+        pg: &Pg,
+        source: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Value, String>;
+
+    /// `compile` with harness-supplied top-level parameters, given as Ordo
+    /// literal source text (`("p", "\"prod_3\"")`, `("d", "2026-04-01")`).
+    fn compile_params(&self, source: &str, params: &[(&str, &str)]) -> Result<Plan, String>;
+
+    /// `run_case` with harness-supplied parameters.
+    fn run_case_params(
+        &self,
+        pg: &Pg,
+        source: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Value, String>;
+
+    /// **Equality parity** (board `guard-equality-uses-no-index`): run the
+    /// query compiled the other way and require the same rows, in the same
+    /// order. `ran` is what `p`, the planner's default form, returned.
+    fn equality_parity(
+        &self,
+        pg: &Pg,
+        query: &ordo_sema::Query,
+        p: &Plan,
+        ran: &[Vec<Option<String>>],
+    ) -> Result<bool, String>;
+
+    /// Stages 3+4 — execute and canonicalise.
+    fn run_case(&self, pg: &Pg, source: &str) -> Result<Value, String>;
+
+    /// Execute a write op as a caller: `run_write_as(pg, log,
+    /// `"renameTask($task: \"task_1\", $title: \"x\")"`, Some("mem_1"))`.
+    fn run_write_as(
+        &self,
+        pg: &Pg,
+        log: &mut WriteLog,
+        call: &str,
+        caller: Option<&str>,
+    ) -> Result<Value, String>;
+
+    /// Run a membership command against the psql harness and append its
+    /// group.
+    fn group_command_as(
+        &self,
+        pg: &Pg,
+        log: &mut WriteLog,
+        cmd: GroupCommand<'_>,
+        actor: Option<&str>,
+    ) -> Result<Value, String>;
+}
+
+impl RunOnPsql for Fixture {
+    fn load() -> Result<Fixture, String> {
+        Fixture::from_source(FIXTURE, SEED)
     }
 
     /// The `wide` fixture and its seed.
-    pub fn load_wide() -> Result<Fixture, String> {
-        Fixture::compile_source(WIDE, WIDE_SEED)
-    }
-
-    /// A fixture over source text a suite composes, seeded from an existing
-    /// seed file.
-    ///
-    /// `Registry::extend_from` already lets a suite register extra OPS
-    /// against the shipped fixture, which is how the guards corpus adds
-    /// §3.4's library without moving the numbers other suites assert about
-    /// `market.ordo`. An extra ENTITY has no such door: the schema, and
-    /// therefore the DDL, come from one source text. This is that door,
-    /// and it exists for the same reason — a suite that needs a shape the
-    /// shipped fixture does not have should not have to change the shipped
-    /// fixture and every golden derived from it.
-    ///
-    /// The seed stays `&'static`: it is stored and re-rendered per space.
-    /// An entity the seed knows nothing about simply starts empty, which
-    /// is what a create test wants.
-    pub fn from_source(src: &str, seed: &'static str) -> Result<Fixture, String> {
-        Fixture::compile_source(src, seed)
-    }
-
-    fn compile_source(src: &str, seed: &'static str) -> Result<Fixture, String> {
-        let program =
-            parse_program(src).map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
-        // The edition gate (`plan-versions.md` §2.6): an edition outside
-        // its load window, or one this release does not know, is refused
-        // here, so a load, an apply and `ordo dev` refuse it alike.
-        ordo_plan::edition::Editions::this_release()
-            .gate(src, &program)
-            .map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
-        let keys = ordo_schema::KeyTable::from_env().map_err(|e| format!("keys: {e}"))?;
-        let schema =
-            ordo_schema::build_with_keys(&program, &keys).map_err(|e| format!("schema: {e}"))?;
-        let ddl = ddl_for(&schema).map_err(|e| format!("ddl: {e}"))?;
-        let mut registry = Registry::from_program(&program);
-        // `acl` derives its admin ops the way it derives its link entity —
-        // from the declaration, not from the fixture. They pass the same
-        // registration gate as everything else.
-        registry.extend_from(&ordo_schema::acl_admin_ops(&schema));
-        // The std library, derived from the same schema by the same
-        // mechanism, and gated by the same call below.
-        registry.extend_from(&ordo_schema::std_ops(&schema));
-        ordo_plan::cost::check_registration(&schema, &registry)
-            .map_err(|e| format!("register: {e}"))?;
-        Ok(Fixture {
-            schema,
-            registry,
-            ddl,
-            keys: std::sync::Arc::new(ordo_crypto::TestProvider::with_space(FIXTURE_SPACE)),
-            space: fixture_space(),
-            seed,
-            restoring: false,
-        })
-    }
-
-    /// The same compiled fixture, reading and writing a DIFFERENT space.
-    ///
-    /// One schema, one registry, one key provider (which derives per space
-    /// already), and a different tenancy value. This is what makes the
-    /// isolation suite an honest test rather than a second fixture that
-    /// might differ in some other way: the ONLY difference between the two
-    /// fixtures is the space, so anything one sees and the other does not
-    /// is the space doing its job.
-    pub fn in_space(&self, space: &str) -> Fixture {
-        Fixture {
-            schema: self.schema.clone(),
-            registry: self.registry.clone(),
-            ddl: self.ddl.clone(),
-            keys: self.keys.clone(),
-            space: ordo_crypto::SpaceId(space.to_string()),
-            seed: self.seed,
-            restoring: self.restoring,
-        }
-    }
-
-    /// The space this fixture is bound to.
-    pub fn space(&self) -> &ordo_crypto::SpaceId {
-        &self.space
-    }
-
-    /// The planner's view of it. Every statement the harness plans folds
-    /// this in as a literal — the harness executes SQL through `psql`, so
-    /// there is nothing to bind a slot with, and the space is known at
-    /// plan time exactly as the door knows it at request time.
-    pub fn plan_space(&self) -> ordo_plan::Space {
-        ordo_plan::Space::Bound(self.space.0.clone())
-    }
-
-    /// Stage 1 — parse a case body and bind it. Exposed so tests can assert
-    /// on properties of the IR (such as the ordering guarantee) rather than
-    /// by regexing SQL, per §2.4's rule about compile assertions.
-    pub fn bind_case(&self, source: &str) -> Result<ordo_sema::Query, String> {
-        let pipeline = ordo_syntax::parse_pipeline(source)
-            .map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
-        bind(
-            &self.schema,
-            &self.registry,
-            &pipeline,
-            ordo_sema::Clock::CORPUS,
-        )
-        .map_err(|e| format!("bind: {e}"))
-    }
-
-    /// Stage 1+2 — parse a case body and compile it against the fixture.
-    pub fn compile(&self, source: &str) -> Result<Plan, String> {
-        let mut q = self.bind_case(source)?;
-        self.resolve_blind(&mut q, &[])?;
-        plan(&q, &self.plan_space()).map_err(|e| format!("plan: {e}"))
-    }
-
-    /// Resolve blind-index digest sites — the step the executor owns,
-    /// after the access check and behind a key release.
-    pub fn resolve_blind(
-        &self,
-        q: &mut ordo_sema::Query,
-        params: &[(String, String)],
-    ) -> Result<(), String> {
-        ordo_plan::blind::resolve(q, self.keys.as_ref(), &self.space, params)
-            .map_err(|e| e.to_string())
+    fn load_wide() -> Result<Fixture, String> {
+        Fixture::from_source(WIDE, WIDE_SEED)
     }
 
     /// Drop and rebuild the database from the fixture's own generated DDL,
@@ -547,20 +509,20 @@ impl Fixture {
     /// Once per test binary, not once per case: cases are reads, so they
     /// share the seeded database. Rebuilding per case raced six ways on one
     /// cluster and failed inside Postgres's own catalog.
-    pub fn reset_once(&self, pg: &Pg) -> Result<(), String> {
+    fn reset_once(&self, pg: &Pg) -> Result<(), String> {
         static ONCE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
         ONCE.get_or_init(|| self.reset(pg)).clone()
     }
 
     /// Once-guard for the wide fixture (its own database).
-    pub fn reset_once_wide(&self, pg: &Pg) -> Result<(), String> {
+    fn reset_once_wide(&self, pg: &Pg) -> Result<(), String> {
         static ONCE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
         ONCE.get_or_init(|| self.reset(pg)).clone()
     }
 
     /// Unconditional rebuild — used by fixtures other than the default one,
     /// which have their own database and their own once-guard.
-    pub fn reset(&self, pg: &Pg) -> Result<(), String> {
+    fn reset(&self, pg: &Pg) -> Result<(), String> {
         pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")?;
         pg.exec(&self.ddl)?;
         // The sealed payload store is a PLATFORM table, not a generated
@@ -578,59 +540,14 @@ impl Fixture {
     /// Split out from [`Self::reset`] so a suite can build the tables once
     /// and seed two spaces into them — the same rows, the same ids, under
     /// two tenancies.
-    pub fn seed_into(&self, pg: &Pg) -> Result<(), String> {
+    fn seed_into(&self, pg: &Pg) -> Result<(), String> {
         pg.exec(&self.rendered_seed()?)
-    }
-
-    /// The seed file with its two per-space placeholders resolved.
-    ///
-    /// - `@SPACE@` — the tenancy value stamped on every row.
-    /// - `@BIDX(entity,field,value)@` — the blind-index digest of `value`
-    ///   (empty = the reserved null sentinel) under THIS SPACE's index key.
-    ///
-    /// The digests are placeholders rather than hex because they are
-    /// **per-space by construction**: `BIK = KDF(SMK(space), …)`, so the
-    /// same email digests differently in two spaces and a seed file with
-    /// literal bytes could only ever be right for one of them. Computing
-    /// them here also retires the standing instruction to "regenerate
-    /// rather than hand-edit" — there is nothing left in the file to edit
-    /// wrongly.
-    pub fn rendered_seed(&self) -> Result<String, String> {
-        let mut out = String::new();
-        let mut rest = self.seed;
-        while let Some(i) = rest.find("@BIDX(") {
-            out.push_str(&rest[..i]);
-            let tail = &rest[i + "@BIDX(".len()..];
-            let close = tail
-                .find(")@")
-                .ok_or("seed: an unterminated @BIDX( placeholder")?;
-            let args: Vec<&str> = tail[..close].split(',').collect();
-            let [entity, field, value] = args.as_slice() else {
-                return Err(format!(
-                    "seed: @BIDX takes entity,field,value — got `{}`",
-                    &tail[..close]
-                ));
-            };
-            let v = if value.is_empty() {
-                ordo_crypto::BlindValue::Null
-            } else {
-                ordo_crypto::BlindValue::Text(value)
-            };
-            let digest = self
-                .keys
-                .blind_index(&self.space, entity, field, v)
-                .map_err(|e| format!("seed: blind index: {e}"))?;
-            out.push_str(&format!("'\\x{}'::bytea", ordo_crypto::hex(&digest)));
-            rest = &tail[close + 2..];
-        }
-        out.push_str(rest);
-        Ok(out.replace("@SPACE@", &sql_str(&self.space.0)))
     }
 
     /// Run raw SQL and canonicalise by inspection rather than by declared
     /// type — the corpus's stage-two queries are hand-written and carry no
     /// Ordo output shape to decode against.
-    pub fn run_sql(&self, pg: &Pg, sql: &str) -> Result<Value, String> {
+    fn run_sql(&self, pg: &Pg, sql: &str) -> Result<Value, String> {
         let rows = pg.query(sql)?;
         Ok(Value::Array(
             rows.into_iter()
@@ -642,7 +559,7 @@ impl Fixture {
     /// The guards suite's caller dimension (GC §1): run a case `as:` a
     /// principal — `Some(member_id)` binds `$caller`; `None` is anonymous
     /// and every guard evaluates false (G15).
-    pub fn run_case_as(
+    fn run_case_as(
         &self,
         pg: &Pg,
         source: &str,
@@ -680,19 +597,14 @@ impl Fixture {
 
     /// A `whole entity($id)` read: one nested JSON document, or Null when
     /// the anchor does not exist.
-    pub fn run_whole(&self, pg: &Pg, source: &str) -> Result<Value, String> {
+    fn run_whole(&self, pg: &Pg, source: &str) -> Result<Value, String> {
         self.run_whole_as(pg, source, None)
     }
 
     /// `whole`, read as a caller. The anchor's read guard is inlined, so a
     /// whole-document read discloses exactly what an ordinary read of that
     /// row would — no more, and never the whole graph to anyone.
-    pub fn run_whole_as(
-        &self,
-        pg: &Pg,
-        source: &str,
-        caller: Option<&str>,
-    ) -> Result<Value, String> {
+    fn run_whole_as(&self, pg: &Pg, source: &str, caller: Option<&str>) -> Result<Value, String> {
         let (entity, anchor) = ordo_syntax::parse_whole(source)
             .map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
         let anchor_sql = match &anchor {
@@ -723,7 +635,7 @@ impl Fixture {
     /// A case that DECLARES local ops: `op x = …` blocks, optionally
     /// followed (after a blank line) by the pipeline to run. An ops-only
     /// case runs its last op, with the harness params forwarded.
-    pub fn run_case_with_ops(
+    fn run_case_with_ops(
         &self,
         pg: &Pg,
         source: &str,
@@ -789,46 +701,19 @@ impl Fixture {
 
     /// `compile` with harness-supplied top-level parameters, given as Ordo
     /// literal source text (`("p", "\"prod_3\"")`, `("d", "2026-04-01")`).
-    pub fn compile_params(&self, source: &str, params: &[(&str, &str)]) -> Result<Plan, String> {
-        let query = self.bind_params(source, params)?;
+    fn compile_params(&self, source: &str, params: &[(&str, &str)]) -> Result<Plan, String> {
+        let query = bind_params(self, source, params)?;
         plan(&query, &self.plan_space()).map_err(|e| format!("plan: {e}"))
     }
 
-    /// `compile_params` up to the bound query, blind sites resolved.
-    fn bind_params(
-        &self,
-        source: &str,
-        params: &[(&str, &str)],
-    ) -> Result<ordo_sema::Query, String> {
-        let pipeline = ordo_syntax::parse_pipeline(source)
-            .map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
-        let mut bound = Vec::new();
-        for (n, lit) in params {
-            let e = ordo_syntax::parse_expr(lit)
-                .map_err(|e| format!("param {n}: {} at {}", e.message, e.span))?;
-            bound.push((n.to_string(), e));
-        }
-        let query = ordo_sema::bind_with_params(
-            &self.schema,
-            &self.registry,
-            &pipeline,
-            &bound,
-            ordo_sema::Clock::CORPUS,
-        )
-        .map_err(|e| format!("bind: {e}"))?;
-        let mut query = query;
-        self.resolve_blind(&mut query, &blind_params(&bound))?;
-        Ok(query)
-    }
-
     /// `run_case` with harness-supplied parameters.
-    pub fn run_case_params(
+    fn run_case_params(
         &self,
         pg: &Pg,
         source: &str,
         params: &[(&str, &str)],
     ) -> Result<Value, String> {
-        let query = self.bind_params(source, params)?;
+        let query = bind_params(self, source, params)?;
         let p = plan(&query, &self.plan_space()).map_err(|e| format!("plan: {e}"))?;
         if !p.params.is_empty() {
             return Err(format!("unbound parameters remain: {:?}", p.params));
@@ -848,7 +733,7 @@ impl Fixture {
     /// the never-null rule (`ordo_plan::never_null`) returns exactly what the
     /// null-safe `IS NOT DISTINCT FROM` form returns, over that suite's own
     /// data. A query whose two forms are the same SQL costs nothing more.
-    pub fn equality_parity(
+    fn equality_parity(
         &self,
         pg: &Pg,
         query: &ordo_sema::Query,
@@ -888,7 +773,7 @@ impl Fixture {
     }
 
     /// Stages 3+4 — execute and canonicalise.
-    pub fn run_case(&self, pg: &Pg, source: &str) -> Result<Value, String> {
+    fn run_case(&self, pg: &Pg, source: &str) -> Result<Value, String> {
         let mut query = self.bind_case(source)?;
         self.resolve_blind(&mut query, &[])?;
         let p = plan(&query, &self.plan_space()).map_err(|e| format!("plan: {e}"))?;
@@ -903,75 +788,97 @@ impl Fixture {
         self.open_host_values(&mut rows, &p)?;
         Ok(canonical(&rows, &p.outputs))
     }
+
+    /// Execute a write op as a caller: `run_write_as(pg, log,
+    /// `"renameTask($task: \"task_1\", $title: \"x\")"`, Some("mem_1"))`.
+    ///
+    /// Success returns a summary (`[{"created": id}]`, `[{"updated": n}]`…)
+    /// and appends one command group to the log. Failure returns the error
+    /// class first, like every other harness entry point.
+    fn run_write_as(
+        &self,
+        pg: &Pg,
+        log: &mut WriteLog,
+        call: &str,
+        caller: Option<&str>,
+    ) -> Result<Value, String> {
+        // NOT atomic, and deliberately not pretending to be: each `psql`
+        // call is its own process, so a `BEGIN` here would end the instant
+        // that process exited — a transaction in name only, and a `FOR
+        // UPDATE` lock released before the next statement ever ran.
+        //
+        // Atomicity lives on the executor path (`run_write_on` against an
+        // open transaction from `ordo_exec::Pool::begin`), which is where
+        // AA-004 was actually closed and where the conformance suite
+        // proves it. This entry point exists so the harness can drive the
+        // protocol without a runtime; a multi-statement op that fails
+        // partway through it leaves earlier statements applied.
+        // The harness reads its answers as text, the class first.
+        let out = self
+            .run_write_on(pg, log, call, caller)
+            .map_err(|e| e.to_string());
+        // This path is not transactional (see above), so the effect is
+        // already applied by the time we get here and the group belongs in
+        // the chain immediately.
+        match &out {
+            Ok(_) => log.commit_pending()?,
+            Err(_) => log.drop_pending(),
+        }
+        out
+    }
+
+    /// Run a membership command against the psql harness and append its
+    /// group.
+    ///
+    /// The same non-atomic caveat [`Fixture::run_write_as`] carries, for the
+    /// same reason: each `psql` invocation is its own process, so the group is
+    /// appended once the statements have already been applied. The
+    /// transactional path is [`Fixture::group_command_on`] against an open
+    /// transaction, where the append rides the commit.
+    fn group_command_as(
+        &self,
+        pg: &Pg,
+        log: &mut WriteLog,
+        cmd: GroupCommand<'_>,
+        actor: Option<&str>,
+    ) -> Result<Value, String> {
+        // The harness reads its answers as text, the class first.
+        let out = self
+            .group_command_on(pg, log, cmd, actor)
+            .map_err(|e| e.to_string());
+        match &out {
+            Ok(_) => log.commit_pending()?,
+            Err(_) => log.drop_pending(),
+        }
+        out
+    }
 }
 
-/// Canonical JSON per §2.4 stage 4: an array of row objects with sorted keys,
-/// money and int as JSON integers, dates as ISO strings, refs as id strings,
-/// null as `null`. `serde_json::Map` is a `BTreeMap` here, so key order is
-/// sorted by construction rather than by discipline.
-/// Open the plan's sealed outputs in place.
-///
-/// The harness must do this for the same reason the executor does: a
-/// host-class plan hands back envelopes, and rendering an envelope as if
-/// it were the value is exactly the failure the old blanket refusal
-/// existed to prevent. Serving `\x01dd91…` in a `memo` column would look
-/// like data and be ciphertext.
-impl Fixture {
-    pub fn open_host_values(
-        &self,
-        rows: &mut [Vec<Option<String>>],
-        plan: &Plan,
-    ) -> Result<(), String> {
-        if plan.host_open.is_empty() {
-            return Ok(());
-        }
-        for (name, entity, field) in &plan.host_open {
-            let Some(i) = plan.outputs.iter().position(|(o, _)| o == name) else {
-                continue;
-            };
-            for row in rows.iter_mut() {
-                let Some(cell) = row.get_mut(i) else { continue };
-                let Some(text) = cell.as_deref() else {
-                    continue;
-                };
-                let hex = text.strip_prefix("\\x").unwrap_or(text);
-                let bytes: Vec<u8> = (0..hex.len())
-                    .step_by(2)
-                    .filter_map(|k| u8::from_str_radix(hex.get(k..k + 2)?, 16).ok())
-                    .collect();
-                // The planner packs the id of the row the envelope was read
-                // from beside it, and the envelope opens only at that row.
-                let Some((id, envelope)) = ordo_plan::split_anchored(&bytes) else {
-                    return Err(format!(
-                        "sealed_open_failed: `{entity}.{field}` arrived without the row it was \
-                         read from"
-                    ));
-                };
-                if envelope.is_empty() {
-                    *cell = Some(String::new());
-                    continue;
-                }
-                // Opening is a key release too, and a READ one — the narrow
-                // lease that can open and cannot seal.
-                let lease = self
-                    .keys
-                    .release(&self.space, ordo_crypto::Purpose::Read, "read")
-                    .map_err(|e| format!("key release: {e}"))?;
-                let plain = self
-                    .keys
-                    .open_at(
-                        &lease,
-                        entity,
-                        field,
-                        ordo_crypto::Anchor::Row(id),
-                        envelope,
-                    )
-                    .map_err(|_| format!("sealed_open_failed: `{entity}.{field}` did not open"))?;
-                *cell = Some(String::from_utf8_lossy(&plain).into_owned());
-            }
-        }
-        Ok(())
+/// `compile_params` up to the bound query, blind sites resolved.
+fn bind_params(
+    f: &Fixture,
+    source: &str,
+    params: &[(&str, &str)],
+) -> Result<ordo_sema::Query, String> {
+    let pipeline = ordo_syntax::parse_pipeline(source)
+        .map_err(|e| format!("{}: {} at {}", e.code, e.message, e.span))?;
+    let mut bound = Vec::new();
+    for (n, lit) in params {
+        let e = ordo_syntax::parse_expr(lit)
+            .map_err(|e| format!("param {n}: {} at {}", e.message, e.span))?;
+        bound.push((n.to_string(), e));
     }
+    let query = ordo_sema::bind_with_params(
+        &f.schema,
+        &f.registry,
+        &pipeline,
+        &bound,
+        ordo_sema::Clock::CORPUS,
+    )
+    .map_err(|e| format!("bind: {e}"))?;
+    let mut query = query;
+    f.resolve_blind(&mut query, &blind_params(&bound))?;
+    Ok(query)
 }
 
 /// The literal text of each bound parameter, for resolving a blind
@@ -986,6 +893,10 @@ fn blind_params(bound: &[(String, ordo_syntax::Expr)]) -> Vec<(String, String)> 
         .collect()
 }
 
+/// Canonical JSON per §2.4 stage 4: an array of row objects with sorted keys,
+/// money and int as JSON integers, dates as ISO strings, refs as id strings,
+/// null as `null`. `serde_json::Map` is a `BTreeMap` here, so key order is
+/// sorted by construction rather than by discipline.
 pub fn canonical(rows: &[Vec<Option<String>>], outputs: &[(String, ScalarTy)]) -> Value {
     let mut out = Vec::new();
     for r in rows {
@@ -1033,6 +944,12 @@ fn coerce(raw: Option<String>, ty: ScalarTy) -> Value {
         ScalarTy::Bool => json!(s == "t" || s == "true"),
         // A document is JSON in the result, as on the wire (28b).
         ScalarTy::Json => serde_json::from_str(&s).unwrap_or(json!(s)),
-        _ => json!(s),
+        ScalarTy::Text
+        | ScalarTy::Decimal(_)
+        | ScalarTy::Date
+        | ScalarTy::Datetime
+        | ScalarTy::Id
+        | ScalarTy::Blob
+        | ScalarTy::Uri => json!(s),
     }
 }

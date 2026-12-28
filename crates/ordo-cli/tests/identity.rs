@@ -4,9 +4,10 @@
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 mod support;
+use ordo_conformance::RunOnPsql;
 use ordo_exec::SecurityLogTx;
 use ordo_identity::{AuthenticatorId, DirectoryStore, PrincipalId, PrincipalKind, Timestamp};
-use support::operator;
+use support::deployment;
 
 fn args(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -51,7 +52,7 @@ fn the_host_opens_a_recovery_and_prints_its_ticket_once() {
     let db = "ordo_cli_identity";
     let (_, principal) = deployment(db);
 
-    let out = operator::run(
+    let out = deployment::run(
         "identity",
         &args(&[
             "recover",
@@ -84,7 +85,7 @@ fn the_host_opens_a_recovery_and_prints_its_ticket_once() {
     );
 
     // One live case per person: a second is refused, and prints no ticket.
-    let again = operator::run(
+    let again = deployment::run(
         "identity",
         &args(&[
             "recover",
@@ -109,7 +110,7 @@ fn the_host_opens_a_recovery_and_prints_its_ticket_once() {
 fn the_host_refuses_a_stranger_and_an_evidence_class_off_the_list() {
     let db = "ordo_cli_identity_refusals";
     let (_, _) = deployment(db);
-    let out = operator::run(
+    let out = deployment::run(
         "identity",
         &args(&[
             "recover",
@@ -124,7 +125,7 @@ fn the_host_refuses_a_stranger_and_an_evidence_class_off_the_list() {
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(out.report.contains("no principal"), "{}", out.report);
 
-    let out = operator::run(
+    let out = deployment::run(
         "identity",
         &args(&[
             "recover",
@@ -141,7 +142,7 @@ fn the_host_refuses_a_stranger_and_an_evidence_class_off_the_list() {
     assert_eq!(out.code, 2, "usage: {}", out.report);
     assert!(out.report.contains("host-break-glass"), "{}", out.report);
 
-    let out = operator::run("identity", &args(&["recover", "--as", "adam", "--db", db]));
+    let out = deployment::run("identity", &args(&["recover", "--as", "adam", "--db", db]));
     assert_eq!(out.code, 2, "{}", out.report);
 }
 
@@ -174,9 +175,9 @@ fn append(db: &str, kind: ordo_secevent::EventKind, subject: ordo_secevent::Subj
             ordo_secevent::Relationship::None,
         );
         let tx = pool.begin().await.expect("tx");
-        for e in recorder.drain_all(ordo_commandlog::Timestamp(10)) {
-            tx.append_security_entry(&e).await.expect("appended");
-        }
+        tx.append_security_entries(&recorder.drain_all(ordo_commandlog::Timestamp(10)))
+            .await
+            .expect("appended");
         tx.commit().await.expect("committed");
     });
 }
@@ -220,7 +221,7 @@ fn a_link_row_inserted_by_hand_is_reported() {
     );
     link(&cfg, &ana, "passkey:handmade", 50);
 
-    let run = || operator::run("verify", &args(&["--identity", "--db", db]));
+    let run = || deployment::run("verify", &args(&["--identity", "--db", db]));
     let out = run();
     assert_eq!(out.code, 3, "{}", out.report);
     assert!(out.report.contains("passkey:handmade"), "{}", out.report);
@@ -298,7 +299,7 @@ fn every_way_a_link_is_made_explains_it_and_an_onboarding_explains_one() {
         ordo_secevent::Subject::member(&bob),
     );
 
-    let out = operator::run("verify", &args(&["--identity", "--db", db]));
+    let out = deployment::run("verify", &args(&["--identity", "--db", db]));
     assert_eq!(out.code, 3, "{}", out.report);
     assert!(
         out.report.contains("passkey:bob-attached"),
@@ -330,7 +331,7 @@ fn identity_reconciliation_takes_no_space() {
     // is this test's own: sharing the first test's raced on creating the
     // sealed-payload table (reported fix cli-identity-test-races-on-table-create).
     let _pg = ordo_conformance::Pg::named("ordo_cli_identity_no_space");
-    let out = operator::run(
+    let out = deployment::run(
         "verify",
         &args(&[
             "--identity",

@@ -10,7 +10,7 @@
 //! Row order is asserted for every case: §2.4 stage 4 makes row order part
 //! of the language's contract, and the corpus states each case's order.
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use serde_json::{json, Value};
 
 fn seeded() -> (Fixture, Pg) {

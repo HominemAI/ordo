@@ -410,6 +410,25 @@ pub struct PreChecks {
     pub not_run: Vec<String>,
     /// A split's or a merge's mapping on sample rows (15b), by database.
     pub preview: Vec<Preview>,
+    /// The freeze estimate of each class B change, on each database asked.
+    pub freeze: Vec<DatabaseFreeze>,
+}
+
+/// One change's freeze estimate on one database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseFreeze {
+    pub database: String,
+    pub change: String,
+    pub freeze: sa::Freeze,
+}
+
+impl DatabaseFreeze {
+    pub fn to_json(&self) -> Value {
+        let mut row = self.freeze.to_json();
+        row["database"] = json!(self.database);
+        row["change"] = json!(self.change);
+        row
+    }
 }
 
 /// **A split's or a merge's preview** (15b; `forward-gaps` ask 8): its
@@ -451,6 +470,7 @@ impl PreChecks {
             "issues": self.issues.iter().map(Issue::to_json).collect::<Vec<_>>(),
             "notRun": self.not_run,
             "preview": self.preview.iter().map(Preview::to_json).collect::<Vec<_>>(),
+            "freeze": self.freeze.iter().map(DatabaseFreeze::to_json).collect::<Vec<_>>(),
             "ok": self.issues.is_empty(),
         })
     }
@@ -458,7 +478,7 @@ impl PreChecks {
 
 /// What one database answered.
 enum Answer {
-    Checked(Vec<Issue>, Vec<Preview>),
+    Checked(Vec<Issue>, Vec<Preview>, Vec<DatabaseFreeze>),
     NotProbed(String),
 }
 
@@ -720,15 +740,15 @@ async fn previews(pool: &Pool, label: &str, p: &sa::Plan, show: bool) -> Vec<Pre
             // the developer wrote the mapping.
             bfs.iter().map(|b| {
                 let sql = b.sql.clone().unwrap_or_else(|| "NULL".into());
-                match e.field(&b.field).map(|f| &f.ty) {
-                    Some(ordo_schema::FieldTy::Scalar(ordo_syntax::ScalarTy::Money(p)))
-                        if *p > 0 =>
-                    {
-                        format!(
-                            "round(({sql})::numeric / 1{}, {p})::text",
-                            "0".repeat(usize::from(*p))
-                        )
-                    }
+                match e
+                    .field(&b.field)
+                    .and_then(|f| f.ty.value_ty().minor_unit_places())
+                {
+                    Some(p) if p > 0 => format!(
+                        "round(({sql})::numeric / 1{}, {p})::text",
+                        "0".repeat(usize::from(p))
+                    ),
+                    // Stored as it is written, or a field that is gone.
                     _ => format!("({sql})::text"),
                 }
             }),
@@ -825,7 +845,7 @@ async fn check_one(
                 lines: Vec::new(),
                 fix: "bring the database back and run the step's `ordo evolve` again".into(),
             };
-            return (label, Answer::Checked(vec![issue], Vec::new()));
+            return (label, Answer::Checked(vec![issue], Vec::new(), Vec::new()));
         }
     };
     let recorded = match ordo_exec::spacedb::recorded_version(&pool).await {
@@ -841,7 +861,7 @@ async fn check_one(
                 lines: Vec::new(),
                 fix: "bring the database back and run the step's `ordo evolve` again".into(),
             };
-            return (label, Answer::Checked(vec![issue], Vec::new()));
+            return (label, Answer::Checked(vec![issue], Vec::new(), Vec::new()));
         }
     };
     match recorded.as_deref() {
@@ -876,7 +896,18 @@ async fn check_one(
             }
             let issues = issues_of(&label, &p, &plan.to);
             let preview = Box::pin(previews(&pool, &label, &p, show)).await;
-            (label, Answer::Checked(issues, preview))
+            let freeze = p
+                .assessed
+                .iter()
+                .filter_map(|a| {
+                    Some(DatabaseFreeze {
+                        database: label.clone(),
+                        change: a.change.to_string(),
+                        freeze: sa::Freeze::of(a)?,
+                    })
+                })
+                .collect();
+            (label, Answer::Checked(issues, preview, freeze))
         }
         Err(why) => {
             let issue = Issue {
@@ -888,7 +919,7 @@ async fn check_one(
                 lines: Vec::new(),
                 fix: "bring the database back and run the step's `ordo evolve` again".into(),
             };
-            (label, Answer::Checked(vec![issue], Vec::new()))
+            (label, Answer::Checked(vec![issue], Vec::new(), Vec::new()))
         }
     }
 }
@@ -941,7 +972,8 @@ pub async fn precheck(
     };
     for (label, answer) in answers {
         match answer {
-            Answer::Checked(issues, preview) => {
+            Answer::Checked(issues, preview, freeze) => {
+                out.freeze.extend(freeze);
                 out.checked.push(label);
                 out.issues.extend(issues);
                 out.preview.extend(preview);

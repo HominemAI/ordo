@@ -25,10 +25,10 @@
 //! the line map that keeps diagnostics pointing at the file the author
 //! wrote.
 //!
-//! The last three commands are the **operator** half of the tool: they act
+//! The last three commands are the **deployment** half of the tool: they act
 //! on a running deployment's database rather than on source text, and they
 //! are the callers `verify_chain`, `checkpoint` and `revert_group` did not
-//! have (8i). See [`operator`] for their exit codes, for what `revert`
+//! have (8i). See [`deployment`] for their exit codes, for what `revert`
 //! checks — and, more importantly, for what it does not.
 
 use ordo_plan::artifact::{program_artifact, to_bytes};
@@ -38,7 +38,9 @@ use ordo_sema::Registry;
 use ordo_syntax::parse_program;
 
 pub mod branches;
+pub mod commands;
 pub mod deploy_wait;
+pub mod deployment;
 pub mod dev;
 pub mod dev_db;
 pub mod direct;
@@ -48,7 +50,6 @@ pub mod identity;
 pub mod introspect;
 pub mod keys;
 pub mod migrate;
-pub mod operator;
 pub mod ops;
 pub mod peers;
 pub mod people;
@@ -63,7 +64,7 @@ pub mod triggers;
 pub mod windows;
 // 17u: the CLI talking to a deployment rather than to its database.
 pub mod wire;
-pub use operator::Outcome;
+pub use deployment::Outcome;
 pub use sources::Sources;
 
 /// Compile one anonymous source text. Spans are reported as bare
@@ -159,14 +160,14 @@ impl LoadDiagnostic {
 /// The phase-3 pipeline `plan-dev-loop.md` §1 names as the single canonical
 /// sequence (`Fixture::compile_source` runs the same six calls, plus the
 /// DDL a compile-only caller does not need): `parse_program` →
-/// `KeyTable::from_env` → `build_with_keys` → `Registry::from_program` →
+/// `KeyTable::in_force` → `build_with_keys` → `Registry::from_program` →
 /// `acl_admin_ops` → `std_ops` → `cost::check_registration`.
 pub fn load_sources_diag(src: &Sources) -> Result<(Schema, Registry), LoadDiagnostic> {
     let program = parse_program(src.text()).map_err(LoadDiagnostic::Parse)?;
     ordo_plan::edition::Editions::this_release()
         .gate(src.text(), &program)
         .map_err(LoadDiagnostic::Parse)?;
-    let keys = KeyTable::from_env().map_err(LoadDiagnostic::Env)?;
+    let keys = KeyTable::in_force().map_err(LoadDiagnostic::Env)?;
     // No deployment to ask here: refuse only a function `limit` no
     // deployment could take. The deployment's own ceilings are checked at
     // apply (`FnTable::build`).

@@ -19,11 +19,11 @@
 
 mod support;
 use serde_json::json;
+use support::deployment;
 use support::fake_door::{refusal, row, serve, FakeDoor};
-use support::operator;
 
-fn evolve(door: &FakeDoor, rest: &[&str]) -> operator::Outcome {
-    operator::run("evolve", &door.args(rest))
+fn evolve(door: &FakeDoor, rest: &[&str]) -> deployment::Outcome {
+    deployment::run("evolve", &door.args(rest))
 }
 
 fn temp(name: &str) -> std::path::PathBuf {
@@ -50,6 +50,8 @@ fn plan_row() -> serde_json::Value {
                          "lines": ["2 row(s)"], "fix": "fill them" }],
             "preview": [{ "database": "default", "change": "task.due = 0",
                           "rows": ["r1 -> 0"], "hidden": "and 4 more" }],
+            "freeze": [{ "database": "default", "change": "retype `task.n`",
+                         "estimate": "~12s", "spaces": 2, "rows": 900 }],
         },
     })
 }
@@ -691,4 +693,42 @@ fn more_refusals_before_anything_is_sent_name_the_fix() {
             out.report
         );
     }
+}
+
+#[test]
+fn a_step_prints_how_long_each_database_will_freeze_writes() {
+    let door = serve(|_| row(plan_row()));
+    let out = evolve(&door, &["--from", "0.1.0", "--to", "0.2.0"]);
+    assert!(
+        out.report.contains(
+            "freeze     database `default`: retype `task.n`: ~12s over 2 space(s), 900 row(s)\n"
+        ),
+        "{}",
+        out.report
+    );
+    assert!(out.report.contains("it is a floor"), "{}", out.report);
+}
+
+#[test]
+fn a_plan_prints_how_long_each_change_will_freeze_writes() {
+    let door = serve(|_| {
+        row(json!({
+            "version": "0.2.0", "serving": "0.1.0", "would": { "state": "held" },
+            "changes": [{
+                "class": "B", "code": "B1", "change": "retype `task.n`", "refused": [],
+                "freeze": { "estimate": "~2m 5s", "spaces": 1, "rows": 40 },
+            }],
+        }))
+    });
+    let dir = temp("plan-freeze");
+    let path = dir.join("p.ordo");
+    std::fs::write(&path, "entity task {\n  n: int\n}\n").unwrap();
+    let out = deployment::run("plan", &door.args(&[path.to_str().unwrap()]));
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report
+            .contains("      freeze   ~2m 5s over 1 space(s), 40 row(s)\n"),
+        "{}",
+        out.report
+    );
 }

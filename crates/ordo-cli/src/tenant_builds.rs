@@ -5,7 +5,7 @@
 
 use ordo_host::tenant_builds as tb;
 
-use crate::operator::{door_only, numbered, Flags, Outcome};
+use crate::deployment::{door_only, numbered, Flags, Outcome};
 
 pub(crate) const USAGE: &str = "\
 ordo tenant-builds list
@@ -23,7 +23,7 @@ Every subcommand takes --host <h> (or ORDO_HOST), and --token or a signed-in ses
 /// `ordo tenant-builds`.
 pub(crate) async fn run(flags: Flags) -> Outcome {
     let mut allowed = vec!["--reason"];
-    allowed.extend(crate::operator::DOOR_FLAGS);
+    allowed.extend(crate::deployment::DOOR_FLAGS);
     if let Err(e) = flags.only(&allowed) {
         return Outcome::usage(format!("{e}\n{USAGE}\n"));
     }

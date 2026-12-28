@@ -132,6 +132,18 @@ CREATE TABLE IF NOT EXISTS \"$seccheckpoints\" ( \
 /// debounced batch is one identity; redelivery is a no-op". `ON CONFLICT DO
 /// NOTHING` on that key is what makes redelivery a no-op, and it is the
 /// database enforcing it rather than a read-then-write a race could straddle.
+///
+/// A claim is a lease ([`crate::lease`], `docs/plan-run-claims.md` section 6).
+/// `claimed_by`, `claim_attempt`, `spared`, `lost` and `rounds` came with it,
+/// on tables that already held rows. `claimed` is no longer the truth: it is written for
+/// replicas of the version before, which read nothing else, and
+/// `$triggerruns_old_claims` finds the rows they claimed. It is empty once
+/// every replica claims by lease, and goes with `lease::adopt`.
+///
+/// `$triggerdrains` is how far each listener's batches have read its
+/// tenant's log. It is written in the batch's own transaction, and it stays
+/// when the batch fires, so a drain that starts from an older position adds
+/// nothing twice.
 pub const TRIGGERS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$triggerbatches\" ( \
   \"space\" text NOT NULL, \
@@ -141,6 +153,13 @@ CREATE TABLE IF NOT EXISTS \"$triggerbatches\" ( \
   \"last_at\" bigint NOT NULL, \
   \"ids\" text NOT NULL, \
   \"events\" text NOT NULL, \
+  PRIMARY KEY (\"space\", \"listener\") \
+); \
+CREATE TABLE IF NOT EXISTS \"$triggerdrains\" ( \
+  \"space\" text NOT NULL, \
+  \"listener\" text NOT NULL, \
+  \"position\" bigint NOT NULL, \
+  \"last\" text NOT NULL, \
   PRIMARY KEY (\"space\", \"listener\") \
 ); \
 CREATE TABLE IF NOT EXISTS \"$triggerruns\" ( \
@@ -153,6 +172,18 @@ CREATE TABLE IF NOT EXISTS \"$triggerruns\" ( \
   \"claimed\" boolean NOT NULL DEFAULT false, \
   PRIMARY KEY (\"space\", \"run_key\") \
 ); \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"claimed_by\" text; \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"claim_attempt\" int; \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"spared\" int NOT NULL DEFAULT 0; \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"lost\" int NOT NULL DEFAULT 0; \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"rounds\" int NOT NULL DEFAULT 0; \
+CREATE INDEX IF NOT EXISTS \"$triggerruns_rounds\" \
+  ON \"$triggerruns\" (\"rounds\") WHERE \"rounds\" > 0; \
+CREATE INDEX IF NOT EXISTS \"$triggerruns_due\" \
+  ON \"$triggerruns\" (\"next_attempt\", \"run_key\"); \
+CREATE INDEX IF NOT EXISTS \"$triggerruns_old_claims\" \
+  ON \"$triggerruns\" (\"space\", \"run_key\") \
+  WHERE \"claimed\" AND \"claim_attempt\" IS DISTINCT FROM \"attempts\"; \
 CREATE TABLE IF NOT EXISTS \"$deadletters\" ( \
   \"space\" text NOT NULL, \
   \"run_key\" text NOT NULL, \

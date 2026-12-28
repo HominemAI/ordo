@@ -2,6 +2,7 @@
 //! query text; narrowing only; every field validated against the op's
 //! output-field manifest.
 
+use ordo_env::{Number, Unit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -48,46 +49,30 @@ impl Default for RefineLimits {
 
 impl RefineLimits {
     /// The environment's values, the defaults for what it leaves unset.
-    ///
-    /// A value that is not a number, or zero, reads as unset here. The
-    /// host's `RuntimeConfig::from_env` refuses the boot on the same
-    /// variables, so a deployment never runs on a default it did not
-    /// choose, while a tool or test that sets nothing still works. Read
-    /// once, where the door is built.
+    /// Checked at boot. Read once, where the door is built.
     pub fn from_env() -> RefineLimits {
-        let var = |k: &str| std::env::var(k).ok();
-        RefineLimits::parse(
-            var("ORDO_REFINE_MAX_CONDITIONS").as_deref(),
-            var("ORDO_REFINE_MAX_IN_VALUES").as_deref(),
-        )
-        .with_max_limit(var("ORDO_REFINE_MAX_LIMIT").as_deref())
-    }
-
-    /// `max_limit` from its setting's value: the default when unset, not a
-    /// number, or zero.
-    pub fn with_max_limit(mut self, max_limit: Option<&str>) -> RefineLimits {
-        self.max_limit = max_limit
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_MAX_LIMIT);
-        self
-    }
-
-    /// [`RefineLimits::from_env`] over given values, testable without
-    /// touching the process environment.
-    pub fn parse(max_conditions: Option<&str>, max_in_values: Option<&str>) -> RefineLimits {
-        let num = |v: Option<&str>, d: usize| {
-            v.and_then(|s| s.trim().parse::<usize>().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(d)
-        };
         RefineLimits {
-            max_conditions: num(max_conditions, DEFAULT_MAX_CONDITIONS),
-            max_in_values: num(max_in_values, DEFAULT_MAX_IN_VALUES),
-            max_limit: DEFAULT_MAX_LIMIT,
+            max_conditions: MAX_CONDITIONS.checked() as usize,
+            max_in_values: MAX_IN_VALUES.checked() as usize,
+            max_limit: MAX_LIMIT.checked() as usize,
         }
     }
 }
+
+/// One refinement limit. 0 would refuse every refinement, and refinement
+/// has no off switch (ruled 2026-10-05).
+const fn limit(name: &'static str, default: usize) -> Number {
+    Number::new(name, Unit::Count, default as u64)
+        .at_least(1)
+        .hint("A limit of 0 refuses every refinement, and refinement has no off switch")
+}
+
+/// `ORDO_REFINE_MAX_CONDITIONS`, declared.
+pub const MAX_CONDITIONS: Number = limit("ORDO_REFINE_MAX_CONDITIONS", DEFAULT_MAX_CONDITIONS);
+/// `ORDO_REFINE_MAX_IN_VALUES`, declared.
+pub const MAX_IN_VALUES: Number = limit("ORDO_REFINE_MAX_IN_VALUES", DEFAULT_MAX_IN_VALUES);
+/// `ORDO_REFINE_MAX_LIMIT`, declared.
+pub const MAX_LIMIT: Number = limit("ORDO_REFINE_MAX_LIMIT", DEFAULT_MAX_LIMIT);
 
 /// The Tier-0 operator set, closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

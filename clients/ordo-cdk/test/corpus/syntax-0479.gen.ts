@@ -9,11 +9,11 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { fn, lit, op, synth, t } from '../../src/index.js';
+import { fx, lit, op, synth, t } from '../../src/index.js';
 
 const setRent = op('setRent', { lease: t.id(), rev: t.int(), annual: t.money() }, (b, p) =>
   [
-    b.set('leases', { id: p.lease, rev: p.rev, rent: fn.round(p.annual.div(lit(12)), lit(0)) }),
+    b.set('leases', { id: p.lease, rev: p.rev, rent: fx.round(p.annual.div(lit(12)), lit(0)) }),
   ]);
 
 export const ordo: string = synth(

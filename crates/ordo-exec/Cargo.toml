@@ -19,7 +19,7 @@ getrandom = "0.2"
 ordo-api = { path = "../ordo-api" }
 ordo-blob = { path = "../ordo-blob" }
 ordo-commandlog = { path = "../ordo-commandlog" }
-ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 ordo-crypto = { path = "../ordo-crypto" }
 # `FaultClass`, the class `PoolError::class` answers, shared with the
 # identity stores' `StoreFault` without a dependency between the two.
@@ -39,6 +39,7 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", 
 tokio-postgres = "0.7"
 
 [dev-dependencies]
+ordo-conformance = { path = "../ordo-conformance" }
 # `import::BlobDoor` is an `async_trait`, and `tests/import.rs` implements it
 # with a door that records what it was handed rather than uploading it. Same
 # version as the dependency above, because the macro's generated bounds have

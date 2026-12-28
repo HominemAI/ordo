@@ -51,6 +51,7 @@ pub mod account_removal;
 pub mod auth;
 pub mod blob;
 pub mod bucket_ops;
+mod busy_database;
 pub mod delegable;
 pub mod delegation;
 pub mod deployment_access;
@@ -59,9 +60,12 @@ pub mod directory;
 mod engine;
 pub mod evolution_ops;
 mod executor;
+pub mod first_program;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;
+pub mod grant_key_browsers;
+pub mod grant_key_ops;
 pub mod grants;
 pub mod link_password;
 pub mod mail;
@@ -85,16 +89,20 @@ pub mod secrets;
 pub mod security_key;
 pub mod serve;
 pub mod settings;
+pub mod settings_declared;
+pub mod settings_needed;
 pub mod share_accept;
 pub mod share_links;
 pub mod share_ops;
 pub mod signin_ops;
 pub mod sinks;
+pub mod stale_grace;
 pub mod supervisor;
 pub mod tenant_erased_ops;
 pub mod tenant_ops;
 pub mod tenant_touches;
 pub mod tightened;
+pub mod trigger_runs;
 mod woken;
 pub mod worker;
 pub mod workers;
@@ -124,8 +132,8 @@ pub use ordo_signin::{
     access_template, ceremonies, contact_email, credentials, email_code, enrolment, federation,
     guess_limits, identity_keys, identity_removal, layered_limits, oidc, passkeys, pgsync,
     principal_directory, recovery_codes, recovery_settings, renewal, second_factor_store,
-    second_factors, security_level, session_policy, sessions, store_failure, tenant_identities,
-    tenant_origins, tickets,
+    second_factors, session_policy, sessions, store_failure, tenant_identities, tenant_origins,
+    tickets,
 };
 
 // Evolution is the crate `ordo-evolution` (plan-host-split.md,
@@ -169,6 +177,14 @@ pub use ordo_evolution::op_catalog::{
 };
 pub(crate) use ordo_evolution::op_catalog::{count_pair, param_ty_of};
 
+/// Security levels: the levels and the situations in sign-in; which op falls
+/// in which situation in the op families (`platform_ops::families`), over
+/// sign-in's table for the ops no family declares yet.
+pub mod security_level {
+    pub use crate::platform_ops::families::{asks_for_op, situation_of};
+    pub use ordo_signin::security_level::*;
+}
+
 /// Admission: the policy in sign-in, the op surface in the host
 /// (`admission_ops`). One path for both, so no caller changes.
 pub mod admission {
@@ -182,6 +198,13 @@ pub mod admission {
 pub mod console_keys {
     pub use crate::console_key_ops::*;
     pub use ordo_signin::console_keys::*;
+}
+
+/// API keys under a grant: the record in federation, the ops in the host
+/// (`grant_key_ops`). One path for both, so no caller changes.
+pub mod grant_keys {
+    pub use crate::grant_key_ops::*;
+    pub use ordo_peer::grant_keys::*;
 }
 
 /// Self-serve provisioning: the setting and its store in sign-in, the op,
@@ -260,7 +283,7 @@ pub use ordo_evolution::catalog::{catalog, catalog_for, catalog_prose, interface
 pub use ordo_fault::Faulty;
 
 // Modules name the program type as `crate::Fixture`.
-use ordo_conformance::Fixture;
+use ordo_write::Fixture;
 
 /// The space a deployment falls back to as **its own** when nothing
 /// configured one.
@@ -279,7 +302,7 @@ use ordo_conformance::Fixture;
 /// what an unconfigured deployment is serving. A deployment states its own
 /// with `ORDO_DEPLOYMENT_SPACE` ([`deployment_space`]) or by passing one to
 /// [`serve::PlatformState::new`] directly.
-pub const DEFAULT_SPACE: &str = ordo_conformance::FIXTURE_SPACE;
+pub const DEFAULT_SPACE: &str = ordo_write::FIXTURE_SPACE;
 
 /// The deployment's own space, from the environment.
 ///

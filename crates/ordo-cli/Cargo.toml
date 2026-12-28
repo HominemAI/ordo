@@ -19,7 +19,7 @@ ordo-plan = { path = "../ordo-plan" }
 # The one generator behind `ordo gen ts`: both TypeScript packages are
 # generated from this implementation's own tables, never hand-maintained.
 ordo-gen = { path = "../ordo-gen" }
-# The operator commands (`verify`, `checkpoint`, `revert`) act on a running
+# The deployment commands (`verify`, `checkpoint`, `revert`) act on a running
 # deployment's database, and `ordo-exec` is the crate that owns the driver,
 # the pool and the transaction seam. This is what makes `ordo-cli` a
 # deployment tool rather than only a compiler front end.
@@ -33,7 +33,7 @@ ordo-crypto = { path = "../ordo-crypto" }
 ordo-secevent = { path = "../ordo-secevent" }
 # `ordo verify --proof` calls straight into the published verifier rather
 # than reimplementing it. One routine, two front doors: this one, where an
-# operator looks for verification, and the `ordo-verify-proof` binary, which
+# deployment owner looks for verification, and the `ordo-verify-proof` binary, which
 # links no driver and is what a third party is handed. A second
 # implementation of a verifier is the one place where a disagreement between
 # two correct-looking programs would read as tampering.
@@ -49,7 +49,7 @@ ordo-api = { path = "../ordo-api" }
 # `assemble_embedded` and the D2 schema delta both need; the harness's
 # market fixture and seeded-database helpers stay dev-only (used by tests
 # alone).
-ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 # 17u's HTTP client, and it is deliberately not a new dependency: the
 # workspace already owns a minimal HTTP/1.1 client over `tokio-rustls`
 # (`ordo_blob::http`, hand-rolled for the S3 surface), and `ordo-cli`
@@ -101,6 +101,7 @@ ed25519-dalek = "3"
 [dev-dependencies]
 # The harness's market fixture and its golden-file helper, for
 # ordo-host/tests/dev_loop.rs.
+ordo-conformance = { path = "../ordo-conformance" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # `tests/wire_apply.rs` stands a real deployment up on a loopback port, so
 # the `--host` mode is tested against a socket rather than against a
@@ -109,6 +110,9 @@ axum = "0.8"
 # `tests/login.rs` runs the real identity service on a loopback port and
 # drives `ordo login` against it with a fake browser.
 ordo-identity-service = { path = "../ordo-identity-service" }
+# `test-support`: the software authenticator, so `tests/first_apply.rs` signs
+# in with a passkey as a person does.
+ordo-identity = { path = "../ordo-identity", features = ["test-support"] }
 
 [lints]
 workspace = true

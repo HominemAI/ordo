@@ -106,7 +106,7 @@ pub use names::{
 pub use pin_lock::{PINS_CHANNEL, PIN_LOCK_NS};
 pub(crate) use pins::{build_of_in, open_rollout_in};
 pub use pins::{
-    pins_reconcile_from_env, Pin, PinCause, PinChange, RestorePin, NOT_IN_A_BUILD,
+    pins_reconcile_from_env, Pin, PinCause, PinChange, RestorePin, NOT_IN_A_BUILD, PINS_RECONCILE,
     PINS_RECONCILE_DEFAULT, PINS_RECONCILE_ENV, PINS_RECONCILE_SETTING, SYSTEM_ACTOR,
 };
 pub use refusal::{Remedy, VersionRefusal};

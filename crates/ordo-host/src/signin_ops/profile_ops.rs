@@ -47,8 +47,8 @@
 //!
 //! Each command runs inside `Executor::platform_write` on the tenant's own
 //! executor, so its command group is appended to the tenant's chain in the
-//! transaction that wrote the row (`ordo_conformance::access_profile`,
-//! `ordo_conformance::membership`). The door is then rebuilt: every
+//! transaction that wrote the row (`ordo_write::access_profile`,
+//! `ordo_write::membership`). The door is then rebuilt: every
 //! tenant's profile is read again from its own rows, so the change reaches
 //! this tenant on the next request and no other tenant's profile moves.
 
@@ -56,12 +56,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
-use ordo_conformance::access_profile::{ProfileCommand, MEMBERACCESS_DDL, OPACCESS_DDL};
-use ordo_conformance::membership::GroupCommand;
-use ordo_conformance::write::WriteDb;
 use ordo_exec::{Pool, PoolError};
 use ordo_identity::principal::{AccessProfile, GroupId, PrincipalId, Role, SpaceId};
 use ordo_identity::AccessEngine;
+use ordo_write::access_profile::{ProfileCommand, MEMBERACCESS_DDL, OPACCESS_DDL};
+use ordo_write::membership::GroupCommand;
+use ordo_write::write::WriteDb;
 use serde_json::{json, Value};
 
 use crate::access_template::role_of;
@@ -250,7 +250,7 @@ fn required<'a>(bound: &'a BoundParams, name: &str) -> Result<&'a str, ExecError
 /// What a protocol message becomes on the wire. The protocol speaks in
 /// `class: message`.
 fn refusal_of(m: &str) -> ExecError {
-    if m == ordo_conformance::write::NOT_FOUND {
+    if m == ordo_write::write::NOT_FOUND {
         return ExecError::new(
             ErrorCode::NotFound,
             "this tenant has no such group or member. std.space.groups lists the groups",
@@ -405,10 +405,10 @@ impl ProfileOps {
     async fn write<W>(&self, space: &str, work: W) -> Result<Value, ExecError>
     where
         W: Fn(
-                &ordo_conformance::Fixture,
+                &ordo_write::Fixture,
                 &dyn WriteDb,
-                &mut ordo_conformance::WriteLog,
-            ) -> Result<Value, ordo_conformance::write::WriteFail>
+                &mut ordo_write::WriteLog,
+            ) -> Result<Value, ordo_write::write::WriteFail>
             + Clone
             + Send
             + 'static,
@@ -425,7 +425,7 @@ impl ProfileOps {
                 .exec
                 .platform_write(
                     bound.log.clone(),
-                    move |db: &dyn WriteDb, log: &mut ordo_conformance::WriteLog| work(&f, db, log),
+                    move |db: &dyn WriteDb, log: &mut ordo_write::WriteLog| work(&f, db, log),
                 )
                 .await;
             match result {

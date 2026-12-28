@@ -9,9 +9,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use ordo_conformance::routine::{RoutineRows, UsedOp};
 use ordo_exec::triggers;
 use ordo_syntax::RoutineTrigger;
+use ordo_write::routine::{RoutineRows, UsedOp};
 
 use crate::spaces::Spaces;
 
@@ -50,10 +50,10 @@ impl RowBound {
     /// The rows of `wanted` a body may touch, read in its own transaction.
     pub(crate) fn rows(
         &self,
-        db: &dyn ordo_conformance::write::WriteDb,
+        db: &dyn ordo_write::write::WriteDb,
         schema: &ordo_schema::Schema,
         wanted: &[String],
-    ) -> Result<RoutineRows, ordo_conformance::write::WriteFail> {
+    ) -> Result<RoutineRows, ordo_write::write::WriteFail> {
         match &self.change {
             None => Ok(None),
             Some((entity, ids)) => Ok(Some(
@@ -112,8 +112,7 @@ pub(crate) async fn run_used_op(
     let name = op.to_string();
     let answer = Arc::new(Mutex::new(Vec::new()));
     let filled = answer.clone();
-    let work = move |db: &dyn ordo_conformance::write::WriteDb,
-                     log: &mut ordo_conformance::WriteLog| {
+    let work = move |db: &dyn ordo_write::write::WriteDb, log: &mut ordo_write::WriteLog| {
         let wanted = fixture
             .registry
             .get(&name)
@@ -133,13 +132,13 @@ pub(crate) async fn run_used_op(
         // A read, and a write that matched no row, stage no group.
         match log.pending() {
             Some(_) => Ok(summary),
-            None => Err(ordo_conformance::write::WriteFail::from(NOTHING_CHANGED)),
+            None => Err(ordo_write::write::WriteFail::from(NOTHING_CHANGED)),
         }
     };
     let done = bound
         .view
         .exec
-        .platform_write_retrying(bound.log.clone(), woken_peers(spaces), work)
+        .platform_write_served(bound.log.clone(), woken_peers(spaces), None, work)
         .await;
     settle(spaces, &space, done).await?;
     let rows = std::mem::take(&mut *answer.lock().expect("answer is not poisoned"));

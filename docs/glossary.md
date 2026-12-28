@@ -294,6 +294,17 @@ note_viewer's pinned notes (`plan-federation-service-spaces.md`). Owned by:
 
 Before 2026-12-10 this was written 'holder'; the word is retired.
 
+## external service
+
+A registered caller that is not an Ordo deployment and only calls: an app
+developer's own script, a cron job, or another party's software. It is never a
+person, has no pages, and nobody signs in to it. A **grantee** is another Ordo
+deployment, and a **service account** (planned) is a member of a tenant that
+is not a person. An external service proves itself with a signed key
+registered at the identity service today, and soon with a pasted key under a
+`grant <name> as itself` block. Read more in `howto-identity.md` and
+`design-public-path.md`.
+
 ## capability token
 
 The credential a synthetic caller (agent, source, API client) presents.
@@ -668,8 +679,8 @@ socket, so a rule cannot misbehave and sandboxing is moot. It reaches its own
 data and, in a grantee, the ops a granter granted it. A granter's routine
 reaches nothing in a grantee. **Tier 2 services** are heavy
 intelligence (LLM categorizers, vision) living *outside* the platform as
-external service-principals calling the generated API with capability tokens
-and declared egress. A routine hosts no foreign code. The only code the
+external services (see **external service**) calling the generated API with
+capability tokens and declared egress. A routine hosts no foreign code. The only code the
 platform runs for an app is a backend function (`howto-functions.md`): a
 JavaScript file, run inside WebAssembly, that a page calls or a `trigger`
 wakes, with declared egress and limits. A routine's body does not call one: a

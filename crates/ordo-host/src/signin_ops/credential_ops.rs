@@ -69,8 +69,6 @@ pub const CREATE_PERSON: &str = "std.space.createPerson";
 pub const RESET_CREDENTIAL: &str = "std.space.resetCredential";
 pub const SET_TEMPORARY_PASSWORD: &str = "std.space.setTemporaryPassword";
 
-pub const OPS: [&str; 3] = [CREATE_PERSON, RESET_CREDENTIAL, SET_TEMPORARY_PASSWORD];
-
 /// Who created an identity, while it is still only that tenant's to reset.
 /// A row with `released_at` set is an independent identity that used to be
 /// managed, kept because the record of when it changed is the point.

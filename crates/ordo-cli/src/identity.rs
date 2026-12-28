@@ -37,7 +37,7 @@ use ordo_host::recovery::{Open, OpenError, Path, PgRecoveryStore, Recovery, Reco
 use ordo_host::tickets::{PgTicketStore, Tickets};
 use ordo_identity::{DirectoryStore, PrincipalId};
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 
 /// The classes of evidence a recovery may name. A closed list: no free text
 /// enters the stream. The same list the door's ops take.
@@ -210,13 +210,10 @@ async fn record(
         Ok(t) => t,
         Err(e) => return format!("NOT RECORDED ({e}); the case is still open"),
     };
-    let mut n = 0;
-    for e in &entries {
-        if let Err(err) = tx.append_security_entry(e).await {
-            return format!("NOT RECORDED ({err}); the case is still open");
-        }
-        n += 1;
+    if let Err(err) = tx.append_security_entries(&entries).await {
+        return format!("NOT RECORDED ({err}); the case is still open");
     }
+    let n = entries.len();
     match tx.commit().await {
         Ok(()) => format!("{n} entries"),
         Err(e) => format!("NOT RECORDED ({e}); the case is still open"),
@@ -306,18 +303,26 @@ pub async fn reconcile(pool: &Pool) -> Result<(String, bool), String> {
         .map_err(|e| e.to_string())?;
     let mut seen = Seen::default();
     let mut read = 0usize;
+    let mut unread = 0usize;
     loop {
         let batch = store
-            .try_entries(&scope, read, 500)
+            .try_rows(&scope, read, 500)
             .await
             .map_err(|e| e.to_string())?;
         if batch.is_empty() {
             break;
         }
         read += batch.len();
-        for c in batch {
+        for row in batch {
             use ordo_secevent::EventKind as K;
-            match c.entry.kind {
+            let entry = match ordo_secevent::read_entry(&row.body).map_err(|e| e.to_string())? {
+                ordo_secevent::StoredEntry::Known(entry) => entry,
+                ordo_secevent::StoredEntry::Opaque(_) => {
+                    unread += 1;
+                    continue;
+                }
+            };
+            match entry.kind {
                 K::AuthenticatorLinked { added, .. } => {
                     seen.linked.insert(added);
                 }
@@ -333,7 +338,7 @@ pub async fn reconcile(pool: &Pool) -> Result<(String, bool), String> {
                         seen.password_given.insert(p.to_string());
                     }
                 }
-                K::PrincipalOnboarded => seen.onboarded.push(c.entry.subject.render()),
+                K::PrincipalOnboarded => seen.onboarded.push(entry.subject.render()),
                 _ => {}
             }
         }
@@ -372,6 +377,13 @@ pub async fn reconcile(pool: &Pool) -> Result<(String, bool), String> {
         out.push_str(&format!(
             "retained  the stream is kept from position {base}, so a link made before it shows \
              as unexplained\n"
+        ));
+    }
+    if unread > 0 {
+        out.push_str(&format!(
+            "note      {unread} of those entries were written by a newer Ordo and not read, so a \
+             link one of them records shows as unexplained. Run that version of Ordo or a later \
+             one\n"
         ));
     }
     if unexplained.is_empty() {

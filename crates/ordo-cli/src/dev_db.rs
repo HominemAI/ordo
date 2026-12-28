@@ -76,14 +76,14 @@ pub const DEV_PRINCIPAL_ID: &str = "mem_dev";
 // ── the cluster ─────────────────────────────────────────────────────────
 
 /// Either a cluster `ordo dev` started and owns, or nothing — because the
-/// operator named an existing one and this loop must not manage it.
+/// developer named an existing one and this loop must not manage it.
 pub enum DevCluster {
     Owned(OwnedCluster),
     External,
 }
 
 impl DevCluster {
-    /// `ORDO_PG_HOST` (or any of its siblings) present means an operator
+    /// `ORDO_PG_HOST` (or any of its siblings) present means a developer
     /// already pointed this loop at a database; absent means `ordo dev`
     /// owns the whole lifecycle.
     pub fn start(root: &Path, fresh: bool) -> Result<(DevCluster, PoolConfig), String> {

@@ -19,7 +19,7 @@
 //! anyway and exits 0; the failing versions' tenants close at the boot,
 //! and every other tenant serves. `--json` prints the report as JSON.
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 
 pub(crate) async fn run(flags: Flags, cfg: ordo_exec::PoolConfig) -> Outcome {
     if let Err(e) = flags.only(&["--db", "--json", "--override", "--reason"]) {

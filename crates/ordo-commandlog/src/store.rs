@@ -10,6 +10,7 @@ use crate::command::{
     Actor, Command, CommandGroup, CommandId, CommandKind, CorrelationId, GroupShapeError, SpaceId,
     Timestamp,
 };
+use crate::stored::NewerForm;
 
 /// Append rejections. Structural problems are [`GroupShapeError`];
 /// correlation ids are unique **per space** — `(space, correlation)`, never
@@ -39,12 +40,15 @@ pub enum AppendError {
     /// same instant. The retry loop exists for exactly this and has to be
     /// able to see it.
     Retryable(String),
+    /// The store did not answer within the time a statement has: most often
+    /// the wait for the append lock. Nothing landed, and nothing is broken.
+    TimedOut(String),
 }
 
 impl std::fmt::Display for AppendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppendError::Retryable(m) => write!(f, "{m}"),
+            AppendError::Retryable(m) | AppendError::TimedOut(m) => write!(f, "{m}"),
             AppendError::Shape(e) => write!(f, "{e}"),
             AppendError::DuplicateCorrelation(c) => {
                 write!(f, "a group with correlation `{}` is already logged", c.0)
@@ -424,6 +428,15 @@ pub enum RevertError {
     /// wrote no rows, so there is nothing to invert, and a "revert" of it
     /// would claim to undo a database restore, which no group can do.
     RestoreMarker(CorrelationId),
+    /// The group holds a form this Ordo does not know. Inverting a group it
+    /// half understands could write wrong rows, so it inverts none of it.
+    NewerForm(NewerForm),
+}
+
+impl From<NewerForm> for RevertError {
+    fn from(e: NewerForm) -> Self {
+        RevertError::NewerForm(e)
+    }
 }
 
 impl std::fmt::Display for RevertError {
@@ -456,11 +469,19 @@ impl std::fmt::Display for RevertError {
                  and wrote no rows, so there is nothing to undo",
                 c.0
             ),
+            RevertError::NewerForm(e) => write!(f, "{e}"),
         }
     }
 }
 
-impl std::error::Error for RevertError {}
+impl std::error::Error for RevertError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RevertError::NewerForm(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// Compute the inverse of a logged group **without applying it** — applying
 /// is the platform's job, through the normal gate, as a new attributed
@@ -527,6 +548,9 @@ pub fn invert_group(
     actor: &Actor,
     now: Timestamp,
 ) -> Result<CommandGroup, RevertError> {
+    if let Some(newer) = group.newer_form() {
+        return Err(newer.into());
+    }
     if group.restore.is_some() {
         return Err(RevertError::RestoreMarker(group.correlation.clone()));
     }

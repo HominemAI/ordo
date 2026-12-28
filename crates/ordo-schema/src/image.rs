@@ -1,6 +1,6 @@
 //! The one full-row image builder (`docs/plan-blob-chain.md` §3, increment
 //! C2), consolidating what were two independent decoders:
-//! `Fixture::row_image` (`ordo-conformance`) and `undo::row_image`
+//! `Fixture::row_image` (`ordo-write`) and `undo::row_image`
 //! (`ordo-exec`), which iterated the same fields, selected the same
 //! columns, and decoded the same scalar types, and agreed on the bytes of
 //! an image by coincidence rather than by construction.
@@ -48,7 +48,7 @@ use crate::{Entity, Field, SPACE_COLUMN};
 /// is not: it is whatever the caller's [`SealSink`] refused to do (no key
 /// custody, a failed mint, a failed write to the payload store), carried
 /// through as text because the two implementors' own error types
-/// (`String` in `ordo-conformance`, `RevertFailure` in `ordo-exec`) are not
+/// (`String` in `ordo-write`, `RevertFailure` in `ordo-exec`) are not
 /// visible from a crate three layers below either of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -250,7 +250,14 @@ pub fn image_of_row(
                 // Dates/money ride as text in the conformance images; the
                 // executor's epoch/minor-unit encoding is F5's, unchanged
                 // by this consolidation.
-                _ => Value::Text(raw.clone()),
+                ScalarTy::Text
+                | ScalarTy::Money(_)
+                | ScalarTy::Date
+                | ScalarTy::Datetime
+                | ScalarTy::Duration(_)
+                | ScalarTy::Blob
+                | ScalarTy::Uri
+                | ScalarTy::Json => Value::Text(raw.clone()),
             },
         };
         if cell.is_some() && is_external_blob(f) {
@@ -271,7 +278,7 @@ pub fn image_of_row(
 
 /// A SQL string literal, NFC-normalised before quoting.
 ///
-/// `ordo-conformance`'s own literal quoter does this ("the last gate before
+/// `ordo-write`'s own literal quoter does this ("the last gate before
 /// a text value becomes part of a statement", `write.rs`'s `sql_str`); the
 /// undo applier's did not. Both `id` and a space's name are minted ASCII
 /// (`format!("{}_w{}", …)`, a space's own literal), so this is a no-op for

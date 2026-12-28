@@ -16,8 +16,8 @@
 
 mod support;
 use ordo_conformance::Pg;
+use support::deployment;
 use support::door::{runtime, serve, token, DEP_OWNER, HOME};
-use support::operator;
 
 fn at(addr: std::net::SocketAddr, rest: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
@@ -33,13 +33,13 @@ fn at(addr: std::net::SocketAddr, rest: &[&str]) -> Vec<String> {
 }
 
 fn ok(cmd: &str, args: Vec<String>) -> String {
-    let out = operator::run(cmd, &args);
+    let out = deployment::run(cmd, &args);
     assert_eq!(out.code, 0, "{cmd} {args:?}: {}", out.report);
     out.report
 }
 
 fn refused(cmd: &str, args: Vec<String>) -> String {
-    let out = operator::run(cmd, &args);
+    let out = deployment::run(cmd, &args);
     assert_ne!(out.code, 0, "{cmd} {args:?}: {}", out.report);
     out.report
 }

@@ -90,12 +90,12 @@ use ordo_api::{
     ApiError, BlobBody, BlobMeta, BlobPort, BlobRead, BlobRequest, BlobVerb, ErrorCode,
 };
 use ordo_blob::{BlobPipeline, PipelineError, Stored, Upload, UploadIntent};
-use ordo_conformance::write::PlatformValue;
 use ordo_crypto::custody::{BlobHandle, SpaceId};
 use ordo_exec::blob as durable;
 use ordo_exec::FaultClass;
 use ordo_schema::{FieldTy, Schema};
 use ordo_syntax::ScalarTy;
+use ordo_write::write::PlatformValue;
 
 /// The blob port over a live deployment.
 pub struct PlatformBlobs {
@@ -301,7 +301,7 @@ fn paused(spaces: &crate::spaces::Spaces, space: &str) -> Result<(), ApiError> {
         None => Ok(()),
         Some(record) => {
             let e = crate::pause::refusal(&record, &spaces.pause_answers());
-            let mut err = ApiError::new(e.code, e.message);
+            let mut err = ApiError::new(e.code, e.message).with_words(e.words);
             err.status = ordo_api::error::paused_status(e.code, e.status);
             Err(err)
         }
@@ -408,7 +408,7 @@ fn from_pipeline(e: PipelineError) -> ApiError {
 /// invents.
 fn from_protocol(e: ordo_exec::ExecFail) -> ApiError {
     let refusal = crate::exec_failure(e);
-    ApiError::new(refusal.code, refusal.message)
+    ApiError::new(refusal.code, refusal.message).with_words(refusal.words)
 }
 
 fn from_refusal(e: durable::BlobRefusal) -> ApiError {

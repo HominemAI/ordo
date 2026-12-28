@@ -3,9 +3,9 @@
 //! Custody that only a running server can create is custody nobody
 //! performed. The ceremony (`seal-master`, `init`, `rewrap-master`) and
 //! the epoch lifecycle (`status`, `rotate`, `reseal`, `destroy`), all
-//! `--as`-attributed the way every other operator command already is.
+//! `--as`-attributed the way every other deployment command already is.
 //!
-//! # The epoch lifecycle, in the order an operator meets it
+//! # The epoch lifecycle, in the order a deployment owner meets it
 //!
 //! `rotate` mints the next epoch and enqueues the re-seal pass
 //! (`plan-production-ops.md` K1); the `keys.reseal` worker on the
@@ -34,7 +34,7 @@
 //! `ordo_host::provision::SYSTEM_SPACE`, the platform's own home, created
 //! by the boot since checklist 17v. It is told apart from a tenant by where
 //! its name comes from: a constant compiled into the binary, read from no
-//! variable and no command line, so nothing an operator can mistype selects
+//! variable and no command line, so nothing a deployment owner can mistype selects
 //! it. This command still creates every tenant.
 //!
 //! # There is no escrow and there is no recovery
@@ -42,14 +42,14 @@
 //! Pinned by `implementation.md`: *"No silent escrow, ever. A recovery path
 //! the user did not choose is a custody position they did not consent to."*
 //! The consequence is one sentence and every one of these commands prints
-//! it rather than letting an operator infer it:
+//! it rather than letting a deployment owner infer it:
 //!
 //! > The property that makes crypto-erasure real — that destroying key
 //! > material is a delete, not a derivation — is the same property that
 //! > makes losing key material unrecoverable.
 //!
 //! Splitting the passphrase across custodians (two-of-three, an envelope in
-//! a safe) is an **operator practice this document describes and the
+//! a safe) is a **deployment owner practice this document describes and the
 //! platform does not implement**. Building Shamir into `ordo-crypto` would
 //! add a threshold scheme to a crate whose entire dependency list is three
 //! crates, to solve a problem an envelope and a policy already solve — and
@@ -65,10 +65,10 @@ use ordo_exec::keystore::{self, PgKeyStore};
 use ordo_exec::reseal;
 use ordo_exec::{Pool, PoolConfig};
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 
 /// The loss table, printed by every command that creates or moves key
-/// material. Four lines, because an operator who reads it once and acts on
+/// material. Four lines, because a deployment owner who reads it once and acts on
 /// it is worth more than a paragraph nobody finishes.
 const LOSS: &str = "\n\
      Back up the sealed file and the passphrase SEPARATELY, to somewhere\n\
@@ -197,7 +197,7 @@ fn default_key_id() -> String {
 ///
 /// Creates `$keycustody` if absent, then mints the space's SMK and epoch
 /// 1's DEK. Idempotent — `create_space_with` returns early when an SMK
-/// already exists — so an operator who runs it twice gets the same answer
+/// already exists — so a deployment owner who runs it twice gets the same answer
 /// rather than a second tenant.
 fn init(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(&[
@@ -284,7 +284,7 @@ fn init(flags: Flags, cfg: PoolConfig) -> Outcome {
 /// Append a `custody-action` to the space's security-event stream.
 ///
 /// Best-effort and **said so in the output**: a ceremony that refused
-/// because an audit append failed would leave an operator with custody
+/// because an audit append failed would leave a deployment owner with custody
 /// half-created and no way to tell. The stream is the record of the
 /// decision, not the mechanism of it.
 async fn record_provisioned(
@@ -337,13 +337,10 @@ async fn record_custody(
         Ok(t) => t,
         Err(e) => return format!("NOT RECORDED ({e}) — the ceremony still happened"),
     };
-    let mut n = 0;
-    for e in &entries {
-        if let Err(err) = tx.append_security_entry(e).await {
-            return format!("NOT RECORDED ({err}) — the ceremony still happened");
-        }
-        n += 1;
+    if let Err(err) = tx.append_security_entries(&entries).await {
+        return format!("NOT RECORDED ({err}) — the ceremony still happened");
     }
+    let n = entries.len();
     match tx.commit().await {
         Ok(()) => format!("recorded ({n} entry)"),
         Err(e) => format!("NOT RECORDED ({e}) — the ceremony still happened"),
@@ -375,7 +372,7 @@ fn now_ms() -> u64 {
 /// | DEK rotation | the write epoch; old epochs stay readable | free at rotation, then a re-seal pass |
 ///
 /// The new file must already exist — written by `seal-master` — so the
-/// operator has had one chance to back it up before anything depends on it.
+/// deployment owner has had one chance to back it up before anything depends on it.
 fn rewrap_master(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(&[
         "--from",
@@ -464,7 +461,7 @@ fn rewrap_master(flags: Flags, cfg: PoolConfig) -> Outcome {
 // ── the epoch lifecycle: status | rotate | reseal | destroy ──────────────
 
 /// What the four lifecycle commands share: a runtime of their own, the
-/// pool, and the deployment's custody opened under the operator's master.
+/// pool, and the deployment's custody opened under the deployment owner's master.
 struct Session {
     rt: tokio::runtime::Runtime,
     pool: Pool,
@@ -564,7 +561,7 @@ fn now_secs() -> u64 {
 }
 
 /// `YYYY-MM-DD` from Unix seconds, so the consequence prints as a date an
-/// operator can compare with a backup's timestamp.
+/// deployment owner can compare with a backup's timestamp.
 fn iso_date(secs: u64) -> String {
     // Howard Hinnant's civil-from-days.
     let days = (secs / 86_400) as i64;

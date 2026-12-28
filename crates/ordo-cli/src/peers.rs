@@ -26,7 +26,7 @@
 //!
 //! Each goes over the door (`--host`), as the owner. `ordo peers key
 //! --direct` is the one exception: it prints the key from the custody
-//! `ordo apply --direct` opens (`crate::operator::direct_peer_client`),
+//! `ordo apply --direct` opens (`crate::deployment::direct_peer_client`),
 //! for a deployment with no program and no admin yet. Its first apply is
 //! `--direct`, which checks the `peer` block and does not register the
 //! key, so the identity service's admin registers what this prints
@@ -35,7 +35,7 @@
 use ordo_host::peer_ops;
 use serde_json::{json, Value};
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 use crate::wire;
 
 const USAGE: &str = "ordo peers key\n\
@@ -98,11 +98,11 @@ async fn status(flags: &Flags) -> Outcome {
 /// service holds it is not shown: only the service can say, and this
 /// machine holds no token to ask it with.
 async fn direct_status(flags: &Flags) -> Outcome {
-    let pool = match crate::operator::connect(flags).await {
+    let pool = match crate::deployment::connect(flags).await {
         Ok(p) => p,
         Err(o) => return o,
     };
-    let client = match crate::operator::direct_peer_client(flags, &pool).await {
+    let client = match crate::deployment::direct_peer_client(flags, &pool).await {
         Ok(c) => c,
         Err(o) => return o,
     };

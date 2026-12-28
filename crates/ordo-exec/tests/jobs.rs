@@ -1,6 +1,7 @@
 //! F5's remainder, executed: commit-only firing, the competing job queue,
 //! and clock leadership as two separate properties.
 
+use ordo_conformance::RunOnPsql;
 use std::time::Duration;
 
 use ordo_exec::{Pool, PoolConfig};

@@ -50,7 +50,7 @@
 //! # The one bootstrap, stated rather than hidden
 //!
 //! `members` is a platform entity, and the platform's membership surface
-//! (`ordo_conformance::membership`) refuses a command whose actor is not
+//! (`ordo_write::membership`) refuses a command whose actor is not
 //! already a member of the space, per DL §3's *"membership commands are
 //! administered from inside the space"*. The founding owner cannot satisfy
 //! that: there is nobody inside the space yet. So this row is written
@@ -277,6 +277,14 @@ fn identity_service_set(get: &dyn Fn(&str) -> Option<String>) -> bool {
     get(crate::identity_keys::URL_ENV).is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Why a named owner is not written on a deployment with no program, and
+/// what they may do until then ([`crate::first_program`]). Said in the boot
+/// log.
+const FIRST_PROGRAM_FIRST: &str = "the members directory does not exist until a program is \
+     applied. Until then this owner may apply the first program through the door \
+     (`ordo apply <dir> --host <this deployment>`) and do nothing else, and the row is written \
+     without a restart";
+
 /// What [`ensure_deployment_owners`] did for one named principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerOutcome {
@@ -321,7 +329,7 @@ pub async fn ensure_deployment_owners(
         return Ok(Vec::new());
     }
     let waiting = if !directory_exists(pool).await? {
-        Some("the members directory does not exist yet (no `ordo apply` has reached it)")
+        Some(FIRST_PROGRAM_FIRST)
     } else if keys.current_epoch(&SpaceId(home.to_string())).is_err() {
         Some("the deployment's own space has no key custody")
     } else {

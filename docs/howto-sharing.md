@@ -202,6 +202,9 @@ lists the ops. A link is exactly a window token whose holder nobody owns.
 ### Making one
 
 A manager or an owner calls `std.space.shareLink` in their own tenant.
+The call takes no `Idempotency-Key` header: the answer holds the secret, and
+the header would keep a copy of it for a retry. The SDK and React clients
+send none on this op. If an answer is lost, revoke that link and make another.
 
 | Parameter | |
 |---|---|

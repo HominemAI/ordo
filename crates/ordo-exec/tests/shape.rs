@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ordo_conformance::Fixture;
+use ordo_conformance::{Fixture, RunOnPsql};
 use ordo_exec::shape::{accepts, compare, ShapeMismatch};
 use ordo_exec::{Pool, PoolConfig};
 

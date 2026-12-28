@@ -22,7 +22,7 @@ use futures::future::BoxFuture;
 use ordo_api::{
     HumanVerdict, HumanVerifier, PublicHooks, PublicMonitor, PublicPath, PublicSettings,
 };
-use ordo_conformance::{fixture_space, Fixture, Pg};
+use ordo_conformance::{fixture_space, Fixture, Pg, RunOnPsql};
 use ordo_host::runtime::{assemble_embedded, CustodyChoice, RuntimeConfig};
 use serde_json::{json, Value};
 use tower::util::ServiceExt;

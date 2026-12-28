@@ -15,7 +15,7 @@
 mod gc_support;
 
 use gc_support::{class_of, db, ANA};
-use ordo_conformance::{Fixture, WriteLog, FIXTURE, SEED};
+use ordo_conformance::{Fixture, RunOnPsql, WriteLog, FIXTURE, SEED};
 
 fn fixture(ops: &str) -> Fixture {
     let src = format!(

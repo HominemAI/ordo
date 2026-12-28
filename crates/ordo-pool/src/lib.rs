@@ -46,12 +46,14 @@ pub mod holders;
 pub mod incident;
 pub mod jobs;
 pub mod keystore;
+pub mod lease;
 pub mod metrics;
 pub mod nfc;
 pub mod nodes;
 pub mod platform_ddl;
 mod pool_error;
 mod replay;
+pub mod settings;
 pub mod shape;
 pub mod sync_pg;
 pub mod usage;
@@ -218,7 +220,7 @@ impl PoolConfig {
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
         PoolConfig {
             host: env("ORDO_PG_HOST", "/tmp/ordo-pg"),
-            port: env("ORDO_PG_PORT", "55432").parse().unwrap_or(55432),
+            port: settings::PORT.checked_given().map_or(55432, |p| p as u16),
             user: env("ORDO_PG_USER", "ordo"),
             db: env("ORDO_PG_DB", "ordo_conformance"),
             // `ORDO_PG_PASSWORD_FILE` or `ORDO_PG_PASSWORD`. The file is
@@ -242,19 +244,15 @@ impl PoolConfig {
             // shrink while suites building pools directly kept dialling
             // eight apiece.
             //
-            // Clamped to the same floor of 2 the default uses: the boot
-            // refuses a per-space reserve that is not smaller than the
-            // pool, so one connection is a size no deployment accepts.
-            size: std::env::var("ORDO_PG_POOL_SIZE")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or_else(|| {
+            size: settings::POOL_SIZE.checked_given().map_or_else(
+                || {
                     std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(4)
                         .clamp(2, 8)
-                })
-                .max(2),
+                },
+                |n| n as usize,
+            ),
             acquire_timeout: Duration::from_secs(2),
             schema: schema_from_env(),
         }
@@ -422,6 +420,15 @@ pub struct PoolLimits {
     /// write. The pause before try `n` is a random time up to
     /// `min(this, 4 ms * 2^n)`.
     pub write_retry_max: Duration,
+    /// [`WRITE_ALONE_WAIT_ENV`]: how long a request's write that lost to
+    /// others waits to hold them up, before it goes on beside them.
+    pub write_alone_wait: Duration,
+    /// [`WRITE_ALONE_MAX_ENV`]: how long the body of a run's write may hold
+    /// up its tenant's other writes.
+    pub write_alone_max: Duration,
+    /// [`ERASE_WAIT_ENV`]: how long the erasure of a tenant tries to delete
+    /// its rows while other writes are in the way.
+    pub erase_wait: Duration,
     /// Where the pool reads the time when it asks whether a connection has
     /// sat idle for [`PoolLimits::idle_timeout`]. The system's monotonic
     /// clock unless a test stands it still ([`PoolClock::manual`]).
@@ -495,6 +502,13 @@ impl Eq for PoolClock {}
 pub const WRITE_RETRIES_ENV: &str = "ORDO_WRITE_RETRIES";
 /// The longest pause between two tries of a write, in milliseconds.
 pub const WRITE_RETRY_MAX_ENV: &str = "ORDO_WRITE_RETRY_MAX_MS";
+/// How long a request's write that lost to others waits to be alone, in
+/// milliseconds.
+pub const WRITE_ALONE_WAIT_ENV: &str = "ORDO_WRITE_ALONE_WAIT_MS";
+/// How long a run's write may hold up its tenant's others, in seconds.
+pub const WRITE_ALONE_MAX_ENV: &str = "ORDO_WRITE_ALONE_MAX_SECS";
+/// How long an erasure waits for the tenant's other writes, in seconds.
+pub const ERASE_WAIT_ENV: &str = "ORDO_ERASE_WAIT_SECS";
 
 /// The longest `matches` pattern a statement runs, in characters. A longer
 /// one, and one holding a backreference, is refused before the regex engine
@@ -503,19 +517,10 @@ pub const REGEX_MAX_LEN_ENV: &str = "ORDO_REGEX_MAX_LEN";
 /// The most [`REGEX_MAX_LEN_ENV`] may be set to.
 pub const REGEX_MAX_LEN_MAX: usize = 10_000;
 
-/// [`REGEX_MAX_LEN_ENV`], read once: [`ordo_plan::REGEX_MAX_LEN_DEFAULT`]
-/// when unset, clamped to 1 to [`REGEX_MAX_LEN_MAX`]. `ordo_host::runtime`
-/// refuses a value out of range at boot, naming it.
+/// [`REGEX_MAX_LEN_ENV`], read once and checked at boot.
 pub fn regex_max_len() -> usize {
     static LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LEN.get_or_init(|| {
-        std::env::var(REGEX_MAX_LEN_ENV)
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(ordo_plan::REGEX_MAX_LEN_DEFAULT, |n| {
-                n.clamp(1, REGEX_MAX_LEN_MAX)
-            })
-    })
+    *LEN.get_or_init(|| settings::REGEX_MAX_LEN.checked() as usize)
 }
 
 impl Default for PoolLimits {
@@ -530,6 +535,9 @@ impl Default for PoolLimits {
             idle_timeout: Some(PoolLimits::DEFAULT_IDLE),
             write_retries: PoolLimits::DEFAULT_WRITE_RETRIES,
             write_retry_max: PoolLimits::DEFAULT_WRITE_RETRY_MAX,
+            write_alone_wait: PoolLimits::DEFAULT_WRITE_ALONE_WAIT,
+            write_alone_max: PoolLimits::DEFAULT_WRITE_ALONE_MAX,
+            erase_wait: PoolLimits::DEFAULT_ERASE_WAIT,
             clock: PoolClock::SYSTEM,
         }
     }
@@ -553,6 +561,22 @@ impl PoolLimits {
     pub const DEFAULT_WRITE_RETRY_MAX: Duration = Duration::from_millis(250);
     /// The longest ceiling a deployment may set, in milliseconds.
     pub const MAX_WRITE_RETRY_MAX_MS: u64 = 10_000;
+    /// A quarter second: many short writes one after another, and about as
+    /// long as another tenant can wait unnoticed. On a request's last try
+    /// every tenant in the database waits behind it.
+    pub const DEFAULT_WRITE_ALONE_WAIT: Duration = Duration::from_millis(250);
+    /// The range of [`WRITE_ALONE_WAIT_ENV`]. Below 10 ms not even 1 short
+    /// write ends in time.
+    pub const WRITE_ALONE_WAIT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+    /// Under the 30 s a page waits by default, so the page outlasts it.
+    pub const DEFAULT_WRITE_ALONE_MAX: Duration = Duration::from_secs(20);
+    /// The range of [`WRITE_ALONE_MAX_ENV`].
+    pub const WRITE_ALONE_MAX_SECS: std::ops::RangeInclusive<u64> = 1..=3_600;
+    /// Over the 20 s a run may be in front of it by default, and about as
+    /// long as a person waits for an answer.
+    pub const DEFAULT_ERASE_WAIT: Duration = Duration::from_secs(30);
+    /// The range of [`ERASE_WAIT_ENV`].
+    pub const ERASE_WAIT_SECS: std::ops::RangeInclusive<u64> = 1..=3_600;
     /// The idle period when nothing sets it: thirty seconds. Long enough
     /// that a burst of requests reuses the connections it just opened, short
     /// enough that a tenant who stopped using the app stops costing the
@@ -563,46 +587,21 @@ impl PoolLimits {
     /// `ORDO_PG_STATEMENT_TIMEOUT_MS`, where `0` means no statement bound,
     /// and `ORDO_PG_IDLE_SECS`, where `0` means idle connections are kept.
     ///
-    /// An unparseable value is the same as an absent one rather than a boot
-    /// refusal, because this is the library's reader and a server's boot
-    /// refusals belong to `ordo_host::runtime`, which validates the whole
-    /// environment in one place and before the first dial.
+    /// Checked at boot by `ordo_host::runtime`, before the first dial.
     pub fn from_env() -> PoolLimits {
-        let statement_timeout = match std::env::var("ORDO_PG_STATEMENT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            Some(0) => None,
-            Some(ms) => Some(Duration::from_millis(ms)),
-            None => PoolLimits::default().statement_timeout,
+        let none_at_zero = |n: ordo_env::Number| match n.checked() {
+            0 => None,
+            set => Some(n.duration(set)),
         };
         PoolLimits {
-            space_reserve: std::env::var("ORDO_PG_SPACE_RESERVE")
-                .ok()
-                .and_then(|v| v.parse().ok()),
-            statement_timeout,
-            idle_timeout: match std::env::var("ORDO_PG_IDLE_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            {
-                Some(0) => None,
-                Some(secs) => Some(Duration::from_secs(secs)),
-                None => PoolLimits::default().idle_timeout,
-            },
-            // Out of range is clamped here; `ordo_host::runtime` refuses
-            // it at boot naming the range.
-            write_retries: std::env::var(WRITE_RETRIES_ENV)
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .map_or(PoolLimits::DEFAULT_WRITE_RETRIES, |n| {
-                    n.min(PoolLimits::MAX_WRITE_RETRIES)
-                }),
-            write_retry_max: std::env::var(WRITE_RETRY_MAX_ENV)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map_or(PoolLimits::DEFAULT_WRITE_RETRY_MAX, |ms| {
-                    Duration::from_millis(ms.clamp(1, PoolLimits::MAX_WRITE_RETRY_MAX_MS))
-                }),
+            space_reserve: settings::SPACE_RESERVE.checked_given().map(|n| n as usize),
+            statement_timeout: none_at_zero(settings::STATEMENT_TIMEOUT),
+            idle_timeout: none_at_zero(settings::IDLE),
+            write_retries: settings::WRITE_RETRIES.checked() as u32,
+            write_retry_max: settings::WRITE_RETRY_MAX.checked_duration(),
+            write_alone_wait: settings::WRITE_ALONE_WAIT.checked_duration(),
+            write_alone_max: settings::WRITE_ALONE_MAX.checked_duration(),
+            erase_wait: settings::ERASE_WAIT.checked_duration(),
             clock: PoolClock::SYSTEM,
         }
     }
@@ -1227,33 +1226,48 @@ impl Pool {
             // ([`platform_ddl::HELD_DDL`]).
             platform_ddl::HELD_DDL,
         ] {
-            let pending = self.pending_statements(ddl).await?;
-            if pending.is_empty() {
-                continue;
-            }
-            let tx = self.begin().await?;
-            // Ordo's own tables are made outside the per-statement bound
-            // (owner, 2026-11-04): a slow change to a big table must not
-            // stop the host starting, and a boot waiting its turn behind
-            // another replica's is not stuck. A wait on a table lock that
-            // traffic holds stays bounded, by `lock_timeout` at the same
-            // value. The catalog probes above are plain reads and keep the
-            // bound.
-            tx.rows("SET LOCAL statement_timeout = 0").await?;
-            tx.rows(&format!(
-                "SELECT pg_advisory_xact_lock({PLATFORM_DDL_LOCK_NS}, 0)"
-            ))
-            .await?;
-            if let Some(bound) = self.shared.limits.statement_timeout {
-                tx.rows(&format!("SET LOCAL lock_timeout = {}", bound.as_millis()))
-                    .await?;
-            }
-            for stmt in &pending {
-                tx.rows(stmt).await?;
-            }
-            tx.commit().await?;
+            self.ensure_ddl(ddl).await?;
         }
         Ok(())
+    }
+
+    /// Run one platform DDL list, under the guard every such list shares:
+    /// nothing at all when the catalog shows it in place, and otherwise the
+    /// statements that would change something, in one transaction that holds
+    /// [`PLATFORM_DDL_LOCK_NS`]. For [`Pool::ensure_platform_tables`], and
+    /// for a table made on first use by the code that needs it.
+    ///
+    /// Running such a list bare is not safe beside a second process, even on
+    /// tables already made. `CREATE INDEX IF NOT EXISTS` keeps SHARE on the
+    /// table, which 2 transactions hold together, and an `ALTER TABLE` after
+    /// it wants ACCESS EXCLUSIVE, which each then refuses the other: a
+    /// deadlock (`$fnruns`, 2026-12-27).
+    pub async fn ensure_ddl(&self, ddl: &str) -> Result<(), PoolError> {
+        let pending = self.pending_statements(ddl).await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let tx = self.begin().await?;
+        // Ordo's own tables are made outside the per-statement bound
+        // (owner, 2026-11-04): a slow change to a big table must not
+        // stop the host starting, and a boot waiting its turn behind
+        // another replica's is not stuck. A wait on a table lock that
+        // traffic holds stays bounded, by `lock_timeout` at the same
+        // value. The catalog probes above are plain reads and keep the
+        // bound.
+        tx.rows("SET LOCAL statement_timeout = 0").await?;
+        tx.rows(&format!(
+            "SELECT pg_advisory_xact_lock({PLATFORM_DDL_LOCK_NS}, 0)"
+        ))
+        .await?;
+        if let Some(bound) = self.shared.limits.statement_timeout {
+            tx.rows(&format!("SET LOCAL lock_timeout = {}", bound.as_millis()))
+                .await?;
+        }
+        for stmt in &pending {
+            tx.rows(stmt).await?;
+        }
+        tx.commit().await
     }
 
     /// Create the deployment's schema ([`PoolConfig::schema`]) if it is
@@ -1617,6 +1631,12 @@ impl Pool {
         self.space.as_deref()
     }
 
+    /// Whether `other` hands out the same connections, whatever space either
+    /// is charged to.
+    pub fn same_connections(&self, other: &Pool) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Whether `other` is this handle: the same connections, the same
     /// space, and the same observer.
     ///
@@ -1708,7 +1728,7 @@ impl Pool {
                                 share.acquire_owned(),
                             )
                             .await
-                            .map_err(|_| self.saturated())?
+                            .map_err(|_| self.saturated(PoolError::SpaceSaturated))?
                             .expect("space share semaphore never closes"),
                         )
                     }
@@ -1721,7 +1741,7 @@ impl Pool {
             self.shared.permits.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| self.saturated())?
+        .map_err(|_| self.saturated(PoolError::Saturated))?
         .expect("pool semaphore never closes");
         Ok(Permit {
             _global: global,
@@ -1737,14 +1757,14 @@ impl Pool {
 
     /// Report the refusal under the space that was refused, then be the
     /// refusal.
-    fn saturated(&self) -> PoolError {
+    fn saturated(&self, refusal: PoolError) -> PoolError {
         if let (Some(o), Some(space)) = (self.observer(), self.space.as_deref()) {
             o.pool_saturated(space);
         }
         if let Some(h) = self.shared.holders.get() {
             h.refused(self.label.as_ref());
         }
-        PoolError::Saturated
+        refusal
     }
 
     async fn acquire(&self) -> Result<(Client, Permit), PoolError> {
@@ -1931,6 +1951,11 @@ impl Pool {
         self.shared.limits
     }
 
+    /// [`PoolLimits::statement_timeout`]: `None` for no bound.
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.shared.limits.statement_timeout
+    }
+
     /// Every try a serializable write gets: the first, plus
     /// [`PoolLimits::write_retries`].
     pub fn write_attempts(&self) -> u32 {
@@ -1950,7 +1975,7 @@ impl Pool {
 }
 
 /// Whether try `attempt` of `attempts` takes its turn alone
-/// (`overlay::take_turn`): from the third try, and always the last try
+/// (`ordo_exec`'s `turn::open` says beside whom): from the third try, and always the last try
 /// when there is more than one. Two lost tries is the point where losing
 /// again is no longer bad luck: the writes beside it keep winning
 /// (writes during a seal, Reported fix 2026-11-24). A first try never
@@ -1988,7 +2013,7 @@ fn backoff_pause(attempt: u32, max: Duration, draw: u64) -> Duration {
 
 /// A random number from the operating system. When that fails, the clock's
 /// noise, which still differs between processes.
-fn random_u64() -> u64 {
+pub fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     match getrandom::getrandom(&mut b) {
         Ok(()) => u64::from_le_bytes(b),
@@ -2056,7 +2081,45 @@ pub struct TxConn {
     _permit: Permit,
 }
 
+/// Ends the statement a transaction is in, from outside it
+/// ([`TxConn::canceller`]).
+pub struct Canceller {
+    token: tokio_postgres::CancelToken,
+}
+
+/// How long a cancel may take to reach the database.
+const CANCEL_WITHIN: Duration = Duration::from_secs(2);
+
+impl Canceller {
+    /// Ask the database to end the statement in flight. It goes over a socket
+    /// of its own, so a full pool does not stop it. The answer says only that
+    /// it was sent: it can arrive when no statement is in flight, and then
+    /// ends none, or the next one. So send it again until the statement has
+    /// ended, and do not give the connection back to the pool afterwards.
+    pub async fn cancel(&self) -> Result<(), PoolError> {
+        match tokio::time::timeout(CANCEL_WITHIN, self.token.cancel_query(NoTls)).await {
+            Ok(sent) => sent.map_err(driver_error),
+            Err(_) => Err(PoolError::db(format!(
+                "a cancel did not reach the database within {} s",
+                CANCEL_WITHIN.as_secs()
+            ))),
+        }
+    }
+}
+
 impl TxConn {
+    /// What ends a statement of this transaction while something else waits
+    /// for it.
+    pub fn canceller(&self) -> Canceller {
+        Canceller {
+            token: self
+                .client
+                .as_ref()
+                .expect("live until consumed")
+                .cancel_token(),
+        }
+    }
+
     /// The handle this transaction was begun on: its observer, its space.
     pub fn pool(&self) -> &Pool {
         &self.pool

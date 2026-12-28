@@ -6,11 +6,11 @@
 //! What the door does with the call is proved against Postgres in
 //! `ordo-host/tests/stored_plans.rs`.
 
-use ordo_cli::operator;
+use ordo_cli::deployment;
 
-fn run(args: &[&str]) -> operator::Outcome {
+fn run(args: &[&str]) -> deployment::Outcome {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    operator::run("evolve", &args)
+    deployment::run("evolve", &args)
 }
 
 const HOST: &str = "http://127.0.0.1:9";

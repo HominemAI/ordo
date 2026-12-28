@@ -134,9 +134,37 @@ pub struct SwappableAccess {
     /// The grants a move killed (`crate::grant_kills`), given to the engine
     /// of every door installed.
     killed_grants: std::sync::OnceLock<ordo_identity::access::KilledGrants>,
+    /// The custody the named owners' rows are written under, set with them
+    /// ([`Self::wire_named_owners`]).
+    owner_keys: std::sync::OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,
+    /// Whether the door serving now was built before `members` existed, from
+    /// the named owners ([`crate::first_program`]). Written under
+    /// [`Self::inner`]'s write lock, with the door it describes.
+    before_members: std::sync::atomic::AtomicBool,
 }
 
 impl SwappableAccess {
+    /// Give the door the owners the deployment names, and the custody their
+    /// rows are written under. `before_members` says whether the boot's door
+    /// was built from them. Once, at boot, before any rebuild.
+    pub(super) async fn wire_named_owners(
+        &self,
+        named: Option<crate::first_program::NamedOwners>,
+        keys: Arc<dyn ordo_crypto::KeyProvider>,
+        before_members: bool,
+    ) {
+        self.directory.lock().await.name_owners(named);
+        let _ = self.owner_keys.set(keys);
+        self.before_members
+            .store(before_members, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the door serving now was built before `members` existed.
+    pub fn before_members(&self) -> bool {
+        self.before_members
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Give the door that is serving, and every door installed after it,
     /// the grants a move killed. Once.
     pub fn wire_killed_grants(&self, killed: ordo_identity::access::KilledGrants) {
@@ -244,6 +272,8 @@ impl SwappableAccess {
             contact: std::sync::OnceLock::new(),
             tenant_versions: std::sync::OnceLock::new(),
             killed_grants: std::sync::OnceLock::new(),
+            owner_keys: std::sync::OnceLock::new(),
+            before_members: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -262,7 +292,9 @@ impl SwappableAccess {
     /// denies at once. Called at boot, before any rebuild.
     pub async fn set_stale_grace(&self, grace: std::time::Duration) {
         let mut cache = self.directory.lock().await;
-        let _ = std::mem::replace(&mut *cache, crate::directory::Cache::with_grace(grace));
+        let mut fresh = crate::directory::Cache::with_grace(grace);
+        fresh.name_owners(cache.named_owners().cloned());
+        *cache = fresh;
     }
 
     /// Tests only: the door's cache fails every fresh tenant read as a
@@ -366,7 +398,12 @@ impl SwappableAccess {
         }
     }
 
-    fn install(&self, door: crate::IdentityAccess, over: &[Arc<crate::deploy::Loaded>]) {
+    fn install(
+        &self,
+        door: crate::IdentityAccess,
+        over: &[Arc<crate::deploy::Loaded>],
+        before_members: bool,
+    ) {
         if let Some(levels) = self.second_step.get() {
             door.wire_second_step(levels.clone());
         }
@@ -394,16 +431,16 @@ impl SwappableAccess {
         // The door and the versions it was built over change together.
         let mut inner = self.inner.write().expect("door lock");
         self.note_built_over(over);
+        self.before_members
+            .store(before_members, std::sync::atomic::Ordering::SeqCst);
         *inner = Arc::new(door);
     }
 }
 
-/// Every method forwards to the door that is serving. The token gate and
-/// `token_known` are forwarded explicitly: the trait gives both a default
-/// (pass, and known), and a wrapper that leaves them to the default is a
-/// door that never refuses a withdrawn delegation or a dead share grant,
-/// while looking exactly like one that does. `tests/delegation.rs` pins the
-/// gate through this type.
+/// Every method forwards to the door that is serving, but the 3 that read
+/// what this type holds: `behind`, `not_ready` and `email_required`. The
+/// trait requires all of them, so a gate this wrapper forgets does not
+/// compile. `tests/delegation.rs` pins the token gate through this type.
 #[async_trait::async_trait]
 impl AccessChecker for SwappableAccess {
     fn check(&self, token: &str, space: &str, op: &str) -> AccessDecision {
@@ -458,8 +495,6 @@ impl AccessChecker for SwappableAccess {
         self.current().peer_refused(token, space, op)
     }
 
-    // Until I2 the served door left `peer_chain` at the trait's default, so
-    // a peer call's chain never reached the executor on a real server.
     fn peer_chain(&self, token: &str) -> Vec<String> {
         self.current().peer_chain(token)
     }
@@ -643,6 +678,28 @@ fn unserved_spaces(d: &Deployment) -> Vec<(String, String)> {
     out
 }
 
+/// The named owners' rows, once `members` exists.
+async fn write_named_owners(
+    w: &AccessRebuild<'_>,
+    cache: &crate::directory::Cache,
+) -> Result<(), BootRefusal> {
+    let (Some(named), Some(keys)) = (cache.named_owners(), w.access.owner_keys.get()) else {
+        return Ok(());
+    };
+    let done = crate::provision::ensure_deployment_owners(
+        w.pool,
+        keys.as_ref(),
+        &named.home,
+        &named.principals,
+        Some(w.access.recorder.as_ref()),
+        super::now_secs(),
+    )
+    .await
+    .map_err(BootRefusal::SystemSpace)?;
+    super::credentials::report_deployment_owners(done, &named.home);
+    Ok(())
+}
+
 /// One rebuild. The dials happen first, with no lock held. The cache is
 /// then locked until the new door is installed, so two rebuilds install in
 /// the order they built and the later one holds every newer read. The
@@ -655,9 +712,10 @@ async fn rebuild_access(
     let started = std::time::Instant::now();
     // The calling spaces each tenant let in are read with the memberships
     // (`plan-federation-service-spaces.md` I3): a row another replica
-    // turned off refuses here from this rebuild on.
+    // turned off refuses here from this rebuild on. With them, the API keys
+    // and the serving grants, which no call reads.
     if let Some(peer) = w.access.peer.get() {
-        peer.reload_let_in().await;
+        peer.reload_held().await;
     }
     let template = w.pool.config();
     let reads = crate::directory::prefetch(w.pool, w.credentials.as_ref(), &template, scope).await;
@@ -675,7 +733,7 @@ async fn rebuild_access(
     };
     let mut over = vec![live.clone()];
     over.extend(others.iter().cloned());
-    let built = crate::directory::build_directory_served(
+    let mut built = crate::directory::build_directory_served(
         &mut cache,
         reads,
         &live.fixture,
@@ -684,7 +742,29 @@ async fn rebuild_access(
         w.credentials.as_ref(),
         &template,
     )
-    .await;
+    .await
+    .map_err(BootRefusal::Engine);
+    // **The build that first finds `members`** writes the named owners' rows
+    // and reads again before anything is installed. So the owners the door
+    // served until now own the deployment from this door on, with no restart
+    // and whether or not the apply activated anything.
+    if w.access.before_members() && built.as_ref().is_ok_and(|d| !d.before_members) {
+        let written = write_named_owners(&w, &cache).await;
+        built = match written {
+            Ok(()) => crate::directory::build_directory_served(
+                &mut cache,
+                crate::directory::Reads::none(),
+                &live.fixture,
+                &served,
+                w.pool,
+                w.credentials.as_ref(),
+                &template,
+            )
+            .await
+            .map_err(BootRefusal::Engine),
+            Err(e) => Err(e),
+        };
+    }
     let directory = match built {
         Ok(d) => d,
         Err(e) => {
@@ -699,11 +779,12 @@ async fn rebuild_access(
                     .expect("door lock")
                     .insert(space.to_string());
             }
-            return Err(BootRefusal::Engine(e));
+            return Err(e);
         }
     };
     let (dialled, databases) = (directory.dialled, directory.databases);
     let kept = directory.kept_stale.clone();
+    let before_members = directory.before_members;
     let (door, unread) = door_from(
         directory,
         w.pool,
@@ -713,7 +794,7 @@ async fn rebuild_access(
         w.delegations,
         w.access.revocations.clone(),
     );
-    w.access.install(door, &over);
+    w.access.install(door, &over, before_members);
     // A tenant pinned to a version this node does not serve (one a release
     // no longer loads, §2.8) is closed: its verified callers are answered
     // `server_busy`, never `access_denied`, and `/health/ready` names it.

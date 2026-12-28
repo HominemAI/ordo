@@ -45,8 +45,9 @@
 //! # The door this opens for the rest of `std.space.*`
 //!
 //! `std-library.md` §3 lists more of them — the membership and profile
-//! administration commands. Adding one is: a spec in [`specs`], an arm in
-//! [`PlatformOps::execute`], and a grant in `crate::deployment_engine`.
+//! administration commands. Adding one to a declared family is a row in
+//! `families`, its spec and its arm: `families` says what the row decides,
+//! and a test or the compiler catches a missing half.
 //! The collision refusal, the manifest, the catalog entry and the wiring
 //! are already here. Write ops will additionally need a command group and a
 //! chain append, which is the part this module deliberately does not
@@ -145,11 +146,13 @@
 pub mod all_names;
 mod dispatch;
 mod executor;
+pub(crate) mod families;
 mod gates;
 mod handles;
 mod kit;
 mod manifest;
 pub mod names;
+mod run_family;
 mod specs;
 
 pub use executor::PlatformExecutor;
@@ -196,7 +199,7 @@ pub fn empty_with_platform_ops(
 /// [`Deployment::pinned_serving`] with this build's catalogue.
 pub fn pinned_with_platform_ops(
     version: impl Into<String>,
-    fixture: Arc<ordo_conformance::Fixture>,
+    fixture: Arc<ordo_write::Fixture>,
     exec: ordo_exec::Executor,
     platform: Vec<ordo_api::OpSpec>,
 ) -> Result<Arc<Deployment>, LoadRefusal> {

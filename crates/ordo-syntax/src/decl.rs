@@ -425,7 +425,95 @@ impl ScalarTy {
     pub fn places(self) -> Option<u8> {
         match self {
             ScalarTy::Money(p) | ScalarTy::Decimal(p) => Some(p),
-            _ => None,
+            ScalarTy::Text
+            | ScalarTy::Int
+            | ScalarTy::Bool
+            | ScalarTy::Date
+            | ScalarTy::Datetime
+            | ScalarTy::Duration(_)
+            | ScalarTy::Id
+            | ScalarTy::Blob
+            | ScalarTy::Uri
+            | ScalarTy::Json => None,
+        }
+    }
+
+    /// The places a value converts at between the major units it is written
+    /// and served in and the whole minor units its column holds: `Some(2)`
+    /// for `money(2)`. `None` for a type stored in the units it is written
+    /// in, `decimal` included.
+    ///
+    /// Whoever converts asks here, then calls [`crate::numeric`].
+    pub fn minor_unit_places(self) -> Option<u8> {
+        match self {
+            ScalarTy::Money(p) => Some(p),
+            ScalarTy::Text
+            | ScalarTy::Int
+            | ScalarTy::Decimal(_)
+            | ScalarTy::Bool
+            | ScalarTy::Date
+            | ScalarTy::Datetime
+            | ScalarTy::Duration(_)
+            | ScalarTy::Id
+            | ScalarTy::Blob
+            | ScalarTy::Uri
+            | ScalarTy::Json => None,
+        }
+    }
+
+    /// The Postgres type an open value of this type is stored as, and so
+    /// the type a value a peer served is cast to.
+    ///
+    /// Two columns differ, and `ordo_schema::ddl::column_ty` decides both
+    /// from the field: a sealed field and an `inline` blob are `bytea`.
+    pub fn sql_type(self) -> String {
+        match self {
+            ScalarTy::Text | ScalarTy::Id => "text".into(),
+            ScalarTy::Int | ScalarTy::Money(_) | ScalarTy::Duration(_) => "bigint".into(),
+            ScalarTy::Bool => "boolean".into(),
+            ScalarTy::Date => "date".into(),
+            ScalarTy::Datetime => "timestamptz".into(),
+            // `decimal(4)`: an exact `numeric` at the declared scale (27ak).
+            // The precision is Postgres's largest, so the scale is the only
+            // bound, as the ruling says ("any precision"). Postgres rounds a
+            // finer value on the way in; nothing reaches it that way, since
+            // the compiler and the door refuse a value with more places.
+            // Never `double precision`: there is no float here.
+            ScalarTy::Decimal(p) => format!("numeric(1000, {p})"),
+            // An external blob's column holds the **hex handle**: text,
+            // because that is what a keyed-random 128-bit reference is
+            // once it is written down, and because a `bytea` here would
+            // make an unsealed blob field indistinguishable from a sealed
+            // one in the DDL, which is the one distinction an operator
+            // reading a schema most needs.
+            ScalarTy::Blob => "text".into(),
+            // An address is text. `uri` has no custody and no handle, so
+            // there is nothing opaque about it and nothing to store but
+            // the string the author was given.
+            ScalarTy::Uri => "text".into(),
+            // A JSON document is `jsonb` (28b): Postgres checks it is JSON
+            // on the way in and stores it parsed.
+            ScalarTy::Json => "jsonb".into(),
+        }
+    }
+
+    /// The type JSON has for a value of this type, when a path into a
+    /// `json` document may be compared with one (DL §2, json). `None`:
+    /// JSON has no such type, and the binder refuses the comparison
+    /// (`json_path_type`, `json_opaque`).
+    pub fn json_kind(self) -> Option<JsonKind> {
+        match self {
+            ScalarTy::Text => Some(JsonKind::String),
+            ScalarTy::Int | ScalarTy::Decimal(_) => Some(JsonKind::Number),
+            ScalarTy::Bool => Some(JsonKind::Boolean),
+            ScalarTy::Money(_)
+            | ScalarTy::Date
+            | ScalarTy::Datetime
+            | ScalarTy::Duration(_)
+            | ScalarTy::Id
+            | ScalarTy::Blob
+            | ScalarTy::Uri
+            | ScalarTy::Json => None,
         }
     }
 
@@ -439,9 +527,26 @@ impl ScalarTy {
             ScalarTy::Money(p) => format!("money({p})"),
             ScalarTy::Decimal(p) => format!("decimal({p})"),
             ScalarTy::Duration(u) => format!("duration({})", u.as_str()),
-            other => other.as_str().to_string(),
+            ScalarTy::Text
+            | ScalarTy::Int
+            | ScalarTy::Bool
+            | ScalarTy::Date
+            | ScalarTy::Datetime
+            | ScalarTy::Id
+            | ScalarTy::Blob
+            | ScalarTy::Uri
+            | ScalarTy::Json => self.as_str().to_string(),
         }
     }
+}
+
+/// The JSON types a value read out of a document can have
+/// ([`ScalarTy::json_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonKind {
+    String,
+    Number,
+    Boolean,
 }
 
 /// The fixed fractional scale of `/` and `avg` (DL §2, Division: "twelve

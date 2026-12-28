@@ -174,10 +174,7 @@ fn doc_side_ty(other: &BExpr, span: Span) -> Result<ScalarTy, SemaError> {
         ));
     }
     match other.ty() {
-        ScalarTy::Text => Ok(ScalarTy::Text),
-        ScalarTy::Int => Ok(ScalarTy::Int),
-        ScalarTy::Decimal(p) => Ok(ScalarTy::Decimal(p)),
-        ScalarTy::Bool => Ok(ScalarTy::Bool),
+        t if t.json_kind().is_some() => Ok(t),
         ScalarTy::Json => Err(err(
             "json_opaque",
             span,
@@ -416,7 +413,7 @@ impl Registry {
     ///
     /// The one caller is the runner of a body a trigger woke, which keeps a registry of its own
     /// for the length of a run and swaps in the body it runs, a routine's per
-    /// row (`ordo-conformance`, `routine.rs`). That registry is never a
+    /// row (`ordo-write`, `routine.rs`). That registry is never a
     /// deployed one and no request reaches it. Everything else goes through
     /// `extend_from`, which refuses to replace.
     pub fn replace_from(&mut self, p: &Program) {
@@ -1366,7 +1363,7 @@ pub fn write_value_expr(
     };
     let mut env = ParamEnv::new();
     for (name, v) in params {
-        // `ordo_conformance::write` folds a negative literal before it ever
+        // `ordo_write::write` folds a negative literal before it ever
         // reaches here (it must — its own `is_held_value` pattern-matches
         // literal shapes directly, and a `Neg` wrapper would misclassify a
         // negative literal as a computed value). Folding again here is a
@@ -2107,11 +2104,9 @@ fn create_atom_cond(
                             .field(&path[0].name)
                             .map(|f| f.ty.value_ty())
                             .unwrap_or(ScalarTy::Int);
-                        match ty {
-                            ScalarTy::Money(p) => {
-                                ordo_syntax::numeric::literal_minor_units(l, p) == Ok(*v)
-                            }
-                            _ => {
+                        match ty.minor_unit_places() {
+                            Some(p) => ordo_syntax::numeric::literal_minor_units(l, p) == Ok(*v),
+                            None => {
                                 matches!(l, Expr::IntLit { value, .. } if i128::from(*v) == *value)
                             }
                         }
@@ -7207,6 +7202,8 @@ fn scale_to_money(e: BExpr, p: u8) -> BExpr {
     };
     let scaled_ty = match e.ty() {
         ScalarTy::Decimal(n) => ScalarTy::Decimal(n),
+        // Every other value here is whole: the callers send an `int`, or a
+        // `round` typed as one.
         _ => ScalarTy::Money(p),
     };
     let product = BExpr::Binary {
@@ -7312,10 +7309,7 @@ fn unify_money(l: BExpr, r: BExpr, span: Span) -> Result<(BExpr, BExpr), SemaErr
 ///   refused (DL §2, "Comparisons are not typed slots").
 fn money_footing_all(vals: Vec<BExpr>, span: Span) -> Result<Vec<BExpr>, SemaError> {
     use ScalarTy::*;
-    let Some(p) = vals.iter().find_map(|v| match v.ty() {
-        Money(p) => Some(p),
-        _ => None,
-    }) else {
+    let Some(p) = vals.iter().find_map(|v| v.ty().minor_unit_places()) else {
         return Ok(vals);
     };
     for v in &vals {
@@ -7425,7 +7419,7 @@ fn fn_footing(name: &str, mut args: Vec<BExpr>, span: Span) -> Result<Vec<BExpr>
 /// (the read path — an op call's arguments, `param_env_with`) and
 /// [`write_value_expr`]'s environment loop (the write path). Before this it
 /// was folded a second time, independently, in
-/// `ordo_conformance::write` — which had no way to know the read path had
+/// `ordo_write::write` — which had no way to know the read path had
 /// the identical gap, because the read path did not fold at all. Both call
 /// through here now, so a negative parameter means the same thing wherever
 /// it is bound, by one rule read once rather than by two copies that could

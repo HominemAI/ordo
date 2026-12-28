@@ -172,6 +172,12 @@ pub const RESEAL_STUCK: &str = "ordo_reseal_stuck_seconds";
 /// whose bucket has been down for a month shows here as a count that keeps
 /// rising, and the log line beside it names the tenant.
 pub const BLOB_GC_UNCOLLECTED: &str = "ordo_blob_gc_uncollected_total";
+/// `ordo_newer_entry_waits{worker}` (gauge): what stands still at a
+/// command-log entry a newer Ordo wrote, until an Ordo that reads it runs.
+/// For `triggers.drain` the listeners that wait; for `commandlog.prune` 1
+/// while the entry holds the log. `/health/deep` shows the same number on
+/// the worker, as `waits_on_newer_entry`.
+pub const NEWER_ENTRY_WAITS: &str = "ordo_newer_entry_waits";
 
 /// `ordo_chain_append_lock_wait_seconds` (histogram) — seconds a writer
 /// spent **blocked in `pg_advisory_xact_lock`** before its append could
@@ -1374,6 +1380,10 @@ impl MeteredKeys {
 }
 
 impl ordo_crypto::KeyProvider for MeteredKeys {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
     fn release(
         &self,
         space: &ordo_crypto::SpaceId,
@@ -1810,6 +1820,9 @@ mod tests {
     struct RefusingKeys;
 
     impl KeyProvider for RefusingKeys {
+        fn name(&self) -> &'static str {
+            "RefusingKeys"
+        }
         fn release(
             &self,
             _s: &CSpaceId,

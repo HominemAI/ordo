@@ -60,7 +60,7 @@ use ordo_api::spec::{
 };
 use ordo_api::ErrorCode;
 use ordo_exec::{sql_lit, Pool, PoolError};
-use ordo_fault::StoreFault;
+use ordo_fault::{StoreFault, Words};
 use ordo_fn::{
     BlobError, FnBlob, FnBlobs, FnCall, FnError, FnFetch, FnHost, FnOpAnswer, FnOps, HostConfig,
     Limits, NoBlobs, NoOps, OpError, Scrub, Wake, BLOB_BYTES_ENV,
@@ -103,13 +103,18 @@ CREATE INDEX IF NOT EXISTS \"$fnruns_space\" ON \"$fnruns\" (\"space\", \"seq\")
 CREATE INDEX IF NOT EXISTS \"$fnruns_started\" ON \"$fnruns\" (\"started_at\"); \
 ALTER TABLE \"$fnruns\" \
   ADD COLUMN IF NOT EXISTS \"blocked\" text NOT NULL DEFAULT '[]', \
-  ADD COLUMN IF NOT EXISTS \"blocked_more\" bigint NOT NULL DEFAULT 0";
+  ADD COLUMN IF NOT EXISTS \"blocked_more\" bigint NOT NULL DEFAULT 0, \
+  ADD COLUMN IF NOT EXISTS \"run_key\" text, \
+  ADD COLUMN IF NOT EXISTS \"attempt\" integer";
 
 /// The largest code file `ordo apply` stores (§9).
 pub const MAX_CODE_BYTES: usize = 20 * 1024 * 1024;
 
+/// Make the function tables, or bring older ones up to date. Under the
+/// platform tables' guard ([`Pool::ensure_ddl`]): applies run at once, each
+/// in its own process, and on tables already made this takes no table lock.
 pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
-    pool.rows(FUNCTIONS_DDL).await.map(|_| ())
+    pool.ensure_ddl(FUNCTIONS_DDL).await
 }
 
 /// Stores one code file by its hash. Idempotent: the same bytes under the
@@ -1710,26 +1715,39 @@ impl HostFunctions {
     /// failure is answered, so the engine retries it and dead-letters it
     /// at its last attempt; the run is a `$fnruns` row on every attempt,
     /// with its blocked outbound calls, as a call's is.
+    ///
+    /// `start` is told just before the code runs. A run this node cannot
+    /// take yet, or has no room for (`FnError::Busy`), executed nothing: it
+    /// answers its store class, so the engine puts it back and counts no
+    /// attempt.
     pub async fn run_triggered(
         &self,
         space: &str,
         name: &str,
         run: &ordo_exec::triggers::Run,
         at: u64,
-    ) -> Result<(), String> {
-        let table = self
-            .table_for(Some(space))
-            .map_err(|_| format!("tenant {space} is not served on this node right now"))?;
+        start: Option<&crate::worker::Start>,
+    ) -> Result<(), ordo_fault::Fail> {
+        let not_yet = |why: String| ordo_fault::Fail::from(StoreFault::unavailable(why));
+        let table = self.table_for(Some(space)).map_err(|_| {
+            not_yet(format!(
+                "tenant {space} is not served on this node right now"
+            ))
+        })?;
         let entry = table
             .by_name
             .get(name)
             .filter(|e| e.decl.trigger.is_some())
             .cloned()
             .ok_or_else(|| {
-                format!("no triggered function `{name}` is loaded for tenant {space} on this node")
+                // The tenant's version declares it, so its code is still to
+                // be read here.
+                not_yet(format!(
+                    "function `{name}` is not loaded yet for tenant {space} on this node"
+                ))
             })?;
         let Some((trigger, _)) = &entry.decl.trigger else {
-            return Err(format!("function `{name}` has no trigger"));
+            return Err(format!("function `{name}` has no trigger").into());
         };
         let wake = match trigger {
             ordo_syntax::RoutineTrigger::Clock(_) => Wake::Schedule,
@@ -1758,6 +1776,9 @@ impl HostFunctions {
             .map_err(|e| e.to_string())?;
         let secrets: Vec<String> = entry.decl.secrets.iter().map(|s| s.name.clone()).collect();
         let scrub = self.scrub.for_call(space, &secrets).await;
+        if let Some(start) = start {
+            start.begin().await?;
+        }
         let started_at = now_secs();
         let out = host
             .call(FnCall {
@@ -1783,9 +1804,26 @@ impl HostFunctions {
             .await;
         // Its ops last this one run.
         ops.gate.end();
-        self.keep_run(&entry, space, RunBy::Trigger, started_at, &out)
-            .await;
-        let class = out.class().to_string();
+        let failed = |e: &FnError, fix: String| {
+            format!(
+                "function {name}@{} in {space}: {}: {e}{fix}",
+                entry.version,
+                e.code()
+            )
+        };
+        if let Err(e @ FnError::Busy { .. }) = &out.outcome {
+            // No room for it. It did not run, so it leaves no `$fnruns` row.
+            return Err(StoreFault::of_class(
+                ordo_fault::FaultClass::Busy,
+                failed(e, String::new()),
+            )
+            .into());
+        }
+        let by = RunBy::Trigger {
+            run_key: &run.run_key,
+            attempt: run.attempts,
+        };
+        self.keep_run(&entry, space, by, started_at, &out).await;
         out.outcome.map(|_| ()).map_err(|e| {
             let fix = match &e {
                 FnError::Timeout {
@@ -1794,10 +1832,7 @@ impl HostFunctions {
                 } => self.settings.wall_fix(&entry),
                 _ => String::new(),
             };
-            format!(
-                "function {name}@{} in {space}: {class}: {e}{fix}",
-                entry.version
-            )
+            failed(&e, fix).into()
         })
     }
 }
@@ -2098,7 +2133,21 @@ pub fn exec_error(e: FnError) -> ExecError {
             .find(|c| c.as_str() == code && c.executor_raisable())
             .unwrap_or(ErrorCode::FunctionError),
     };
-    ExecError::new(code, e.to_string())
+    // What the function threw or answered, and the limits it met, are the
+    // app's to read. The rest may quote a store or an op below, whose type
+    // is gone by here.
+    let words = match &e {
+        FnError::Threw { .. }
+        | FnError::BadOutput { .. }
+        | FnError::BadInput { .. }
+        | FnError::Timeout { .. }
+        | FnError::OutOfMemory { .. }
+        | FnError::Busy { .. } => Words::Own,
+        FnError::Fetch { .. } | FnError::Blob(_) | FnError::Op(_) | FnError::Engine { .. } => {
+            Words::Unmarked
+        }
+    };
+    ExecError::new(code, e.to_string()).with_words(words)
 }
 
 /// Who a run was for, as `$fnruns` records it in `wake` and `principal`.
@@ -2108,8 +2157,9 @@ pub enum RunBy<'a> {
     /// `function:<name>@<version> on behalf of <principal>`.
     OnBehalfOf(&'a str),
     /// A run its `trigger` woke (increment 5). Recorded as `wake`
-    /// `trigger`, `function:<name>@<version>`: no person started it.
-    Trigger,
+    /// `trigger`, `function:<name>@<version>`: no person started it. The
+    /// run's key and attempt are kept beside it.
+    Trigger { run_key: &'a str, attempt: i32 },
 }
 
 /// One `$fnruns` row. Never the input, the answer or a body.
@@ -2122,9 +2172,12 @@ pub async fn record_run(
     run: &ordo_fn::FnRun,
 ) -> Result<(), PoolError> {
     let acting = format!("function:{}@{}", entry.decl.name.name, entry.version);
-    let (wake, principal) = match by {
-        RunBy::OnBehalfOf(p) => ("call", format!("{acting} on behalf of {p}")),
-        RunBy::Trigger => ("trigger", acting),
+    let null = || "NULL".to_string();
+    let (wake, principal, run_key, attempt) = match by {
+        RunBy::OnBehalfOf(p) => ("call", format!("{acting} on behalf of {p}"), null(), null()),
+        RunBy::Trigger { run_key, attempt } => {
+            ("trigger", acting, sql_lit(run_key), attempt.to_string())
+        }
     };
     let r = &run.report;
     let message = match &run.outcome {
@@ -2158,8 +2211,9 @@ pub async fn record_run(
         "INSERT INTO \"$fnruns\" (\"function\", \"version\", \"space\", \"wake\", \"principal\", \
            \"started_at\", \"wall_ms\", \"cpu_ms\", \"peak_memory\", \"fetches\", \"hosts\", \
            \"bytes_out\", \"bytes_in\", \"outcome\", \"message\", \"logs\", \"blocked\", \
-           \"blocked_more\") \
-         VALUES ({}, {}, {}, {}, {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+           \"blocked_more\", \"run_key\", \"attempt\") \
+         VALUES ({}, {}, {}, {}, {}, {started_at}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
+           {run_key}, {attempt})",
         sql_lit(&entry.decl.name.name),
         sql_lit(&entry.version),
         sql_lit(space),

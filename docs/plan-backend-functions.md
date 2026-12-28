@@ -630,13 +630,15 @@ Each ships alone and is useful alone.
   cannot read a tenant's chain that holds one. (c) A delete op in `uses`
   needs no `ORDO_DELEGABLE_OPS`, and no quota gate is met, as for a
   routine.
-- **Open, for the owner.** (2) A replica takes up to 16 runs and
-  does them one after another, so a slow function delays every tenant's
-  runs behind it. (3) A run is marked claimed with no lease. A replica that
-  stops mid-run leaves its claimed runs claimed, so they are never retried,
-  and a `coalesce` listener in that tenant waits on them. Routines share
-  (2) and (3); a function makes them likelier because it waits on the
-  network.
+- **On the run queue** (merged 2026-12-27, `plan-run-claims.md`). Runs go in
+  parallel, and a claim is a lease, so a replica that stops loses none. The
+  attempt is counted just before the code runs (`Start::begin`). A run over
+  the engine's limit on calls at once, or on a replica that has not loaded
+  the function yet, is put back with no attempt counted. `$fnruns` keeps the
+  run's key and attempt.
+- **A run commits more than once.** A routine's run is 1 command group under
+  the run's own correlation. A function's run is 1 group for each op call, so
+  a repeated run writes again.
 
 **The smallest first increment that moves a real ellanor function is 1.** It
 is large because a function with no secret or no egress is useless to these

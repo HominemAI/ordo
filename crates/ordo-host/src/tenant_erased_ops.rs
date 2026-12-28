@@ -16,15 +16,9 @@ pub struct DeletedFinisher {
 }
 
 impl DeletedFinisher {
-    pub const DEFAULT_SECS: u64 = 60;
-
+    /// `ORDO_ERASED_FINISH_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_ERASED_FINISH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| (1..=86_400).contains(s))
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        crate::settings_declared::ERASED_FINISH.checked_duration()
     }
 }
 

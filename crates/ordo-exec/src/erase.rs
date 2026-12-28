@@ -84,9 +84,10 @@ use ordo_crypto::{KeyProvider, SpaceId};
 use ordo_schema::Schema;
 
 use crate::cadence::LogPolicy;
+use crate::commandlog::PgStore;
 use crate::commandlog::{space_lock_key, APPEND_LOCK_NS};
 use crate::prune::{Consumer, ConsumerKind};
-use crate::{sql_lit, OpClass, Pool, PoolError};
+use crate::{sql_lit, Pool, PoolError};
 
 /// The space-scoped platform tables an erasure deliberately leaves alone.
 ///
@@ -239,6 +240,9 @@ pub struct EraseDisclosure {
     pub space: String,
     /// Groups in the chain right now.
     pub log_groups: u64,
+    /// The index the chain's next group would take: what a consumer's
+    /// position is compared with.
+    pub head: u64,
     /// Of those, how many are still inside the undo horizon — the window
     /// in which the platform guarantees the owner a fine-grained revert.
     /// Deleting spends that guarantee.
@@ -306,7 +310,11 @@ pub async fn disclose(
     now: u64,
 ) -> Result<EraseDisclosure, PoolError> {
     let sid = ordo_commandlog::SpaceId(space.0.clone());
-    let head = chain_len(pool, space).await?;
+    // The head as an index, which is what cursors and the horizon are. The
+    // number of groups is another figure once a prefix was pruned.
+    let head = PgStore::new(pool.clone(), tokio::runtime::Handle::current())
+        .try_end(&sid)
+        .await?;
     let cutoff = now.saturating_sub(policy.undo_horizon.as_secs());
     let horizon = crate::prune::horizon_position(pool, &sid, cutoff).await?;
 
@@ -337,7 +345,8 @@ pub async fn disclose(
 
     Ok(EraseDisclosure {
         space: space.0.clone(),
-        log_groups: head,
+        log_groups: chain_len(pool, space).await?,
+        head,
         // `horizon_position` is where the horizon *starts*: everything at
         // or after it is still revertable. The chain's head is one past
         // the last entry, so the count is the difference.
@@ -403,6 +412,10 @@ pub async fn erase_space(
     // is the argument** and this function is where the ordering lives —
     // see the block comment at the deletion site.
     blobs: Option<&dyn ordo_blob::StoreResolver>,
+    // Awaited once the keys are gone, and before the files and rows go: tells
+    // the other replicas, which hold the keys in memory and would go on
+    // serving the space for as long as the rest takes, or fails.
+    keys_gone: impl std::future::Future<Output = ()>,
 ) -> Result<Erased, EraseRefusal> {
     // Before the confirmation, deliberately: typing the id back proves
     // intent, and this refusal is not about intent. A system space is not
@@ -423,13 +436,19 @@ pub async fn erase_space(
     if !disclosure.pinned.is_empty() {
         return Err(EraseRefusal::ConsumerPinned {
             consumers: disclosure.pinned.clone(),
-            head: disclosure.log_groups,
+            head: disclosure.head,
         });
     }
+
+    // Nothing is destroyed yet, and from the next line on there is no way
+    // back. So whoever is writing is waited for here, where giving up costs
+    // nothing.
+    clear_the_way(pool, space).await?;
 
     // Keys first. See the module doc on why the order is the argument.
     keys.destroy_space(space)
         .map_err(|e| EraseRefusal::Custody(e.to_string()))?;
+    keys_gone.await;
 
     // **Objects before rows**, and this position is load-bearing twice.
     //
@@ -690,23 +709,40 @@ async fn delete_rows(
         .map(|i| format!("(SELECT count(*) FROM d{i})"))
         .collect();
 
-    // `MultiStatementGroup`: SERIALIZABLE, because the one statement
-    // below is a whole space's disappearance and must not interleave with a
-    // write that read the space a moment earlier.
-    let tx = pool.begin_for(OpClass::MultiStatementGroup).await?;
-    tx.rows(&format!(
-        "SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
-        space_lock_key(&ordo_commandlog::SpaceId(space.0.clone()))
-    ))
-    .await?;
-    let rows = tx
-        .rows(&format!(
-            "WITH {} SELECT {}",
-            ctes.join(", "),
-            counts.join(", ")
-        ))
-        .await?;
-    tx.commit().await?;
+    // SERIALIZABLE, because the one statement below is a whole space's
+    // disappearance and must not interleave with a write that read the space
+    // a moment earlier. So it goes through the space's gate alone
+    // (`turn::open`): the writes in flight have ended, and none begins. It
+    // took the append lock and then rows, the other way round than a write
+    // does, and could be in a deadlock with one. Tried again when it loses to
+    // what does not go through the gate, for as long as the setting says.
+    let delete = format!("WITH {} SELECT {}", ctes.join(", "), counts.join(", "));
+    let most = pool.limits().erase_wait;
+    let give_up = tokio::time::Instant::now() + most;
+    let left = || give_up.saturating_duration_since(tokio::time::Instant::now());
+    let mut attempt = 1;
+    let rows = loop {
+        match delete_once(pool, space, &delete, left()).await {
+            Err(e) if e.is_retryable() && !left().is_zero() => {
+                // There is always a next one: time is the bound.
+                pool.lost_race(&space.0, attempt, attempt + 1).await;
+                attempt += 1;
+            }
+            Err(e) if e.is_retryable() => {
+                return Err(PoolError::LockTimeout(
+                    format!(
+                        "the space is not erased yet. Its keys and files are destroyed, and its \
+                         rows are still here: other writes were in the way for all of {} s, the \
+                         most {} allows. Send the same deletion again to delete them ({e})",
+                        most.as_secs(),
+                        crate::ERASE_WAIT_ENV
+                    )
+                    .into(),
+                ))
+            }
+            done => break done?,
+        }
+    };
 
     let row = rows.first().cloned().unwrap_or_default();
     Ok(tables
@@ -721,6 +757,54 @@ async fn delete_rows(
             (table, n)
         })
         .collect())
+}
+
+/// Wait until no write of the space is in flight, for at most
+/// `ORDO_ERASE_WAIT_SECS`. It does not keep them out: with its keys gone the
+/// space's calls are refused and its runs do not begin, so what comes after
+/// this is what was already on its way.
+async fn clear_the_way(pool: &Pool, space: &SpaceId) -> Result<(), PoolError> {
+    let most = pool.limits().erase_wait;
+    let space = ordo_commandlog::SpaceId(space.0.clone());
+    let alone = crate::turn::Alone::InTenant;
+    match crate::turn::open_within(pool, alone, Some(&space), most).await {
+        Ok(gate) => {
+            gate.read?;
+            gate.tx.rollback().await
+        }
+        Err(e) if e.is_retryable() => Err(PoolError::LockTimeout(
+            format!(
+                "nothing was deleted: other writes of the space were in flight for all of {} s, \
+                 the most {} allows. The same deletion can be sent again",
+                most.as_secs(),
+                crate::ERASE_WAIT_ENV
+            )
+            .into(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+async fn delete_once(
+    pool: &Pool,
+    space: &SpaceId,
+    delete: &str,
+    wait: std::time::Duration,
+) -> Result<Vec<Vec<Option<String>>>, PoolError> {
+    let space = ordo_commandlog::SpaceId(space.0.clone());
+    let alone = crate::turn::Alone::InTenant;
+    let gate = crate::turn::open_within(pool, alone, Some(&space), wait).await?;
+    gate.read?;
+    // Beside undo, prune and import, which take this and not the gate.
+    gate.tx
+        .rows(&format!(
+            "SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
+            space_lock_key(&space)
+        ))
+        .await?;
+    let rows = gate.tx.rows(delete).await?;
+    gate.tx.commit().await?;
+    Ok(rows)
 }
 
 async fn chain_len(pool: &Pool, space: &SpaceId) -> Result<u64, PoolError> {

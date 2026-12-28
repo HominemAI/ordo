@@ -109,6 +109,7 @@ must be byte-identical across the deploy.
 | `artifact.json` | the deployed artifact document, verbatim — identity travels with the data |
 | `data/<entity>.jsonl` | one JSON object per row, space-scoped, one file per entity in the schema |
 | `commandlog.jsonl` | one group per line in chain order, each carrying `prev` and `hash` |
+| `places.jsonl` | one line per money field: `entity`, `field`, the `places` its amounts are held at, and `changes`, oldest first. A group with `idx` up to a change's `throughIdx` holds amounts at that change's `from` places |
 | `profile.json` | the tenant's access profile: op lines, per-member overrides, groups and group links. Member ids are the source space's |
 
 ### 2.1 Determinism [built]
@@ -174,6 +175,21 @@ tampering. The by-presence spelling has a second use — `grep
 ownerAdministration commandlog.jsonl` is the list of every command in which
 the space owner exercised the rule-6 capability, which is the question an
 auditor arrives with.
+
+The other three trailers follow the same rule (since 2026-12-26; before that
+they were missing from the line):
+
+- `"restoredUnverified": true` on a revert whose restored object was not
+  compared.
+- `"restore"` on a restore marker: `space`, `restoredFrom` and
+  `preRestoreHead` as `{idx, hash}`, `source` as `{pitr}` or `{bundle}`, and
+  `recordedBy`.
+- `"backfill"` on a backfill record: `space`, `kind`, `step`, `entity`,
+  `field`, `mapping`, `rows`, `content`.
+
+A group a newer Ordo wrote, which this one cannot decode, carries `"body"`,
+its stored bytes in hex, and no `commands`. Its hash is checked from those
+bytes.
 
 ---
 

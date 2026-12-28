@@ -33,7 +33,11 @@
  },
  "a-routine-run-claimed-by-a:1": {
   "mark": "done",
-  "at": "2026-12-27T01:16:07+00:00"
+  "at": "2026-12-27T05:01:42+00:00"
+ },
+ "a-routine-run-claimed-by-a:2": {
+  "mark": "done",
+  "at": "2026-12-27T03:51:34+00:00"
  },
  "a-runtime-test-connects-before-the:1": {
   "mark": "done",
@@ -114,6 +118,86 @@
  "an-engineer-who-hates-new-stacks:3": {
   "mark": "done",
   "at": "2026-11-06T02:43:34+00:00"
+ },
+ "api-keys-a-key-under-a:1": {
+  "mark": "done",
+  "at": "2026-12-27T17:26:10+00:00"
+ },
+ "api-keys-a-key-under-a:10": {
+  "mark": "done",
+  "at": "2026-12-27T22:55:28+00:00"
+ },
+ "api-keys-a-key-under-a:11": {
+  "mark": "done",
+  "at": "2026-12-27T23:12:14+00:00"
+ },
+ "api-keys-a-key-under-a:12": {
+  "mark": "done",
+  "at": "2026-12-28T00:21:20+00:00"
+ },
+ "api-keys-a-key-under-a:13": {
+  "mark": "done",
+  "at": "2026-12-27T23:14:02+00:00"
+ },
+ "api-keys-a-key-under-a:14": {
+  "mark": "done",
+  "at": "2026-12-27T23:31:01+00:00"
+ },
+ "api-keys-a-key-under-a:15": {
+  "mark": "done",
+  "at": "2026-12-27T23:31:18+00:00"
+ },
+ "api-keys-a-key-under-a:16": {
+  "mark": "done",
+  "at": "2026-12-27T23:31:49+00:00"
+ },
+ "api-keys-a-key-under-a:17": {
+  "mark": "done",
+  "at": "2026-12-27T23:32:39+00:00"
+ },
+ "api-keys-a-key-under-a:18": {
+  "mark": "done",
+  "at": "2026-12-27T23:32:48+00:00"
+ },
+ "api-keys-a-key-under-a:19": {
+  "mark": "done",
+  "at": "2026-12-28T00:21:35+00:00"
+ },
+ "api-keys-a-key-under-a:2": {
+  "mark": "done",
+  "at": "2026-12-27T17:26:33+00:00"
+ },
+ "api-keys-a-key-under-a:20": {
+  "mark": "done",
+  "at": "2026-12-28T00:21:58+00:00"
+ },
+ "api-keys-a-key-under-a:3": {
+  "mark": "done",
+  "at": "2026-12-27T18:09:56+00:00"
+ },
+ "api-keys-a-key-under-a:4": {
+  "mark": "done",
+  "at": "2026-12-27T23:11:54+00:00"
+ },
+ "api-keys-a-key-under-a:5": {
+  "mark": "done",
+  "at": "2026-12-27T22:50:24+00:00"
+ },
+ "api-keys-a-key-under-a:6": {
+  "mark": "done",
+  "at": "2026-12-27T22:50:51+00:00"
+ },
+ "api-keys-a-key-under-a:7": {
+  "mark": "done",
+  "at": "2026-12-27T17:30:18+00:00"
+ },
+ "api-keys-a-key-under-a:8": {
+  "mark": "done",
+  "at": "2026-12-27T17:30:26+00:00"
+ },
+ "api-keys-a-key-under-a:9": {
+  "mark": "done",
+  "at": "2026-12-27T22:55:37+00:00"
  },
  "artifact-placement:1": {
   "mark": "done",
@@ -487,6 +571,10 @@
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
  },
+ "cli-subcommand-help:1": {
+  "mark": "done",
+  "at": "2026-12-27T16:06:32+00:00"
+ },
  "close-the-coverage-gap-through-the:1": {
   "mark": "done",
   "at": "2026-11-23T21:14:07+00:00"
@@ -527,9 +615,29 @@
   "mark": "done",
   "at": "2026-10-22T02:39:41+00:00"
  },
+ "command-log-compatibility:1": {
+  "mark": "questions",
+  "at": "2026-12-27T03:55:11+00:00"
+ },
+ "command-log-compatibility:2": {
+  "mark": "done",
+  "at": "2026-12-27T03:55:03+00:00"
+ },
+ "command-log-compatibility:3": {
+  "mark": "done",
+  "at": "2026-12-27T03:55:09+00:00"
+ },
  "computed-rhs:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
+ },
+ "console-key-apply-403-on-fresh-deployment:1": {
+  "mark": "done",
+  "at": "2026-12-28T00:20:26+00:00"
+ },
+ "console-key-apply-403-on-fresh-deployment:2": {
+  "mark": "done",
+  "at": "2026-12-28T00:20:31+00:00"
  },
  "console-operator:1": {
   "mark": "done",
@@ -582,6 +690,10 @@
  "console-operator:9": {
   "mark": "done",
   "at": "2026-10-23T05:16:02+00:00"
+ },
+ "console-says-busy-when-no-program:1": {
+  "mark": "done",
+  "at": "2026-12-27T22:55:53+00:00"
  },
  "corpus:1": {
   "mark": "done",
@@ -766,6 +878,10 @@
  "durable-auth:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
+ },
+ "e2e-tests-for-run-defects:1": {
+  "mark": "done",
+  "at": "2026-12-27T12:14:06+00:00"
  },
  "ease-what-the-sdk-asks-of:1": {
   "mark": "done",
@@ -1022,6 +1138,10 @@
  "export:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
+ },
+ "exports-carry-no-money-places:1": {
+  "mark": "done",
+  "at": "2026-12-27T16:57:41+00:00"
  },
  "external-entities:1": {
   "mark": "done",
@@ -1351,6 +1471,10 @@
   "mark": "done",
   "at": "2026-12-27T01:20:52+00:00"
  },
+ "firefox-in-every-browser-test:5": {
+  "mark": "done",
+  "at": "2026-12-27T04:28:27+00:00"
+ },
  "forward-gaps:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
@@ -1446,6 +1570,10 @@
  "forward-gaps:9": {
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
+ },
+ "function-code-store-deadlock:1": {
+  "mark": "done",
+  "at": "2026-12-27T16:57:13+00:00"
  },
  "function-egress-log-every-blocked-outbound:1": {
   "mark": "done",
@@ -1623,6 +1751,10 @@
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
  },
+ "live-instance:1": {
+  "mark": "done",
+  "at": "2026-12-27T16:33:07+00:00"
+ },
  "making-the-repository-public:1": {
   "mark": "done",
   "at": "2026-10-31T04:42:10+00:00"
@@ -1679,6 +1811,10 @@
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
  },
+ "measurements:2": {
+  "mark": "done",
+  "at": "2026-12-27T16:32:36+00:00"
+ },
  "medical-billing-example:1": {
   "mark": "done",
   "at": "2026-10-11T03:35:47+00:00"
@@ -1698,6 +1834,10 @@
  "money-types:1": {
   "mark": "done",
   "at": "2026-10-04T23:17:17+00:00"
+ },
+ "money-types:2": {
+  "mark": "questions",
+  "at": "2026-12-27T16:31:19+00:00"
  },
  "move-the-ci-runners-from-a:1": {
   "mark": "done",
@@ -1786,6 +1926,22 @@
  "op-role-limit:5": {
   "mark": "done",
   "at": "2026-10-10T23:26:13+00:00"
+ },
+ "opentelemetry-logging-and-observability:1": {
+  "mark": "questions",
+  "at": "2026-12-27T03:56:58+00:00"
+ },
+ "opentelemetry-logging-and-observability:2": {
+  "mark": "done",
+  "at": "2026-12-27T03:58:26+00:00"
+ },
+ "opentelemetry-logging-and-observability:3": {
+  "mark": "done",
+  "at": "2026-12-27T03:58:23+00:00"
+ },
+ "opentelemetry-logging-and-observability:4": {
+  "mark": "questions",
+  "at": "2026-12-27T03:59:10+00:00"
  },
  "opslog-growth:1": {
   "mark": "done",
@@ -2383,6 +2539,18 @@
   "mark": "done",
   "at": "2026-12-25T05:06:42+00:00"
  },
+ "runs-proof-that-a-run-was:1": {
+  "mark": "done",
+  "at": "2026-12-27T04:29:03+00:00"
+ },
+ "runs-proof-that-a-run-was:2": {
+  "mark": "done",
+  "at": "2026-12-27T04:35:58+00:00"
+ },
+ "runs-proof-that-a-run-was:3": {
+  "mark": "done",
+  "at": "2026-12-27T04:30:03+00:00"
+ },
  "runtime:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
@@ -2470,6 +2638,10 @@
  "security-audit-2026-11-05-14-findings:5": {
   "mark": "done",
   "at": "2026-11-06T02:27:10+00:00"
+ },
+ "security-events-deadlock-two-replicas:1": {
+  "mark": "done",
+  "at": "2026-12-28T00:47:24+00:00"
  },
  "security-trace:1": {
   "mark": "done",
@@ -2650,6 +2822,38 @@
  "snapshot-restore:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
+ },
+ "solid-audit-9-findings-3-of:1": {
+  "mark": "done",
+  "at": "2026-12-27T09:42:13+00:00"
+ },
+ "solid-audit-9-findings-3-of:2": {
+  "mark": "done",
+  "at": "2026-12-27T09:42:12+00:00"
+ },
+ "solid-audit-9-findings-3-of:3": {
+  "mark": "done",
+  "at": "2026-12-27T09:42:27+00:00"
+ },
+ "solid-audit-9-findings-3-of:4": {
+  "mark": "done",
+  "at": "2026-12-27T10:52:16+00:00"
+ },
+ "solid-audit-9-findings-3-of:5": {
+  "mark": "done",
+  "at": "2026-12-27T12:03:42+00:00"
+ },
+ "solid-audit-9-findings-3-of:6": {
+  "mark": "done",
+  "at": "2026-12-27T12:13:38+00:00"
+ },
+ "solid-audit-9-findings-3-of:7": {
+  "mark": "done",
+  "at": "2026-12-27T12:13:56+00:00"
+ },
+ "solid-audit-9-findings-3-of:8": {
+  "mark": "done",
+  "at": "2026-12-27T16:06:15+00:00"
  },
  "spec-does-a-routine-reading-a:1": {
   "mark": "done",
@@ -2948,8 +3152,8 @@
   "at": "2026-10-04T03:37:00+00:00"
  },
  "tenant-schema-updates:2": {
-  "mark": "done",
-  "at": "2026-10-04T03:37:00+00:00"
+  "mark": "questions",
+  "at": "2026-12-27T07:37:01+00:00"
  },
  "tenant-setup-without-waiting-3-choices:1": {
   "mark": "done",
@@ -3354,6 +3558,14 @@
  "which-kms:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
+ },
+ "workers-a-busy-database-counts-toward:1": {
+  "mark": "done",
+  "at": "2026-12-27T23:26:27+00:00"
+ },
+ "workers-a-busy-database-counts-toward:2": {
+  "mark": "done",
+  "at": "2026-12-27T23:26:26+00:00"
  },
  "write-quota:1": {
   "mark": "done",

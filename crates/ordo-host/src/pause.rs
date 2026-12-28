@@ -145,7 +145,12 @@ pub fn specs() -> Vec<OpSpec> {
 /// reach it. A new member, a share, a bucket, an attestation destination
 /// and a leave are all something new happening, and are refused.
 pub fn answers_while_paused(name: &str) -> bool {
-    use crate::{attest_ops, exit_ops, invite_ops, member_ops};
+    use crate::{attest_ops, exit_ops, member_ops};
+    // Who can reach the tenant from outside, and taking that away, is on
+    // the op's row.
+    if let Some((_, op)) = crate::platform_ops::families::declared(name) {
+        return op.while_paused;
+    }
     OPS.contains(&name)
         || name == exit_ops::EXPORT
         || name == exit_ops::DELETE
@@ -159,18 +164,6 @@ pub fn answers_while_paused(name: &str) -> bool {
         || name == member_ops::SUSPEND
         || name == member_ops::REINSTATE
         || name == member_ops::REMOVE
-        // Who can reach the tenant from outside, and taking that away.
-        || name == crate::share_ops::SHARES
-        || name == crate::share_ops::REVOKE_SHARE
-        || name == crate::share_links::LINKS
-        || name == crate::share_links::REVOKE_LINK
-        || name == invite_ops::INVITATIONS
-        || name == invite_ops::REVOKE_INVITATION
-        || name == crate::admission::ADMISSION
-        // Which calling spaces of other deployments are let in, and
-        // turning one off. Letting one in is refused while paused, by the
-        // op itself (`held`).
-        || crate::space_grantees::OPS.contains(&name)
         // Who may call what, read back.
         || name == crate::profile_ops::PROFILE
         || name == crate::profile_ops::GROUPS
@@ -360,11 +353,12 @@ fn refused(msg: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, msg)
 }
 
-fn unavailable(e: impl std::fmt::Display) -> ExecError {
+fn unavailable(e: ordo_exec::PoolError) -> ExecError {
     ExecError::new(
         ErrorCode::SpaceUnavailable,
         format!("the tenant registry could not be read or written ({e})"),
     )
+    .with_words(e.words())
 }
 
 fn text<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
@@ -604,6 +598,18 @@ pub fn list_state(row: &mut serde_json::Value, tenant: Option<&tenants::Tenant>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sentence quotes the database in brackets, where no text check
+    /// looked for it.
+    #[test]
+    fn an_unread_registry_keeps_the_databases_words_from_the_caller() {
+        let e = unavailable(ordo_exec::PoolError::db("relation \"$tenant\" is gone"));
+        let e = ordo_api::ApiError::new(e.code, e.message).with_words(e.words);
+        assert_eq!(
+            e.envelope()["error"]["message"],
+            ordo_api::error::DATABASE_WORDS_HIDDEN
+        );
+    }
 
     #[test]
     fn by_default_no_tenant_role_may_pause_or_resume() {

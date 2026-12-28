@@ -17,8 +17,9 @@ use ordo_commandlog::{
     Actor, Command, CommandGroup, CommandId, CommandKind, CorrelationId, Image, SpaceId, Timestamp,
 };
 use ordo_exec::commandlog::PgStore;
+use ordo_exec::lease::{BootId, Leases, Settle, Settled};
 use ordo_exec::prune::{self, ConsumerKind};
-use ordo_exec::triggers::{self, ClockRoutine, Failed, Listener, MAX_ATTEMPTS, TRIGGERS_DDL};
+use ordo_exec::triggers::{self, ClockRoutine, Listener, Retries, MAX_ATTEMPTS, TRIGGERS_DDL};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_syntax::trigger::{ListenerPattern, Modifiers, Schedule};
 
@@ -46,6 +47,7 @@ async fn pool(db: &str) -> Pool {
     prune::ensure_tables(&pool).await.unwrap();
     for t in [
         "$triggerbatches",
+        "$triggerdrains",
         "$triggerruns",
         "$deadletters",
         "$schedules",
@@ -55,6 +57,11 @@ async fn pool(db: &str) -> Pool {
         pool.rows(&format!("DELETE FROM \"{t}\"")).await.unwrap();
     }
     pool
+}
+
+/// One replica's claims, on a lease no test here outlasts.
+fn replica() -> std::sync::Arc<Leases> {
+    Leases::new(triggers::RUNS, BootId::mint(), Duration::from_secs(60))
 }
 
 fn space() -> SpaceId {
@@ -208,12 +215,12 @@ async fn a_debounced_batch_is_one_run_and_redelivery_is_a_no_op() {
 
     // The run carries every row id the batch accumulated, deduplicated,
     // which is what `$trigger.ids` is for.
-    let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, 200, 10).await.unwrap();
-    tx.commit().await.unwrap();
+    let runs = triggers::claim_runs(&replica(), &pool, 10, &[])
+        .await
+        .unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].ids.len(), 10);
-    assert_eq!(runs[0].events.len(), 10);
+    assert_eq!(runs[0].0.ids.len(), 10);
+    assert_eq!(runs[0].0.events.len(), 10);
 
     // Redelivery: re-enqueueing the same batch is a no-op, not a second run.
     let tx = pool.begin().await.unwrap();
@@ -223,7 +230,7 @@ async fn a_debounced_batch_is_one_run_and_redelivery_is_a_no_op() {
          VALUES ('{}', '{}', '{}', 100, 100, '', '')",
         space().0,
         l.key(),
-        runs[0].batch,
+        runs[0].0.batch,
     ))
     .await
     .unwrap();
@@ -236,6 +243,378 @@ async fn a_debounced_batch_is_one_run_and_redelivery_is_a_no_op() {
         run_count(&pool).await,
         1,
         "…and the run key already existed, so nothing was added"
+    );
+}
+
+/// 2 changes read in the same second, the first one's batch fired in
+/// between. `finish_first`: its run has ended before the second change is
+/// read. Answers the runs that were handed out.
+async fn two_changes_in_one_second(db: &str, finish_first: bool) -> Vec<triggers::Run> {
+    let pool = pool(db).await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    let replica = replica();
+    let mut ran = Vec::new();
+    for n in 1..=2 {
+        let g = group(
+            "tasks",
+            &[(&format!("task_{n}"), CommandKind::Converge)],
+            Actor::User("mem_1".into()),
+            &format!("cg_{n}"),
+        );
+        store.try_append(&g).await.unwrap();
+        let read = triggers::drain_listener(&pool, &store, &space(), &l, 256, 100)
+            .await
+            .unwrap();
+        assert_eq!(read, 1);
+        let tx = pool.begin().await.unwrap();
+        triggers::fire_due(&tx, std::slice::from_ref(&l), 100)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        if finish_first || n == 2 {
+            for (run, lease) in triggers::claim_runs(&replica, &pool, 10, &[])
+                .await
+                .unwrap()
+            {
+                let landed = lease.settle(&pool, &Settle::Finish).await.unwrap();
+                assert_eq!(landed, Settled::Done);
+                ran.push(run);
+            }
+        }
+    }
+    ran
+}
+
+fn each_change_ran_under_a_key_of_its_own(ran: &[triggers::Run]) {
+    let mut ids: Vec<_> = ran.iter().flat_map(|r| r.ids.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, ["task_1", "task_2"], "a change never ran");
+    assert_eq!(ran.len(), 2);
+    assert_ne!(ran[0].run_key, ran[1].run_key);
+}
+
+/// The second batch used to take the first one's run key, and was dropped
+/// while that run was queued: its change never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_opened_in_the_second_of_a_queued_one_still_runs() {
+    let ran = two_changes_in_one_second("ordo_trig_second_queued", false).await;
+    each_change_ran_under_a_key_of_its_own(&ran);
+}
+
+/// The first run has ended, so the second one was queued under the same key.
+/// A run commits once by its key, so its writes would be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_opened_in_the_second_of_a_finished_one_has_its_own_key() {
+    let ran = two_changes_in_one_second("ordo_trig_second_finished", true).await;
+    each_change_ran_under_a_key_of_its_own(&ran);
+}
+
+// ── a change is batched once ─────────────────────────────────────────────
+
+async fn append_tasks(store: &PgStore, tasks: std::ops::RangeInclusive<u32>, chain: &str) {
+    for n in tasks {
+        let g = group(
+            "tasks",
+            &[(&format!("task_{n}"), CommandKind::Converge)],
+            Actor::User("mem_1".into()),
+            &format!("{chain}_{n}"),
+        );
+        store.try_append(&g).await.unwrap();
+    }
+}
+
+/// Fire what is due, and answer the row ids of every run queued so far.
+async fn fire(pool: &Pool, l: &Listener) -> Vec<Vec<String>> {
+    let tx = pool.begin().await.unwrap();
+    triggers::fire_due(&tx, std::slice::from_ref(l), 100)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut ran: Vec<Vec<String>> = pool
+        .rows("SELECT \"payload\" FROM \"$triggerruns\"")
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let payload = r[0].clone().unwrap();
+            let ids = payload.split('\u{1f}').nth(1).unwrap();
+            ids.split(',').map(String::from).collect()
+        })
+        .collect();
+    ran.sort();
+    ran
+}
+
+/// The cursor as a replica left it that stopped after its batch committed.
+async fn put_cursor_back(pool: &Pool, l: &Listener, to: u64) {
+    pool.rows(&format!(
+        "UPDATE \"$logconsumers\" SET \"position\" = {to} WHERE \"consumer\" = '{}'",
+        l.key()
+    ))
+    .await
+    .unwrap();
+}
+
+/// A replica that has read the cursor and the log, and waits for its 1
+/// connection to the batches, which the first value holds.
+async fn held_up_drain(
+    pool: &Pool,
+    l: &Listener,
+) -> (
+    ordo_exec::TxConn,
+    tokio::task::JoinHandle<Result<usize, ordo_exec::PoolError>>,
+) {
+    let narrow = Pool::connect(PoolConfig {
+        size: 1,
+        acquire_timeout: Duration::from_secs(30),
+        ..pool.config().clone()
+    })
+    .await
+    .unwrap();
+    let gate = narrow.begin().await.unwrap();
+    let (log, l) = (pool.clone(), l.clone());
+    let drain = tokio::spawn(async move {
+        let store = PgStore::new(log.clone(), tokio::runtime::Handle::current());
+        triggers::drain_listener_to(&log, &store, &narrow, &space(), &l, 256, 100).await
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    (gate, drain)
+}
+
+/// A log whose first 4 of 8 entries were pruned, read by 2 replicas around a
+/// fired batch, and once more by one that stopped before it moved the cursor.
+/// Each change owed is in 1 run, whether the cursor is an index or the row
+/// count an older version left, and the drained position is an index too.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_drains_after_a_prune_make_one_run() {
+    // Both cursors name entry 5, which is task_6.
+    for (db, cursor) in [("ordo_trig_cut_index", 5), ("ordo_trig_cut_rows", 1)] {
+        let pool = pool(db).await;
+        let sp = space();
+        let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+        let l = listener("market.tasks.written", "");
+        append_tasks(&store, 1..=8, "cg").await;
+        pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 4")
+            .await
+            .unwrap();
+        triggers::register_listener(&pool, &sp, &l, cursor, 100)
+            .await
+            .unwrap();
+        let (gate, b) = held_up_drain(&pool, &l).await;
+        triggers::drain_listener(&pool, &store, &sp, &l, 256, 100)
+            .await
+            .unwrap();
+        let once = ["task_6", "task_7", "task_8"];
+        assert_eq!(fire(&pool, &l).await, [once], "{db}");
+        gate.commit().await.unwrap();
+        b.await.unwrap().unwrap();
+        assert_eq!(fire(&pool, &l).await, [once], "{db}");
+
+        let position = pool
+            .rows("SELECT \"position\" FROM \"$triggerdrains\"")
+            .await
+            .unwrap();
+        assert_eq!(position[0][0].as_deref(), Some("8"), "{db}");
+        assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 8, "{db}");
+
+        put_cursor_back(&pool, &l, cursor).await;
+        append_tasks(&store, 9..=9, "cg").await;
+        triggers::drain_listener(&pool, &store, &sp, &l, 256, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            fire(&pool, &l).await,
+            [once.to_vec(), vec!["task_9"]],
+            "{db}"
+        );
+    }
+}
+
+/// Replica B reads the cursor and is held up. Replica A reads the same
+/// cursor, batches 2 changes, and the batch fires. B goes on: it adds only
+/// the change A had not read, so each change is in 1 run.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_drains_around_a_fired_batch_make_one_run() {
+    let pool = pool("ordo_trig_two_drains").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    append_tasks(&store, 1..=2, "cg").await;
+
+    let (gate, b) = held_up_drain(&pool, &l).await;
+    let read = triggers::drain_listener(&pool, &store, &space(), &l, 256, 100).await;
+    assert_eq!(read.unwrap(), 2);
+    assert_eq!(fire(&pool, &l).await, [["task_1", "task_2"]]);
+
+    gate.commit().await.unwrap();
+    assert_eq!(b.await.unwrap().unwrap(), 2, "B had read both");
+    assert_eq!(
+        fire(&pool, &l).await,
+        [["task_1", "task_2"]],
+        "1 change made 2 runs"
+    );
+    // Neither drain loses what comes after.
+    append_tasks(&store, 3..=3, "cg").await;
+    triggers::drain_listener(&pool, &store, &space(), &l, 256, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        fire(&pool, &l).await,
+        [vec!["task_1", "task_2"], vec!["task_3"]]
+    );
+}
+
+/// 8 replicas drain 1 listener at once, over and over, while its batches
+/// fire. Every change is in exactly 1 run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_drains_at_once_batch_every_change_once() {
+    let pool = pool("ordo_trig_many_drains").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    append_tasks(&store, 1..=60, "cg").await;
+    let replicas: Vec<_> = (0..8)
+        .map(|n| {
+            let (pool, l) = (pool.clone(), l.clone());
+            tokio::spawn(async move {
+                let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+                // Windows of different sizes, so they overlap in part.
+                while triggers::drain_listener(&pool, &store, &space(), &l, 3 + n, 100)
+                    .await
+                    .unwrap()
+                    > 0
+                {
+                    let tx = pool.begin().await.unwrap();
+                    triggers::fire_due(&tx, std::slice::from_ref(&l), 100)
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for r in replicas {
+        r.await.unwrap();
+    }
+    let mut ran = fire(&pool, &l).await.concat();
+    ran.sort();
+    let mut all: Vec<String> = (1..=60).map(|n| format!("task_{n}")).collect();
+    all.sort();
+    assert_eq!(ran, all);
+}
+
+/// A replica stops after its batch committed and before it moved the
+/// cursor. The batch fires. The next drain reads the same entries again,
+/// adds none of them, and moves the cursor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_before_the_cursor_advances_makes_no_second_run() {
+    let pool = pool("ordo_trig_crash").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    let sp = space();
+    let drain = |limit| triggers::drain_listener(&pool, &store, &sp, &l, limit, 100);
+    append_tasks(&store, 1..=4, "cg").await;
+    drain(256).await.unwrap();
+    let once = [["task_1", "task_2", "task_3", "task_4"]];
+    assert_eq!(fire(&pool, &l).await, once);
+
+    put_cursor_back(&pool, &l, 0).await;
+    // A window that ends before the drained position, then one that meets it.
+    drain(2).await.unwrap();
+    assert_eq!(triggers::cursor(&pool, &space(), &l).await.unwrap(), 2);
+    append_tasks(&store, 5..=5, "cg").await;
+    drain(256).await.unwrap();
+    assert_eq!(triggers::cursor(&pool, &space(), &l).await.unwrap(), 5);
+    assert_eq!(
+        fire(&pool, &l).await,
+        [once[0].to_vec(), vec!["task_5"]],
+        "a change ran twice, or was lost"
+    );
+}
+
+/// A tenant's database is restored to an earlier point: its cursor and its
+/// chain go back, and the drained position beside the batches does not. The
+/// changes made since the restore are at positions it has passed, and run.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_after_a_restore_are_batched() {
+    let pool = pool("ordo_trig_restored").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let l = listener("market.tasks.written", "");
+    triggers::register_listener(&pool, &space(), &l, 0, 100)
+        .await
+        .unwrap();
+    append_tasks(&store, 1..=4, "cg").await;
+    let sp = space();
+    let drain = || triggers::drain_listener(&pool, &store, &sp, &l, 256, 100);
+    drain().await.unwrap();
+    fire(&pool, &l).await;
+
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" >= 1")
+        .await
+        .unwrap();
+    put_cursor_back(&pool, &l, 1).await;
+    append_tasks(&store, 8..=9, "again").await;
+    drain().await.unwrap();
+    assert!(
+        fire(&pool, &l)
+            .await
+            .contains(&vec!["task_8".into(), "task_9".into()]),
+        "a change made after the restore never ran"
+    );
+}
+
+/// A run commits and leaves the queue while it is being looked up, after the
+/// log was read and before the queue was. The answer is that it committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_commits_during_the_lookup_is_found() {
+    let pool = pool("ordo_trig_standing").await;
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let key = "clock-100:tally@1";
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         VALUES ('{}', '{key}', 'l', 'b')",
+        space().0
+    ))
+    .await
+    .unwrap();
+    let narrow = Pool::connect(PoolConfig {
+        size: 1,
+        acquire_timeout: Duration::from_secs(30),
+        ..pool.config().clone()
+    })
+    .await
+    .unwrap();
+    let gate = narrow.begin().await.unwrap();
+    let asked = tokio::spawn({
+        let log = pool.clone();
+        async move { triggers::run_standing(&log, &narrow, &space(), key).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let correlation = triggers::run_correlation(&space(), key).unwrap();
+    let g = group(
+        "tasks",
+        &[("task_1", CommandKind::Converge)],
+        Actor::Routine("tally@1".into()),
+        &correlation.0,
+    );
+    store.try_append(&g).await.unwrap();
+    pool.rows("DELETE FROM \"$triggerruns\"").await.unwrap();
+    gate.commit().await.unwrap();
+    let standing = asked.await.unwrap().unwrap();
+    assert!(
+        matches!(standing, triggers::RunStanding::Committed { .. }),
+        "{standing:?}"
     );
 }
 
@@ -287,18 +666,21 @@ async fn coalesce_caps_pending_runs_at_one_without_losing_events() {
     );
 
     // The first run finishes; the held batch is now free to fire.
+    let runs = triggers::claim_runs(&replica(), &pool, 10, &[])
+        .await
+        .unwrap();
+    let finished = runs[0].1.settle(&pool, &Settle::Finish).await.unwrap();
+    assert_eq!(finished, Settled::Done);
     let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, 200, 10).await.unwrap();
-    triggers::finish_run(&tx, &runs[0]).await.unwrap();
     let fired = triggers::fire_due(&tx, std::slice::from_ref(&l), 300)
         .await
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(fired.len(), 1);
-    let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, 300, 10).await.unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(runs[0].ids, vec!["task_2"], "the held event ran");
+    let runs = triggers::claim_runs(&replica(), &pool, 10, &[])
+        .await
+        .unwrap();
+    assert_eq!(runs[0].0.ids, vec!["task_2"], "the held event ran");
 }
 
 /// §7: "failures retry with backoff, then **dead-letter as an operator
@@ -328,34 +710,36 @@ async fn a_failing_run_backs_off_then_dead_letters() {
         .unwrap();
     tx.commit().await.unwrap();
 
-    let mut now = 100u64;
-    let mut last = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        let tx = pool.begin().await.unwrap();
-        let runs = triggers::claim_runs(&tx, now, 10).await.unwrap();
-        assert_eq!(runs.len(), 1, "attempt {attempt} must be claimable");
-        assert_eq!(runs[0].attempts, attempt);
-        let outcome = triggers::fail_run(&tx, &runs[0], "the routine blew up", now)
+        let runs = triggers::claim_runs(&replica(), &pool, 10, &[])
             .await
             .unwrap();
-        tx.commit().await.unwrap();
-        last = Some(outcome);
-        if let Failed::Retrying { at } = outcome {
-            // A claim before the backoff elapses finds nothing — that is the
-            // backoff being real rather than advisory.
-            let tx = pool.begin().await.unwrap();
-            assert!(
-                triggers::claim_runs(&tx, at - 1, 10)
-                    .await
-                    .unwrap()
-                    .is_empty(),
-                "still backing off"
-            );
-            tx.commit().await.unwrap();
-            now = at;
+        assert_eq!(runs.len(), 1, "attempt {attempt} must be claimable");
+        let (run, lease) = &runs[0];
+        assert_eq!(run.attempts, attempt);
+        assert!(triggers::past_last_attempt(lease.claim(), &Retries::default()).is_none());
+        let how =
+            triggers::settle_failed(lease.claim(), "the routine blew up", &Retries::default());
+        assert_eq!(lease.settle(&pool, &how).await.unwrap(), Settled::Done);
+        if attempt == MAX_ATTEMPTS {
+            assert!(matches!(how, Settle::Take { .. }), "{how:?}");
+            continue;
         }
+        let wait_secs = triggers::backoff_secs(attempt, triggers::BACKOFF_MAX_SECS);
+        assert_eq!(how, Settle::Retry { wait_secs });
+        // A claim before the backoff elapses finds nothing — that is the
+        // backoff being real rather than advisory.
+        assert!(
+            triggers::claim_runs(&replica(), &pool, 10, &[])
+                .await
+                .unwrap()
+                .is_empty(),
+            "still backing off"
+        );
+        pool.rows("UPDATE \"$triggerruns\" SET \"next_attempt\" = 0")
+            .await
+            .unwrap();
     }
-    assert_eq!(last, Some(Failed::DeadLettered));
     assert_eq!(run_count(&pool).await, 0, "no longer in the queue");
 
     let dl = triggers::dead_letters(&pool, &space()).await.unwrap();
@@ -556,12 +940,135 @@ async fn the_clock_fires_once_per_schedule_at_its_own_cadence() {
     assert_eq!(fired.len(), 2, "both are due by now: {fired:?}");
 
     // §7: "Clock-fired runs get an empty id set."
-    let tx = pool.begin().await.unwrap();
-    let runs = triggers::claim_runs(&tx, at, 10).await.unwrap();
-    tx.commit().await.unwrap();
+    let runs = triggers::claim_runs(&replica(), &pool, 10, &[])
+        .await
+        .unwrap();
     assert_eq!(runs.len(), 3);
-    for r in &runs {
+    for (r, _) in &runs {
         assert!(r.ids.is_empty(), "{}: a clock run names no rows", r.run_key);
         assert!(r.context(at).ids.is_empty());
     }
+}
+
+async fn append(pool: &Pool, row: &str) {
+    let g = group(
+        "tasks",
+        &[(row, CommandKind::Create)],
+        Actor::Source("hub".into()),
+        &format!("cg_{row}"),
+    );
+    let tx = pool.begin().await.unwrap();
+    tx.append_group(&g).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A listener does not pass an entry it cannot read: what is before it is
+/// delivered, the cursor waits at it, and nothing after it is delivered out
+/// of order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_stops_at_an_entry_a_newer_ordo_wrote() {
+    let pool = pool("ordo_trig_newer").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for row in ["task_0", "task_1", "task_2"] {
+        append(&pool, row).await;
+    }
+    pool.rows(&ordo_conformance::newer_entry_sql(
+        "$commandlog",
+        "sp_trig",
+        2,
+    ))
+    .await
+    .unwrap();
+    append(&pool, "task_3").await;
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 0, 0)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let e = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+            .await
+            .expect_err("the drain reports the entry");
+        assert!(matches!(e, ordo_exec::PoolError::NewerForm(_)), "{e}");
+        assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 2);
+    }
+    let b = batches(&pool).await;
+    assert_eq!(b.len(), 1);
+    assert!(b[0].1.contains("task_0") && b[0].1.contains("task_1"));
+    assert!(!b[0].1.contains("task_3"), "{b:?}");
+
+    // The same log under an Ordo that reads the entry: it goes on from
+    // there, and nothing was lost.
+    pool.rows(
+        "UPDATE \"$commandlog\" SET \"body\" = substring(\"body\" FOR length(\"body\") - 1) \
+         WHERE \"idx\" = 2",
+    )
+    .await
+    .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 600)
+        .await
+        .expect("readable now");
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 4);
+    let b = batches(&pool).await;
+    assert!(
+        b[0].1.contains("task_2") && b[0].1.contains("task_3"),
+        "{b:?}"
+    );
+}
+
+/// A cursor is a chain index. Once a prune removed a prefix, reading by row
+/// count skipped as many live entries as the prune had removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_after_a_prune_skips_nothing() {
+    let pool = pool("ordo_trig_pruned").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for row in ["task_0", "task_1", "task_2", "task_3"] {
+        append(&pool, row).await;
+    }
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 2, 0)
+        .await
+        .unwrap();
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 2")
+        .await
+        .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+        .await
+        .unwrap();
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 4);
+    let b = batches(&pool).await;
+    assert!(
+        b[0].1.contains("task_2") && b[0].1.contains("task_3"),
+        "{b:?}"
+    );
+}
+
+/// A cursor from before 2026-12-26 that counted rows, below a pruned prefix.
+/// It had delivered 1 of the 3 stored entries, and only the other 2 are
+/// owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_that_counted_rows_is_read_as_one() {
+    let pool = pool("ordo_trig_row_cursor").await;
+    let sp = space();
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    for n in 0..7 {
+        append(&pool, &format!("task_{n}")).await;
+    }
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 4")
+        .await
+        .unwrap();
+    let l = listener("market.tasks.ingested", "");
+    triggers::register_listener(&pool, &sp, &l, 1, 0)
+        .await
+        .unwrap();
+    let read = triggers::drain_listener(&pool, &store, &sp, &l, 100, 500)
+        .await
+        .unwrap();
+    assert_eq!(read, 2);
+    assert_eq!(triggers::cursor(&pool, &sp, &l).await.unwrap(), 7);
+    let b = batches(&pool).await;
+    assert!(!b[0].1.contains("task_4"), "{b:?}");
 }

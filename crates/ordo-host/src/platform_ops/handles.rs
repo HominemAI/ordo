@@ -153,6 +153,9 @@ pub struct PlatformOps {
     /// assembly with no sign-in, which the three ops refuse naming the
     /// setting.
     pub console_keys: Option<Arc<crate::console_keys::ConsoleKeyOps>>,
+    /// API keys under a grant ([`crate::grant_keys`]). `None` is an
+    /// assembly that registered the ops and wired nothing, which they refuse.
+    pub grant_keys: Option<Arc<crate::grant_keys::GrantKeyOps>>,
     /// The app secrets ([`crate::secrets`]). `None` is an assembly that
     /// registered the ops and wired nothing, which they refuse.
     pub secrets: Option<Arc<crate::secrets::SecretOps>>,
@@ -171,6 +174,9 @@ pub struct PlatformOps {
     /// The deployment's security record ([`crate::security_record`], G8).
     /// `None` is an assembly that registered the op and wired nothing.
     pub security_record: Option<Arc<crate::security_record::SecurityRecordOps>>,
+    /// The named owners' first apply, before `members` exists
+    /// ([`crate::first_program`]). `None` where the deployment names nobody.
+    pub first_program: Option<Arc<crate::first_program::FirstProgram>>,
 }
 
 /// The state a deployment wired for an op surface, or the refusal for an
@@ -265,13 +271,24 @@ impl PlatformOps {
             profiles: None,
             observed_cost: None,
             console_keys: None,
+            grant_keys: None,
             secrets: None,
             fn_runs: None,
             tenant_list: None,
             settings: None,
             quotas: None,
             security_record: None,
+            first_program: None,
         }
+    }
+
+    /// Wire the named owners' first apply.
+    pub fn with_first_program(
+        mut self,
+        first: Arc<crate::first_program::FirstProgram>,
+    ) -> PlatformOps {
+        self.first_program = Some(first);
+        self
     }
 
     /// Wire a tenant's own profile and groups (27ah).
@@ -448,6 +465,11 @@ impl PlatformOps {
         ops: Arc<crate::console_keys::ConsoleKeyOps>,
     ) -> PlatformOps {
         self.console_keys = Some(ops);
+        self
+    }
+
+    pub fn with_grant_keys(mut self, ops: Arc<crate::grant_keys::GrantKeyOps>) -> PlatformOps {
+        self.grant_keys = Some(ops);
         self
     }
 

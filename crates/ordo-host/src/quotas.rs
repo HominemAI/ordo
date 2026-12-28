@@ -434,9 +434,6 @@ pub const QUOTAS: &str = "std.deployment.quotas";
 /// `std.deployment.setQuota($space, $quantity, $limit, $grace,
 /// $periodSecs)`: `ordo quota set` through the door.
 pub const SET_QUOTA: &str = "std.deployment.setQuota";
-/// Every op this module serves. Both are the deployment owner's, in its own
-/// space (`plan-console.md` 4.9 and 7, G9).
-pub const OPS: [&str; 2] = [QUOTAS, SET_QUOTA];
 
 /// The setting that turns quota enforcement on; it lives with the usage
 /// ledger in `ordo-metrics`.
@@ -521,8 +518,8 @@ fn invalid(msg: impl Into<String>) -> ordo_api::ExecError {
 }
 
 fn unreadable(e: PoolError) -> ordo_api::ExecError {
-    ordo_api::ExecError::of_fault(
-        e.class(),
+    ordo_api::ExecError::of_store(
+        &e,
         ordo_api::ErrorCode::SpaceUnavailable,
         format!("the quotas could not be read or written ({e}); nothing was changed"),
     )
@@ -694,7 +691,8 @@ impl QuotaOps {
                 return Err(ordo_api::ExecError::new(
                     ordo_api::ErrorCode::SpaceUnavailable,
                     format!("the quota was not stored ({e}); nothing was changed"),
-                ))
+                )
+                .with_words(ordo_fault::Words::Database))
             }
             Err(refusal) => return Err(invalid(refusal.to_string())),
         }

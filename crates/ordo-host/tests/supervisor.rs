@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::triggers::{Listener, Run};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig, TriggerWiring};
@@ -1568,4 +1568,367 @@ async fn an_unset_security_checkpoint_key_is_made_once_and_reused_across_a_resta
         (id.as_str(), public.as_str())
     );
     assert_eq!(again.2, "made at first boot");
+}
+
+/// Fails now and then, and works in between.
+#[derive(Default)]
+struct Stumbles(AtomicU64);
+
+impl Worker for Stumbles {
+    fn name(&self) -> &'static str {
+        "test.stumbles"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(std::time::Duration::from_millis(10))
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst).is_multiple_of(12) {
+                return Err("for the test".into());
+            }
+            Ok(Progress::idle())
+        })
+    }
+}
+
+/// 15 failures with working passes between them are not 10 in a row, however
+/// short the passes are.
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_with_working_passes_between_them_never_quarantine_a_worker() {
+    const DB: &str = "ordo_rt_sup_stumbles";
+    let _ = (Pg {
+        db: "postgres".into(),
+        ..Pg::default()
+    })
+    .exec(&format!("CREATE DATABASE {DB}"));
+    let cfg = PoolConfig {
+        db: DB.into(),
+        size: 2,
+        ..PoolConfig::from_env()
+    };
+    let pool = Pool::connect(cfg.clone()).await.expect("pool");
+    let space = ordo_crypto::SpaceId("acme".into());
+    let keys: Arc<dyn ordo_crypto::KeyProvider> =
+        Arc::new(ordo_crypto::TestProvider::with_space("acme"));
+    let deployment =
+        ordo_host::deploy::Deployment::empty(space.clone(), pool.clone(), keys.clone())
+            .expect("an empty deployment");
+    let plan = Plan {
+        workers: vec![Arc::new(Stumbles::default())],
+        timing: ordo_host::supervisor::Timing {
+            backoff_unit: std::time::Duration::from_millis(10),
+            ..Default::default()
+        },
+        ..Plan::default()
+    };
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = Supervisor::start(pool, keys, deployment, metrics, space, cfg, plan)
+        .await
+        .expect("starts");
+    let started = std::time::Instant::now();
+    let failed = |h: &serde_json::Value| h["test.stumbles"]["failures"].as_u64().unwrap();
+    while failed(&sup.health()) < 15 && started.elapsed().as_secs() < 20 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let health = sup.health();
+    assert!(failed(&health) >= 15, "{health}");
+    assert_eq!(health["test.stumbles"]["quarantined"], false, "{health}");
+}
+
+/// Reads the database on every pass, and a table that is not there once
+/// `broken`.
+#[derive(Default)]
+struct Reads {
+    broken: std::sync::atomic::AtomicBool,
+}
+
+impl Worker for Reads {
+    fn name(&self) -> &'static str {
+        "test.reads"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(20))
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            let sql = if self.broken.load(Ordering::SeqCst) {
+                "SELECT 1 FROM \"no_such_table\""
+            } else {
+                "SELECT 1"
+            };
+            ctx.pool.rows(sql).await?;
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// A supervisor on a pool of 1 connection, which a test makes busy by
+/// holding it, that raises a busy database after `raise_after`.
+async fn on_one_connection(
+    db: &str,
+    workers: Vec<Arc<dyn Worker>>,
+    raise_after: Duration,
+) -> (Pool, Arc<ordo_host::metrics::Metrics>, Arc<Supervisor>) {
+    let (_, metrics, keys, deployment) = bare(db).await;
+    let cfg = PoolConfig {
+        size: 1,
+        acquire_timeout: Duration::from_millis(50),
+        ..pg_cfg(db)
+    };
+    let pool = Pool::connect(cfg.clone()).await.expect("pool");
+    let plan = Plan {
+        workers,
+        timing: ordo_host::supervisor::Timing {
+            backoff_unit: Duration::from_millis(5),
+            busy_raise_after: raise_after,
+            ..Default::default()
+        },
+        ..Plan::default()
+    };
+    let space = ordo_crypto::SpaceId(SPACE.into());
+    let sup = Supervisor::start(
+        pool.clone(),
+        keys,
+        deployment,
+        metrics.clone(),
+        space,
+        cfg,
+        plan,
+    )
+    .await
+    .expect("the supervisor starts");
+    (pool, metrics, Arc::new(sup))
+}
+
+/// Take the pool's only connection, so everybody else is turned away.
+async fn hold(pool: &Pool) -> ordo_exec::TxConn {
+    for _ in 0..200 {
+        if let Ok(tx) = pool.begin().await {
+            return tx;
+        }
+    }
+    panic!("the connection was never free");
+}
+
+const RAISED: &str = "ordo_worker_database_busy_raised_total 1";
+
+/// Every connection is in use for far more passes than quarantine takes.
+/// None is counted. The same worker then fails for a real reason, and that
+/// is counted and quarantines it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_database_does_not_quarantine_a_worker_and_a_real_failure_still_does() {
+    let reads = Arc::new(Reads::default());
+    let (pool, _, sup) = on_one_connection(
+        "ordo_rt_sup_busy",
+        vec![reads.clone()],
+        Duration::from_secs(60),
+    )
+    .await;
+    let worker = || sup.health()["test.reads"].clone();
+    let held = hold(&pool).await;
+    let past = ordo_host::supervisor::QUARANTINE_AFTER + 5;
+    let turned = wait_for(Duration::from_secs(30), || {
+        worker()["busy"].as_u64() >= Some(past)
+    })
+    .await;
+    assert!(turned, "{}", worker());
+    assert_eq!(worker()["failures"], 0, "{}", worker());
+    assert_eq!(worker()["quarantined"], false, "{}", worker());
+    assert!(sup.busy_database().is_none(), "raised before the setting");
+
+    drop(held);
+    let units = || worker()["units"].as_u64().unwrap_or(0);
+    let before = units();
+    assert!(
+        wait_for(Duration::from_secs(10), || units() > before).await,
+        "it did not go on by itself: {}",
+        worker()
+    );
+
+    reads.broken.store(true, Ordering::SeqCst);
+    let stopped = wait_for(Duration::from_secs(30), || worker()["quarantined"] == true).await;
+    assert!(stopped, "a real failure no longer counts: {}", worker());
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Past the setting a busy database is raised, once however many passes and
+/// workers it turns away, and `/health/deep` shows it. Once it answers, that
+/// clears. `/health/ready` never learns of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_busy_past_the_setting_is_raised_once_shown_on_health_deep_and_cleared() {
+    const DB: &str = "ordo_rt_sup_busy_raised";
+    deployment_ready(DB).await;
+    let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let (pool, metrics, sup) = on_one_connection(
+        DB,
+        vec![Arc::new(Reads::default())],
+        Duration::from_millis(300),
+    )
+    .await;
+    rt.platform = rt.platform.clone().with_supervisor(sup.clone());
+    let app = runtime::door(&rt);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = tcp.local_addr().expect("addr");
+    let server = tokio::spawn(async move { axum::serve(tcp, app).await });
+    let owner = token("mem_o");
+    let deep = || async {
+        let (st, body) = http(addr, "GET", "/health/deep", Some(&owner), "").await;
+        assert_eq!(st, 200, "{body}");
+        json_of(&body)
+    };
+    assert!(deep().await["database"]["busy"].is_null());
+    let (ready, _) = http(addr, "GET", "/health/ready", None, "").await;
+
+    let held = hold(&pool).await;
+    let raised = wait_for(Duration::from_secs(20), || sup.busy_database().is_some()).await;
+    assert!(raised, "never raised: {}", sup.health());
+    let shown = deep().await;
+    let busy = &shown["database"]["busy"];
+    assert_eq!(
+        busy["workers"],
+        serde_json::json!(["test.reads"]),
+        "{shown}"
+    );
+    assert_eq!(busy["setting"], "ORDO_WORKER_BUSY_RAISE_SECS", "{shown}");
+    assert_eq!(shown["status"], "degraded", "{shown}");
+    let (still, body) = http(addr, "GET", "/health/ready", None, "").await;
+    assert_eq!(still, ready, "readiness changed for a busy worker: {body}");
+    // Many more passes, and it is not said again.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        metrics.render_prometheus().contains(RAISED),
+        "{}",
+        metrics.render_prometheus()
+    );
+
+    drop(held);
+    let cleared = wait_for(Duration::from_secs(20), || sup.busy_database().is_none()).await;
+    assert!(cleared, "never cleared: {}", sup.health());
+    assert!(deep().await["database"]["busy"].is_null());
+    assert!(metrics.render_prometheus().contains(RAISED));
+    server.abort();
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Runs once a day, and a busy database turns its first 3 passes away.
+#[derive(Default)]
+struct Daily(AtomicU64);
+
+impl Worker for Daily {
+    fn name(&self) -> &'static str {
+        "test.daily"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Schedule {
+            name: "test.daily",
+            period: Duration::from_secs(86_400),
+        }
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst) < 3 {
+                return Err(ordo_exec::PoolError::Saturated.into());
+            }
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// The schedule was claimed for the day before the pass was turned away, so
+/// asking it again would answer "not due" until tomorrow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_pass_a_busy_database_turned_away_does_not_wait_for_its_next_period() {
+    let pg = Pg::scoped("ordo_rt_sup_busy_daily");
+    let (_, _, sup) = on_one_connection(
+        &pg.db,
+        vec![Arc::new(Daily::default())],
+        Duration::from_secs(60),
+    )
+    .await;
+    let worker = || sup.health()["test.daily"].clone();
+    let ran = wait_for(Duration::from_secs(20), || worker()["units"] == 1).await;
+    assert!(ran, "the day's pass was lost: {}", worker());
+    assert_eq!(worker()["busy"], 3, "{}", worker());
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// The prune worker says when an entry a newer Ordo wrote holds the log. It
+/// answered `NothingToPrune` and dropped the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_held_by_a_newer_entry_shows_on_the_prune_worker() {
+    const DB: &str = "ordo_sup_prune_newer";
+    let pool = deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    ordo_exec::prune::ensure_tables(&pool)
+        .await
+        .expect("tables");
+    ordo_exec::cadence::ensure_tables(&pool)
+        .await
+        .expect("tables");
+    pool.rows("DELETE FROM \"$commandlog\"").await.unwrap();
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    use ordo_commandlog as log;
+    for n in 0..2 {
+        store
+            .try_append(&log::CommandGroup {
+                correlation: log::CorrelationId(format!("cg_{n}")),
+                actor: log::Actor::User("usr_1".into()),
+                commands: vec![log::Command {
+                    id: log::CommandId(format!("cmd_{n}")),
+                    space: log::SpaceId(SPACE.into()),
+                    entity: "orders".into(),
+                    row_id: format!("order_{n}"),
+                    kind: log::CommandKind::Create,
+                    before: None,
+                    after: Some(log::Image::new()),
+                    at: log::Timestamp(5),
+                }],
+                owner_administration: false,
+                restored_unverified: false,
+                restore: None,
+                backfill: None,
+            })
+            .await
+            .expect("append");
+    }
+    pool.rows(&ordo_conformance::newer_entry_sql("$commandlog", SPACE, 1))
+        .await
+        .unwrap();
+    let tx = pool.begin().await.unwrap();
+    tx.schedule("commandlog.prune", 0).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let verifier = log::Ed25519Signer::from_seed("prune-test-key", &[5u8; 32]).verifier();
+    let sup = Supervisor::start(
+        pool.clone(),
+        rt.deployment.current().fixture.keys.clone(),
+        rt.deployment.clone(),
+        rt.metrics.clone(),
+        ordo_crypto::SpaceId(SPACE.into()),
+        pg_cfg(DB),
+        Plan {
+            workers: vec![Arc::new(ordo_host::workers::CommandlogPrune {
+                verifier,
+                policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+                period: Duration::from_secs(1),
+            })],
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while sup.health()["commandlog.prune"]["runs"] == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let health = sup.health();
+    assert_eq!(
+        health["commandlog.prune"]["waits_on_newer_entry"], 1,
+        "{health}"
+    );
+    assert_eq!(health["commandlog.prune"]["failures"], 0, "{health}");
+    sup.shutdown(Duration::from_secs(5)).await;
 }

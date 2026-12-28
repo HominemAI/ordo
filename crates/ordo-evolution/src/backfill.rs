@@ -3663,7 +3663,7 @@ fn answer_text(
             Value::Bool(b) => Ok(b.to_string()),
             _ => Err(wrong("true or false")),
         },
-        _ => match v {
+        T::Text | T::Id | T::Uri | T::Date | T::Datetime | T::Blob => match v {
             Value::String(s) => Ok(s.clone()),
             _ => Err(wrong("a string")),
         },

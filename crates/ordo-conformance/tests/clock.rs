@@ -16,7 +16,7 @@
 //! here is exactly the shape of the bug — the wrong answer, available without
 //! anyone choosing it.
 
-use ordo_conformance::Fixture;
+use ordo_conformance::{Fixture, RunOnPsql};
 use ordo_sema::Clock;
 
 fn window_for(clock: Clock) -> String {

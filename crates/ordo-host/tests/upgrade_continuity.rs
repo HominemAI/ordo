@@ -261,7 +261,7 @@ impl World {
             // No host can sign this in; the direct path, recorded.
             "--direct".into(),
         ];
-        let out = tokio::task::spawn_blocking(move || ordo_cli::operator::run("apply", &args))
+        let out = tokio::task::spawn_blocking(move || ordo_cli::deployment::run("apply", &args))
             .await
             .expect("apply ran");
         assert_eq!(out.code, 0, "ordo apply {}:\n{}", dir.display(), out.report);
@@ -298,7 +298,7 @@ impl World {
     async fn release_check(&self) -> (i32, String) {
         let args = vec!["--db".to_string(), self.db.clone(), "--direct".into()];
         let out =
-            tokio::task::spawn_blocking(move || ordo_cli::operator::run("release-check", &args))
+            tokio::task::spawn_blocking(move || ordo_cli::deployment::run("release-check", &args))
                 .await
                 .expect("release-check ran");
         (out.code, out.report)
@@ -325,7 +325,7 @@ impl World {
     async fn verify(&self, args: &[&str]) -> (i32, String) {
         let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         args.push("--direct".into());
-        let out = tokio::task::spawn_blocking(move || ordo_cli::operator::run("verify", &args))
+        let out = tokio::task::spawn_blocking(move || ordo_cli::deployment::run("verify", &args))
             .await
             .expect("verify ran");
         (out.code, out.report)
@@ -456,7 +456,11 @@ impl Host {
         params: Value,
     ) -> (u16, Value) {
         static KEY: AtomicU64 = AtomicU64::new(1);
-        let key = format!("upg-{}", KEY.fetch_add(1, Ordering::SeqCst));
+        let mut key = format!("upg-{}", KEY.fetch_add(1, Ordering::SeqCst));
+        // As the clients send it: a share link's answer holds a secret.
+        if name == "std.space.shareLink" {
+            key.clear();
+        }
         self.op_keyed(space, token, method, name, params, &key)
     }
 
@@ -476,7 +480,7 @@ impl Host {
             ("Origin", PAGE),
             ("Accept", "application/json"),
         ];
-        if method != "GET" {
+        if method != "GET" && !key.is_empty() {
             headers.push(("Idempotency-Key", key));
         }
         let (path, body) = if method == "POST" {

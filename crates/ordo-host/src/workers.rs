@@ -13,14 +13,18 @@ use ordo_exec::spacedb;
 use ordo_exec::triggers;
 use ordo_exec::usage;
 
+use crate::auth::store_failure::auth_fault;
 use crate::metrics::Metrics;
 use crate::quotas::PgQuotas;
+use crate::settings_declared;
 use crate::worker::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
+use ordo_fault::{FaultClass, StoreFault};
 
-/// How many runs one `triggers.runner` pass claims. A bound rather than
-/// "everything due": a claim is a transaction, and one that claimed a
-/// backlog would hold rows for the length of the whole batch.
-const RUN_BATCH: i64 = 16;
+/// A task of a worker's that did not come back.
+fn stopped(what: &str, e: tokio::task::JoinError) -> StoreFault {
+    StoreFault::caused_by(FaultClass::Broken, format!("{what}: {e}"), e)
+}
+
 /// How much log one drain pass reads. `Progress::more` carries the rest, so
 /// this is a chunk size and not a ceiling.
 const DRAIN_LIMIT: usize = 256;
@@ -31,12 +35,11 @@ const DRAIN_LIMIT: usize = 256;
 ///
 /// **No leadership, and the module doc is why.** Two replicas draining the
 /// same listener both read forward from the same cursor and both accumulate
-/// the same events into `$triggerbatches`. `drain_listener` already argued
-/// that for the crash case — *"a crash mid-drain replays the window and
-/// re-accumulates — at-least-once, exactly as promised, and harmless
-/// because row ids are a set"* — and two replicas are the same situation as
-/// one replica crashing. Adding leadership here would buy nothing and would
-/// make a leader's death a delivery stall.
+/// the same events. The second finds the listener's drained position moved
+/// and adds nothing (`ordo_exec::triggers::drain_listener_to`), which is
+/// also what covers a replica that crashed before it moved the cursor.
+/// Adding leadership here would buy nothing and would make a leader's death
+/// a delivery stall.
 pub struct TriggersDrain {
     /// The listeners and tenants in force now, read on every pass so a
     /// version switch changes them with no restart. A wiring with no
@@ -88,6 +91,11 @@ impl Worker for TriggersDrain {
                          the routine's new trigger has passed it"
                     );
                 }
+                ctx.newer_entry_waits(
+                    self.name(),
+                    pass.waiting.len() as u64,
+                    &pass.waiting.join("; "),
+                );
                 return Ok(Progress {
                     units: pass.units,
                     more: pass.more,
@@ -98,8 +106,9 @@ impl Worker for TriggersDrain {
             if self.live.paused(&ctx.space.0) {
                 return Ok(Progress::idle());
             }
+            let mut waiting = Vec::new();
             for l in wiring.listeners.iter() {
-                let read = triggers::drain_listener(
+                let drained = triggers::drain_listener(
                     &ctx.pool,
                     &self.store,
                     &LogSpace(ctx.space.0.clone()),
@@ -107,10 +116,21 @@ impl Worker for TriggersDrain {
                     DRAIN_LIMIT,
                     now,
                 )
-                .await?;
+                .await;
+                let read = match drained {
+                    Ok(read) => read,
+                    // This listener waits at an entry a newer Ordo wrote.
+                    // The others go on.
+                    Err(e @ ordo_exec::PoolError::NewerForm(_)) => {
+                        waiting.push(format!("listener `{}`: {e}", l.key()));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 units += read as u64;
                 more |= read == DRAIN_LIMIT;
             }
+            ctx.newer_entry_waits(self.name(), waiting.len() as u64, &waiting.join("; "));
             Ok(Progress { units, more })
         })
     }
@@ -157,97 +177,6 @@ impl Worker for TriggersBatch {
                 triggers::fire_due_holding(&tx, &wiring.listeners, ctx.now(), &held).await?;
             tx.commit().await?;
             Ok(Progress::did(fired.len() as u64))
-        })
-    }
-}
-
-// ── triggers.runner ──────────────────────────────────────────────────────
-
-/// Claim → handle → dispose.
-///
-/// Enabled **only when a `RunHandler` is registered**. A runner that
-/// started, claimed runs and dead-lettered every one of them would look
-/// like a working trigger system destroying work.
-///
-/// Disposition is all already built: success is `finish_run`; failure is
-/// `fail_run`, which retries with `backoff_secs` until `MAX_ATTEMPTS` and
-/// then dead-letters. Dead letters are an operator alert, which loses
-/// nothing — and R3 gives that alert a surface.
-pub struct TriggersRunner {
-    /// The handler in force now. None while the active version declares no
-    /// routine, and then the runner claims nothing.
-    pub live: Arc<crate::routines::LiveRoutines>,
-}
-
-impl Worker for TriggersRunner {
-    fn name(&self) -> &'static str {
-        "triggers.runner"
-    }
-    fn cadence(&self) -> Cadence {
-        Cadence::Tick(Duration::from_millis(250))
-    }
-    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
-        Box::pin(async move {
-            let Some(handler) = self.live.current().handler.clone() else {
-                return Ok(Progress::idle());
-            };
-            let now = ctx.now();
-            let tx = ctx.pool.begin().await?;
-            let runs = triggers::claim_runs(&tx, now, RUN_BATCH).await?;
-            tx.commit().await?;
-            if runs.is_empty() {
-                return Ok(Progress::idle());
-            }
-            let claimed = runs.len();
-            let mut done = 0;
-            for run in &runs {
-                // The handler runs OUTSIDE the claim's transaction. A body
-                // that took a minute would otherwise hold the claim's rows
-                // for a minute, and the claim already marked the run as
-                // taken — `claimed = true` is what stops a second replica
-                // picking it up.
-                let outcome = handler.handle(run, ctx).await;
-                let tx = ctx.pool.begin().await?;
-                match outcome {
-                    Ok(()) => {
-                        triggers::finish_run(&tx, run).await?;
-                        done += 1;
-                    }
-                    Err(why) => {
-                        // A failing body is the run's failure, not this
-                        // worker's: it is retried on the backoff and
-                        // dead-lettered after MAX_ATTEMPTS. The reason is
-                        // logged so the deployment owner sees it before the
-                        // dead letter does, with its store's class when the
-                        // store is what failed.
-                        let class = why
-                            .store_class()
-                            .map(|c| format!(", store {c}"))
-                            .unwrap_or_default();
-                        eprintln!(
-                            "worker triggers.runner: run {} in {} failed (attempt {}{class}): {why}",
-                            run.run_key, run.space.0, run.attempts
-                        );
-                        let why = why.to_string();
-                        let what = triggers::fail_run(&tx, run, &why, ctx.now()).await?;
-                        if matches!(what, triggers::Failed::DeadLettered) {
-                            ctx.metrics.incr(
-                                crate::worker::TRIGGER_DEADLETTERS,
-                                &[("listener", &run.listener)],
-                            );
-                        }
-                    }
-                }
-                tx.commit().await?;
-                // 17n M1a: an attempt executed a body either way, so the
-                // count happens after disposition regardless of which arm
-                // ran, not only on success.
-                ctx.metrics.usage_worker_run(&run.space.0);
-            }
-            Ok(Progress {
-                units: done,
-                more: claimed as i64 == RUN_BATCH,
-            })
         })
     }
 }
@@ -371,7 +300,7 @@ impl Worker for CommandlogCheckpoint {
             {
                 Ok(ordo_exec::undo::Checkpointed::AlreadyAt(_)) => Ok(Progress::idle()),
                 Ok(_) => Ok(Progress::did(1)),
-                Err(e) => Err(WorkerError(e.to_string())),
+                Err(e) => Err(WorkerError::of(e)),
             }
         })
     }
@@ -612,20 +541,30 @@ impl Worker for CommandlogPrune {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let space = LogSpace(ctx.space.0.clone());
-            match ordo_exec::prune::prune(
-                &ctx.pool,
-                &space,
-                &self.verifier,
-                &self.policy,
-                ctx.now(),
-            )
-            .await
+            let pruned =
+                ordo_exec::prune::prune(&ctx.pool, &space, &self.verifier, &self.policy, ctx.now())
+                    .await;
+            if let Ok(
+                ordo_exec::prune::Pruned::Removed { floor, .. }
+                | ordo_exec::prune::Pruned::NothingToPrune { floor, .. },
+            ) = &pruned
             {
+                let held = matches!(
+                    floor.holder,
+                    ordo_exec::prune::FloorHolder::NewerForm { .. }
+                );
+                ctx.newer_entry_waits(
+                    self.name(),
+                    held.into(),
+                    &format!("nothing past it is pruned: {}", floor.holder),
+                );
+            }
+            match pruned {
                 Ok(ordo_exec::prune::Pruned::Removed { entries, .. }) => Ok(Progress::did(entries)),
                 // Not a refusal: a space with no qualifying checkpoint is a
                 // space whose anchor has not come round yet.
                 Ok(ordo_exec::prune::Pruned::NothingToPrune { .. }) => Ok(Progress::idle()),
-                Err(e) => Err(WorkerError(e.to_string())),
+                Err(e) => Err(WorkerError::of(e)),
             }
         })
     }
@@ -778,7 +717,7 @@ impl Worker for UsageRollup {
                 .pools()
                 .targets()
                 .await
-                .map_err(|e| WorkerError(format!("usage.rollup: the target list: {e}")))?;
+                .map_err(|e| ordo_exec::store_fault_in("the target list", e))?;
 
             // Every space with chain entries anywhere, paired with the pool
             // that reaches it. **An unreachable target no longer aborts the
@@ -927,25 +866,13 @@ pub struct KeysReseal {
 }
 
 impl KeysReseal {
-    pub const DEFAULT_CHUNK: usize = 256;
-    pub const DEFAULT_PAUSE: Duration = Duration::from_millis(250);
-
-    /// Read the two knobs, falling back to the defaults. A value that does
-    /// not parse is the default.
+    /// `ORDO_RESEAL_CHUNK` and `ORDO_RESEAL_PAUSE_MS`, checked at boot.
     pub fn from_env(
         stream: Option<Arc<ordo_secevent::Recorder>>,
         stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
     ) -> KeysReseal {
-        let chunk = std::env::var("ORDO_RESEAL_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(Self::DEFAULT_CHUNK);
-        let pause = std::env::var("ORDO_RESEAL_PAUSE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(Self::DEFAULT_PAUSE);
+        let chunk = settings_declared::RESEAL_CHUNK.checked() as usize;
+        let pause = settings_declared::RESEAL_PAUSE.checked_duration();
         KeysReseal {
             chunk,
             pause,
@@ -1042,7 +969,7 @@ impl Worker for KeysReseal {
                 chunk: self.chunk,
                 stores: self.stores.as_deref(),
             };
-            match engine.step(ctx.now()).await? {
+            match engine.step(ctx.now()).await.map_err(WorkerError::of)? {
                 reseal::Step::Idle | reseal::Step::Blocked { .. } => Ok(Progress::idle()),
                 reseal::Step::Moved { done, .. } => Ok(Progress::did(done)),
                 reseal::Step::Reopened { .. } => Ok(Progress::idle()),
@@ -1127,18 +1054,11 @@ impl BlobGc {
     /// so a sweep that comes round hourly collects within an hour of an
     /// object becoming collectable, and a pass over a quiet tenant is a few
     /// indexed reads.
-    pub const DEFAULT_SECS: u64 = 3600;
+    pub const DEFAULT_SECS: u64 = settings_declared::BLOB_GC.default();
 
-    /// `ORDO_BLOB_GC_SECS`. Zero or unparseable falls back to the default
-    /// rather than disabling the sweep, the posture `ORDO_RESEAL_CHUNK` and
-    /// `ORDO_ACCESS_REFRESH_SECS` take.
+    /// `ORDO_BLOB_GC_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_BLOB_GC_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        settings_declared::BLOB_GC.checked_duration()
     }
 
     /// One space's entry for this pass. Nothing when the pass deleted
@@ -1203,7 +1123,7 @@ impl Worker for BlobGc {
                 .pools()
                 .targets()
                 .await
-                .map_err(|e| WorkerError(format!("blob.gc: the target list: {e}")))?;
+                .map_err(|e| ordo_exec::store_fault_in("the target list", e))?;
             let loaded = ctx.deployment.current();
             let schema = &loaded.fixture.schema;
             // Tombstones are stamped in milliseconds; the supervisor's clock
@@ -1216,6 +1136,8 @@ impl Worker for BlobGc {
             let mut units = 0u64;
             let mut swept = 0usize;
             let mut notes: Vec<String> = Vec::new();
+            // Why each database that was not swept was not.
+            let mut unswept: Vec<FaultClass> = Vec::new();
             let mut miss = |cause: &str, note: String| {
                 ctx.metrics
                     .incr(crate::metrics::BLOB_GC_UNCOLLECTED, &[("cause", cause)]);
@@ -1225,6 +1147,7 @@ impl Worker for BlobGc {
                 let pool = match &t.pool {
                     Ok(p) => p,
                     Err(e) => {
+                        unswept.push(FaultClass::Broken);
                         miss(
                             "target",
                             format!("{}: not reached, so not swept: {e}", t.label),
@@ -1233,16 +1156,19 @@ impl Worker for BlobGc {
                     }
                 };
                 if let Err(e) = ordo_exec::prune::ensure_tables(pool).await {
+                    unswept.push(e.class());
                     miss("database", format!("{}: the floor's tables: {e}", t.label));
                     continue;
                 }
                 if let Err(e) = ordo_exec::cadence::ensure_tables(pool).await {
+                    unswept.push(e.class());
                     miss("database", format!("{}: the floor's tables: {e}", t.label));
                     continue;
                 }
                 let spaces = match ordo_exec::blobgc::spaces_with_objects(pool).await {
                     Ok(s) => s,
                     Err(e) => {
+                        unswept.push(e.class());
                         miss("database", format!("{}: the reference set: {e}", t.label));
                         continue;
                     }
@@ -1296,10 +1222,13 @@ impl Worker for BlobGc {
                 eprintln!("worker blob.gc: {n}");
             }
             if swept == 0 && !targets.is_empty() {
-                return Err(WorkerError(format!(
-                    "no database could be swept: {}",
-                    notes.join("; ")
-                )));
+                let class = if unswept.iter().all(|c| c.is_busy()) {
+                    FaultClass::Busy
+                } else {
+                    FaultClass::Broken
+                };
+                let why = format!("no database could be swept: {}", notes.join("; "));
+                return Err(StoreFault::of_class(class, why).into());
             }
             Ok(if units == 0 {
                 Progress::idle()
@@ -1349,13 +1278,8 @@ pub struct ProvisioningReconciler {
 impl ProvisioningReconciler {
     /// The plan's default, and the environment override.
     pub fn from_env() -> ProvisioningReconciler {
-        let secs = std::env::var("ORDO_BOOTSTRAP_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(15 * 60);
         ProvisioningReconciler {
-            timeout: Duration::from_secs(secs),
+            timeout: settings_declared::BOOTSTRAP_TIMEOUT.checked_duration(),
         }
     }
 }
@@ -1383,9 +1307,8 @@ impl Worker for ProvisioningReconciler {
             // The sweep itself lives on `tenants`, beside the table it is
             // about and testable without a supervisor. This worker is the
             // cadence and the leadership, nothing more.
-            let timed_out = crate::tenants::time_out_stale(&ctx.pool, self.timeout.as_secs(), now)
-                .await
-                .map_err(|e| WorkerError(e.to_string()))?;
+            let timed_out =
+                crate::tenants::time_out_stale(&ctx.pool, self.timeout.as_secs(), now).await?;
             Ok(if timed_out == 0 {
                 Progress::idle()
             } else {
@@ -1448,15 +1371,11 @@ impl AccessRefresh {
     /// Thirty seconds: long enough that the read is noise beside a
     /// deployment's ordinary traffic, short enough that "remove them and
     /// wait" is an answer an operator can give during an incident.
-    pub const DEFAULT_SECS: u64 = 30;
+    pub const DEFAULT_SECS: u64 = settings_declared::ACCESS_REFRESH.default();
 
+    /// `ORDO_ACCESS_REFRESH_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_ACCESS_REFRESH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        settings_declared::ACCESS_REFRESH.checked_duration()
     }
 }
 
@@ -1479,10 +1398,10 @@ impl Worker for AccessRefresh {
                 &self.credentials,
             )
             .await
-            .map_err(|e| WorkerError(format!("the door could not be rebuilt: {e}")))?;
+            .map_err(|e| e.into_fault().within("the door could not be rebuilt"))?;
             if let Some(bus) = &self.bus {
                 bus.refresh().await.map_err(|e| {
-                    WorkerError(format!("live updates could not be refreshed: {e}"))
+                    ordo_exec::store_fault_in("live updates could not be refreshed", e)
                 })?;
             }
             Ok(Progress {
@@ -1515,12 +1434,11 @@ impl Worker for TenantOriginsRefresh {
     }
     fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let n = self.origins.load().await.map_err(|e| {
-                WorkerError(format!(
-                    "the tenants' origins could not be read (store {}): {e}",
-                    e.class()
-                ))
-            })?;
+            let n = self
+                .origins
+                .load()
+                .await
+                .map_err(|e| e.within("the tenants' origins could not be read"))?;
             Ok(Progress {
                 units: n as u64,
                 more: false,
@@ -1553,18 +1471,12 @@ impl Worker for SecondStepLevelsRefresh {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let n = self
-                .levels
-                .load(&ctx.pool)
-                .await
-                .map_err(|e| WorkerError(e.to_string()))?;
+            let n = self.levels.load(&ctx.pool).await?;
             // The same row holds the connections a tenant accepts a two-step
             // claim from (`plan-auth-federated.md` §8.2), re-read on the
             // same tick for the same reason.
             if let Some(acceptance) = crate::presence::upstream() {
-                crate::admission::load_presence_from(&ctx.pool, &acceptance)
-                    .await
-                    .map_err(|e| WorkerError(e.to_string()))?;
+                crate::admission::load_presence_from(&ctx.pool, &acceptance).await?;
             }
             Ok(Progress {
                 units: n as u64,
@@ -1649,15 +1561,14 @@ impl Worker for CeremonySweep {
             let email = self.email.clone();
             let now = ordo_identity::Timestamp(crate::runtime::now_secs());
             let swept = tokio::task::spawn_blocking(move || {
-                let mut n = store.sweep(now).map_err(|e| e.to_string())?;
+                let mut n = store.sweep(now).map_err(|e| e.0)?;
                 if let Some(email) = email {
-                    n += email.sweep(now.0).map_err(|e| e.0.to_string())?;
+                    n += email.sweep(now.0).map_err(|e| e.0)?;
                 }
-                Ok::<u64, String>(n)
+                Ok::<u64, StoreFault>(n)
             })
             .await
-            .map_err(|e| WorkerError(format!("the sweep task failed: {e}")))?
-            .map_err(WorkerError)?;
+            .map_err(|e| stopped("the sweep task failed", e))??;
             Ok(Progress {
                 units: swept,
                 more: false,
@@ -1706,19 +1617,18 @@ impl Worker for RecoverySweep {
                         return Ok(0u64);
                     };
                     let mut dir = auth.lock_directory();
-                    let gone = recovery.sweep(&mut dir).map_err(|e| e.to_string())?;
+                    let gone = recovery.sweep(&mut dir)?;
                     for (authenticator, _, _) in &gone {
                         if let Some(raw) = authenticator.0.strip_prefix("passkey:").and_then(|id| {
                             ordo_identity::passkey::credential_id_from_b64url(id).ok()
                         }) {
-                            passkey.remove_credential(&raw).map_err(|e| e.to_string())?;
+                            passkey.remove_credential(&raw).map_err(auth_fault)?;
                         }
                     }
-                    Ok::<u64, String>(gone.len() as u64)
+                    Ok::<u64, StoreFault>(gone.len() as u64)
                 })
                 .await
-                .map_err(|e| WorkerError(format!("the sweep task failed: {e}")))?
-                .map_err(WorkerError)?;
+                .map_err(|e| stopped("the sweep task failed", e))??;
             Ok(Progress {
                 units: swept,
                 more: false,
@@ -1760,17 +1670,11 @@ pub struct SessionsRefresh {
 impl SessionsRefresh {
     /// The default period. Short, because the alternative is a session that
     /// a person ended and another replica still serves.
-    pub const DEFAULT_SECS: u64 = 15;
+    pub const DEFAULT_SECS: u64 = settings_declared::SESSION_REFRESH.default();
 
-    /// `ORDO_SESSION_REFRESH_SECS`. Zero or unparseable falls back to the
-    /// default rather than disabling the refresh.
+    /// `ORDO_SESSION_REFRESH_SECS`, checked at boot.
     pub fn period_from_env() -> Duration {
-        let secs = std::env::var("ORDO_SESSION_REFRESH_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(Self::DEFAULT_SECS);
-        Duration::from_secs(secs)
+        settings_declared::SESSION_REFRESH.checked_duration()
     }
 }
 
@@ -1786,24 +1690,19 @@ impl Worker for SessionsRefresh {
             self.store
                 .refresh()
                 .await
-                .map_err(|e| WorkerError(format!("the deny list could not be re-read: {e}")))?;
+                .map_err(|e| e.0.within("the deny list could not be re-read"))?;
             if let Some(renewals) = self.renewals.clone() {
                 let now = crate::runtime::now_secs();
                 tokio::task::spawn_blocking(move || renewals.sweep(now))
                     .await
-                    .map_err(|e| WorkerError(format!("the renewal sweep stopped: {e}")))?
-                    .map_err(|e| WorkerError(format!("idle renewals could not be dropped: {e}")))?;
+                    .map_err(|e| stopped("the renewal sweep stopped", e))?
+                    .map_err(|e| e.within("idle renewals could not be dropped"))?;
             }
             if let Some(policies) = &self.policies {
                 policies
                     .sweep(crate::runtime::now_secs())
                     .await
-                    .map_err(|e| {
-                        WorkerError(format!(
-                            "ended sessions could not be dropped (store {}): {e}",
-                            e.class()
-                        ))
-                    })?;
+                    .map_err(|e| e.within("ended sessions could not be dropped"))?;
             }
             Ok(Progress {
                 units: 1,

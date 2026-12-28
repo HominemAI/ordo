@@ -50,12 +50,9 @@ pub(super) async fn start_supervisor(
     // `ORDO_WORKERS` is the role switch `implementation.md`'s "one binary,
     // role by config" names: a worker pod runs the same image with a subset
     // and no traffic routed to it.
-    let allow = std::env::var("ORDO_WORKERS").ok().map(|s| {
-        s.split(',')
-            .map(|w| w.trim().to_string())
-            .filter(|w| !w.is_empty())
-            .collect::<Vec<_>>()
-    });
+    let allow = std::env::var("ORDO_WORKERS")
+        .ok()
+        .map(|s| crate::trigger_runs::allowed(&s));
 
     // §3.4's per-worker tick overrides. Read here beside `ORDO_WORKERS` and
     // `ORDO_WORKER_PRUNE`, and refused rather than defaulted when
@@ -68,6 +65,17 @@ pub(super) async fn start_supervisor(
                 detail,
             }
         })?;
+
+    if ticks.contains_key(crate::trigger_runs::RENEW) {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_WORKER_<NAME>_TICK_MS",
+            detail: format!(
+                "`{}` takes no tick: it renews every third of {}. Unset its tick and set that",
+                crate::trigger_runs::RENEW,
+                crate::trigger_runs::LEASE_ENV
+            ),
+        });
+    }
 
     crate::supervisor::Supervisor::start(
         rt.pool.clone(),
@@ -82,7 +90,11 @@ pub(super) async fn start_supervisor(
             disabled,
             external,
             listeners: listeners.iter().map(|l| l.key()).collect(),
-            timing: crate::supervisor::Timing::default(),
+            timing: crate::supervisor::Timing {
+                quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
+                busy_raise_after: crate::settings_declared::WORKER_BUSY_RAISE.read_duration()?,
+                ..Default::default()
+            },
             ticks,
         },
     )
@@ -453,22 +465,34 @@ async fn trigger_workers(
         }));
     }
 
-    match &rt.triggers.handler {
-        Some(_) => {
-            crate::routines::ensure_tables(&rt.pool)
-                .await
-                .map_err(|e| BootRefusal::Database(e.to_string()))?;
-            workers.push(Arc::new(TriggersRunner {
-                live: rt.routines.clone(),
-            }))
-        }
-        None if follows => workers.push(Arc::new(TriggersRunner {
-            live: rt.routines.clone(),
-        })),
-        None => disabled.push((
+    // The `ORDO_TRIGGERS_*` settings and `ORDO_PG_QUEUE_POOL_SIZE`, refused
+    // whether or not a routine is declared.
+    let env = |k: &str| std::env::var(k).ok();
+    let invalid = |(var, detail)| BootRefusal::Invalid { var, detail };
+    let ceiling = crate::functions::FnSettings::from_vars(&env)
+        .map_err(invalid)?
+        .wall_ceiling_secs;
+    let claims = crate::trigger_runs::ClaimSettings::from_vars(&env, ceiling).map_err(invalid)?;
+    if rt.triggers.handler.is_some() {
+        crate::routines::ensure_tables(&rt.pool)
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+    }
+    if rt.triggers.handler.is_some() || follows {
+        // The tables are made. Held to its size, and closed when idle.
+        let queue = ordo_exec::Pool::connect_without_ddl(claims.queue_pool(&rt.pg))
+            .await
+            .map_err(|e| BootRefusal::Database(e.to_string()))?;
+        workers.extend(crate::trigger_runs::workers(
+            rt.routines.clone(),
+            claims,
+            queue,
+        ));
+    } else {
+        disabled.push((
             "triggers.runner".into(),
             "the program declares no routine (checklist 12a)".into(),
-        )),
+        ));
     }
 
     if clock.is_empty() && !follows {
@@ -685,7 +709,8 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
         Some(stores) => workers.push(Arc::new(BlobGc {
             spaces: rt.spaces.clone(),
             stores: stores.clone(),
-            policy: rt.checkpoint_policy,
+            // The undo horizon setting is pruning's alone.
+            policy: ordo_exec::cadence::LogPolicy::DEFAULT,
             period: BlobGc::period_from_env(),
             stream: Some(rt.access.recorder.clone()),
         })),

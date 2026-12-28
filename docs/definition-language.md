@@ -4304,7 +4304,7 @@ narrowing applied silently *and* that any hash change killed the grant, and
 narrowing changes the hash.
 
 **Tier 2: heavy intelligence lives outside the platform.** LLM categorizers,
-vision analysis, model retraining are **external service-principals** calling
+vision analysis, model retraining are **external services** calling
 the generated API: capability tokens, registered queries in, registered writes
 out, egress declared on the consent page. Short code the deployment owns runs
 in the platform as backend functions (next section). Long-running services

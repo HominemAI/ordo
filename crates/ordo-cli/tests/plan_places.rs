@@ -15,8 +15,8 @@ use ordo_conformance::Pg;
 use ordo_exec::registry::{self, Artifact};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::schema_apply::{Choices, Program};
+use support::deployment;
 use support::door::{door, runtime, serve, token, DEP_OWNER};
-use support::operator;
 
 fn src(total: &str) -> String {
     format!(
@@ -116,7 +116,7 @@ fn evolve_refuses_an_unstated_change_of_places_and_runs_a_stated_one() {
         .expect("reset");
     let v1 = program(db, "v1", &src("money(0)"));
     let v2 = program(db, "v2", &src("money(2)"));
-    let first = operator::run(
+    let first = deployment::run(
         "apply",
         &[v1, "--db".into(), db.into(), "--as".into(), "test".into()],
     );
@@ -126,7 +126,7 @@ fn evolve_refuses_an_unstated_change_of_places_and_runs_a_stated_one() {
          VALUES ('s1', 'inv_1', 1, 'a', 30)",
     )
     .expect("a row");
-    let staged = operator::run(
+    let staged = deployment::run(
         "apply",
         &[
             v2,
@@ -154,7 +154,7 @@ fn evolve_refuses_an_unstated_change_of_places_and_runs_a_stated_one() {
             .map(|a| a.to_string())
             .collect();
         args.extend(door(addr, &token(DEP_OWNER)));
-        operator::run("evolve", &args)
+        deployment::run("evolve", &args)
     };
 
     let out = evolve(&[]);

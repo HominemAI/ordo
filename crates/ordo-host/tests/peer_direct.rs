@@ -103,7 +103,7 @@ async fn ordo(
     cmd: &'static str,
     args: Vec<String>,
     db: &str,
-) -> ordo_cli::operator::Outcome {
+) -> ordo_cli::deployment::Outcome {
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("after 1970")
@@ -113,7 +113,7 @@ async fn ordo(
     let mut args = args;
     args.extend(["--db", db, "--direct", "--as", "test"].map(String::from));
     tokio::task::spawn_blocking(move || {
-        std::thread::spawn(move || ordo_cli::operator::run(cmd, &args))
+        std::thread::spawn(move || ordo_cli::deployment::run(cmd, &args))
             .join()
             .expect("the command ran")
     })
@@ -234,7 +234,7 @@ async fn a_first_direct_apply_passes_once_the_admin_registers_the_printed_key() 
     let out = tokio::task::spawn_blocking(move || {
         std::thread::spawn(move || {
             let args = ["key", "--db", &db, "--direct"].map(String::from);
-            ordo_cli::operator::run("peers", &args)
+            ordo_cli::deployment::run("peers", &args)
         })
         .join()
         .expect("the command ran")
@@ -343,7 +343,12 @@ async fn a_direct_rollback_to_a_version_with_a_peer_block_needs_no_granter() {
     let out = ordo(
         &ids,
         "rollback",
-        vec!["--version".into(), "1.0.0".into()],
+        vec![
+            "--version".into(),
+            "1.0.0".into(),
+            "--confirm-deployment".into(),
+            "viewer".into(),
+        ],
         &pg.db,
     )
     .await;

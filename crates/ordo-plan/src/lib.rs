@@ -553,11 +553,12 @@ pub fn doc_at(doc: &str, keys: &[String]) -> String {
 /// `prefs.size > 3` passes over `"size": "big"` without a cast error.
 /// Numbers are read as `numeric`, which is exact: no float is ever made.
 pub fn doc_read(d: &str, ty: ScalarTy) -> String {
-    let (json_ty, cast) = match ty {
-        ScalarTy::Text => ("string", ""),
-        ScalarTy::Int | ScalarTy::Decimal(_) => ("number", "::numeric"),
-        ScalarTy::Bool => ("boolean", "::boolean"),
-        _ => return d.to_string(),
+    let (json_ty, cast) = match ty.json_kind() {
+        Some(JsonKind::String) => ("string", ""),
+        Some(JsonKind::Number) => ("number", "::numeric"),
+        Some(JsonKind::Boolean) => ("boolean", "::boolean"),
+        // The path was given no type to read as: the raw `jsonb` value.
+        None => return d.to_string(),
     };
     format!("(CASE WHEN jsonb_typeof({d}) = '{json_ty}' THEN ({d} #>> '{{}}'){cast} END)")
 }
@@ -575,13 +576,15 @@ pub fn doc_missing(d: &str) -> String {
 /// side as a substring. A number or a bool on the right asks the array
 /// question only. Anything else, and a missing value, is false.
 pub fn doc_contains(d: &str, r: &str, rty: ScalarTy) -> String {
-    let (cast, string_arm) = match rty {
-        ScalarTy::Text => (
+    let (cast, string_arm) = match rty.json_kind() {
+        Some(JsonKind::String) => (
             "::text",
             format!(" WHEN 'string' THEN strpos({d} #>> '{{}}', {r}) > 0"),
         ),
-        ScalarTy::Bool => ("::boolean", String::new()),
-        _ => ("::numeric", String::new()),
+        Some(JsonKind::Boolean) => ("::boolean", String::new()),
+        // `None` does not arrive: the binder refuses a right side JSON has
+        // no type for (`doc_side_ty` in ordo-sema), by the same method.
+        Some(JsonKind::Number) | None => ("::numeric", String::new()),
     };
     format!(
         "COALESCE(CASE jsonb_typeof({d}) WHEN 'array' THEN {d} @> jsonb_build_array(({r}){cast})\
@@ -624,7 +627,7 @@ impl OutFieldOne {
         }
     }
 }
-use ordo_syntax::decl::ScalarTy;
+use ordo_syntax::decl::{JsonKind, ScalarTy};
 use ordo_syntax::{BinOp, CmpOp, TextOp};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1384,20 +1387,6 @@ pub fn external_source(r: &ExternalRead, alias: &str) -> String {
     )
 }
 
-/// The Postgres type a door-served value is cast to: the column type the
-/// granter stores it as.
-fn served_type(ty: ScalarTy) -> String {
-    match ty {
-        ScalarTy::Int | ScalarTy::Money(_) | ScalarTy::Duration(_) => "bigint".into(),
-        ScalarTy::Bool => "boolean".into(),
-        ScalarTy::Date => "date".into(),
-        ScalarTy::Datetime => "timestamptz".into(),
-        ScalarTy::Decimal(p) => format!("numeric(1000, {p})"),
-        ScalarTy::Json => "jsonb".into(),
-        ScalarTy::Text | ScalarTy::Id | ScalarTy::Uri | ScalarTy::Blob => "text".into(),
-    }
-}
-
 /// The rows a granter answered, as a sub-select of typed literals with the
 /// table's column names: `(SELECT CAST('a' AS text) AS "id", … UNION ALL
 /// …)`. No rows is the same columns with `WHERE false`. Every value is a
@@ -1414,7 +1403,7 @@ fn served_rows(r: &ExternalRead, rows: &[Vec<Option<String>>]) -> String {
     let mut at: Vec<usize> = vec![0];
     for (i, c) in r.columns.iter().enumerate() {
         if c.column != r.key_column && !names.iter().any(|(n, _)| n == &c.column) {
-            names.push((c.column.clone(), served_type(c.ty)));
+            names.push((c.column.clone(), c.ty.sql_type()));
             at.push(i + 1);
         }
     }
@@ -1938,7 +1927,20 @@ impl Planner {
                 return false;
             }
         }
-        matches!(e.ty(), ScalarTy::Text | ScalarTy::Id) && !self.sealed.contains(e)
+        let text = match e.ty() {
+            ScalarTy::Text | ScalarTy::Id => true,
+            ScalarTy::Int
+            | ScalarTy::Money(_)
+            | ScalarTy::Decimal(_)
+            | ScalarTy::Bool
+            | ScalarTy::Date
+            | ScalarTy::Datetime
+            | ScalarTy::Duration(_)
+            | ScalarTy::Blob
+            | ScalarTy::Uri
+            | ScalarTy::Json => false,
+        };
+        text && !self.sealed.contains(e)
     }
 
     fn select(&mut self, qy: &Query, depth: usize) -> Result<String, PlanError> {
@@ -2457,7 +2459,20 @@ impl Planner {
                 // is what decides which operator this actually is.
                 let sym = match (op, ty) {
                     (BinOp::Add, ScalarTy::Text) => "||",
-                    (BinOp::Add, _) => "+",
+                    (
+                        BinOp::Add,
+                        ScalarTy::Int
+                        | ScalarTy::Money(_)
+                        | ScalarTy::Decimal(_)
+                        | ScalarTy::Bool
+                        | ScalarTy::Date
+                        | ScalarTy::Datetime
+                        | ScalarTy::Duration(_)
+                        | ScalarTy::Id
+                        | ScalarTy::Blob
+                        | ScalarTy::Uri
+                        | ScalarTy::Json,
+                    ) => "+",
                     (BinOp::Sub, _) => "-",
                     (BinOp::Mul, _) => "*",
                     (BinOp::Div, _) => unreachable!("handled above"),
@@ -2664,10 +2679,19 @@ impl Planner {
                 let mut cast = a.clone();
                 cast[0] = format!("({})::numeric", a[0]);
                 let call = format!("{name}({})", cast.join(", "));
-                if matches!(ty, ScalarTy::Decimal(_)) {
-                    at_scale(&call)
-                } else {
-                    format!("({call})::bigint")
+                match ty {
+                    ScalarTy::Decimal(_) => at_scale(&call),
+                    ScalarTy::Int
+                    | ScalarTy::Money(_)
+                    | ScalarTy::Text
+                    | ScalarTy::Bool
+                    | ScalarTy::Date
+                    | ScalarTy::Datetime
+                    | ScalarTy::Duration(_)
+                    | ScalarTy::Id
+                    | ScalarTy::Blob
+                    | ScalarTy::Uri
+                    | ScalarTy::Json => format!("({call})::bigint"),
                 }
             }
             // Buckets, per DL ~617 — sortable scalars, never month numbers.

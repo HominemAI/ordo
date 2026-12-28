@@ -267,19 +267,33 @@ impl PeerOps {
             .door
             .get()
             .ok_or_else(|| ExecError::internal("the door for other deployments is not wired"))?;
-        let (version, grants) = door
+        let (version, mut grants) = door
             .grants_for(grantee)
             .await
             .map_err(crate::op_store_unavailable)?;
-        let open: BTreeSet<&str> = grants
-            .iter()
-            .flat_map(|g| g.ops.iter().map(String::as_str))
-            .collect();
         // Each granted op's shape, from the serving version's document.
         let doc: Value = crate::schema_apply::deployed_artifact(&self.pool)
             .await
             .and_then(|a| serde_json::from_str(&a.artifact).ok())
             .unwrap_or(Value::Null);
+        // A read-only API key is shown its reads alone, which are all the
+        // door admits. An op the document does not say reads is left out.
+        if door.is_read_only_key(grantee) {
+            let reads: BTreeSet<&str> = doc["ops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|o| o["kind"] == "read")
+                .filter_map(|o| o["op"].as_str())
+                .collect();
+            for g in &mut grants {
+                g.ops.retain(|o| reads.contains(o.as_str()));
+            }
+        }
+        let open: BTreeSet<&str> = grants
+            .iter()
+            .flat_map(|g| g.ops.iter().map(String::as_str))
+            .collect();
         let mut ops: Vec<Value> = doc["ops"]
             .as_array()
             .into_iter()

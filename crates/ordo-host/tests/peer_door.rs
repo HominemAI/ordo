@@ -701,6 +701,12 @@ async fn a_call_for_a_person_is_refused_in_an_erased_space() {
             .any(|r| r.2 == Some(RecordedDecision::NoProfileForSpace)),
         "{record:?}"
     );
+
+    // The deletion itself goes through there for the owner alone, at this
+    // deployment's own door, and never for another deployment.
+    let path = format!("/op/std.space.delete?confirm={DEFAULT_SPACE}");
+    let got = call_as(&granter.state, Some(&t), "DELETE", &path, None).await;
+    assert_eq!(got.0, StatusCode::FORBIDDEN, "{}", got.1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -803,6 +809,163 @@ async fn a_grantee_calls_as_itself_only_under_a_grant_marked_as_itself() {
         why.contains("write `grant note_viewer as itself { … }`"),
         "{why}"
     );
+}
+
+/// A caller at this door needs a registered key and a grant tied to its
+/// name, and no Ordo deployment behind it. `nightly-report` is a program
+/// that runs none: its key comes from no master key, and it signs its own
+/// client assertion. Its registration by route is
+/// `ordo-identity-service/tests/federation_exchange.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_is_no_ordo_deployment_calls_a_granted_op_as_itself_and_no_other() {
+    const PROGRAM: &str = "nightly-report";
+    let ids = Ids::start("outside_program").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 71).await;
+    let key = SigningKey::from_bytes(&[77; 32]);
+    ids.svc
+        .register_deployment(
+            HOST,
+            &Registration {
+                handle: PROGRAM.into(),
+                client_origins: vec![],
+                return_urls: vec![],
+                sign_up: SignUp::Invite,
+                grantee_key: Some(peer_token::public_text(&key.verifying_key())),
+            },
+        )
+        .await
+        .expect("registered");
+    // The granter's owner ties `grant billing as itself` to the program.
+    let granter = Granter::start_with(
+        "outside_program",
+        &ids,
+        &ada,
+        Provisioning::AutoOnboard,
+        &[("ORDO_GRANTEE_BILLING_CLIENT", PROGRAM)],
+    )
+    .await;
+
+    let signed = peer_token::client_assertion(
+        PROGRAM,
+        &format!("{}/oidc/token", ids.issuer),
+        &key,
+        NOW,
+        NOW + 60,
+        "nightly-1",
+    );
+    let (s, v) = ids
+        .token(&[
+            ("grant_type", GRANT_CLIENT_CREDENTIALS),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &signed),
+            ("audience", "notes"),
+        ])
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let t = v["access_token"].as_str().unwrap().to_string();
+
+    // The op its grant names.
+    let got = granter.call(&t, "std.journal.list").await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    // One it does not.
+    let why = refused(&granter.call(&t, "addEntry").await);
+    assert!(
+        why.contains("grantee `nightly-report`, op `addEntry`"),
+        "{why}"
+    );
+    // A tenant's space: it names no calling space, so none let it in.
+    assert!(matches!(
+        granter.door.check(&t, "elsewhere", "std.journal.list"),
+        ordo_api::AccessDecision::Deny
+    ));
+}
+
+/// A name that begins `key-` is an API key's. A deployment registered under
+/// one is refused by name, whatever the setting ties it to. And no grantee
+/// deployment is a person: `/download` is closed to its token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_named_as_a_key_is_refused_by_name_and_no_deployment_downloads() {
+    const PROGRAM: &str = "key-report";
+    let ids = Ids::start("key_handle").await;
+    let (_cookie, ada) = ids.sign_up("viewer", "Ada", 72).await;
+    let key = SigningKey::from_bytes(&[78; 32]);
+    ids.svc
+        .register_deployment(
+            HOST,
+            &Registration {
+                handle: PROGRAM.into(),
+                client_origins: vec![],
+                return_urls: vec![],
+                sign_up: SignUp::Invite,
+                grantee_key: Some(peer_token::public_text(&key.verifying_key())),
+            },
+        )
+        .await
+        .expect("registered");
+    let granter = Granter::start_with(
+        "key_handle",
+        &ids,
+        &ada,
+        Provisioning::AutoOnboard,
+        &[("ORDO_GRANTEE_BILLING_CLIENT", PROGRAM)],
+    )
+    .await;
+    let signed = peer_token::client_assertion(
+        PROGRAM,
+        &format!("{}/oidc/token", ids.issuer),
+        &key,
+        NOW,
+        NOW + 60,
+        "key-report-1",
+    );
+    let (s, v) = ids
+        .token(&[
+            ("grant_type", GRANT_CLIENT_CREDENTIALS),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &signed),
+            ("audience", "notes"),
+        ])
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let t = v["access_token"].as_str().unwrap().to_string();
+    let why = refused(&granter.call(&t, "std.journal.list").await);
+    assert!(
+        why.contains("grantee `key-report`") && why.contains("under another handle"),
+        "{why}"
+    );
+
+    struct NoMarkedOps;
+    impl ordo_api::download::DownloadSource for NoMarkedOps {
+        fn ops(&self) -> Vec<ordo_api::download::DownloadOp> {
+            Vec::new()
+        }
+        fn record(&self, _: &str, _: &str, _: Option<&str>, _: &[String]) {}
+    }
+    let app = ordo_api::download::router(
+        granter.state.clone(),
+        None,
+        ordo_api::download::DownloadState::new(
+            Arc::new(NoMarkedOps),
+            ordo_api::download::DownloadLimits::DEFAULT,
+        ),
+    );
+    let t = ids.as_itself("viewer", "notes").await;
+    let resp = app
+        .oneshot(
+            Request::get("/download")
+                .header("x-ordo-space", DEFAULT_SPACE)
+                .header("authorization", format!("Bearer {t}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let why = String::from_utf8_lossy(&body);
+    assert!(why.contains("another deployment"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -142,12 +142,14 @@ pub mod recorder;
 pub mod store;
 
 #[cfg(test)]
+mod future_tests;
+#[cfg(test)]
 mod tests;
 
 pub use alert::{correlations_for, CounterSeries, DenyVolumeMonitor, DenyVolumeRule, Firing};
 pub use chain::{
-    decode_entry, encode_entry, hash_entry, verify_stream, verify_stream_from, ChainedEntry,
-    DecodeError,
+    decode_entry, encode_entry, hash_entry, read_entry, verify_stored_stream_from, verify_stream,
+    verify_stream_from, ChainedEntry, DecodeError, OpaqueEntry, StoredEntry,
 };
 pub use collapse::{
     max_open_secs_from, window_secs_from, CollapseKey, Collapser, DEFAULT_CAP,
@@ -156,7 +158,7 @@ pub use collapse::{
 };
 pub use event::{
     sanitize_host, sanitize_op, sanitize_space, EventKind, RecordedDecision, Scope, StreamEntry,
-    Subject, SubjectKind, TokenFacts, DEPLOYMENT_KEY,
+    Subject, SubjectKind, TokenFacts, DEPLOYMENT_KEY, KIND_UNREAD,
 };
 pub use recorder::{
     relationship, route, BlockedEgress, Observation, Recorder, Relationship, Stamp,
@@ -164,6 +166,6 @@ pub use recorder::{
 pub use store::{
     check_prune, checkpoint, checkpoint_at, prune_to_checkpoint, security_signer_from_env,
     verifiable_from, InMemorySecurityStore, Retention, SecurityStore, StreamCheckpoint,
-    StreamError, DEPLOYMENT_RETENTION_DAYS_ENV, SECURITY_KEY_ENV, SECURITY_KEY_ID_ENV,
-    SECURITY_PUBKEY_ENV,
+    StreamError, DEPLOYMENT_RETENTION_DAYS, DEPLOYMENT_RETENTION_DAYS_ENV, SECURITY_KEY_ENV,
+    SECURITY_KEY_ID_ENV, SECURITY_PUBKEY_ENV,
 };

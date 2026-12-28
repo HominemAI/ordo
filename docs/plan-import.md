@@ -10,7 +10,7 @@ in this plan's first slice · **[deferred]** named, scheduled, not built.
 
 Status: **v1 built**, in the shape below.
 `crates/ordo-exec/src/import.rs`, `crates/ordo-exec/tests/import.rs`, and
-the batch on `ordo_conformance::WriteLog`. Every claim about the code was
+the batch on `ordo_write::WriteLog`. Every claim about the code was
 checked against the code, and §9 records the two defects the build found.
 
 **The blob leg is built (2026-09-26)**, which is §10. A space holding an
@@ -40,7 +40,7 @@ can get their data out and cannot get it in.
 ## 1 · The constraint that shapes everything
 
 **A write is not an `INSERT`.** `Fixture::run_write_body`
-(`crates/ordo-conformance/src/write.rs`) proves preconditions, takes row
+(`crates/ordo-write/src/write.rs`) proves preconditions, takes row
 locks, evaluates guards against the would-be row, seals sealed fields
 under the space's epoch key, derives `HMAC(k_field, plaintext)` into each
 blind-index column, mints the row id and `rev`, images the result, and
@@ -97,6 +97,7 @@ built it.
 | `artifact.json`, `schema.sql` | **checked**, not applied. The destination's deployed artifact must already match (§6, `artifact_mismatch`). Applying DDL is `ordo apply` and `ordo evolve`'s job and another agent's file. |
 | `data/<entity>.jsonl` | the rows, read in file order |
 | `commandlog.jsonl` | **not replayed**, and §3 says why |
+| `places.jsonl` | **checked** against the destination's declared places (`places_mismatch`). A bundle without it imports as before |
 | `blobs/…` | the bytes, bound to their rows through the deployment's blob door after every row exists (§10) |
 
 ---
@@ -293,6 +294,7 @@ that looks migrated and is not, which is discovered at cutover.
 | `format_unknown` | `manifest.format` is not `ordo.space-export.v1` |
 | `bundle_incomplete` | a member the manifest names is missing, or its `sha256` does not match |
 | `artifact_mismatch` | the destination's deployed artifact version or domain differs from the bundle's. Rows shaped by one schema loaded against another is the silent wrongness `plan-export.md` §1 is written against |
+| `places_mismatch` | `places.jsonl` holds a money field's amounts at other places than the destination declares |
 | `unknown_field` | the JSONL carries a column the destination schema does not declare |
 | `missing_field` | the destination declares a required field the bundle does not carry |
 | `sealed_ciphertext_unsupported` | `manifest.sealed == "ciphertext"`. The envelopes are sealed under the **source** space's epoch key; the write protocol seals under the destination's. Re-keying one to the other is a custody act nobody has ruled, and guessing it would either fail to open later or land plaintext the caller never authorised |
@@ -348,7 +350,7 @@ batch aborts.
 1. `crates/ordo-exec/src/import.rs`: `BundleSource` (the read-side mirror
    of `BundleSink`), manifest parsing, the checks in §6, `$importmap`,
    the tree pass, the ref rewrite, the batch driver, `ImportReport`.
-2. A **batch mode** on `WriteLog` (`crates/ordo-conformance/src/write.rs`,
+2. A **batch mode** on `WriteLog` (`crates/ordo-write/src/write.rs`,
    about forty lines): while a batch is open, `run_write_body` takes the
    group correlation from the batch instead of minting one, and **extends**
    the pending group instead of replacing it. The shared correlation is

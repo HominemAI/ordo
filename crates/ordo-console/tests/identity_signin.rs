@@ -802,7 +802,8 @@ async fn the_doors_presence_required_comes_back_as_the_same_step_up() {
         "{}",
         a.body
     );
-    assert_eq!(h.bearers(), vec![stale]);
+    // The history is asked whether a program is applied, then the read.
+    assert_eq!(h.bearers(), vec![stale.clone(), stale]);
     let fresh = h.person(Some(5));
     let a = h
         .get(&format!("people?tenant={TENANT}"), Some(&fresh))

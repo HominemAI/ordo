@@ -324,7 +324,7 @@ fn ordo_verify(args: &[&str]) -> (i32, String) {
     args.push("--direct".into());
     // The command builds a runtime of its own, so it cannot run on this
     // test's runtime; a thread of its own is a process's main thread enough.
-    let out = std::thread::spawn(move || ordo_cli::operator::run("verify", &args))
+    let out = std::thread::spawn(move || ordo_cli::deployment::run("verify", &args))
         .join()
         .expect("verify does not panic");
     (out.code, out.report)

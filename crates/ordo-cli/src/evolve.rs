@@ -34,7 +34,7 @@
 //! None opens a database connection (owner, 2026-11-05: the CLI goes
 //! through the door).
 
-use crate::operator::{door_only, Flags, Outcome};
+use crate::deployment::{door_only, Flags, Outcome};
 
 pub(crate) const USAGE: &str = "\
 ordo evolve [<dir>] --from <version> --to <version> [--places <entity>.<field>=rescale|keep[,...]]
@@ -126,7 +126,7 @@ pub(crate) async fn run(flags: Flags) -> Outcome {
         "--revert",
         "--close-soak",
     ];
-    allowed.extend(crate::operator::DOOR_FLAGS);
+    allowed.extend(crate::deployment::DOOR_FLAGS);
     if let Err(e) = flags.only(&allowed) {
         return Outcome::usage(format!("{e}\n{USAGE}\n"));
     }
@@ -357,6 +357,18 @@ fn precheck_lines(p: &serde_json::Value) -> String {
             n["database"].as_str().unwrap_or("?"),
             n["why"].as_str().unwrap_or("?")
         ));
+    }
+    let freezes = p["freeze"].as_array().cloned().unwrap_or_default();
+    for f in &freezes {
+        out.push_str(&format!(
+            "freeze     database `{}`: {}: {}\n",
+            f["database"].as_str().unwrap_or("?"),
+            f["change"].as_str().unwrap_or("?"),
+            crate::wire::freeze_text(f)
+        ));
+    }
+    if !freezes.is_empty() {
+        out.push_str(&format!("           {}\n", crate::wire::FREEZE_NOTE));
     }
     for n in p["notRun"].as_array().into_iter().flatten() {
         out.push_str(&format!("not run    {}\n", n.as_str().unwrap_or("?")));

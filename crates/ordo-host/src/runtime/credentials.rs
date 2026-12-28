@@ -1,6 +1,7 @@
 //! Tenant credentials, legacy and bucket routing, and the platform ops a
 //! deployment registers.
 
+use crate::settings_needed as needed;
 use std::sync::Arc;
 
 use super::config::{required, BlobRouting, BootRefusal, RuntimeConfig};
@@ -62,7 +63,7 @@ pub fn credentials_from_env() -> Result<Option<Arc<ordo_exec::creds::Dir>>, Boot
     match spec {
         "dir" => {
             let dir = required(
-                "ORDO_TENANT_CREDENTIALS_DIR",
+                needed::TENANT_CREDENTIALS_DIR,
                 "the `dir` provider reads one mounted directory; there is no default \
                  mount point to fall back to",
             )?;
@@ -279,6 +280,10 @@ pub(super) fn platform_specs(
     platform_ops::specs()
         .into_iter()
         .filter(|s| match s.name.as_str() {
+            // A declared family is served wherever platform ops are: its
+            // state is in the control database or the process every assembly
+            // has, and one a setting switches off answers with that setting.
+            name if platform_ops::families::declared(name).is_some() => true,
             platform_ops::CALLERS_OF => true,
             // A person's own tenants (owner, 2026-09-29): wired by nothing
             // beyond the engine, so it is served wherever platform ops are.
@@ -316,62 +321,9 @@ pub(super) fn platform_specs(
             name if crate::member_ops::OPS.contains(&name) => true,
             // 27aq: leaving a tenant, wired beside the membership commands.
             name if crate::release_ops::OPS.contains(&name) => true,
-            // E4 and E5: admission policy, first-comer included.
-            crate::admission::SET_ADMISSION | crate::admission::ADMISSION => true,
-            // A tenant's own CORS origins. Always registered: off, they
-            // answer with the setting that switches them on.
-            name if crate::tenant_origins::OPS.contains(&name) => true,
-            // A tenant's list of calling spaces let in, in the control
-            // database every assembly has.
-            name if crate::space_grantees::OPS.contains(&name) => true,
-            // E6: the password give and the reset.
-            name if crate::credential_ops::OPS.contains(&name) => true,
-            // G2: sharing between tenants.
-            name if crate::share_ops::OPS.contains(&name) => true,
-            // L1 to L3: open share links.
-            name if crate::share_links::OPS.contains(&name) => true,
-            // 24e: tenant invitations.
-            name if crate::invite_ops::OPS.contains(&name) => true,
-            // P2: the self-serve provisioning setting.
-            name if crate::self_serve::OPS.contains(&name) => true,
-            // Observed op cost, read from the metrics registry every
-            // assembly has.
-            name if crate::observed_cost::OPS.contains(&name) => true,
             // G14: console keys. Always registered: with no sign-in they
             // answer with the setting that switches it on.
             name if crate::console_keys::OPS.contains(&name) => true,
-            // Backend functions: the app secrets, in the control database
-            // every assembly has.
-            name if crate::secrets::OPS.contains(&name) => true,
-            // Backend functions: the runs and their logs, in the control
-            // database every assembly has.
-            name if crate::fn_runs::OPS.contains(&name) => true,
-            // G4: the list of tenants, read from the registry every
-            // assembly has.
-            name if crate::fleet::OPS.contains(&name) => true,
-            // G8: the deployment's security record, in the control
-            // database every assembly has.
-            name if crate::security_record::OPS.contains(&name) => true,
-            // G7: the deployment's settings, read from this process and
-            // the control database every assembly has.
-            name if crate::settings::OPS.contains(&name) => true,
-            // G9: the quotas, in the control database every assembly has.
-            name if crate::quotas::OPS.contains(&name) => true,
-            // §7A: the guest sign-in setting.
-            name if crate::auth::guest::OPS.contains(&name) => true,
-            // How long sessions last, in three layers.
-            name if crate::session_policy::OPS.contains(&name) => true,
-            // The password slowdown, in three layers.
-            name if crate::guess_limits::OPS.contains(&name) => true,
-            // The touches tenants may choose, in the control database every
-            // assembly has.
-            name if crate::tenant_touches::OPS.contains(&name) => true,
-            // Whether a person must have a verified email address.
-            name if crate::contact_email::OPS.contains(&name) => true,
-            // Recovery R5: the deployment owner's recovery and succession
-            // ops. Registered wherever platform ops are, and refused with
-            // a sentence where recovery is not configured, as E6's are.
-            name if crate::identity_ops::OPS.contains(&name) => true,
             // 27ar: pausing a tenant, wired unconditionally beside reap.
             name if crate::pause::OPS.contains(&name) => true,
             // L1: a tenant's own sign-in providers. Always registered: off,

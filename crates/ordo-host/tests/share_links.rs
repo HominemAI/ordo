@@ -16,7 +16,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, BoundParams, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::member_ops::MemberOps;
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps};
@@ -445,6 +445,43 @@ async fn a_link_is_minted_once_logged_and_stored_only_as_a_hash() {
         NOW + 7 * DAY,
         "no `$expires` takes the deployment's default, seven days"
     );
+}
+
+/// The replay cache keeps a write's whole answer, and this one holds the
+/// link's secret, so the header is refused and nothing is made. A regression
+/// looks like a second copy of a shown-once secret at rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_link_takes_no_idempotency_key() {
+    let _serial = SERIAL.lock().await;
+    let h = harness("ordo_lnk_unkeyed", on()).await;
+    let state = h.state_over(h.engine.clone());
+    let body = json!({ "ops": "boardList", "rows": ROWS });
+
+    let keyed = Request::builder()
+        .method("POST")
+        .uri(format!("/op/{SHARE_LINK}"))
+        .header("x-ordo-space", DEFAULT_SPACE)
+        .header("content-type", "application/json")
+        .header("idempotency-key", "once")
+        .header("authorization", format!("Bearer {}", person(ANA)))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = router(state.clone()).oneshot(keyed).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let said = String::from_utf8_lossy(&bytes);
+    assert!(said.contains("Idempotency-Key"), "{said}");
+    assert_eq!(
+        h.count(r#"SELECT count(*) FROM "$sharelink""#).await,
+        0,
+        "nothing was made"
+    );
+
+    let (st, made) = door_post(&state, SHARE_LINK, ANA, body).await;
+    assert_eq!(st, StatusCode::OK, "{made}");
+    assert_eq!(h.count(r#"SELECT count(*) FROM "$sharelink""#).await, 1);
 }
 
 /// What a link may list. Every refusal leaves nothing: no seat, no acl row,

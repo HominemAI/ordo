@@ -24,7 +24,7 @@ use ordo_api::{
     router, ApiState, CostClass, MapRegistry, MemoryBus, MemoryReplayCache, OpSpec, PageKey,
     RefineTier,
 };
-use ordo_conformance::{Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_host::{build_specs, FixtureExecutor, MemberAccess, DEFAULT_SPACE};
 use serde_json::{json, Value};
 use tower::util::ServiceExt;

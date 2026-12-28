@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_commandlog::{SpaceId as CSpace, Timestamp};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::secevent::PgSecurityStore;
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::pause::PausePolicy;
@@ -415,4 +415,32 @@ async fn a_row_is_the_recorded_act_and_never_more_than_the_record() {
     assert!(!text.contains(&bearer[..24]), "a token leaked: {text}");
     assert!(!text.contains("deployment-security-test"), "{text}");
     let _ = &h.pool;
+}
+
+/// An entry a newer Ordo wrote is a row that says so. It neither fails the
+/// page nor goes missing from it, whatever the filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_a_newer_ordo_wrote_is_listed_as_unread() {
+    let h = harness("ordo_dsec_newer").await;
+    seed(&h).await;
+    h.pool
+        .rows(&ordo_conformance::newer_entry_sql(
+            "$secevents",
+            "$deployment",
+            6,
+        ))
+        .await
+        .unwrap();
+    for query in ["", "?kind=deploy"] {
+        let (status, body) = events(&h, HOME, DEPLOYMENT_OWNER, query).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let first = &rows(&body)[0];
+        assert_eq!(first["index"], 6, "{body}");
+        assert_eq!(first["kind"], "unread", "{body}");
+        assert!(
+            first["detail"].as_str().unwrap().contains("newer Ordo"),
+            "{first}"
+        );
+        assert!(rows(&body).len() > 1, "{body}");
+    }
 }

@@ -14,7 +14,7 @@
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::credential_ops::ManagedStore;
 use ordo_host::principal_directory::PgDirectoryStore;

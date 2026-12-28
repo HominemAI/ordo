@@ -830,6 +830,7 @@ impl ExitOps {
             now,
             confirm,
             self.stores.as_deref(),
+            self.announce_erased(space),
         )
         .await
         .map_err(erase_refusal)?;
@@ -850,6 +851,8 @@ impl ExitOps {
             "space_erased",
             &format!("del_{space}_{now}"),
         );
+        // Again, now that the rows are gone too: each door is rebuilt without
+        // the space's members.
         self.announce_erased(space).await;
         let database = self.drop_erased_database(space, &registered, now).await;
         // D-S5: objects left in a bucket the tenant owns are recorded
@@ -908,7 +911,8 @@ impl ExitOps {
     /// Tell every replica, as a pause is told (PR 59 finding). Each
     /// forgets the keys it holds of this space and rebuilds its door for
     /// it, so none goes on serving the space or running its routines
-    /// until its next access refresh. A failed announcement refuses
+    /// until its next access refresh. Said as soon as the keys are gone, so
+    /// it holds for a deletion that then stops halfway too. A failed announcement refuses
     /// nothing: the erasure is done, and the other replicas follow at
     /// their refresh.
     async fn announce_erased(&self, space: &str) {
@@ -1177,7 +1181,8 @@ fn erase_refusal(e: EraseRefusal) -> ExecError {
         // about it, and an operator must be able to tell a custody fault
         // from an unknown panic.
         EraseRefusal::Custody(_) => ExecError::new(ErrorCode::SealedOpenFailed, message),
-        EraseRefusal::Store(e) => ExecError::of_fault(e.class(), ErrorCode::Internal, message),
+        // Told as every write is: one to send again says so.
+        EraseRefusal::Store(e) => ordo_exec::pool_refusal(&e),
         _ => ExecError::internal(message),
     }
 }

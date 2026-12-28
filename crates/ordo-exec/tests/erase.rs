@@ -235,6 +235,7 @@ async fn erasure_makes_a_surviving_envelope_unopenable() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("erasure");
@@ -301,6 +302,9 @@ async fn a_custody_refusal_leaves_every_row_where_it_was() {
 
     struct Refusing;
     impl KeyProvider for Refusing {
+        fn name(&self) -> &'static str {
+            "Refusing"
+        }
         fn release(
             &self,
             _s: &SpaceId,
@@ -402,6 +406,7 @@ async fn a_custody_refusal_leaves_every_row_where_it_was() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect_err("custody refused, so the deletion must not proceed");
@@ -469,6 +474,7 @@ async fn a_non_evictable_consumer_behind_the_head_refuses_and_a_mirror_does_not(
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect_err("an archive behind the head pins the deletion");
@@ -506,6 +512,7 @@ async fn a_non_evictable_consumer_behind_the_head_refuses_and_a_mirror_does_not(
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("a caught-up archive does not pin");
@@ -566,6 +573,7 @@ async fn the_undo_horizon_is_a_number_on_the_report_and_not_a_refusal() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("the horizon does not refuse — the owner's guarantee is theirs to spend");
@@ -590,6 +598,7 @@ async fn the_confirmation_is_the_spaces_own_id() {
             NOW,
             wrong,
             None,
+            async {},
         )
         .await
         .expect_err("`{wrong}` is not a confirmation");
@@ -652,6 +661,7 @@ async fn platform_rows_are_swept_by_discovery_and_the_security_stream_survives()
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("erasure");
@@ -724,6 +734,7 @@ async fn referenced_and_referencing_rows_go_in_one_statement() {
         // ordering, and re-proving it here would be a second opinion about
         // a sequence this function is the authority on.
         None,
+        async {},
     )
     .await
     .expect("one statement, no ordering problem");
@@ -762,6 +773,7 @@ async fn the_system_space_has_no_exit() {
         NOW,
         "$catalogue",
         None,
+        async {},
     )
     .await
     .expect_err("a system space has no exit");
@@ -785,6 +797,7 @@ async fn the_system_space_has_no_exit() {
         NOW,
         ordo_exec::erase::SYSTEM_SPACE,
         None,
+        async {},
     )
     .await
     .expect_err("the deployment's own system space has no exit either");
@@ -804,6 +817,7 @@ async fn the_system_space_has_no_exit() {
         NOW,
         "not-the-id",
         None,
+        async {},
     )
     .await
     .expect_err("a wrong confirmation is still a refusal");
@@ -811,4 +825,30 @@ async fn the_system_space_has_no_exit() {
         matches!(wrong, EraseRefusal::NotConfirmed { .. }),
         "the gate must not swallow ordinary spaces: {wrong}"
     );
+}
+
+/// Cursors and the horizon are chain indexes, so they are compared with the
+/// head's index. Against the number of stored groups, a consumer that had
+/// not received the last of them read as caught up once a prune had run.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_prune_a_consumer_behind_the_head_still_pins_a_deletion() {
+    let (pg, pool, schema, keys, _store) = env("ordo_exp_erase_pruned").await;
+    seed(&pg, keys.as_ref(), SPACE);
+    let space = SpaceId(SPACE.into());
+    let sid = ordo_commandlog::SpaceId(SPACE.into());
+    for i in 0..5 {
+        log_a_group(&pool, SPACE, i).await;
+    }
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 3")
+        .await
+        .unwrap();
+    ordo_exec::prune::register_consumer(&pool, &sid, "coldstore", ConsumerKind::Archive, 4, NOW)
+        .await
+        .expect("register");
+    let d = disclose(&pool, &space, &schema, &LogPolicy::DEFAULT, NOW)
+        .await
+        .expect("disclose");
+    assert_eq!((d.log_groups, d.head), (2, 5));
+    assert_eq!(d.inside_undo_horizon, 2);
+    assert_eq!(d.pinned.len(), 1, "one group was never received");
 }

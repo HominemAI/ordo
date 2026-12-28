@@ -104,11 +104,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ordo_conformance::WriteLog;
 use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::undo::{self, Continuity, Db};
 use ordo_exec::witness::Witness;
 use ordo_exec::Pool;
+use ordo_write::WriteLog;
 
 use crate::deploy::{Deployment, Loaded, SpaceView};
 
@@ -661,13 +661,21 @@ impl Spaces {
         // is where this wants a short-lived cache, and it should be added
         // there rather than here, because the staleness window is the
         // provider's to state.
-        if live
+        match live
             .exec
             .keys
             .current_epoch(&ordo_crypto::SpaceId(space.to_string()))
-            .is_err()
         {
-            return Err(self.note(SpaceRefusal::NoCustody(space.to_string())));
+            Ok(_) => {}
+            // The store could not say. That is no fact about this space.
+            Err(e) if e.is_busy() => {
+                return Err(SpaceRefusal::Unroutable {
+                    space: space.to_string(),
+                    reason: e.to_string(),
+                    class: e.class(),
+                })
+            }
+            Err(_) => return Err(self.note(SpaceRefusal::NoCustody(space.to_string()))),
         }
         let pool = match self.pool_of(space).await {
             Ok(p) => p,

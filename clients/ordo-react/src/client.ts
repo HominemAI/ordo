@@ -65,6 +65,7 @@ import type { JsonValue } from '@hominemai/ordo-sdk/core/json.js';
 import {
   DOWNLOAD_NAME,
   downloadName,
+  mintsIdempotencyKey,
   opResponseOf,
   renewedBy,
   type OpResponse,
@@ -493,7 +494,10 @@ export class DescriptorClient {
 
     // Honored on POST/DELETE only, and the door ignores it on reads — but
     // sending one on a read would still be a lie about what this call is.
-    if (write) headers['Idempotency-Key'] = options.idempotencyKey ?? this.#newKey();
+    if (write) {
+      const key = options.idempotencyKey ?? (mintsIdempotencyKey(op.op) ? this.#newKey() : undefined);
+      if (key !== undefined) headers['Idempotency-Key'] = key;
+    }
 
     let url = `${this.#baseUrl}/op/${encodeURIComponent(op.op)}`;
     let body: string | undefined;
@@ -525,7 +529,11 @@ export class DescriptorClient {
       options.onRetry,
     );
     if (!response.ok) throw await refusalOf(response, op.op, op.refusals);
-    return opResponseOf<R>(response, await readBody(response), op.op, op.version);
+    // A connection can drop after the answer's headers: that is no answer too.
+    const answered = await readBody(response).catch((e: unknown) => {
+      throw this.feedBroken(e) ?? e;
+    });
+    return opResponseOf<R>(response, answered, op.op, op.version);
   }
 }
 

@@ -21,8 +21,8 @@
 
 mod support;
 use ordo_conformance::Pg;
+use support::deployment;
 use support::door::{runtime, serve, token, DEP_OWNER, HOME};
-use support::operator;
 
 const V1: &str = r#"
 domain tasks @ 0.1.0
@@ -58,7 +58,7 @@ fn at(addr: std::net::SocketAddr, rest: &[&str]) -> Vec<String> {
 }
 
 fn ok(cmd: &str, args: Vec<String>) -> String {
-    let out = operator::run(cmd, &args);
+    let out = deployment::run(cmd, &args);
     assert_eq!(out.code, 0, "{cmd} {args:?}: {}", out.report);
     out.report
 }
@@ -126,7 +126,7 @@ fn the_person_applies_to_dev_and_promotes_to_staging() {
     );
 
     // `ordo apply` goes to dev: staging refuses it, naming dev's address.
-    let refused = operator::run("apply", &at(staging, &[&path, "--no-wait"]));
+    let refused = deployment::run("apply", &at(staging, &[&path, "--no-wait"]));
     assert_ne!(refused.code, 0, "{}", refused.report);
     assert!(
         refused.report.contains("first step of the chain, `dev`"),
@@ -147,7 +147,7 @@ fn the_person_applies_to_dev_and_promotes_to_staging() {
     ok("apply", at(dev, &[&path, "--no-wait"]));
 
     // No token for dev and no handle to ask the sign-in for one.
-    let refused = operator::run(
+    let refused = deployment::run(
         "promote",
         &at(staging, &["0.1.0", "--reason", "ready for staging"]),
     );
@@ -183,7 +183,7 @@ fn the_person_applies_to_dev_and_promotes_to_staging() {
     );
 
     // Promoting into dev, the first step, is refused naming apply.
-    let refused = operator::run(
+    let refused = deployment::run(
         "promote",
         &at(
             dev,

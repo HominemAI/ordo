@@ -815,6 +815,9 @@ pub struct UndoHorizonLoss {
     /// above is readable as a proportion rather than as an absolute nobody
     /// can size.
     pub examined: i64,
+    /// Groups in the same range that a newer Ordo wrote and this one cannot
+    /// read, so whether they name the field is not known.
+    pub unread: i64,
 }
 
 /// How much of the undo horizon a `D1`/`D2` drop destroys.
@@ -857,16 +860,23 @@ pub async fn undo_horizon_loss(
             .await?;
         let mut groups = 0i64;
         let mut examined = 0i64;
+        let mut unread = 0i64;
         for r in &rows {
             let Some(body) = crate::commandlog::bytea_of(r.first().and_then(|c| c.as_ref())) else {
                 continue;
             };
-            // A body that will not decode is `verify`'s business, not this
-            // command's. Skipping it here keeps a tamper report from
+            // Bytes that are no group are `verify`'s business, not this
+            // command's. Skipping them here keeps a tamper report from
             // arriving as a migration refusal, which would page the wrong
-            // person.
-            let Ok(group) = ordo_commandlog::decode_group(&body) else {
-                continue;
+            // person. A group a newer Ordo wrote is counted, since it may
+            // name the field and this count is what the person decides on.
+            let group = match ordo_commandlog::read_group(&body) {
+                Ok(ordo_commandlog::StoredGroup::Known(group)) => group,
+                Ok(ordo_commandlog::StoredGroup::Opaque(_)) => {
+                    unread += 1;
+                    continue;
+                }
+                Err(_) => continue,
             };
             examined += 1;
             let hit = group.commands.iter().any(|c| {
@@ -880,11 +890,12 @@ pub async fn undo_horizon_loss(
                 groups += 1;
             }
         }
-        if groups > 0 {
+        if groups > 0 || unread > 0 {
             out.push(UndoHorizonLoss {
                 space,
                 groups,
                 examined,
+                unread,
             });
         }
     }

@@ -92,7 +92,7 @@ test('a field sealed on live data: the page reads it, and the table holds no pla
   // v3 serves after `clone`. Run alone (`--no-deps`), v2 and v3 are
   // applied here.
   if (servingVersion() !== '0.3.0') {
-    ensureServing(stack().programV2, '0.2.1');
+    ensureServing(stack().programV2, '0.2.2');
     applyProgram(stack().programV3);
   }
   const ada = await owner('Ada');

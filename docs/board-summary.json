@@ -1,6 +1,6 @@
 {
  "date": "2026-12-27",
- "text": "2026-12-26. Your answers are recorded. Started on them: 2 designs for claiming and running routine runs ([[a-routine-run-claimed-by-a]]), the log format design ([[command-log-compatibility]]), the OpenTelemetry audit ([[opentelemetry-logging-and-observability]]), and real passkeys in Firefox ([[firefox-in-every-browser-test]]). Draft PR 235 is green ([[backend-functions-started-by-a-schedule]]). Still waiting on your go to merge: PR 234 ([[notes-e2e-groups-broken-unseen]]) and PR 233 ([[cdk-catch-up]]).",
+ "text": "2026-12-27. Merged today: PR 241 (parallel runner), PR 242 (e2e tests for the run defects), and from the SOLID audit PR 243, 244, 245 and 246. E2e is running on bleeding at 5bf4bafd. 2 asks for you: merge PR 247 ([[solid-audit-9-findings-3-of]]) and build 2 small usability fixes ([[cli-subcommand-help]]). PR 248 is being brought up to date, then merges.",
  "tiles": [
   [
    "4,060",
@@ -55,36 +55,28 @@
  ],
  "look": [
   {
-   "id": "notes-e2e-groups-broken-unseen",
-   "why": "PR 234 waits on your go"
+   "id": "solid-audit-9-findings-3-of",
+   "why": "1 ask; PR 248 merging"
   },
   {
-   "id": "cdk-catch-up",
-   "why": "PR 233 waits on your go"
+   "id": "cli-subcommand-help",
+   "why": "1 ask"
   },
   {
-   "id": "a-routine-run-claimed-by-a",
-   "why": "2 designs being written"
+   "id": "security-events-deadlock-two-replicas",
+   "why": "found by the new e2e"
   },
   {
-   "id": "command-log-compatibility",
-   "why": "design being written"
+   "id": "healthy-runs-dead-lettered-under-load",
+   "why": "suspected, needs a test"
   },
   {
-   "id": "opentelemetry-logging-and-observability",
-   "why": "audit being written"
+   "id": "slow-run-fills-predicate-locks",
+   "why": "needs a design"
   },
   {
    "id": "backend-functions-started-by-a-schedule",
-   "why": "PR 235 green, parts owed"
-  },
-  {
-   "id": "firefox-in-every-browser-test",
-   "why": "building"
-  },
-  {
-   "id": "workers-a-busy-database-counts-toward",
-   "why": "which log, and whether the cap goes"
+   "why": "PR 235: CDK part owed"
   }
  ]
 }

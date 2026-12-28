@@ -29,7 +29,6 @@ use serde_json::json;
 
 pub const SET_ORIGINS: &str = "std.space.setOrigins";
 pub const ORIGINS: &str = "std.space.origins";
-pub const OPS: [&str; 2] = [SET_ORIGINS, ORIGINS];
 pub const MAX_ENV: &str = "ORDO_CORS_TENANT_ORIGINS_MAX";
 /// The largest value `ORDO_CORS_TENANT_ORIGINS_MAX` takes.
 pub const MAX_CEILING: usize = 1000;

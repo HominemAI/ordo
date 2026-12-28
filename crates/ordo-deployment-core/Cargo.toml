@@ -22,7 +22,7 @@ futures = "0.3"
 getrandom = "0.2"
 ordo-api = { path = "../ordo-api" }
 ordo-commandlog = { path = "../ordo-commandlog" }
-ordo-conformance = { path = "../ordo-conformance" }
+ordo-write = { path = "../ordo-write" }
 ordo-crypto = { path = "../ordo-crypto" }
 ordo-evolution = { path = "../ordo-evolution" }
 ordo-exec = { path = "../ordo-exec" }
@@ -39,6 +39,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+ordo-conformance = { path = "../ordo-conformance" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 
 [lints]

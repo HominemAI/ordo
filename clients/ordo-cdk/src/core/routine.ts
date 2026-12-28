@@ -44,22 +44,83 @@ import { makeParams } from './value.js';
 /** A routine's trigger, as the clause body prints it. */
 export type RoutineTrigger = RoutineTriggerNode;
 
-const PERIOD = /^[0-9]+[smhdw]$/;
+/** The duration units the language has (`DurationUnit`), and which a period takes. */
+const UNITS = new Set(['ms', 's', 'm', 'h', 'd', 'w', 'mo', 'y']);
+const U64_MAX = 18446744073709551615n;
 
-/** `trigger every 5m`: a fixed period, `<n>` followed by `s`, `m`, `h`, `d` or `w`. */
-export function every(period: string): RoutineTrigger {
-  if (!PERIOD.test(period)) {
-    throw new Error(`every: expected \`<n><s|m|h|d|w>\` such as \`5m\`, found \`${period}\``);
+/**
+ * A schedule period or a debounce window, refused as the parser refuses it
+ * (`trigger.rs`, `duration_secs`): `<number><unit>`, never zero, and only
+ * the exact-length units. `ms` is below the clock's resolution; `mo` and
+ * `y` are not a fixed number of seconds. `whole` is the clause as printed,
+ * which the parser's messages quote.
+ */
+function period(lit: string, whole: string, who: string): void {
+  const m = /^([0-9]+)(.*)$/.exec(lit);
+  if (m === null || m[2] === '') {
+    throw new Error(`${who}: \`${whole}\`: \`${lit}\` is not \`<number><unit>\``);
   }
-  return { k: 'clock', schedule: `every ${period}` };
+  const [, digits, unit] = m as unknown as [string, string, string];
+  if (BigInt(digits) > U64_MAX) {
+    throw new Error(`${who}: \`${whole}\`: \`${digits}\` is not a whole number`);
+  }
+  if (BigInt(digits) === 0n) {
+    throw new Error(`${who}: \`${whole}\`: a period of zero is not a schedule`);
+  }
+  if (!UNITS.has(unit)) {
+    throw new Error(`${who}: \`${whole}\`: \`${unit}\` is not a duration unit`);
+  }
+  if (unit === 'ms') {
+    throw new Error(
+      `${who}: \`${whole}\`: \`ms\` is below the clock's resolution — seconds is the floor`,
+    );
+  }
+  if (unit === 'mo' || unit === 'y') {
+    throw new Error(
+      `${who}: \`${whole}\`: \`${unit}\` is not a fixed number of seconds, so it cannot be a ` +
+        'schedule period. Write the days you mean',
+    );
+  }
 }
 
-/** `trigger every day 09:00Z`: once a day at a UTC time, which must carry the `Z`. */
-export function daily(time: string): RoutineTrigger {
-  if (!/^[0-9]{2}:[0-9]{2}Z$/.test(time)) {
-    throw new Error(`daily: expected \`HH:MMZ\` (UTC is written out), found \`${time}\``);
+/** `trigger every 5m`: a fixed period, `<n>` followed by `s`, `m`, `h`, `d` or `w`. */
+export function every(periodText: string): RoutineTrigger {
+  const schedule = `every ${periodText}`;
+  // One word, as the parser splits the clause on whitespace.
+  if (periodText.trim() === '' || /\s/.test(periodText)) {
+    throw new Error(
+      `every: a schedule is \`every day <HH:MM>Z\` or \`every <duration>\`, got \`${schedule}\``,
+    );
   }
-  return { k: 'clock', schedule: `every day ${time}` };
+  period(periodText, schedule, 'every');
+  return { k: 'clock', schedule };
+}
+
+/**
+ * `trigger every day 09:00Z`: once a day at a UTC time. Refused as the
+ * parser refuses it (`trigger.rs`, `daily`): the `Z` is required, and the
+ * time is two-digit `HH:MM` in 24-hour UTC.
+ */
+export function daily(time: string): RoutineTrigger {
+  const schedule = `every day ${time}`;
+  if (!time.endsWith('Z')) {
+    throw new Error(
+      `daily: \`${schedule}\`: a schedule time must carry the \`Z\` suffix ` +
+        '(`every day 08:00Z`). UTC is explicit at the keyboard, never silently implied ' +
+        '(definition-language.md §7)',
+    );
+  }
+  const hhmm = time.slice(0, -1);
+  if (!hhmm.includes(':')) {
+    throw new Error(`daily: \`${schedule}\`: a schedule time is \`HH:MM\` before the \`Z\``);
+  }
+  const m = /^([0-9]{2}):([0-9]{2})$/.exec(hhmm);
+  if (m === null || Number(m[1]) > 23 || Number(m[2]) > 59) {
+    throw new Error(
+      `daily: \`${schedule}\`: a schedule time is two-digit \`HH:MM\` in 24-hour UTC`,
+    );
+  }
+  return { k: 'clock', schedule };
 }
 
 export interface WhenOptions {
@@ -72,16 +133,17 @@ export interface WhenOptions {
 /** `trigger when shop.orders.created debounce 60s coalesce`: a change in the data. */
 export function when(pattern: string, options: WhenOptions = {}): RoutineTrigger {
   const parts: string[] = [];
-  if (options.debounce !== undefined) {
-    if (!PERIOD.test(options.debounce)) {
-      throw new Error(
-        `when: debounce expects \`<n><unit>\` such as \`60s\`, found \`${options.debounce}\``,
-      );
-    }
-    parts.push(`debounce ${options.debounce}`);
-  }
+  if (options.debounce !== undefined) parts.push(`debounce ${options.debounce}`);
   if (options.coalesce) parts.push('coalesce');
-  return { k: 'change', pattern, modifiers: parts.join(' ') };
+  const modifiers = parts.join(' ');
+  if (options.debounce !== undefined) {
+    if (/\s/.test(options.debounce) || options.debounce === '') {
+      throw new Error(`when: \`${modifiers}\`: \`debounce\` takes a duration`);
+    }
+    // The same rule as a clock period (`Modifiers::parse` calls `duration_secs`).
+    period(options.debounce, modifiers, 'when');
+  }
+  return { k: 'change', pattern, modifiers };
 }
 
 export interface RoutineOptions<P extends Record<string, TypeSpec>> {
@@ -90,6 +152,33 @@ export interface RoutineOptions<P extends Record<string, TypeSpec>> {
   readonly trigger: RoutineTrigger;
   /** The `run(…)` parameters, declared exactly as an op's. */
   readonly params?: P;
+  /**
+   * `notify admin "A reminder is due"`: after a run commits, each person
+   * who holds `level` on a row it wrote is told `text` by email. The text
+   * is a literal, so no row's detail is in the message.
+   */
+  readonly notify?: { readonly level: string; readonly text: string };
+}
+
+/**
+ * The `notify` line, refused as `notify_clause` refuses it: the level is
+ * a name, and the text is the message.
+ */
+function notifyNode(n: RoutineOptions<never>['notify']): RoutineNode['notify'] {
+  if (n === undefined) return null;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n.level)) {
+    throw new Error(
+      `notify: expected the acl level whose holders are told, as in ` +
+        `\`notify admin "A reminder is due"\`, found \`${n.level}\``,
+    );
+  }
+  if (typeof n.text !== 'string') {
+    throw new Error(
+      `notify: \`notify ${n.level}\` takes the message as a quoted text, as in ` +
+        `\`notify ${n.level} "A reminder is due"\``,
+    );
+  }
+  return { level: n.level, text: n.text };
 }
 
 /** `<pipeline> each -> <writes>`: a body that reads, then writes per row. */
@@ -141,6 +230,7 @@ export class Routine {
   readonly each: RoutineNode['each'];
   readonly peerAt: RoutineNode['peerAt'];
   readonly statements: RoutineNode['statements'];
+  readonly notify: RoutineNode['notify'];
   unboundedFlag = false;
   unguardedFlag = false;
   reproducibleFlag = false;
@@ -154,8 +244,10 @@ export class Routine {
     statements: RoutineNode['statements'],
     each: RoutineNode['each'] = null,
     peerAt: RoutineNode['peerAt'] = [],
+    notify: RoutineNode['notify'] = null,
   ) {
     this.peerAt = peerAt;
+    this.notify = notify;
     this.name = name;
     this.domain = domain;
     this.trigger = trigger;
@@ -203,6 +295,7 @@ export class Routine {
       each: this.each,
       peerAt: this.peerAt,
       statements: this.statements,
+      notify: this.notify,
     };
   }
 }
@@ -220,6 +313,7 @@ export function routine<P extends Record<string, TypeSpec> = Record<string, neve
   build: (b: Body, p: ParamsOf<P>) => WriteLike | WriteLike[] | Each,
 ): Routine {
   const params = options.params ?? ({} as P);
+  const notify = notifyNode(options.notify);
   const paramNodes = Object.entries(params).map(([n, s]) => paramNode(n, s));
   const p = makeParams(Object.keys(params)) as ParamsOf<P>;
   const built = build(new Body(), p);
@@ -232,11 +326,21 @@ export function routine<P extends Record<string, TypeSpec> = Record<string, neve
       built.statements,
       built.pipeline,
       built.peerAt,
+      notify,
     );
   }
   const statements = (Array.isArray(built) ? built : [built]).map((w) => w.node());
   if (statements.length === 0) {
     throw new Error(`routine ${name}: the body needs at least one statement`);
   }
-  return new Routine(name, options.in ?? null, options.trigger, paramNodes, statements);
+  return new Routine(
+    name,
+    options.in ?? null,
+    options.trigger,
+    paramNodes,
+    statements,
+    null,
+    [],
+    notify,
+  );
 }

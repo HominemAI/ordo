@@ -57,6 +57,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use ordo_env::{Number, Unit};
 use serde_json::{json, Map, Value};
 
 use crate::blob::{BlobRequest, BlobState, BlobVerb};
@@ -126,58 +127,32 @@ impl DownloadLimits {
     pub const MAX_BYTES_CAP: u64 = 4_000_000_000;
 }
 
-impl DownloadLimits {
-    /// The two settings from the environment. A value that does not parse
-    /// is refused at boot by `ordo-host`, through [`DownloadLimits::parse`].
-    pub fn from_env() -> DownloadLimits {
-        let var = |k: &str| std::env::var(k).ok();
-        DownloadLimits::parse(
-            var("ORDO_OWN_DOWNLOAD_PER_HOUR").as_deref(),
-            var("ORDO_OWN_DOWNLOAD_MAX_BYTES").as_deref(),
-        )
-        .unwrap_or_default()
-    }
+/// `ORDO_OWN_DOWNLOAD_PER_HOUR`, declared.
+pub const PER_HOUR: Number = Number::new(
+    "ORDO_OWN_DOWNLOAD_PER_HOUR",
+    Unit::Count,
+    DownloadLimits::DEFAULT.per_hour as u64,
+)
+.at_least(1)
+.at_most(u32::MAX as u64)
+.hint("The download is turned off in the program, by marking no op `download`");
+/// `ORDO_OWN_DOWNLOAD_MAX_BYTES`, declared.
+pub const MAX_BYTES: Number = Number::new(
+    "ORDO_OWN_DOWNLOAD_MAX_BYTES",
+    Unit::Bytes,
+    DownloadLimits::DEFAULT.max_bytes,
+)
+.at_least(1)
+.at_most(DownloadLimits::MAX_BYTES_CAP)
+.hint("The file is a zip without the 64-bit extension, which holds at most 4 GiB");
 
-    /// The settings over given values. `Err` names the setting and why.
-    pub fn parse(
-        per_hour: Option<&str>,
-        max_bytes: Option<&str>,
-    ) -> Result<DownloadLimits, (&'static str, String)> {
-        let mut out = DownloadLimits::DEFAULT;
-        if let Some(raw) = per_hour {
-            out.per_hour = raw
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| {
-                    (
-                        "ORDO_OWN_DOWNLOAD_PER_HOUR",
-                        format!(
-                            "`{raw}` is not a whole number of at least 1. The download is \
-                             turned off in the program, by marking no op `download`"
-                        ),
-                    )
-                })?;
+impl DownloadLimits {
+    /// The two settings from the environment, checked at boot.
+    pub fn from_env() -> DownloadLimits {
+        DownloadLimits {
+            per_hour: PER_HOUR.checked() as u32,
+            max_bytes: MAX_BYTES.checked(),
         }
-        if let Some(raw) = max_bytes {
-            out.max_bytes = raw
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0 && *n <= DownloadLimits::MAX_BYTES_CAP)
-                .ok_or_else(|| {
-                    (
-                        "ORDO_OWN_DOWNLOAD_MAX_BYTES",
-                        format!(
-                            "`{raw}` is not a number of bytes from 1 to {}. The file is a \
-                             zip without the 64-bit extension, which holds at most 4 GiB",
-                            DownloadLimits::MAX_BYTES_CAP
-                        ),
-                    )
-                })?;
-        }
-        Ok(out)
     }
 }
 
@@ -335,6 +310,22 @@ async fn prepare(
                     ErrorCode::AccessDenied,
                     "a person's own download is closed to a share guest, and no setting opens \
                      it to one. The person downloads their own data when signed in",
+                )
+                .with_op(DOWNLOAD_NAME),
+            ));
+        }
+        CallerKind::Grantee => {
+            return Err(recorded(
+                state,
+                Some(token),
+                named_space(headers),
+                DOWNLOAD_NAME,
+                DoorRefusal::DownloadNotForCaller,
+                ApiError::new(
+                    ErrorCode::AccessDenied,
+                    "a person's own download is closed to an API key and to another \
+                     deployment, and no setting opens it to one. The person downloads their \
+                     own data when signed in here",
                 )
                 .with_op(DOWNLOAD_NAME),
             ));
@@ -831,23 +822,14 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_parse_and_refuse_by_name() {
-        assert_eq!(
-            DownloadLimits::parse(None, None),
-            Ok(DownloadLimits::DEFAULT)
-        );
-        let l = DownloadLimits::parse(Some("2"), Some("1000")).unwrap();
-        assert_eq!((l.per_hour, l.max_bytes), (2, 1000));
-        assert_eq!(
-            DownloadLimits::parse(Some("0"), None).unwrap_err().0,
-            "ORDO_OWN_DOWNLOAD_PER_HOUR"
-        );
-        assert_eq!(
-            DownloadLimits::parse(None, Some("5000000000"))
-                .unwrap_err()
-                .0,
-            "ORDO_OWN_DOWNLOAD_MAX_BYTES"
-        );
+    fn the_settings_refuse_by_name_with_why() {
+        assert_eq!(PER_HOUR.from_raw(Some("2")), Ok(2));
+        let e = PER_HOUR.from_raw(Some("0")).unwrap_err();
+        assert_eq!(e.name, "ORDO_OWN_DOWNLOAD_PER_HOUR");
+        assert!(e.detail.contains("marking no op `download`"), "{e}");
+        let e = MAX_BYTES.from_raw(Some("5000000000")).unwrap_err();
+        assert_eq!(e.name, "ORDO_OWN_DOWNLOAD_MAX_BYTES");
+        assert!(e.detail.contains("at most 4 GiB"), "{e}");
     }
 
     #[test]

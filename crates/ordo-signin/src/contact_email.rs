@@ -89,8 +89,6 @@ use ordo_mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, Q
 pub const REQUIRED_ENV: &str = "ORDO_EMAIL_REQUIRED";
 /// The app developer's layer.
 pub const SET_POLICY: &str = "std.deployment.setEmailPolicy";
-/// Every op of this module.
-pub const OPS: [&str; 1] = [SET_POLICY];
 /// The output fields of [`SET_POLICY`].
 pub const FIELDS: [&str; 6] = [
     "required",

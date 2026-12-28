@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use ordo_api::{BoundParams, ExecError, ExecOutcome, OpExecutor, OpSpec, ReplayLease};
+use ordo_api::{BoundParams, ErrorCode, ExecError, ExecOutcome, OpExecutor, OpSpec, ReplayLease};
 
+use super::families::{declared, ShownOnce};
 use super::gates::is_platform_op;
 use super::PlatformOps;
 
@@ -77,6 +78,9 @@ impl OpExecutor for PlatformExecutor {
                 .inner
                 .execute_sized(op, space, bound, refine, page, lease, page_rows);
         }
+        if let Err(e) = refuse_replay(&op.name, lease.is_some()) {
+            return Box::pin(async move { Err(e) });
+        }
         Box::pin(async move {
             // `$caller` is router-inserted from the access decision — a
             // reserved key no op parameter can shadow (R-G13). Its absence
@@ -93,4 +97,30 @@ impl OpExecutor for PlatformExecutor {
                 .map(ExecOutcome::Ran)
         })
     }
+}
+
+/// Refuse an `Idempotency-Key` on a write whose answer holds a secret shown
+/// once: the replay cache keeps a write's whole answer, and nothing may keep
+/// that. Both SDK clients mint no key for these ops (`mintsIdempotencyKey`).
+/// Which ops, and the words, are on the op's row ([`super::families`]).
+fn refuse_replay(op: &str, keyed: bool) -> Result<(), ExecError> {
+    if !keyed {
+        return Ok(());
+    }
+    let Some(ShownOnce {
+        whose,
+        undone,
+        if_lost,
+    }) = declared(op).and_then(|(_, d)| d.shown_once)
+    else {
+        return Ok(());
+    };
+    Err(ExecError::new(
+        ErrorCode::InvalidParam,
+        format!(
+            "{op} takes no `Idempotency-Key` header: the answer holds the {whose} secret, \
+             and the header would keep a copy of it for a retry. Nothing {undone}. Fix: \
+             send the call without it; if an answer is lost, {if_lost}"
+        ),
+    ))
 }

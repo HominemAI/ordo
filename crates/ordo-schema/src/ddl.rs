@@ -92,43 +92,12 @@ pub fn column_ty(f: &Field) -> String {
     }
     match &f.ty {
         FieldTy::Ref { .. } => "text".into(),
-        FieldTy::Scalar(s) => match s {
-            ScalarTy::Text => "text".into(),
-            ScalarTy::Id => "text".into(),
-            ScalarTy::Int => "bigint".into(),
-            ScalarTy::Money(_) => "bigint".into(),
-            ScalarTy::Bool => "boolean".into(),
-            ScalarTy::Date => "date".into(),
-            ScalarTy::Datetime => "timestamptz".into(),
-            ScalarTy::Duration(_) => "bigint".into(),
-            // `decimal(4)`: an exact `numeric` at the declared scale (27ak).
-            // The precision is Postgres's largest, so the scale is the only
-            // bound, as the ruling says ("any precision"). Postgres rounds a
-            // finer value on the way in; nothing reaches it that way, since
-            // the compiler and the door refuse a value with more places.
-            // Never `double precision`: there is no float here.
-            ScalarTy::Decimal(p) => format!("numeric(1000, {p})"),
-            // An external blob's column holds the **hex handle**: text,
-            // because that is what a keyed-random 128-bit reference is
-            // once it is written down, and because a `bytea` here would
-            // make an unsealed blob field indistinguishable from a sealed
-            // one in the DDL, which is the one distinction an operator
-            // reading a schema most needs.
-            //
-            // An inline blob's column holds the raw 16-byte payload
-            // handle, so it is `bytea` even unsealed — the same shape
-            // `$sealedpayload."ref"` carries, so the join is bytes to
-            // bytes with no encode/decode step to get wrong.
-            ScalarTy::Blob => if f.inline { "bytea" } else { "text" }.into(),
-            // An address is text. `uri` has no custody and no handle, so
-            // there is nothing opaque about it and nothing to store but
-            // the string the author was given.
-            ScalarTy::Uri => "text".into(),
-            // A JSON document is `jsonb` (28b): Postgres checks it is JSON
-            // on the way in and stores it parsed. A sealed one never gets
-            // here; it is `bytea` like every sealed field.
-            ScalarTy::Json => "jsonb".into(),
-        },
+        // An inline blob's column holds the raw 16-byte payload handle, so
+        // it is `bytea` even unsealed — the same shape
+        // `$sealedpayload."ref"` carries, so the join is bytes to bytes
+        // with no encode/decode step to get wrong.
+        FieldTy::Scalar(ScalarTy::Blob) if f.inline => "bytea".into(),
+        FieldTy::Scalar(s) => s.sql_type(),
     }
 }
 

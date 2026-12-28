@@ -54,8 +54,6 @@ use serde_json::{json, Value};
 
 /// `std.deployment.settings`.
 pub const SETTINGS: &str = "std.deployment.settings";
-/// Every op this module serves.
-pub const OPS: [&str; 1] = [SETTINGS];
 
 /// The group a variable falls in when the registry does not name it.
 pub const UNLISTED: &str = "Not in the registry";
@@ -1476,6 +1474,42 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_GRANT_KEY_DEFAULT_DAYS",
+        "Databases and pools",
+        r#"90 days"#,
+        r#"0 to 3650"#,
+    ),
+    s(
+        "ORDO_GRANT_KEYS_MAX_PER_GRANT",
+        "Databases and pools",
+        r#"20"#,
+        r#"1 to 1000"#,
+    ),
+    s(
+        "ORDO_GRANT_KEY_OPS_MAX_LINES",
+        "Databases and pools",
+        r#"100"#,
+        r#"1 to 1000"#,
+    ),
+    s(
+        "ORDO_GRANT_KEY_OPS_MAX_BYTES",
+        "Databases and pools",
+        r#"8192 bytes"#,
+        r#"256 to 65536"#,
+    ),
+    s(
+        "ORDO_GRANT_KEYS_PASS_REAUTH",
+        "Databases and pools",
+        r#"off"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_GRANT_KEYS_FROM_BROWSERS",
+        "Databases and pools",
+        r#"off"#,
+        r#""#,
+    ),
+    s(
         "ORDO_EXTERNAL_<NAME>_SCHEMA",
         "Databases and pools",
         r#"as written"#,
@@ -1540,8 +1574,14 @@ pub static REGISTRY: &[Setting] = &[
     s(
         "ORDO_PG_SPACE_RESERVE",
         "Databases and pools",
-        r#"0"#,
-        r#""#,
+        r#"a quarter of `ORDO_PG_POOL_SIZE`, at least 1"#,
+        r#"0 to 1 less than the pool"#,
+    ),
+    s(
+        "ORDO_PG_QUEUE_POOL_SIZE",
+        "Databases and pools",
+        r#"2"#,
+        r#"1 to 32"#,
     ),
     s(
         "ORDO_WRITE_RETRIES",
@@ -1554,6 +1594,24 @@ pub static REGISTRY: &[Setting] = &[
         "Databases and pools",
         r#"250 ms"#,
         r#"1 to 10000"#,
+    ),
+    s(
+        "ORDO_WRITE_ALONE_WAIT_MS",
+        "Databases and pools",
+        r#"250 ms"#,
+        r#"10 to 10000"#,
+    ),
+    s(
+        "ORDO_WRITE_ALONE_MAX_SECS",
+        "Databases and pools",
+        r#"20 s"#,
+        r#"1 to 3600"#,
+    ),
+    s(
+        "ORDO_ERASE_WAIT_SECS",
+        "Databases and pools",
+        r#"30 s"#,
+        r#"1 to 3600"#,
     ),
     s(
         "ORDO_APPLY_LOCK_TIMEOUT_MS",
@@ -1919,6 +1977,12 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_LOG_UNDO_HORIZON_SECS",
+        "The security stream and audit",
+        r#"7776000 (90 days)"#,
+        r#"60 to 315360000"#,
+    ),
+    s(
         "ORDO_EGRESS_DENY_CIDRS",
         "The security stream and audit",
         r#"none"#,
@@ -2039,7 +2103,7 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_ACCESS_REFRESH_SECS",
         "Workers and periods",
         r#"30 s"#,
-        r#""#,
+        r#"1 to 86400"#,
     ),
     s(
         "ORDO_DOOR_STALE_GRACE_SECS",
@@ -2058,6 +2122,78 @@ pub static REGISTRY: &[Setting] = &[
         "Workers and periods",
         r#"10 s"#,
         r#""#,
+    ),
+    s(
+        "ORDO_TRIGGERS_LEASE_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"15 to 3600"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_ADOPT_GRACE_SECS",
+        "Workers and periods",
+        r#"1800 s, or `ORDO_FN_WALL_CEILING_SECS` + 61 if more"#,
+        r#"60 to 90000"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_CLAIM_ROWS",
+        "Workers and periods",
+        r#"256"#,
+        r#"1 to 4096"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_MAX_ATTEMPTS",
+        "Workers and periods",
+        r#"5"#,
+        r#"1 to 20"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_MAX_ROUNDS",
+        "Workers and periods",
+        r#"20"#,
+        r#"1 to 1000"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
+        "Workers and periods",
+        r#"64 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_BUSY_WAIT_SECS",
+        "Workers and periods",
+        r#"1 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_TURN_WAIT_SECS",
+        "Workers and periods",
+        r#"10 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_RUN_MAX_SECS",
+        "Workers and periods",
+        r#"`ORDO_FN_WALL_CEILING_SECS` + 60"#,
+        r#"30 to 90000"#,
+    ),
+    s(
+        "ORDO_WORKER_QUARANTINE_AFTER",
+        "Workers and periods",
+        r#"10"#,
+        r#"2 to 1000"#,
+    ),
+    s(
+        "ORDO_WORKER_BUSY_RAISE_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"5 to 3600"#,
+    ),
+    s(
+        "ORDO_WORKER_SHUTDOWN_GRACE_SECS",
+        "Workers and periods",
+        r#"10 s"#,
+        r#"1 to 3600"#,
     ),
     s("ORDO_NODE_BEAT_SECS", "Workers and periods", r#"5"#, r#""#),
     s(
@@ -2293,9 +2429,16 @@ fn one(
             .get(file_var.as_str())
             .is_some_and(|v| !v.trim().is_empty());
     let plain = env.get(name).copied();
-    let (source, var, value) = match (file, plain) {
+    // A declared number answers the value in effect, not the raw variable:
+    // an empty one is the default. The boot refused any other bad value.
+    let number = crate::settings_declared::find(name);
+    let in_effect = |raw: &str| match number.map(|n| n.given(Some(raw))) {
+        Some(Ok(n)) => n.map(|n| n.to_string()),
+        _ => Some(raw.to_string()),
+    };
+    let (source, var, value) = match (file, plain.and_then(in_effect)) {
         (true, _) => ("file", Some(file_var), None),
-        (false, Some(v)) => ("environment", Some(name.to_string()), Some(v.to_string())),
+        (false, Some(v)) => ("environment", Some(name.to_string()), Some(v)),
         (false, None) => ("default", None, None),
     };
     let set = source != "default";
@@ -2305,7 +2448,10 @@ fn one(
         "name": name,
         "group": entry.map(|e| e.group).unwrap_or(UNLISTED),
         "default": entry.map(|e| e.default),
-        "range": entry.map(|e| e.range).filter(|r| !r.is_empty()),
+        "range": entry
+            .map(|e| e.range.to_string())
+            .filter(|r| !r.is_empty())
+            .or_else(|| number.and_then(|n| n.range())),
         "family": entry.map(|e| e.name).filter(|n| n.contains("<NAME>")),
         "listed": entry.is_some(),
         "secret": secret,
@@ -2413,8 +2559,8 @@ impl SettingsOps {
             ));
         }
         let stored = read_stored(&self.control).await.map_err(|e| {
-            ExecError::of_fault(
-                e.class(),
+            ExecError::of_store(
+                &e,
                 ErrorCode::SpaceUnavailable,
                 format!(
                     "the stored settings could not be read ({e}). Nothing was read, which is not \
@@ -2746,6 +2892,79 @@ mod tests {
         );
     }
 
+    /// `default` from a registry row, in `unit`: `3600 s`, `90 days`,
+    /// `250 ms` or `262144 (256 KiB)`. `None` when it is words, or when a
+    /// comma says it depends on another setting.
+    fn number_of(default: &str, unit: ordo_env::Unit) -> Option<u64> {
+        let mut words = default.split_whitespace();
+        let n: u64 = words.next()?.parse().ok()?;
+        match (words.next(), unit) {
+            (Some(w), _) if w.ends_with(',') => None,
+            (Some("days"), ordo_env::Unit::Secs) => Some(n * 86_400),
+            _ => Some(n),
+        }
+    }
+
+    /// Each default lives in one declaration. The registry's text, which
+    /// `docs/settings.md` is held to, may only repeat it.
+    #[test]
+    fn the_registry_repeats_each_declared_default_and_range() {
+        let mut wrong = Vec::new();
+        for n in crate::settings_declared::NUMBERS {
+            let Some(row) = REGISTRY.iter().find(|s| s.name == n.name) else {
+                wrong.push(format!("{} is declared and not in REGISTRY", n.name));
+                continue;
+            };
+            let said = number_of(row.default, n.unit);
+            let declared = match n.unset {
+                ordo_env::Unset::Is(d) => Some(d),
+                ordo_env::Unset::Means(_) => None,
+            };
+            if said != declared {
+                wrong.push(format!(
+                    "{}: REGISTRY says the default is `{}`, the declaration {}",
+                    n.name, row.default, n.unset
+                ));
+            }
+            // `0 to 1 less than the pool` depends on another setting.
+            let in_numbers = !row.range.contains("less than");
+            if in_numbers && !row.range.is_empty() && Some(row.range.replace(',', "")) != n.range()
+            {
+                wrong.push(format!(
+                    "{}: REGISTRY says `{}`, the declaration {:?}",
+                    n.name,
+                    row.range,
+                    n.range()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The report answers what the server runs on, not the raw variable.
+    #[test]
+    fn a_number_is_reported_as_the_value_in_effect() {
+        let env = vars(&[
+            ("ORDO_BLOB_GC_SECS", " 90 "),
+            ("ORDO_RESEAL_CHUNK", ""),
+            ("ORDO_SHARE_MAX_SECS", "0600"),
+        ]);
+        let rows = effective(&env, &BTreeMap::new());
+        let gc = row(&rows, "ORDO_BLOB_GC_SECS");
+        assert_eq!(
+            (&gc["value"], &gc["source"]),
+            (&json!("90"), &json!("environment"))
+        );
+        assert_eq!(gc["range"], json!("1 or more"));
+        assert_eq!(row(&rows, "ORDO_SHARE_MAX_SECS")["value"], json!("600"));
+        let chunk = row(&rows, "ORDO_RESEAL_CHUNK");
+        assert_eq!(
+            (&chunk["value"], &chunk["source"]),
+            (&Value::Null, &json!("default"))
+        );
+        assert_eq!(chunk["default"], json!("256"));
+    }
+
     fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {
         list.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -2881,5 +3100,35 @@ mod tests {
             find("ORDO_WORKER_ATTEST_TICK_MS").unwrap().name,
             "ORDO_WORKER_<NAME>_TICK_MS"
         );
+    }
+
+    /// Each example a refusal prints is in its setting's doc row, and each
+    /// such setting is registered.
+    #[test]
+    fn every_needed_example_is_in_the_settings_doc() {
+        let text = std::fs::read_to_string(repo().join("docs/settings.md")).expect("settings.md");
+        for needed in crate::settings_needed::ALL {
+            let (name, example) = (needed.name(), needed.example());
+            assert!(
+                REGISTRY.iter().any(|s| s.name == registered_as(name)),
+                "{name} is not registered"
+            );
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with("| ") && l.contains(name) && l.contains(example)),
+                "{name}: its row in docs/settings.md does not hold `Example: {example}`"
+            );
+        }
+        // The one refusal built below this crate says the same.
+        let passphrase = crate::settings_needed::MASTER_KEY_PASSPHRASE_FILE;
+        let refused = ordo_crypto::master::MasterKeySource::SealedFile {
+            path: repo().join("Cargo.toml"),
+            passphrase: repo().join("no-such-passphrase-file"),
+        }
+        .open()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(refused.contains(passphrase.example()), "{refused}");
     }
 }

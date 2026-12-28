@@ -939,10 +939,16 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
     let setup_ok = tenant_setup["stuck"]
         .as_array()
         .is_none_or(|s| s.is_empty());
+    // Owner, 2026-12-27: a database that stays busy for the workers is
+    // raised here and in the log. Degraded and still 200, and nothing on
+    // `/health/ready`: the deployment serves, and taking a replica out would
+    // give the others its load.
+    let busy = state.supervisor.as_ref().and_then(|s| s.busy_database());
+    let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none();
     (
         StatusCode::OK,
         Json(json!({
-            "status": if db_ok && epoch.is_some() && audit_ok && setup_ok { "ok" } else { "degraded" },
+            "status": if healthy { "ok" } else { "degraded" },
             "security_stream": security,
             // R3. `null` is a process with no supervisor — the dev
             // embedding and the conformance harness — and it is a different
@@ -981,6 +987,9 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
                 // Envelope-tier: what kind of dependency and where, never a
                 // credential.
                 "driver": "tokio-postgres (simple/text protocol)",
+                // `null` unless the database has turned a worker away as
+                // busy for longer than `ORDO_WORKER_BUSY_RAISE_SECS`.
+                "busy": busy,
             },
             // When a sealed value last opened under each key epoch, and
             // the first failure since (owner, 2026-10-23). Read from the
@@ -994,7 +1003,7 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
             "key_provider": {
                 // The concrete provider a deployment selected is exactly
                 // what F0 wants disclosed to an operator and to nobody else.
-                "provider": provider_name(state.keys.as_ref()),
+                "provider": state.keys.name(),
                 "reachable": epoch.is_some(),
                 "current_epoch": epoch,
             },
@@ -1074,13 +1083,6 @@ fn security_stream(state: &PlatformState, now: u64) -> Value {
             "source": source,
         })),
     })
-}
-
-fn provider_name(keys: &dyn ordo_crypto::KeyProvider) -> String {
-    // The type name is the honest answer and needs no registry of names to
-    // drift from the providers themselves.
-    let full = std::any::type_name_of_val(keys);
-    full.rsplit("::").next().unwrap_or(full).to_string()
 }
 
 // ── metrics ──────────────────────────────────────────────────────────────
@@ -1241,33 +1243,47 @@ async fn secevents_route(
     // retained, so a request for a position already pruned reads from the
     // start of the tail rather than silently skipping into the middle of it.
     let offset = from.saturating_sub(base);
-    let entries = match store.try_entries(&scope, offset, limit).await {
+    let entries = match store.try_rows(&scope, offset, limit).await {
         Ok(entries) => entries,
         Err(e) => return secevents_unreadable(&e.to_string()),
     };
     let next = base + offset + entries.len();
+    let entries: Result<Vec<_>, _> = entries
+        .iter()
+        .map(|row| ordo_secevent::read_entry(&row.body))
+        .collect();
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(e) => return secevents_unreadable(&e.to_string()),
+    };
     let rows: Vec<Value> = entries
         .iter()
         .enumerate()
-        .map(|(i, e)| {
+        .map(|(i, stored)| {
+            let entry = match stored {
+                ordo_secevent::StoredEntry::Known(entry) => entry,
+                ordo_secevent::StoredEntry::Opaque(o) => {
+                    return crate::security_record::unread_row(base + offset + i, o)
+                }
+            };
             json!({
                 "index": base + offset + i,
                 // The canonical rendering, the same string a command group
                 // is attributed with, so an owner can join a denial to the
                 // write it was about without a translation table.
-                "subject": e.entry.subject.render(),
-                "subjectKind": e.entry.subject.kind_str(),
-                "op": e.entry.op,
-                "kind": e.entry.kind.label(),
-                "firstAt": e.entry.first_at.0,
-                "lastAt": e.entry.last_at.0,
+                "subject": entry.subject.render(),
+                "subjectKind": entry.subject.kind_str(),
+                "op": entry.op,
+                "kind": entry.kind.label(),
+                "firstAt": entry.first_at.0,
+                "lastAt": entry.last_at.0,
                 // A collapsed window is one entry covering `count`
                 // occurrences, so a reader who assumed one row per event
                 // would under-report a scanner by orders of magnitude.
-                "count": e.entry.count,
+                "count": entry.count,
                 // A bounded sample, not the whole set: the entry carries
                 // at most `CORRELATION_SAMPLE` of them by design.
-                "correlations": e.entry.correlations.iter().map(|c| c.0.clone())
+                "correlations": entry.correlations.iter().map(|c| c.0.clone())
                     .collect::<Vec<_>>(),
             })
         })

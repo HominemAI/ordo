@@ -31,7 +31,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps};
 use ordo_host::tenant_ops::{self, CREATE};
@@ -1594,6 +1594,9 @@ async fn the_reconciler_ignores_tenants_that_are_active_however_old() {
 struct UnreadableCustody(Arc<dyn ordo_crypto::KeyProvider>);
 
 impl ordo_crypto::KeyProvider for UnreadableCustody {
+    fn name(&self) -> &'static str {
+        "UnreadableCustody"
+    }
     fn blind_index(
         &self,
         _s: &ordo_crypto::SpaceId,
@@ -1692,6 +1695,9 @@ impl ordo_crypto::KeyProvider for UnreadableCustody {
 struct RefusesNewSpaces(Arc<dyn ordo_crypto::KeyProvider>);
 
 impl ordo_crypto::KeyProvider for RefusesNewSpaces {
+    fn name(&self) -> &'static str {
+        "RefusesNewSpaces"
+    }
     fn create_space(&self, _s: &ordo_crypto::SpaceId) -> Result<(), ordo_crypto::KeyError> {
         Err(ordo_crypto::KeyError::NotLeased)
     }

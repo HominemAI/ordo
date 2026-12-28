@@ -179,7 +179,7 @@ need the `scrub_fault`/`StoreFault` path, which today is host code over
     names `apply_op::ApplyOps` and `PLATFORM_VERSION`, 2 edges evolution
     already had.
   - `grant_kills` names `crate::{Fixture, build_specs, op_pin}` in
-    `lib.rs`: pure functions over `ordo_conformance::Fixture`, no host
+    `lib.rs`: pure functions over `ordo_write::Fixture`, no host
     wiring. A new edge to move down before the crate split.
 - Left: nothing from the list.
 - Host `src/` lines: 160,395 before, 160,384 after. `evolution/` is
@@ -542,7 +542,7 @@ now is its own crate, layer `language`, below `ordo-exec`.
 - **Stayed in `ordo-exec`**, as traits, because the code is the
   executor's or the log's, and an inherent `impl` cannot stay behind:
   - `CommandLogTx` (`append_group`, `put_checkpoint`) in `commandlog`.
-  - `SecurityLogTx` (`append_security_entry`,
+  - `SecurityLogTx` (`append_security_entries`,
     `put_security_checkpoint`) in `secevent`.
   - `PoolOverlay` (`with_overlay`, `overlay`) in `overlay`. The pool
     holds the overlay as `Arc<dyn Any + Send + Sync>`, because

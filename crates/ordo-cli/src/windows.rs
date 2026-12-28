@@ -12,7 +12,7 @@ use ordo_host::window_ops;
 use ordo_host::windows::{self, Schedule, Skip, Target, Window, WindowSpec};
 use serde_json::json;
 
-use crate::operator::{Flags, Outcome};
+use crate::deployment::{Flags, Outcome};
 
 const USAGE: &str =
     "ordo windows set [--id <id>] (--all | --only <tenant>... | --except <tenant>...)\n\
@@ -149,7 +149,7 @@ async fn set(flags: Flags) -> Outcome {
         schedule,
         message,
     };
-    let host = match crate::operator::door_only(&flags) {
+    let host = match crate::deployment::door_only(&flags) {
         Ok(h) => h,
         Err(o) => return o,
     };
@@ -214,7 +214,7 @@ async fn delete(flags: Flags) -> Outcome {
     let [id] = flags.positional.as_slice() else {
         return Outcome::usage(format!("{USAGE}\n"));
     };
-    let host = match crate::operator::door_only(&flags) {
+    let host = match crate::deployment::door_only(&flags) {
         Ok(h) => h,
         Err(o) => return o,
     };
@@ -248,7 +248,7 @@ async fn skip(flags: Flags) -> Outcome {
     };
     let id = flags.named_value("--id");
     let reason = flags.named_value("--reason");
-    let host = match crate::operator::door_only(&flags) {
+    let host = match crate::deployment::door_only(&flags) {
         Ok(h) => h,
         Err(o) => return o,
     };
@@ -294,7 +294,7 @@ async fn unskip(flags: Flags) -> Outcome {
     let [id] = flags.positional.as_slice() else {
         return Outcome::usage(format!("{USAGE}\n"));
     };
-    let host = match crate::operator::door_only(&flags) {
+    let host = match crate::deployment::door_only(&flags) {
         Ok(h) => h,
         Err(o) => return o,
     };
@@ -321,7 +321,7 @@ async fn list(flags: Flags) -> Outcome {
         [t] => Some(t.as_str()),
         _ => return Outcome::usage(format!("{USAGE}\n")),
     };
-    let host = match crate::operator::door_only(&flags) {
+    let host = match crate::deployment::door_only(&flags) {
         Ok(h) => h,
         Err(o) => return o,
     };

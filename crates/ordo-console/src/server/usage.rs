@@ -235,6 +235,8 @@ async fn usage(
                 row["name"] = json!(name);
                 by_tenant.push(row);
             }
+            // Not one tenant's trouble: there is nothing to report on.
+            Err(e @ ConsoleError::NoProgram) => return Err(e),
             Err(e) => missing
                 .push(json!({"id": id, "name": name, "error": e.code(), "message": e.to_string()})),
         }

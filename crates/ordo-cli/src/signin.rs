@@ -55,7 +55,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::operator::Outcome;
+use crate::deployment::Outcome;
 
 /// The identity service's public address.
 pub const IDENTITY_URL_ENV: &str = "ORDO_IDENTITY_URL";

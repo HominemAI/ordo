@@ -81,6 +81,7 @@ connection slot from a healthy one.
 | `ORDO_PG_PORT` | default `5432` | |
 | `ORDO_PG_PASSWORD`, `ORDO_PG_PASSWORD_FILE` | optional | **the pool does not read `PGPASSWORD`**: `tokio-postgres` reads no environment at all. Prefer the `_FILE` form. Unset is legitimate (peer auth, a socket, an IAM sidecar). |
 | `ORDO_PG_POOL_SIZE` | computed | `available_parallelism().clamp(2, 8)` |
+| `ORDO_PG_QUEUE_POOL_SIZE` | default `2`, `1` to `32` | connections each replica keeps apart to claim, renew and settle routine runs. They are on top of `ORDO_PG_POOL_SIZE`, so count them against the server's `max_connections`. Dialled when needed and closed when idle |
 | `ORDO_PG_ACQUIRE_TIMEOUT_MS` | default `2000` | `Saturated` is retryable by design, and a caller sees it as `503 server_busy` (§2a) |
 | `ORDO_PG_SPACE_RESERVE` | computed | connections held out of **one space's** reach, default `max(1, size / 4)`. Refuses at boot if it is not smaller than the pool (§2a) |
 | `ORDO_PG_STATEMENT_TIMEOUT_MS` | default `30000` | the bound on a single statement, pinned on every pooled connection at dial. `0` is no bound (§2b) |
@@ -271,8 +272,9 @@ loopback endpoint needs no flag: the allowlist alone governs it, because the
 credential is not on the wire.
 | `ORDO_HOST_ADDR` | default `127.0.0.1:8080` | loopback by default: a `cargo run` must not put a door on the network. The image sets `0.0.0.0:8080` explicitly. |
 | `ORDO_SHUTDOWN_GRACE_SECS` | default `30` | see below |
+| `ORDO_WORKER_SHUTDOWN_GRACE_SECS` | default `10`, `1` to `3600` | how long routine runs in hand get after the requests have finished; see below |
 | `ORDO_SPACE` | **refuse** | a deployment whose tenant is named `conformance` is not a deployment. Set it to `system` for a first deployment that has no tenant yet; set it to a tenant only once that tenant has custody, or the boot refuses (§4c). |
-| `ORDO_DEPLOYMENT_OWNERS` | default unset | **Read only by a door without the identity service.** With `ORDO_IDENTITY_URL` set it is ignored, never parsed and never a refusal, and the boot log names it: deployment people live in the identity service (`ordo-identity-service invite`), and an owner row it wrote before stays as an owner of the home space, with no platform rights. Without the identity service: comma-separated **principal ids made owners of the deployment's own space** (`ORDO_SPACE`) at boot. This is how a deployment gets an owner without anybody arriving first: first-comer enrolment is off by default, and setup belongs on the server. **It adds and never removes**: an owner already there is left alone, so a restart writes nothing, and removing a deployment owner is `std.space.remove`, after which you edit the variable to match (a removed owner the variable still names is added again on the next boot). **Naming someone who has not signed in yet:** a principal id is minted when a person registers, so it cannot be known ahead. The person registers on your app's page like anyone, you read their id from the page or the principal directory, set this variable to it and restart. The row is written whether or not the principal exists yet, and it waits for the person. A principal that already holds a lower role or a suspended row keeps it and the boot log says so; a role or a suspension is somebody's act, and changing it is `std.space.setRole` or `std.space.reinstate`. On `ORDO_SPACE=system` before the first `ordo apply`, the `members` table does not exist and the rows are written by the first deploy the running node sees, or by the next boot. Each row written is recorded on the deployment's stream as `Enrolment { act: "deployment-owner" }`, and the startup log names it. An id the door cannot address (letters, digits, `_` and `-` only) refuses the boot. |
+| `ORDO_DEPLOYMENT_OWNERS` | default unset | **Read only by a door without the identity service.** With `ORDO_IDENTITY_URL` set it is ignored, never parsed and never a refusal, and the boot log names it: deployment people live in the identity service (`ordo-identity-service invite`), and an owner row it wrote before stays as an owner of the home space, with no platform rights. Without the identity service: comma-separated **principal ids made owners of the deployment's own space** (`ORDO_SPACE`) at boot. This is how a deployment gets an owner without anybody arriving first: first-comer enrolment is off by default, and setup belongs on the server. **It adds and never removes**: an owner already there is left alone, so a restart writes nothing, and removing a deployment owner is `std.space.remove`, after which you edit the variable to match (a removed owner the variable still names is added again on the next boot). **Naming someone who has not signed in yet:** a principal id is minted when a person registers, so it cannot be known ahead. The person registers on your app's page like anyone, you read their id from the page or the principal directory, set this variable to it and restart. The row is written whether or not the principal exists yet, and it waits for the person. A principal that already holds a lower role or a suspended row keeps it and the boot log says so; a role or a suspension is somebody's act, and changing it is `std.space.setRole` or `std.space.reinstate`. On `ORDO_SPACE=system` before the first `ordo apply`, the `members` table does not exist. Until it does, a named owner may apply the first program through the door and do nothing else, and that apply writes the rows (§4c). Each row written is recorded on the deployment's stream as `Enrolment { act: "deployment-owner" }`, and the startup log names it. An id the door cannot address (letters, digits, `_` and `-` only) refuses the boot. |
 | `ORDO_KEY_PROVIDER` | **refuse** | `sealed-master` \| `local` \| `test`. Explicit, never inferred from which other variables are set. A deployment uses `sealed-master`. `local` and `test` are development only. |
 | `ORDO_MASTER_KEY_FILE`, `ORDO_MASTER_KEY_PASSPHRASE_FILE` | required by `sealed-master` | the file `ordo keys seal-master` wrote, and its passphrase file (keep the passphrase in the secret store) |
 | `ORDO_MASTER_KEY` | required by `local` | development only. One HMAC is the whole stretch, so a short secret can be guessed offline from a database backup. |
@@ -286,7 +288,7 @@ credential is not on the wire.
 | `ORDO_EXIT_BUNDLE_DIR` | refuse the **feature** | where `std.space.export` writes bundles, one sub-directory per space. Unset leaves `std.space.export` and `std.space.delete` unregistered (they answer as any unknown op) and the startup log says so. Set, it must be an absolute path the process can create, or the boot refuses. The bundle holds the whole space: put it on a volume with the access controls you would give a database dump. |
 | `ORDO_IMPORT_BUNDLE_DIR` | refuse the **feature** | where `std.space.import` READS a staged bundle. Unset leaves `std.space.import` unregistered and the startup log says so. Set, it must be an absolute path that **already exists**: this one is an input, so the boot checks it rather than creating it, because an empty directory nobody meant to point at answers every import with `bundle_unknown` and looks like a bug in the op. A bundle is staged at `<root>/<space>/<name>` and the caller names only `<name>`. **The space component is an authorization boundary**: one root serves every tenant, so a flat layout would let any tenant's owner load another tenant's staged bundle into a space whose keys they hold. A **people map** is staged beside the bundle as `<bundle>.people`, a JSON object of source member id to destination member id: rows that name a person resolve through it, and any name it does not cover stops the import. It may only name people who are already members of the destination, so a staged file can never hand out access. |
 | `ORDO_PRESENCE_ON_READS` | default `off` | `on` or `off` (or any spelling every on/off setting takes: `true`, `yes`, `1`, `false`, `no`, `0`). **On asks for a fresh passkey assertion on platform reads too**, for a strict deployment. Off, a signed-in person reads with no reauth: owner, 2026-10-22, "If you are signed in = that passkey was your credentials - you are authenticated." A read is an op whose kind is `Read`, served on `GET`. A read freed this way stays closed to delegated tokens. Any other value refuses the boot. The startup log says which. |
-| `ORDO_SECURITY_LEVEL` | default `standard` | `low`, `standard` or `high`. **Which situations ask a person for a reauth** (owner, 2026-11-05). A system (a machine key) is never asked at any level, and sign-up never asks. Low asks only for console keys, a console acting inside a tenant, recovery and contests, and the identity service's account page. Standard adds deleting or reaping a tenant, export and import, tenant storage and attestation, approving a delegation, account security on the app's sign-in, and changing a contact email. High adds deploying, versions and deployment settings, creating a tenant, and membership and admission. Platform reads ask at no level; only `ORDO_PRESENCE_ON_READS=on` does. **The per-action settings override the level:** `ORDO_STEP_UP_EXEMPT_OPS` takes the reauth off named ops, `ORDO_STEP_UP_REQUIRED_OPS` puts it on, and `ORDO_EMAIL_CHANGE_TOUCH` decides the contact email. The table is in `crates/ordo-host/src/security_level.rs`. The startup log prints the level, what it asks for and what it does not. Any other value refuses the boot, naming the setting and its values. **A tenant may choose its own touches where you let it** (owner, 2026-11-05). That is a stored setting, not a variable: `ordo touches expose <situation> <raise|lower|both|none> --reason "..."` (`std.deployment.exposeTouch`). Nothing is exposed by default. The door reads, in order: the per-action settings, the tenant's choice, the level. See `howto-operating.md`, "Reauths a tenant chooses". |
+| `ORDO_SECURITY_LEVEL` | default `standard` | `low`, `standard` or `high`. **Which situations ask a person for a reauth** (owner, 2026-11-05). A system (a machine key) is never asked at any level, and sign-up never asks. Low asks only for console keys, a console acting inside a tenant, recovery and contests, and the identity service's account page. Standard adds issuing and revoking API keys, deleting or reaping a tenant, export and import, tenant storage and attestation, approving a delegation, account security on the app's sign-in, and changing a contact email. High adds deploying, versions and deployment settings, creating a tenant, and membership and admission. Platform reads ask at no level; only `ORDO_PRESENCE_ON_READS=on` does. **The per-action settings override the level:** `ORDO_STEP_UP_EXEMPT_OPS` takes the reauth off named ops, `ORDO_STEP_UP_REQUIRED_OPS` puts it on, and `ORDO_EMAIL_CHANGE_TOUCH` decides the contact email. The table is in `crates/ordo-host/src/security_level.rs`. The startup log prints the level, what it asks for and what it does not. Any other value refuses the boot, naming the setting and its values. **A tenant may choose its own touches where you let it** (owner, 2026-11-05). That is a stored setting, not a variable: `ordo touches expose <situation> <raise|lower|both|none> --reason "..."` (`std.deployment.exposeTouch`). Nothing is exposed by default. The door reads, in order: the per-action settings, the tenant's choice, the level. See `howto-operating.md`, "Reauths a tenant chooses". |
 | `ORDO_STEP_UP_REQUIRED_OPS` | default unset | comma-separated **platform ops that require a fresh passkey assertion whatever `ORDO_SECURITY_LEVEL` says**, the same shape as `ORDO_STEP_UP_EXEMPT_OPS`: `std.space.admit` or `std.space.*`. A read named here asks too. An op named exactly in both lists refuses the boot, and so does any op that moves a tenant's version (`std.deployment.pin`, `moveOffRevoked`, `setMoveTarget`, `std.space.moveOffRevoked`), which never asks (owner, 2026-11-05). An entry that names no platform op refuses the boot and lists the ones that exist. The startup log names what it adds. |
 | `ORDO_STEP_UP_EXEMPT_OPS` | default unset | comma-separated **platform ops that do not require a fresh passkey assertion**, whatever `ORDO_SECURITY_LEVEL` says, each an exact name or a prefix ending `.*`: `std.space.admit,std.space.setRole`, or `std.space.*`. **Unset leaves every change to the level.** A platform change the level's table does not place keeps asking at every level, including one added by a later release. A platform op that only reads asks for none (owner, 2026-10-22) unless `ORDO_PRESENCE_ON_READS=on`. Which ops ask is your application's decision (owner ruling, 2026-09-29), and this is where you make it, for any of them: `std.deployment.apply`, `std.space.create`, `std.space.import`, `std.space.export`, `std.space.delete`, the membership and admission ops, the tenant provider ops (`std.space.addConnection`, `std.space.updateConnection`, `std.space.retireConnection`, `std.space.connections`), and the rest. The role gate is unchanged: an exempt op is still refused to a caller the engine does not list for it. **A system caller needs no entry here** (owner, 2026-11-05): a machine key is never asked for a reauth, in the deployment's own space or importing into a tenant under its `import` grant (`docs/howto-identity.md` §6), and a delegated token is refused platform writes as not delegable whatever this list says (`ORDO_DELEGABLE_OPS`). An exempt read is one a delegated token may be granted. Moving a tenant's version (`std.deployment.pin`) never asks for a reauth, so it needs no entry either. An entry that names no platform op refuses the boot and lists the ones that exist. The startup log names what is exempt. |
 | `ORDO_ACCESS_TEMPLATE` | default unset | the app developer's **default for who may call each program op**: `reportByProject=owner,manager; reportByPerson=owner,manager`. Entries split on `;` or a newline, each `op=role,role`. `op=` closes the op to every role until a tenant opens it. **Unset keeps the built-in default**: every role calls authored reads, editors and up authored writes, managers and owners the `std.*` ops. A tenant's owner may change it for their tenant (`howto-roles.md`). Naming a platform op, a pattern, an unknown role, or an op twice refuses the boot. A name the program does not have does nothing. Read once at boot; the boot census prints a `profiles` line. |
@@ -383,12 +385,38 @@ and unmentioned is a feature a deployment owner believes is on. No secret, no
 derived secret, and no length of a secret appears in it.
 
 **Shutdown** is `SIGTERM` or `SIGINT`: stop accepting, drain in-flight HTTP
-bounded by `ORDO_SHUTDOWN_GRACE_SECS`, cancel the workers, flush the
+bounded by `ORDO_SHUTDOWN_GRACE_SECS`, stop claiming routine runs and let the
+ones in hand go on for up to `ORDO_WORKER_SHUTDOWN_GRACE_SECS`, give the
+unfinished ones back to the other replicas, flush the
 security drain (the count is logged: a bounded, known loss of audit record
 belongs in the log rather than in nobody's memory), release leadership,
 close the pool. **`terminationGracePeriodSeconds` must exceed
-`ORDO_SHUTDOWN_GRACE_SECS`**: a platform grace equal to the app's is a
-SIGKILL wearing a rollout's clothes.
+`ORDO_SHUTDOWN_GRACE_SECS` plus `ORDO_WORKER_SHUTDOWN_GRACE_SECS`** by a few
+seconds, 45 at the defaults: a platform grace equal to the app's is a SIGKILL
+wearing a rollout's clothes.
+
+**Upgrading from 0.5.1 or earlier: a routine's place in the log.** Those
+versions counted a triggered routine's cursor in stored rows. It is the
+entry's index now. The two differ only in a space whose log was pruned
+(`ordo prune`, or the prune worker, which is off by default). There:
+
+- A cursor that has not moved since the space's first prune is right as it stands. The routine also gets the changes the older version would have skipped.
+- A cursor that lies before the first stored entry is converted. Nothing is delivered twice.
+- Any other cursor reads up to as many older entries again, once, as the prunes before it removed. A run can then repeat work it did before the upgrade.
+- Changes the older version skipped after a prune are delivered only if they fall in what is read again.
+
+To avoid the repeat, do not prune before the upgrade. Old and new replicas
+side by side move the same cursor in different units, so in a pruned space
+stop the old replicas first.
+
+**Upgrading from a version without run leases.** Old and new replicas can
+serve side by side during the rollout.
+
+- Do not leave an old replica running, or frozen, for longer than
+  `ORDO_TRIGGERS_ADOPT_GRACE_SECS` (30 minutes by default) beside new ones.
+  An old replica claims 16 routine runs at a time and runs them one after
+  another. Those it has not finished by then are run by a new replica too.
+- Such a run executes twice. None is lost.
 
 **No TLS, in either direction.** The binary serves plain HTTP and expects a
 proxy or an ingress to terminate; `ORDO_HOST_ADDR=0.0.0.0:8080` on a public
@@ -831,13 +859,33 @@ tables, mints custody for the system space, and serves with no program:
 Then, in either order:
 
 ```
-ordo apply <dir> --as <you> --direct                     # the first program
+ordo apply <dir> --host <door> --space system            # the first program
 ordo keys init --space <tenant> --as <you> --direct      # the first tenant's custody
 ```
 
-These two open the database from your machine, so they name `--direct`. No
-host can sign you in yet: nobody has applied a program or signed in, and the
-host refuses to boot a tenant with no custody. Without `--direct` and without
+**The first program goes through the door**, and needs no database settings.
+With the identity service, one of its people applies it. Without it, an owner
+named in `ORDO_DEPLOYMENT_OWNERS` does, signed in with their passkey on the
+app's sign-in page (`first-deployment.md`, step 7).
+
+Without the identity service, an owner is a row in `members`, and the first
+program creates that table. Until it exists:
+
+- A named owner may call `std.deployment.apply` and the read
+  `std.deployment.environments`, and nothing else. The door checks their
+  sign-in and their reauth as it does for any owner.
+- Everyone else is answered 403. `ordo apply --host` prints both ways in under
+  that refusal, and the boot log prints them while no program is applied.
+- A dev branch (`--branch`) is refused: it starts from a program.
+
+This ends when `members` exists, whether or not the program was activated. The
+running node then writes the owner rows, with no restart. A call that arrives in
+between is answered `server_busy` and can be sent again.
+
+`--direct` opens the database from your machine. Use it for the first program
+when no server is up or nobody can sign in yet:
+`ordo apply <dir> --as <you> --direct`. `ordo keys init` always names it: the
+host refuses to serve a tenant with no custody. Without `--direct` and without
 `--host` they refuse and name both flags. Each `--direct` use is written to
 `$direct_uses` before it runs. The next boot writes it to the security log as
 a `deploy` event with the act `direct-cli`, naming the command, the unix user

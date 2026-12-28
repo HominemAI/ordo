@@ -23,7 +23,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use ordo_conformance::{fixture_space, Fixture, Pg, FIXTURE, SEED};
+use ordo_conformance::{fixture_space, Fixture, Pg, RunOnPsql, FIXTURE, SEED};
 use ordo_crypto::{Anchor, KeyProvider, Purpose};
 use ordo_plan::cost::{classify_with, CostClass};
 use serde_json::Value;
@@ -286,6 +286,9 @@ struct Counting {
 }
 
 impl KeyProvider for Counting {
+    fn name(&self) -> &'static str {
+        "Counting"
+    }
     fn release(
         &self,
         space: &ordo_crypto::SpaceId,

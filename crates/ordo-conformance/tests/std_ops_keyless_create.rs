@@ -6,7 +6,7 @@
 //! rule 9 makes `rev` a statement about the ONE row the braces address by a
 //! unique key, and a keyless entity's create braces address none — so
 //! `ordo_plan::writes::set_mode` reads them as `SetMode::Create`, and the
-//! write protocol (`ordo_conformance::write::plan_write_stmt`) refuses `rev`
+//! write protocol (`ordo_write::write::plan_write_stmt`) refuses `rev`
 //! there by name: `invalid_binding_expr`. Every call to a keyless entity's
 //! derived `create` failed, unconditionally — `std.vendors.create` in this
 //! fixture among them (`std_library.rs::the_derived_surface_is_exactly_what_the_shapes_imply`
@@ -18,7 +18,7 @@
 //! and `categories` (`name: text unique` — keyed, and used by
 //! `std_library.rs` to assert `std.categories.put` exists).
 
-use ordo_conformance::{Fixture, Pg, WriteLog};
+use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
 
 fn seeded(name: &str) -> (Fixture, Pg) {
     let f = Fixture::load().expect("market fixture compiles");

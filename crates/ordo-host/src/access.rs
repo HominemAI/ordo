@@ -244,7 +244,9 @@ impl IdentityAccess {
     /// - **A deleted space is a space that does not exist** (PR 59
     ///   finding). The engine still holds its profile until this door is
     ///   rebuilt; its keys are already gone. Recorded as the engine records
-    ///   a space it has no profile for.
+    ///   a space it has no profile for. Its owner's own `std.space.delete`
+    ///   goes through: the keys go first, so a deletion that stopped halfway
+    ///   left rows only the same deletion takes away.
     /// - **A space that requires a second step refuses a session that
     ///   skipped it.** A person who signed in without naming the tenant met
     ///   no requirement then, and meets it here, for every op. Recorded with
@@ -257,10 +259,12 @@ impl IdentityAccess {
         &self,
         claims: &ordo_identity::TokenClaims,
         space: &str,
+        op: &str,
         for_a_person: bool,
     ) -> Option<ordo_secevent::RecordedDecision> {
         use ordo_secevent::RecordedDecision;
-        if self.erased(space) {
+        let finishes = op == crate::exit_ops::DELETE && !for_a_person;
+        if !finishes && self.erased(space) {
             return Some(RecordedDecision::NoProfileForSpace);
         }
         let levels = self.second_step.get()?;
@@ -649,12 +653,29 @@ impl IdentityAccess {
         let Some(peer) = self.peer.get() else {
             return peer_door::PeerDecision::Unknown;
         };
-        let decided = peer.decide(
+        let ispace = ordo_identity::principal::SpaceId(space.to_string());
+        let decided = peer.decide_call(
             token,
             space,
             op,
             self.console_home.get().map(String::as_str),
+            || self.engine.reads_in(&ispace, op),
         );
+        // A key is asked in the deployment's own space too, where a grantee
+        // deployment's call is not: the owner's rule for a tenant's key
+        // (2026-12-27), applied to every key.
+        let is_key = crate::grant_keys::is_key_shape(token);
+        let asks_reauth = || {
+            !matches!(
+                self.engine.step_up_in(&ispace, op, None),
+                ordo_identity::StepUpRequirement::None
+            )
+        };
+        if let peer_door::PeerDecision::AsItself { grantee, subject } = &decided {
+            if is_key && asks_reauth() && !peer.keys_pass_reauth() {
+                return peer_door::key_needs_reauth(grantee, op, subject.clone());
+            }
+        }
         let peer_door::PeerDecision::LetIn {
             grantee,
             from,
@@ -666,12 +687,11 @@ impl IdentityAccess {
         if self.erased(space) {
             return peer_door::not_let_in(&grantee, op, &from, subject);
         }
-        let ispace = ordo_identity::principal::SpaceId(space.to_string());
-        let asks_reauth = !matches!(
-            self.engine.step_up_in(&ispace, op, None),
-            ordo_identity::StepUpRequirement::None
-        );
-        if asks_reauth && !peer_door::LET_IN_PASSES_REAUTH {
+        if is_key {
+            if asks_reauth() && !peer.keys_pass_reauth() {
+                return peer_door::key_needs_reauth(&grantee, op, subject);
+            }
+        } else if asks_reauth() && !peer_door::LET_IN_PASSES_REAUTH {
             return peer_door::PeerDecision::Refused {
                 decision: ordo_secevent::RecordedDecision::StepUpRequired,
                 subject,
@@ -769,7 +789,7 @@ impl IdentityAccess {
                     .check(&claims, &ispace, op, ordo_identity::Timestamp(at))
                 {
                     Decision::Allow => {
-                        if let Some(why) = self.refused_after_allow(&claims, space, true) {
+                        if let Some(why) = self.refused_after_allow(&claims, space, op, true) {
                             return deny(subject, why, &person.0);
                         }
                         allowed(subject);
@@ -815,11 +835,12 @@ impl AccessChecker for IdentityAccess {
     async fn token_gate(&self, token: &str, op: &str) -> ordo_api::TokenGate {
         use ordo_secevent::{RecordedDecision, Subject};
 
+        // An API key is proved in memory, so the gate waits for nothing.
         // Another deployment's token: verified, its chain checked and its
         // person resolved here, where the door may wait (`peer_door`),
         // knowing the op, so a person new here is signed up only for an op
         // the grant covers. `check` then decides each op in memory.
-        if ordo_identity::peer_token::is_peer_shape(token) {
+        if peer_door::decides(token) {
             return match self.peer.get() {
                 Some(p) => p.admit(token, Some(op).filter(|o| !o.is_empty())).await,
                 None => ordo_api::TokenGate::Pass,
@@ -948,6 +969,11 @@ impl AccessChecker for IdentityAccess {
     }
 
     fn caller_kind(&self, token: &str) -> ordo_api::CallerKind {
+        // By its shape: such a token never verifies below, and one that
+        // proves nothing is no person either.
+        if peer_door::decides(token) {
+            return ordo_api::CallerKind::Grantee;
+        }
         let now = ordo_identity::Timestamp((self.now)());
         match ordo_identity::verify(&self.key, token, now) {
             Ok(c) if c.delegation.is_some() => ordo_api::CallerKind::Delegated,
@@ -981,11 +1007,12 @@ impl AccessChecker for IdentityAccess {
             DoorRefusal::UnregisteredOp => RecordedDecision::UnregisteredOp,
             DoorRefusal::DownloadOff => RecordedDecision::DownloadOff,
             DoorRefusal::DownloadNotForCaller => RecordedDecision::DownloadNotForCaller,
+            DoorRefusal::KeyFromBrowser => RecordedDecision::KeyFromBrowser,
         };
         let cspace = space.map(|s| ordo_commandlog::SpaceId(s.to_string()));
         // Another deployment's token: its person and grantee when the gate
         // saw it.
-        if let Some(t) = token.filter(|t| ordo_identity::peer_token::is_peer_shape(t)) {
+        if let Some(t) = token.filter(|t| peer_door::decides(t)) {
             let subject = self
                 .peer
                 .get()
@@ -1210,7 +1237,7 @@ impl AccessChecker for IdentityAccess {
     /// Another deployment's call refused by name: the grantee, the op, and
     /// the grant line or setting that would allow it (step G3).
     fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<ordo_api::PeerRefused> {
-        if !ordo_identity::peer_token::is_peer_shape(token) {
+        if !peer_door::decides(token) {
             return None;
         }
         let denied = |why: String| ordo_api::PeerRefused {
@@ -1270,7 +1297,7 @@ impl AccessChecker for IdentityAccess {
     /// Another deployment's chain, for the peer calls its op makes
     /// (step G5b).
     fn peer_chain(&self, token: &str) -> Vec<String> {
-        if !ordo_identity::peer_token::is_peer_shape(token) {
+        if !peer_door::decides(token) {
             return Vec::new();
         }
         self.peer
@@ -1282,10 +1309,32 @@ impl AccessChecker for IdentityAccess {
     /// Another deployment's calling space, for `std.space.setGrantee`
     /// (`plan-federation-service-spaces.md` I2).
     fn peer_from(&self, token: &str) -> Option<String> {
-        if !ordo_identity::peer_token::is_peer_shape(token) {
+        if !peer_door::decides(token) {
             return None;
         }
         self.peer.get()?.from_of(token)
+    }
+
+    /// Answered by the served door ([`crate::runtime::SwappableAccess`]),
+    /// which holds the tenants being set up. This engine knows of none.
+    fn not_ready(&self, _token: &str, _space: &str) -> Option<u64> {
+        None
+    }
+
+    /// Answered by the served door, which knows whether its last rebuild
+    /// read every space. One engine is as current as its construction.
+    fn behind(&self, _token: &str, _space: &str) -> bool {
+        false
+    }
+
+    /// Answered by the served door, which holds the address table.
+    async fn email_required(
+        &self,
+        _token: &str,
+        _principal: &str,
+        _op: &str,
+    ) -> Option<ordo_api::EmailGate> {
+        None
     }
 
     fn versions_disagree(&self, token: &str, space: &str, op: &str) -> Option<String> {
@@ -1338,7 +1387,7 @@ impl AccessChecker for IdentityAccess {
         // the realm table decides it (`plan-identity-service.md` 4.3). It
         // never reaches the HMAC verifier, and an app token never reaches
         // this branch.
-        if ordo_identity::peer_token::is_peer_shape(token) {
+        if peer_door::decides(token) {
             return self.check_peer(token, space, op, at, &stamp);
         }
         if ordo_identity::deployment_token::is_deployment_shape(token) {
@@ -1484,7 +1533,7 @@ impl AccessChecker for IdentityAccess {
             Decision::Allow => {
                 // The checks every allowed call meets, shared with the
                 // door for another deployment's call for a person.
-                if let Some(why) = self.refused_after_allow(&claims, space, false) {
+                if let Some(why) = self.refused_after_allow(&claims, space, op, false) {
                     let relationship = match why {
                         RecordedDecision::SecondStepRequired => {
                             ordo_secevent::relationship(&self.engine, &claims, &cspace)

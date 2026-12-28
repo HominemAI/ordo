@@ -1,5 +1,6 @@
 use ordo_exec::migrate;
 use ordo_schema::diff::Change;
+use serde_json::{json, Value};
 
 // ── the plan, as data ───────────────────────────────────────────────────
 
@@ -31,4 +32,28 @@ pub struct Assessed {
     /// Class B's freeze-estimate inputs: the entity's extent and the
     /// measured scan rate.
     pub extent: Option<(migrate::Extent, Option<f64>)>,
+}
+
+/// The write freeze a class B change is estimated to take on one database
+/// ([`migrate::freeze_estimate`]), as a plan reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Freeze {
+    pub spaces: i64,
+    pub rows: i64,
+    pub estimate: String,
+}
+
+impl Freeze {
+    /// `None` for a change that was not measured: every class but B.
+    pub fn of(assessed: &Assessed) -> Option<Freeze> {
+        assessed.extent.map(|(extent, rate)| Freeze {
+            spaces: extent.spaces,
+            rows: extent.rows,
+            estimate: migrate::freeze_estimate(extent.rows, rate),
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "estimate": self.estimate, "spaces": self.spaces, "rows": self.rows })
+    }
 }

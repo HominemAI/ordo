@@ -35,7 +35,6 @@ use serde_json::{json, Value};
 pub const SET_GRANTEE: &str = "std.space.setGrantee";
 /// The space's list.
 pub const GRANTEES: &str = "std.space.grantees";
-pub const OPS: [&str; 2] = [SET_GRANTEE, GRANTEES];
 
 /// The audit act for a calling space let in.
 pub const LET_IN: &str = "grantee-let-in";
@@ -432,7 +431,7 @@ pub async fn forget(pool: &Pool, space: &str) -> Result<(), PoolError> {
 }
 
 fn fault(e: PoolError) -> ExecError {
-    ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
+    ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string())
 }
 
 #[cfg(test)]

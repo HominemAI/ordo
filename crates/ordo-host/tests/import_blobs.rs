@@ -43,7 +43,7 @@ use std::sync::Arc;
 use ordo_api::blob::{BlobBody, BlobPort, BlobRequest, BlobVerb};
 use ordo_blob::{BlobPipeline, BlobPolicy, BlobStore, FsStore};
 use ordo_commandlog::store::Store;
-use ordo_conformance::{Fixture, Pg};
+use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::{Purpose, SpaceId};
 use ordo_exec::export::{export_space, ExportRequest, MemoryBundle, SealedMode};
 use ordo_exec::import::{import_space, ImportRequest, MemorySource};

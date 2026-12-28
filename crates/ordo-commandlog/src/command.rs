@@ -25,7 +25,8 @@ pub struct CommandId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CorrelationId(pub String);
 
-/// Actor attribution, the spec's closed taxonomy (§8). The `Display`
+/// Actor attribution, the spec's taxonomy (§8). This Ordo writes only the
+/// five forms it knows; it can read a later one ([`Actor::Unknown`]). The `Display`
 /// rendering is the **canonical form** — it is what appears in audit
 /// surfaces and what the hash chain encodes. Worker pods attribute as
 /// `System` with the deciding component's name (design §7 [pinned]).
@@ -45,6 +46,28 @@ pub enum Actor {
     Source(String),
     /// `system:retention` — the platform itself, by component.
     System(String),
+    /// A form this Ordo does not know, from a log a newer one wrote to.
+    /// Kept as written, so it encodes to the bytes it came from. Only
+    /// [`Actor::read`] makes one, so it never spells a known form.
+    Unknown(UnknownActor),
+}
+
+/// The attribution string of [`Actor::Unknown`], verbatim. The field is
+/// private: a value built by hand could spell `system:restore` and compare
+/// unequal to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownActor(String);
+
+impl UnknownActor {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for UnknownActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl Actor {
@@ -58,6 +81,9 @@ impl Actor {
     /// before it is the agent. Anything that is not one of the six forms is
     /// refused rather than guessed — an unattributable entry in the audit
     /// spine is worse than a loud decode failure.
+    ///
+    /// Strict on purpose. A stored entry is read with [`Actor::read`],
+    /// which keeps a form added after this Ordo was built.
     pub fn parse(s: &str) -> Result<Actor, crate::chain::DecodeError> {
         let bad = || crate::chain::DecodeError::BadActor(s.to_string());
         if let Some(rest) = s.strip_prefix("agent:") {
@@ -83,6 +109,30 @@ impl Actor {
             _ => Err(bad()),
         }
     }
+
+    /// Read a **stored** attribution: [`Actor::parse`], and a form with a
+    /// tag this Ordo does not know is kept as [`Actor::Unknown`].
+    ///
+    /// Such a form is `tag:name`, the tag in lowercase ASCII letters,
+    /// digits, `-` or `_`, the name not empty. A known tag with a malformed
+    /// rest is still refused. That needs a check of its own for `agent`
+    /// only, the one known tag whose name has a form: calling
+    /// `agent:ellanor` unknown would hide that the delegation names nobody.
+    pub fn read(s: &str) -> Result<Actor, crate::chain::DecodeError> {
+        Actor::parse(s).or_else(|e| match s.split_once(':') {
+            Some((tag, name))
+                if tag != "agent"
+                    && !tag.is_empty()
+                    && tag
+                        .bytes()
+                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+                    && !name.is_empty() =>
+            {
+                Ok(Actor::Unknown(UnknownActor(s.to_string())))
+            }
+            _ => Err(e),
+        })
+    }
 }
 
 impl std::fmt::Display for Actor {
@@ -96,6 +146,7 @@ impl std::fmt::Display for Actor {
             }
             Actor::Source(name) => write!(f, "source:{name}"),
             Actor::System(component) => write!(f, "system:{component}"),
+            Actor::Unknown(a) => write!(f, "{a}"),
         }
     }
 }
@@ -186,7 +237,7 @@ pub struct CommandGroup {
     /// `false` for every other group, including a platform command
     /// ([`crate`]'s membership surface) and including an owner's ordinary
     /// write. There is exactly one producer of `true`; see
-    /// `ordo_conformance::write`'s door step.
+    /// `ordo_write::write`'s door step.
     pub owner_administration: bool,
     /// **The second trailer bit** (`plan-opslog.md` D7, `plan-blob-chain.md`
     /// §4.3/§4.4). Set when a revert this group performed restored at least

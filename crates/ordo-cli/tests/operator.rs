@@ -3043,11 +3043,13 @@ fn prune_shows_the_floor_before_it_would_destroy_anything() {
     use support::door::{serve, tenant_door, token, DEP_MANAGER, DEP_OWNER};
     let db = "ordo_5f_cli_prune";
     let rt = tokio::runtime::Runtime::new().unwrap();
+    // One log for every write: it mints their correlations.
+    let log = Arc::new(Mutex::new(WriteLog::new()));
     let write = |pool: &Pool, f: &Arc<Fixture>, title: &str| {
         let x = logged(pool, f);
         rt.block_on(x.write_as(
             f.clone(),
-            Arc::new(Mutex::new(WriteLog::new())),
+            log.clone(),
             format!(r#"renameTask($task: "task_1", $title: "{title}")"#),
             "mem_1".into(),
         ))

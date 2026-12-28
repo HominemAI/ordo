@@ -16,7 +16,7 @@ use ordo_commandlog::{
 use ordo_conformance::Pg;
 use ordo_exec::undo;
 use ordo_exec::witness::Witness;
-use ordo_exec::{Pool, PoolConfig};
+use ordo_exec::{CommandLogTx, Pool, PoolConfig};
 use ordo_host::command_log_ops::{CommandLogOps, LOG_CONSUMERS, PRUNE_ACT, PRUNE_FLOOR, PRUNE_LOG};
 use ordo_host::tenants;
 use ordo_secevent::Recorder;

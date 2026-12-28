@@ -75,7 +75,6 @@ use serde_json::{json, Value};
 pub mod account;
 pub mod authenticators;
 pub mod claim;
-pub mod console;
 pub mod contact;
 pub mod decline;
 pub mod delegate;
@@ -391,13 +390,7 @@ pub async fn step_up(
         if bound_session.as_deref() != Some(session.id.0.as_str()) {
             return Err(StepUpFailure::OtherSession);
         }
-        // A console key session keeps its own short end: a touch makes it
-        // present, never longer (G15).
-        let ceiling = if console::is_console_session(&claims2) {
-            session.ceiling(auth2.console_session_secs())
-        } else {
-            session.ceiling(auth2.session_max_secs)
-        };
+        let ceiling = session.ceiling(auth2.session_max_secs);
         let expires = Timestamp(now.0.saturating_add(auth2.session_secs).min(ceiling.0));
         let dir = auth2.lock_directory();
         let spec = ordo_identity::refresh_presence(&dir, &claims2, &subject, expires)
@@ -634,11 +627,6 @@ pub async fn begin(State(auth): State<Option<SharedAuth>>, Json(body): Json<Valu
         auth.record_refusal("auth.begin", "malformed-request", now);
         return refused();
     };
-    // A console key (G14): a server's signed challenge, before the human
-    // check and never for a tenant.
-    if method == crate::console_keys::METHOD && body.get("tenant").is_none() {
-        return console::begin(&auth, &body, now).await;
-    }
     // A tenant's own provider (`plan-tenant-providers.md` §5).
     if let Some(t) = body.get("tenant").and_then(Value::as_str) {
         return tenant::begin(&auth, t, method, &body, now).await;
@@ -866,11 +854,6 @@ pub async fn complete(
         return refused();
     };
     let method = method.as_str();
-    // A console key (G14). Its own leg: no onboarding, no second step, no
-    // renewal cookie, no presence.
-    if method == crate::console_keys::METHOD && body.get("tenant").is_none() {
-        return console::complete(&auth, &body, now).await;
-    }
     // A tenant's own provider (`plan-tenant-providers.md` §6): resolved
     // from the tenant's database, and the arrival is at that tenant.
     let tenant_conn = match tenant::for_complete(&auth, &mut body, method, now).await {
@@ -1991,12 +1974,6 @@ pub async fn refresh(
         auth.record_refusal("auth.refresh", "token-unverified", now);
         return refused();
     };
-    // A console key session is renewed only by signing again, so a revoked
-    // key stops at its next sign-in (`plan-console.md` 8.2).
-    if console::is_console_session(&claims) {
-        auth.record_refusal("auth.refresh", "console-session-not-renewable", now);
-        return refused();
-    }
     // The lifetimes in force now for the tenant this session is for, so a
     // tenant's change reaches its sessions at their next refresh
     // ([`crate::session_policy`]).
@@ -2304,15 +2281,32 @@ fn ended() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The layer over every `/auth/*` route ([`auth_routes`]): a deployment
+/// token (3 segments) reaches none. It has no app session to manage: its
+/// session lives at the identity service (`plan-identity-service.md` 4.3).
+async fn no_deployment_token(
+    State(auth): State<Option<SharedAuth>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let (Some(auth), Some(token)) = (auth.as_ref(), bearer(req.headers())) {
+        if ordo_identity::deployment_token::is_deployment_shape(&token) {
+            let now = Timestamp((auth.now)());
+            auth.record_refusal(req.uri().path(), "deployment-token-at-auth-route", now);
+            return refused();
+        }
+    }
+    next.run(req).await
+}
+
 /// Every route under `/auth` and the WebAuthn well-known document, once.
 ///
 /// Both the in-process [`router`] and the served `serve::platform_router`
 /// call this, so a route added here is on both (defect 25ax: routes mounted on
 /// one list and not the other answered 404 from the real binary).
 ///
-/// Every route here sits under one layer, [`console::gate`], which keeps a
-/// console key session to the relayed touch and its logout. `auth` is the
-/// state that layer reads; it is the same the routes are given.
+/// Every route here sits under one layer, [`no_deployment_token`]. `auth` is
+/// the state that layer reads; it is the same the routes are given.
 pub fn auth_routes<S>(auth: Option<SharedAuth>) -> axum::Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -2426,7 +2420,10 @@ where
         .merge(claim::routes())
         .merge(contact::routes())
         // Last, so it covers every route above.
-        .route_layer(axum::middleware::from_fn_with_state(auth, console::gate))
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth,
+            no_deployment_token,
+        ))
 }
 
 /// A router carrying only the auth routes.

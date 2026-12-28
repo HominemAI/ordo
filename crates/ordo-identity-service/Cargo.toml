@@ -43,11 +43,8 @@ rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 ordo-identity = { path = "../ordo-identity", features = ["test-support"] }
-# `tests/import.rs` makes a console database with the console's own
-# migrations and sign-up, so the import is tested against the real rows.
-ordo-console = { path = "../ordo-console" }
-# `tests/import.rs` builds the service's settings the way the one image's
-# supervisor does, from the console's alone, to prove the upgrade.
+# `tests/one_image.rs` builds the service's settings the way the one image's
+# supervisor does, from the console's alone.
 ordo-supervisor = { path = "../ordo-supervisor" }
 tower ={ version = "0.5", features = ["util"] }
 

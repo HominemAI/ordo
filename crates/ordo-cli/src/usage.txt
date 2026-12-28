@@ -59,11 +59,6 @@ usage:
       descriptor's path in ORDO_INTERFACE_PATH — the seam, not a
       generator, and a failing one prints its output without stopping
       the loop.
-  ordo console recover [--owner <id>]
-      the console's lockout failsafe, run inside the image: prints a
-      one-time setup code that enrols a new console passkey, and writes
-      the time and unix user to the console's audit log. When the code
-      is used, every console session ends.
   ordo plan  <dir|file.ordo> --host <h> [--token <t> --space <s>]
       what applying the program would do to the running deployment,
       worked out by the deployment and not done (`std.deployment.plan`):
@@ -207,13 +202,6 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       writes by hand. `--host`, `--token` and `--space` are `apply`'s own
       flags and resolve the same way; see `apply` above for the defaults,
       the environment forms and where the token comes from.
-  ordo console-key revoke --id <ck-...> --host <h> --token <t> --space <s>
-      revoke a console's key at the deployment
-      (`std.deployment.revokeConsoleKey`). Every session the key signed in
-      ends at once; the console must be linked again. The token is the
-      deployment owner's own sign-in with a passkey touch: this op is
-      never exempt from step-up. `--host`, `--token` and `--space` resolve
-      as for `apply`.
   ordo peers key|register-key|rotate-key [--overlap-secs <n>] --host <h> [--token <t> --space <s>]
       this deployment's key towards the deployments it shares data with.
       `ordo peers key --direct [--db <db>]` reads this machine's settings

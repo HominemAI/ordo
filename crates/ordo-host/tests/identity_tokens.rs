@@ -552,19 +552,34 @@ async fn an_app_token_never_reaches_the_identity_service() {
     assert_eq!(issuer.hits(), before, "no fetch for an app token");
 }
 
-#[tokio::test]
-async fn a_door_with_no_identity_service_refuses_every_deployment_token() {
-    let d = IdentityAccess::new(
+/// A door with no identity service wired.
+fn door_alone() -> IdentityAccess {
+    IdentityAccess::new(
         AccessEngine::new(),
         TokenKey::from_secret(SECRET),
         Box::new(|| NOW),
         Arc::new(Metrics::new()),
     )
-    .with_console_home(HOME);
+    .with_console_home(HOME)
+}
+
+#[tokio::test]
+async fn a_door_with_no_identity_service_refuses_every_deployment_token() {
+    let d = door_alone();
     let t = sign(&claims(Kind::Person, Some(NOW)), &key(1));
     assert!(matches!(d.check(&t, HOME, COST), AccessDecision::Deny));
     assert!(!d.presence_required(&t, HOME, APPLY));
     assert!(!d.token_known(&t), "no live stream either");
+    let why = d.no_identity_service(&t).expect("the settings are named");
+    for setting in [
+        "ORDO_IDENTITY_DATABASE_URL",
+        "ORDO_IDENTITY_DATABASE_URL_FILE",
+        "ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true",
+    ] {
+        assert!(why.contains(setting), "{setting}: {why}");
+    }
+    // An app token is not told: it was never the identity service's.
+    assert_eq!(d.no_identity_service("v1.app"), None);
 }
 
 #[tokio::test]
@@ -664,21 +679,23 @@ async fn the_security_events_route_gives_the_realm_answer() {
     issuer.publish(&[&k]);
     let d = door(&issuer.url, IdentityKeyStore::memory()).await;
     d.keys.boot().await.expect("booted");
-    let deployment = ordo_host::deploy::Deployment::pinned(
-        "events-route-test",
-        f.clone(),
-        ordo_exec::Executor {
-            pool: pool.clone(),
-            schema: f.schema.clone(),
-            registry: f.registry.clone(),
-            keys: f.keys.clone(),
-            space: ordo_conformance::fixture_space(),
-        },
-    );
+    let deployment = |f: &Arc<ordo_conformance::Fixture>| {
+        ordo_host::deploy::Deployment::pinned(
+            "events-route-test",
+            f.clone(),
+            ordo_exec::Executor {
+                pool: pool.clone(),
+                schema: f.schema.clone(),
+                registry: f.registry.clone(),
+                keys: f.keys.clone(),
+                space: ordo_conformance::fixture_space(),
+            },
+        )
+    };
     let state = ordo_host::serve::PlatformState::new(
         Arc::new(d.door),
-        deployment,
-        pool,
+        deployment(&f),
+        pool.clone(),
         f.keys.clone(),
         HOME.to_string(),
         Arc::new(Metrics::new()),
@@ -717,40 +734,36 @@ async fn the_security_events_route_gives_the_realm_answer() {
     );
     let fresh = sign(&claims(Kind::Person, Some(NOW - 10)), &k);
     // Past the door: this state has no security stream, so the route says so.
-    assert_ne!(get(fresh).await.0, StatusCode::FORBIDDEN);
-}
+    assert_ne!(get(fresh.clone()).await.0, StatusCode::FORBIDDEN);
 
-/// With `ORDO_IDENTITY_URL` set the console calls the door as the person,
-/// so a console key session (G14) minted before the setting was set
-/// reaches nothing, not even a read in the home space, and the record
-/// says why (`plan-identity-service.md` 6).
-#[tokio::test]
-async fn a_console_key_session_reaches_nothing_while_the_door_verifies_deployment_tokens() {
-    let issuer = Issuer::start().await;
-    let k = key(1);
-    issuer.publish(&[&k]);
-    let d = door(&issuer.url, IdentityKeyStore::memory()).await;
-    let session = ordo_identity::SessionClaim::starting_at(ordo_identity::Timestamp(NOW)).with_via(
-        format!("{}ck-{:032x}", ordo_host::console_keys::VIA_PREFIX, 7),
+    // A door with no identity service refuses the same person, naming the
+    // settings that turn it on.
+    let alone = ordo_host::serve::PlatformState::new(
+        Arc::new(door_alone()),
+        deployment(&f),
+        pool.clone(),
+        f.keys.clone(),
+        HOME.to_string(),
+        Arc::new(Metrics::new()),
     );
-    let spec = ordo_identity::TokenSpec {
-        principal: PrincipalId("usr_owner".into()),
-        expires: ordo_identity::Timestamp(NOW + 900),
-        client: None,
-        user_presence_at: Some(ordo_identity::Timestamp(NOW)),
-        capability: None,
-        delegation: None,
-        session: Some(session),
-    };
-    let t = ordo_identity::token::mint(&TokenKey::from_secret(SECRET), &spec);
-    assert_eq!(allowed(d.door.check(&t, HOME, COST)), None);
-    assert_eq!(allowed(d.door.check(&t, HOME, APPLY)), None);
-    let decisions: Vec<_> = d.record().into_iter().filter_map(|(_, d)| d).collect();
-    assert!(!decisions.is_empty());
+    let res = ordo_host::serve::platform_router(alone)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/security/events?space={HOME}"))
+                .header("authorization", format!("Bearer {fresh}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("ORDO_IDENTITY_DATABASE_URL"), "{body}");
     assert!(
-        decisions
-            .iter()
-            .all(|d| *d == RecordedDecision::ConsoleKeyClosed),
-        "{decisions:?}"
+        body.contains("ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true"),
+        "{body}"
     );
 }

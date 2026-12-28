@@ -37,8 +37,6 @@ pub const DATABASE_POOL_ENV: &str = "ORDO_IDENTITY_DATABASE_POOL_SIZE";
 pub const DATABASE_BESIDE_CONSOLE_ENV: &str = "ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER";
 /// The database the service makes beside the console's.
 pub const BESIDE_CONSOLE_DB: &str = "ordo_identity";
-pub const IMPORT_CONSOLE_URL_ENV: &str = "ORDO_IDENTITY_IMPORT_CONSOLE_URL";
-pub const IMPORT_CONSOLE_URL_FILE_ENV: &str = "ORDO_IDENTITY_IMPORT_CONSOLE_URL_FILE";
 pub const KEY_FILE_ENV: &str = "ORDO_IDENTITY_KEY_FILE";
 /// The service's volume: its key file by default, and the first invite.
 pub const DATA_DIR_ENV: &str = "ORDO_IDENTITY_DATA_DIR";
@@ -73,8 +71,10 @@ pub const PROXY_HEADER_ENV: &str = "ORDO_PROXY_HEADER";
 pub const PROXY_TRUSTED_ENV: &str = "ORDO_PROXY_TRUSTED";
 pub const KEY_ROTATE_DAYS_ENV: &str = "ORDO_IDENTITY_KEY_ROTATE_DAYS";
 
-/// The console's own database setting: boot refuses to share it.
+/// The console's own database setting: boot refuses to share it, and
+/// [`DATABASE_BESIDE_CONSOLE_ENV`] makes the service's own on its server.
 pub const CONSOLE_DATABASE_URL_ENV: &str = "ORDO_CONSOLE_DATABASE_URL";
+pub const CONSOLE_DATABASE_URL_FILE_ENV: &str = "ORDO_CONSOLE_DATABASE_URL_FILE";
 /// The deployment's own database settings: boot refuses to share it.
 pub const DEPLOYMENT_PG_HOST_ENV: &str = "ORDO_PG_HOST";
 pub const DEPLOYMENT_PG_PORT_ENV: &str = "ORDO_PG_PORT";
@@ -235,9 +235,6 @@ pub struct IdentityConfig {
     pub rp_id: String,
     pub data_dir: PathBuf,
     pub key_file: PathBuf,
-    /// The console's database, read once at first start (6.1). `None`
-    /// means no import.
-    pub import_console: Option<PoolConfig>,
     /// Pages that may ask for a token from a browser, with credentials.
     pub client_origins: Vec<Origin>,
     /// The deployment handle tokens name in `aud`.
@@ -282,13 +279,13 @@ impl IdentityConfig {
             pool_size,
             "postgres://ordo_identity@db.internal:5432/ordo_identity",
         )?;
-        let import_console = database_setting(
+        let console = database_setting(
             get,
-            IMPORT_CONSOLE_URL_ENV,
-            IMPORT_CONSOLE_URL_FILE_ENV,
+            CONSOLE_DATABASE_URL_ENV,
+            CONSOLE_DATABASE_URL_FILE_ENV,
             1,
             "postgres://ordo_console@db.internal:5432/ordo_console",
-        )?;
+        );
         // The one on/off reader (AGENTS.md rule 9).
         let beside = ordo_env::switch_from(get(DATABASE_BESIDE_CONSOLE_ENV).as_deref(), false)
             .map_err(|e| {
@@ -298,10 +295,16 @@ impl IdentityConfig {
                     format!("{DATABASE_BESIDE_CONSOLE_ENV}: {e}"),
                 )
             })?;
-        let (database, create_beside) = match (own, &import_console) {
+        // Opted in: the service makes its own database beside the console's,
+        // with the console's role, on the console's server. Only then must
+        // the console's setting be readable.
+        let console = if beside && own.is_none() {
+            console?
+        } else {
+            console.ok().flatten()
+        };
+        let (database, create_beside) = match (own, &console) {
             (Some(db), _) => (db, None),
-            // Opted in: the service makes its own database beside the
-            // console's, with the console's role, on the console's server.
             (None, Some(console)) if beside => (
                 PoolConfig {
                     db: BESIDE_CONSOLE_DB.to_string(),
@@ -318,13 +321,13 @@ impl IdentityConfig {
                         "Set {DATABASE_URL_ENV} (or {DATABASE_URL_FILE_ENV}, the file form) to a \
                          database of the identity service's own, for example \
                          postgres://ordo_identity@db.internal:5432/ordo_identity, or set \
-                         {DATABASE_BESIDE_CONSOLE_ENV}=true (with {IMPORT_CONSOLE_URL_ENV}) so \
+                         {DATABASE_BESIDE_CONSOLE_ENV}=true (with {CONSOLE_DATABASE_URL_ENV}) so \
                          the service makes {BESIDE_CONSOLE_DB} on the console's database server"
                     ),
                 ))
             }
         };
-        refuse_shared_database(&database, import_console.as_ref(), get)?;
+        refuse_shared_database(&database, console.as_ref(), get)?;
 
         let origin_text = get(ORIGIN_ENV)
             .map(|o| o.trim().to_string())
@@ -479,7 +482,6 @@ impl IdentityConfig {
             rp_id,
             data_dir,
             key_file,
-            import_console,
             client_origins,
             deployment,
             provisioner_key,
@@ -641,30 +643,17 @@ fn refuse_shared_database(
             ));
         }
     }
-    // The console's database, as the import names it and as the console's
-    // own setting names it when this process can see it.
-    let console_own = ordo_env::secret_from(CONSOLE_DATABASE_URL_ENV, get, &|p| {
-        std::fs::read_to_string(p)
-    })
-    .ok()
-    .flatten()
-    .and_then(|u| parse_database_url(&u, 1).ok());
-    for (named_by, c) in [
-        (IMPORT_CONSOLE_URL_ENV, console),
-        (CONSOLE_DATABASE_URL_ENV, console_own.as_ref()),
-    ] {
-        if let Some(c) = c {
-            if same_database(&c.db, &c.host, c.port, own) {
-                return Err(IdentityError::setting(
-                    DATABASE_URL_ENV,
-                    format!(
-                        "names database `{}` on {}:{}, which is the console's own database \
-                         ({named_by})",
-                        own.db, own.host, own.port
-                    ),
-                    fix,
-                ));
-            }
+    if let Some(c) = console {
+        if same_database(&c.db, &c.host, c.port, own) {
+            return Err(IdentityError::setting(
+                DATABASE_URL_ENV,
+                format!(
+                    "names database `{}` on {}:{}, which is the console's own database \
+                     ({CONSOLE_DATABASE_URL_ENV})",
+                    own.db, own.host, own.port
+                ),
+                fix,
+            ));
         }
     }
     Ok(())
@@ -886,7 +875,6 @@ mod tests {
             c.key_file,
             PathBuf::from("/var/lib/ordo-identity/identity.key")
         );
-        assert!(c.import_console.is_none());
     }
 
     #[test]
@@ -1007,24 +995,16 @@ mod tests {
             DATABASE_URL_ENV
         );
         let e = with(&[(
-            IMPORT_CONSOLE_URL_ENV,
+            CONSOLE_DATABASE_URL_ENV,
             "host=/tmp user=console dbname=ordo_identity",
         )])
         .unwrap_err();
         assert_eq!(e.setting_name(), Some(DATABASE_URL_ENV));
-        assert!(e.to_string().contains(IMPORT_CONSOLE_URL_ENV), "{e}");
-        assert_eq!(
-            refused(&[(
-                CONSOLE_DATABASE_URL_ENV,
-                "host=/tmp user=console dbname=ordo_identity"
-            )]),
-            DATABASE_URL_ENV
-        );
-        let ok = with(&[(
-            IMPORT_CONSOLE_URL_ENV,
+        assert!(e.to_string().contains(CONSOLE_DATABASE_URL_ENV), "{e}");
+        assert!(with(&[(
+            CONSOLE_DATABASE_URL_ENV,
             "host=/tmp user=console dbname=ordo_console",
         )])
-        .unwrap();
-        assert_eq!(ok.import_console.unwrap().db, "ordo_console");
+        .is_ok());
     }
 }

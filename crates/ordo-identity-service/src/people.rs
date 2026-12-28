@@ -1,8 +1,7 @@
 //! Deployment people (`plan-identity-service.md` 2.2, 5.7).
 //!
 //! A person is `p_…`, a display name and a role (`admin`, the only one).
-//! People arrive by invite (session 2) or by the console import (session
-//! 3); both call [`add`] inside their own transaction. Access ends with
+//! People arrive by invite, which calls [`add`] inside its own transaction. Access ends with
 //! [`end`], which ends every session, voids recovery codes and revokes the
 //! unspent invites the person issued. The last live admin cannot be ended.
 

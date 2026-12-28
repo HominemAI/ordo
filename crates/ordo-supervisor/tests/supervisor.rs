@@ -129,10 +129,6 @@ fn base_env(dir: &Path, run: &Path) -> BTreeMap<String, String> {
             dir.join("identity.env").display().to_string(),
         ),
         (
-            "ORDO_CONSOLE_FAKE_FORGET_OUT",
-            dir.join("forget.log").display().to_string(),
-        ),
-        (
             "ORDO_FAKE_STARTS",
             dir.join("deployment.starts").display().to_string(),
         ),
@@ -298,16 +294,18 @@ async fn three_children_start_each_with_only_its_own_settings_and_the_identity_d
     assert_eq!(id["ORDO_IDENTITY_RP_ID"], "localhost");
     assert_eq!(id["ORDO_IDENTITY_CLIENT_ORIGINS"], "http://localhost:8081");
     assert_eq!(
-        id["ORDO_IDENTITY_IMPORT_CONSOLE_URL_FILE_CONTENT"],
+        id["ORDO_CONSOLE_DATABASE_URL_FILE_CONTENT"],
         "postgres://console:pw@console-db:5432/ordo_console"
     );
     assert_eq!(
         id["ORDO_IDENTITY_DATABASE_URL_FILE_CONTENT"],
         "postgres://identity:pw@console-db:5432/ordo_identity"
     );
-    assert!(id["ORDO_IDENTITY_IMPORT_CONSOLE_URL_FILE"].starts_with(&h.run.display().to_string()));
+    assert!(id["ORDO_CONSOLE_DATABASE_URL_FILE"].starts_with(&h.run.display().to_string()));
     assert!(!id.contains_key("ORDO_IDENTITY_DATABASE_URL"));
-    assert!(!id.keys().any(|k| k.starts_with("ORDO_CONSOLE_")));
+    assert!(!id.keys().any(
+        |k| k.starts_with("ORDO_CONSOLE_") && !k.starts_with("ORDO_CONSOLE_DATABASE_URL_FILE")
+    ));
     assert!(!id.contains_key("ORDO_TOKEN_KEY_FILE"));
 
     let console = h.env_of("console");
@@ -604,73 +602,14 @@ async fn an_apply_is_checked_comes_up_and_survives_a_restart() {
     assert!(h.log().contains("ignored: ORDO_SPACE"), "{}", h.log());
 }
 
-/// The upgrade forgets the old console key itself (step 6 made a console
-/// on the identity service refuse to boot while it holds one): before the
-/// console's first start in each boot the supervisor runs
-/// `ordo-console forget-door-key` as the console, named `ordo-supervisor`
-/// in the console's audit row. A failure is tried again before the next
-/// start; a later console restart does not run it again.
+/// **An identity service the supervisor does not run**: at an address
+/// elsewhere, or on this machine with no database named here. The console
+/// is wired to it, and none is started.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_old_console_key_is_forgotten_before_the_console_starts() {
-    let h = start_with("forget", |e| {
-        e.insert(
-            "ORDO_CONSOLE_FAKE_FORGET_SAYS".into(),
-            "forgot the console key ck-old".into(),
-        );
-    })
-    .await;
-    let pids = h.all_ready().await;
-    let forget = || std::fs::read_to_string(h.dir.join("forget.log")).unwrap_or_default();
-    assert_eq!(forget(), "USER=ordo-supervisor\n");
-    assert!(
-        h.log()
-            .contains("forget-door-key: forgot the console key ck-old"),
-        "{}",
-        h.log()
-    );
-    kill(pids[&ChildName::Console]);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while h.client.status(ChildName::Console).await.unwrap().restarts == 0
-        || h.client.status(ChildName::Console).await.unwrap().state != ChildState::Ready
-    {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(forget(), "USER=ordo-supervisor\n", "ran again on a restart");
-
-    let failing = start_with("forget-fail", |e| {
-        e.insert("ORDO_CONSOLE_FAKE_FORGET".into(), "fail".into());
-        e.insert("ORDO_CONSOLE_FAKE_MODE".into(), "crash".into());
-    })
-    .await;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let runs = std::fs::read_to_string(failing.dir.join("forget.log"))
-            .unwrap_or_default()
-            .lines()
-            .count();
-        if runs >= 2 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{}", failing.log());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        failing.log().contains("forget-door-key failed"),
-        "{}",
-        failing.log()
-    );
-}
-
-/// **An identity service the supervisor does not run** is one too: at an
-/// address elsewhere, or on this machine with no database named here. The
-/// console is on it either way and refuses to boot holding a console key,
-/// so the key is forgotten first and the upgrade needs no step by hand.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_old_console_key_is_forgotten_when_the_identity_service_is_elsewhere() {
+async fn an_identity_service_run_elsewhere_is_wired_and_none_is_started() {
     for (name, url) in [
-        ("forget-elsewhere", "https://auth.example.com"),
-        ("forget-beside", "http://127.0.0.1:9"),
+        ("id-elsewhere", "https://auth.example.com"),
+        ("id-beside", "http://127.0.0.1:9"),
     ] {
         let h = start_with(name, |e| {
             e.remove("ORDO_IDENTITY_DATABASE_URL");
@@ -685,11 +624,7 @@ async fn the_old_console_key_is_forgotten_when_the_identity_service_is_elsewhere
         let id = h.client.status(ChildName::Identity).await.unwrap();
         assert_eq!((id.state, id.pid), (ChildState::Stopped, None), "{name}");
         assert_eq!(h.env_of("console")["ORDO_IDENTITY_URL"], url, "{name}");
-        assert_eq!(
-            std::fs::read_to_string(h.dir.join("forget.log")).unwrap_or_default(),
-            "USER=ordo-supervisor\n",
-            "{name}"
-        );
+        assert!(h.health_live().contains("\"identity\":\"stopped\""));
     }
 }
 
@@ -786,53 +721,43 @@ async fn a_live_spec_that_does_not_open_starts_everything_from_revision_one() {
     assert!(kept, "the unopened file was not kept");
 }
 
-/// Owner, 2026-10-30: the identity database is explicit, or opted into.
-/// An upgraded container that names neither runs as before: the identity
-/// service is not started, the console and the deployment get no identity
-/// wiring, the old console key is not forgotten (the console still signs
-/// in with it), and the log names both settings.
+/// Owner, 2026-10-30: the identity database is explicit, or opted into. A
+/// container that names neither, and no service elsewhere, does not start:
+/// deployment people would have nowhere to sign in. The refusal names both
+/// settings, and no child runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn with_no_identity_database_the_identity_service_is_not_started() {
-    let h = start_with("no-identity", |e| {
-        e.remove("ORDO_IDENTITY_DATABASE_URL");
-    })
-    .await;
-    h.wait_ready(ChildName::Console).await;
-    h.wait_ready(ChildName::Deployment).await;
-    let id = h.client.status(ChildName::Identity).await.unwrap();
-    assert_eq!((id.state, id.pid), (ChildState::Stopped, None));
-    assert!(id
-        .privilege
-        .note
-        .as_deref()
-        .unwrap_or_default()
-        .contains("ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER"));
-    let console = h.env_of("console");
-    assert!(
-        !console.keys().any(|k| k.starts_with("ORDO_IDENTITY_")),
-        "{console:?}"
-    );
-    let dep = h.env_of("deployment");
-    assert!(
-        !dep.keys().any(|k| k.starts_with("ORDO_IDENTITY_")),
-        "{dep:?}"
-    );
-    assert!(
-        !h.dir.join("identity.env").exists(),
-        "the identity service ran"
-    );
-    assert_eq!(
-        std::fs::read_to_string(h.dir.join("forget.log")).unwrap_or_default(),
-        "",
-        "the console key was forgotten though the console still needs it"
-    );
-    let log = h.log();
-    assert!(log.contains("ORDO_IDENTITY_DATABASE_URL"), "{log}");
-    assert!(
-        log.contains("ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true"),
-        "{log}"
-    );
-    assert!(h.health_live().contains("\"identity\":\"stopped\""));
+async fn with_no_identity_service_configured_the_supervisor_refuses_to_start() {
+    let (dir, run) = dirs("no-identity");
+    for share in [None, Some("false")] {
+        let mut env = base_env(&dir, &run);
+        env.remove("ORDO_IDENTITY_DATABASE_URL");
+        if let Some(v) = share {
+            env.insert("ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER".into(), v.into());
+        }
+        let mut proc = spawn(&dir, &run, &env, "supervisor.log");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(s) = proc.try_wait().unwrap() {
+                break s;
+            }
+            if Instant::now() > deadline {
+                let _ = proc.kill();
+                panic!("it started with no identity service");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(status.code(), Some(2));
+    }
+    let log = std::fs::read_to_string(dir.join("supervisor.log")).unwrap();
+    assert_eq!(log.matches("refusing to start").count(), 2, "{log}");
+    for setting in [
+        "ORDO_IDENTITY_DATABASE_URL is not set",
+        "ORDO_IDENTITY_DATABASE_URL_FILE",
+        "ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true",
+    ] {
+        assert!(log.contains(setting), "{setting}: {log}");
+    }
+    assert!(!dir.join("console.env").exists(), "the console ran");
 
     // The opt-in starts it, wired.
     let h = start_with("share-db", |e| {

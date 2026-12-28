@@ -1637,7 +1637,12 @@ fn refusal(state: &PlatformState, headers: &HeaderMap, space: &str, op: &str) ->
         Some(token) if state.access.presence_required(&token, space, op) => {
             ApiError::presence_required(op).into_response()
         }
-        _ => denied(),
+        // No identity service to check a deployment person with.
+        Some(token) => match state.access.no_identity_service(&token) {
+            Some(why) => ApiError::new(ErrorCode::AccessDenied, why).into_response(),
+            None => denied(),
+        },
+        None => denied(),
     }
 }
 

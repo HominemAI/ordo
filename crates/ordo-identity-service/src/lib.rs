@@ -12,15 +12,13 @@
 //! - settings ([`config`]), the one error ([`error`]), the database
 //!   ([`store`]), signing keys and the JWKS ([`keys`]), the token
 //!   ([`token`]), the audit chain ([`audit`]);
-//! - people ([`people`]), sessions ([`sessions`]), passkeys moved from the
-//!   console ([`passkeys`]), recovery codes ([`recovery`]), invites
+//! - people ([`people`]), sessions ([`sessions`]), passkeys
+//!   ([`passkeys`]), recovery codes ([`recovery`]), invites
 //!   ([`invites`]), CLI grants ([`cli`]), machine keys ([`machine`]),
 //!   guessing limits ([`throttle`]);
 //! - what each call does ([`flows`]), its HTTP shape ([`routes`]), boot,
 //!   first start and serving ([`server`]), and the host commands
 //!   ([`commands`]).
-//!
-//! The console import (6.1) and its RP ID warning (6.2): [`import`].
 //!
 //! Many deployments in one service, each with its own members, client
 //! origins and return URLs: [`deployments`].
@@ -39,7 +37,6 @@ pub mod deployments;
 pub mod error;
 pub mod exchange;
 pub mod flows;
-pub mod import;
 pub mod invites;
 pub mod keys;
 pub mod machine;

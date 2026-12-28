@@ -1,8 +1,7 @@
 //! Recovery codes (`plan-identity-service.md` 2.1, 2.2).
 //!
 //! Ten single-use codes per person, shown once at sign-up and on renewal.
-//! The shape and the hashing are `ordo_identity::codes` and argon2id, the
-//! console's, so codes the console printed keep working once moved (6.1).
+//! The shape and the hashing are `ordo_identity::codes` and argon2id.
 //! A code signs a browser in with a session that may only enrol a new
 //! passkey; enrolling one retires the person's other passkeys and issues a
 //! new set.

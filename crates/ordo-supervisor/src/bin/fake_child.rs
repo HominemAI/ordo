@@ -13,8 +13,6 @@
 //! - `<P>ENV_OUT`: a file the whole environment is written to, with the
 //!   content of each `*_FILE` it names as `<NAME>_FILE_CONTENT`.
 //!   `<P>ENV_PLAIN` set: the environment only, no secret's content.
-//! - `<P>FORGET_OUT`: `forget-door-key` appends `USER=<user>` here and
-//!   says `<P>FORGET_SAYS`; `<P>FORGET=fail` makes it fail.
 //! - Where it listens: `ORDO_HOST_ADDR`, `ORDO_CONSOLE_LISTEN` or
 //!   `ORDO_IDENTITY_LISTEN`.
 
@@ -51,26 +49,6 @@ fn main() {
                 std::process::exit(1);
             }
             println!("settings ok");
-            return;
-        }
-        Some("forget-door-key") => {
-            if let Some(path) = fake("FORGET_OUT") {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    let _ = writeln!(f, "USER={}", var("USER").unwrap_or_default());
-                }
-            }
-            if fake("FORGET").as_deref() == Some("fail") {
-                eprintln!("the console database did not answer");
-                std::process::exit(1);
-            }
-            println!(
-                "{}",
-                fake("FORGET_SAYS").unwrap_or_else(|| "no console key was held".into())
-            );
             return;
         }
         _ => {}

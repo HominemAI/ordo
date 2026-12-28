@@ -1,6 +1,6 @@
 //! The authorization matrix's deployment: the real `ordo-host` binary on
 //! real Postgres, with the fixture program `authz.ordo`, passkey sign-in,
-//! a file store, share links, delegation and console keys switched on.
+//! a file store, share links and delegation switched on.
 //!
 //! Nothing here builds the server's parts by hand. The test talks to the
 //! binary over a raw socket, so it can send what a browser never would: a

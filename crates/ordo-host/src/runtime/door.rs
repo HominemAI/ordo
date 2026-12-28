@@ -122,9 +122,6 @@ pub(super) struct PlatformWiring<'a> {
     /// A person's verified email address and the requirement, shared with
     /// the sign-in routes and the door. `None` without authentication.
     pub(super) contact: Option<Arc<crate::contact_email::ContactEmails>>,
-    /// Console keys, shared with the sign-in routes (G14). `None` with no
-    /// sign-in.
-    pub(super) console_keys: Option<Arc<crate::console_keys::ConsoleKeys>>,
     /// The app secrets (backend functions), shared with [`Runtime::secrets`].
     pub(super) secrets: &'a Arc<crate::secrets::SecretStore>,
     /// What a completed credential reset does to the person's second factors.
@@ -603,7 +600,7 @@ fn listeners_served(serving: Option<&Arc<Deployment>>) -> crate::command_log_ops
     })
 }
 
-/// The sign-in settings ops, touches, secrets, function runs, console keys,
+/// The sign-in settings ops, touches, secrets, function runs,
 /// guests and admission.
 async fn with_account_ops(
     mut ops: crate::platform_ops::PlatformOps,
@@ -646,14 +643,6 @@ async fn with_account_ops(
         stream: Some(stream.clone()),
         now: now.clone(),
     }));
-    if let Some(keys) = w.console_keys.clone() {
-        ops = ops.with_console_keys(Arc::new(crate::console_keys::ConsoleKeyOps {
-            keys,
-            revocations: w.access.revocations.clone(),
-            now: now.clone(),
-            stream: Some(stream.clone()),
-        }));
-    }
     ops = ops.with_guest(Arc::new(crate::auth::guest::GuestOps {
         store: crate::auth::guest::GuestStore::new(w.pool.clone()),
         home: w.home.0.clone(),

@@ -169,9 +169,6 @@ pub struct AuthState {
     /// the routes answer `auth_unconfigured` and nobody is required to have
     /// one.
     pub(super) contact: std::sync::OnceLock<Arc<crate::contact_email::ContactEmails>>,
-    /// Console keys (`plan-console.md` 8.2, G14). Set once. Absent, the
-    /// `console` method is refused like any method this deployment lacks.
-    pub(super) console_keys: std::sync::OnceLock<Arc<crate::console_keys::ConsoleKeys>>,
 }
 
 impl AuthState {
@@ -239,7 +236,6 @@ impl AuthState {
             tenant_connections: std::sync::OnceLock::new(),
             consent: std::sync::OnceLock::new(),
             contact: std::sync::OnceLock::new(),
-            console_keys: std::sync::OnceLock::new(),
         }
     }
 
@@ -250,22 +246,6 @@ impl AuthState {
 
     pub fn contact(&self) -> Option<&Arc<crate::contact_email::ContactEmails>> {
         self.contact.get()
-    }
-
-    /// Give the `console` method its keys. Once.
-    pub fn wire_console_keys(&self, keys: Arc<crate::console_keys::ConsoleKeys>) {
-        let _ = self.console_keys.set(keys);
-    }
-
-    pub fn console_keys(&self) -> Option<&Arc<crate::console_keys::ConsoleKeys>> {
-        self.console_keys.get()
-    }
-
-    /// How long a console key session lasts, when console keys are wired.
-    pub(super) fn console_session_secs(&self) -> u64 {
-        self.console_keys()
-            .map(|k| k.session_secs)
-            .unwrap_or(crate::console_keys::DEFAULT_SESSION_SECS)
     }
 
     /// Give the delegation routes the ceremony. Once.

@@ -23,7 +23,7 @@
 //! needs no touch in the home space (owner, 2026-10-27, Q2).
 //!
 //! A tenant op asks for a touch in the last [`TENANT_REACH_SECS`], read or
-//! write, as a console key session's tenant reach does today.
+//! write.
 //!
 //! [`decide`] is the one decision. `IdentityAccess::check` runs it, and
 //! `IdentityAccess::presence_required` asks it again after a denial.
@@ -31,15 +31,13 @@
 use ordo_identity::deployment_token::{DeploymentClaims, DeploymentTokenError, Kind};
 use ordo_secevent::{RecordedDecision, Subject, TokenFacts};
 
-/// How recent a person's touch must be to reach a tenant's space at all, a
-/// token's here and a console key session's alike: the 300 seconds a touch
-/// keeps a session present.
+/// How recent a person's touch must be to reach a tenant's space at all:
+/// the 300 seconds a touch keeps a session present.
 pub const TENANT_REACH_SECS: u64 = 300;
 
 /// The ops a deployment person may call in a tenant's own space, outside
-/// the deployment's. The one list, for a person's token here and for a
-/// console key session (`console_keys::console_may`); nothing else lets
-/// either leave the home space.
+/// the deployment's. The one list: nothing else lets a deployment person
+/// leave the home space.
 ///
 /// - Step 5 (`plan-console.md` 4.4): the tenant's exit and bucket ops,
 ///   owner-only there.
@@ -56,12 +54,8 @@ pub const TENANT_REACH_SECS: u64 = 300;
 ///   the same at every deployment; with no grant marked `as itself` it is
 ///   empty.
 ///
-/// For a console key session the door still asks whether the deployment
-/// owner holds a role there that may call the op: the owner role for the exit, bucket, membership
-/// and admission ops, manager or owner for the rest. A tenant where the
-/// owner holds no role answers nothing. Owner succession
-/// (`std.space.succeedOwner`) answers in the deployment's own space, so it
-/// is not listed here.
+/// Owner succession (`std.space.succeedOwner`) answers in the deployment's
+/// own space, so it is not listed here.
 pub const TENANT_OPS_OPEN: [&str; 37] = [
     crate::exit_ops::EXPORT,
     crate::exit_ops::DELETE,

@@ -17,8 +17,6 @@
 //!   an invitation; and the screen's two reads (`profile`, `invitations`)
 //!   answer it.
 //!
-//! The console session's window is held in `console_key.rs`.
-//!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 use std::collections::BTreeSet;

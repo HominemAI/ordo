@@ -112,8 +112,8 @@ pub mod workers;
 // changes.
 pub use evolution_ops::{apply_op, branch_ops, clone_ops, deploy_ops, pin_stream, promotion_ops};
 pub use signin_ops::{
-    admission_ops, consent, console_key_ops, credential_ops, identity_ops, invite_ops, member_ops,
-    people_ops, profile_ops, recovery_hold, self_serve_ops, tenant_provider_ops,
+    admission_ops, consent, credential_ops, identity_ops, invite_ops, member_ops, people_ops,
+    profile_ops, recovery_hold, self_serve_ops, tenant_provider_ops,
 };
 pub use tenant_ops::{
     exit_ops, provision, reap_op, release_check, release_ops, tenant_forward, tenant_setup,
@@ -190,14 +190,6 @@ pub mod security_level {
 pub mod admission {
     pub use crate::admission_ops::*;
     pub use ordo_signin::admission::*;
-}
-
-/// Console keys: the store and sign-in in sign-in, the ops and where a
-/// console session may go in the host (`console_key_ops`). One path for
-/// both, so no caller changes.
-pub mod console_keys {
-    pub use crate::console_key_ops::*;
-    pub use ordo_signin::console_keys::*;
 }
 
 /// API keys under a grant: the record in federation, the ops in the host

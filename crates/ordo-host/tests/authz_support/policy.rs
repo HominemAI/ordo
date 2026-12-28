@@ -230,9 +230,6 @@ pub const ACTORS: &[(&str, Kind)] = &[
             fresh: true,
         },
     ),
-    // No console key actors: the matrix's door verifies the identity
-    // service's tokens (`ORDO_IDENTITY_URL` set), so a console key does
-    // not sign in (`plan-identity-service.md` 6; `actors.rs` proves it).
     // The identity service's tokens (`authz_support/identity.rs`).
     ("deployment_admin", Kind::Deployment { fresh: true }),
     ("deployment_admin_stale", Kind::Deployment { fresh: false }),

@@ -137,9 +137,9 @@ pub struct IdentityAccess {
     /// of a session's second step, which is every deployment without one
     /// configured.
     pub second_step: std::sync::OnceLock<Arc<second_factors::SecondStepLevels>>,
-    /// The deployment's own space, the one space a console key session
-    /// reaches (`console_keys::console_may`). Unset, a console key session
-    /// reaches none.
+    /// The deployment's own space, the one space a deployment token's
+    /// platform ops answer in (`deployment_access::decide`). Unset, a
+    /// deployment token reaches none.
     pub console_home: std::sync::OnceLock<String>,
     /// The identity service's keys (`plan-identity-service.md` 4.2): what a
     /// deployment token, 3 segments, is verified with. Unset, the door
@@ -477,7 +477,6 @@ impl IdentityAccess {
             || claims.delegation.is_some()
             || claims.session.is_none()
             || self.session_ended(&claims)
-            || (self.deployment.get().is_some() && crate::console_keys::is_console_session(&claims))
         {
             return false;
         }
@@ -485,15 +484,6 @@ impl IdentityAccess {
             user_presence_at: Some(now),
             ..claims
         };
-        let reach = crate::console_keys::Reach::Space {
-            space,
-            home: self.console_home.get().map(String::as_str),
-            op,
-            now: at,
-        };
-        if crate::console_keys::console_may(&touched, reach).is_err() {
-            return false;
-        }
         let ispace = ordo_identity::principal::SpaceId(space.to_string());
         matches!(
             self.engine.check(&touched, &ispace, op, now),
@@ -1234,6 +1224,22 @@ impl AccessChecker for IdentityAccess {
         ))
     }
 
+    /// A deployment token at a door with no identity service to check it
+    /// with ([`crate::identity_keys`]): the refusal names the settings. A
+    /// token from another deployment is the door for those's to answer.
+    fn no_identity_service(&self, token: &str) -> Option<String> {
+        (self.deployment.get().is_none()
+            && ordo_identity::deployment_token::is_deployment_shape(token)
+            && !peer_door::decides(token))
+        .then(|| {
+            format!(
+                "{}. To turn it on, {}",
+                ordo_env::NO_IDENTITY_SERVICE,
+                ordo_env::HOW_TO_TURN_ON_IDENTITY
+            )
+        })
+    }
+
     /// Another deployment's call refused by name: the grantee, the op, and
     /// the grant line or setting that would allow it (step G3).
     fn peer_refused(&self, token: &str, space: &str, op: &str) -> Option<ordo_api::PeerRefused> {
@@ -1439,49 +1445,6 @@ impl AccessChecker for IdentityAccess {
                 Subject::member(&claims.principal.0),
                 op,
                 RecordedDecision::SessionRevoked,
-                &stamp,
-                ordo_secevent::relationship(&self.engine, &claims, &cspace),
-            );
-            self.metrics.deny(space, &claims.principal.0, "member", op);
-            return AccessDecision::Deny;
-        }
-        // **A console key session reaches nothing while the door verifies
-        // the identity service's tokens**: the console then calls the door
-        // as the signed-in person, so a session a console key opened before
-        // `ORDO_IDENTITY_URL` was set ends here (`plan-identity-service.md`
-        // 6, G14).
-        if self.deployment.get().is_some() && crate::console_keys::is_console_session(&claims) {
-            self.stream.deny(
-                Some(&cspace),
-                Subject::member(&claims.principal.0),
-                op,
-                RecordedDecision::ConsoleKeyClosed,
-                &stamp,
-                ordo_secevent::relationship(&self.engine, &claims, &cspace),
-            );
-            self.metrics.deny(space, &claims.principal.0, "member", op);
-            return AccessDecision::Deny;
-        }
-        // **A console key session reaches the deployment's own space**, and
-        // a tenant's only for its exit and bucket ops with a fresh touch
-        // (`console_keys::console_may`, the one check). Its token names no
-        // space, so the door binds it here, before the engine.
-        if crate::console_keys::console_may(
-            &claims,
-            crate::console_keys::Reach::Space {
-                space,
-                home: self.console_home.get().map(String::as_str),
-                op,
-                now: at,
-            },
-        )
-        .is_err()
-        {
-            self.stream.deny(
-                Some(&cspace),
-                Subject::member(&claims.principal.0),
-                op,
-                RecordedDecision::ConsoleSessionOffHome,
                 &stamp,
                 ordo_secevent::relationship(&self.engine, &claims, &cspace),
             );

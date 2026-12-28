@@ -14,7 +14,7 @@ use super::rehearsals::rehearsals_cmd;
 use super::restore::restore;
 use super::revert::revert;
 use super::rollback::{deploys, rollback};
-use super::space::{console_key_cmd, fn_cmd, import_cmd, secret_cmd, space_cmd};
+use super::space::{fn_cmd, import_cmd, secret_cmd, space_cmd};
 use super::usage::usage;
 use super::verify::verify;
 use super::versions::versions_cmd;
@@ -130,7 +130,6 @@ fn run_with(cmd: &str, args: &[String], input: Option<Vec<u8>>) -> Outcome {
         "quota" => rt.block_on(quota(flags)),
         "usage" => rt.block_on(usage(flags)),
         "space" => rt.block_on(space_cmd(flags)),
-        "console-key" => rt.block_on(console_key_cmd(flags)),
         "secret" => rt.block_on(secret_cmd(flags, input)),
         "fn" => rt.block_on(fn_cmd(flags)),
         "import" => rt.block_on(import_cmd(flags)),

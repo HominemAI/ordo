@@ -230,7 +230,7 @@ impl PlatformOps {
 
     async fn grant_keys_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
         let ops = wired(&self.grant_keys, "the API key ops", "for them")?;
-        // The row and the record name the principal, as console keys do.
+        // The row and the record name the principal.
         let principal = person(&self.engine(), c.space, c.caller).0;
         let out = ops.execute(c.name, c.space, c.bound, &principal).await?;
         // Each replica proves keys from memory: the others read them again
@@ -248,7 +248,7 @@ impl PlatformOps {
 
     async fn secrets_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
         let ops = wired(&self.secrets, "the secret ops", "for them")?;
-        // The record names the principal, as console keys do.
+        // The record names the principal.
         let principal = person(&self.engine(), c.space, c.caller).0;
         ops.execute(c.name, c.space, c.bound, &principal).await
     }
@@ -261,7 +261,7 @@ impl PlatformOps {
 
     async fn command_log_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
         let ops = wired(&self.command_log, "the command log ops", "for them")?;
-        // The record names the principal, as console keys do.
+        // The record names the principal.
         let principal = person(&self.engine(), c.space, c.caller).0;
         ops.execute(c.name, c.space, c.bound, &principal).await
     }

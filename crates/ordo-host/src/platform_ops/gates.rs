@@ -85,9 +85,6 @@ pub fn owner_only(name: &str) -> bool {
         // E3. Who is in a space, and at what level, is the owner's to
         // decide. See `crate::member_ops` for why a manager may not.
         || crate::member_ops::OPS.contains(&name)
-        // G14. Which consoles may sign in as the deployment owner is the
-        // owner's, and the ops answer only in the deployment's own space.
-        || crate::console_keys::OPS.contains(&name)
         // 27ar. Pausing a tenant is a deployment operation (owner,
         // 2026-10-05), and the two answer only in its own space.
         || crate::pause::deployment_scoped(name)

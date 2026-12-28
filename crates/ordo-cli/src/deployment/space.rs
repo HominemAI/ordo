@@ -1,4 +1,4 @@
-//! `ordo space`, `import`, `console-key`, `secret` and `fn`: a space's own things.
+//! `ordo space`, `import`, `secret` and `fn`: a space's own things.
 
 use super::flags::Flags;
 use super::outcome::Outcome;
@@ -21,30 +21,6 @@ pub(super) async fn import_cmd(flags: Flags) -> Outcome {
         return Outcome::usage(e);
     }
     crate::wire::import_over_the_wire(&flags).await
-}
-
-/// `ordo console-key revoke --id <ck-…> --host <h> --token <t> --space <s>`:
-/// revoke a console's key from the deployment's side
-/// (`std.deployment.revokeConsoleKey`), over the door like `space create`.
-pub(super) async fn console_key_cmd(flags: Flags) -> Outcome {
-    const USAGE: &str =
-        "ordo console-key revoke --id <ck-...> --host <h> --token <t> --space <s>\n";
-    let Some(sub) = flags.positional.first().cloned() else {
-        return Outcome::usage(USAGE.into());
-    };
-    let mut flags = flags;
-    flags.positional.remove(0);
-    match sub.as_str() {
-        "revoke" => {
-            if let Err(e) = flags.only(&["--id", "--host", "--token", "--space"]) {
-                return Outcome::usage(e);
-            }
-            crate::wire::revoke_console_key_over_the_wire(&flags).await
-        }
-        other => Outcome::usage(format!(
-            "unknown `ordo console-key` subcommand `{other}`, the only one is `revoke`\n{USAGE}"
-        )),
-    }
 }
 
 /// `ordo secret set|ls|rm`: the deployment's app secrets for backend

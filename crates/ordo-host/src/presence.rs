@@ -76,12 +76,11 @@
 //! for presence as not delegable, before presence is read, so it is never
 //! told to touch a passkey (`tests/presence.rs` guards this).
 //!
-//! **Two ops are never exempt**:`std.deployment.addConsoleKey` and
-//! `std.deployment.revokeConsoleKey` ([`crate::console_keys::NEVER_EXEMPT`]).
-//! Who holds a console key decides who can sign in as the deployment owner,
-//! so it takes the owner's own touch whatever the list says. A prefix such
-//! as `std.deployment.*` leaves them out; naming one exactly refuses the
-//! boot and says why.
+//! **One op is never exempt**: `std.deployment.breakGlassRehearsal`
+//! ([`NEVER_EXEMPT`]). Breaking glass skips the staging check, so it takes
+//! the owner's own touch whatever the list says. A prefix such as
+//! `std.deployment.*` leaves it out; naming it exactly refuses the boot and
+//! says why.
 //!
 //! An entry that names no platform op refuses the boot, listing the names
 //! that exist. A misspelt exemption would otherwise leave the op requiring
@@ -97,6 +96,11 @@
 //! nothing to say about an op that asks for none.
 
 use std::sync::OnceLock;
+
+/// The ops [`ENV`] can never exempt. Breaking glass on the rehearsal gate
+/// skips the staging check and always asks the deployment owner to reauth
+/// (owner, 2026-11-25).
+pub const NEVER_EXEMPT: [&str; 1] = [crate::rehearsals::BREAK_GLASS];
 
 /// The environment variable. Read once, at boot.
 pub const ENV: &str = "ORDO_STEP_UP_EXEMPT_OPS";
@@ -161,11 +165,10 @@ impl PresencePolicy {
     pub fn parse(list: &str, known: &[String]) -> Result<PresencePolicy, String> {
         let mut exempt = Vec::new();
         for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            if crate::console_keys::NEVER_EXEMPT.contains(&entry) {
+            if NEVER_EXEMPT.contains(&entry) {
                 return Err(format!(
-                    "`{entry}` can never be exempt: who holds a console key decides who can \
-                     sign in as the deployment owner, and breaking glass skips the staging \
-                     check, so each always takes the owner's touch. Remove `{entry}` from {ENV}"
+                    "`{entry}` can never be exempt: breaking glass skips the staging \
+                     check, so it always takes the owner's touch. Remove `{entry}` from {ENV}"
                 ));
             }
             if !known.iter().any(|k| matches(entry, k)) {
@@ -223,8 +226,8 @@ impl PresencePolicy {
         if crate::deploy_ops::NO_PRESENCE.contains(&op) {
             return Some("a version move, which never asks");
         }
-        if crate::console_keys::NEVER_EXEMPT.contains(&op) {
-            return Some("console keys and breaking glass, which always ask");
+        if NEVER_EXEMPT.contains(&op) {
+            return Some("breaking glass, which always asks");
         }
         if self.names_required(op) {
             return Some(REQUIRED_ENV);
@@ -284,10 +287,9 @@ impl PresencePolicy {
     }
 
     /// Does the app developer's list name this op? Never for
-    /// [`crate::console_keys::NEVER_EXEMPT`].
+    /// [`NEVER_EXEMPT`].
     pub fn exempts(&self, op: &str) -> bool {
-        !crate::console_keys::NEVER_EXEMPT.contains(&op)
-            && self.exempt.iter().any(|p| matches(p, op))
+        !NEVER_EXEMPT.contains(&op) && self.exempt.iter().any(|p| matches(p, op))
     }
 
     /// Is presence asked on reads too?

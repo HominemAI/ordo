@@ -158,6 +158,8 @@ ALTER TABLE people ADD COLUMN home boolean NOT NULL DEFAULT true;
 ALTER TABLE invites ADD COLUMN target text;
 "#;
 
+// `people.console_owner_id` and the table `imports` are unused since
+// 2026-12-28: they held what the import of the console's owners moved.
 const MIGRATION_1: &str = r#"
 CREATE TABLE people (
   id               text   PRIMARY KEY,

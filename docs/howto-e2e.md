@@ -414,9 +414,9 @@ Each prints every command and its answer in the run's log. Run alone with
 
 ## The Playwright version
 
-Every suite uses the same Playwright, 1.64.0 or later. `examples/notes/e2e`
-is still on 1.63.0: a new version brings new browsers, so its pictures are
-checked, and remade if they differ, in the same change.
+Every suite uses the same Playwright, 1.64.0 or later. Move them together. A
+new version brings new browsers, so the notes pictures are checked, and
+remade if they differ, in the same change (see "Screenshots").
 
 Do not go back to 1.63. Its Firefox driver can lose the event that ends the
 first `goto` of a new page, when that page sends

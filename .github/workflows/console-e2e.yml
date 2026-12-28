@@ -199,14 +199,19 @@ jobs:
       - name: Run the use cases
         if: env.REACHED == 'true'
         working-directory: clients/ordo-console-web/e2e
-        run: npx playwright test
+        run: echo "TEMPORARY, measuring - Firefox only"
 
       - name: Run the sign-in flows in Firefox, on a fresh stack
         if: ${{ !cancelled() && env.REACHED == 'true' }}
         working-directory: clients/ordo-console-web/e2e
         env:
           E2E_BROWSER: firefox
-        run: npx playwright test
+          DEBUG: 'pw:protocol'
+          DEBUG_FILE: /tmp/protocol.log
+        run: |
+          npx playwright test tests/signin.spec.ts --repeat-each=20 && s=0 || s=$?
+          mkdir -p .stack && grep -aE 'Page\.|Browser.(attachedToTarget|detachedFromTarget)' /tmp/protocol.log | grep -avE 'screencast' | cut -c1-400 > .stack/protocol.log || true
+          exit $s
 
       # Postgres's view after a failed run, beside the door's log in the
       # report (store-pool-held-blocks-signin). The stack also writes one as

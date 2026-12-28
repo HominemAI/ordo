@@ -24,7 +24,7 @@ use ordo_host::FixtureExecutor;
 use ordo_identity::principal::{PrincipalId, Timestamp as IStamp};
 use ordo_identity::{TokenKey, TokenSpec};
 use ordo_secevent::Recorder;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tower::util::ServiceExt;
 
 pub const NOW: u64 = 1_000_000;

@@ -268,10 +268,13 @@ still open the database (`--db <name>`, no `--direct`);
       Evidence is one of vouched-by-members, verified-out-of-band,
       contract-holder, host-break-glass (the default).
   ordo rollback  --version <hash or #n> --host <h> | --direct [--as <actor>]
+              [--confirm-deployment <name>] [--dry-run]
       re-point the registry at a version it already holds. The same
       mechanism as apply's activation, backwards; one more row in the
       activation log, never a rewrite of it. `--direct` is for a host that
-      will not boot; `--as` goes with it.
+      will not boot; `--as` goes with it. It names the deployment it acts
+      on, and in production `--confirm-deployment <name>` types that name.
+      `--dry-run` says what the return would find and changes nothing.
   ordo deploys   [--limit <n>] [--db <name>]  (database, no --direct yet)
       what is stored, what is serving, and every re-point in order.
   ordo versions  list [--tenant <id>] --host <h>

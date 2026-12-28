@@ -529,7 +529,11 @@ export class DescriptorClient {
       options.onRetry,
     );
     if (!response.ok) throw await refusalOf(response, op.op, op.refusals);
-    return opResponseOf<R>(response, await readBody(response), op.op, op.version);
+    // A connection can drop after the answer's headers: that is no answer too.
+    const answered = await readBody(response).catch((e: unknown) => {
+      throw this.feedBroken(e) ?? e;
+    });
+    return opResponseOf<R>(response, answered, op.op, op.version);
   }
 }
 

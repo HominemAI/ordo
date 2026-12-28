@@ -183,6 +183,24 @@ fn an_orphaned_listener_is_deregistered_and_the_act_is_recorded() {
     );
 }
 
+/// A deregistration with no `--as` is recorded as the deployment owner's.
+#[test]
+fn a_deregistration_with_no_name_is_recorded_as_the_deployment_owners() {
+    let db = "ordo_triggers_dereg_unnamed";
+    let pool = seed(db);
+    let host = deployment(&[DEAD]);
+    let out = run(
+        "deregister",
+        args(db, &["--listener", DEAD, "--host", &host, "--token", "t"]),
+    );
+    assert_eq!(out.code, 0, "{}", out.report);
+    let rec = records(&pool);
+    assert!(
+        rec[0].0.ends_with("deployment-owner:unattributed"),
+        "{rec:?}"
+    );
+}
+
 /// An unknown listener is an error and changes nothing, not a silent no-op.
 #[test]
 fn an_unknown_listener_is_an_error_and_nothing_is_recorded() {

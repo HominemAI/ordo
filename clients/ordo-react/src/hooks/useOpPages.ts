@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { OrdoNetworkError } from '@hominemai/ordo-sdk/core/network.js';
 import type { Params, Row } from '../client.js';
 import { isRevoking, isSyncable, type DeviceFallback } from '../device.js';
 import type { LiveStatus } from '../live.js';
@@ -55,6 +56,12 @@ export interface UseOpPages<R = Row> {
   readonly empty: boolean;
   readonly loading: boolean;
   readonly refusal: Refusal | null;
+  /**
+   * The last read got no answer (`timeout`, `unreachable`, `blocked`), or
+   * `null`. The rows already shown stay; `more()` asks again, and the next
+   * answer clears it. Always `null` from the device.
+   */
+  readonly error: OrdoNetworkError | null;
   /**
    * True when {@link refusal} is a revocation (`access_denied`, `access_guard`
    * or `delegation_required`): this caller may no longer have these rows. The
@@ -118,6 +125,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
   const [loading, setLoading] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const [restarted, setRestarted] = useState<Refusal | null>(null);
+  const [error, setError] = useState<OrdoNetworkError | null>(null);
 
   const key = useMemo(() => JSON.stringify([params ?? null, refine ?? null]), [params, refine]);
   const stateRef = useRef(state);
@@ -139,6 +147,12 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
     [deviceCopy, op],
   );
 
+  /** A read that got no answer is the hook's `error`; anything else is a bug and stays thrown. */
+  const failed = useCallback((e: unknown) => {
+    if (!(e instanceof OrdoNetworkError)) throw e;
+    setError(e);
+  }, []);
+
   const more = useCallback(() => {
     if (onDevice || busy.current || !stateRef.current.hasMore) return;
     busy.current = true;
@@ -146,6 +160,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
     void (async () => {
       try {
         const step = await nextPage<R>(client, opName, stateRef.current, call);
+        setError(null);
         setState(step.state);
         if (step.status === 'restart') {
           // The cursor is stale, the rows were not. Restarting is the whole
@@ -158,6 +173,8 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
         } else {
           setRefusal(null);
         }
+      } catch (e) {
+        failed(e);
       } finally {
         busy.current = false;
         setLoading(false);
@@ -167,7 +184,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
         }
       }
     })();
-  }, [client, opName, call, onDevice, revoked]);
+  }, [client, opName, call, onDevice, revoked, failed]);
 
   /**
    * A live invalidation: read again what is already on screen. The same
@@ -189,6 +206,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
       try {
         const pages = Math.max(1, stateRef.current.pagesFetched);
         const step = await collectAll<R>(client, opName, { ...call, maxPages: pages });
+        setError(null);
         if (step.status === 'page') {
           // The same rows keep the array on screen (L4).
           setState((old) => (sameRows(old.rows, step.state.rows) ? { ...step.state, rows: old.rows } : step.state));
@@ -200,6 +218,8 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
           setRefusal(step.refusal);
           revoked(step.refusal);
         }
+      } catch (e) {
+        failed(e);
       } finally {
         busy.current = false;
         if (dirty.current) {
@@ -208,13 +228,14 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
         }
       }
     })();
-  }, [client, opName, call, onDevice, revoked]);
+  }, [client, opName, call, onDevice, revoked, failed]);
   reloadRef.current = reload;
 
   const restart = useCallback(() => {
     setState(emptyPageState<R>());
     setRefusal(null);
     setRestarted(null);
+    setError(null);
   }, []);
 
   const exhaust = useCallback(
@@ -235,19 +256,22 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
             // The rows so far show while the walk goes on.
             onProgress: (so) => setState(so),
           });
+          setError(null);
           setState(step.state);
           if (step.status === 'restart') setRestarted(step.refusal);
           else if (step.status === 'refused') {
             setRefusal(step.refusal);
             revoked(step.refusal);
           } else setRefusal(null);
+        } catch (e) {
+          failed(e);
         } finally {
           busy.current = false;
           setLoading(false);
         }
       })();
     },
-    [client, opName, call, onDevice, revoked],
+    [client, opName, call, onDevice, revoked, failed],
   );
 
   // A parameter change is a different listing, so the cursor from the old one
@@ -256,6 +280,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
     setState(emptyPageState<R>());
     setRefusal(null);
     setRestarted(null);
+    setError(null);
   }, [key, opName]);
 
   const first = useRef('');
@@ -303,6 +328,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
       empty: shown.length === 0 && answer.complete,
       loading: answer.loading,
       refusal: answer.refusal,
+      error: null,
       revoked: isRevoking(answer.refusal),
       restarted: null,
       stale: false,
@@ -326,6 +352,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
     empty: state.empty && !state.hasMore,
     loading,
     refusal,
+    error,
     revoked: isRevoking(refusal),
     restarted,
     stale: state.stale,

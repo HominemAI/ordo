@@ -49,7 +49,7 @@
 //! and no record without a retirement. The action string is
 //! `listener_deregistered position=<n> forced=<bool> listener=<name>`, the
 //! detail-in-the-action-string form `attach_bucket` uses. The subject is
-//! `--as`, or `operator:unattributed`. Attribution, never authentication:
+//! `--as`, or `deployment-owner:unattributed`. Attribution, never authentication:
 //! this tool holds database credentials, so it says who the caller claims
 //! to be.
 
@@ -374,7 +374,7 @@ async fn deregister(flags: Flags) -> Outcome {
     let actor = flags
         .named_value("--as")
         .map(str::to_string)
-        .unwrap_or_else(|| "operator:unattributed".to_string());
+        .unwrap_or_else(|| crate::deployment::UNATTRIBUTED_OWNER.to_string());
     let pool = match connect(&flags).await {
         Ok(p) => p,
         Err(o) => return o,

@@ -164,8 +164,11 @@ jobs:
         with:
           subject-path: dist/*.tar.gz
 
+      # The release job writes the notes, so the outcome goes to it beside
+      # the tarball.
       - name: Say whether provenance was attached
         run: |
+          echo "${{ steps.provenance.outcome }}" > dist/provenance-${{ matrix.target }}.outcome
           if [ "${{ steps.provenance.outcome }}" = "success" ]; then
             echo "provenance: attached to dist/*.tar.gz"
           else
@@ -179,7 +182,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.target }}
-          path: dist/*.tar.gz*
+          path: |
+            dist/*.tar.gz*
+            dist/*.outcome
           if-no-files-found: error
 
   release:
@@ -209,10 +214,16 @@ jobs:
           # so `images.yml` pushes under the lowercase repository; the pull
           # commands printed here must match what was actually pushed.
           repo_lc="${GITHUB_REPOSITORY,,}"
+          # What each build said, then removed so it is not published.
+          provenance=attached
+          for f in dist/provenance-*.outcome; do
+            [ "$(cat "$f")" = "success" ] || provenance=missing
+            rm "$f"
+          done
           {
             echo "## \`ordo\` $TAG"
             echo
-            echo "The operator CLI for \`x86_64-unknown-linux-gnu\`, smoke-tested by compiling"
+            echo "The deployment owner's CLI for \`x86_64-unknown-linux-gnu\`, smoke-tested by compiling"
             echo "the market fixture, with a SHA-256 beside it."
             echo
             echo "### Images"
@@ -220,7 +231,7 @@ jobs:
             echo "Published to GHCR by the \`Images\` workflow on the same tag:"
             echo
             echo "- \`ghcr.io/$repo_lc/ordo-host\`  — the deployable"
-            echo "- \`ghcr.io/$repo_lc/ordo-cli\`   — the operator tool"
+            echo "- \`ghcr.io/$repo_lc/ordo-cli\`   — the deployment owner's CLI"
             echo "- \`ghcr.io/$repo_lc/ordo-playground\` — the browser surface"
             echo
             echo "**Deploy by the release tag** (\`:${TAG#v}\`), not \`:main\` or \`:latest\`."
@@ -238,9 +249,14 @@ jobs:
             echo "and self-tests on the machine that will run it. The deployable is Linux and"
             echo "the images above cover it."
             echo
-            echo "No build-provenance attestation. Artifact attestations are a paid GitHub"
-            echo "feature this organization does not have, so the tarballs and their SHA-256"
-            echo "files are published without a signed statement of where they came from."
+            if [ "$provenance" = "attached" ]; then
+              echo "The tarballs carry a signed build-provenance attestation. Check one with"
+              echo "\`gh attestation verify <tarball> --repo $GITHUB_REPOSITORY\`."
+            else
+              echo "No build-provenance attestation: the attestation step did not succeed, so"
+              echo "the tarballs and their SHA-256 files are published without a signed"
+              echo "statement of where they came from."
+            fi
           } > notes.md
 
       - name: Publish

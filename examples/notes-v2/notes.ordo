@@ -19,10 +19,13 @@
 #   attachments       A  a new entity, its foreign key to notes inline
 #   reminders         A  a new entity, its foreign key to notes inline
 #
+# Each list's sort field is marked `index`, so a list is not sorted whole on
+# every read: `notes.created`, `attachments.created` and `reminders.due`.
+#
 # All four are additive, so `ordo apply` makes them itself
 # (ORDO_APPLY_SAFE_CHANGES, on by default) and no v1 row is touched.
 
-domain notes @ 0.2.1
+domain notes @ 0.2.2
 
 # note_viewer (examples/note-viewer) is a second deployment that reads these
 # notes through this deployment's door, never its tables. This block is
@@ -49,7 +52,7 @@ entity notes {
   title: text
   body:  text = ""
   tags:  json = []
-  created: datetime
+  created: datetime index
   pinned: bool = false
   # When the note was archived. Null is a note in the list.
   archived: datetime?
@@ -66,7 +69,7 @@ entity attachments {
   name: text
   kind: text = ""
   size: int = 0
-  created: datetime
+  created: datetime index
   file: blob?
 }
 
@@ -100,7 +103,7 @@ op unshareNote($note: id, $member: id) =
 # `myReminders`, so a guest who reads the note never sees its reminder.
 entity reminders {
   note -> notes owned unique
-  due: datetime
+  due: datetime index
   # When the routine below fired it. Null is a reminder still to come.
   fired: datetime?
 }

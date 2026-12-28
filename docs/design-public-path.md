@@ -35,7 +35,7 @@ the deployment owner, the app developer, a tenant's owner, and a visitor.
   phase 2.
 - **API keys**: a `grant <name> as itself` block defines a type of key. A
   key is runtime data that picks 1 type and narrows it. The peer door
-  checks it. A deployment owner's key acts as the outside program itself. A
+  checks it. A deployment owner's key acts as the external service itself. A
   key made inside a tenant acts as its maker or as a service account. The
   key record is built (K1), and the door admits a key in the deployment's
   own space (K2, §7).
@@ -625,7 +625,7 @@ grant decides what it may read and write.
 
 | Key | Made by | Acts as | Reaches |
 |---|---|---|---|
-| A deployment owner's key | the deployment owner | the outside program itself, `grantee:<name>` | its type, narrowed, in the deployment's own space and each tenant that lets it in |
+| A deployment owner's key | the deployment owner | the external service itself, `grantee:<name>` | its type, narrowed, in the deployment's own space and each tenant that lets it in |
 | A tenant's personal key | a member of the tenant | the person who made it | its type, narrowed, and no more than that person can reach. It stops when they leave |
 | A tenant's service key | a member of the tenant | a service account of that tenant | its type, narrowed, and no more than the service account's role and overrides allow |
 
@@ -741,7 +741,7 @@ A row at the granter, in `$grantkeys`, in the control database:
 | `rotated_from`, `retire_at` | rotation, below. Not built: they come with K5 |
 | `last_used_day` | one date, never a time, so the table is no usage log. Not built: it comes with a later increment |
 | `space` | the tenant a key was made in, or none for a deployment owner's key. Not built: K7 |
-| `subject` | who the key acts as: none for the outside program itself, a person's member id for a personal key, a service account's member id for a service key. Not built: K7 |
+| `subject` | who the key acts as: none for the external service itself, a person's member id for a personal key, a service account's member id for a service key. Not built: K7 |
 
 **Narrowed when made, never widened** (owner, 2026-12-27). The grant
 defines a type of key. A key under it may be given less: `tenant`,
@@ -922,21 +922,22 @@ same `PeerDoor::decide`.
 | Needs an identity service | yes | no |
 | State | **proven by test, no door change** (PR 251) | **built** (K1, K1a, K2) |
 
-- **Proven** (PR 251): a program that is not an Ordo deployment registers
-  its own Ed25519 key at the identity service, gets a token as itself, and
+- **Proven** (PR 251): an external service (not an Ordo deployment)
+  registers its own Ed25519 key at the identity service, gets a token as
+  itself, and
   calls a granted op. The door did not change. The tests are
   `a_program_that_is_no_ordo_deployment_registers_its_own_key_and_gets_a_token_as_itself`
   (`crates/ordo-identity-service/tests/federation_exchange.rs:1687`) and
   `a_program_that_is_no_ordo_deployment_calls_a_granted_op_as_itself_and_no_other`
   (`crates/ordo-host/tests/peer_door.rs:820`).
 - **What the tests found rough**, and increment K12 smooths:
-  - Registration refuses a program with no web address: *"a deployment
+  - Registration refuses an external service with no web address: *"a deployment
     needs at least 1 client origin"*
     (`crates/ordo-identity-service/src/deployments.rs:315`). The test
     passes `https://nightly-report.invalid`. The owner, 2026-12-27:
     *"We don't control how a service functions. Having a non public system
-    calling ordo ops behind closed doors is valid."* So a program that has
-    no web address registers with none.
+    calling ordo ops behind closed doors is valid."* So an external service
+    that has no web address registers with none.
   - The signed statement must carry Ordo's own label,
     `typ: ordo-client-assertion+jwt`
     (`crates/ordo-identity/src/peer_token.rs:47`,
@@ -1600,7 +1601,7 @@ list, and any change to an existing type or check said plainly.
 | K9 | M | **The console's Keys screen.** | `clients/ordo-console-web`, `ordo-console` (host) | the console server's one client to the door; the Grantees and Shares screens' list and confirm patterns; the reauth relay | `Keys.tsx`, `keys.ts`, the server's routes | none. The agent invokes `modern-web-guidance:modern-web-guidance` first |
 | K10 | M, 1 to 2 CI rounds | **The door admits a personal key as its maker.** First end to end inside a tenant. After K2 and K7. Tests: an op that asks a reauth is refused naming the op and the setting, and passes with the setting on; the key calls an op its type and its maker both reach; it is refused an op its maker cannot call, by the engine's reason; it is refused an op outside its type, by name; it is refused in another tenant with the one answer; it stops on the next call when its maker is suspended or leaves; `$caller` is its maker; the record names the person and the key. | `ordo-host` (host) | the K2 key proof and live keys in memory; `PeerDoor::decide`'s on-behalf branch; `PeerDecision::OnBehalf` and the engine call after it (`crates/ordo-host/src/access.rs:756`); `AccessEngine::check`; `refused_after_allow` | the subject in what the key proof answers; the tenant check on a key with a `space`; `std.space.rotateKey` once K5 is in | `decide` reads the tie and the tenant from the key's row for a key with a subject. `OnBehalf`'s field `person` is renamed for what it is, a member. An op that asks a reauth is refused by name, naming the op and `ORDO_TENANT_KEYS_PASS_REAUTH`; with the setting on, it passes (1 new setting, documented in `docs/settings.md`) |
 | K11 | L, 2 to 3 sessions with a review between | **Service accounts and service keys.** After K10. Tests: a service account is added with a role and is marked in every list and record; it is not counted as a person (the last owner, the member count, release); a service key acts as it and is held to its role, its groups and its overrides; an override takes 1 op away and the next call is refused; suspending it stops its keys; removing it ends them; it is refused sign-in. | `ordo-write` (language), `ordo-signin` (service), `ordo-peer` (service), `ordo-host` (host), `ordo-cli` (tool), `clients/ordo-console-web` | `ordo_write::membership` and `MemberOps` for the row, the role and suspension; the profile and overrides unchanged; K7's ops and K10's door path unchanged; the members reload | `kind: service` on a members row; `std.space.addServiceAccount`, `serviceAccounts`, `removeServiceAccount`; `$for` on `std.space.issueKey`; the mark in `std.space.members`, `std.space.profile`, the security record, the command log and the People screen | the members `kind` gains a third value. The door loads it as a membership with no change (`crates/ordo-host/src/engine.rs:431`). Each of the about 30 queries on `"kind" = 'principal'` is read once and left as it is where it means a person. Export and import carry the new kind. A service account is refused the owner role by default, naming `ORDO_SERVICE_ACCOUNT_OWNER`; with it on, the role is taken and the last-owner rule still counts people only. What sets the pace is that reading. The console agent invokes `modern-web-guidance:modern-web-guidance` first |
-| K12 | S | **The signed key path, smoothed.** Independent of K2 to K11. Tests: a program registers with a handle and a key and no web address; a deployment still needs its console's address; a signed statement with the standard label `JWT` is taken, and Ordo's own still is; the program is not in the list of deployments; a registration with no address is refused every sign-in page and return URL. | `ordo-identity-service` (host), `ordo-identity` (service), `ordo-cli` (tool), docs | registration, `client_credentials`, the replay table, `ORDO_GRANTEE_<NAME>_CLIENT`, the peer door unchanged; the 2 tests of PR 251 | a kind of registration for a program with a key; the recipe page, with a script in 1 language that signs with a stock library | **registration's check** (`crates/ordo-identity-service/src/deployments.rs:315`) lets a program with a key and no sign-in have 0 client origins. **The assertion check** (`crates/ordo-identity-service/src/exchange.rs:300`) accepts 2 labels. `deployments::list` leaves programs out, and a second listing names them. The custody (KMS) work does not apply |
+| K12 | S | **The signed key path, smoothed.** Independent of K2 to K11. Tests: an external service registers with a handle and a key and no web address; a deployment still needs its console's address; a signed statement with the standard label `JWT` is taken, and Ordo's own still is; the external service is not in the list of deployments; a registration with no address is refused every sign-in page and return URL. | `ordo-identity-service` (host), `ordo-identity` (service), `ordo-cli` (tool), docs | registration, `client_credentials`, the replay table, `ORDO_GRANTEE_<NAME>_CLIENT`, the peer door unchanged; the 2 tests of PR 251 | a kind of registration for an external service with a key; the recipe page, with a script in 1 language that signs with a stock library | **registration's check** (`crates/ordo-identity-service/src/deployments.rs:315`) lets an external service with a key and no sign-in have 0 client origins. **The assertion check** (`crates/ordo-identity-service/src/exchange.rs:300`) accepts 2 labels. `deployments::list` leaves external services out, and a second listing names them. The custody (KMS) work does not apply |
 
 - **K2 is the first increment that gives the use case end to end**, in the
   deployment's own space. K3 extends it to a tenant's data. K4 proves it in

@@ -149,7 +149,8 @@ What runs today:
   It holds the people and machines that run a deployment, with passkeys,
   invite links, recovery codes and machine keys. It issues short signed
   tokens that the door and the console verify with its public key. The CLI
-  signs in through it with `ordo login`. See
+  signs in through it with `ordo login`. It is the only way deployment
+  people sign in, at the console too. See
   [`docs/howto-identity.md`](docs/howto-identity.md).
 - **Clients.** `@hominemai/ordo-sdk` (0.5.2) is a typed client generated from
   your program. `createOrdoAuth` is its one sign-in object, and

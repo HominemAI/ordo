@@ -90,16 +90,19 @@ the deployment serves.
 
 **Today** a deployment owner is a person in the **identity service**, which
 holds deployment people apart from the app's users (`howto-identity.md`). The
-console and the CLI call the door with that person's own token.
+console and the CLI call the door with that person's own token. There is no
+other sign-in for deployment people (the console key and the console's own
+sign-in were removed 2026-12-28).
 
 **Ruled 2026-10-01** (board `deployment-owner-identity`): the deployment
 owner signs in **separately, through the backend**. *"The console is simply
 a tool to interact with the deployment, but a different credentialing
 system."* The identity service is that ruling, built.
 
-A deployment with no identity service still names its owners by principal id
-in `ORDO_DEPLOYMENT_OWNERS`, and they sign in as the app's users do. See
-`deploying.md` §4c and the variable's row in §1.
+On a deployment with no identity service, the door refuses deployment
+people. The app still serves. `ORDO_DEPLOYMENT_OWNERS` there only names the
+first owner of an app that keeps its data in the deployment's own space. See
+the variable's row in `deploying.md` §1.
 
 Not the same as the **app developer** (who writes the program) or a
 **tenant owner** (who owns one space inside the app). You can ignore this
@@ -149,8 +152,8 @@ Three properties define it, and each is a line that must not be crossed:
 **One console, two modes.** Bundled with a deployment it manages that one
 deployment, which is what a self-hoster gets. Run by a hosting provider it
 manages many, which is what a hosted service needs. The surface is the same
-in both modes, and in both it reaches a deployment **through the door**, as an
-owner with a token, and never into its database. A console that reached into
+in both modes, and in both it reaches a deployment **through the door**, with
+the signed-in person's own token, and never into its database. A console that reached into
 the database would be a privileged back door around the rule that the system
 is the source of truth.
 

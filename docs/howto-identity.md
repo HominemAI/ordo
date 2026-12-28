@@ -57,32 +57,20 @@ The service never makes a database on its own. Choose one of 2 ways
 Either way, the service refuses a URL that names the console's database or
 the deployment's.
 
-### A deployment with neither
+### With neither
 
-An upgraded deployment whose compose file names neither keeps working as
-before, with nothing to run by hand:
+Deployment people sign in here and nowhere else, so the one image refuses
+to boot without this service. The refusal names both settings: set
+`ORDO_IDENTITY_DATABASE_URL` (or `ORDO_IDENTITY_DATABASE_URL_FILE`), or
+`ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true`, and restart.
 
-- The supervisor does not start the identity service. Its health shows it
-  as stopped.
-- The console keeps its own sign-in. Each owner signs in at the console
-  with the passkey they already have.
-- Every console page shows a banner: "Sign-in still happens at this
-  console, as before. To move it to the identity service, set
-  ORDO_IDENTITY_DATABASE_URL (or ORDO_IDENTITY_DATABASE_URL_FILE), or set
-  ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true. A later, announced release
-  will require one of them."
-- The boot log says the same, from the supervisor (`the identity service
-  is not started: …`) and from the console (`people sign in at this
-  console, as before the one image: …`).
-- The door keeps reading `ORDO_DEPLOYMENT_OWNERS`.
-- With no program applied yet, nobody can apply the first one through the
-  door. The boot log and `ordo apply` name the 2 settings.
+Run outside the one image:
 
-The console's own sign-in and its console key are being removed (owner,
-2026-12-27). They still work in this release.
-
-Set one of the 2 settings when you are ready. At its next start the
-service moves the console's owners in (section 10).
+- The console refuses to boot until `ORDO_IDENTITY_URL` names a running
+  service. An image whose `ORDO_IDENTITY_URL` names a service run elsewhere
+  starts too.
+- A deployment (`ordo-host`) on its own starts and serves its app. Its door
+  refuses deployment people.
 
 ## 3. The first admin
 
@@ -97,9 +85,6 @@ at first start, once.
 
 Open it, give your name, make a passkey, and save the 10 recovery codes it
 shows. You are the first admin.
-
-An upgraded deployment prints no first invite: its console owners are
-moved in instead (section 10).
 
 On Ordo Cloud the first admin comes from the provisioning service, through
 `ORDO_IDENTITY_PROVISIONER_KEY`, which becomes the machine key
@@ -274,8 +259,6 @@ docker compose -f docker/compose.one.yml exec -u 65531 \
 Behind a proxy, use your HTTPS console origin and its host instead. With
 the opt-in of section 2, name the console's URL instead of the database
 URL: `-e ORDO_IDENTITY_IMPORT_CONSOLE_URL_FILE=/run/ordo/identity/ORDO_IDENTITY_IMPORT_CONSOLE_URL`.
-A compose file from before the one image keeps its run folder at
-`/run/ordo-console`, so the files are under `/run/ordo-console/identity/`.
 
 Open the link it prints and make a passkey.
 
@@ -303,27 +286,15 @@ To move to another host on purpose, set `ORDO_IDENTITY_RP_ID` to it and
 send every person a new invite. That is the one path that loses the old
 passkeys, and the boot refusal says so.
 
-## 10. Upgrading a deployment with console owners
+## 10. Deploy the first program
 
-When the service starts for the first time with a database and the
-console's owners exist, it moves them in before it listens:
+On a new deployment:
 
-- Every owner becomes a person, with their passkeys and unused recovery
-  codes, column for column. A removed owner arrives with access ended.
-- It reads the console's database and never writes to it, so going back
-  to the old image finds it as it was.
-- It runs once. The boot log and the audit log record the counts and the
-  RP ID in force.
-- Open console invite and recovery codes are not moved. Each is recorded
-  as voided; make a new invite if one was pending.
+1. Make the first admin on the server (section 3).
+2. `ordo login https://console.example.com/identity` (section 7).
+3. `ordo apply ./notes --host https://door.example.com --space system`.
 
-Each owner then opens the console, is sent to the service, and signs in
-with the passkey they already have. Nobody enrols again. The step by step
-for the old compose file is `howto-console.md`, "Upgrading from the image
-before the identity service".
-
-To rehearse it first on a copy of your deployment, see
-`scripts/rehearse/live-copy.sh` (section 12).
+CI uses a machine key instead of `ordo login` (section 6).
 
 ## 11. Back up
 
@@ -339,14 +310,6 @@ Back up together:
 Mount the data folder as a persistent named volume.
 `docker/compose.one.yml` mounts `identity-data` there.
 
-**The old compose file.** A compose file from before the one image mounts
-only `console-data`. With it, `/var/lib/ordo-identity` and
-`/var/lib/ordo-supervisor` are anonymous volumes. `docker compose up -d`
-keeps them, but `docker compose down` and then `up` makes new, empty ones.
-The service then refuses to boot: `ORDO_IDENTITY_KEY_FILE does not open
-the token signing key …`. Add the 2 named volumes before your next
-`down`, as `howto-console.md` shows.
-
 Without `identity.key` the database's signing keys cannot be opened. A
 new key file opens none of them, so restore the one backed up with the
 database. A database copy alone yields no private key, and the key file
@@ -355,32 +318,12 @@ alone opens nothing, so store them apart.
 The deployment's own data and the console's are backed up as
 `first-deployment.md` step 8 and `howto-custody.md` say.
 
-## 12. Rehearse an upgrade on a copy
+## 12. When the server will not start
 
-`scripts/rehearse/live-copy.sh` restores a copy of a deployment into a
-throwaway local stack on the image it runs, upgrades it to the new image,
-checks it serves with the same program active, and waits while you sign
-in with your real passkey, first at the console and then at `/identity`.
-After each sign-in it reads the copy's own database, so a sign-in on the
-live site cannot pass for one on the copy.
-
-The copy is one folder, taken from the deployment's compose folder:
-
-| File | How |
-|---|---|
-| `compose.yml` | the compose file, as it runs |
-| `secrets/` | a copy of `docker/secrets/` |
-| `deployment-db.sql` | `docker compose exec -T deployment-db pg_dumpall -U ordo` |
-| `console-db.sql` | `docker compose exec -T console-db pg_dumpall -U console` |
-| `volumes/<name>.tar` | each named volume of the `ordo` service: `console-data`, and `identity-data` and `supervisor-data` when they exist |
-
-The copy's containers sit on an internal Docker network with no route
-out, so it cannot send mail, reach a file store, or touch the deployment
-it came from. A passkey under `localhost` works on the copy's own port. A
-passkey under a real host needs that host served on your computer: one
-`/etc/hosts` line and a local certificate from `mkcert`, which the script
-checks before it starts. Its header has the steps. The copy holds the
-deployment's keys: keep it on an encrypted disk and delete it after.
+`ordo apply ./notes --as <you> --direct` applies a program straight to the
+database. It is break-glass only, for when no server will boot. Each use is
+recorded and reaches the security log at the next boot
+(`deploying.md`, section 7).
 
 ## 13. Its settings
 

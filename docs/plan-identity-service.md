@@ -18,6 +18,11 @@ the plan: an upgrade moves existing console owners and their passkeys into
 the service with no action from them (6.1, 6.2), and sessions last 7 days
 idle and 30 days at most (2.3).
 
+**Changed 2026-12-28:** the console key, the console's own sign-in and the
+import of old console owners are removed. The identity service is the only
+sign-in for deployment people, and there was no deployment to upgrade. Text
+below about an upgrade or a kept old sign-in is history.
+
 Words. A **deployment person** is someone who runs the deployment: deploys,
 changes settings, invites others. A **machine key** is a credential for
 software that does the same with nobody present (the provisioning service,
@@ -119,7 +124,7 @@ service (`plan-console.md` 11):
 | `ORDO_IDENTITY_ORIGIN` | the address people open it at. Required. In the one image the supervisor fills it from `ORDO_CONSOLE_ORIGIN` with the port set to 8082 when unset (3.1) |
 | `ORDO_IDENTITY_RP_ID` | the relying party id its passkeys bind to, default the origin's host. In the one image the supervisor fills it from the console's RP ID when unset, so passkeys made at the console keep working (6.2). Boot refuses an origin whose host is not this id or under it, and names both settings |
 | `ORDO_IDENTITY_DATABASE_URL[_FILE]` | its database. Required |
-| `ORDO_IDENTITY_IMPORT_CONSOLE_URL[_FILE]` | the console's database, read once at first start to move its owners in (6.1). The supervisor sets it in the one image; unset means no import |
+| `ORDO_IDENTITY_IMPORT_CONSOLE_URL[_FILE]` | Removed 2026-12-28, with the import. Was: the console's database, read once at first start to move its owners in (6.1). The supervisor sets it in the one image; unset means no import |
 | `ORDO_IDENTITY_KEY_FILE` | the sealing key for signing keys at rest; made at first boot on the volume |
 | `ORDO_IDENTITY_CLIENT_ORIGINS` | origins allowed to ask it for tokens from a browser, with credentials: the console's origin. One whose host is the RP ID or under it may also run the touch ceremony in its own page (5.4 step 6). Other client origins reach the ceremony by the redirect to the service's sign-in page |
 | `ORDO_IDENTITY_DEPLOYMENT` | the deployment handle tokens name in `aud`; default `main`, the console's `DEFAULT_DEPLOYMENT`. The import reads the console rows of this handle |
@@ -370,6 +375,9 @@ person becomes an app member of that deployment only (11.2).
 
 ### 5.4 Console sign-in
 
+**2026-12-28:** this is the only console sign-in. The import of owners
+described below was removed, as there was nothing to upgrade.
+
 The console holds no owners and no passkeys of its own any more. The
 browser holds the identity service's session, and the console page gets
 tokens from it. An owner enrolled at the console before the upgrade signs
@@ -506,6 +514,10 @@ console's Health screen shows "break-glass used at …" for 7 days.
 
 ## 6 · What happens to today's pieces
 
+**Removed 2026-12-28:** the console key code, the console's sign-in code and
+`ordo console recover` / `forget-door-key`. Nothing waits for a later
+release.
+
 | Today | Becomes |
 |---|---|
 | Console owners, passkeys, sessions, recovery codes, setup codes (`store.rs` migration 1, `codes.rs`, `passkeys.rs`, `recover.rs`, `server.rs` sign-in routes, the first-run setup code) | Gone from the console. The code moves to the identity service (2.1). The rows move too: owners, passkeys and live recovery codes are copied into the service at its first start (6.1). The console tables are left as they are and dropped in a console migration one release after the cut-over, so a rollback keeps its data. `ordo console recover` is replaced by 5.8 |
@@ -518,6 +530,9 @@ console's Health screen shows "break-glass used at …" for 7 days.
 | `first-deployment.md` step 1 ("Choose the one image or the split images"), step 5, step 6 | Rewritten: one image; sign in by the first invite link; no link step |
 
 ### 6.1 Migration for an existing deployment
+
+**Removed 2026-12-28.** The import is gone: there were no active
+deployments to upgrade. The text is kept as the record of what was built.
 
 The live notes v2 deployment must survive this (2026-10-19), and the owner
 ruled that an upgrade affects nothing (Q7): nobody re-enrols. The cut-over
@@ -583,6 +598,9 @@ and `imports` has no row for `console:<handle>`.
   finds them as they were.
 
 ### 6.2 The relying party must not change
+
+The rule about the relying party still holds. The upgrade steps here are
+history (2026-12-28).
 
 A passkey is bound to the relying party id it was registered under, and a
 browser only asserts it for a page whose host is that id or under it. The
@@ -666,8 +684,8 @@ AGENTS.md "Sizing work". A CI round is about 12 minutes.
 | 5 | **The CLI.** `ordo login`, `--touch`, `logout`, `whoami`, the session file, machine key sign-in, `ordo people` (invite, end, machine-key) | M | 1 to 2 CI rounds |
 | 6 | **The console on the service.** Sign-in redirect, bearer on the API, door calls as the person, step-up through the service, the People screen for deployment people and machine keys, the service's audit on screen; G14 and G15 code paths removed from the console and the link screen cut to a reachability check | L (2 sessions) | 2 CI rounds; a security review between them; the console e2e cases |
 | 7 | **The supervisor and the one image.** `ordo-supervisor` crate from the console's module, 3 children, socket, sealed live spec, the 3 identity defaults filled from the console's settings (3.1), Dockerfile, `compose.one.yml`, `images.yml` smoke, the split targets and `compose.split.yml` removed, `first-deployment.md` and `howto-console.md` rewritten. The upgrade forgets the old console key itself (step 6 made a console in identity mode refuse to boot while it holds one), so the owner does nothing | L (2 sessions) | 2 CI rounds; a rehearsal that kills each child in turn |
-| 8 | **Removals at the door.** Console keys, the claim code, `ORDO_DEPLOYMENT_OWNERS` refused with its message, `deploying.md`, the authz policy without the `console` actors, the drop migrations scheduled. Owner, 2026-10-30: only where the identity service runs; a deployment without it keeps the old sign-in with a banner and a boot-log line, and `ORDO_DEPLOYMENT_OWNERS` is ignored with a log line, never refused. Built: no console key is made with `ORDO_IDENTITY_URL` set; the claim code is removed everywhere (owner, 2026-10-30) and the home space refuses a first-comer; the drop migrations wait for the announced release that removes the old sign-in | M | 1 CI round |
-| 9 | **Upgrade rehearsal and docs.** `howto-identity.md` (people, invites, machine keys, CLI, break-glass, backups: the identity database and `ORDO_IDENTITY_DATA_DIR` mounted as a persistent volume, owner 2026-10-27, with `ORDO_IDENTITY_KEY_FILE` in it, what to keep the same in `ORDO_CONSOLE_ORIGIN` per 6.2), the e2e upgrade case, and a rehearsal on a copy of the live notes v2 deployment that ends with the owner's existing passkey signing in | M | the rehearsal; the owner's go for the live upgrade |
+| 8 | **Removals at the door.** Console keys, the claim code, `ORDO_DEPLOYMENT_OWNERS` refused with its message, `deploying.md`, the authz policy without the `console` actors, the drop migrations scheduled. Owner, 2026-10-30: only where the identity service runs; a deployment without it keeps the old sign-in with a banner and a boot-log line, and `ORDO_DEPLOYMENT_OWNERS` is ignored with a log line, never refused. Built: no console key is made with `ORDO_IDENTITY_URL` set; the claim code is removed everywhere (owner, 2026-10-30) and the home space refuses a first-comer; the drop migrations wait for the announced release that removes the old sign-in. **Removed 2026-12-28:** the old sign-in, its banner and the console key, with no announced release, since nothing was deployed | M | 1 CI round |
+| 9 | **Upgrade rehearsal and docs** (the upgrade parts were removed 2026-12-28). `howto-identity.md` (people, invites, machine keys, CLI, break-glass, backups: the identity database and `ORDO_IDENTITY_DATA_DIR` mounted as a persistent volume, owner 2026-10-27, with `ORDO_IDENTITY_KEY_FILE` in it, what to keep the same in `ORDO_CONSOLE_ORIGIN` per 6.2), the e2e upgrade case, and a rehearsal on a copy of the live notes v2 deployment that ends with the owner's existing passkey signing in | M | the rehearsal; the owner's go for the live upgrade |
 
 About 12 to 14 sessions and 15 to 17 CI rounds. Steps 1 to 3 run in order.
 After 3, steps 4, 5 and 6 are independent and 2 may run at once on

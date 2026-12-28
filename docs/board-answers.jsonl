@@ -2268,3 +2268,5 @@
 {"seq": 2271, "item": "ordo-login-does-not-work-without", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "a host is not started alone - it is spawned up by the console which can interact with the host", "source": "record", "read": true}
 {"seq": 2272, "item": "ordo-login-does-not-work-without", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "ok butapplies happen against the ordo host", "source": "record", "read": true}
 {"seq": 2273, "item": "remove-old-console-key-sign-in", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "cleanup the console key then/old paths", "source": "record", "read": true}
+{"seq": 2274, "item": "backend-functions-started-by-a-schedule", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "per replica? tenants ccan get big. single tenants even more", "source": "record", "read": true}
+{"seq": 2275, "item": "backend-functions-started-by-a-schedule", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "ok implement", "source": "record", "read": true}

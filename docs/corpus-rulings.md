@@ -12739,3 +12739,8 @@ to be the most common. That is ask 14 on the same task.
   - The owner on the claim code: "because it is stupid and requires serving something publicly". The manual linking path needs sign-up opened on an ownerless host, the same fault.
 - The lead's reading of the scope, not the owner's words: the console key, the console's own sign-in, the manual linking steps, the first-apply opening for a host with no identity service (PR 262) and the `--direct` first-apply text (PR 255). `--direct` itself stays as break-glass. An upgrade must lock nobody out (owner, 2026-10-27: "Upgrade should affect nothing").
 - Not decided: the owner's concern that the identity service going down "could provide problems". Its database is the single point for managing and viewing a deployment. Nothing is built for that.
+
+## 2026-12-27 (late): function calls at once, per tenant
+
+- Owner, in chat, on the default of 10 function calls at once per tenant per replica: "why would you only allow 10?", then "per replica? tenants ccan get big. single tenants even more". The lead proposed: unset, a tenant may use the whole replica limit; fairness only when slots are full (the waiting tenant holding fewest gets the next); a set `ORDO_FN_PER_TENANT` stays a hard cap. Owner: "ok implement". Recorded on `backend-functions-started-by-a-schedule`.
+- Reasoning (the lead's): the per-tenant limit exists only for fairness; memory is bounded by the replica limit (`ORDO_FN_PER_REPLICA`, 100, times memory per call). The 10 came from the plan with no measurement behind it. Whether 100 a replica is right waits on measuring.

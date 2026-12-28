@@ -2249,3 +2249,4 @@
 {"seq": 2252, "item": "api-keys-a-key-under-a", "ask": 20, "at": "2026-12-28T00:22:00Z", "status": "open", "text": "third party service?", "source": "page", "read": true}
 {"seq": 2253, "item": "api-keys-a-key-under-a", "ask": 19, "at": "2026-12-27", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 2254, "item": "api-keys-a-key-under-a", "ask": 20, "at": "2026-12-27", "status": "decided", "text": "External Service sounds easier and clearer", "source": "record", "read": true}
+{"seq": 2255, "item": "share-link-secret-in-replay-cache", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "theres nothing built on it. It's not a concern", "source": "record", "read": true}
